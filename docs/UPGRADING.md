@@ -22,6 +22,32 @@ A running node does not print its release on start. Builds that include #540
 version, `2`. On rc22 and earlier, check the
 binary with `--version`.
 
+## rc25 → rc26
+
+rc26 adds no migration and changes no storage format, so from rc25 the upgrade
+is a binary swap. End calls and reconcile pending payments using their existing
+operation IDs before stopping BitSov. Take a consistent backup of the complete
+data directory and, when used, the PostgreSQL database. Verify the future
+signed artifact, stage it beside the retained binary, and check that
+`--version` reports `konsensus 0.3.0-rc26`. Switch the binary and restart with
+the same config, data and normal owner controls. Do not re-run `init`.
+
+**New switch, off by default: `[calls] call_hangup_invoice_v1`.** It acts only
+between two nodes that both turn it on (each advertises it only while it is
+on); with it off at either end, hangups are paid as on rc25. Leave it off while
+you upgrade. Turn it on for a pair only after both nodes run rc26 and a paid
+call between them works. See the changelog for what it changes.
+
+**From rc24 or older.** First start of rc26 on rc24 data applies the rc25
+migrations **040, 041 and 042** once, in order, on SQLite and PostgreSQL. Take
+the backup above before that first start, and follow [rc24 → rc25](#rc24--rc25)
+as well (and, from rc23 or earlier, the older sections below). After those
+migrations, running rc24 or older on the data is unsafe: there is no down
+migration, and no rollback to rc24 has been rehearsed.
+
+Prefer rolling forward. No rc26 → rc25 retained-node rollback rehearsal is
+recorded. Existing [rollback constraints](#rollback-constraints) remain.
+
 ## rc24 → rc25
 
 End calls and reconcile pending payments using their existing operation IDs
