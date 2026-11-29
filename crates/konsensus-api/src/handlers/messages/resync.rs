@@ -101,7 +101,7 @@ async fn discover(
         .map_err(|e| ApiError::Storage(e.to_string()))?;
 
     let diagnostics = (&envelopes).into();
-    let in_window: Vec<_> = envelopes.items.into_iter().filter(|env| env.timestamp >= from_ms).collect();
+    let in_window: Vec<_> = envelopes.items.into_iter().filter(|env| env.timestamp >= from_ms && !env.is_admission_proof()).collect();
 
     let mut entries = Vec::with_capacity(in_window.len());
     let mut estimated_total: u64 = 0;
@@ -153,6 +153,11 @@ async fn fulfill(
 
     for id in &ids {
         let envelope = match state.storage.get_message(id).await {
+            Ok(Some(env)) if env.is_admission_proof() => {
+                tracing::debug!(msg_id = %id.to_hex(), "resync: skipping admission proof");
+                failed += 1;
+                continue;
+            }
             Ok(Some(env)) => env,
             Ok(None) => { tracing::warn!(msg_id = %id.to_hex(), "resync: message not found"); failed += 1; continue; }
             Err(e)    => { tracing::warn!(msg_id = %id.to_hex(), error = %e, "resync: storage error"); failed += 1; continue; }

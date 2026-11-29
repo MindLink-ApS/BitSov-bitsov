@@ -1774,6 +1774,109 @@ async fn list_messages_with_peer_filter() {
     );
 }
 
+/// Re-admission after a restart stores a fresh first-contact proof: `KIND_CHAT`
+/// whose ciphertext is the admission marker and which is never decrypted.
+/// Those rows must not appear in the owner message list (as empty chats) next
+/// to readable messages from the same peer.
+#[tokio::test]
+async fn list_messages_omits_unread_admission_proofs() {
+    use konsensus_core::kind::KIND_CHAT;
+    use konsensus_core::{PaymentProof, Recipient, UkmEnvelopeBuilder};
+
+    let state = test_state();
+    let auth = auth_header(&state);
+    let me = *state.identity.node_id();
+    let peer = {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[0x11u8; 32]);
+        NodeId::from_verifying_key(&signing.verifying_key())
+    };
+    let marker = b"konsensus:admission:v1";
+
+    let mut proof_ids = Vec::new();
+    for n in 1u8..=8 {
+        let env = UkmEnvelopeBuilder::new(
+            KIND_CHAT,
+            peer,
+            Recipient::Node(me),
+            marker.to_vec(),
+            PaymentProof::new([n; 32], [n; 32], 4_000),
+        )
+        .timestamp(1_000 + u64::from(n))
+        .build();
+        proof_ids.push(env.id.to_hex());
+        state.storage.store_message(&env).await.unwrap();
+    }
+
+    let chat = UkmEnvelopeBuilder::new(
+        KIND_CHAT,
+        peer,
+        Recipient::Node(me),
+        b"ratchet-ciphertext".to_vec(),
+        PaymentProof::new([9; 32], [9; 32], 2_000),
+    )
+    .timestamp(2_000)
+    .build();
+    let chat_id = chat.id.to_hex();
+    state.storage.store_message(&chat).await.unwrap();
+
+    let listed = state
+        .storage
+        .get_messages_for_recipient(&Recipient::Node(me), 100, None)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 9, "proofs stay in storage for settlement");
+
+    async fn get_list(state: &Arc<AppState>, auth: &str, uri: &str) -> serde_json::Value {
+        let resp = build_router(Arc::clone(state))
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 16_384).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    for uri in [
+        "/api/v1/messages".to_string(),
+        format!("/api/v1/messages?peer={}", peer.to_hex()),
+    ] {
+        let json = get_list(&state, &auth, &uri).await;
+        let arr = json.as_array().unwrap();
+        assert_eq!(
+            arr.len(),
+            1,
+            "admission proofs must not be listed as chat: {uri} -> {json}"
+        );
+        assert_eq!(arr[0]["id"], chat_id);
+        assert_eq!(arr[0]["kind"], KIND_CHAT);
+        assert!(arr[0].get("plaintext").is_none() || arr[0]["plaintext"].is_null());
+        let ct = arr[0]["ciphertext"].as_str().unwrap();
+        assert_ne!(ct, hex::encode(marker), "listed row is the readable chat, not a proof");
+    }
+
+    let resp = build_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/messages/{}", proof_ids[0]))
+                .header("authorization", &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "a proof is not a chat message"
+    );
+}
+
 #[tokio::test]
 async fn list_messages_with_invalid_peer_id() {
     let state = test_state();

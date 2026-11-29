@@ -117,7 +117,19 @@ pub struct UkmEnvelope {
     pub references: Vec<MessageId>,
 }
 
+/// Fixed, non-empty payload of a first-contact admission proof. A paid
+/// envelope that carries no readable content: it is acknowledged as received
+/// and is never a chat message.
+pub const ADMISSION_ENVELOPE_MARKER: &[u8] = b"konsensus:admission:v1";
+
 impl UkmEnvelope {
+    /// First-contact admission proof: the compose handler's `KIND_CHAT`
+    /// sentinel. Any other kind carrying the marker is an ordinary paid
+    /// envelope and must decrypt like one.
+    pub fn is_admission_proof(&self) -> bool {
+        self.kind == crate::kind::KIND_CHAT && self.ciphertext == ADMISSION_ENVELOPE_MARKER
+    }
+
     /// Renew only the signed wrapper for an already-paid retry after four minutes.
     /// The ciphertext, nonce, ID, references and payment proof never change.
     pub fn refresh_for_resend(&mut self, identity: &crate::identity::NodeIdentity, now_ms: u64) -> Result<bool, CoreError> {
@@ -328,6 +340,39 @@ mod tests {
             .timestamp(1_000)
             .build();
         assert!(chat.refresh_for_resend(&identity, 1_000 + 300_000).unwrap());
+    }
+
+    #[test]
+    fn kind_chat_marker_is_an_admission_proof_and_any_other_kind_is_not() {
+        let sender = NodeId::from_bytes([1u8; 32]);
+        let recipient = Recipient::Node(NodeId::from_bytes([2u8; 32]));
+        let chat = UkmEnvelopeBuilder::new(
+            KIND_CHAT,
+            sender,
+            recipient,
+            ADMISSION_ENVELOPE_MARKER.to_vec(),
+            make_valid_proof(),
+        )
+        .build();
+        assert!(chat.is_admission_proof());
+        let other = UkmEnvelopeBuilder::new(
+            crate::kind::KIND_FILE_REF,
+            sender,
+            recipient,
+            ADMISSION_ENVELOPE_MARKER.to_vec(),
+            make_valid_proof(),
+        )
+        .build();
+        assert!(!other.is_admission_proof());
+        let readable = UkmEnvelopeBuilder::new(
+            KIND_CHAT,
+            sender,
+            recipient,
+            b"ratchet-ciphertext".to_vec(),
+            make_valid_proof(),
+        )
+        .build();
+        assert!(!readable.is_admission_proof());
     }
 
     #[test]
