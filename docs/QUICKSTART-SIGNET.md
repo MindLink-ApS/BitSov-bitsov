@@ -15,7 +15,8 @@ builds from source, or installs a pre-release binary
 ([step 1b](#1b-or-install-a-signed-pre-release-binary)). Every
 step below was run in the session that produced this guide, except the two
 marked **untested in CI**, and some ran under different conditions (a debug
-build on another compiler, mock Lightning instead of a live signet node); the
+build on another compiler, mock Lightning instead of a live signet node, the
+earlier public-Esplora config instead of your own signet Core); the
 [appendix](#appendix-what-was-tested) says exactly what ran how.
 
 You need two nodes to exchange a paid message: yours and a contact's. "Contact"
@@ -174,34 +175,44 @@ encrypt it at rest instead, add `--encrypt` and type a password when asked
 for launchers).
 
 `init` writes signet unless told otherwise (`--network signet` is the
-default): `[lightning] network = "signet"` and the signet Esplora URLs in both
-`[lightning]` and `[chain]`. Its last line of output names the network:
+default), and a Full node reads its chain from **your own Bitcoin Core**:
+`[lightning] network = "signet"` and a `[chain]` that points at a signet Core
+on this machine. Embedded LDK reads the same Core; the config names no public
+explorer. Its last line of output names the network:
 
 ```text
 Network:    signet
 ```
 
-The fresh config names these signet servers:
+The fresh config, for a user whose home directory is `/home/you`:
 
 ```toml
 [lightning]
 backend = "ldk"
 network = "signet"
-esplora_url = "https://mempool.space/signet/api"
-esplora_url_fallback = "https://blockstream.info/signet/api"
+esplora_url = ""
 
 [chain]
-backend = "esplora"
-api_url = "https://mempool.space/signet"
-esplora_url_fallback = "https://blockstream.info/signet"
+backend = "bitcoind"
+rpc_host = "127.0.0.1"
+rpc_port = 38332
+cookie_file = "/home/you/.bitcoin/signet/.cookie"
 ```
 
-They are the signet endpoints of two public Esplora operators; any
-Esplora-compatible signet server works. Your own Bitcoin Core or an Electrum
-server are different backends, configured as described in
-[chain source](CHAIN-SOURCE.md) instead of these URLs. A public Esplora can
-link the addresses your wallet watches to your IP; that is the trade-off of
-not running your own chain source.
+These are the signet defaults of Bitcoin Core (pruned is fine:
+`bitcoind -signet -prune=550`). Start Core before step 3 and let the BitSov
+process read its cookie file. If your Core uses another data directory or RPC
+port, change `rpc_port` and `cookie_file` to match; keep `esplora_url = ""`.
+`start` checks that Core serves signet and refuses another chain
+(`chain_network_mismatch`).
+
+Two other sources are explicit choices at `init`, both described in
+[chain source](CHAIN-SOURCE.md): an Electrum server
+(`--chain electrum --electrum-server-url … --electrum-operator own|third_party`),
+or the public signet Esplora servers of two operators
+(`--chain esplora --accept-third-party-tip`). A public Esplora can link the
+addresses your wallet watches to your IP, and the node reports it as
+`third_party`; it is not your own tip.
 
 One key is still yours to add. Open `~/bitsov-signet/konsensus.toml` and add
 `hub_only_channels = false` to the existing `[lightning]` table (do not paste a
@@ -214,8 +225,12 @@ hub_only_channels = false
 
 **Older configs.** A config written by an `init` or `restore` from before the
 `--network` flag says `network = "bitcoin"` and names mainnet URLs, and `start`
-refuses it with `mainnet_not_approved`. Either run `init` again into a new
-directory, or change these keys in place, leaving everything else as written:
+refuses it with `mainnet_not_approved`. Configs from before the owned-Core
+default name public Esplora servers; they keep working unchanged and `start`
+warns about the explorer (see
+[existing nodes](CHAIN-SOURCE.md#existing-nodes-on-a-public-explorer)). Either
+run `init` again into a new directory, or, to stay on the public explorer,
+change these keys in place, leaving everything else as written:
 
 ```toml
 [lightning]
@@ -274,7 +289,8 @@ without the node running:
 konsensus node-id --config ~/bitsov-signet/konsensus.toml
 ```
 
-Startup on signet first syncs the LDK wallets against the Esplora server. Until
+Startup on signet first syncs the LDK wallets against your Core (or the
+source you chose at `init`); Core itself must have caught up with signet. Until
 both wallets have synced, money routes answer HTTP 503 `not_ready` and status
 reports `money_ready: false`. Wait for `money_ready: true` before step 5.
 
@@ -323,8 +339,9 @@ api $API/status | jq .
 
 Fields to watch in `status`: `node_id`, `money_ready`, `block_height`,
 `lightning_backend` (`ldk`), `lightning_node_pubkey` (your contact needs this
-in step 7) and `chain_view` (`backend: esplora`, `trust_level: third_party`
-with the public servers above).
+in step 7) and `chain_view` (`backend: bitcoind`, `trust_level: own_node` on
+your own Core; `backend: esplora`, `trust_level: third_party` if you chose the
+public servers).
 
 ## 5. Fund it from a signet faucet
 
@@ -449,9 +466,10 @@ by payment, content encrypted between the two nodes. Either node can read it.
   in the data directory. Restart with the same `start` command. Do not re-run
   `init` on a directory that has one (it refuses) and never run two processes
   on one data directory.
-- **503 `not_ready`** on money routes: wallets are still syncing, or the
-  Esplora server is unreachable. `status` shows `chain_sync` when a sync has
-  failed.
+- **503 `not_ready`** on money routes: wallets are still syncing, your Core is
+  unreachable or still catching up, or its newest block is too old (a stale
+  tip is refused, never treated as current). `status` shows `chain_sync` when
+  a sync has failed.
 - **`peer add` says the node must be running with `--owner-control`**: start
   it with that flag (step 3).
 - **`open-channel` refused with `not_dispatched`**: the reason is in the body,
@@ -481,10 +499,10 @@ signet-specific steps are marked.
 | Step | Ran | Notes |
 | --- | --- | --- |
 | 1. Build | partly | A debug build (`cargo build -p konsensus-node`, not `--release`) on stable 1.97.0, before `rust-toolchain.toml` (1.99.1) landed on main; neither pinned toolchain was installed in the session |
-| 2. `init --tier full`, config edit | yes | Run before the `--network` flag: the fresh config then contained `network = "bitcoin"` and mainnet URLs; after the edit the node started, logged `network=signet`, and reported `money_ready: false` because the Esplora servers were unreachable from the session. The signet default of `init` and `restore` is covered by the node's CLI tests |
-| 3. `start --owner-control` | yes | Signet config above, and two mock nodes on loopback ports |
+| 2. `init --tier full`, config edit | partly | Run before the `--network` flag and before the owned-Core default, on the earlier public-Esplora config; after the edit the node started, logged `network=signet`, and reported `money_ready: false` because the Esplora servers were unreachable from the session. The owned signet Core config shown above is covered by the node's CLI tests (exact port, cookie path and no explorer URL), and owned Core with LDK by a regtest test; it has **not** been run against a live signet Core |
+| 3. `start --owner-control` | partly | The earlier signet Esplora config, and two mock nodes on loopback ports; a start on a live signet Core is untested |
 | 4. Owner token, `status` | yes | `docs/ops/owner-token.sh` on both nodes; the `api` helper checked for GET and POST, and `ps` showed no process carrying the token |
-| 5. Faucet, `funding-address`, one confirmation | **untested in CI** | Needs a reachable signet Esplora and a faucet; the route and its `network` field were read from source, and on a mock node it answers 400 as expected |
+| 5. Faucet, `funding-address`, one confirmation | **untested in CI** | Needs a synchronized signet chain source and a faucet; the route and its `network` field were read from source, and on a mock node it answers 400 as expected |
 | 6. `peer add` both ways, `peers/connected` | yes | First side reports `not reachable yet (… not in whitelist)` until the second side lists it; the contact survived a restart of the node |
 | 7. `open-channel`, `payments/channels` | **untested in CI** | Needs signet funds; request shape, the hub-only default and refusal codes were read from source and [funding fees](ops/funding-fees.md) |
 | 8. `compose`, recipient `messages?peer=`, reply | yes | `state: acked`, `accepted` and `delivered` true, `amount_msat: 1000`; sender balance down 1,000 msat, recipient up 1,000 msat; plaintext readable on the recipient; the reply paid the same way |
