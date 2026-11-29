@@ -313,15 +313,9 @@ async fn unreadable_blocks_refill_and_bounded_scans_can_continue() {
     assert_eq!(body[1]["timestamp"], 1);
     assert_eq!(headers["X-BitSov-Unreadable-Count"], "11");
     let (_, headers, body) = call(&state, "/api/v1/messages?limit=1&before=13", None, true).await;
-    assert_eq!(body, json!([]));
-    assert_eq!(headers["X-BitSov-Unreadable-Count"], "10");
-    assert_eq!(headers["X-BitSov-Oldest-Scanned-Timestamp"], "3");
-    let uri = format!("/api/v1/messages?limit=1&before={}&before_id={}",
-        headers["X-BitSov-Oldest-Scanned-Timestamp"].to_str().unwrap(),
-        headers["X-BitSov-Oldest-Scanned-Id"].to_str().unwrap());
-    let (_, headers, body) = call(&state, &uri, None, true).await;
+    assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
     assert_eq!(body[0]["timestamp"], 1);
-    assert_eq!(headers["X-BitSov-Oldest-Scanned-Timestamp"], "1");
+    assert_eq!(headers["X-BitSov-Unreadable-Count"], "11");
 }
 
 #[tokio::test]
@@ -587,26 +581,34 @@ async fn exhausted_unreadable_message_pages_keep_a_cursor_until_true_end() {
         for uri in [
             "/api/v1/messages?limit=1000".to_string(),
             format!("/api/v1/messages?limit=1000&peer={sender}"),
-            "/api/v1/messages/search?q=match&limit=1000".to_string(),
         ] {
             let (status, headers, body) = call(&state, &uri, None, true).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(body, json!([]));
-            assert_eq!(headers["X-BitSov-Unreadable-Count"], count.to_string());
-            assert_eq!(headers["X-BitSov-Next-Before"], "1");
-            assert_eq!(headers["X-BitSov-Next-Before-Id"], oldest_id);
-            let resume = format!(
-                "{uri}&before={}&before_id={}",
-                headers["X-BitSov-Next-Before"].to_str().unwrap(),
-                headers["X-BitSov-Next-Before-Id"].to_str().unwrap()
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(body, json!([]), "{uri}");
+            assert_eq!(headers["X-BitSov-Unreadable-Count"], count.to_string(), "{uri}");
+            assert!(
+                !headers.contains_key("X-BitSov-Next-Before"),
+                "inbox/peer consume unreadable rows internally to true end: {uri}"
             );
-            let (status, headers, body) = call(&state, &resume, None, true).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(body, json!([]));
-            assert_no_diagnostics(&headers);
-            assert!(!headers.contains_key("X-BitSov-Next-Before"));
-            assert!(!headers.contains_key("X-BitSov-Oldest-Scanned-Timestamp"));
         }
+        let uri = "/api/v1/messages/search?q=match&limit=1000";
+        let (status, headers, body) = call(&state, uri, None, true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!([]));
+        assert_eq!(headers["X-BitSov-Unreadable-Count"], count.to_string());
+        assert_eq!(headers["X-BitSov-Next-Before"], "1");
+        assert_eq!(headers["X-BitSov-Next-Before-Id"], oldest_id);
+        let resume = format!(
+            "{uri}&before={}&before_id={}",
+            headers["X-BitSov-Next-Before"].to_str().unwrap(),
+            headers["X-BitSov-Next-Before-Id"].to_str().unwrap()
+        );
+        let (status, headers, body) = call(&state, &resume, None, true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!([]));
+        assert_no_diagnostics(&headers);
+        assert!(!headers.contains_key("X-BitSov-Next-Before"));
+        assert!(!headers.contains_key("X-BitSov-Oldest-Scanned-Timestamp"));
     }
 }
 
@@ -617,7 +619,6 @@ async fn mixed_message_page_cursor_includes_unreadable_tail() {
         &[7; 32],
     ));
     let state = common::test_state_with_storage(store.clone());
-    let mut oldest_id = String::new();
     for n in 1u64..=3 {
         let env = UkmEnvelopeBuilder::new(
             KIND_CHAT,
@@ -628,9 +629,6 @@ async fn mixed_message_page_cursor_includes_unreadable_tail() {
         )
         .timestamp(n)
         .build();
-        if n == 1 {
-            oldest_id = env.id.to_hex();
-        }
         if n == 2 {
             store.store_message(&env).await.unwrap();
         } else {
@@ -642,8 +640,10 @@ async fn mixed_message_page_cursor_includes_unreadable_tail() {
     assert_eq!(body.as_array().unwrap().len(), 1);
     assert_eq!(body[0]["timestamp"], 2);
     assert_eq!(headers["X-BitSov-Unreadable-Count"], "2");
-    assert_eq!(headers["X-BitSov-Next-Before"], "1");
-    assert_eq!(headers["X-BitSov-Next-Before-Id"], oldest_id);
+    assert!(
+        !headers.contains_key("X-BitSov-Next-Before"),
+        "unreadable tail is consumed internally; nothing remains to page: {headers:?}"
+    );
 }
 
 #[tokio::test]

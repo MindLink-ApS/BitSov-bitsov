@@ -268,8 +268,13 @@ pub(super) async fn get_message_plaintext(
 /// Fill a chat page of `limit` visible rows, skipping first-contact admission
 /// proofs that remain in storage for settlement. Proofs must not consume the
 /// visible-page budget: keep reading until `limit` visible rows, storage is
-/// exhausted, a hard scan cap is reached (then a continuation cursor), or a
-/// raw unreadable cursor must be handed back to the client.
+/// exhausted, or a hard scan cap is reached (then a continuation cursor).
+///
+/// Storage sets a continuation whenever it hits an unreadable row. That is a
+/// resume point for *this* scan, not a reason to return a short or empty page
+/// while budget remains: keep reading from that cursor until the visible page
+/// is full, data ends, or the cap is reached. Never return an empty page while
+/// a continuation exists and budget remains.
 async fn visible_message_page(
     storage: &dyn Storage,
     query: &MessageListQuery<'_>,
@@ -282,6 +287,7 @@ async fn visible_message_page(
     let mut visible = Vec::new();
     let mut diagnostics = ListDiagnostics::default();
     let mut last_scanned: Option<ListCursor<u64>> = None;
+    let mut more = false;
 
     while visible.len() < limit as usize && scanned < budget {
         let remaining_visible = (limit as u32).saturating_sub(visible.len() as u32);
@@ -299,9 +305,13 @@ async fn visible_message_page(
             .map_err(|e| ApiError::Storage(e.to_string()))?;
         diagnostics.unreadable_count = diagnostics.unreadable_count.saturating_add(page.unreadable_count);
         diagnostics.storage_key_mismatch |= page.storage_key_mismatch();
+        let unread = u32::try_from(page.unreadable_count).unwrap_or(u32::MAX);
+        scanned = scanned.saturating_add(unread);
         if let Some(cont) = page.continuation.clone() {
             diagnostics.continuation = Some(cont.clone());
-            diagnostics.next_before = Some(cont);
+            if let Ok(timestamp) = cont.timestamp.parse::<u64>() {
+                last_scanned = Some(ListCursor { timestamp, id: cont.id.clone() });
+            }
         }
         let fetched = page.items.len() as u32;
         for env in page.items {
@@ -316,13 +326,29 @@ async fn visible_message_page(
             }
         }
         if visible.len() == limit as usize {
+            more = true;
             break;
         }
-        if page.continuation.is_some() {
-            // Unreadable rows or a scan-budget stop: the client resumes here.
-            break;
+        if let Some(cont) = page.continuation {
+            if scanned >= budget {
+                more = true;
+                break;
+            }
+            let Ok(timestamp) = cont.timestamp.parse::<u64>() else {
+                more = true;
+                break;
+            };
+            let next = ListCursor { timestamp, id: cont.id };
+            if cursor.as_ref() == Some(&next) {
+                more = true;
+                break;
+            }
+            cursor = Some(next);
+            before = None;
+            continue;
         }
         if fetched < batch {
+            more = false;
             break;
         }
         let Some(at) = last_scanned.clone() else {
@@ -332,22 +358,30 @@ async fn visible_message_page(
         before = None;
     }
 
-    if visible.len() == limit as usize {
-        if diagnostics.next_before.is_none() {
-            if let Some(last) = visible.last() {
-                diagnostics.next_before = Some(ListCursor {
-                    timestamp: last.timestamp.to_string(),
-                    id: last.id.to_hex(),
-                });
-            }
+    if let Some(at) = &last_scanned {
+        if diagnostics.unreadable_count > 0 || scanned >= budget {
+            diagnostics.continuation = Some(ListCursor {
+                timestamp: at.timestamp.to_string(),
+                id: at.id.clone(),
+            });
         }
-    } else if diagnostics.next_before.is_none() && scanned >= budget {
+    }
+    if visible.len() == limit as usize {
+        if let Some(last) = visible.last() {
+            diagnostics.next_before = Some(ListCursor {
+                timestamp: last.timestamp.to_string(),
+                id: last.id.to_hex(),
+            });
+        }
+    } else if more || scanned >= budget {
         if let Some(at) = last_scanned {
             diagnostics.next_before = Some(ListCursor {
                 timestamp: at.timestamp.to_string(),
                 id: at.id,
             });
         }
+    } else {
+        diagnostics.next_before = None;
     }
     Ok((diagnostics, visible))
 }
