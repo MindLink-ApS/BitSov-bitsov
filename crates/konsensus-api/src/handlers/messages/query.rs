@@ -1,6 +1,6 @@
 //! Message query and management endpoints — list, get, get plaintext, and delete.
 
-use konsensus_storage::MessageListQuery;
+use konsensus_storage::{ListCursor, MessageListQuery, Storage};
 use crate::handlers::list_diagnostics::message_cursor;
 use std::sync::Arc;
 
@@ -265,6 +265,90 @@ pub(super) async fn get_message_plaintext(
     Ok(Json(content))
 }
 
+/// Fill a chat page of `limit` rows, skipping first-contact admission proofs
+/// that remain in storage for settlement. A newest proof followed by an older
+/// chat must not return `[]` or drop continuation: keep reading until the page
+/// is full of visible rows, storage is exhausted, or a raw unreadable cursor
+/// must be handed back to the client.
+async fn visible_message_page(
+    storage: &dyn Storage,
+    query: &MessageListQuery<'_>,
+    limit: u32,
+    mut before: Option<u64>,
+    mut cursor: Option<ListCursor<u64>>,
+) -> Result<(ListDiagnostics, Vec<konsensus_core::UkmEnvelope>), ApiError> {
+    let budget = limit.saturating_mul(10).min(konsensus_storage::MAX_LIST_SCAN);
+    let mut scanned = 0u32;
+    let mut visible = Vec::new();
+    let mut diagnostics = ListDiagnostics::default();
+    let mut last_scanned: Option<ListCursor<u64>> = None;
+
+    while visible.len() < limit as usize && scanned < budget {
+        let batch = (limit as u32)
+            .saturating_sub(visible.len() as u32)
+            .min(budget.saturating_sub(scanned));
+        if batch == 0 {
+            break;
+        }
+        let page = storage
+            .message_page_with_diagnostics(query, batch, if cursor.is_some() { None } else { before }, cursor.as_ref())
+            .await
+            .map_err(|e| ApiError::Storage(e.to_string()))?;
+        diagnostics.unreadable_count = diagnostics.unreadable_count.saturating_add(page.unreadable_count);
+        diagnostics.storage_key_mismatch |= page.storage_key_mismatch();
+        if let Some(cont) = page.continuation.clone() {
+            diagnostics.continuation = Some(cont.clone());
+            diagnostics.next_before = Some(cont);
+        }
+        let fetched = page.items.len() as u32;
+        for env in page.items {
+            last_scanned = Some(ListCursor { timestamp: env.timestamp, id: env.id.to_hex() });
+            scanned = scanned.saturating_add(1);
+            if env.is_admission_proof() {
+                continue;
+            }
+            visible.push(env);
+            if visible.len() == limit as usize {
+                break;
+            }
+        }
+        if visible.len() == limit as usize {
+            break;
+        }
+        if page.continuation.is_some() {
+            // Unreadable rows or a scan-budget stop: the client resumes here.
+            break;
+        }
+        if fetched < batch {
+            break;
+        }
+        let Some(at) = last_scanned.clone() else {
+            break;
+        };
+        cursor = Some(at);
+        before = None;
+    }
+
+    if visible.len() == limit as usize {
+        if diagnostics.next_before.is_none() {
+            if let Some(last) = visible.last() {
+                diagnostics.next_before = Some(ListCursor {
+                    timestamp: last.timestamp.to_string(),
+                    id: last.id.to_hex(),
+                });
+            }
+        }
+    } else if diagnostics.next_before.is_none() && scanned >= budget {
+        if let Some(at) = last_scanned {
+            diagnostics.next_before = Some(ListCursor {
+                timestamp: at.timestamp.to_string(),
+                id: at.id,
+            });
+        }
+    }
+    Ok((diagnostics, visible))
+}
+
 /// `GET /api/v1/messages` — list messages for this node.
 ///
 /// Without `peer` param: returns incoming messages (recipient = this node).
@@ -299,7 +383,8 @@ pub(super) async fn list_messages(
         return Ok((store_read, diagnostics, Json(messages)));
     }
 
-    let messages = if let Some(ref peer_id) = params.peer {
+    let recipient;
+    let query = if let Some(ref peer_id) = params.peer {
         // Validate peer_id format: either a hex node ID or a UUID room ID.
         let is_room = if peer_id.contains('-') {
             // Validate as UUID
@@ -315,30 +400,20 @@ pub(super) async fn list_messages(
             }
             false
         };
-        state
-            .storage
-            .message_page_with_diagnostics(
-                &MessageListQuery::Conversation { me: &my_node_hex, peer: peer_id, is_room },
-                limit, before, cursor.as_ref(),
-            )
-            .await
-            .map_err(|e| ApiError::Storage(e.to_string()))?
+        MessageListQuery::Conversation { me: &my_node_hex, peer: peer_id, is_room }
     } else {
-        let recipient = Recipient::Node(*state.identity.node_id());
-        state
-            .storage
-            .message_page_with_diagnostics(&MessageListQuery::Recipient(&recipient), limit, before, cursor.as_ref())
-            .await
-            .map_err(|e| ApiError::Storage(e.to_string()))?
+        recipient = Recipient::Node(*state.identity.node_id());
+        MessageListQuery::Recipient(&recipient)
     };
-
-    let diagnostics = (&messages).into();
+    let (diagnostics, visible) = visible_message_page(
+        state.storage.as_ref(),
+        &query,
+        limit,
+        before,
+        cursor,
+    )
+    .await?;
     let cipher = state.plaintext_cipher.as_deref();
-    let visible: Vec<_> = messages
-        .items
-        .iter()
-        .filter(|env| !env.is_admission_proof())
-        .collect();
     let mut responses = Vec::with_capacity(visible.len());
     for env in &visible {
         let mut resp = MessageResponse::from_envelope(env);
