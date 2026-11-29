@@ -9,8 +9,8 @@ on:
     branches: [main]
     # Label events belong to optional workflows, never to required checks.
     # Do not put paths-ignore here: a skipped workflow never reports status
-    # checks, so branch protection would wait forever. Docs-only and `pm/`
-    # skips are job-level; `Frontend Build` always runs.
+    # checks, so branch protection would wait forever. Docs-only skips are
+    # job-level; `Frontend Build` always runs.
     types: [opened, synchronize, reopened]
   merge_group:
 
@@ -34,7 +34,7 @@ jobs:
       pull-requests: read # paths-filter reads the changed-file list for pull requests.
     outputs:
       # Pushes, tags, and merge-queue runs always take the Rust path. A PR
-      # takes it when any changed file is outside the docs/`pm/` set, when the
+      # takes it when any changed file is outside the docs-only set, when the
       # security policy changed, or when the PR carries `full-ci`.
       rust: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') || steps.filter.outputs.rust == 'true' || steps.filter.outputs.security_policy == 'true' }}
       # Non-PR events run everything without querying changed files. PRs run
@@ -65,7 +65,6 @@ jobs:
             rust:
               - '**'
               - '!docs/**'
-              - '!pm/**'
               - '!**/*.md'
               - '!LICENSE'
               - '!.gitignore'
@@ -125,7 +124,7 @@ jobs:
 
   frontend:
     name: Frontend Build
-    # Always-on sentinel. Docs-only and `pm/` pulls skip the heavy jobs, and a
+    # Always-on sentinel. Docs-only pulls skip the heavy jobs, and a
     # skipped job still reports under its required name. This job has no `if`,
     # so a pull request always gets at least one completed check even when the
     # Rust jobs are skipped. Workflow-level paths-ignore is intentionally not
