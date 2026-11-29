@@ -52,7 +52,10 @@ Without `--accept-third-party-tip`, Full Esplora init refuses to write state.
 With acceptance, the generated config names the public Esplora pair for the
 chosen network (mempool.space and Blockstream on signet; Blockstream and
 mempool.space on mainnet; a local Esplora on regtest) in both `[chain]` and
-`[lightning]`, and owner status reports `third_party`. This option
+`[lightning]`, records `accept_third_party_tip = true` in `[chain]` (so start
+does not warn about an explorer you chose; see
+[existing nodes](#existing-nodes-on-a-public-explorer)), and owner status
+reports `third_party`. This option
 trusts those operators with chain responses and wallet queries; it does not
 provide an owned tip. Chain selection does not add timechain phase or change
 the money-readiness policy.

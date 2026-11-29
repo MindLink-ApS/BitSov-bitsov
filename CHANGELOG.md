@@ -12,8 +12,8 @@ also live on the corresponding GitHub pre-release pages.
   LDK, and no public Esplora URL anywhere in the file. New `init` flags:
   `--chain bitcoind|electrum|esplora`; Electrum needs `--electrum-server-url`
   and `--electrum-operator own|third_party`; Esplora needs
-  `--accept-third-party-tip`, writes that network's public pair and reports
-  `third_party`. Every refusal happens before a password prompt or any file.
+  `--accept-third-party-tip`, writes that network's public pair with
+  `accept_third_party_tip = true`, and reports `third_party`. Every refusal happens before a password prompt or any file.
   Light and Cloud keep Mock. Existing configs are not migrated; the
   start-time explorer warning still covers them. Mainnet still needs
   `[node] allow_mainnet = true` to start.

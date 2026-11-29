@@ -1032,10 +1032,10 @@ pub enum ChainConfig {
         /// Owner-only OAuth client credentials for the primary Esplora source.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         credentials_file: Option<PathBuf>,
-        /// The owner accepted a public explorer as this node's tip by adding
-        /// `accept_third_party_tip = true` to `[chain]` by hand. Only silences
-        /// the start-time warning; the source stays `third_party`. Defaults to
-        /// false, is never written by the node, and is omitted when false.
+        /// The owner accepted a public explorer as this node's tip: written by
+        /// `init --chain esplora --accept-third-party-tip`, or added to
+        /// `[chain]` by hand. Only silences the start-time warning; the source
+        /// stays `third_party`. Defaults to false and is omitted when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         accept_third_party_tip: bool,
     },
@@ -2440,15 +2440,15 @@ impl NodeConfig {
     }
 
     /// Explicit `init --chain esplora --accept-third-party-tip`: the public
-    /// Esplora pair for `network` on both `[chain]` and LDK. The acceptance
-    /// key stays unwritten, so start still warns.
+    /// Esplora pair for `network` on both `[chain]` and LDK, recording the
+    /// owner's acceptance so start does not warn about an explorer they chose.
     pub fn with_public_esplora_tip(mut self, network: &str) -> anyhow::Result<Self> {
         let endpoints = fresh_endpoints(network)?;
         self.chain = ChainConfig::Esplora {
             api_url: endpoints.chain.to_string(),
             esplora_url_fallback: endpoints.chain_fallback.map(str::to_string),
             credentials_file: None,
-            accept_third_party_tip: false,
+            accept_third_party_tip: true,
         };
         if let LightningConfig::Ldk {
             esplora_url,

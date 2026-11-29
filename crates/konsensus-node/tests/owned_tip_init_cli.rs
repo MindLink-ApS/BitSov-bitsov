@@ -24,6 +24,17 @@ fn written_config(dir: &Path, output: &Output) -> toml::Value {
     toml::from_str(&std::fs::read_to_string(dir.join("konsensus.toml")).unwrap()).unwrap()
 }
 
+/// `konsensus chain-tip` on the written config (read-only).
+fn chain_tip(dir: &Path) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_konsensus"))
+        .args(["chain-tip", "--config"])
+        .arg(dir.join("konsensus.toml"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 fn assert_no_explorers(dir: &Path, config: &toml::Value) {
     let text = std::fs::read_to_string(dir.join("konsensus.toml")).unwrap();
     assert!(!text.contains("blockstream.info"));
@@ -57,6 +68,9 @@ fn full_init_defaults_to_owned_bitcoind_without_explorer_urls() {
         assert_no_explorers(dir.path(), &config);
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("owned tip"), "{stdout}");
+        let tip = chain_tip(dir.path());
+        assert!(tip.contains("owned tip: Bitcoin Core"), "{tip}");
+        assert!(!tip.contains("never explicitly accepted"), "{tip}");
         assert!(stdout.contains("third_party"), "{stdout}");
     }
 }
@@ -104,8 +118,11 @@ fn accepted_esplora_is_written_and_reported_as_third_party() {
     ))
     .unwrap();
     assert_eq!(provider.chain_view().trust_level, "third_party");
-    // The start-time explorer warning stays on: init never writes the acceptance.
-    assert!(config["chain"].get("accept_third_party_tip").is_none());
+    // The explicit flag is recorded, so start does not warn about this explorer.
+    assert_eq!(config["chain"]["accept_third_party_tip"].as_bool(), Some(true));
+    let tip = chain_tip(dir.path());
+    assert!(tip.contains("accepted (accept_third_party_tip = true)"), "{tip}");
+    assert!(!tip.contains("never explicitly accepted"), "{tip}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("third_party tip"), "{stdout}");
     assert!(!stdout.contains("starts on an owned tip"), "{stdout}");
