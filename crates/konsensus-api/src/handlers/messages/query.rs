@@ -290,7 +290,7 @@ async fn visible_message_page(
     let mut more = false;
 
     while visible.len() < limit as usize && scanned < budget {
-        let remaining_visible = (limit as u32).saturating_sub(visible.len() as u32);
+        let remaining_visible = limit.saturating_sub(visible.len() as u32);
         let remaining_scan = budget.saturating_sub(scanned);
         // Fetch remaining visible slots, not a `limit * 10` window of proofs.
         // Proofs decrypt as readable rows, so they fill this batch and are

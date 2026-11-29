@@ -616,7 +616,7 @@ impl Storage for MemStorage {
             })
             .cloned()
             .collect();
-        result.sort_by(|a, b| (b.timestamp, b.id.to_hex()).cmp(&(a.timestamp, a.id.to_hex())));
+        result.sort_by_key(|a| std::cmp::Reverse((a.timestamp, a.id.to_hex())));
         result.truncate(limit as usize);
         Ok(result)
     }
