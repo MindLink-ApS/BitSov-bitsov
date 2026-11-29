@@ -94,6 +94,9 @@ jobs:
               - 'scripts/test-waiver-deadlines.py'
               - 'scripts/security-report-status.sh'
               - 'scripts/test-security-report-status.sh'
+              - 'scripts/check-dalek-backend.sh'
+              - 'rust-toolchain.toml'
+              - 'scripts/release-toolchain'
               - '.github/workflows/ci.yml'
               - '.github/workflows/security-scan.yml'
 
@@ -310,6 +313,9 @@ jobs:
 
       - name: Advisory waiver deadlines
         run: python3 scripts/test-waiver-deadlines.py && python3 scripts/check-waiver-deadlines.py
+
+      - name: No AVX-512 curve25519 backend (RUSTSEC-2026-0620 waiver)
+        run: bash scripts/check-dalek-backend.sh
 
       - name: Security report status
         run: bash scripts/test-security-report-status.sh
