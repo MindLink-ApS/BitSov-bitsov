@@ -142,12 +142,21 @@ async fn main() -> Result<()> {
             dir,
             non_interactive,
             tier,
+            chain,
             encrypt,
             password_fd,
             network,
         } => {
             let password = password_fd.map(password::read_password_fd).transpose()?;
-            cmd_init(&dir, non_interactive, tier.as_deref(), encrypt, password, &network)?;
+            cmd_init(
+                &dir,
+                non_interactive,
+                tier.as_deref(),
+                encrypt,
+                password,
+                chain,
+                &network,
+            )?;
         }
         Command::Start {
             config,
@@ -465,6 +474,57 @@ fn mnemonic_encryption_password(
     Ok(password)
 }
 
+/// Validate fresh Full chain choices without writing state.
+fn init_chain_config(
+    tier: NodeTier,
+    args: &cli::InitChainArgs,
+) -> Result<Option<config::ChainConfig>> {
+    let has_electrum_details =
+        args.electrum_server_url.is_some() || args.electrum_operator.is_some();
+    if tier != NodeTier::Full {
+        anyhow::ensure!(
+            args.chain.is_none() && !has_electrum_details && !args.accept_third_party_tip,
+            "chain options require --tier full; Light and Cloud keep Mock backends"
+        );
+        return Ok(None);
+    }
+    let backend = args.chain.as_deref().unwrap_or("bitcoind");
+    anyhow::ensure!(
+        backend == "electrum" || !has_electrum_details,
+        "Electrum options require --chain electrum"
+    );
+    match backend {
+        "bitcoind" => Ok(None), // NodeConfig::default_for_tier owns the default.
+        "electrum" => {
+            let server_url = args.electrum_server_url.clone().context(
+                "--chain electrum requires --electrum-server-url; no public server is selected by default"
+            )?;
+            let operator = match args.electrum_operator.as_deref() {
+                Some("own") => konsensus_chain::ElectrumOperator::Own,
+                Some("third_party") => konsensus_chain::ElectrumOperator::ThirdParty,
+                _ => anyhow::bail!(
+                    "--chain electrum requires --electrum-operator own or third_party"
+                ),
+            };
+            let config = konsensus_chain::ElectrumConfig {
+                server_url,
+                operator,
+            };
+            config.validate().map_err(anyhow::Error::msg)?;
+            Ok(Some(config::ChainConfig::Electrum(config)))
+        }
+        "esplora" => {
+            anyhow::ensure!(
+                args.accept_third_party_tip,
+                "Full Esplora uses a third_party tip; pass --accept-third-party-tip to accept public explorer queries"
+            );
+            // cmd_init swaps in the public pair for the chosen network.
+            Ok(Some(config::ChainConfig::default()))
+        }
+        _ => anyhow::bail!("unknown chain backend; choose bitcoind, electrum or esplora"),
+    }
+}
+
 /// `konsensus init` — generate identity and create config file.
 fn cmd_init(
     dir: &Path,
@@ -472,12 +532,31 @@ fn cmd_init(
     tier_arg: Option<&str>,
     encrypt: Option<Option<String>>,
     password: Option<Zeroizing<String>>,
+    chain_args: cli::InitChainArgs,
     network: &str,
 ) -> Result<()> {
     // Before any prompt or file: an unknown network writes nothing.
     ensure_init_network(network)?;
-    let password = mnemonic_encryption_password(encrypt, password, non_interactive)?;
     use crate::config::NodeTier;
+
+    // Resolve operator choices before any prompt for a secret, state or identity file.
+    let tier = if let Some(t) = tier_arg {
+        match t {
+            "cloud" => NodeTier::Cloud,
+            "light" => NodeTier::Light,
+            "full" => NodeTier::Full,
+            other => anyhow::bail!(
+                "unknown tier '{}'. Valid options: cloud, light, full",
+                other
+            ),
+        }
+    } else if non_interactive {
+        NodeTier::Light
+    } else {
+        prompt_tier_selection()?
+    };
+    let selected_chain = init_chain_config(tier, &chain_args)?;
+    let password = mnemonic_encryption_password(encrypt, password, non_interactive)?;
 
     // Create directory if needed, then drop group/other traversal before any secret is written.
     std::fs::create_dir_all(dir)
@@ -503,23 +582,6 @@ fn cmd_init(
 
     claim_code::initialize(dir)?;
 
-    // Select tier: CLI flag > interactive prompt > default
-    let tier = if let Some(t) = tier_arg {
-        match t {
-            "cloud" => NodeTier::Cloud,
-            "light" => NodeTier::Light,
-            "full" => NodeTier::Full,
-            other => anyhow::bail!(
-                "unknown tier '{}'. Valid options: cloud, light, full",
-                other
-            ),
-        }
-    } else if non_interactive {
-        NodeTier::Light
-    } else {
-        prompt_tier_selection()?
-    };
-
     // Generate new identity
     let (mnemonic, identity) =
         konsensus_core::NodeIdentity::generate().context("failed to generate identity")?;
@@ -539,8 +601,16 @@ fn cmd_init(
     drop(password); // Last use: do not retain the password during config I/O.
 
     // Generate tier-specific config on the chosen network
-    let config =
+    let mut config =
         NodeConfig::default_for_tier_on_network(tier, network, final_mnemonic_path.clone(), dir)?;
+    if let Some(chain) = selected_chain {
+        // Explicit Esplora: the public pair for this network, labelled third_party.
+        if let config::ChainConfig::Esplora { .. } = &chain {
+            config = config.with_public_esplora_tip(network)?;
+        } else {
+            config.chain = chain;
+        }
+    }
     config
         .save(&config_path)
         .with_context(|| format!("failed to write config to {}", config_path.display()))?;
@@ -582,13 +652,40 @@ fn cmd_init(
             println!("     - Add peer entries for nodes you want to connect to");
         }
         NodeTier::Full => {
+            match &config.chain {
+                config::ChainConfig::Bitcoind(rpc) => {
+                    println!(
+                        "Full starts on an owned tip: Bitcoin Core, shared with embedded LDK."
+                    );
+                    println!(
+                        "  Configure your Core RPC at {}:{} and grant this process cookie access.",
+                        rpc.rpc_host, rpc.rpc_port
+                    );
+                    if let Some(path) = &rpc.cookie_file {
+                        println!("  Cookie path: {}", path.display());
+                        println!("  Replace any literal $HOME placeholder with your home directory before starting.");
+                    }
+                }
+                config::ChainConfig::Electrum(server) => {
+                    if server.operator == konsensus_chain::ElectrumOperator::Own {
+                        println!("Full starts on an owned tip: your declared Electrum server, shared with embedded LDK.");
+                    } else {
+                        println!("Full uses your selected Electrum server as a third_party tip, shared with embedded LDK.");
+                    }
+                }
+                config::ChainConfig::Esplora { .. } => {
+                    println!("Full uses an explicitly accepted third_party tip: public Esplora, shared with embedded LDK.");
+                }
+                config::ChainConfig::Mock => unreachable!("Full init selects a real chain source"),
+            }
+            println!("  Public Esplora is a third_party opt-in (--chain esplora --accept-third-party-tip).");
             println!("Next steps:");
             println!("  1. Use embedded LDK or set up your own LND for Lightning payments");
             println!("  2. Edit {} to configure:", config_path.display());
             println!(
                 "     - Keep lightning backend 'ldk', or use 'lnd' for direct LND REST access"
             );
-            println!("     - Chain backend is set to 'esplora'; use your own provider for full sovereignty");
+            println!("     - Keep the chain source and Lightning network aligned with the server you selected");
             println!("     - Storage encryption is ON by default");
             println!("  3. Run: konsensus start -c {}", config_path.display());
         }
@@ -636,7 +733,7 @@ fn network_notice(config: &NodeConfig) -> Vec<String> {
     vec![
         "NOTE: This config uses the Bitcoin mainnet ([lightning] network = \"bitcoin\").".into(),
         "      Mainnet is not supported in this beta. Before the first start, switch".into(),
-        "      [lightning] network and the [lightning] and [chain] server URLs to signet:".into(),
+        "      [lightning] network and your chain source's RPC port/cookie or server URLs to signet:".into(),
         "      see docs/QUICKSTART-SIGNET.md, step 2. Until then `konsensus start`".into(),
         format!(
             "      refuses this config ({}) unless [node] allow_mainnet = true.",
@@ -836,8 +933,8 @@ fn prompt_tier_selection() -> Result<crate::config::NodeTier> {
     println!("  [2] Light    — Your device, user-selected Lightning.");
     println!("                 Your keys, your data. Recommended for most users.");
     println!();
-    println!("  [3] Full     — Maximum sovereignty.");
-    println!("                 Your keys, your channels, your chain data.");
+    println!("  [3] Full     — Own Lightning + owned chain tip by default.");
+    println!("                 Bring your own Bitcoin Core or explicitly select Electrum.");
     println!();
     println!("  You can change this later in Settings.");
     println!();
@@ -3714,6 +3811,12 @@ mod init_network_tests {
         (dir, config)
     }
 
+    /// `init --chain esplora --accept-third-party-tip` on `network`.
+    fn explicit_esplora(network: &str) -> (tempfile::TempDir, NodeConfig) {
+        let (dir, config) = on(NodeTier::Full, network);
+        (dir, config.with_public_esplora_tip(network).unwrap())
+    }
+
     fn urls(config: &NodeConfig) -> (String, Option<String>, String, Option<String>) {
         let LightningConfig::Ldk {
             esplora_url,
@@ -3759,8 +3862,42 @@ mod init_network_tests {
     }
 
     #[test]
-    fn each_network_writes_matching_lightning_and_chain_urls() {
-        let (_d, signet) = on(NodeTier::Full, "signet");
+    fn each_network_writes_its_owned_core_and_no_explorer_url() {
+        for (network, port, cookie_tail) in [
+            ("signet", 38332, ".bitcoin/signet/.cookie"),
+            ("regtest", 18443, ".bitcoin/regtest/.cookie"),
+            ("bitcoin", 8332, ".bitcoin/.cookie"),
+        ] {
+            let (_d, config) = on(NodeTier::Full, network);
+            assert_eq!(config.lightning.bitcoin_network().as_deref(), Some(network));
+            let ChainConfig::Bitcoind(rpc) = &config.chain else {
+                panic!("fresh Full writes owned Core on {network}: {:?}", config.chain);
+            };
+            assert_eq!(rpc.rpc_host, "127.0.0.1");
+            assert_eq!(rpc.rpc_port, port, "{network}");
+            let cookie = rpc.cookie_file.as_ref().unwrap();
+            assert!(cookie.ends_with(cookie_tail), "{network}: {cookie:?}");
+            let LightningConfig::Ldk {
+                esplora_url,
+                esplora_url_fallback,
+                ..
+            } = &config.lightning
+            else {
+                panic!("full tier writes an LDK backend");
+            };
+            assert_eq!(esplora_url, "", "{network}: LDK reads the owned source");
+            assert_eq!(esplora_url_fallback, &None, "{network}");
+            let text = toml::to_string(&config).unwrap();
+            assert!(!text.contains("mempool.space"), "{network}: {text}");
+            assert!(!text.contains("blockstream.info"), "{network}: {text}");
+            assert!(!text.contains("localhost:3002"), "{network}: {text}");
+            config.refuse_known_chain_url_on_another_network().unwrap();
+        }
+    }
+
+    #[test]
+    fn explicit_esplora_writes_matching_lightning_and_chain_urls() {
+        let (_d, signet) = explicit_esplora("signet");
         assert_eq!(signet.lightning.bitcoin_network().as_deref(), Some("signet"));
         assert_eq!(
             urls(&signet),
@@ -3771,7 +3908,7 @@ mod init_network_tests {
                 Some("https://blockstream.info/signet".into()),
             )
         );
-        let (_d, regtest) = on(NodeTier::Full, "regtest");
+        let (_d, regtest) = explicit_esplora("regtest");
         assert_eq!(regtest.lightning.bitcoin_network().as_deref(), Some("regtest"));
         assert_eq!(
             urls(&regtest),
@@ -3782,19 +3919,19 @@ mod init_network_tests {
                 None,
             )
         );
-        // Mainnet keeps exactly the provider pair a plain default writes.
-        let (_d, bitcoin) = on(NodeTier::Full, "bitcoin");
-        let (_d2, plain) = {
-            let dir = tempfile::tempdir().unwrap();
-            let c = NodeConfig::default_for_tier(
-                NodeTier::Full,
-                dir.path().join("mnemonic.txt"),
-                dir.path(),
-            );
-            (dir, c)
-        };
+        // Mainnet keeps exactly the explicit Esplora pair of `ChainConfig::default`.
+        let (_d, bitcoin) = explicit_esplora("bitcoin");
         assert_eq!(bitcoin.lightning.bitcoin_network().as_deref(), Some("bitcoin"));
-        assert_eq!(urls(&bitcoin), urls(&plain));
+        let ChainConfig::Esplora {
+            api_url,
+            esplora_url_fallback,
+            ..
+        } = ChainConfig::default()
+        else {
+            unreachable!()
+        };
+        assert_eq!(urls(&bitcoin).2, api_url);
+        assert_eq!(urls(&bitcoin).3, esplora_url_fallback);
         // Every fresh config passes the offline network check.
         for config in [&signet, &regtest, &bitcoin] {
             config.refuse_known_chain_url_on_another_network().unwrap();
@@ -3879,7 +4016,7 @@ mod init_network_tests {
     #[test]
     fn a_lightning_and_chain_network_mismatch_is_refused() {
         // Signet [lightning] with a mainnet [chain] left over from an old config.
-        let (_d, mut config) = on(NodeTier::Full, "signet");
+        let (_d, mut config) = explicit_esplora("signet");
         if let ChainConfig::Esplora { api_url, .. } = &mut config.chain {
             *api_url = "https://blockstream.info".into();
         }
@@ -3889,7 +4026,7 @@ mod init_network_tests {
         assert!(error.contains("bitcoin (mainnet)"), "{error}");
 
         // A mainnet fallback in [lightning], with or without `/api` and a slash.
-        let (_d, mut config) = on(NodeTier::Full, "signet");
+        let (_d, mut config) = explicit_esplora("signet");
         if let LightningConfig::Ldk {
             esplora_url_fallback,
             ..
@@ -3901,7 +4038,7 @@ mod init_network_tests {
         assert!(error.contains("[lightning] esplora_url_fallback"), "{error}");
 
         // Mainnet [lightning] (opted in) with signet [chain] URLs.
-        let (_d, mut config) = on(NodeTier::Full, "bitcoin");
+        let (_d, mut config) = explicit_esplora("bitcoin");
         config.node.allow_mainnet = true;
         if let ChainConfig::Esplora {
             esplora_url_fallback,
@@ -3914,7 +4051,7 @@ mod init_network_tests {
         assert!(error.starts_with("chain_network_mismatch: "), "{error}");
 
         // Regtest [lightning] with a signet server.
-        let (_d, mut config) = on(NodeTier::Full, "regtest");
+        let (_d, mut config) = explicit_esplora("regtest");
         if let LightningConfig::Ldk { esplora_url, .. } = &mut config.lightning {
             *esplora_url = "https://mempool.space/signet/api".into();
         }
@@ -3924,7 +4061,7 @@ mod init_network_tests {
     #[test]
     fn unknown_or_unused_urls_are_left_to_the_source_check() {
         // A server this check does not know is not refused offline.
-        let (_d, mut config) = on(NodeTier::Full, "signet");
+        let (_d, mut config) = explicit_esplora("signet");
         if let ChainConfig::Esplora { api_url, .. } = &mut config.chain {
             *api_url = "https://esplora.example.invalid".into();
         }
