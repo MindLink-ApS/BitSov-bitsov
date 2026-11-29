@@ -87,21 +87,120 @@ async fn discover(
     NodeId::from_hex(&peer_id)
         .map_err(|e| ApiError::BadRequest(format!("invalid peer_id: {e}")))?;
 
-    let cursor = crate::handlers::list_diagnostics::message_cursor(before, before_id.as_deref())?;
+    let mut cursor = crate::handlers::list_diagnostics::message_cursor(before, before_id.as_deref())?;
     let upper = to_ms.saturating_add(1);
     let upper = if cursor.is_some() { upper } else { before.map_or(upper, |b| b.min(upper)) };
     let my_node_hex = state.identity.node_id().to_hex();
-    let envelopes = state
-        .storage
-        .message_page_with_diagnostics(
-            &konsensus_storage::MessageListQuery::Conversation { me: &my_node_hex, peer: &peer_id, is_room: false },
-            MAX_DISCOVERY_LIMIT, Some(upper), cursor.as_ref(),
-        )
-        .await
-        .map_err(|e| ApiError::Storage(e.to_string()))?;
+    let query = konsensus_storage::MessageListQuery::Conversation { me: &my_node_hex, peer: &peer_id, is_room: false };
+    // Proofs decrypt as readable rows and fill a raw page with no storage
+    // continuation. Keep reading until a full visible discover page, end of
+    // data, or MAX_LIST_SCAN — never return empty/short while chats remain.
+    let budget = konsensus_storage::MAX_LIST_SCAN;
+    let mut scanned = 0u32;
+    let mut in_window = Vec::new();
+    let mut diagnostics = ListDiagnostics::default();
+    let mut last_scanned: Option<konsensus_storage::ListCursor<u64>> = None;
+    let mut more = false;
 
-    let diagnostics = (&envelopes).into();
-    let in_window: Vec<_> = envelopes.items.into_iter().filter(|env| env.timestamp >= from_ms).collect();
+    while in_window.len() < MAX_DISCOVERY_LIMIT as usize && scanned < budget {
+        let remaining_visible = MAX_DISCOVERY_LIMIT.saturating_sub(in_window.len() as u32);
+        let remaining_scan = budget.saturating_sub(scanned);
+        let batch = remaining_visible.min(remaining_scan);
+        if batch == 0 {
+            break;
+        }
+        let page = state
+            .storage
+            .message_page_with_diagnostics(&query, batch, Some(upper), cursor.as_ref())
+            .await
+            .map_err(|e| ApiError::Storage(e.to_string()))?;
+        diagnostics.unreadable_count = diagnostics.unreadable_count.saturating_add(page.unreadable_count);
+        diagnostics.storage_key_mismatch |= page.storage_key_mismatch();
+        let unread = u32::try_from(page.unreadable_count).unwrap_or(u32::MAX);
+        scanned = scanned.saturating_add(unread);
+        if let Some(cont) = page.continuation.clone() {
+            diagnostics.continuation = Some(cont.clone());
+            if let Ok(timestamp) = cont.timestamp.parse::<u64>() {
+                last_scanned = Some(konsensus_storage::ListCursor { timestamp, id: cont.id.clone() });
+            }
+        }
+        let fetched = page.items.len() as u32;
+        let mut passed_window = false;
+        for env in page.items {
+            last_scanned = Some(konsensus_storage::ListCursor { timestamp: env.timestamp, id: env.id.to_hex() });
+            scanned = scanned.saturating_add(1);
+            if env.timestamp < from_ms {
+                passed_window = true;
+                break;
+            }
+            if env.is_admission_proof() {
+                continue;
+            }
+            in_window.push(env);
+            if in_window.len() == MAX_DISCOVERY_LIMIT as usize {
+                break;
+            }
+        }
+        if passed_window {
+            more = false;
+            break;
+        }
+        if in_window.len() == MAX_DISCOVERY_LIMIT as usize {
+            more = true;
+            break;
+        }
+        if let Some(cont) = page.continuation {
+            if scanned >= budget {
+                more = true;
+                break;
+            }
+            let Ok(timestamp) = cont.timestamp.parse::<u64>() else {
+                more = true;
+                break;
+            };
+            let next = konsensus_storage::ListCursor { timestamp, id: cont.id };
+            if cursor.as_ref() == Some(&next) {
+                more = true;
+                break;
+            }
+            cursor = Some(next);
+            continue;
+        }
+        if fetched < batch {
+            more = false;
+            break;
+        }
+        let Some(at) = last_scanned.clone() else {
+            break;
+        };
+        cursor = Some(at);
+    }
+
+    if let Some(at) = &last_scanned {
+        if diagnostics.unreadable_count > 0 || scanned >= budget {
+            diagnostics.continuation = Some(konsensus_storage::ListCursor {
+                timestamp: at.timestamp.to_string(),
+                id: at.id.clone(),
+            });
+        }
+    }
+    if in_window.len() == MAX_DISCOVERY_LIMIT as usize {
+        if let Some(last) = in_window.last() {
+            diagnostics.next_before = Some(konsensus_storage::ListCursor {
+                timestamp: last.timestamp.to_string(),
+                id: last.id.to_hex(),
+            });
+        }
+    } else if more || scanned >= budget {
+        if let Some(at) = last_scanned {
+            diagnostics.next_before = Some(konsensus_storage::ListCursor {
+                timestamp: at.timestamp.to_string(),
+                id: at.id,
+            });
+        }
+    } else {
+        diagnostics.next_before = None;
+    }
 
     let mut entries = Vec::with_capacity(in_window.len());
     let mut estimated_total: u64 = 0;
@@ -153,6 +252,11 @@ async fn fulfill(
 
     for id in &ids {
         let envelope = match state.storage.get_message(id).await {
+            Ok(Some(env)) if env.is_admission_proof() => {
+                tracing::debug!(msg_id = %id.to_hex(), "resync: skipping admission proof");
+                failed += 1;
+                continue;
+            }
             Ok(Some(env)) => env,
             Ok(None) => { tracing::warn!(msg_id = %id.to_hex(), "resync: message not found"); failed += 1; continue; }
             Err(e)    => { tracing::warn!(msg_id = %id.to_hex(), error = %e, "resync: storage error"); failed += 1; continue; }

@@ -6144,9 +6144,9 @@ async fn corrupted_file_is_failed_to_the_app_and_the_sender() {
 }
 
 /// The admission-proof carve-out is the compose handler's exact shape: a
-/// `KIND_CHAT` carrying the marker is acknowledged as received; the marker
-/// under any other kind is an ordinary paid envelope and is refused like one,
-/// never acknowledged, never published.
+/// `KIND_CHAT` carrying the marker is acknowledged as received and not
+/// published as chat; the marker under any other kind is an ordinary paid
+/// envelope and is refused like one, never acknowledged, never published.
 #[tokio::test]
 async fn admission_proof_is_acknowledged_but_the_marker_under_another_kind_is_refused() {
     use konsensus_message::ControlEvent;
@@ -6166,14 +6166,9 @@ async fn admission_proof_is_acknowledged_but_the_marker_under_another_kind_is_re
         }
     ));
     assert_eq!(net.receipt_state(&proof).await, Some(1));
-    let published = tokio::time::timeout(std::time::Duration::from_secs(5), net.ws_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(published.envelope.id, proof.id);
     assert!(
-        published.plaintext.is_none(),
-        "a proof carries nothing to read"
+        net.ws_rx.try_recv().is_err(),
+        "a proof is not published as a chat message"
     );
 
     let file = net

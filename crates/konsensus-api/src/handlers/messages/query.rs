@@ -1,6 +1,6 @@
 //! Message query and management endpoints — list, get, get plaintext, and delete.
 
-use konsensus_storage::MessageListQuery;
+use konsensus_storage::{ListCursor, MessageListQuery, Storage};
 use crate::handlers::list_diagnostics::message_cursor;
 use std::sync::Arc;
 
@@ -196,6 +196,9 @@ pub(super) async fn get_message(
         .unwrap_or(None);
 
     let cipher = state.plaintext_cipher.as_deref();
+    if envelope.is_admission_proof() {
+        return Err(ApiError::NotFound(format!("message {id_hex} not found")));
+    }
     if !device_fetched(&auth, &state, &envelope).await? {
         return Err(ApiError::Conflict("call invite is no longer deliverable".into()));
     }
@@ -253,10 +256,134 @@ pub(super) async fn get_message_plaintext(
     // (e.g. expired not reachable) must not leak out through this path.
     let envelope = state.storage.get_message(&id).await.map_err(|e| ApiError::Storage(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound(format!("message {id_hex} not found")))?;
+    if envelope.is_admission_proof() {
+        return Err(ApiError::NotFound(format!("message {id_hex} not found")));
+    }
     if !device_fetched(&auth, &state, &envelope).await? {
         return Err(ApiError::Conflict("call invite is no longer deliverable".into()));
     }
     Ok(Json(content))
+}
+
+/// Fill a chat page of `limit` visible rows, skipping first-contact admission
+/// proofs that remain in storage for settlement. Proofs must not consume the
+/// visible-page budget: keep reading until `limit` visible rows, storage is
+/// exhausted, or a hard scan cap is reached (then a continuation cursor).
+///
+/// Storage sets a continuation whenever it hits an unreadable row. That is a
+/// resume point for *this* scan, not a reason to return a short or empty page
+/// while budget remains: keep reading from that cursor until the visible page
+/// is full, data ends, or the cap is reached. Never return an empty page while
+/// a continuation exists and budget remains.
+async fn visible_message_page(
+    storage: &dyn Storage,
+    query: &MessageListQuery<'_>,
+    limit: u32,
+    mut before: Option<u64>,
+    mut cursor: Option<ListCursor<u64>>,
+) -> Result<(ListDiagnostics, Vec<konsensus_core::UkmEnvelope>), ApiError> {
+    let budget = konsensus_storage::MAX_LIST_SCAN;
+    let mut scanned = 0u32;
+    let mut visible = Vec::new();
+    let mut diagnostics = ListDiagnostics::default();
+    let mut last_scanned: Option<ListCursor<u64>> = None;
+    let mut more = false;
+
+    while visible.len() < limit as usize && scanned < budget {
+        let remaining_visible = limit.saturating_sub(visible.len() as u32);
+        let remaining_scan = budget.saturating_sub(scanned);
+        // Fetch remaining visible slots, not a `limit * 10` window of proofs.
+        // Proofs decrypt as readable rows, so they fill this batch and are
+        // skipped below; the loop continues until the visible page is full.
+        let batch = remaining_visible.min(remaining_scan);
+        if batch == 0 {
+            break;
+        }
+        let page = storage
+            .message_page_with_diagnostics(query, batch, if cursor.is_some() { None } else { before }, cursor.as_ref())
+            .await
+            .map_err(|e| ApiError::Storage(e.to_string()))?;
+        diagnostics.unreadable_count = diagnostics.unreadable_count.saturating_add(page.unreadable_count);
+        diagnostics.storage_key_mismatch |= page.storage_key_mismatch();
+        let unread = u32::try_from(page.unreadable_count).unwrap_or(u32::MAX);
+        scanned = scanned.saturating_add(unread);
+        if let Some(cont) = page.continuation.clone() {
+            diagnostics.continuation = Some(cont.clone());
+            if let Ok(timestamp) = cont.timestamp.parse::<u64>() {
+                last_scanned = Some(ListCursor { timestamp, id: cont.id.clone() });
+            }
+        }
+        let fetched = page.items.len() as u32;
+        for env in page.items {
+            last_scanned = Some(ListCursor { timestamp: env.timestamp, id: env.id.to_hex() });
+            scanned = scanned.saturating_add(1);
+            if env.is_admission_proof() {
+                continue;
+            }
+            visible.push(env);
+            if visible.len() == limit as usize {
+                break;
+            }
+        }
+        if visible.len() == limit as usize {
+            more = true;
+            break;
+        }
+        if let Some(cont) = page.continuation {
+            if scanned >= budget {
+                more = true;
+                break;
+            }
+            let Ok(timestamp) = cont.timestamp.parse::<u64>() else {
+                more = true;
+                break;
+            };
+            let next = ListCursor { timestamp, id: cont.id };
+            if cursor.as_ref() == Some(&next) {
+                more = true;
+                break;
+            }
+            cursor = Some(next);
+            before = None;
+            continue;
+        }
+        if fetched < batch {
+            more = false;
+            break;
+        }
+        let Some(at) = last_scanned.clone() else {
+            break;
+        };
+        cursor = Some(at);
+        before = None;
+    }
+
+    if let Some(at) = &last_scanned {
+        if diagnostics.unreadable_count > 0 || scanned >= budget {
+            diagnostics.continuation = Some(ListCursor {
+                timestamp: at.timestamp.to_string(),
+                id: at.id.clone(),
+            });
+        }
+    }
+    if visible.len() == limit as usize {
+        if let Some(last) = visible.last() {
+            diagnostics.next_before = Some(ListCursor {
+                timestamp: last.timestamp.to_string(),
+                id: last.id.to_hex(),
+            });
+        }
+    } else if more || scanned >= budget {
+        if let Some(at) = last_scanned {
+            diagnostics.next_before = Some(ListCursor {
+                timestamp: at.timestamp.to_string(),
+                id: at.id,
+            });
+        }
+    } else {
+        diagnostics.next_before = None;
+    }
+    Ok((diagnostics, visible))
 }
 
 /// `GET /api/v1/messages` — list messages for this node.
@@ -293,7 +420,8 @@ pub(super) async fn list_messages(
         return Ok((store_read, diagnostics, Json(messages)));
     }
 
-    let messages = if let Some(ref peer_id) = params.peer {
+    let recipient;
+    let query = if let Some(ref peer_id) = params.peer {
         // Validate peer_id format: either a hex node ID or a UUID room ID.
         let is_room = if peer_id.contains('-') {
             // Validate as UUID
@@ -309,27 +437,22 @@ pub(super) async fn list_messages(
             }
             false
         };
-        state
-            .storage
-            .message_page_with_diagnostics(
-                &MessageListQuery::Conversation { me: &my_node_hex, peer: peer_id, is_room },
-                limit, before, cursor.as_ref(),
-            )
-            .await
-            .map_err(|e| ApiError::Storage(e.to_string()))?
+        MessageListQuery::Conversation { me: &my_node_hex, peer: peer_id, is_room }
     } else {
-        let recipient = Recipient::Node(*state.identity.node_id());
-        state
-            .storage
-            .message_page_with_diagnostics(&MessageListQuery::Recipient(&recipient), limit, before, cursor.as_ref())
-            .await
-            .map_err(|e| ApiError::Storage(e.to_string()))?
+        recipient = Recipient::Node(*state.identity.node_id());
+        MessageListQuery::Recipient(&recipient)
     };
-
-    let diagnostics = (&messages).into();
+    let (diagnostics, visible) = visible_message_page(
+        state.storage.as_ref(),
+        &query,
+        limit,
+        before,
+        cursor,
+    )
+    .await?;
     let cipher = state.plaintext_cipher.as_deref();
-    let mut responses = Vec::with_capacity(messages.items.len());
-    for env in &messages.items {
+    let mut responses = Vec::with_capacity(visible.len());
+    for env in &visible {
         let mut resp = MessageResponse::from_envelope(env);
         if cipher.is_some() {
             let cached = state
@@ -348,7 +471,7 @@ pub(super) async fn list_messages(
     // hand the device a call it cannot answer. It stays awaiting, so the next
     // listing retries it; other items are unaffected.
     let mut undelivered = std::collections::HashSet::new();
-    for env in &messages.items {
+    for env in &visible {
         match device_fetched(&auth, &state, env).await {
             Ok(true) => {}
             Ok(false) => { undelivered.insert(env.id); }
@@ -358,7 +481,7 @@ pub(super) async fn list_messages(
             }
         }
     }
-    let responses = messages.items.iter().zip(responses)
+    let responses = visible.iter().zip(responses)
         .filter(|(env, _)| !undelivered.contains(&env.id))
         .map(|(_, resp)| resp)
         .collect::<Vec<_>>();
@@ -388,6 +511,9 @@ async fn room_thread(state: &AppState, me: &str, room_id: &str, limit: u32, befo
     // Our room message id -> its entry in `thread`.
     let mut sent: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for env in &messages.items {
+        if env.is_admission_proof() {
+            continue;
+        }
         let cached = state.storage.get_message_plaintext(&env.id).await.unwrap_or(None);
         let mut resp = MessageResponse::from_envelope(env).with_cached_plaintext(cached, Some(cipher));
         if resp.room.as_ref().is_none_or(|room| room.id != room_id) {
@@ -540,6 +666,9 @@ pub(super) async fn search_messages(
     let mut results = Vec::new();
     let mut matched = Vec::new();
     for env in &messages.items {
+        if env.is_admission_proof() {
+            continue;
+        }
         if results.len() >= limit {
             diagnostics.next_before = results.last().map(|last: &SearchResult| konsensus_storage::ListCursor {
                 timestamp: last.timestamp.to_string(), id: last.id.clone(),

@@ -165,6 +165,9 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
             WsEvent::Message(result) => {
                 match result {
                     Ok(ws_msg) => {
+                        if ws_msg.envelope.is_admission_proof() {
+                            continue;
+                        }
                         if !stream_authorized(&state, &claims) { break; }
                         // A waiting invite's ticket holds off its expiry until this
                         // write has finished and, if it completed, left its evidence.

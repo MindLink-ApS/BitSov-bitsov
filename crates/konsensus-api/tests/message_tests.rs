@@ -1,7 +1,7 @@
 mod common;
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use common::test_router as build_router;
 use common::*;
 use konsensus_api::audit::AuditLog;
@@ -1772,6 +1772,687 @@ async fn list_messages_with_peer_filter() {
         !arr.is_empty(),
         "conversation should contain the sent message"
     );
+}
+
+/// Re-admission after a restart stores a fresh first-contact proof: `KIND_CHAT`
+/// whose ciphertext is the admission marker and which is never decrypted.
+/// Those rows must not appear in the owner message list (as empty chats) next
+/// to readable messages from the same peer.
+#[tokio::test]
+async fn list_messages_omits_unread_admission_proofs() {
+    use konsensus_core::kind::KIND_CHAT;
+    use konsensus_core::{PaymentProof, Recipient, UkmEnvelopeBuilder};
+
+    let state = test_state();
+    let auth = auth_header(&state);
+    let me = *state.identity.node_id();
+    let peer = {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[0x11u8; 32]);
+        NodeId::from_verifying_key(&signing.verifying_key())
+    };
+    let marker = b"konsensus:admission:v1";
+
+    let mut proof_ids = Vec::new();
+    for n in 1u8..=8 {
+        let env = UkmEnvelopeBuilder::new(
+            KIND_CHAT,
+            peer,
+            Recipient::Node(me),
+            marker.to_vec(),
+            PaymentProof::new([n; 32], [n; 32], 4_000),
+        )
+        .timestamp(1_000 + u64::from(n))
+        .build();
+        proof_ids.push(env.id.to_hex());
+        state.storage.store_message(&env).await.unwrap();
+    }
+
+    let chat = UkmEnvelopeBuilder::new(
+        KIND_CHAT,
+        peer,
+        Recipient::Node(me),
+        b"ratchet-ciphertext".to_vec(),
+        PaymentProof::new([9; 32], [9; 32], 2_000),
+    )
+    .timestamp(2_000)
+    .build();
+    let chat_id = chat.id.to_hex();
+    state.storage.store_message(&chat).await.unwrap();
+
+    let listed = state
+        .storage
+        .get_messages_for_recipient(&Recipient::Node(me), 100, None)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 9, "proofs stay in storage for settlement");
+
+    async fn get_list(state: &Arc<AppState>, auth: &str, uri: &str) -> serde_json::Value {
+        let resp = build_router(Arc::clone(state))
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 16_384).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    for uri in [
+        "/api/v1/messages".to_string(),
+        format!("/api/v1/messages?peer={}", peer.to_hex()),
+    ] {
+        let json = get_list(&state, &auth, &uri).await;
+        let arr = json.as_array().unwrap();
+        assert_eq!(
+            arr.len(),
+            1,
+            "admission proofs must not be listed as chat: {uri} -> {json}"
+        );
+        assert_eq!(arr[0]["id"], chat_id);
+        assert_eq!(arr[0]["kind"], KIND_CHAT);
+        assert!(arr[0].get("plaintext").is_none() || arr[0]["plaintext"].is_null());
+        let ct = arr[0]["ciphertext"].as_str().unwrap();
+        assert_ne!(ct, hex::encode(marker), "listed row is the readable chat, not a proof");
+    }
+
+    let resp = build_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/messages/{}", proof_ids[0]))
+                .header("authorization", &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "a proof is not a chat message"
+    );
+}
+
+async fn messages_get(state: &Arc<AppState>, auth: &str, uri: &str) -> (StatusCode, HeaderMap, serde_json::Value) {
+    let resp = build_router(Arc::clone(state))
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("authorization", auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = axum::body::to_bytes(resp.into_body(), 16_384).await.unwrap();
+    (status, headers, serde_json::from_slice(&body).unwrap())
+}
+
+fn store_admission_proof(
+    peer: NodeId,
+    me: NodeId,
+    n: u8,
+    timestamp: u64,
+) -> konsensus_core::UkmEnvelope {
+    use konsensus_core::kind::KIND_CHAT;
+    use konsensus_core::{PaymentProof, Recipient, UkmEnvelopeBuilder};
+    UkmEnvelopeBuilder::new(
+        KIND_CHAT,
+        peer,
+        Recipient::Node(me),
+        konsensus_core::ADMISSION_ENVELOPE_MARKER.to_vec(),
+        PaymentProof::new([n; 32], [n; 32], 4_000),
+    )
+    .timestamp(timestamp)
+    .build()
+}
+
+fn store_chat_envelope(
+    peer: NodeId,
+    me: NodeId,
+    n: u8,
+    timestamp: u64,
+    ciphertext: &[u8],
+) -> konsensus_core::UkmEnvelope {
+    use konsensus_core::kind::KIND_CHAT;
+    use konsensus_core::{PaymentProof, Recipient, UkmEnvelopeBuilder};
+    UkmEnvelopeBuilder::new(
+        KIND_CHAT,
+        peer,
+        Recipient::Node(me),
+        ciphertext.to_vec(),
+        PaymentProof::new([n; 32], [n; 32], 2_000),
+    )
+    .timestamp(timestamp)
+    .build()
+}
+
+/// A page of only first-contact proofs is empty chat, not a truncated history.
+#[tokio::test]
+async fn list_messages_proof_only_page_is_empty_on_inbox_and_peer() {
+    use konsensus_storage::{EncryptedStorage, SqliteStorage};
+
+    let store = Arc::new(EncryptedStorage::new(
+        SqliteStorage::in_memory().await.unwrap(),
+        &[7; 32],
+    ));
+    let state = test_state_with_storage(store.clone());
+    let auth = auth_header(&state);
+    let me = *state.identity.node_id();
+    let peer = NodeId::from_bytes([0x11u8; 32]);
+    for n in 1u8..=4 {
+        store
+            .store_message(&store_admission_proof(peer, me, n, 1_000 + u64::from(n)))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .get_messages_for_recipient(&konsensus_core::Recipient::Node(me), 100, None)
+            .await
+            .unwrap()
+            .len(),
+        4,
+        "proofs stay in storage for settlement"
+    );
+
+    for uri in [
+        "/api/v1/messages?limit=1".to_string(),
+        format!("/api/v1/messages?limit=1&peer={}", peer.to_hex()),
+        "/api/v1/messages".to_string(),
+        format!("/api/v1/messages?peer={}", peer.to_hex()),
+    ] {
+        let (status, headers, json) = messages_get(&state, &auth, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(
+            json.as_array().unwrap().len(),
+            0,
+            "proof-only listing is empty chat: {uri} -> {json}"
+        );
+        assert!(
+            !headers.contains_key("x-bitsov-next-before"),
+            "no chats remain, so pagination must end: {uri}"
+        );
+    }
+}
+
+/// Newest row is a proof, older row is chat: `?limit=1` must return the chat,
+/// not `[]`, and a second visible row must still be reachable.
+#[tokio::test]
+async fn list_messages_limit_1_pages_past_newest_proof_on_inbox_and_peer() {
+    use konsensus_storage::{EncryptedStorage, SqliteStorage};
+
+    let store = Arc::new(EncryptedStorage::new(
+        SqliteStorage::in_memory().await.unwrap(),
+        &[7; 32],
+    ));
+    let state = test_state_with_storage(store.clone());
+    let auth = auth_header(&state);
+    let me = *state.identity.node_id();
+    let peer = NodeId::from_bytes([0x22u8; 32]);
+    let older = store_chat_envelope(peer, me, 1, 1_000, b"older-chat");
+    let newer = store_chat_envelope(peer, me, 2, 2_000, b"newer-chat");
+    let proof = store_admission_proof(peer, me, 3, 3_000);
+    store.store_message(&older).await.unwrap();
+    store.store_message(&newer).await.unwrap();
+    store.store_message(&proof).await.unwrap();
+
+    for (label, uri) in [
+        ("inbox", "/api/v1/messages?limit=1".to_string()),
+        ("peer", format!("/api/v1/messages?limit=1&peer={}", peer.to_hex())),
+    ] {
+        let (status, headers, json) = messages_get(&state, &auth, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{label}");
+        let arr = json.as_array().unwrap();
+        assert_eq!(
+            arr.len(),
+            1,
+            "{label}: newest proof must not consume the page: {json}"
+        );
+        assert_eq!(arr[0]["id"], newer.id.to_hex(), "{label}");
+        let before = headers
+            .get("x-bitsov-next-before")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_else(|| arr[0]["timestamp"].as_u64().unwrap().to_string());
+        let before_id = headers
+            .get("x-bitsov-next-before-id")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_else(|| arr[0]["id"].as_str().unwrap().to_string());
+        let resume = if uri.contains('?') {
+            format!("{uri}&before={before}&before_id={before_id}")
+        } else {
+            format!("{uri}?before={before}&before_id={before_id}")
+        };
+        let (status, _, page2) = messages_get(&state, &auth, &resume).await;
+        assert_eq!(status, StatusCode::OK, "{label} resume");
+        let arr2 = page2.as_array().unwrap();
+        assert_eq!(
+            arr2.len(),
+            1,
+            "{label}: pagination must not stop after skipping the proof: {page2}"
+        );
+        assert_eq!(arr2[0]["id"], older.id.to_hex(), "{label} older chat");
+    }
+}
+
+/// More than ten newest proofs, then older chat: `?limit=1` must still return
+/// the chat (inbox and peer). Proofs must not consume the visible-page budget.
+#[tokio::test]
+async fn list_messages_limit_1_pages_past_more_than_ten_newest_proofs_on_inbox_and_peer() {
+    use konsensus_storage::{EncryptedStorage, SqliteStorage};
+
+    let store = Arc::new(EncryptedStorage::new(
+        SqliteStorage::in_memory().await.unwrap(),
+        &[7; 32],
+    ));
+    let state = test_state_with_storage(store.clone());
+    let auth = auth_header(&state);
+    let me = *state.identity.node_id();
+    let peer = NodeId::from_bytes([0x55u8; 32]);
+    let older = store_chat_envelope(peer, me, 1, 1_000, b"older-chat");
+    let newer = store_chat_envelope(peer, me, 2, 2_000, b"newer-chat");
+    store.store_message(&older).await.unwrap();
+    store.store_message(&newer).await.unwrap();
+    const PROOF_COUNT: u8 = 12;
+    for n in 1u8..=PROOF_COUNT {
+        store
+            .store_message(&store_admission_proof(peer, me, n + 10, 3_000 + u64::from(n)))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .get_messages_for_recipient(&konsensus_core::Recipient::Node(me), 100, None)
+            .await
+            .unwrap()
+            .len(),
+        usize::from(PROOF_COUNT) + 2,
+        "proofs stay in storage for settlement"
+    );
+
+    for (label, uri) in [
+        ("inbox", "/api/v1/messages?limit=1".to_string()),
+        ("peer", format!("/api/v1/messages?limit=1&peer={}", peer.to_hex())),
+    ] {
+        let (status, headers, json) = messages_get(&state, &auth, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{label}");
+        let arr = json.as_array().unwrap();
+        assert_eq!(
+            arr.len(),
+            1,
+            "{label}: more than ten newest proofs must not consume the page: {json}"
+        );
+        assert_eq!(arr[0]["id"], newer.id.to_hex(), "{label}");
+        let before = headers
+            .get("x-bitsov-next-before")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_else(|| arr[0]["timestamp"].as_u64().unwrap().to_string());
+        let before_id = headers
+            .get("x-bitsov-next-before-id")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_else(|| arr[0]["id"].as_str().unwrap().to_string());
+        let resume = format!("{uri}&before={before}&before_id={before_id}");
+        let (status, _, page2) = messages_get(&state, &auth, &resume).await;
+        assert_eq!(status, StatusCode::OK, "{label} resume");
+        let arr2 = page2.as_array().unwrap();
+        assert_eq!(
+            arr2.len(),
+            1,
+            "{label}: pagination must still reach the older chat: {page2}"
+        );
+        assert_eq!(arr2[0]["id"], older.id.to_hex(), "{label} older chat");
+    }
+}
+
+/// Newest row is unreadable at rest, then a proof, then older chat: `?limit=1`
+/// must return the chat (inbox and peer). Storage sets a continuation on the
+/// unreadable row; filtering the proof must not stop the scan.
+#[tokio::test]
+async fn list_messages_limit_1_pages_past_unreadable_then_proof_on_inbox_and_peer() {
+    use konsensus_storage::{EncryptedStorage, SqliteStorage};
+
+    let store = Arc::new(EncryptedStorage::new(
+        SqliteStorage::in_memory().await.unwrap(),
+        &[7; 32],
+    ));
+    let state = test_state_with_storage(store.clone());
+    let auth = auth_header(&state);
+    let me = *state.identity.node_id();
+    let peer = NodeId::from_bytes([0x66u8; 32]);
+    let older = store_chat_envelope(peer, me, 1, 1_000, b"older-chat");
+    let newer = store_chat_envelope(peer, me, 2, 2_000, b"newer-chat");
+    let proof = store_admission_proof(peer, me, 3, 3_000);
+    let unreadable = store_chat_envelope(peer, me, 4, 4_000, b"unreadable-at-rest");
+    store.store_message(&older).await.unwrap();
+    store.store_message(&newer).await.unwrap();
+    store.store_message(&proof).await.unwrap();
+    store.inner().store_message(&unreadable).await.unwrap();
+
+    for (label, uri) in [
+        ("inbox", "/api/v1/messages?limit=1".to_string()),
+        ("peer", format!("/api/v1/messages?limit=1&peer={}", peer.to_hex())),
+    ] {
+        let (status, headers, json) = messages_get(&state, &auth, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{label}");
+        let arr = json.as_array().unwrap();
+        assert_eq!(
+            arr.len(),
+            1,
+            "{label}: unreadable then proof must not yield an empty page: {json}"
+        );
+        assert_eq!(arr[0]["id"], newer.id.to_hex(), "{label}");
+        let before = headers
+            .get("x-bitsov-next-before")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_else(|| arr[0]["timestamp"].as_u64().unwrap().to_string());
+        let before_id = headers
+            .get("x-bitsov-next-before-id")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_else(|| arr[0]["id"].as_str().unwrap().to_string());
+        let resume = format!("{uri}&before={before}&before_id={before_id}");
+        let (status, _, page2) = messages_get(&state, &auth, &resume).await;
+        assert_eq!(status, StatusCode::OK, "{label} resume");
+        let arr2 = page2.as_array().unwrap();
+        assert_eq!(
+            arr2.len(),
+            1,
+            "{label}: pagination must still reach the older chat: {page2}"
+        );
+        assert_eq!(arr2[0]["id"], older.id.to_hex(), "{label} older chat");
+    }
+}
+
+/// Mixed unreadable rows and proofs must never return an empty page while a
+/// readable chat remains (inbox and peer), including past storage's per-call
+/// scan budget of ten raw rows.
+#[tokio::test]
+async fn list_messages_mixed_unreadable_and_proofs_never_return_empty_while_chat_remains() {
+    use konsensus_storage::{EncryptedStorage, SqliteStorage};
+
+    let store = Arc::new(EncryptedStorage::new(
+        SqliteStorage::in_memory().await.unwrap(),
+        &[7; 32],
+    ));
+    let state = test_state_with_storage(store.clone());
+    let auth = auth_header(&state);
+    let me = *state.identity.node_id();
+    let peer = NodeId::from_bytes([0x77u8; 32]);
+    let older = store_chat_envelope(peer, me, 1, 1_000, b"older-chat");
+    let newer = store_chat_envelope(peer, me, 2, 2_000, b"newer-chat");
+    store.store_message(&older).await.unwrap();
+    store.store_message(&newer).await.unwrap();
+    // Newest-first: twelve unreadable / proof pairs, then the two chats.
+    for n in 1u8..=12 {
+        let ts = 3_000 + u64::from(n) * 2;
+        store
+            .store_message(&store_admission_proof(peer, me, n + 20, ts))
+            .await
+            .unwrap();
+        store
+            .inner()
+            .store_message(&store_chat_envelope(
+                peer,
+                me,
+                n + 40,
+                ts + 1,
+                b"unreadable-at-rest",
+            ))
+            .await
+            .unwrap();
+    }
+
+    for (label, uri) in [
+        ("inbox", "/api/v1/messages?limit=1".to_string()),
+        ("peer", format!("/api/v1/messages?limit=1&peer={}", peer.to_hex())),
+    ] {
+        let (status, headers, json) = messages_get(&state, &auth, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{label}");
+        let arr = json.as_array().unwrap();
+        assert_eq!(
+            arr.len(),
+            1,
+            "{label}: mixed unreadable+proof rows must not yield an empty page: {json}"
+        );
+        assert_eq!(arr[0]["id"], newer.id.to_hex(), "{label}");
+        let before = headers
+            .get("x-bitsov-next-before")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_else(|| arr[0]["timestamp"].as_u64().unwrap().to_string());
+        let before_id = headers
+            .get("x-bitsov-next-before-id")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_else(|| arr[0]["id"].as_str().unwrap().to_string());
+        let resume = format!("{uri}&before={before}&before_id={before_id}");
+        let (status, _, page2) = messages_get(&state, &auth, &resume).await;
+        assert_eq!(status, StatusCode::OK, "{label} resume");
+        let arr2 = page2.as_array().unwrap();
+        assert_eq!(
+            arr2.len(),
+            1,
+            "{label}: pagination must still reach the older chat: {page2}"
+        );
+        assert_eq!(arr2[0]["id"], older.id.to_hex(), "{label} older chat");
+    }
+}
+
+/// Each reconnect stores another admission proof; chat listing stays the same.
+#[tokio::test]
+async fn list_messages_readmission_proofs_stay_out_of_chat() {
+    let state = test_state();
+    let auth = auth_header(&state);
+    let me = *state.identity.node_id();
+    let peer = NodeId::from_bytes([0x33u8; 32]);
+    let chat = store_chat_envelope(peer, me, 9, 2_000, b"ratchet-ciphertext");
+    let chat_id = chat.id.to_hex();
+    state.storage.store_message(&chat).await.unwrap();
+
+    for round in 1u8..=3 {
+        for n in 0u8..2 {
+            let ts = 3_000 + u64::from(round) * 10 + u64::from(n);
+            state
+                .storage
+                .store_message(&store_admission_proof(peer, me, round * 10 + n, ts))
+                .await
+                .unwrap();
+        }
+        for uri in [
+            "/api/v1/messages".to_string(),
+            format!("/api/v1/messages?peer={}", peer.to_hex()),
+        ] {
+            let (status, _, json) = messages_get(&state, &auth, &uri).await;
+            assert_eq!(status, StatusCode::OK, "round {round} {uri}");
+            let arr = json.as_array().unwrap();
+            assert_eq!(
+                arr.len(),
+                1,
+                "reconnect proofs must not appear as chat (round {round}): {uri} -> {json}"
+            );
+            assert_eq!(arr[0]["id"], chat_id);
+        }
+    }
+    assert_eq!(
+        state
+            .storage
+            .get_messages_for_recipient(&konsensus_core::Recipient::Node(me), 100, None)
+            .await
+            .unwrap()
+            .len(),
+        7,
+        "six proofs plus the chat remain stored"
+    );
+}
+
+/// Search skips admission proofs; the live socket does not forward them.
+#[tokio::test]
+async fn search_and_socket_omit_admission_proofs() {
+    use konsensus_storage::{EncryptedStorage, SqliteStorage};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let store = Arc::new(EncryptedStorage::new(
+        SqliteStorage::in_memory().await.unwrap(),
+        &[7; 32],
+    ));
+    let state = test_state_with_storage_and_cipher(store.clone());
+    let auth = auth_header(&state);
+    let me = *state.identity.node_id();
+    let peer = NodeId::from_bytes([0x44u8; 32]);
+    let chat = store_chat_envelope(peer, me, 1, 1_000, b"search-cipher");
+    store.store_message(&chat).await.unwrap();
+    store
+        .store_message_plaintext(
+            &chat.id,
+            &test_plaintext_cipher()
+                .encrypt(&chat.id.to_hex(), b"visible quarterly notes")
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let proof = store_admission_proof(peer, me, 2, 2_000);
+    store.store_message(&proof).await.unwrap();
+    store
+        .store_message_plaintext(
+            &proof.id,
+            &test_plaintext_cipher()
+                .encrypt(&proof.id.to_hex(), b"quarterly")
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    for uri in [
+        "/api/v1/messages/search?q=quarterly".to_string(),
+        format!(
+            "/api/v1/messages/search?q=quarterly&peer={}",
+            peer.to_hex()
+        ),
+    ] {
+        let (status, _, json) = messages_get(&state, &auth, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        let arr = json.as_array().unwrap();
+        assert_eq!(arr.len(), 1, "search must not hit an admission proof: {uri} -> {json}");
+        assert_eq!(arr[0]["id"], chat.id.to_hex());
+    }
+
+    use konsensus_api::{
+        auth::{create_paired_token, Scope},
+        pairing::{self, PairingService},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let service = Arc::new(
+        PairingService::open(
+            dir.path(),
+            pairing::identity_fingerprint(&state.identity.node_id().to_hex()),
+            false,
+        )
+        .unwrap()
+        .without_stdout_code(),
+    );
+    service.open_pairing_window(std::time::Duration::from_secs(60));
+    let key = ed25519_dalek::SigningKey::from_bytes(&[77; 32]);
+    let client = service
+        .create_verified_remote_pairing(
+            "app",
+            &hex::encode(key.verifying_key().to_bytes()),
+            &[77; 32],
+        )
+        .unwrap();
+    let token = create_paired_token(
+        &state.identity.node_id().to_hex(),
+        &state.jwt_secret,
+        vec![Scope::Read, Scope::Receive],
+        &client.client_id,
+        client.epoch,
+        &service.bound_fingerprint(),
+    )
+    .unwrap();
+    let state = Arc::new(AppState {
+        pairing: Some(service),
+        ..(*state).clone()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = konsensus_api::build_router_for_addr(Arc::clone(&state), addr);
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /api/v1/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: bitsov.v1, bitsov.jwt.{token}\r\n\r\n",
+                addr.port()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !response.ends_with(b"\r\n\r\n") {
+            response.push(stream.read_u8().await.unwrap());
+            assert!(response.len() < 8192);
+        }
+    })
+    .await
+    .unwrap();
+    let status: u16 = std::str::from_utf8(&response)
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(status, 101);
+    while state.ws_broadcast.receiver_count() == 0 {
+        tokio::task::yield_now().await;
+    }
+    state
+        .ws_broadcast
+        .send(Arc::new(konsensus_api::state::WsMessage {
+            envelope: proof,
+            plaintext: Some("quarterly".into()),
+        }))
+        .unwrap();
+    state
+        .ws_broadcast
+        .send(Arc::new(konsensus_api::state::WsMessage {
+            envelope: chat.clone(),
+            plaintext: Some("visible quarterly notes".into()),
+        }))
+        .unwrap();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        assert_eq!(stream.read_u8().await.unwrap(), 0x81);
+        let size = stream.read_u8().await.unwrap();
+        assert!(size <= 126, "unmasked, bounded fixture frame");
+        let size = if size == 126 {
+            stream.read_u16().await.unwrap() as usize
+        } else {
+            size as usize
+        };
+        let mut bytes = vec![0; size];
+        stream.read_exact(&mut bytes).await.unwrap();
+        String::from_utf8(bytes).unwrap()
+    })
+    .await
+    .unwrap();
+    let received: serde_json::Value = serde_json::from_str(&frame).unwrap();
+    assert_eq!(
+        received["id"],
+        chat.id.to_hex(),
+        "socket must skip the admission proof: {received}"
+    );
+    server.abort();
 }
 
 #[tokio::test]

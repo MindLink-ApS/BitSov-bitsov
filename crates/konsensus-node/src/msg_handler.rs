@@ -212,21 +212,10 @@ async fn offer_prekey_after_promotion(
     }
 }
 
-/// The fixed, non-empty payload of a first-contact admission proof (see the
-/// compose handler): a paid envelope that carries no readable content and is
-/// sent before, or outside, any E2EE session. It is acknowledged as received,
-/// never read.
-const ADMISSION_ENVELOPE_MARKER: &[u8] = b"konsensus:admission:v1";
-
-/// Whether `envelope` is a first-contact admission proof: the shape the
-/// compose handler builds and the outbox and pending flusher recognise, a
-/// `KIND_CHAT` whose ciphertext is exactly the marker. The gate has already
-/// bound its recipient, settlement and signature. Any other kind carrying the
-/// marker is an ordinary paid envelope and must decrypt like one.
-fn is_admission_proof(envelope: &konsensus_core::UkmEnvelope) -> bool {
-    envelope.kind == konsensus_core::kind::KIND_CHAT
-        && envelope.ciphertext == ADMISSION_ENVELOPE_MARKER
-}
+/// Compose-handler sentinel, kept so receive tests can build the exact proof
+/// shape. Recognition is [`konsensus_core::UkmEnvelope::is_admission_proof`].
+#[cfg(test)]
+const ADMISSION_ENVELOPE_MARKER: &[u8] = konsensus_core::ADMISSION_ENVELOPE_MARKER;
 
 /// Why a paid envelope that passed the gate and was stored is refused instead
 /// of acknowledged as delivered: this node could not produce its plaintext and
@@ -549,7 +538,7 @@ pub(crate) async fn run(deps: MsgHandlerDeps) {
                         // admitted even if an earlier ratchet frame makes it readable.
                         let handover_reason = "session_handover: session recovery is pending; retry the existing operation";
                         let mut known_acceptance = None;
-                        let preview_plaintext = if gate_result.is_ok() && !is_relay_control && !is_admission_proof(&envelope) {
+                        let preview_plaintext = if gate_result.is_ok() && !is_relay_control && !envelope.is_admission_proof() {
                             match storage_for_recv.is_envelope_deferred(&envelope).await {
                                 Ok(false) => {},
                                 deferred => {
@@ -1261,14 +1250,17 @@ pub(crate) async fn run(deps: MsgHandlerDeps) {
                         // replays the same boundary from storage.
                         let paid_until_ms = if committed_block { committed_until } else { None };
                         let wait_for_device = envelope.kind == konsensus_core::kind::KIND_CALL_INVITE;
-                        // Broadcast to WebSocket clients (with plaintext if decrypted)
-                        if let Err(e) = ws_tx_for_recv.send(Arc::new(
-                            WsMessage {
-                                envelope,
-                                plaintext,
-                            },
-                        )) {
-                            debug!(error = %e, "no WebSocket clients connected for incoming message broadcast");
+                        // A first-contact admission proof is not a chat message: ack it,
+                        // keep the receipt, and do not publish an empty row to clients.
+                        if !envelope.is_admission_proof() {
+                            if let Err(e) = ws_tx_for_recv.send(Arc::new(
+                                WsMessage {
+                                    envelope,
+                                    plaintext,
+                                },
+                            )) {
+                                debug!(error = %e, "no WebSocket clients connected for incoming message broadcast");
+                            }
                         }
 
                         // The call cleanup writer sends the invite outcome after
@@ -1373,7 +1365,7 @@ async fn decrypt_and_process(
 ) -> Result<Option<String>, InboundRefusal> {
     // A first-contact admission proof carries nothing to read; it is
     // acknowledged as received whether or not a session exists yet.
-    if is_admission_proof(envelope) {
+    if envelope.is_admission_proof() {
         debug!(sender = %sender, "admission proof envelope; nothing to decrypt");
         return Ok(None);
     }

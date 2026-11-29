@@ -4,7 +4,7 @@ mod common;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use konsensus_api::state::AppState;
-use konsensus_core::{kind::KIND_CHAT, NodeId, PaymentProof, Recipient, UkmEnvelopeBuilder};
+use konsensus_core::{kind::KIND_CHAT, NodeId, PaymentProof, Recipient, UkmEnvelopeBuilder, ADMISSION_ENVELOPE_MARKER};
 use konsensus_storage::{EncryptedStorage, FileRecord, Peer, Room, SqliteStorage, Storage};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -313,15 +313,9 @@ async fn unreadable_blocks_refill_and_bounded_scans_can_continue() {
     assert_eq!(body[1]["timestamp"], 1);
     assert_eq!(headers["X-BitSov-Unreadable-Count"], "11");
     let (_, headers, body) = call(&state, "/api/v1/messages?limit=1&before=13", None, true).await;
-    assert_eq!(body, json!([]));
-    assert_eq!(headers["X-BitSov-Unreadable-Count"], "10");
-    assert_eq!(headers["X-BitSov-Oldest-Scanned-Timestamp"], "3");
-    let uri = format!("/api/v1/messages?limit=1&before={}&before_id={}",
-        headers["X-BitSov-Oldest-Scanned-Timestamp"].to_str().unwrap(),
-        headers["X-BitSov-Oldest-Scanned-Id"].to_str().unwrap());
-    let (_, headers, body) = call(&state, &uri, None, true).await;
+    assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
     assert_eq!(body[0]["timestamp"], 1);
-    assert_eq!(headers["X-BitSov-Oldest-Scanned-Timestamp"], "1");
+    assert_eq!(headers["X-BitSov-Unreadable-Count"], "11");
 }
 
 #[tokio::test]
@@ -369,6 +363,52 @@ async fn resync_scan_bound_exposes_a_cursor_that_reaches_older_history() {
     assert_eq!(body["messages"][0]["timestamp"], 1);
     assert_eq!(headers["X-BitSov-Unreadable-Count"], "1");
     assert_eq!(headers["X-BitSov-Oldest-Scanned-Timestamp"], "1");
+}
+
+/// A full raw discover page of readable admission proofs has no storage
+/// continuation (`items.len() == limit`, `unreadable_count == 0`). Filtering
+/// those proofs must not stop history restore: keep reading until the older
+/// chats are found, and advertise a cursor when more visible rows remain.
+#[tokio::test]
+async fn resync_discover_pages_past_a_full_proof_filled_raw_page() {
+    let store = Arc::new(EncryptedStorage::new(SqliteStorage::in_memory().await.unwrap(), &[7; 32]));
+    let state = common::test_state_with_storage(store.clone());
+    let sender = NodeId::from_bytes([3; 32]);
+    let owner = *state.identity.node_id();
+    let mut chats = Vec::new();
+    for n in 1u64..=1001 {
+        let env = UkmEnvelopeBuilder::new(
+            KIND_CHAT, sender, Recipient::Node(owner),
+            n.to_le_bytes().to_vec(), PaymentProof::new([1; 32], [2; 32], 10),
+        ).timestamp(n).build();
+        store.store_message(&env).await.unwrap();
+        chats.push(env);
+    }
+    for n in 0u64..1000 {
+        let env = UkmEnvelopeBuilder::new(
+            KIND_CHAT, sender, Recipient::Node(owner),
+            ADMISSION_ENVELOPE_MARKER.to_vec(),
+            PaymentProof::new([3; 32], [4; 32], 10),
+        ).timestamp(2_001 + n).build();
+        store.store_message(&env).await.unwrap();
+    }
+    let request = json!({"phase":"discover", "peer_id":sender.to_hex(), "from_ms":0, "to_ms":4000});
+    let (status, headers, body) = call(&state, "/api/v1/messages/resync", Some(request.clone()), true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_count"], 1000, "proofs must not consume the discover page: {body}");
+    let ids: Vec<_> = body["messages"].as_array().unwrap()
+        .iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect();
+    assert!(ids.contains(&chats[1000].id.to_hex()), "chat behind the proof page must be discovered");
+    assert!(!ids.contains(&chats[0].id.to_hex()), "oldest chat remains for the continuation page");
+    assert_eq!(headers["X-BitSov-Next-Before"], "2");
+    let mut resume = request;
+    resume["before"] = json!(headers["X-BitSov-Next-Before"].to_str().unwrap().parse::<u64>().unwrap());
+    resume["before_id"] = json!(headers["X-BitSov-Next-Before-Id"].to_str().unwrap());
+    let (status, _, body) = call(&state, "/api/v1/messages/resync", Some(resume), true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total_count"], 1);
+    assert_eq!(body["messages"][0]["id"], chats[0].id.to_hex());
+    assert_eq!(body["messages"][0]["timestamp"], 1);
 }
 
 #[tokio::test]
@@ -587,26 +627,34 @@ async fn exhausted_unreadable_message_pages_keep_a_cursor_until_true_end() {
         for uri in [
             "/api/v1/messages?limit=1000".to_string(),
             format!("/api/v1/messages?limit=1000&peer={sender}"),
-            "/api/v1/messages/search?q=match&limit=1000".to_string(),
         ] {
             let (status, headers, body) = call(&state, &uri, None, true).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(body, json!([]));
-            assert_eq!(headers["X-BitSov-Unreadable-Count"], count.to_string());
-            assert_eq!(headers["X-BitSov-Next-Before"], "1");
-            assert_eq!(headers["X-BitSov-Next-Before-Id"], oldest_id);
-            let resume = format!(
-                "{uri}&before={}&before_id={}",
-                headers["X-BitSov-Next-Before"].to_str().unwrap(),
-                headers["X-BitSov-Next-Before-Id"].to_str().unwrap()
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(body, json!([]), "{uri}");
+            assert_eq!(headers["X-BitSov-Unreadable-Count"], count.to_string(), "{uri}");
+            assert!(
+                !headers.contains_key("X-BitSov-Next-Before"),
+                "inbox/peer consume unreadable rows internally to true end: {uri}"
             );
-            let (status, headers, body) = call(&state, &resume, None, true).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(body, json!([]));
-            assert_no_diagnostics(&headers);
-            assert!(!headers.contains_key("X-BitSov-Next-Before"));
-            assert!(!headers.contains_key("X-BitSov-Oldest-Scanned-Timestamp"));
         }
+        let uri = "/api/v1/messages/search?q=match&limit=1000";
+        let (status, headers, body) = call(&state, uri, None, true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!([]));
+        assert_eq!(headers["X-BitSov-Unreadable-Count"], count.to_string());
+        assert_eq!(headers["X-BitSov-Next-Before"], "1");
+        assert_eq!(headers["X-BitSov-Next-Before-Id"], oldest_id);
+        let resume = format!(
+            "{uri}&before={}&before_id={}",
+            headers["X-BitSov-Next-Before"].to_str().unwrap(),
+            headers["X-BitSov-Next-Before-Id"].to_str().unwrap()
+        );
+        let (status, headers, body) = call(&state, &resume, None, true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!([]));
+        assert_no_diagnostics(&headers);
+        assert!(!headers.contains_key("X-BitSov-Next-Before"));
+        assert!(!headers.contains_key("X-BitSov-Oldest-Scanned-Timestamp"));
     }
 }
 
@@ -617,7 +665,6 @@ async fn mixed_message_page_cursor_includes_unreadable_tail() {
         &[7; 32],
     ));
     let state = common::test_state_with_storage(store.clone());
-    let mut oldest_id = String::new();
     for n in 1u64..=3 {
         let env = UkmEnvelopeBuilder::new(
             KIND_CHAT,
@@ -628,9 +675,6 @@ async fn mixed_message_page_cursor_includes_unreadable_tail() {
         )
         .timestamp(n)
         .build();
-        if n == 1 {
-            oldest_id = env.id.to_hex();
-        }
         if n == 2 {
             store.store_message(&env).await.unwrap();
         } else {
@@ -642,8 +686,10 @@ async fn mixed_message_page_cursor_includes_unreadable_tail() {
     assert_eq!(body.as_array().unwrap().len(), 1);
     assert_eq!(body[0]["timestamp"], 2);
     assert_eq!(headers["X-BitSov-Unreadable-Count"], "2");
-    assert_eq!(headers["X-BitSov-Next-Before"], "1");
-    assert_eq!(headers["X-BitSov-Next-Before-Id"], oldest_id);
+    assert!(
+        !headers.contains_key("X-BitSov-Next-Before"),
+        "unreadable tail is consumed internally; nothing remains to page: {headers:?}"
+    );
 }
 
 #[tokio::test]

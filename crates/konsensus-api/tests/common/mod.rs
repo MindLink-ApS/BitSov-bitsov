@@ -26,7 +26,7 @@ use konsensus_message::PeerRegistry;
 use konsensus_storage::error::StorageError;
 use konsensus_storage::models::{OnboardingStateRecord, Peer, Room};
 use konsensus_storage::InviteSchemaCapabilities;
-use konsensus_storage::Storage;
+use konsensus_storage::{ListCursor, MessageListQuery, Storage};
 
 use konsensus_api::audit::AuditLog;
 use konsensus_api::auth;
@@ -561,6 +561,64 @@ impl Storage for MemStorage {
     ) -> Result<Vec<UkmEnvelope>, StorageError> {
         let msgs = self.messages.lock().unwrap();
         Ok(msgs.values().take(limit as usize).cloned().collect())
+    }
+
+    async fn message_page(
+        &self,
+        query: &MessageListQuery<'_>,
+        limit: u32,
+        before: Option<u64>,
+        cursor: Option<&ListCursor<u64>>,
+    ) -> Result<Vec<UkmEnvelope>, StorageError> {
+        let before_ts = before.unwrap_or(u64::MAX);
+        let msgs = self.messages.lock().unwrap();
+        let mut result: Vec<_> = msgs
+            .values()
+            .filter(|env| {
+                if env.timestamp >= before_ts {
+                    return false;
+                }
+                if let Some(at) = cursor {
+                    if (env.timestamp, env.id.to_hex().as_str()) >= (at.timestamp, at.id.as_str()) {
+                        return false;
+                    }
+                }
+                match query {
+                    MessageListQuery::Recipient(recipient) => match recipient {
+                        Recipient::Node(id) => {
+                            matches!(&env.recipient, Recipient::Node(r) if r == id)
+                        }
+                        Recipient::Room(id) => {
+                            matches!(&env.recipient, Recipient::Room(r) if r == id)
+                        }
+                        Recipient::Broadcast => {
+                            matches!(env.recipient, Recipient::Broadcast)
+                        }
+                    },
+                    MessageListQuery::Conversation { peer, is_room: true, .. } => {
+                        matches!(&env.recipient, Recipient::Room(rid) if rid.to_string() == *peer)
+                    }
+                    MessageListQuery::Conversation { me, peer, is_room: false } => {
+                        let sender_hex = env.sender.to_hex();
+                        let recip_hex = match &env.recipient {
+                            Recipient::Node(n) => n.to_hex(),
+                            Recipient::Room(_) | Recipient::Broadcast => return false,
+                        };
+                        (sender_hex == *peer && recip_hex == *me)
+                            || (sender_hex == *me && recip_hex == *peer)
+                    }
+                    MessageListQuery::NodeKind { me, kind } => {
+                        env.kind == *kind
+                            && (env.sender.to_hex() == *me
+                                || matches!(&env.recipient, Recipient::Node(n) if n.to_hex() == *me))
+                    }
+                }
+            })
+            .cloned()
+            .collect();
+        result.sort_by_key(|a| std::cmp::Reverse((a.timestamp, a.id.to_hex())));
+        result.truncate(limit as usize);
+        Ok(result)
     }
 
     async fn get_conversation_messages(

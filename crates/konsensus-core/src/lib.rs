@@ -34,7 +34,7 @@ pub use contracts::{
     HostingContractError, HostingContractState, OperatorHostingContract, OperatorHostingPayment,
     OperatorHostingPaymentDirection,
 };
-pub use envelope::{UkmEnvelope, UkmEnvelopeBuilder};
+pub use envelope::{ADMISSION_ENVELOPE_MARKER, UkmEnvelope, UkmEnvelopeBuilder};
 pub use error::CoreError;
 pub use federation::SignedMessage;
 pub use identity::{IdentityError, NodeIdentity, OwnerApprovalKey};
