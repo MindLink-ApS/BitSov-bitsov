@@ -265,11 +265,11 @@ pub(super) async fn get_message_plaintext(
     Ok(Json(content))
 }
 
-/// Fill a chat page of `limit` rows, skipping first-contact admission proofs
-/// that remain in storage for settlement. A newest proof followed by an older
-/// chat must not return `[]` or drop continuation: keep reading until the page
-/// is full of visible rows, storage is exhausted, or a raw unreadable cursor
-/// must be handed back to the client.
+/// Fill a chat page of `limit` visible rows, skipping first-contact admission
+/// proofs that remain in storage for settlement. Proofs must not consume the
+/// visible-page budget: keep reading until `limit` visible rows, storage is
+/// exhausted, a hard scan cap is reached (then a continuation cursor), or a
+/// raw unreadable cursor must be handed back to the client.
 async fn visible_message_page(
     storage: &dyn Storage,
     query: &MessageListQuery<'_>,
@@ -277,16 +277,19 @@ async fn visible_message_page(
     mut before: Option<u64>,
     mut cursor: Option<ListCursor<u64>>,
 ) -> Result<(ListDiagnostics, Vec<konsensus_core::UkmEnvelope>), ApiError> {
-    let budget = limit.saturating_mul(10).min(konsensus_storage::MAX_LIST_SCAN);
+    let budget = konsensus_storage::MAX_LIST_SCAN;
     let mut scanned = 0u32;
     let mut visible = Vec::new();
     let mut diagnostics = ListDiagnostics::default();
     let mut last_scanned: Option<ListCursor<u64>> = None;
 
     while visible.len() < limit as usize && scanned < budget {
-        let batch = (limit as u32)
-            .saturating_sub(visible.len() as u32)
-            .min(budget.saturating_sub(scanned));
+        let remaining_visible = (limit as u32).saturating_sub(visible.len() as u32);
+        let remaining_scan = budget.saturating_sub(scanned);
+        // Fetch remaining visible slots, not a `limit * 10` window of proofs.
+        // Proofs decrypt as readable rows, so they fill this batch and are
+        // skipped below; the loop continues until the visible page is full.
+        let batch = remaining_visible.min(remaining_scan);
         if batch == 0 {
             break;
         }

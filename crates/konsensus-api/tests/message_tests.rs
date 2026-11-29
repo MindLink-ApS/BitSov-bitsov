@@ -2041,6 +2041,75 @@ async fn list_messages_limit_1_pages_past_newest_proof_on_inbox_and_peer() {
     }
 }
 
+/// More than ten newest proofs, then older chat: `?limit=1` must still return
+/// the chat (inbox and peer). Proofs must not consume the visible-page budget.
+#[tokio::test]
+async fn list_messages_limit_1_pages_past_more_than_ten_newest_proofs_on_inbox_and_peer() {
+    use konsensus_storage::{EncryptedStorage, SqliteStorage};
+
+    let store = Arc::new(EncryptedStorage::new(
+        SqliteStorage::in_memory().await.unwrap(),
+        &[7; 32],
+    ));
+    let state = test_state_with_storage(store.clone());
+    let auth = auth_header(&state);
+    let me = *state.identity.node_id();
+    let peer = NodeId::from_bytes([0x55u8; 32]);
+    let older = store_chat_envelope(peer, me, 1, 1_000, b"older-chat");
+    let newer = store_chat_envelope(peer, me, 2, 2_000, b"newer-chat");
+    store.store_message(&older).await.unwrap();
+    store.store_message(&newer).await.unwrap();
+    const PROOF_COUNT: u8 = 12;
+    for n in 1u8..=PROOF_COUNT {
+        store
+            .store_message(&store_admission_proof(peer, me, n + 10, 3_000 + u64::from(n)))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .get_messages_for_recipient(&konsensus_core::Recipient::Node(me), 100, None)
+            .await
+            .unwrap()
+            .len(),
+        usize::from(PROOF_COUNT) + 2,
+        "proofs stay in storage for settlement"
+    );
+
+    for (label, uri) in [
+        ("inbox", "/api/v1/messages?limit=1".to_string()),
+        ("peer", format!("/api/v1/messages?limit=1&peer={}", peer.to_hex())),
+    ] {
+        let (status, headers, json) = messages_get(&state, &auth, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{label}");
+        let arr = json.as_array().unwrap();
+        assert_eq!(
+            arr.len(),
+            1,
+            "{label}: more than ten newest proofs must not consume the page: {json}"
+        );
+        assert_eq!(arr[0]["id"], newer.id.to_hex(), "{label}");
+        let before = headers
+            .get("x-bitsov-next-before")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_else(|| arr[0]["timestamp"].as_u64().unwrap().to_string());
+        let before_id = headers
+            .get("x-bitsov-next-before-id")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_else(|| arr[0]["id"].as_str().unwrap().to_string());
+        let resume = format!("{uri}&before={before}&before_id={before_id}");
+        let (status, _, page2) = messages_get(&state, &auth, &resume).await;
+        assert_eq!(status, StatusCode::OK, "{label} resume");
+        let arr2 = page2.as_array().unwrap();
+        assert_eq!(
+            arr2.len(),
+            1,
+            "{label}: pagination must still reach the older chat: {page2}"
+        );
+        assert_eq!(arr2[0]["id"], older.id.to_hex(), "{label} older chat");
+    }
+}
+
 /// Each reconnect stores another admission proof; chat listing stays the same.
 #[tokio::test]
 async fn list_messages_readmission_proofs_stay_out_of_chat() {
