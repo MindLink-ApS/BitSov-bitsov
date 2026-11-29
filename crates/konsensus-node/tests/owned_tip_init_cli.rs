@@ -25,6 +25,17 @@ fn written_config(dir: &Path, output: &Output) -> toml::Value {
 }
 
 /// `konsensus chain-tip` on the written config (read-only).
+/// The end of Bitcoin Core's default data directory on the build platform.
+fn core_data_dir_tail() -> std::path::PathBuf {
+    if cfg!(target_os = "macos") {
+        Path::new("Library").join("Application Support").join("Bitcoin")
+    } else if cfg!(windows) {
+        Path::new("Bitcoin").to_path_buf()
+    } else {
+        Path::new(".bitcoin").to_path_buf()
+    }
+}
+
 fn chain_tip(dir: &Path) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_konsensus"))
         .args(["chain-tip", "--config"])
@@ -45,12 +56,13 @@ fn assert_no_explorers(dir: &Path, config: &toml::Value) {
 
 #[test]
 fn full_init_defaults_to_owned_bitcoind_without_explorer_urls() {
-    for (args, port, cookie_tail, network) in [
-        (vec![], 38332, ".bitcoin/signet/.cookie", "signet"),
-        (vec!["--chain", "bitcoind"], 38332, ".bitcoin/signet/.cookie", "signet"),
-        (vec!["--network", "regtest"], 18443, ".bitcoin/regtest/.cookie", "regtest"),
-        (vec!["--network", "bitcoin"], 8332, ".bitcoin/.cookie", "bitcoin"),
+    for (args, port, sub, network) in [
+        (vec![], 38332, "signet", "signet"),
+        (vec!["--chain", "bitcoind"], 38332, "signet", "signet"),
+        (vec!["--network", "regtest"], 18443, "regtest", "regtest"),
+        (vec!["--network", "bitcoin"], 8332, "", "bitcoin"),
     ] {
+        let cookie_tail = core_data_dir_tail().join(sub).join(".cookie");
         let dir = tempfile::tempdir().unwrap();
         let output = init(dir.path(), "full", &args);
         let config = written_config(dir.path(), &output);

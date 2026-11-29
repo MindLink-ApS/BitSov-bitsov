@@ -2702,14 +2702,59 @@ fn owned_core_rpc_defaults(network: &str) -> (u16, PathBuf) {
         "regtest" => (18443, "regtest"),
         _ => unreachable!("init networks are validated before config generation"),
     };
-    let cookie_file = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| PathBuf::from("$HOME"))
-        .join(".bitcoin")
-        .join(cookie_subdir)
-        .join(".cookie");
-    (rpc_port, cookie_file)
+    let data_dir = default_core_data_dir(
+        CoreDataDirOs::current(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("APPDATA").as_deref(),
+    );
+    (rpc_port, data_dir.join(cookie_subdir).join(".cookie"))
+}
+
+/// Platforms whose default Bitcoin Core data directory differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoreDataDirOs {
+    MacOs,
+    Windows,
+    /// Linux and other Unix systems.
+    Unix,
+}
+
+impl CoreDataDirOs {
+    pub(crate) fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Unix
+        }
+    }
+}
+
+/// Bitcoin Core's default data directory on `os`, as Core itself chooses it:
+/// `~/Library/Application Support/Bitcoin` on macOS, `%APPDATA%\Bitcoin` on
+/// Windows, `~/.bitcoin` elsewhere. A missing or relative `HOME`/`APPDATA`
+/// is written as a literal `$HOME`/`%APPDATA%` placeholder for the owner to
+/// replace; start then fails closed on the unreadable cookie.
+fn default_core_data_dir(
+    os: CoreDataDirOs,
+    home: Option<&std::ffi::OsStr>,
+    appdata: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    let base = |value: Option<&std::ffi::OsStr>, placeholder: &str| {
+        value
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(placeholder))
+    };
+    match os {
+        CoreDataDirOs::MacOs => base(home, "$HOME")
+            .join("Library")
+            .join("Application Support")
+            .join("Bitcoin"),
+        CoreDataDirOs::Windows => base(appdata, "%APPDATA%").join("Bitcoin"),
+        CoreDataDirOs::Unix => base(home, "$HOME").join(".bitcoin"),
+    }
 }
 
 fn fresh_endpoints(network: &str) -> anyhow::Result<FreshEndpoints> {

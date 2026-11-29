@@ -7,9 +7,11 @@ also live on the corresponding GitHub pre-release pages.
 
 - Fresh Full `init` and `restore` start on the owner's own chain tip: `[chain]
   backend = "bitcoind"` on loopback with the Core RPC port and cookie path of
-  the chosen `--network` (signet `38332` and `.bitcoin/signet/.cookie`,
-  regtest `18443`, mainnet `8332`), read by both the chain view and embedded
-  LDK, and no public Esplora URL anywhere in the file. New `init` flags:
+  the chosen `--network` (signet `38332` and `signet/.cookie`, regtest
+  `18443`, mainnet `8332`) under Bitcoin Core's default data directory for
+  the platform (`~/Library/Application Support/Bitcoin` on macOS,
+  `~/.bitcoin` on Linux, `%APPDATA%\Bitcoin` on Windows), read by both the
+  chain view and embedded LDK, and no public Esplora URL anywhere in the file. New `init` flags:
   `--chain bitcoind|electrum|esplora`; Electrum needs `--electrum-server-url`
   and `--electrum-operator own|third_party`; Esplora needs
   `--accept-third-party-tip`, writes that network's public pair with

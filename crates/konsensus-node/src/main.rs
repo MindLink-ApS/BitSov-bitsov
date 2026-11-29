@@ -663,7 +663,7 @@ fn cmd_init(
                     );
                     if let Some(path) = &rpc.cookie_file {
                         println!("  Cookie path: {}", path.display());
-                        println!("  Replace any literal $HOME placeholder with your home directory before starting.");
+                        println!("  Replace any literal $HOME or %APPDATA% placeholder with the real directory before starting.");
                     }
                 }
                 config::ChainConfig::Electrum(server) => {
@@ -3863,11 +3863,19 @@ mod init_network_tests {
 
     #[test]
     fn each_network_writes_its_owned_core_and_no_explorer_url() {
-        for (network, port, cookie_tail) in [
-            ("signet", 38332, ".bitcoin/signet/.cookie"),
-            ("regtest", 18443, ".bitcoin/regtest/.cookie"),
-            ("bitcoin", 8332, ".bitcoin/.cookie"),
+        let data_dir = if cfg!(target_os = "macos") {
+            Path::new("Library").join("Application Support").join("Bitcoin")
+        } else if cfg!(windows) {
+            PathBuf::from("Bitcoin")
+        } else {
+            PathBuf::from(".bitcoin")
+        };
+        for (network, port, sub) in [
+            ("signet", 38332, "signet"),
+            ("regtest", 18443, "regtest"),
+            ("bitcoin", 8332, ""),
         ] {
+            let cookie_tail = data_dir.join(sub).join(".cookie");
             let (_d, config) = on(NodeTier::Full, network);
             assert_eq!(config.lightning.bitcoin_network().as_deref(), Some(network));
             let ChainConfig::Bitcoind(rpc) = &config.chain else {

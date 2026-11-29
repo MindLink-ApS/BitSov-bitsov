@@ -23,14 +23,26 @@ konsensus init --tier full --non-interactive --chain electrum \
 The Core defaults follow `--network` (signet unless told otherwise), so
 `[lightning] network` and the Core RPC port and cookie name the same chain:
 
-| `--network` | Core RPC | Cookie |
+| `--network` | Core RPC | Cookie, under Core's data directory |
 | --- | --- | --- |
-| `signet` (default) | `127.0.0.1:38332` | `$HOME/.bitcoin/signet/.cookie` |
-| `regtest` | `127.0.0.1:18443` | `$HOME/.bitcoin/regtest/.cookie` |
-| `bitcoin` | `127.0.0.1:8332` | `$HOME/.bitcoin/.cookie` |
+| `signet` (default) | `127.0.0.1:38332` | `signet/.cookie` |
+| `regtest` | `127.0.0.1:18443` | `regtest/.cookie` |
+| `bitcoin` | `127.0.0.1:8332` | `.cookie` |
 
-`$HOME` is expanded when the config is generated; if `HOME` is unavailable,
-replace the literal `$HOME` placeholder before starting. A Core with a custom
+The data directory is Bitcoin Core's own default for the platform `init` runs
+on:
+
+| Platform | Core data directory |
+| --- | --- |
+| macOS | `$HOME/Library/Application Support/Bitcoin` |
+| Linux and other Unix | `$HOME/.bitcoin` |
+| Windows | `%APPDATA%\Bitcoin` |
+
+So a fresh signet config on macOS names
+`$HOME/Library/Application Support/Bitcoin/signet/.cookie`, and on Linux
+`$HOME/.bitcoin/signet/.cookie`. `$HOME` (`%APPDATA%` on Windows) is expanded
+when the config is generated; if it is unavailable, replace the literal
+placeholder before starting. A Core with a custom
 data directory or port needs those two keys edited. Configure Core and grant
 the BitSov process read access to the cookie first. `start` checks that Core
 serves the configured network and refuses a mismatch
@@ -161,7 +173,9 @@ transport is HTTP. Do not expose it to the Internet. No `txindex` is required.
 Replace the node's `[chain]` stanza (absolute paths recommended):
 
 In the examples below, replace `<home>` with the absolute home directory of the
-account running BitSov.
+account running BitSov. They use Core's Linux data directory, `<home>/.bitcoin`;
+on macOS it is `<home>/Library/Application Support/Bitcoin`, on Windows
+`%APPDATA%\Bitcoin`.
 
 ```toml
 [chain]

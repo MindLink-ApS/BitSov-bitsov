@@ -184,7 +184,7 @@ explorer. Its last line of output names the network:
 Network:    signet
 ```
 
-The fresh config, for a user whose home directory is `/home/you`:
+The fresh config, for a Linux user whose home directory is `/home/you`:
 
 ```toml
 [lightning]
@@ -199,6 +199,8 @@ rpc_port = 38332
 cookie_file = "/home/you/.bitcoin/signet/.cookie"
 ```
 
+On macOS the cookie is under Core's macOS data directory instead:
+`cookie_file = "/Users/you/Library/Application Support/Bitcoin/signet/.cookie"`.
 These are the signet defaults of Bitcoin Core (pruned is fine:
 `bitcoind -signet -prune=550`). Start Core before step 3 and let the BitSov
 process read its cookie file. If your Core uses another data directory or RPC

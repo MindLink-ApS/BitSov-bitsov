@@ -2528,11 +2528,18 @@ fn fresh_full_tier_config_owns_tip_without_public_explorers() {
             rpc.validate().unwrap();
             assert_eq!(rpc.rpc_host, "127.0.0.1");
             assert_eq!(rpc.rpc_port, 8332);
-            assert!(rpc
-                .cookie_file
-                .as_ref()
-                .unwrap()
-                .ends_with(".bitcoin/.cookie"));
+            assert_eq!(
+                rpc.cookie_file.as_deref(),
+                Some(
+                    default_core_data_dir(
+                        CoreDataDirOs::current(),
+                        std::env::var_os("HOME").as_deref(),
+                        std::env::var_os("APPDATA").as_deref(),
+                    )
+                    .join(".cookie")
+                    .as_path()
+                )
+            );
             assert!(rpc.rpc_user.is_none());
             assert!(rpc.rpc_password_file.is_none());
         }
@@ -4293,4 +4300,59 @@ backend = "sqlite"
     assert!(toml::from_str::<NodeConfig>(&format!("{base}\n[pairing]\nstanding_allowance = true\n")).is_err());
     // Off is not written back out.
     assert!(!toml::to_string(&unset.pairing).unwrap().contains("standing_allowance_v1"));
+}
+
+/// Fresh owned-Core configs name the cookie where Bitcoin Core itself puts
+/// its default data directory on each platform. Bases are absolute on any
+/// build host, so every platform's rule is checked on every host.
+#[test]
+fn core_data_dir_follows_the_platform_default() {
+    let home = std::env::temp_dir().join("you");
+    let appdata = std::env::temp_dir().join("AppData").join("Roaming");
+    let (home, appdata) = (Some(home.as_os_str()), Some(appdata.as_os_str()));
+    let dir = |os| default_core_data_dir(os, home, appdata);
+    assert_eq!(
+        dir(CoreDataDirOs::MacOs),
+        std::env::temp_dir().join("you").join("Library").join("Application Support").join("Bitcoin")
+    );
+    assert_eq!(dir(CoreDataDirOs::Unix), std::env::temp_dir().join("you").join(".bitcoin"));
+    assert_eq!(
+        dir(CoreDataDirOs::Windows),
+        std::env::temp_dir().join("AppData").join("Roaming").join("Bitcoin")
+    );
+}
+
+/// A missing or relative base is written as a placeholder the docs tell the
+/// owner to replace, never as a path relative to the working directory.
+#[test]
+fn core_data_dir_without_a_usable_base_is_a_placeholder() {
+    use std::ffi::OsStr;
+    let home = std::env::temp_dir().join("you");
+    for base in [None, Some(OsStr::new("relative"))] {
+        assert_eq!(
+            default_core_data_dir(CoreDataDirOs::MacOs, base, None),
+            PathBuf::from("$HOME").join("Library").join("Application Support").join("Bitcoin")
+        );
+        assert_eq!(
+            default_core_data_dir(CoreDataDirOs::Unix, base, None),
+            PathBuf::from("$HOME").join(".bitcoin")
+        );
+        // Windows reads APPDATA, never HOME.
+        assert_eq!(
+            default_core_data_dir(CoreDataDirOs::Windows, Some(home.as_os_str()), base),
+            PathBuf::from("%APPDATA%").join("Bitcoin")
+        );
+    }
+}
+
+#[test]
+fn the_build_platform_picks_its_own_core_data_dir() {
+    let expected = if cfg!(target_os = "macos") {
+        CoreDataDirOs::MacOs
+    } else if cfg!(windows) {
+        CoreDataDirOs::Windows
+    } else {
+        CoreDataDirOs::Unix
+    };
+    assert_eq!(CoreDataDirOs::current(), expected);
 }

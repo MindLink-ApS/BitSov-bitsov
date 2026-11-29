@@ -121,10 +121,18 @@ fn owned_fields(t: &toml::Table) -> OwnedFields {
 /// What fresh Full `init`/`restore` writes on `network` with `HOME = home`.
 fn owned_core(network: &str, home: &Path) -> OwnedFields {
     let (port, sub) = match network {
-        "signet" => (38332, "signet/"),
-        "regtest" => (18443, "regtest/"),
+        "signet" => (38332, "signet"),
+        "regtest" => (18443, "regtest"),
         "bitcoin" => (8332, ""),
         other => panic!("{other}"),
+    };
+    // Bitcoin Core's default data directory on the build platform.
+    let data_dir = if cfg!(target_os = "macos") {
+        home.join("Library").join("Application Support").join("Bitcoin")
+    } else if cfg!(windows) {
+        std::path::PathBuf::from(std::env::var_os("APPDATA").expect("APPDATA")).join("Bitcoin")
+    } else {
+        home.join(".bitcoin")
     };
     (
         Some(network.into()),
@@ -132,7 +140,7 @@ fn owned_core(network: &str, home: &Path) -> OwnedFields {
         false,
         Some("bitcoind".into()),
         Some(port),
-        Some(format!("{}/.bitcoin/{sub}.cookie", home.display())),
+        Some(data_dir.join(sub).join(".cookie").to_string_lossy().into_owned()),
     )
 }
 
