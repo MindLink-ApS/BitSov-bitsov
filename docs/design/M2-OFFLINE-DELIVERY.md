@@ -34,7 +34,7 @@ signet MVP, and it flags where the MVP deliberately departs from it.
 |---|---|---|
 | Durable sender outbox, ACK-bound completion | **Shipped** (rc line, signet/regtest) | [PAID-DELIVERY-SLICE-1.md](../v2/PAID-DELIVERY-SLICE-1.md) |
 | Exactly-once `operation_id` for single-recipient compose | **Shipped** | [EXACTLY-ONCE-OPERATIONS.md](../v2/EXACTLY-ONCE-OPERATIONS.md), migrations 024/025/029 |
-| Offline retry of **already-paid** operations (backoff 15 s → 300 s) | **Shipped** | EXACTLY-ONCE-OPERATIONS.md, "Offline paid operations" |
+| Offline retry of **already-paid** operations (resent on reconnect; a failed connected resend backs off 15 s → 600 s, kept in memory) | **Shipped** | EXACTLY-ONCE-OPERATIONS.md, "Offline paid operations" |
 | Queuing an **unpaid** message for an offline recipient | **Not built.** `create_metered_payment_proof` refuses with HTTP 400 before any payment when the peer is not connected. | `crates/konsensus-api/src/handlers/messages/compose.rs:493-498` |
 | Relay wire spec | **Proposed** (16 new `Frame` variants, kind-960 binding publication) | [RELAY_PROTOCOL.md](../v2/RELAY_PROTOCOL.md) |
 | Relay engine: register / deposit / drain / ack / unregister as paid kind-600..604 UKMs ("Route B") | **Code exists, default-off, never enabled on any node we run.** Mounted only when `[relay].enabled = true`. | `crates/konsensus-node/src/relay/{engine,dispatch,store}.rs`, `msg_handler.rs:542-563`, `config.rs:1912-1960` |
