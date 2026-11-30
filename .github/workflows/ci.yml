@@ -142,6 +142,13 @@ jobs:
           test ! -d frontend
           echo "BitSov-bitsov is protocol-only; frontend build is intentionally satisfied by the absence of frontend/."
 
+      # The guard scans every tracked file, so it runs here too: this required
+      # job has no path filter. A pull request that changes only a release
+      # script, a toolchain config or another workflow still runs it before
+      # merge, not just later on main.
+      - name: No AVX-512 curve25519 backend (RUSTSEC-2026-0620 waiver)
+        run: bash scripts/check-dalek-backend.sh
+
   check:
     name: Rust Check & Test
     needs: changes
