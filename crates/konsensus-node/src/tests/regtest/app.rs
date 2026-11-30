@@ -111,6 +111,9 @@ pub struct Options {
     /// gate. Lets a scenario watch what it does while its chain sync has lapsed.
     pub readiness_gated: bool,
     pub owner_approval_key: Option<ed25519_dalek::VerifyingKey>,
+    /// This node's own chain source, built the production way (an owned Core
+    /// under the fail-closed tip bound). `None`: the shared Esplora at `chain_url`.
+    pub chain: Option<Arc<dyn konsensus_core::traits::chain::ChainProvider>>,
 }
 
 /// Production call settings; the block clock is never shortened by the fixture.
@@ -293,6 +296,7 @@ impl App {
             )
         });
         let readiness_gated = options.as_ref().is_some_and(|o| o.readiness_gated);
+        let owned_chain = options.as_ref().and_then(|o| o.chain.clone());
         let lightning: Arc<dyn LightningProvider> = if readiness_gated {
             let policy = wallet.routing_fee_policy();
             let backend = wallet.clone() as Arc<dyn LightningProvider>;
@@ -319,16 +323,19 @@ impl App {
             identity: Arc::clone(identity),
             storage,
             lightning,
-            chain: Arc::new(
-                konsensus_chain::EsploraProvider::new(konsensus_chain::EsploraConfig::custom(
-                    options
-                        .as_ref()
-                        .map(|o| o.chain_url.clone())
-                        .unwrap_or_else(|| chain.api_url.clone()),
-                    konsensus_core::traits::chain::TrustLevel::FullValidation,
-                ))
-                .unwrap(),
-            ),
+            chain: match owned_chain.clone() {
+                Some(owned) => owned,
+                None => Arc::new(
+                    konsensus_chain::EsploraProvider::new(konsensus_chain::EsploraConfig::custom(
+                        options
+                            .as_ref()
+                            .map(|o| o.chain_url.clone())
+                            .unwrap_or_else(|| chain.api_url.clone()),
+                        konsensus_core::traits::chain::TrustLevel::FullValidation,
+                    ))
+                    .unwrap(),
+                ),
+            },
             pricing: Arc::new(konsensus_pricing::StaticPricingEngine::new(
                 konsensus_pricing::StaticPricingConfig {
                     chat_msat: calls.map_or(2_001, |c| c.chat_msat),
@@ -378,7 +385,7 @@ impl App {
             backup_dir: None,
             peer_ln_pubkeys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             lightning_backend: "ldk".into(),
-            chain_backend: "esplora".into(),
+            chain_backend: if owned_chain.is_some() { "bitcoind" } else { "esplora" }.into(),
             // A dialable loopback endpoint on regtest, so a front-door card
             // can be issued and knocked on.
             introduction: konsensus_api::handlers::introduction::IntroductionSettings::fixed(

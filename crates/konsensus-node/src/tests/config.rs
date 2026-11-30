@@ -1600,8 +1600,8 @@ fn default_for_tier_full() {
             ..
         }
     ));
-    // Full tier defaults to Esplora chain backend
-    assert!(matches!(config.chain, ChainConfig::Esplora { .. }));
+    // Full tier starts with the operator's Core, shared with embedded LDK.
+    assert!(matches!(config.chain, ChainConfig::Bitcoind(_)));
 }
 
 #[test]
@@ -2503,12 +2503,10 @@ fn issue66_explicit_primary_is_never_overridden() {
     }
 }
 
-/// genome #66, half one: a node created by `init` ships with TWO chain
-/// providers, written into its own config where the operator can see and edit
-/// them. A single unreachable or degraded provider must not stop a fresh node
-/// from starting.
+/// Fresh Full configs own the tip without retaining public explorer fallbacks.
+/// Existing configs still use the frozen #66 deserialization defaults above.
 #[test]
-fn issue66_fresh_full_tier_config_ships_a_chain_fallback() {
+fn fresh_full_tier_config_owns_tip_without_public_explorers() {
     let dir = tempfile::tempdir().unwrap();
     let config =
         NodeConfig::default_for_tier(NodeTier::Full, dir.path().join("mnemonic.txt"), dir.path());
@@ -2519,30 +2517,46 @@ fn issue66_fresh_full_tier_config_ships_a_chain_fallback() {
             esplora_url_fallback,
             ..
         } => {
-            let fallback = esplora_url_fallback
-                .as_deref()
-                .expect("init must write an LDK esplora fallback (#66)");
-            assert_ne!(
-                fallback, esplora_url,
-                "a fallback identical to the primary is not a fallback"
-            );
+            assert!(esplora_url.is_empty());
+            assert!(esplora_url_fallback.is_none());
         }
         other => panic!("full tier must use LDK, got {other:?}"),
     }
 
     match &config.chain {
-        ChainConfig::Esplora {
-            api_url,
-            esplora_url_fallback,
-            ..
-        } => {
-            let fallback = esplora_url_fallback
-                .as_deref()
-                .expect("init must write a chain esplora fallback (#66)");
-            assert_ne!(fallback, api_url, "fallback must differ from the primary");
+        ChainConfig::Bitcoind(rpc) => {
+            rpc.validate().unwrap();
+            assert_eq!(rpc.rpc_host, "127.0.0.1");
+            assert_eq!(rpc.rpc_port, 8332);
+            assert_eq!(
+                rpc.cookie_file.as_deref(),
+                Some(
+                    default_core_data_dir(
+                        CoreDataDirOs::current(),
+                        std::env::var_os("HOME").as_deref(),
+                        std::env::var_os("APPDATA").as_deref(),
+                    )
+                    .join(".cookie")
+                    .as_path()
+                )
+            );
+            assert!(rpc.rpc_user.is_none());
+            assert!(rpc.rpc_password_file.is_none());
         }
-        other => panic!("full tier must use esplora chain, got {other:?}"),
+        other => panic!("full tier must use bitcoind, got {other:?}"),
     }
+    assert_eq!(
+        config.lightning.bitcoin_network().as_deref(),
+        Some("bitcoin")
+    );
+    let text = toml::to_string(&config).unwrap();
+    assert!(!text.contains("blockstream.info"));
+    assert!(!text.contains("mempool.space"));
+    let loaded: NodeConfig = toml::from_str(&text).unwrap();
+    assert!(matches!(loaded.chain, ChainConfig::Bitcoind(_)));
+    assert!(
+        matches!(loaded.lightning, LightningConfig::Ldk { esplora_url, esplora_url_fallback: None, .. } if esplora_url.is_empty())
+    );
 }
 
 /// genome #66, half two: parsing an EXISTING config that names no fallback must
@@ -4286,4 +4300,59 @@ backend = "sqlite"
     assert!(toml::from_str::<NodeConfig>(&format!("{base}\n[pairing]\nstanding_allowance = true\n")).is_err());
     // Off is not written back out.
     assert!(!toml::to_string(&unset.pairing).unwrap().contains("standing_allowance_v1"));
+}
+
+/// Fresh owned-Core configs name the cookie where Bitcoin Core itself puts
+/// its default data directory on each platform. Bases are absolute on any
+/// build host, so every platform's rule is checked on every host.
+#[test]
+fn core_data_dir_follows_the_platform_default() {
+    let home = std::env::temp_dir().join("you");
+    let appdata = std::env::temp_dir().join("AppData").join("Roaming");
+    let (home, appdata) = (Some(home.as_os_str()), Some(appdata.as_os_str()));
+    let dir = |os| default_core_data_dir(os, home, appdata);
+    assert_eq!(
+        dir(CoreDataDirOs::MacOs),
+        std::env::temp_dir().join("you").join("Library").join("Application Support").join("Bitcoin")
+    );
+    assert_eq!(dir(CoreDataDirOs::Unix), std::env::temp_dir().join("you").join(".bitcoin"));
+    assert_eq!(
+        dir(CoreDataDirOs::Windows),
+        std::env::temp_dir().join("AppData").join("Roaming").join("Bitcoin")
+    );
+}
+
+/// A missing or relative base is written as a placeholder the docs tell the
+/// owner to replace, never as a path relative to the working directory.
+#[test]
+fn core_data_dir_without_a_usable_base_is_a_placeholder() {
+    use std::ffi::OsStr;
+    let home = std::env::temp_dir().join("you");
+    for base in [None, Some(OsStr::new("relative"))] {
+        assert_eq!(
+            default_core_data_dir(CoreDataDirOs::MacOs, base, None),
+            PathBuf::from("$HOME").join("Library").join("Application Support").join("Bitcoin")
+        );
+        assert_eq!(
+            default_core_data_dir(CoreDataDirOs::Unix, base, None),
+            PathBuf::from("$HOME").join(".bitcoin")
+        );
+        // Windows reads APPDATA, never HOME.
+        assert_eq!(
+            default_core_data_dir(CoreDataDirOs::Windows, Some(home.as_os_str()), base),
+            PathBuf::from("%APPDATA%").join("Bitcoin")
+        );
+    }
+}
+
+#[test]
+fn the_build_platform_picks_its_own_core_data_dir() {
+    let expected = if cfg!(target_os = "macos") {
+        CoreDataDirOs::MacOs
+    } else if cfg!(windows) {
+        CoreDataDirOs::Windows
+    } else {
+        CoreDataDirOs::Unix
+    };
+    assert_eq!(CoreDataDirOs::current(), expected);
 }

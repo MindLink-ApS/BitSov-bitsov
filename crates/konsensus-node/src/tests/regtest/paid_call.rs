@@ -216,6 +216,7 @@ impl Pair {
                     calls: Some(calls),
                     readiness_gated: false,
                     owner_approval_key: approval_keys[if index == first { 0 } else { 1 }],
+                    chain: None,
                 }),
             )
         };
@@ -890,6 +891,7 @@ async fn paid_signals_count_briefly_while_callee_is_not_ready() {
             }),
             readiness_gated,
             owner_approval_key: None,
+            chain: None,
         })
     };
     let mut caller = app::App::start_with_options(
