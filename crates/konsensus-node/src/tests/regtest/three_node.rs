@@ -38,6 +38,14 @@ const SENDER_SYNC: &str = "sender-side 429: local not_ready before dispatch";
 const SLOW_OWNER: &str = "quote TTL expires while owner approves";
 const READMISSION: &str = "reconnect needs a per-recipient allowance";
 const ROOM: &str = "TEST5 run 2 #14–18: paid room flow never reached";
+const OWNED_TIP: &str = "owned tip: own Core feeds LDK and the app; unreadable or stale Core refuses";
+
+/// The owned-tip node's tip-age bound. Regtest has none in production (blocks
+/// are mined on demand), so the scenario sets one to make "stale" observable.
+const OWNED_TIP_MAX_AGE: Duration = Duration::from_secs(45);
+
+#[path = "rpc_proxy.rs"]
+mod rpc_proxy;
 
 async fn eventually<F, Fut>(incident: &str, mut check: F)
 where
@@ -420,6 +428,7 @@ async fn start_app(
             calls: None,
             readiness_gated: false,
             owner_approval_key: None,
+            chain: None,
         }),
     )
     .await
@@ -1249,6 +1258,11 @@ async fn three_node_paid_e2e() {
         assert_eq!(got.envelope.payment_proof.amount_msat, 2_001, "{ROOM}");
     }
     steps.pass("TEST5 room: B+C each receive a recipient-bound paid E2EE message");
+
+    let (dave, d, _rpc_proxy, _dave_dir) =
+        owned_tip_fails_closed(&chain, &mut carol, &c, direct_fees, &mut steps).await;
+    dave.stop().await;
+    d.shutdown().await.expect(OWNED_TIP);
     alice.stop().await;
     bob.stop().await;
     carol.stop().await;
@@ -1262,6 +1276,202 @@ async fn three_node_paid_e2e() {
         "THREE-NODE PAID E2E PASS; Doctrine: 1–6 hold; elapsed {:?}",
         steps.started.elapsed()
     );
+}
+
+/// A first-contact quote from `from` to `to`, bounded: a silent recipient fails.
+async fn quote_answer(from: &app::App, to: &app::App, incident: &str) -> (StatusCode, Value) {
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        from.post(
+            "/api/v1/messages/first-contact/quote",
+            json!({"recipient": to.state.identity.node_id().to_hex()}),
+            false,
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{incident}: recipient silently timed out"))
+}
+
+/// Gates 1 and 2 together: a fourth node, D, holds its own tip. Its embedded
+/// LDK and its application chain both read the regtest Core through D's own
+/// RPC boundary (no Esplora URL anywhere in D), and the application chain is
+/// the production fail-closed tip. Unreadable Core, then a stale Core, must
+/// each refuse paid work with nothing paid; both recover without a restart.
+///
+/// Mutation check: `REGTEST_MUTATE_OWNED_TIP=1` drops the fail-closed wrap
+/// from D's chain; this step must then fail (D's refusals come from that wrap).
+async fn owned_tip_fails_closed(
+    chain: &infra::Chain,
+    carol: &mut app::App,
+    c: &Arc<LdkProvider>,
+    fees: RoutingFeePolicy,
+    steps: &mut Steps,
+) -> (
+    app::App,
+    Arc<LdkProvider>,
+    rpc_proxy::RpcFaultProxy,
+    tempfile::TempDir,
+) {
+    use konsensus_core::traits::chain::ChainProvider;
+    let rpc_proxy = rpc_proxy::RpcFaultProxy::start(chain.bitcoin.params.rpc_socket.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let rpc = konsensus_chain::BitcoindConfig {
+        rpc_host: "127.0.0.1".into(),
+        rpc_port: rpc_proxy.addr.port(),
+        cookie_file: Some(chain.bitcoin.params.cookie_file.clone()),
+        rpc_user: None,
+        rpc_password_file: None,
+    };
+    // A wrong-network owned Core is refused at start, before D exists.
+    let wrong = konsensus_chain::BitcoindProvider::new(rpc.clone())
+        .unwrap()
+        .with_network(bitcoin::Network::Signet);
+    let mismatch = crate::node::verify_chain_network(wrong.verify_network())
+        .await
+        .expect_err("signet node over a regtest Core must not start");
+    assert!(
+        mismatch.to_string().starts_with("chain_network_mismatch"),
+        "{OWNED_TIP}: {mismatch}"
+    );
+
+    let mut config = infra::lightning_config(dir.path(), "disabled");
+    config.bitcoind = Some(rpc.clone());
+    let d = Arc::new(
+        LdkProvider::new(config.clone())
+            .await
+            .unwrap()
+            .with_routing_fee_policy(fees),
+    );
+    let core = Arc::new(
+        konsensus_chain::BitcoindProvider::new(rpc)
+            .unwrap()
+            .with_network(bitcoin::Network::Regtest),
+    );
+    assert!(
+        matches!(core.verify_network().await, konsensus_chain::NetworkCheck::Verified),
+        "{OWNED_TIP}: owned Core verified on regtest"
+    );
+    assert_eq!(core.chain_view().trust_level, "own_node", "{OWNED_TIP}");
+    let owned: Arc<dyn ChainProvider> = if std::env::var_os("REGTEST_MUTATE_OWNED_TIP").is_some() {
+        println!("{OWNED_TIP}: MUTATION: fail-closed tip wrap dropped; this step must fail");
+        core.clone()
+    } else {
+        Arc::new(konsensus_chain::FreshTip::new(core.clone(), Some(OWNED_TIP_MAX_AGE)))
+    };
+    chain.fund(d.node()).await;
+    let mut dave = app::App::start_with_options(
+        dir.path(),
+        chain,
+        d.clone(),
+        Some(app::Options {
+            identity: Arc::new(NodeIdentity::from_mnemonic(&config.mnemonic, "").unwrap()),
+            chain_url: String::new(),
+            calls: None,
+            readiness_gated: false,
+            owner_approval_key: None,
+            chain: Some(owned.clone()),
+        }),
+    )
+    .await;
+    eventually(OWNED_TIP, || d.money_ready()).await;
+    let request = json!({"peer_pubkey": d.node().node_id().to_string(),
+        "peer_addr": config.listening_address, "amount_sats": 1_000_000, "announce": false});
+    // C pays D: A is at its total channel ceiling, C has room for one more.
+    let (status, body) = carol
+        .post("/api/v1/payments/open-channel", request, true)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{OWNED_TIP}: owner channel open: {body}");
+    chain.confirm_channel(c.node(), d.node(), &[]).await;
+    connect(carol, &dave, OWNED_TIP).await;
+    elevate(carol, &[]).await;
+    let tip = || async {
+        let height: u64 = chain.bitcoin.client.call("getblockcount", &[]).unwrap();
+        height
+    };
+    let snapshot = || async {
+        (
+            carol.used(),
+            capacity(c.node()),
+            capacity(d.node()),
+            d.list_payments(500).await.unwrap().len(),
+        )
+    };
+
+    // Owned and fresh: D's tip is its own Core's tip, and money moves.
+    chain.mine(&[c.node(), d.node()], 1).await;
+    let height = tip().await;
+    eventually(OWNED_TIP, || async {
+        owned.get_block_height().await.ok() == Some(height)
+            && u64::from(d.node().status().current_best_block.height) == height
+            && d.money_ready().await
+    })
+    .await;
+    // C becomes D's paying contact. Each refusal below is C's quote request to
+    // D: as a contact with a session, C asks D for a fresh admission invoice,
+    // which D can only issue from a usable tip.
+    let first = quote(carol, &dave, OWNED_TIP).await;
+    approve_contact(carol, &dave, &first, None).await;
+    paid(carol, &mut dave, "paid over an owned tip", OWNED_TIP).await;
+    tokio::time::sleep(Duration::from_secs(11)).await; // recipient quote cooldown
+    steps.pass("Owned tip: own Core feeds D's LDK and chain, no Esplora; paid first contact");
+
+    // Unreadable: every RPC connection to D's Core is cut and refused.
+    rpc_proxy.set_unreadable(true);
+    eventually(OWNED_TIP, || async {
+        owned.get_block_height().await.is_err() && !owned.tip_is_fresh().await
+    })
+    .await;
+    eventually(OWNED_TIP, || async { !d.money_ready().await }).await;
+    let before = snapshot().await;
+    let (status, refusal) = quote_answer(carol, &dave, OWNED_TIP).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{OWNED_TIP}: unreadable owned tip must refuse: {refusal}"
+    );
+    assert_eq!(refusal["code"], "peer_not_ready", "{OWNED_TIP}: {refusal}");
+    assert_eq!(snapshot().await, before, "{OWNED_TIP}: unreadable refusal pays nothing");
+    assert!(rpc_proxy.refused() > 0, "{OWNED_TIP}: D kept asking its own Core");
+    rpc_proxy.set_unreadable(false);
+    chain.mine(&[c.node()], 1).await;
+    let height = tip().await;
+    eventually(OWNED_TIP, || async {
+        owned.get_block_height().await.ok() == Some(height) && d.money_ready().await
+    })
+    .await;
+    paid(carol, &mut dave, "owned tip readable again", OWNED_TIP).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    steps.pass("Owned tip unreadable: typed refusal, nothing paid, recovers without restart");
+
+    // Stale: Core still answers, but no block arrives past the bound.
+    let stale_since = std::time::Instant::now();
+    eventually(OWNED_TIP, || async {
+        stale_since.elapsed() > OWNED_TIP_MAX_AGE && owned.get_block_height().await.is_err()
+    })
+    .await;
+    assert_eq!(
+        core.get_block_height().await.ok(),
+        Some(tip().await),
+        "{OWNED_TIP}: Core itself is readable; the refusal is the tip's age"
+    );
+    let before = snapshot().await;
+    let (status, refusal) = quote_answer(carol, &dave, OWNED_TIP).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{OWNED_TIP}: stale owned tip must refuse: {refusal}"
+    );
+    assert_eq!(refusal["code"], "peer_not_ready", "{OWNED_TIP}: {refusal}");
+    assert_eq!(snapshot().await, before, "{OWNED_TIP}: stale refusal pays nothing");
+    chain.mine(&[c.node(), d.node()], 1).await;
+    let height = tip().await;
+    eventually(OWNED_TIP, || async {
+        owned.get_block_height().await.ok() == Some(height)
+    })
+    .await;
+    paid(carol, &mut dave, "owned tip fresh again", OWNED_TIP).await;
+    steps.pass("Owned tip stale: refused by tip age while Core answers; a new block recovers");
+    (dave, d, rpc_proxy, dir)
 }
 
 /// PR #200's transaction-existence and absent-parent rebroadcast contract.
