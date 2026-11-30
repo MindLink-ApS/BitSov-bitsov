@@ -2704,8 +2704,8 @@ fn owned_core_rpc_defaults(network: &str) -> (u16, PathBuf) {
     };
     let data_dir = default_core_data_dir(
         CoreDataDirOs::current(),
-        std::env::var_os("HOME").as_deref(),
-        std::env::var_os("APPDATA").as_deref(),
+        &CoreDataDirBases::from_env(),
+        &|path: &Path| path.is_dir(),
     );
     (rpc_port, data_dir.join(cookie_subdir).join(".cookie"))
 }
@@ -2731,29 +2731,61 @@ impl CoreDataDirOs {
     }
 }
 
+/// The environment bases Bitcoin Core reads for its default data directory.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CoreDataDirBases {
+    pub(crate) home: Option<std::ffi::OsString>,
+    /// `%APPDATA%` (Roaming): the legacy Windows location.
+    pub(crate) appdata: Option<std::ffi::OsString>,
+    /// `%LOCALAPPDATA%`: the Windows default for new Core 28+ installs.
+    pub(crate) localappdata: Option<std::ffi::OsString>,
+}
+
+impl CoreDataDirBases {
+    pub(crate) fn from_env() -> Self {
+        Self {
+            home: std::env::var_os("HOME"),
+            appdata: std::env::var_os("APPDATA"),
+            localappdata: std::env::var_os("LOCALAPPDATA"),
+        }
+    }
+}
+
 /// Bitcoin Core's default data directory on `os`, as Core itself chooses it:
-/// `~/Library/Application Support/Bitcoin` on macOS, `%APPDATA%\Bitcoin` on
-/// Windows, `~/.bitcoin` elsewhere. A missing or relative `HOME`/`APPDATA`
-/// is written as a literal `$HOME`/`%APPDATA%` placeholder for the owner to
-/// replace; start then fails closed on the unreadable cookie.
+/// `~/Library/Application Support/Bitcoin` on macOS and `~/.bitcoin` on other
+/// Unix systems. On Windows, Core 28+ keeps a legacy `%APPDATA%\Bitcoin` if
+/// that directory exists and otherwise uses `%LOCALAPPDATA%\Bitcoin`.
+/// `legacy_exists` answers whether a directory exists, so the rule stays
+/// testable on every build host.
+///
+/// A missing or relative base is written as a literal `$HOME`,
+/// `%LOCALAPPDATA%` or `%APPDATA%` placeholder for the owner to replace;
+/// start then fails closed on the unreadable cookie.
 fn default_core_data_dir(
     os: CoreDataDirOs,
-    home: Option<&std::ffi::OsStr>,
-    appdata: Option<&std::ffi::OsStr>,
+    bases: &CoreDataDirBases,
+    legacy_exists: &dyn Fn(&Path) -> bool,
 ) -> PathBuf {
-    let base = |value: Option<&std::ffi::OsStr>, placeholder: &str| {
-        value
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .unwrap_or_else(|| PathBuf::from(placeholder))
+    let usable = |value: &Option<std::ffi::OsString>| {
+        value.as_ref().map(PathBuf::from).filter(|path| path.is_absolute())
     };
+    let home = || usable(&bases.home).unwrap_or_else(|| PathBuf::from("$HOME"));
     match os {
-        CoreDataDirOs::MacOs => base(home, "$HOME")
+        CoreDataDirOs::MacOs => home()
             .join("Library")
             .join("Application Support")
             .join("Bitcoin"),
-        CoreDataDirOs::Windows => base(appdata, "%APPDATA%").join("Bitcoin"),
-        CoreDataDirOs::Unix => base(home, "$HOME").join(".bitcoin"),
+        CoreDataDirOs::Windows => {
+            let legacy = usable(&bases.appdata).map(|base| base.join("Bitcoin"));
+            if let Some(legacy) = legacy.as_ref().filter(|dir| legacy_exists(dir)) {
+                return legacy.clone();
+            }
+            usable(&bases.localappdata)
+                .map(|base| base.join("Bitcoin"))
+                .or(legacy)
+                .unwrap_or_else(|| PathBuf::from("%LOCALAPPDATA%").join("Bitcoin"))
+        }
+        CoreDataDirOs::Unix => home().join(".bitcoin"),
     }
 }
 
