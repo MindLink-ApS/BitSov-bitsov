@@ -505,11 +505,42 @@ impl Wallet {
 			if Self::has_confirmed_input_spend(&wallet, &tx) {
 				return Ok(false);
 			}
+			let txid = tx.compute_txid();
 			self.abandon_funding_inner(&mut wallet, &tx)?;
 			log_warn!(self.logger, "Released local spend {} after bounded chain-source absence; transaction may still propagate", txid);
 			return Ok(true);
 		}
 		Ok(false)
+	}
+
+	/// Offer a stored spend to the broadcaster again. Called only after a
+	/// definitive absence lookup, and only while the day-long window still
+	/// holds the inputs. A confirmed spend of those inputs is not offered:
+	/// the source's not-found result does not outrank our own chain evidence.
+	/// The broadcaster's own backoff applies, so a periodic reconcile does not
+	/// submit the same transaction on every pass.
+	pub(crate) fn rebroadcast_local_spend(&self, txid: Txid) -> Result<bool, Error> {
+		let at = local_spends::now();
+		let tx = {
+			let local = self.local_spends.lock().unwrap();
+			if local.expired(txid, at) {
+				return Ok(false);
+			}
+			local.transaction(txid)
+		};
+		let Some(tx) = tx else {
+			return Ok(false);
+		};
+		if Self::has_confirmed_input_spend(&self.inner.lock().unwrap(), &tx) {
+			return Ok(false);
+		}
+		self.broadcaster.broadcast_transactions(&[&tx]);
+		log_info!(
+			self.logger,
+			"Rebroadcast local spend {}; chain source reported it absent and its inputs stay reserved",
+			txid
+		);
+		Ok(true)
 	}
 
 	/// Owner-directed abandonment. The caller must hold the operation gate and

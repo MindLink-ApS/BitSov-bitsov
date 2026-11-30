@@ -60,8 +60,11 @@ impl ChainVisibility {
     }
 }
 
-/// The same reconciliation runs at startup and periodically. An affirmative
-/// not-found result is required; transport/index lookup errors retain ownership.
+/// The same reconciliation runs at startup and about once a minute. An
+/// affirmative not-found result is required; transport or index errors retain
+/// ownership. Absence inside the day-long window offers the stored signed
+/// transaction to the broadcaster again. Expiry of that window is the last
+/// resort that releases the inputs.
 pub(crate) async fn reconcile_local_spends(
     node: &Arc<ldk_node::Node>,
     chain: &ChainVisibility,

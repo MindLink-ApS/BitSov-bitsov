@@ -8,6 +8,9 @@ use lightning::util::persist::KVStoreSync;
 use crate::{types::DynStore, Error};
 
 const NAMESPACE: &str = "bitsov_local_spends";
+/// Last-resort release. A signed spend the chain source has not reported can
+/// still propagate, so absence inside this window keeps the inputs reserved
+/// and the transaction is offered to the broadcaster again.
 pub(super) const ABSENCE_WINDOW_SECS: u64 = 24 * 60 * 60;
 
 pub(crate) fn now() -> u64 {
@@ -112,6 +115,8 @@ impl LocalSpends {
 			.collect()
 	}
 
+	/// Age is measured from the later of creation and the last chain-source
+	/// sighting. A legacy verified row without a sighting uses its creation time.
 	pub(super) fn expired(&self, txid: Txid, at: u64) -> bool {
 		self.spends.get(&txid).map_or(false, |s| {
 			at.saturating_sub(s.last_seen_at.unwrap_or(s.created_at).max(s.created_at))

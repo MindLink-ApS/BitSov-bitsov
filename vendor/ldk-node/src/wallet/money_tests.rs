@@ -667,6 +667,95 @@ fn age_reservation(node: &crate::Node, txid: Txid, at: u64, last_seen: Option<u6
 	*node.wallet.local_spends.lock().unwrap() = local_spends::LocalSpends::load(store).unwrap();
 }
 
+#[tokio::test]
+async fn restart_reconcile_rebroadcasts_an_absent_spend_and_keeps_its_inputs() {
+	use lightning::chain::chaininterface::BroadcasterInterface;
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund(&node.wallet);
+	let txid = send(&node.wallet);
+	let signed = node
+		.wallet
+		.inner
+		.lock()
+		.unwrap()
+		.transactions()
+		.find(|tx| tx.tx_node.txid == txid)
+		.unwrap()
+		.tx_node
+		.tx
+		.as_ref()
+		.clone();
+	drop(node);
+	let restarted = self::node(dir.path());
+	assert!(restarted.local_spend_reservations().iter().any(|r| r.txid == txid));
+	restarted.reconcile_local_spend(txid, false).unwrap();
+	assert!(
+		restarted.local_spend_reservations().iter().any(|r| r.txid == txid),
+		"absence inside the day window must not release a signed spend"
+	);
+	let mut queue = restarted.tx_broadcaster.get_broadcast_queue().await;
+	assert_eq!(
+		queue.try_recv().unwrap(),
+		vec![signed],
+		"the stored signed transaction must be offered to the broadcaster again"
+	);
+}
+
+#[tokio::test]
+async fn day_old_absence_releases_without_offering_the_transaction_again() {
+	use lightning::chain::chaininterface::BroadcasterInterface;
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund(&node.wallet);
+	let txid = send(&node.wallet);
+	age_reservation(&node, txid, local_spends::now() - local_spends::ABSENCE_WINDOW_SECS - 1, None);
+	drop(node);
+	let restarted = self::node(dir.path());
+	restarted.reconcile_local_spend(txid, false).unwrap();
+	assert!(restarted.local_spend_reservations().iter().all(|r| r.txid != txid));
+	let mut queue = restarted.tx_broadcaster.get_broadcast_queue().await;
+	assert!(
+		queue.try_recv().is_err(),
+		"the day-long absence release is the last resort and must not offer the transaction again"
+	);
+	assert!(funding(&restarted.wallet, 4).input.iter().all(|input| input.previous_output.txid != txid));
+}
+
+#[tokio::test]
+async fn confirmed_spend_of_the_same_inputs_is_not_offered_again() {
+	use lightning::chain::chaininterface::BroadcasterInterface;
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund(&node.wallet);
+	let first = funding(&node.wallet, 2);
+	let mut block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+	block.header.prev_blockhash = node.wallet.current_best_block().block_hash;
+	block.txdata = vec![first.clone()];
+	node.wallet.block_connected(&block, 2);
+	node.reconcile_local_spend(first.compute_txid(), false).unwrap();
+	assert!(node.local_spend_reservations().iter().any(|r| r.txid == first.compute_txid()));
+	let mut queue = node.tx_broadcaster.get_broadcast_queue().await;
+	assert!(queue.try_recv().is_err(), "a confirmed spend of these inputs must not be broadcast again");
+}
+
+#[test]
+fn seen_spend_stays_reserved_on_restart_until_the_day_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path());
+    fund(&node.wallet);
+    let txid = send(&node.wallet);
+    let now = local_spends::now();
+    age_reservation(&node, txid, now - 86_400 * 2, Some(now - 60));
+    drop(node);
+    let node = self::node(dir.path());
+    node.reconcile_local_spend(txid, false).unwrap();
+    assert!(
+        node.local_spend_reservations().iter().any(|r| r.txid == txid),
+        "a spend the chain source has seen must survive restart until the day-long absence window"
+    );
+}
+
 #[test]
 fn stranded_send_released_after_window_and_restart_reconciliation() {
 	for restart in [false, true] {

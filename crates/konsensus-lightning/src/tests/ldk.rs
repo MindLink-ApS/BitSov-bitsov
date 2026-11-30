@@ -1681,6 +1681,29 @@ async fn successful_ldk_dispatch_reconciles_real_ids_without_502_parse_error() {
 }
 
 #[test]
+fn onchain_send_rejected_before_broadcast_is_not_dispatched() {
+    use ldk_node::NodeError as E;
+    // send_to_address returns before its only broadcast. The channel-open
+    // path already treats insufficient funds as not dispatched; every other
+    // error from this call is the same kind of refusal.
+    for error in [
+        E::InsufficientFunds,
+        E::InvalidAddress,
+        E::OnchainTxCreationFailed,
+        E::NotRunning,
+        E::PersistenceFailed,
+        E::TxSyncFailed,
+        E::WalletOperationFailed,
+    ] {
+        let result = onchain_send_rejection(error);
+        assert!(
+            matches!(result, LightningError::PaymentNotDispatched(ref reason) if reason.contains(&error.to_string())),
+            "{error:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn channel_open_pre_dispatch_refusals_release_the_operation() {
     use ldk_node::NodeError as E;
     for error in [

@@ -307,7 +307,14 @@ impl Node {
 		if visible {
 			self.wallet.transaction_verified(txid)
 		} else {
-			self.wallet.reconcile_absent_spend(txid, wallet::reservation_time()).map(|_| ())
+			let released = self.wallet.reconcile_absent_spend(txid, wallet::reservation_time())?;
+			// A failed broadcast is only logged by the chain source. While the
+			// reservation is inside the absence window, offer the stored signed
+			// transaction again. The window's expiry remains the last resort.
+			if !released {
+				self.wallet.rebroadcast_local_spend(txid)?;
+			}
+			Ok(())
 		}
 	}
 
