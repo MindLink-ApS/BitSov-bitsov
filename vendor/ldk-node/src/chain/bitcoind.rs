@@ -79,6 +79,7 @@ impl BitcoindChainSource {
 			rpc_user.clone(),
 			rpc_password.clone(),
 			credentials_reload,
+			config.network,
 		));
 
 		let header_cache = tokio::sync::Mutex::new(BoundedHeaderCache::new());
@@ -113,6 +114,7 @@ impl BitcoindChainSource {
 			rpc_user,
 			rpc_password,
 			credentials_reload,
+			config.network,
 		));
 
 		let header_cache = tokio::sync::Mutex::new(BoundedHeaderCache::new());
@@ -685,7 +687,7 @@ impl BitcoindClient {
 	/// Creates a new RPC API client for the chain interactions with Bitcoin Core.
 	pub(crate) fn new_rpc(
 		host: String, port: u16, rpc_user: String, rpc_password: String,
-		credentials_reload: Option<BitcoindCredentialsReload>,
+		credentials_reload: Option<BitcoindCredentialsReload>, network: Network,
 	) -> Self {
 		let rpc_client = Arc::new(ReloadingRpcClient::new(
 			host,
@@ -693,6 +695,7 @@ impl BitcoindClient {
 			rpc_user,
 			rpc_password,
 			credentials_reload,
+			Some(network),
 		));
 
 		let latest_mempool_timestamp = AtomicU64::new(0);
@@ -707,9 +710,11 @@ impl BitcoindClient {
 	///
 	/// Aside the required REST host and port, we provide RPC configuration
 	/// options for necessary calls not supported by the REST interface.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn new_rest(
 		rest_host: String, rest_port: u16, rpc_host: String, rpc_port: u16, rpc_user: String,
 		rpc_password: String, credentials_reload: Option<BitcoindCredentialsReload>,
+		network: Network,
 	) -> Self {
 		let rest_endpoint = endpoint(rest_host, rest_port).with_path("/rest".to_string());
 		let rest_client = Arc::new(RestClient::new(rest_endpoint));
@@ -720,6 +725,7 @@ impl BitcoindClient {
 			rpc_user,
 			rpc_password,
 			credentials_reload,
+			Some(network),
 		));
 
 		let latest_mempool_timestamp = AtomicU64::new(0);

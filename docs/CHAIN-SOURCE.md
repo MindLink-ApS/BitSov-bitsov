@@ -208,7 +208,13 @@ put passwords in command arguments. Specifying both authentication modes is an
 error. The chain provider rereads credentials per request. Core writes a new
 cookie each time it starts; when Core answers HTTP 401, both the chain provider
 and the embedded Lightning wallet reread the cookie (or password) file and retry
-that request once, so a clean Core restart needs no BitSov restart. If Core
+that request once, so a clean Core restart needs no BitSov restart. A rotated
+cookie means Core restarted, possibly on another network: before the retry,
+both ask Core's `getblockchaininfo` and refuse the request if Core is now on
+another network than `[lightning] network`; the Lightning wallet keeps refusing
+until Core reports the right network again. Only an HTTP 401 counts as a
+credential rejection: an empty answer with another status (for example 503
+from a proxy) is a connection failure, not `auth_failed`. If Core
 still rejects the credentials, owner status shows
 `chain_sync.last_error_kind: "auth_failed"` and the log has one
 `chain_auth_failed source=bitcoind` line: check that `cookie_file` points at the

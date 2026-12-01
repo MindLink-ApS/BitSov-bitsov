@@ -250,3 +250,79 @@ async fn rotated_cookie_reverifies_network_before_retry() {
     assert!(provider.get_block_height().await.is_err(), "mismatch must keep refusing");
     server.abort();
 }
+
+/// The rotated cookie is rejected too (for example Core rotated again while
+/// BitSov re-read it): the network probe's 401 is an authentication failure,
+/// not a generic HTTP error, and the original request is not retried.
+#[tokio::test]
+async fn rejected_rotated_cookie_on_network_probe_is_typed_as_auth() {
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    let cookie = dir.path().join(".cookie");
+    std::fs::write(&cookie, "__cookie__:old\n").unwrap();
+    // (Authorization, method) seen; the accepted Authorization header; and
+    // whether the next getblockcount restarts Core twice.
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let accepted = Arc::new(Mutex::new("Basic X19jb29raWVfXzpvbGQ=".to_string())); // base64("__cookie__:old")
+    let armed = Arc::new(Mutex::new(false));
+    let (server_seen, server_accepted, server_armed, server_cookie) = (
+        Arc::clone(&seen),
+        Arc::clone(&accepted),
+        Arc::clone(&armed),
+        cookie.clone(),
+    );
+    let app = Router::new().route(
+        "/",
+        post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+            let (seen, accepted, armed, cookie) = (
+                Arc::clone(&server_seen),
+                Arc::clone(&server_accepted),
+                Arc::clone(&server_armed),
+                server_cookie.clone(),
+            );
+            async move {
+                let auth = headers["authorization"].to_str().unwrap().to_string();
+                let method = body["method"].as_str().unwrap_or_default().to_string();
+                seen.lock().unwrap().push((auth.clone(), method.clone()));
+                if method == "getblockcount" && std::mem::take(&mut *armed.lock().unwrap()) {
+                    // Core restarts twice while this request is in flight: the
+                    // cookie BitSov will re-read is already stale.
+                    std::fs::write(&cookie, "__cookie__:new\n").unwrap();
+                    *accepted.lock().unwrap() = "Basic bmV3ZXI=".to_string();
+                }
+                if auth != *accepted.lock().unwrap() {
+                    return (axum::http::StatusCode::UNAUTHORIZED, Json(json!(null)));
+                }
+                let result = match method.as_str() {
+                    "getblockchaininfo" => json!({"chain": "regtest", "blocks": 101}),
+                    _ => json!(101),
+                };
+                (axum::http::StatusCode::OK, Json(json!({"result": result, "error": null, "id": 1})))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config: BitcoindConfig = serde_json::from_value(
+        json!({"rpc_host":"127.0.0.1","rpc_port":port,"cookie_file":cookie}),
+    )
+    .unwrap();
+    let provider = BitcoindProvider::new(config)
+        .unwrap()
+        .with_network(bitcoin::Network::Regtest);
+    assert_eq!(provider.get_block_height().await.unwrap(), 101);
+    *armed.lock().unwrap() = true;
+    let error = provider.get_block_height().await.unwrap_err().to_string();
+    assert!(error.contains("authentication failed"), "{error}");
+    let new = "Basic X19jb29raWVfXzpuZXc=".to_string(); // base64("__cookie__:new")
+    let with_new: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(auth, _)| *auth == new)
+        .map(|(_, method)| method.clone())
+        .collect();
+    assert_eq!(with_new, vec!["getblockchaininfo".to_string()]);
+    server.abort();
+}
