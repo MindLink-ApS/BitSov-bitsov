@@ -44,11 +44,11 @@ signet MVP, and it flags where the MVP deliberately departs from it.
 | Relay discovery (`RelayBindingPublication`) | **Not built.** The proposed kind 960 is already taken by `KIND_MLS_WELCOME`. | `crates/konsensus-core/src/kind.rs:111` |
 | Async / held-HTLC payments to an offline payee | **Not built**, and not available in our pinned LDK Node for this use. | — |
 
-Today, if the recipient's node is offline, compose fails with HTTP 400. That
-error's text says *"Message will be queued and sent when they reconnect"*, but
-nothing is queued unless the client retries the same `operation_id` later (the
-row stays `prepared`). **That message text is misleading.** S3 below fixes the
-behaviour; until then, the text should not promise queuing.
+Today, if the recipient's node is offline, compose fails with HTTP 400 and the
+operation is `released`: nothing is queued, sent later or charged. The error
+used to say *"Message will be queued and sent when they reconnect"*; it now says
+*"Recipient is offline. The message was not sent and nothing was charged; try
+again when they are online."* S3 below adds real offline delivery.
 
 ### Comparison with BitChat
 
@@ -455,6 +455,7 @@ These are listed as Q4. Nothing in S1–S5 depends on Mode B.
 5. **A stale comment.** The `dispatch.rs` module comment says UNREGISTER (604) is
    "STAGED, rejected", but the match arm handles it.
 6. **A misleading compose error** (see §0): "Message will be queued" when nothing is.
+   Fixed: the error now says the message was not sent and nothing was charged.
 7. **A TTL mismatch.** `RelayPolicy::inert_default().max_ttl_secs` is 7 days, but
    THREAT_MODEL §5 recommends a 24 h ceiling.
 

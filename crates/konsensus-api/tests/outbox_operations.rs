@@ -2038,10 +2038,12 @@ impl Fixture {
 /// abandoned, so a paired app stayed fenced for good.
 #[tokio::test]
 async fn a_send_refused_before_paying_is_released_despite_an_older_operations_admission() {
+    // The refusal says what happened: nothing is queued for later, nothing is charged.
+    const OFFLINE: &str = "Recipient is offline. The message was not sent and nothing was charged; try again when they are online.";
     const CALL: &str = "0123456789abcdef0123456789abcdef";
     for (kind, plaintext, refusal) in [
-        (1, "hello".to_string(), "Recipient is offline"),
-        (403, serde_json::json!({"v": 1, "call_id": CALL, "reason": "hangup"}).to_string(), "Recipient is offline"),
+        (1, "hello".to_string(), OFFLINE),
+        (403, serde_json::json!({"v": 1, "call_id": CALL, "reason": "hangup"}).to_string(), OFFLINE),
     ] {
         let mut f = Fixture::new().await;
         let dispatches = f.offline_after_older_admission().await;
@@ -2053,7 +2055,7 @@ async fn a_send_refused_before_paying_is_released_despite_an_older_operations_ad
         }).await.unwrap();
         let (status, body) = f.post_kind(kind, plaintext).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}: {body}");
-        assert!(body["error"].as_str().unwrap().contains(refusal), "{kind}: {body}");
+        assert_eq!(body["error"], refusal, "{kind}: {body}");
         assert_eq!(body["state"], "released", "{kind}: {body}");
         assert_eq!(body["payment_hash"], serde_json::Value::Null, "{kind}: {body}");
         assert_eq!(f.get().await["amount_msat"], 0, "{kind}");
