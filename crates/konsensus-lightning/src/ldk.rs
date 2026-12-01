@@ -2341,7 +2341,7 @@ impl LightningProvider for LdkProvider {
                 })
                 .await
                 .map_err(|e| LightningError::Backend(format!("send_onchain worker failed: {e}")))?
-                .map_err(|e| LightningError::Backend(format!("send_onchain failed: {e}")))?;
+                .map_err(classify_onchain_send_error)?;
                 // Vendored Wallet records and persists this spend before returning.
                 // Chain acceptance is separate evidence, checked against the selected source.
                 let txid_string = txid.to_string();
@@ -3546,6 +3546,34 @@ fn dispatch_keysend_with_fee_limit<T>(
     ) -> T,
 ) -> T {
     send(amount, dest, Some(routing_fee_parameters(max_fee_msat)))
+}
+
+/// Pinned ldk-node `OnchainPayment::send_to_address` broadcasts exactly once,
+/// after every fallible step. vendor/ldk-node/src/payment/onchain.rs returns
+/// NotRunning before touching the wallet. vendor/ldk-node/src/wallet/mod.rs
+/// `Wallet::send_to_address` validates the address (InvalidAddress), builds the
+/// transaction (InsufficientFunds from coin selection, including reserved
+/// inputs, or OnchainTxCreationFailed), checks the anchor reserve
+/// (InsufficientFunds, or WalletOperationFailed from fee calculation), signs
+/// (OnchainTxSigningFailed / OnchainTxCreationFailed) and records the spend
+/// (PersistenceFailed, rolled back before any broadcast). Only then does it hand
+/// the transaction to the broadcaster, which cannot fail, and return Ok(txid).
+/// These errors therefore prove nothing was sent. Any other variant stays
+/// ambiguous so a future vendor change cannot turn a sent spend into a refusal.
+fn classify_onchain_send_error(error: ldk_node::NodeError) -> LightningError {
+    use ldk_node::NodeError::*;
+    match error {
+        NotRunning
+        | InvalidAddress
+        | InsufficientFunds
+        | OnchainTxCreationFailed
+        | OnchainTxSigningFailed
+        | WalletOperationFailed
+        | PersistenceFailed => {
+            LightningError::PaymentNotDispatched(format!("send_onchain failed: {error}"))
+        }
+        _ => LightningError::Backend(format!("send_onchain failed: {error}")),
+    }
 }
 
 /// Pinned ldk-node bolt11/spontaneous send paths return PaymentSendingFailed

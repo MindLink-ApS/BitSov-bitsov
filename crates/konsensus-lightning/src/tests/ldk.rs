@@ -1160,6 +1160,35 @@ fn dispatch_error_classification_retains_ambiguous_liabilities() {
     }
 }
 
+#[test]
+fn onchain_send_errors_before_the_broadcast_are_not_dispatched() {
+    use ldk_node::NodeError;
+    for error in [
+        NodeError::NotRunning,
+        NodeError::InvalidAddress,
+        NodeError::InsufficientFunds,
+        NodeError::OnchainTxCreationFailed,
+        NodeError::OnchainTxSigningFailed,
+        NodeError::WalletOperationFailed,
+        NodeError::PersistenceFailed,
+    ] {
+        let result = super::classify_onchain_send_error(error);
+        assert!(
+            matches!(result, LightningError::PaymentNotDispatched(_)),
+            "{result:?}"
+        );
+    }
+    // Variants the pinned send path never returns stay ambiguous.
+    for error in [
+        NodeError::TxSyncFailed,
+        NodeError::ChannelCreationFailed,
+        NodeError::PaymentSendingFailed,
+    ] {
+        let result = super::classify_onchain_send_error(error);
+        assert!(matches!(result, LightningError::Backend(_)), "{result:?}");
+    }
+}
+
 const CHANNEL_PEER: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
 #[test]
