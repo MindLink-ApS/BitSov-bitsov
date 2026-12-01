@@ -274,7 +274,7 @@ async fn over_cap_rsvp_is_refused_before_ratchet_and_payment() {
     );
     assert_eq!(
         result["error"].as_str().unwrap_or_default(),
-        "Recipient is offline. The message was not sent and nothing was charged; try again when they are online."
+        "Recipient is offline. The message was not sent; try again when they are online."
     );
 }
 

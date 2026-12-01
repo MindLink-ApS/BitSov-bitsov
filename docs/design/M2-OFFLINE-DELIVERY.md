@@ -47,8 +47,9 @@ signet MVP, and it flags where the MVP deliberately departs from it.
 Today, if the recipient's node is offline, compose fails with HTTP 400 and the
 operation is `released`: nothing is queued, sent later or charged. The error
 used to say *"Message will be queued and sent when they reconnect"*; it now says
-*"Recipient is offline. The message was not sent and nothing was charged; try
-again when they are online."* S3 below adds real offline delivery.
+*"Recipient is offline. The message was not sent; try again when they are
+online."* (A first-contact admission that settled earlier in the same compose
+stays reported as such, so the text makes no claim about charges.) S3 below adds real offline delivery.
 
 ### Comparison with BitChat
 
@@ -455,7 +456,7 @@ These are listed as Q4. Nothing in S1–S5 depends on Mode B.
 5. **A stale comment.** The `dispatch.rs` module comment says UNREGISTER (604) is
    "STAGED, rejected", but the match arm handles it.
 6. **A misleading compose error** (see §0): "Message will be queued" when nothing is.
-   Fixed: the error now says the message was not sent and nothing was charged.
+   Fixed: the error now says the message was not sent.
 7. **A TTL mismatch.** `RelayPolicy::inert_default().max_ttl_secs` is 7 days, but
    THREAT_MODEL §5 recommends a 24 h ceiling.
 

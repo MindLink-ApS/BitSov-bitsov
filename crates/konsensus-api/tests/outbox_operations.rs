@@ -2039,7 +2039,7 @@ impl Fixture {
 #[tokio::test]
 async fn a_send_refused_before_paying_is_released_despite_an_older_operations_admission() {
     // The refusal says what happened: nothing is queued for later, nothing is charged.
-    const OFFLINE: &str = "Recipient is offline. The message was not sent and nothing was charged; try again when they are online.";
+    const OFFLINE: &str = "Recipient is offline. The message was not sent; try again when they are online.";
     const CALL: &str = "0123456789abcdef0123456789abcdef";
     for (kind, plaintext, refusal) in [
         (1, "hello".to_string(), OFFLINE),
