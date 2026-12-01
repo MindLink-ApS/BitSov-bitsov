@@ -122,6 +122,7 @@ errno
 esplora-client
 etcetera
 event-listener
+evmap
 fallible-iterator
 fallible-streaming-iterator
 fastrand
@@ -145,11 +146,13 @@ futures-macro
 futures-sink
 futures-task
 futures-util
+generator
 generic-array
 getrandom
 ghash
 h2
 half
+hashbag
 hashbrown
 hashlink
 heck
@@ -209,6 +212,7 @@ konsensus-storage
 lazy_static
 ldk-node
 leb128fmt
+left-right
 libc
 libm
 libredox
@@ -228,6 +232,7 @@ linux-raw-sys
 litemap
 lock_api
 log
+loom
 lru-slab
 matchers
 matchit
@@ -340,6 +345,7 @@ rustversion
 rusty-fork
 ryu
 same-file
+scoped-tls
 scopeguard
 sct
 secp256k1
