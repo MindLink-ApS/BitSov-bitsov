@@ -78,6 +78,7 @@ clap
 clap_builder
 clap_derive
 clap_lex
+cmov
 colorchoice
 colored
 compression-codecs
@@ -103,6 +104,7 @@ crossbeam-utils
 crunchy
 crypto-common
 ctr
+ctutils
 curve25519-dalek
 curve25519-dalek-derive
 data-encoding

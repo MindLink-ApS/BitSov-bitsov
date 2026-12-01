@@ -40,7 +40,7 @@ impl SealedBlob {
             XChaCha20Poly1305::new(&blake3::derive_key("bitsov-tower-blob-v1", &bytes).into());
         let ciphertext = cipher
             .encrypt(
-                XNonce::from_slice(&nonce),
+                &XNonce::from(nonce),
                 Payload {
                     msg: &plaintext,
                     aad: &hint,
@@ -63,7 +63,7 @@ impl SealedBlob {
         );
         let plaintext = cipher
             .decrypt(
-                XNonce::from_slice(&self.nonce),
+                &XNonce::from(self.nonce),
                 Payload {
                     msg: &self.ciphertext,
                     aad: &self.hint,
