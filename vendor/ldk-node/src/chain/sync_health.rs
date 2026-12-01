@@ -25,7 +25,7 @@ impl SyncHealth {
 		if succeeded {
 			self.failures[wallet] = None;
 		} else {
-			self.failures[wallet].get_or_insert(ChainSyncFailure { since: now, rate_limited: false });
+			self.failures[wallet].get_or_insert(ChainSyncFailure { since: now, rate_limited: false, auth_failed: false });
 		}
 	}
 
@@ -69,7 +69,7 @@ mod bitsov_rate_health_tests {
         health.record_result(0, &Err(crate::Error::WalletOperationFailed));
         let since = health.failure().unwrap().since;
         health.record_result(0, &Err(crate::Error::ChainRateLimited));
-        assert_eq!(health.failure(), Some(ChainSyncFailure { since, rate_limited: true }));
+        assert_eq!(health.failure(), Some(ChainSyncFailure { since, rate_limited: true, auth_failed: false }));
         health.record_result(1, &Ok(()));
         assert!(health.failure().unwrap().rate_limited);
         health.record_result(0, &Ok(()));
@@ -80,9 +80,9 @@ mod bitsov_rate_health_tests {
         let mut health = SyncHealth::default();
         health.record_at(0, false, 100);
         health.record_result(1, &Err(crate::Error::ChainRateLimited));
-        assert_eq!(health.failure(), Some(ChainSyncFailure { since: 100, rate_limited: true }));
+        assert_eq!(health.failure(), Some(ChainSyncFailure { since: 100, rate_limited: true, auth_failed: false }));
         health.record_result(1, &Ok(()));
-        assert_eq!(health.failure(), Some(ChainSyncFailure { since: 100, rate_limited: false }));
+        assert_eq!(health.failure(), Some(ChainSyncFailure { since: 100, rate_limited: false, auth_failed: false }));
     }
 
 }

@@ -6,10 +6,71 @@ chain source it configures.
 
 BitSov can use your own Bitcoin Core (pruned or full) for both embedded LDK
 Lightning and chain height, headers, fees and transaction confirmation. MindLink
-does not run a default chain server. Existing Esplora configurations and fresh
-`init` defaults remain unchanged;
-Electrum is also supported with an explicit server. Onboarding selection and
-Neutrino are later steps.
+does not run a default chain server. Fresh `init --tier full` starts on an owned
+tip: loopback Bitcoin Core by default, or an explicitly selected Electrum server.
+Embedded LDK uses the same source, with no public Esplora URLs or fallbacks in
+the generated config. Light and Cloud keep their Mock backends. Existing config
+files retain their frozen URL deserialization defaults; upgrading does not
+silently select a different provider. Neutrino remains a later step.
+
+```sh
+konsensus init --tier full --non-interactive
+konsensus init --tier full --non-interactive --chain bitcoind
+konsensus init --tier full --non-interactive --chain electrum \
+  --electrum-server-url tcp://127.0.0.1:50001 --electrum-operator own
+```
+
+The Core defaults follow `--network` (signet unless told otherwise), so
+`[lightning] network` and the Core RPC port and cookie name the same chain:
+
+| `--network` | Core RPC | Cookie, under Core's data directory |
+| --- | --- | --- |
+| `signet` (default) | `127.0.0.1:38332` | `signet/.cookie` |
+| `regtest` | `127.0.0.1:18443` | `regtest/.cookie` |
+| `bitcoin` | `127.0.0.1:8332` | `.cookie` |
+
+The data directory is Bitcoin Core's own default for the platform `init` runs
+on:
+
+| Platform | Core data directory |
+| --- | --- |
+| macOS | `$HOME/Library/Application Support/Bitcoin` |
+| Linux and other Unix | `$HOME/.bitcoin` |
+| Windows | `%APPDATA%\Bitcoin` |
+
+So a fresh signet config on macOS names
+`$HOME/Library/Application Support/Bitcoin/signet/.cookie`, and on Linux
+`$HOME/.bitcoin/signet/.cookie`. `$HOME` (`%APPDATA%` on Windows) is expanded
+when the config is generated; if it is unavailable, replace the literal
+placeholder before starting. A Core with a custom
+data directory or port needs those two keys edited. Configure Core and grant
+the BitSov process read access to the cookie first. `start` checks that Core
+serves the configured network and refuses a mismatch
+(`chain_network_mismatch`). Mainnet is not supported in this beta:
+`--network bitcoin` writes a mainnet Core config, and `start` refuses it unless
+`[node] allow_mainnet = true`. Init does not start or install Core.
+
+Electrum requires both `--electrum-server-url` and `--electrum-operator`
+(`own` or `third_party`); there is no public server default. Select `own` only
+for a server you control. See the ownership and transport limits below.
+
+Public Esplora is an explicit `third_party` opt-in:
+
+```sh
+konsensus init --tier full --non-interactive --chain esplora --accept-third-party-tip
+```
+
+Without `--accept-third-party-tip`, Full Esplora init refuses to write state.
+With acceptance, the generated config names the public Esplora pair for the
+chosen network (mempool.space and Blockstream on signet; Blockstream and
+mempool.space on mainnet; a local Esplora on regtest) in both `[chain]` and
+`[lightning]`, records `accept_third_party_tip = true` in `[chain]` (so start
+does not warn about an explorer you chose; see
+[existing nodes](#existing-nodes-on-a-public-explorer)), and owner status
+reports `third_party`. This option
+trusts those operators with chain responses and wallet queries; it does not
+provide an owned tip. Chain selection does not add timechain phase or change
+the money-readiness policy.
 
 ## Network check
 
@@ -112,7 +173,9 @@ transport is HTTP. Do not expose it to the Internet. No `txindex` is required.
 Replace the node's `[chain]` stanza (absolute paths recommended):
 
 In the examples below, replace `<home>` with the absolute home directory of the
-account running BitSov.
+account running BitSov. They use Core's Linux data directory, `<home>/.bitcoin`;
+on macOS it is `<home>/Library/Application Support/Bitcoin`, on Windows
+`%APPDATA%\Bitcoin`.
 
 ```toml
 [chain]
@@ -142,9 +205,20 @@ Use restrictive file permissions (for example 0600); configure the matching
 credentials in Core, preferably using Core's `rpcauth` facility. Inline
 `rpc_password`, cookie values and credential-bearing URLs are rejected. Never
 put passwords in command arguments. Specifying both authentication modes is an
-error. The chain provider rereads credentials per request; **restart BitSov after
-Core rotates its cookie**, because the vendored LDK RPC client captures it at
-startup.
+error. The chain provider rereads credentials per request. Core writes a new
+cookie each time it starts; when Core answers HTTP 401, both the chain provider
+and the embedded Lightning wallet reread the cookie (or password) file and retry
+that request once, so a clean Core restart needs no BitSov restart. A rotated
+cookie means Core restarted, possibly on another network: before the retry,
+both ask Core's `getblockchaininfo` and refuse the request if Core is now on
+another network than `[lightning] network`; the Lightning wallet keeps refusing
+until Core reports the right network again. Only an HTTP 401 counts as a
+credential rejection: an empty answer with another status (for example 503
+from a proxy) is a connection failure, not `auth_failed`. If Core
+still rejects the credentials, owner status shows
+`chain_sync.last_error_kind: "auth_failed"` and the log has one
+`chain_auth_failed source=bitcoind` line: check that `cookie_file` points at the
+running Core's cookie and that BitSov can read it, then restart BitSov if needed.
 
 Both Core modes fully validate blocks. Headers survive pruning. LDK needs the
 blocks since its last sync: retain enough history for outages and wallet recovery;
@@ -423,6 +497,9 @@ diagnostic does not gate money operations: `money_ready` retains its running,
 post-startup wallet sync and timestamp freshness checks. `sync_failed` is a fixed,
 non-secret kind: it does not diagnose pruning versus an unreachable RPC or Electrum server. No remote error text, credentials or paths
 are returned. Restore required block history or chain-server access and let LDK retry.
+With Bitcoin Core, `auth_failed` means Core rejected the RPC credentials even after
+a reread of the configured cookie or password file; fix that file or its
+permissions, or restart BitSov.
 `chain_sync: null` means no observed wallet sync failure (or a backend without
 this diagnostic), **not** proof of synchronization. Use `money_ready` for money
 readiness. Diagnostics reset on restart; existing freshness checks still apply.

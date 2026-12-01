@@ -211,7 +211,11 @@ and `/payments/send-onchain` now preserves the code in its custom error match.
 The shared conversion (including pay/keysend, open-channel and send-onchain)
 keeps ambiguous Lightning errors at 502; readiness remains 503 `not_ready`.
 Local channel/on-chain fee validation and LDK on-chain address/fee preflight
-return `not_dispatched` before invoking the wallet. An unclassified wallet
+return `not_dispatched` before invoking the wallet. The wallet's own send
+errors all precede its single broadcast, so a stopped node, an invalid address,
+insufficient funds (including coins held by an unconfirmed local spend), and
+transaction build, sign or record failures also return `not_dispatched`, and a
+`request_id` is released for retry. An unclassified wallet
 error remains ambiguous, regardless of its text. On-chain
 `BroadcastUnconfirmed` remains 202 with its transaction ID.
 

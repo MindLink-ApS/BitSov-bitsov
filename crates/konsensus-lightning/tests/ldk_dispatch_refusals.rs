@@ -54,3 +54,46 @@ async fn onchain_preflight_refusals_are_typed_before_the_wallet_call() {
             Err(LightningError::PaymentNotDispatched(_))), "rate={rate}");
     }
 }
+
+#[tokio::test]
+async fn onchain_send_on_a_stopped_node_is_not_dispatched() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut builder = ldk_node::Builder::new();
+    builder.set_network(bitcoin::Network::Regtest);
+    builder.set_storage_dir_path(dir.path().to_str().unwrap().into());
+    builder.set_entropy_seed_bytes([44; 64]);
+    builder.set_listening_addresses(vec![]).unwrap();
+    let node = Arc::new(builder.build().unwrap());
+    let address = node.onchain_payment().new_address().unwrap().to_string();
+    let provider = LdkProvider::from_node(node);
+    let result = provider.send_onchain(&address, 1000, None).await;
+    assert!(matches!(result, Err(LightningError::PaymentNotDispatched(_))), "{result:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn onchain_send_without_spendable_coins_is_not_dispatched() {
+    let mut server = mockito::Server::new_async().await;
+    let _fees = server.mock("GET", "/fee-estimates").with_status(200).with_body("{}").create_async().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut builder = ldk_node::Builder::new();
+    builder.set_network(bitcoin::Network::Regtest);
+    builder.set_storage_dir_path(dir.path().to_str().unwrap().into());
+    builder.set_entropy_seed_bytes([45; 64]);
+    builder.set_listening_addresses(vec![]).unwrap();
+    builder.set_chain_source_esplora(server.url(), Some(ldk_node::config::EsploraSyncConfig {
+        background_sync_config: None,
+    }));
+    let node = Arc::new(builder.build().unwrap());
+    node.start().unwrap();
+    let address = node.onchain_payment().new_address().unwrap().to_string();
+    let provider = LdkProvider::from_node(node.clone());
+    // Coin selection finds nothing spendable: the same refusal a fully
+    // reserved wallet gives, raised before any transaction is signed.
+    for rate in [None, Some(2.0)] {
+        let result = provider.send_onchain(&address, 10_000, rate).await;
+        assert!(matches!(&result, Err(LightningError::PaymentNotDispatched(reason))
+            if reason.contains("nsufficient")), "{result:?}");
+    }
+    assert!(node.list_payments().is_empty());
+    node.stop().unwrap();
+}

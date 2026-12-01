@@ -96,14 +96,88 @@ fn last_line(stdout: &str) -> &str {
         .unwrap_or("")
 }
 
+/// The explicit third-party Esplora choice at `init`.
+const EXPLICIT_ESPLORA: &[&str] = &["--chain", "esplora", "--accept-third-party-tip"];
+
+/// `[lightning] network`, LDK Esplora URL, whether an LDK fallback is set, then
+/// the owned Core `[chain]`: backend, RPC port and cookie path.
+type OwnedFields = (Option<String>, Option<String>, bool, Option<String>, Option<i64>, Option<String>);
+
+/// `[lightning] network` and Esplora URLs, then the owned Core `[chain]`:
+/// backend, RPC port and cookie path.
+fn owned_fields(t: &toml::Table) -> OwnedFields {
+    let [network, ldk, ldk_fallback, chain_url, chain_fallback] = network_fields(t);
+    assert_eq!((chain_url, chain_fallback), (None, None), "no [chain] explorer URL");
+    (
+        network,
+        ldk,
+        ldk_fallback.is_some(),
+        t["chain"].get("backend").and_then(|v| v.as_str()).map(str::to_owned),
+        t["chain"].get("rpc_port").and_then(|v| v.as_integer()),
+        t["chain"].get("cookie_file").and_then(|v| v.as_str()).map(str::to_owned),
+    )
+}
+
+/// What fresh Full `init`/`restore` writes on `network` with `HOME = home`.
+fn owned_core(network: &str, home: &Path) -> OwnedFields {
+    let (port, sub) = match network {
+        "signet" => (38332, "signet"),
+        "regtest" => (18443, "regtest"),
+        "bitcoin" => (8332, ""),
+        other => panic!("{other}"),
+    };
+    // Bitcoin Core's default data directory on the build platform.
+    let data_dir = if cfg!(target_os = "macos") {
+        home.join("Library").join("Application Support").join("Bitcoin")
+    } else if cfg!(windows) {
+        std::path::PathBuf::from(std::env::var_os("APPDATA").expect("APPDATA")).join("Bitcoin")
+    } else {
+        home.join(".bitcoin")
+    };
+    (
+        Some(network.into()),
+        Some(String::new()),
+        false,
+        Some("bitcoind".into()),
+        Some(port),
+        Some(data_dir.join(sub).join(".cookie").to_string_lossy().into_owned()),
+    )
+}
+
+fn assert_no_explorer(dir: &Path) {
+    let text = std::fs::read_to_string(dir.join("konsensus.toml")).unwrap();
+    for host in ["mempool.space", "blockstream.info", "localhost:3002"] {
+        assert!(!text.contains(host), "{host} written: {text}");
+    }
+}
+
 #[test]
 fn init_writes_signet_by_default() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("node");
     let stdout = ok(&init(&dir, &[]));
-    assert_eq!(network_fields(&table(&dir)), signet_fields());
+    assert_eq!(owned_fields(&table(&dir)), owned_core("signet", temp.path()));
+    assert_no_explorer(&dir);
     assert_eq!(last_line(&stdout), "Network:    signet");
     assert!(!stdout.contains("Bitcoin mainnet"), "{stdout}");
+
+    // The explicit third-party choice writes the signet explorer pair.
+    let dir = temp.path().join("esplora");
+    let stdout = ok(&init(&dir, EXPLICIT_ESPLORA));
+    assert_eq!(network_fields(&table(&dir)), signet_fields());
+    assert_eq!(last_line(&stdout), "Network:    signet");
+}
+
+#[test]
+fn init_network_flag_writes_owned_core_on_regtest_or_mainnet() {
+    let temp = tempfile::tempdir().unwrap();
+    for network in ["regtest", "bitcoin"] {
+        let dir = temp.path().join(format!("owned-{network}"));
+        let stdout = ok(&init(&dir, &["--network", network]));
+        assert_eq!(owned_fields(&table(&dir)), owned_core(network, temp.path()));
+        assert_no_explorer(&dir);
+        assert!(last_line(&stdout).starts_with(&format!("Network:    {network}")), "{stdout}");
+    }
 }
 
 #[test]
@@ -111,7 +185,9 @@ fn init_network_flag_writes_regtest_or_mainnet_consistently() {
     let temp = tempfile::tempdir().unwrap();
 
     let dir = temp.path().join("regtest");
-    let stdout = ok(&init(&dir, &["--network", "regtest"]));
+    let mut args = vec!["--network", "regtest"];
+    args.extend_from_slice(EXPLICIT_ESPLORA);
+    let stdout = ok(&init(&dir, &args));
     let [network, ldk, ldk_fallback, chain, chain_fallback] = network_fields(&table(&dir));
     assert_eq!(network.as_deref(), Some("regtest"));
     // A local Esplora only: no third-party server is written for regtest.
@@ -126,7 +202,9 @@ fn init_network_flag_writes_regtest_or_mainnet_consistently() {
     assert_eq!(last_line(&stdout), "Network:    regtest");
 
     let dir = temp.path().join("bitcoin");
-    let stdout = ok(&init(&dir, &["--network", "bitcoin"]));
+    let mut args = vec!["--network", "bitcoin"];
+    args.extend_from_slice(EXPLICIT_ESPLORA);
+    let stdout = ok(&init(&dir, &args));
     assert_eq!(
         network_fields(&table(&dir)),
         [
@@ -167,7 +245,8 @@ fn restore_writes_signet_by_default_and_takes_the_network_flag() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("default");
     let stdout = ok(&restore(&dir, &[]));
-    assert_eq!(network_fields(&table(&dir)), signet_fields());
+    assert_eq!(owned_fields(&table(&dir)), owned_core("signet", temp.path()));
+    assert_no_explorer(&dir);
     assert_eq!(last_line(&stdout), "Network:    signet");
 
     let dir = temp.path().join("regtest");
@@ -247,7 +326,7 @@ fn start_refused(config: &Path, home: &Path) -> String {
 fn start_refuses_mainnet_without_the_owner_opt_in() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("node");
-    ok(&init(&dir, &[]));
+    ok(&init(&dir, EXPLICIT_ESPLORA));
     // A mainnet config whose every address is loopback: even an unrefused
     // start would reach no chain source and no running node.
     let mut t = table(&dir);
@@ -274,5 +353,41 @@ fn start_refuses_mainnet_without_the_owner_opt_in() {
     let stderr = start_refused(&config, temp.path());
     assert!(stderr.contains("mainnet_not_approved"), "{stderr}");
     assert!(stderr.contains("allow_mainnet = true"), "{stderr}");
+    assert_eq!(listing(&dir), before, "a refused start writes nothing");
+}
+
+/// `init --network bitcoin` writes owned mainnet Core, and `start` still
+/// refuses it without the owner opt-in: the owned default adds no mainnet route.
+#[test]
+fn owned_mainnet_core_is_refused_without_the_owner_opt_in() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("node");
+    ok(&init(&dir, &["--network", "bitcoin"]));
+    let mut t = table(&dir);
+    assert_eq!(t["chain"]["backend"].as_str(), Some("bitcoind"));
+    assert_eq!(t["chain"]["rpc_port"].as_integer(), Some(8332));
+    // Loopback only, on a port nothing serves: even an unrefused start reaches no Core.
+    t["chain"]
+        .as_table_mut()
+        .unwrap()
+        .insert("rpc_port".into(), 9.into());
+    t["lightning"]
+        .as_table_mut()
+        .unwrap()
+        .insert("listening_address".into(), free_addr().into());
+    t["api"]
+        .as_table_mut()
+        .unwrap()
+        .insert("listen_addr".into(), free_addr().into());
+    t["network"]
+        .as_table_mut()
+        .unwrap()
+        .insert("listen_addr".into(), free_addr().into());
+    let config = dir.join("konsensus.toml");
+    std::fs::write(&config, toml::to_string(&t).unwrap()).unwrap();
+
+    let before = listing(&dir);
+    let stderr = start_refused(&config, temp.path());
+    assert!(stderr.contains("mainnet_not_approved"), "{stderr}");
     assert_eq!(listing(&dir), before, "a refused start writes nothing");
 }

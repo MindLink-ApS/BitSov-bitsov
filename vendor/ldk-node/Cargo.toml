@@ -214,6 +214,8 @@ features = [
     "time",
     "sync",
     "macros",
+    "net",
+    "io-util",
 ]
 default-features = false
 

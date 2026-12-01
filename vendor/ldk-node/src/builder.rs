@@ -41,7 +41,7 @@ use lightning::util::sweep::OutputSweeper;
 use lightning_persister::fs_store::FilesystemStore;
 use vss_client::headers::{FixedHeaders, LnurlAuthToJwtProvider, VssHeaderProvider};
 
-use crate::chain::ChainSource;
+use crate::chain::{BitcoindCredentialsReload, ChainSource};
 use crate::config::{
 	default_user_config, may_announce_channel, AnnounceError, AsyncPaymentsRole,
 	BitcoindRestClientConfig, Config, ElectrumSyncConfig, EsploraSyncConfig,
@@ -100,6 +100,7 @@ enum ChainDataSourceConfig {
 		rpc_user: String,
 		rpc_password: String,
 		rest_client_config: Option<BitcoindRestClientConfig>,
+		credentials_reload: Option<BitcoindCredentialsReload>,
 	},
 }
 
@@ -414,6 +415,25 @@ impl NodeBuilder {
 			rpc_user,
 			rpc_password,
 			rest_client_config: None,
+			credentials_reload: None,
+		});
+		self
+	}
+
+	/// Like [`Self::set_chain_source_bitcoind_rpc`], but when Bitcoin Core answers HTTP 401
+	/// (for example after a restart rotated its `.cookie`), `credentials_reload` is asked for
+	/// fresh credentials and the request is retried once if they changed.
+	pub fn set_chain_source_bitcoind_rpc_with_reload(
+		&mut self, rpc_host: String, rpc_port: u16, rpc_user: String, rpc_password: String,
+		credentials_reload: BitcoindCredentialsReload,
+	) -> &mut Self {
+		self.chain_data_source_config = Some(ChainDataSourceConfig::Bitcoind {
+			rpc_host,
+			rpc_port,
+			rpc_user,
+			rpc_password,
+			rest_client_config: None,
+			credentials_reload: Some(credentials_reload),
 		});
 		self
 	}
@@ -437,6 +457,7 @@ impl NodeBuilder {
 			rpc_user,
 			rpc_password,
 			rest_client_config: Some(BitcoindRestClientConfig { rest_host, rest_port }),
+			credentials_reload: None,
 		});
 
 		self
@@ -1279,6 +1300,7 @@ fn build_with_store_internal(
 			rpc_user,
 			rpc_password,
 			rest_client_config,
+			credentials_reload,
 		}) => match rest_client_config {
 			Some(rest_client_config) => runtime.block_on(async {
 				ChainSource::new_bitcoind_rest(
@@ -1286,6 +1308,7 @@ fn build_with_store_internal(
 					*rpc_port,
 					rpc_user.clone(),
 					rpc_password.clone(),
+					credentials_reload.clone(),
 					Arc::clone(&fee_estimator),
 					Arc::clone(&tx_broadcaster),
 					Arc::clone(&kv_store),
@@ -1302,6 +1325,7 @@ fn build_with_store_internal(
 					*rpc_port,
 					rpc_user.clone(),
 					rpc_password.clone(),
+					credentials_reload.clone(),
 					Arc::clone(&fee_estimator),
 					Arc::clone(&tx_broadcaster),
 					Arc::clone(&kv_store),
