@@ -4924,7 +4924,7 @@ mod schema_parity_tests {
             .collect();
         assert_eq!(
             versions,
-            (1..=42).filter(|v| !matches!(v, 7..=9 | 34)).collect::<Vec<_>>()
+            (1..=43).filter(|v| !matches!(v, 7..=9 | 34)).collect::<Vec<_>>()
         );
         let sql = include_str!("../migrations/postgres/033_calendar_and_schema_parity.sql");
         assert!(

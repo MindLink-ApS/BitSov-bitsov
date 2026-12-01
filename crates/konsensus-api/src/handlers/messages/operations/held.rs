@@ -121,19 +121,19 @@ pub(super) async fn compose(
         return Err(f1());
     }
     // The last price this node knows, against the consented caps, before any
-    // row exists. Delivery re-quotes and checks again.
+    // row exists. Only the principal is checked here: the routing-fee ceiling
+    // depends on the channel at delivery (a direct channel to an offline
+    // contact is inactive now), and delivery enforces the full all-in cap.
     let known = match state.peer_prices.get_discounted_peer_price(&peer, req.kind).await {
         Some(price) => price,
         None => state.pricing.get_price_msat(req.kind).await.map_err(crate::error::pricing_error)?,
     };
     let price = super::super::caps::payable(known);
-    if max_recipient_msat.is_some_and(|cap| price > cap) {
+    if max_recipient_msat.is_some_and(|cap| price > cap) || price > max_total_msat {
         return Err(ApiError::PriceCapExceeded(format!(
-            "the contact's last known price {price} msat exceeds the recipient cap; nothing was held or paid"
+            "the contact's last known price {price} msat exceeds the consented cap; nothing was held or paid"
         )));
     }
-    let fee_cap = if super::super::caps::direct_channel(&state, &peer, &[price]).await { Some(0) } else { req.max_routing_fee_msat };
-    super::super::caps::check_payment(&state, price, fee_cap, Some(max_total_msat))?;
 
     let _admit = admission_lock().lock().await;
     if state.storage.count_held_operations(Some(&peer.to_hex())).await.map_err(storage)? >= HELD_PER_PEER

@@ -84,7 +84,11 @@ macro_rules! outbox_from_row {
                     recovery: row.try_get("recovery")?,
                     accounting_pending: row.try_get("accounting_pending")?,
                     recovery_compacted: row.try_get("recovery_compacted")?,
-                    held_until: row.try_get("held_until")?,
+                    // Rows read from a schema before migration 043 have no deadline.
+                    held_until: match row.try_get("held_until") {
+                        Err(sqlx::Error::ColumnNotFound(_)) => None,
+                        other => other?,
+                    },
                 })
             }
         }

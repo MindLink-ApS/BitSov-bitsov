@@ -280,7 +280,8 @@ is offline is sealed once and kept unpaid on this node:
   compose time + 72 h). Nothing is paid and nothing leaves the node.
 - `max_total_msat` is required; `max_recipient_msat` and
   `max_routing_fee_msat` are kept as consented caps. The last known price is
-  checked against them before anything is held.
+  checked against them before anything is held; the routing-fee ceiling counts
+  against `max_total_msat` at delivery.
 - Refused before any row or payment: mainnet (`held_delivery_unavailable`),
   rooms and other kinds (`held_kind_unsupported`), no cap
   (`total_cap_required`), a paired caller (`held_delivery_owner_only`), and a

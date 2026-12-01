@@ -349,11 +349,9 @@ async fn reconnect_pays_exactly_once_under_concurrent_triggers() {
 async fn price_over_the_consented_caps_at_reconnect_abandons_unpaid() {
     let fx = fixture(Options::default()).await;
     let total = id();
-    // No direct channel here: a zero routing-fee ceiling keeps the
-    // compose-time quote (1,000 msat) within the 5,000 msat all-in cap.
-    let mut body = fx.body(&total, "all-in cap", true, 5_000);
-    body["max_routing_fee_msat"] = 0.into();
-    let (_, held) = fx.call("POST", "/api/v1/messages/compose", Some(body)).await;
+    // The compose-time check covers the principal (1,000 msat) only; the
+    // routing-fee ceiling is enforced against the all-in cap at delivery.
+    let (_, held) = fx.compose(&total, "all-in cap", true, 5_000).await;
     assert_eq!(held["state"], "held", "{held}");
     let per = id();
     let mut body = fx.body(&per, "recipient cap", true, 50_000);
@@ -486,6 +484,32 @@ async fn delivery_waits_for_the_contacts_verified_lightning_key() {
     assert_eq!(fx.payments().await, 0, "an unbound key is never paid");
     fx.state.peer_ln_pubkeys.lock().await.insert(fx.peer,
         konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "ab".repeat(32))));
+    fx.sweep().await;
+    assert_eq!(fx.payments().await, 1);
+}
+
+#[tokio::test]
+async fn routing_fee_ceiling_counts_against_the_all_in_cap_at_delivery() {
+    // Price 2,000 fits a 5,000 cap alone, but not with the node's default
+    // routing-fee ceiling (no direct channel here): abandoned, unpaid.
+    let fx = fixture(Options::default()).await;
+    let op = id();
+    let (_, held) = fx.compose(&op, "fee counts", true, 5_000).await;
+    assert_eq!(held["state"], "held", "{held}");
+    fx.connect();
+    fx.price(2_000).await;
+    fx.sweep().await;
+    let (_, view) = fx.view(&op).await;
+    assert_eq!(view["state"], "abandoned", "{view}");
+    assert_eq!(fx.payments().await, 0);
+    // With a zero fee ceiling consented at compose the same price fits.
+    let ok = id();
+    let mut body = fx.body(&ok, "no fee", true, 5_000);
+    body["max_routing_fee_msat"] = 0.into();
+    fx.transport.connected.lock().unwrap().clear();
+    let (_, held) = fx.call("POST", "/api/v1/messages/compose", Some(body)).await;
+    assert_eq!(held["state"], "held", "{held}");
+    fx.connect();
     fx.sweep().await;
     assert_eq!(fx.payments().await, 1);
 }
