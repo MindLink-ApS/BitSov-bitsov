@@ -190,3 +190,63 @@ async fn rejected_unchanged_cookie_is_typed_and_not_retried() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     server.abort();
 }
+
+/// A rotated cookie means Core restarted. If it came back on another network,
+/// the retry must not answer from the earlier network verification.
+#[tokio::test]
+async fn rotated_cookie_reverifies_network_before_retry() {
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    let cookie = dir.path().join(".cookie");
+    std::fs::write(&cookie, "__cookie__:old\n").unwrap();
+    // (getblockcount calls seen, restarted). Before the restart Core is on
+    // regtest; it restarts while the second getblockcount is in flight, rotating
+    // the cookie and coming back on signet.
+    let state = Arc::new(Mutex::new((0usize, false)));
+    let (server_state, server_cookie) = (Arc::clone(&state), cookie.clone());
+    let app = Router::new().route(
+        "/",
+        post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+            let (state, cookie) = (Arc::clone(&server_state), server_cookie.clone());
+            async move {
+                let auth = headers["authorization"].to_str().unwrap().to_string();
+                let method = body["method"].as_str().unwrap_or_default().to_string();
+                let is_new = auth == "Basic X19jb29raWVfXzpuZXc="; // base64("__cookie__:new")
+                let mut state = state.lock().unwrap();
+                if method == "getblockcount" && !is_new {
+                    state.0 += 1;
+                    if state.0 == 2 {
+                        state.1 = true;
+                        std::fs::write(&cookie, "__cookie__:new\n").unwrap();
+                    }
+                }
+                if state.1 && !is_new {
+                    return (axum::http::StatusCode::UNAUTHORIZED, Json(json!(null)));
+                }
+                let chain = if state.1 { "signet" } else { "regtest" };
+                let result = match method.as_str() {
+                    "getblockchaininfo" => json!({"chain": chain, "blocks": 101}),
+                    _ => json!(101),
+                };
+                (axum::http::StatusCode::OK, Json(json!({"result": result, "error": null, "id": 1})))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config: BitcoindConfig = serde_json::from_value(
+        json!({"rpc_host":"127.0.0.1","rpc_port":port,"cookie_file":cookie}),
+    )
+    .unwrap();
+    let provider = BitcoindProvider::new(config)
+        .unwrap()
+        .with_network(bitcoin::Network::Regtest);
+    // First call verifies regtest and succeeds; Core then restarts on signet.
+    assert_eq!(provider.get_block_height().await.unwrap(), 101);
+    // The next call gets 401 with the old cookie; the retry must re-verify and refuse.
+    let error = provider.get_block_height().await.unwrap_err().to_string();
+    assert!(!error.is_empty());
+    assert!(provider.get_block_height().await.is_err(), "mismatch must keep refusing");
+    server.abort();
+}

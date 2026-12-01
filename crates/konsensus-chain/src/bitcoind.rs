@@ -252,6 +252,33 @@ impl BitcoindProvider {
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             let (fresh_user, fresh_password) = self.config.credentials()?;
             if *fresh_user != *user || *fresh_password != *password {
+                // A rotated cookie means Core restarted, possibly on another
+                // network: verify the network again before retrying.
+                if let Some(gate) = &self.network {
+                    gate.invalidate(0);
+                    if method != "getblockchaininfo" {
+                        let probe = json!({"jsonrpc":"1.0","id":1,"method":"getblockchaininfo","params":[]});
+                        let reply = self.post(&fresh_user, &fresh_password, &probe).await?;
+                        if !reply.status().is_success() {
+                            return Err(ChainError::Connection(format!(
+                                "bitcoind RPC HTTP {}",
+                                reply.status().as_u16()
+                            )));
+                        }
+                        let reply: RpcResponse = reply.json().await.map_err(|_| {
+                            ChainError::Backend("invalid bitcoind RPC response".into())
+                        })?;
+                        match reply.error {
+                            Some(error) => {
+                                return Err(ChainError::Backend(format!(
+                                    "bitcoind getblockchaininfo failed (RPC {})",
+                                    error.code
+                                )))
+                            }
+                            None => Self::record_chain(gate, &reply.result)?,
+                        }
+                    }
+                }
                 response = self.post(&fresh_user, &fresh_password, &body).await?;
             }
         }

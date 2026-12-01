@@ -112,7 +112,12 @@ impl ReloadingRpcClient {
 				return Some(Arc::clone(&current.1));
 			}
 		}
-		let (user, password) = (reload.0)()?;
+		let Some((user, password)) = (reload.0)() else {
+			// The re-read failed, but another request may have installed fresh
+			// credentials meanwhile.
+			let current = self.current.read().unwrap();
+			return (!Arc::ptr_eq(&current.1, used)).then(|| Arc::clone(&current.1));
+		};
 		let credentials = encode_credentials(&user, &password);
 		let mut current = self.current.write().unwrap();
 		if !Arc::ptr_eq(&current.1, used) {
