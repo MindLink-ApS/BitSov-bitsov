@@ -9,9 +9,54 @@ use crate::{types::DynStore, Error};
 
 const NAMESPACE: &str = "bitsov_local_spends";
 /// Last-resort release. A signed spend the chain source has not reported can
-/// still propagate, so absence inside this window keeps the inputs reserved
-/// and the transaction is offered to the broadcaster again.
+/// still propagate, so absence inside this window keeps the inputs reserved.
+/// The window is 24 hours.
 pub(super) const ABSENCE_WINDOW_SECS: u64 = 24 * 60 * 60;
+/// No rebroadcast in the final hour before [`ABSENCE_WINDOW_SECS`]. A
+/// transaction offered later can still be propagating after the reservation
+/// releases and a conflicting spend of the same inputs is allowed. One hour
+/// is the minimum quiet period. The broadcaster's backoff does not know when
+/// the inputs unlock, so it is not a substitute.
+///
+/// A spend of age `age` seconds is offered only when
+/// `age < ABSENCE_WINDOW_SECS - REBROADCAST_QUIET_SECS`. Age equal to that
+/// cutoff is already inside the quiet period and is not offered.
+pub(super) const REBROADCAST_QUIET_SECS: u64 = 60 * 60;
+const _: () = assert!(REBROADCAST_QUIET_SECS >= 60 * 60);
+
+/// Why a signed transaction is reserved. Only [`SpendKind::Onchain`] is
+/// offered to the broadcaster again. Channel funding is broadcast by LDK
+/// after `funding_signed`; offering it earlier can confirm a 2-of-2 output
+/// before a counter-signed commitment exists.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpendKind {
+	/// Written before spends were tagged. The row may be channel funding, so
+	/// it is not offered again.
+	Legacy = 0,
+	/// Plain on-chain send already given to the broadcaster, including a
+	/// move-home sweep.
+	Onchain = 1,
+	/// Channel funding transaction.
+	Funding = 2,
+	/// Fee bump. LDK's bump handler owns any further broadcast.
+	Bump = 3,
+}
+
+impl SpendKind {
+	fn as_byte(self) -> u8 {
+		self as u8
+	}
+
+	fn from_stored(byte: u8) -> Self {
+		match byte {
+			1 => Self::Onchain,
+			2 => Self::Funding,
+			3 => Self::Bump,
+			_ => Self::Legacy,
+		}
+	}
+}
 
 pub(crate) fn now() -> u64 {
 	std::time::SystemTime::now()
@@ -34,9 +79,14 @@ pub struct LocalSpendReservation {
 struct Spend {
 	tx: Transaction,
 	bump: bool,
+	kind: SpendKind,
 	verified: bool,
 	created_at: u64,
 	last_seen_at: Option<u64>,
+}
+
+fn reserved_age(spend: &Spend, at: u64) -> u64 {
+	at.saturating_sub(spend.last_seen_at.unwrap_or(spend.created_at).max(spend.created_at))
 }
 
 pub(super) struct LocalSpends {
@@ -56,7 +106,12 @@ impl LocalSpends {
 			.map_err(|_| Error::PersistenceFailed)?
 		{
 			let bytes = KVStoreSync::read(&*result.store, NAMESPACE, "", &key).ok();
-			let legacy = bytes.as_ref().map_or(false, |b| b.first() != Some(&2));
+			// Version 2 rows predate the kind tag and may be channel funding.
+			// Version 3 rows carry the tag. Anything older is migrated once.
+			let legacy = bytes.as_ref().is_some_and(|b| {
+				let version = b.first().copied();
+				version != Some(2) && version != Some(3)
+			});
 			let decoded = bytes.as_ref().and_then(|bytes| Self::decode(bytes));
 			match decoded {
 				Some(spend) if spend.tx.compute_txid().to_string() == key => {
@@ -74,31 +129,67 @@ impl LocalSpends {
 	}
 
 	fn decode(bytes: &[u8]) -> Option<Spend> {
-		let (flags, created_at, last_seen_at, tx_bytes) = if bytes.first() == Some(&2) {
-			if bytes.len() < 20 {
-				return None;
-			}
-			let created = u64::from_le_bytes(bytes[3..11].try_into().ok()?);
-			let seen = u64::from_le_bytes(bytes[11..19].try_into().ok()?);
-			(
-				&bytes[1..3],
-				created,
-				(seen != 0).then_some(seen),
-				&bytes[19..],
-			)
-		} else {
-			if bytes.len() < 3 {
-				return None;
-			}
-			(&bytes[..2], now(), None, &bytes[2..])
+		let (bump, verified, kind, created_at, last_seen_at, tx_bytes) = match bytes.first().copied()
+		{
+			Some(3) => {
+				if bytes.len() < 20 {
+					return None;
+				}
+				let bump = *bytes.get(1)?;
+				let verified = *bytes.get(2)?;
+				if bump > 1 || verified > 1 {
+					return None;
+				}
+				let created = u64::from_le_bytes(bytes.get(4..12)?.try_into().ok()?);
+				let seen = u64::from_le_bytes(bytes.get(12..20)?.try_into().ok()?);
+				(
+					bump == 1,
+					verified == 1,
+					SpendKind::from_stored(*bytes.get(3)?),
+					created,
+					(seen != 0).then_some(seen),
+					bytes.get(20..)?,
+				)
+			},
+			Some(2) => {
+				// No kind byte. The row may be channel funding, so it must not
+				// be offered again.
+				if bytes.len() < 19 {
+					return None;
+				}
+				let bump = *bytes.get(1)?;
+				let verified = *bytes.get(2)?;
+				if bump > 1 || verified > 1 {
+					return None;
+				}
+				let created = u64::from_le_bytes(bytes.get(3..11)?.try_into().ok()?);
+				let seen = u64::from_le_bytes(bytes.get(11..19)?.try_into().ok()?);
+				(
+					bump == 1,
+					verified == 1,
+					SpendKind::Legacy,
+					created,
+					(seen != 0).then_some(seen),
+					bytes.get(19..)?,
+				)
+			},
+			_ => {
+				if bytes.len() < 3 {
+					return None;
+				}
+				let bump = *bytes.first()?;
+				let verified = *bytes.get(1)?;
+				if bump > 1 || verified > 1 {
+					return None;
+				}
+				(bump == 1, verified == 1, SpendKind::Legacy, now(), None, bytes.get(2..)?)
+			},
 		};
-		if flags[0] > 1 || flags[1] > 1 {
-			return None;
-		}
 		Some(Spend {
 			tx: bitcoin::consensus::deserialize(tx_bytes).ok()?,
-			bump: flags[0] == 1,
-			verified: flags[1] == 1,
+			bump,
+			kind,
+			verified,
 			created_at,
 			last_seen_at,
 		})
@@ -118,15 +209,32 @@ impl LocalSpends {
 	/// Age is measured from the later of creation and the last chain-source
 	/// sighting. A legacy verified row without a sighting uses its creation time.
 	pub(super) fn expired(&self, txid: Txid, at: u64) -> bool {
-		self.spends.get(&txid).map_or(false, |s| {
-			at.saturating_sub(s.last_seen_at.unwrap_or(s.created_at).max(s.created_at))
-				>= ABSENCE_WINDOW_SECS
-		})
+		self.spends
+			.get(&txid)
+			.is_some_and(|spend| reserved_age(spend, at) >= ABSENCE_WINDOW_SECS)
+	}
+
+	/// Plain on-chain sends only, and only while a full quiet hour remains
+	/// before [`ABSENCE_WINDOW_SECS`]. Channel funding, fee bumps, and untagged
+	/// rows are not offered.
+	pub(super) fn should_rebroadcast(&self, txid: Txid, at: u64) -> bool {
+		let Some(spend) = self.spends.get(&txid) else {
+			return false;
+		};
+		if spend.kind != SpendKind::Onchain || spend.bump {
+			return false;
+		}
+		reserved_age(spend, at) < ABSENCE_WINDOW_SECS.saturating_sub(REBROADCAST_QUIET_SECS)
 	}
 
 	fn persist(&self, txid: Txid) -> Result<(), Error> {
 		let spend = &self.spends[&txid];
-		let mut bytes = vec![2, u8::from(spend.bump), u8::from(spend.verified)];
+		let mut bytes = vec![
+			3,
+			u8::from(spend.bump),
+			u8::from(spend.verified),
+			spend.kind.as_byte(),
+		];
 		bytes.extend(spend.created_at.to_le_bytes());
 		bytes.extend(spend.last_seen_at.unwrap_or(0).to_le_bytes());
 		bytes.extend(bitcoin::consensus::serialize(&spend.tx));
@@ -134,11 +242,12 @@ impl LocalSpends {
 			.map_err(|_| Error::PersistenceFailed)
 	}
 
-	pub(super) fn record(&mut self, tx: &Transaction, bump: bool) -> Result<(), Error> {
+	pub(super) fn record(&mut self, tx: &Transaction, kind: SpendKind) -> Result<(), Error> {
 		let txid = tx.compute_txid();
 		self.spends.entry(txid).or_insert_with(|| Spend {
 			tx: tx.clone(),
-			bump,
+			bump: kind == SpendKind::Bump,
+			kind,
 			verified: false,
 			created_at: now(),
 			last_seen_at: None,

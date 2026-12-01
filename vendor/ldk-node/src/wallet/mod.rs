@@ -379,7 +379,7 @@ impl Wallet {
 			log_error!(self.logger, "Failed to extract transaction: {}", e);
 			e
 		})?;
-		self.record_outgoing_transaction(&mut locked_wallet, &tx, false)?;
+		self.record_outgoing_transaction(&mut locked_wallet, &tx, local_spends::SpendKind::Funding)?;
 		Ok(tx)
 	}
 
@@ -392,14 +392,14 @@ impl Wallet {
 		&self,
 		wallet: &mut PersistedWallet<KVStoreWalletPersister>,
 		tx: &Transaction,
-		bump: bool,
+		kind: local_spends::SpendKind,
 	) -> Result<(), Error> {
 		let now = std::time::SystemTime::now()
 			.duration_since(std::time::UNIX_EPOCH)
 			.map_err(|_| Error::WalletOperationFailed)?
 			.as_secs();
 		let result = (|| {
-			self.local_spends.lock().unwrap().record(tx, bump)?;
+			self.local_spends.lock().unwrap().record(tx, kind)?;
 			wallet.apply_unconfirmed_txs([(tx.clone(), now)]);
 			wallet.persist(&mut self.persister.lock().unwrap()).map_err(|e| {
 				log_error!(self.logger, "Failed to persist outgoing transaction: {}", e);
@@ -513,34 +513,44 @@ impl Wallet {
 		Ok(false)
 	}
 
-	/// Offer a stored spend to the broadcaster again. Called only after a
-	/// definitive absence lookup, and only while the day-long window still
-	/// holds the inputs. A confirmed spend of those inputs is not offered:
-	/// the source's not-found result does not outrank our own chain evidence.
-	/// The broadcaster's own backoff applies, so a periodic reconcile does not
-	/// submit the same transaction on every pass.
-	pub(crate) fn rebroadcast_local_spend(&self, txid: Txid) -> Result<bool, Error> {
-		let at = local_spends::now();
-		let tx = {
+	/// Offer a stored plain on-chain send to the broadcaster again. Called only
+	/// after a definitive absence lookup. Channel funding, fee bumps, and
+	/// untagged rows are not offered. A send inside the final quiet hour
+	/// before the 24-hour release is not offered either: it could still
+	/// propagate after the inputs unlock. A confirmed spend of those inputs
+	/// is not offered. The broadcaster's own backoff applies, so a periodic
+	/// reconcile does not submit the same transaction on every pass.
+	///
+	/// The wallet lock and the reservation lock are the locks abandonment
+	/// takes, in that order. Both are held through the enqueue so an owner
+	/// release cannot drop the reservation and spend the inputs in between.
+	pub(crate) fn rebroadcast_local_spend(&self, txid: Txid, at: u64) -> Result<bool, Error> {
+		let offered = {
+			let wallet = self.inner.lock().unwrap();
 			let local = self.local_spends.lock().unwrap();
-			if local.expired(txid, at) {
+			if !local.should_rebroadcast(txid, at) {
 				return Ok(false);
 			}
-			local.transaction(txid)
+			// Membership is read again under the same locks. Abandonment needs
+			// both of them, so the transaction cannot leave `local_spends`
+			// before the enqueue returns.
+			let Some(tx) = local.transaction(txid) else {
+				return Ok(false);
+			};
+			if Self::has_confirmed_input_spend(&wallet, &tx) {
+				return Ok(false);
+			}
+			self.broadcaster.broadcast_transactions(&[&tx]);
+			true
 		};
-		let Some(tx) = tx else {
-			return Ok(false);
-		};
-		if Self::has_confirmed_input_spend(&self.inner.lock().unwrap(), &tx) {
-			return Ok(false);
+		if offered {
+			log_info!(
+				self.logger,
+				"Rebroadcast local spend {}; chain source reported it absent and its inputs stay reserved",
+				txid
+			);
 		}
-		self.broadcaster.broadcast_transactions(&[&tx]);
-		log_info!(
-			self.logger,
-			"Rebroadcast local spend {}; chain source reported it absent and its inputs stay reserved",
-			txid
-		);
-		Ok(true)
+		Ok(offered)
 	}
 
 	/// Owner-directed abandonment. The caller must hold the operation gate and
@@ -842,7 +852,11 @@ impl Wallet {
 				log_error!(self.logger, "Failed to extract transaction: {}", e);
 				e
 			})?;
-			self.record_outgoing_transaction(&mut locked_wallet, &tx, false)?;
+			self.record_outgoing_transaction(
+				&mut locked_wallet,
+				&tx,
+				local_spends::SpendKind::Onchain,
+			)?;
 			tx
 		};
 
@@ -1123,7 +1137,8 @@ impl Wallet {
 			()
 		})?;
 
-		self.record_outgoing_transaction(&mut locked_wallet, &tx, true).map_err(|_| ())?;
+		self.record_outgoing_transaction(&mut locked_wallet, &tx, local_spends::SpendKind::Bump)
+			.map_err(|_| ())?;
 		Ok(tx)
 	}
 }

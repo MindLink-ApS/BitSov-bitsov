@@ -62,9 +62,12 @@ impl ChainVisibility {
 
 /// The same reconciliation runs at startup and about once a minute. An
 /// affirmative not-found result is required; transport or index errors retain
-/// ownership. Absence inside the day-long window offers the stored signed
-/// transaction to the broadcaster again. Expiry of that window is the last
-/// resort that releases the inputs.
+/// ownership. Absence inside the 24-hour window keeps the inputs reserved. A
+/// plain on-chain send is offered again only while more than an hour remains
+/// before that release. A channel funding transaction is not offered from
+/// this path. Expiry of the 24-hour window is the last resort that releases
+/// the inputs. A failure while offering one transaction does not skip the
+/// others: each reservation is reconciled on its own.
 pub(crate) async fn reconcile_local_spends(
     node: &Arc<ldk_node::Node>,
     chain: &ChainVisibility,

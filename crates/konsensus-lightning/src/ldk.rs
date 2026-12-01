@@ -2323,7 +2323,7 @@ impl LightningProvider for LdkProvider {
                 })
                 .await
                 .map_err(|e| LightningError::Backend(format!("send_onchain worker failed: {e}")))?
-                .map_err(onchain_send_rejection)?;
+                .map_err(|e| LightningError::Backend(format!("send_onchain failed: {e}")))?;
                 // Vendored Wallet records and persists this spend before returning.
                 // Chain acceptance is separate evidence, checked against the selected source.
                 let txid_string = txid.to_string();
@@ -3709,14 +3709,6 @@ fn parse_user_channel_id(channel_id: &str) -> Result<ldk_node::UserChannelId, Li
         .parse::<u128>()
         .map(ldk_node::UserChannelId)
         .map_err(|e| LightningError::Backend(format!("invalid channel_id: {e}")))
-}
-
-/// `send_to_address` returns only before `broadcast_transactions`. A queued
-/// send is `Ok(txid)`; visibility is checked afterwards. Every error from
-/// that call is a refusal before dispatch. A worker that fails to join is
-/// reported separately and stays ambiguous: the send may already be queued.
-fn onchain_send_rejection(error: ldk_node::NodeError) -> LightningError {
-    LightningError::PaymentNotDispatched(format!("send_onchain failed: {error}"))
 }
 
 fn open_ldk_channel(

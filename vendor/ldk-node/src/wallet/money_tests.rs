@@ -1,5 +1,6 @@
 use super::*;
 use bitcoin::{OutPoint, Sequence, TxIn, Witness};
+use lightning::util::persist::KVStoreSync;
 
 fn node(dir: &std::path::Path) -> crate::Node {
 	let mut builder = crate::Builder::new();
@@ -657,12 +658,12 @@ fn send(wallet: &Wallet) -> Txid {
 
 // Age the durable record, not the wall clock. Restart must use stored times.
 fn age_reservation(node: &crate::Node, txid: Txid, at: u64, last_seen: Option<u64>) {
-	use lightning::util::persist::KVStoreSync;
 	let store = node.wallet.persister.lock().unwrap().kv_store.clone();
 	let mut bytes =
 		KVStoreSync::read(&*store, "bitsov_local_spends", "", &txid.to_string()).unwrap();
-	bytes[3..11].copy_from_slice(&at.to_le_bytes());
-	bytes[11..19].copy_from_slice(&last_seen.unwrap_or(0).to_le_bytes());
+	assert_eq!(bytes.first().copied(), Some(3), "aged reservations are version 3");
+	bytes[4..12].copy_from_slice(&at.to_le_bytes());
+	bytes[12..20].copy_from_slice(&last_seen.unwrap_or(0).to_le_bytes());
 	KVStoreSync::write(&*store, "bitsov_local_spends", "", &txid.to_string(), bytes).unwrap();
 	*node.wallet.local_spends.lock().unwrap() = local_spends::LocalSpends::load(store).unwrap();
 }
@@ -720,6 +721,131 @@ async fn day_old_absence_releases_without_offering_the_transaction_again() {
 		"the day-long absence release is the last resort and must not offer the transaction again"
 	);
 	assert!(funding(&restarted.wallet, 4).input.iter().all(|input| input.previous_output.txid != txid));
+}
+
+fn restarted_send_created_at(created: u64) -> (tempfile::TempDir, crate::Node, Txid, Transaction) {
+	let dir = tempfile::tempdir().unwrap();
+	let node = self::node(dir.path());
+	fund(&node.wallet);
+	let txid = send(&node.wallet);
+	let signed = node
+		.wallet
+		.inner
+		.lock()
+		.unwrap()
+		.transactions()
+		.find(|tx| tx.tx_node.txid == txid)
+		.unwrap()
+		.tx_node
+		.tx
+		.as_ref()
+		.clone();
+	age_reservation(&node, txid, created, None);
+	drop(node);
+	let restarted = self::node(dir.path());
+	assert_eq!(
+		restarted.local_spend_reservations().iter().find(|row| row.txid == txid).unwrap().created_at,
+		created
+	);
+	(dir, restarted, txid, signed)
+}
+
+/// An unconfirmed funding transaction sits in `local_spends` from the moment it
+/// is signed, which is before `funding_signed`. Reconciliation must not offer it.
+#[tokio::test]
+async fn unconfirmed_funding_transaction_is_not_rebroadcast() {
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund(&node.wallet);
+	let tx = funding(&node.wallet, 2);
+	let txid = tx.compute_txid();
+	node.reconcile_local_spend(txid, false).unwrap();
+	assert!(node.local_spend_reservations().iter().any(|row| row.txid == txid));
+	{
+		let mut queue = node.tx_broadcaster.get_broadcast_queue().await;
+		assert!(
+			queue.try_recv().is_err(),
+			"an unconfirmed funding transaction must not be offered during the channel handshake"
+		);
+	}
+	drop(node);
+	let restarted = self::node(dir.path());
+	assert!(restarted.local_spend_reservations().iter().any(|row| row.txid == txid));
+	restarted.reconcile_local_spend(txid, false).unwrap();
+	assert!(
+		restarted.local_spend_reservations().iter().any(|row| row.txid == txid),
+		"absence keeps the funding inputs reserved"
+	);
+	let mut queue = restarted.tx_broadcaster.get_broadcast_queue().await;
+	assert!(
+		queue.try_recv().is_err(),
+		"startup reconciliation must not rebroadcast an unconfirmed funding transaction"
+	);
+}
+
+/// Rows written before spends were tagged have no kind. A funding transaction
+/// already on disk has that shape and must not be offered.
+#[tokio::test]
+async fn untagged_local_spend_is_not_rebroadcast() {
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund(&node.wallet);
+	let tx = funding(&node.wallet, 2);
+	let txid = tx.compute_txid();
+	let created = local_spends::now();
+	let mut bytes = vec![2, 0, 0];
+	bytes.extend(created.to_le_bytes());
+	bytes.extend(0u64.to_le_bytes());
+	bytes.extend(bitcoin::consensus::serialize(&tx));
+	let store = node.wallet.persister.lock().unwrap().kv_store.clone();
+	KVStoreSync::write(&*store, "bitsov_local_spends", "", &txid.to_string(), bytes).unwrap();
+	drop(node);
+	let restarted = self::node(dir.path());
+	restarted.reconcile_local_spend(txid, false).unwrap();
+	assert!(
+		restarted.local_spend_reservations().iter().any(|row| row.txid == txid),
+		"an untagged spend stays reserved"
+	);
+	let mut queue = restarted.tx_broadcaster.get_broadcast_queue().await;
+	assert!(queue.try_recv().is_err(), "an untagged local spend must not be rebroadcast");
+}
+
+/// The quiet period starts one hour before the 24-hour release. Its first
+/// second keeps the reservation and does not offer the transaction. The
+/// release itself does not offer it either.
+#[tokio::test]
+async fn rebroadcast_stops_one_hour_before_the_absence_release() {
+	let created = 1_700_000_000u64;
+	let cutoff = local_spends::ABSENCE_WINDOW_SECS - local_spends::REBROADCAST_QUIET_SECS;
+
+	let (_dir, node, txid, signed) = restarted_send_created_at(created);
+	assert!(node.wallet.rebroadcast_local_spend(txid, created + cutoff - 1).unwrap());
+	assert!(node.local_spend_reservations().iter().any(|row| row.txid == txid));
+	let mut queue = node.tx_broadcaster.get_broadcast_queue().await;
+	assert_eq!(queue.try_recv().unwrap(), vec![signed]);
+	drop(queue);
+
+	let (_dir, node, txid, _) = restarted_send_created_at(created);
+	assert!(!node.wallet.rebroadcast_local_spend(txid, created + cutoff).unwrap());
+	assert!(
+		node.local_spend_reservations().iter().any(|row| row.txid == txid),
+		"the quiet period keeps the inputs reserved"
+	);
+	let mut queue = node.tx_broadcaster.get_broadcast_queue().await;
+	assert!(
+		queue.try_recv().is_err(),
+		"the first second of the quiet period must not rebroadcast"
+	);
+	drop(queue);
+
+	let (_dir, node, txid, _) = restarted_send_created_at(created);
+	assert!(node
+		.wallet
+		.reconcile_absent_spend(txid, created + local_spends::ABSENCE_WINDOW_SECS)
+		.unwrap());
+	assert!(node.local_spend_reservations().iter().all(|row| row.txid != txid));
+	let mut queue = node.tx_broadcaster.get_broadcast_queue().await;
+	assert!(queue.try_recv().is_err(), "the 24-hour release must not offer the transaction");
 }
 
 #[tokio::test]
