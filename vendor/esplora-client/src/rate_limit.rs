@@ -12,6 +12,8 @@ pub struct ChainSyncFailure {
     pub since: u64,
     /// True while the endpoint has an outstanding rate-limit failure.
     pub rate_limited: bool,
+    /// True while the source rejects the configured credentials (HTTP 401).
+    pub auth_failed: bool,
 }
 
 /// Endpoint admission and bounded HTTP 429 recovery.
@@ -64,6 +66,7 @@ impl RateLimitedTransport {
             .map(|since| ChainSyncFailure {
                 since,
                 rate_limited: true,
+                auth_failed: false,
             })
     }
     /// Remaining cooldown before a GET probe or bounded broadcast retry.

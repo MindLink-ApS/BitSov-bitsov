@@ -103,3 +103,90 @@ fn password_file_contents_are_read_without_trimming_password_spaces() {
         .to_string()
         .contains("SECRET"));
 }
+
+/// Core restarts between the cookie read and the request: the old cookie is
+/// rejected with 401, the provider re-reads the file and retries once.
+#[tokio::test]
+async fn cookie_rotated_mid_request_is_reread_and_retried_once() {
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    let cookie = dir.path().join(".cookie");
+    std::fs::write(&cookie, "__cookie__:old\n").unwrap();
+    // Authorization headers seen, and whether Core has "restarted".
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (server_seen, server_cookie) = (Arc::clone(&seen), cookie.clone());
+    let app = Router::new().route(
+        "/",
+        post(move |headers: axum::http::HeaderMap| {
+            let (seen, cookie) = (Arc::clone(&server_seen), server_cookie.clone());
+            async move {
+                let auth = headers["authorization"].to_str().unwrap().to_string();
+                let first = seen.lock().unwrap().is_empty();
+                seen.lock().unwrap().push(auth.clone());
+                if first {
+                    // Restart: rotate the cookie, reject the request that used the old one.
+                    std::fs::write(&cookie, "__cookie__:new\n").unwrap();
+                }
+                // base64("__cookie__:new")
+                if auth == "Basic X19jb29raWVfXzpuZXc=" {
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({"result":101,"error":null,"id":1})),
+                    )
+                } else {
+                    (axum::http::StatusCode::UNAUTHORIZED, Json(json!(null)))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config: BitcoindConfig = serde_json::from_value(
+        json!({"rpc_host":"127.0.0.1","rpc_port":port,"cookie_file":cookie}),
+    )
+    .unwrap();
+    let provider = BitcoindProvider::new(config).unwrap();
+    assert_eq!(provider.get_block_height().await.unwrap(), 101);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            "Basic X19jb29raWVfXzpvbGQ=".to_string(), // base64("__cookie__:old")
+            "Basic X19jb29raWVfXzpuZXc=".to_string(),
+        ]
+    );
+    server.abort();
+}
+
+/// A cookie Core does not accept is not retried blindly and is reported as an
+/// authentication failure without the secret.
+#[tokio::test]
+async fn rejected_unchanged_cookie_is_typed_and_not_retried() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let cookie = dir.path().join(".cookie");
+    std::fs::write(&cookie, "__cookie__:SECRET\n").unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = Arc::clone(&hits);
+    let app = Router::new().route(
+        "/",
+        post(move || {
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            async { axum::http::StatusCode::UNAUTHORIZED }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config: BitcoindConfig = serde_json::from_value(
+        json!({"rpc_host":"127.0.0.1","rpc_port":port,"cookie_file":cookie}),
+    )
+    .unwrap();
+    let provider = BitcoindProvider::new(config).unwrap();
+    let error = provider.get_block_height().await.unwrap_err().to_string();
+    assert!(error.contains("authentication failed"), "{error}");
+    assert!(!error.contains("SECRET"), "{error}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    server.abort();
+}

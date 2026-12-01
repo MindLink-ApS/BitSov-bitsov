@@ -442,6 +442,9 @@ pub enum WalletSync {
 pub enum ChainSyncErrorKind {
     SyncFailed,
     RateLimited,
+    /// Bitcoin Core rejected the RPC credentials, even after re-reading the
+    /// configured cookie or password file. Check that file, or restart BitSov.
+    AuthFailed,
 }
 
 /// An observed failure, not an inference from a stale timestamp or a pruned node.
@@ -1278,6 +1281,20 @@ mod chain_rate_limit_tests {
             serde_json::to_value(status).unwrap(),
             serde_json::json!({
                 "state": "stalled", "since": 123, "last_error_kind": "rate_limited"
+            })
+        );
+    }
+
+    #[test]
+    fn owner_status_serializes_auth_failed_kind() {
+        let status = ChainSyncStatus::Stalled {
+            since: 123,
+            last_error_kind: ChainSyncErrorKind::AuthFailed,
+        };
+        assert_eq!(
+            serde_json::to_value(status).unwrap(),
+            serde_json::json!({
+                "state": "stalled", "since": 123, "last_error_kind": "auth_failed"
             })
         );
     }

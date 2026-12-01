@@ -78,8 +78,8 @@ impl BitcoindConfig {
     }
 
     /// Read at point of use so the provider follows Core's cookie rotation.
-    /// The LDK RPC client captures these at startup; restart BitSov after Core
-    /// rotates its cookie. Neither errors nor Debug contain file contents.
+    /// The LDK RPC client calls this again when Core answers HTTP 401.
+    /// Neither errors nor Debug contain file contents.
     pub fn credentials(&self) -> Result<(Zeroizing<String>, Zeroizing<String>), ChainError> {
         self.validate().map_err(|e| ChainError::Backend(e.into()))?;
         let path = self
@@ -228,16 +228,39 @@ impl BitcoindProvider {
         result
     }
 
-    async fn send(&self, method: &str, params: Value) -> Result<Result<Value, i64>, ChainError> {
-        let (user, password) = self.config.credentials()?;
-        let response = self
-            .client
+    async fn post(
+        &self,
+        user: &str,
+        password: &str,
+        body: &Value,
+    ) -> Result<reqwest::Response, ChainError> {
+        self.client
             .post(self.config.url())
-            .basic_auth(user.as_str(), Some(password.as_str()))
-            .json(&json!({"jsonrpc":"1.0","id":1,"method":method,"params":params}))
+            .basic_auth(user, Some(password))
+            .json(body)
             .send()
             .await
-            .map_err(|_| ChainError::Connection("bitcoind RPC request failed".into()))?;
+            .map_err(|_| ChainError::Connection("bitcoind RPC request failed".into()))
+    }
+
+    async fn send(&self, method: &str, params: Value) -> Result<Result<Value, i64>, ChainError> {
+        let body = json!({"jsonrpc":"1.0","id":1,"method":method,"params":params});
+        let (user, password) = self.config.credentials()?;
+        let mut response = self.post(&user, &password, &body).await?;
+        // Core may have rotated its cookie between the read and the request:
+        // re-read once and retry only if the credentials changed.
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let (fresh_user, fresh_password) = self.config.credentials()?;
+            if *fresh_user != *user || *fresh_password != *password {
+                response = self.post(&fresh_user, &fresh_password, &body).await?;
+            }
+        }
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(ChainError::Connection(
+                "bitcoind RPC authentication failed (HTTP 401): check cookie_file or rpc_password_file"
+                    .into(),
+            ));
+        }
         // Core returns HTTP 500 for JSON-RPC errors. Never echo the response
         // body, error message, authentication header or a secret-bearing URL.
         if response.status() != reqwest::StatusCode::INTERNAL_SERVER_ERROR
