@@ -45,7 +45,7 @@ pub(super) struct EsploraChainSource {
 	logger: Arc<Logger>,
 	node_metrics: Arc<RwLock<NodeMetrics>>,
 	/// Set for a running node. Absent in direct client tests, which are not local spends.
-	spend_cancelled: Option<Arc<dyn Fn(Txid) -> bool + Send + Sync>>,
+	submission: Option<Arc<dyn crate::tx_broadcaster::SpendSubmission>>,
 }
 
 // Keep a per-request deadline in addition to the aggregate wallet deadlines.
@@ -77,7 +77,7 @@ impl EsploraChainSource {
 			.build()
 			.map_err(|_| BuildError::EsploraClientSetupFailed)?;
 		let rate_limit = super::rate_limit::RateLimitedTransport::shared(&server_url);
-		let spend_cancelled = None;
+		let submission = None;
 		let esplora_client = EsploraAsyncClient::from_client(server_url, http_client)
             .with_timeout(Duration::from_secs(DEFAULT_ESPLORA_CLIENT_TIMEOUT_SECS))
             .with_transport(rate_limit.clone());
@@ -99,16 +99,24 @@ impl EsploraChainSource {
 			config,
 			logger,
 			node_metrics,
-			spend_cancelled,
+			submission,
 		})
 	}
 
-	pub(super) fn set_spend_cancelled(&mut self, check: Arc<dyn Fn(Txid) -> bool + Send + Sync>) {
-		self.spend_cancelled = Some(check);
+	pub(super) fn set_submission(&mut self, submission: Arc<dyn crate::tx_broadcaster::SpendSubmission>) {
+		self.submission = Some(submission);
 	}
 
-	fn spend_released(&self, txid: Txid) -> bool {
-		self.spend_cancelled.as_ref().is_some_and(|check| check(txid))
+	fn submission_allowed(&self, txid: Txid) -> bool {
+		self.submission.as_ref().map(|gate| gate.submission_allowed(txid)).unwrap_or(true)
+	}
+
+	fn begin_submission(&self, txid: Txid) -> bool {
+		self.submission.as_ref().map(|gate| gate.begin_submission(txid)).unwrap_or(true)
+	}
+
+	fn finish_submission(&self, txid: Txid) -> bool {
+		self.submission.as_ref().map(|gate| gate.finish_submission(txid)).unwrap_or(true)
 	}
 
     pub(super) fn set_transport(&mut self, transport: Arc<dyn esplora_client::r#async::HttpTransport>) {
@@ -404,9 +412,9 @@ impl EsploraChainSource {
     ) -> Result<Option<Result<(), esplora_client::Error>>, tokio::time::error::Elapsed> {
         let txid = tx.compute_txid();
         loop {
-            // Before the wait and again before the POST. A release during the
-            // cooldown must not submit on the next retry, including HTTP 429.
-            if self.spend_released(txid) {
+            // Quiet window and cancellation both refuse the retry, including
+            // one already waiting on HTTP 429.
+            if !self.submission_allowed(txid) {
                 return Ok(None);
             }
             // A single bounded wait, never extended by another package or GET.
@@ -415,10 +423,15 @@ impl EsploraChainSource {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            if self.spend_released(txid) {
+            // Marks the POST in flight only if the permit still allows it.
+            if !self.begin_submission(txid) {
                 return Ok(None);
             }
             let result = tokio::time::timeout(Duration::from_secs(TX_BROADCAST_TIMEOUT_SECS), self.esplora_client.broadcast(tx)).await;
+            // A release or the quiet window during the POST makes the outcome ambiguous.
+            if !self.finish_submission(txid) {
+                return Ok(None);
+            }
             if matches!(&result, Ok(Err(esplora_client::Error::HttpResponse { status: 429, .. }))) {
                 // Retain this transaction while other packages progress independently.
                 continue;

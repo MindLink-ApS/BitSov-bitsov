@@ -104,7 +104,7 @@ impl Wallet {
 		// lead to replay of the same transaction saved in the migration journal.
 		self.record_outgoing_transaction(&mut wallet, tx, local_spends::SpendKind::Onchain)?;
 		drop(wallet);
-		self.broadcaster.arm_local_spend(tx.compute_txid());
+		self.arm_spend(tx.compute_txid());
 		self.broadcaster.broadcast_transactions(&[tx]);
 		Ok(())
 	}

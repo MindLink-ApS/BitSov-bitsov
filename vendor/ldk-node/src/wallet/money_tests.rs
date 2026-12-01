@@ -835,6 +835,7 @@ fn age_reservation(node: &crate::Node, txid: Txid, at: u64, last_seen: Option<u6
 	bytes[13..21].copy_from_slice(&last_seen.unwrap_or(0).to_le_bytes());
 	KVStoreSync::write(&*store, "bitsov_local_spends", "", &txid.to_string(), bytes).unwrap();
 	*node.wallet.local_spends.lock().unwrap() = local_spends::LocalSpends::load(store).unwrap();
+	node.wallet.arm_spend(txid);
 }
 
 #[tokio::test]
@@ -1021,6 +1022,8 @@ async fn rebroadcast_stops_one_hour_before_the_absence_release() {
 struct RebroadcastRetryGate {
 	posts: Mutex<Vec<Txid>>,
 	recover: AtomicBool,
+	/// When set, every POST is 429 until `recover`. Otherwise only repeats are.
+	deny_all: AtomicBool,
 	retry_at: Mutex<Option<Instant>>,
 }
 
@@ -1055,7 +1058,8 @@ impl HttpTransport for RebroadcastRetryGate {
 			let seen = posts.iter().filter(|id| **id == txid).count();
 			posts.push(txid);
 			drop(posts);
-			if seen == 0 {
+			let deny = self.deny_all.load(Ordering::SeqCst) || seen > 0;
+			if !deny {
 				http::Response::builder().status(200).body(String::new()).unwrap()
 			} else if !self.recover.load(Ordering::SeqCst) {
 				*self.retry_at.lock().unwrap() = Some(Instant::now() + Duration::from_secs(300));
@@ -1081,6 +1085,7 @@ async fn released_reservation_stops_a_retained_rebroadcast_retry() {
 	let gate = Arc::new(RebroadcastRetryGate {
 		posts: Mutex::new(Vec::new()),
 		recover: AtomicBool::new(false),
+		deny_all: AtomicBool::new(false),
 		retry_at: Mutex::new(None),
 	});
 	let mut builder = crate::Builder::new();
@@ -1132,6 +1137,211 @@ async fn released_reservation_stops_a_retained_rebroadcast_retry() {
 		"the old payment must not be submitted after the reservation is released"
 	);
 	assert!(node.tx_broadcaster.interrupted_broadcasts().is_empty());
+	stop.send(()).unwrap();
+	worker.await.unwrap();
+}
+
+fn retry_gate(deny_all: bool) -> Arc<RebroadcastRetryGate> {
+	Arc::new(RebroadcastRetryGate {
+		posts: Mutex::new(Vec::new()),
+		recover: AtomicBool::new(false),
+		deny_all: AtomicBool::new(deny_all),
+		retry_at: Mutex::new(None),
+	})
+}
+
+async fn node_with_worker(
+	gate: Arc<RebroadcastRetryGate>,
+) -> (tempfile::TempDir, crate::Node, tokio::sync::watch::Sender<()>, tokio::task::JoinHandle<()>) {
+	let dir = tempfile::tempdir().unwrap();
+	let mut builder = crate::Builder::new();
+	builder.set_network(bitcoin::Network::Regtest);
+	builder.set_entropy_seed_bytes([73; 64]);
+	builder.set_storage_dir_path(dir.path().to_str().unwrap().into());
+	builder.set_chain_source_esplora_with_transport(
+		"https://chain.invalid".into(),
+		None,
+		Arc::clone(&gate) as Arc<dyn HttpTransport>,
+	);
+	let node = builder.build().unwrap();
+	let (stop, receiver) = tokio::sync::watch::channel(());
+	let chain = Arc::clone(&node.chain_source);
+	let manager = Arc::clone(&node.channel_manager);
+	let monitor = Arc::clone(&node.chain_monitor);
+	let worker = tokio::spawn(async move {
+		chain.continuously_process_broadcast_queue(receiver, manager, monitor).await
+	});
+	(dir, node, stop, worker)
+}
+
+async fn wait_posts(gate: &RebroadcastRetryGate, txid: Txid, count: usize) {
+	for _ in 0..100 {
+		tokio::task::yield_now().await;
+		if gate.posts_of(txid) >= count {
+			return;
+		}
+	}
+}
+
+/// Funding and fee-bump broadcasts are LDK's, not the on-chain send path. Their
+/// 429 retry must still stop once the reservation is released.
+#[tokio::test(start_paused = true)]
+async fn funding_and_bump_retries_stop_when_the_reservation_is_released() {
+	for make_tx in [false, true] {
+		let gate = retry_gate(true);
+		let (_dir, node, stop, worker) = node_with_worker(Arc::clone(&gate)).await;
+		fund(&node.wallet);
+		let tx = if make_tx {
+			funding(&node.wallet, 2)
+		} else {
+			node.wallet.sign_psbt_inner(bump_psbt(&node.wallet)).unwrap()
+		};
+		let txid = tx.compute_txid();
+		node.tx_broadcaster.broadcast_transactions(&[&tx]);
+		wait_posts(&gate, txid, 1).await;
+		assert_eq!(gate.posts_of(txid), 1, "the spend must be held on the first 429");
+		age_reservation(&node, txid, local_spends::now() - local_spends::ABSENCE_WINDOW_SECS - 1, None);
+		node.reconcile_local_spend(txid, false).unwrap();
+		assert!(node.local_spend_reservations().iter().all(|row| row.txid != txid));
+		gate.recover.store(true, Ordering::SeqCst);
+		tokio::time::advance(Duration::from_secs(300)).await;
+		for _ in 0..50 {
+			tokio::task::yield_now().await;
+		}
+		assert_eq!(
+			gate.posts_of(txid),
+			1,
+			"a funding or fee-bump retry must not be submitted after release"
+		);
+		stop.send(()).unwrap();
+		worker.await.unwrap();
+	}
+}
+
+/// A 429 retry that reaches the quiet hour must not be submitted, even though
+/// the reservation is still held.
+#[tokio::test(start_paused = true)]
+async fn quiet_window_stops_a_retained_rebroadcast_retry() {
+	let gate = retry_gate(false);
+	let (_dir, node, stop, worker) = node_with_worker(Arc::clone(&gate)).await;
+	fund(&node.wallet);
+	let txid = send(&node.wallet);
+	wait_posts(&gate, txid, 1).await;
+	for _ in 0..100 {
+		tokio::task::yield_now().await;
+		if node.tx_broadcaster.interrupted_broadcasts().is_empty() {
+			break;
+		}
+	}
+	tokio::time::advance(Duration::from_secs(30)).await;
+	assert!(node.wallet.rebroadcast_local_spend(txid, local_spends::now()).unwrap());
+	wait_posts(&gate, txid, 2).await;
+	assert_eq!(gate.posts_of(txid), 2, "the rebroadcast must be held in the 429 retry");
+	let quiet = local_spends::ABSENCE_WINDOW_SECS - local_spends::REBROADCAST_QUIET_SECS;
+	age_reservation(&node, txid, local_spends::now() - quiet - 1, None);
+	assert!(node.local_spend_reservations().iter().any(|row| row.txid == txid));
+	gate.recover.store(true, Ordering::SeqCst);
+	tokio::time::advance(Duration::from_secs(300)).await;
+	for _ in 0..50 {
+		tokio::task::yield_now().await;
+	}
+	assert_eq!(
+		gate.posts_of(txid),
+		2,
+		"a retry inside the quiet hour must not be submitted"
+	);
+	stop.send(()).unwrap();
+	worker.await.unwrap();
+}
+
+/// The POST has already started when release runs. Release waits for it and
+/// keeps the reservation because the submission overlapped the cancel.
+#[derive(Debug)]
+struct HoldGate {
+	posts: Mutex<Vec<Txid>>,
+	entered: AtomicBool,
+	proceed: tokio::sync::Notify,
+}
+
+impl HttpTransport for HoldGate {
+	fn execute(
+		&self, request: reqwest::RequestBuilder,
+	) -> Pin<Box<dyn Future<Output = Result<reqwest::Response, esplora_client::Error>> + Send + '_>>
+	{
+		let request = request.build().unwrap();
+		if request.method() != reqwest::Method::POST {
+			return Box::pin(async { Ok(http::Response::builder().status(200).body(String::new()).unwrap().into()) });
+		}
+		let hex = std::str::from_utf8(request.body().unwrap().as_bytes().unwrap()).unwrap();
+		let tx: Transaction = bitcoin::consensus::encode::deserialize_hex(hex).unwrap();
+		self.posts.lock().unwrap().push(tx.compute_txid());
+		self.entered.store(true, Ordering::SeqCst);
+		Box::pin(async move {
+			self.proceed.notified().await;
+			Ok(http::Response::builder().status(200).body(String::new()).unwrap().into())
+		})
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn release_keeps_the_reservation_when_a_post_is_in_flight() {
+	let dir = tempfile::tempdir().unwrap();
+	let gate = Arc::new(HoldGate {
+		posts: Mutex::new(Vec::new()),
+		entered: AtomicBool::new(false),
+		proceed: tokio::sync::Notify::new(),
+	});
+	let mut builder = crate::Builder::new();
+	builder.set_network(bitcoin::Network::Regtest);
+	builder.set_entropy_seed_bytes([73; 64]);
+	builder.set_storage_dir_path(dir.path().to_str().unwrap().into());
+	builder.set_chain_source_esplora_with_transport(
+		"https://chain.invalid".into(),
+		None,
+		Arc::clone(&gate) as Arc<dyn HttpTransport>,
+	);
+	let node = builder.build().unwrap();
+	let (stop, receiver) = tokio::sync::watch::channel(());
+	let chain = Arc::clone(&node.chain_source);
+	let manager = Arc::clone(&node.channel_manager);
+	let monitor = Arc::clone(&node.chain_monitor);
+	let broadcaster = Arc::clone(&node.tx_broadcaster);
+	let worker = tokio::spawn(async move {
+		chain.continuously_process_broadcast_queue(receiver, manager, monitor).await
+	});
+	fund(&node.wallet);
+	let txid = send(&node.wallet);
+	for _ in 0..100 {
+		tokio::task::yield_now().await;
+		if gate.entered.load(Ordering::SeqCst) {
+			break;
+		}
+	}
+	assert!(gate.entered.load(Ordering::SeqCst), "the POST must be in flight before release");
+	age_reservation(&node, txid, local_spends::now() - local_spends::ABSENCE_WINDOW_SECS - 1, None);
+	let (done_tx, done_rx) = std::sync::mpsc::channel();
+	let started = std::time::Instant::now();
+	let release = std::thread::spawn(move || {
+		let result = node.reconcile_local_spend(txid, false);
+		let kept = node.local_spend_reservations().iter().any(|row| row.txid == txid);
+		let _ = done_tx.send(());
+		(result, kept)
+	});
+	while !broadcaster.local_spend_cancelled(txid) {
+		assert!(started.elapsed() < std::time::Duration::from_secs(2), "release did not cancel");
+		tokio::task::yield_now().await;
+	}
+	gate.proceed.notify_one();
+	while done_rx.try_recv().is_err() {
+		assert!(
+			started.elapsed() < std::time::Duration::from_secs(2),
+			"release timed out instead of observing the in-flight POST"
+		);
+		tokio::task::yield_now().await;
+	}
+	let (result, kept) = release.join().unwrap();
+	assert!(result.is_err(), "an in-flight POST makes release fail closed");
+	assert!(kept, "the reservation stays while the submission is ambiguous");
 	stop.send(()).unwrap();
 	worker.await.unwrap();
 }

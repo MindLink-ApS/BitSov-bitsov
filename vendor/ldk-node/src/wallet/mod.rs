@@ -93,6 +93,7 @@ impl Wallet {
 		logger: Arc<Logger>,
 	) -> Result<Self, Error> {
 		let local_spends = local_spends::LocalSpends::load(Arc::clone(&wallet_persister.kv_store))?;
+		let deadlines = local_spends.broadcast_deadlines();
 		if local_spends.unreadable_rows > 0 {
 			log_warn!(
 				logger,
@@ -102,7 +103,7 @@ impl Wallet {
 		}
 		let inner = Mutex::new(wallet);
 		let persister = Mutex::new(wallet_persister);
-		Ok(Self {
+		let wallet = Self {
 			inner,
 			persister,
 			broadcaster,
@@ -112,7 +113,17 @@ impl Wallet {
 			logger,
 			local_spends: Mutex::new(local_spends),
 			operation_lock: Arc::new(tokio::sync::Mutex::new(())),
-		})
+		};
+		for (txid, quiet_at) in deadlines {
+			wallet.broadcaster.arm_local_spend(txid, quiet_at);
+		}
+		Ok(wallet)
+	}
+
+	pub(super) fn arm_spend(&self, txid: Txid) {
+		if let Some(quiet_at) = self.local_spends.lock().unwrap().quiet_deadline(txid) {
+			self.broadcaster.arm_local_spend(txid, quiet_at);
+		}
 	}
 
 	pub(crate) fn get_full_scan_request(&self) -> FullScanRequest<KeychainKind> {
@@ -147,9 +158,11 @@ impl Wallet {
 		let update = update.into();
 		for (txid, _) in &update.tx_update.seen_ats {
 			self.local_spends.lock().unwrap().verified(*txid)?;
+			self.arm_spend(*txid);
 		}
 		for (_, txid) in &update.tx_update.anchors {
 			self.local_spends.lock().unwrap().verified(*txid)?;
+			self.arm_spend(*txid);
 		}
 		match locked_wallet.apply_update(update) {
 			Ok(()) => {
@@ -181,7 +194,9 @@ impl Wallet {
 	) -> Result<(), Error> {
 		let mut locked_wallet = self.inner.lock().unwrap();
 		for (tx, _) in &unconfirmed_txs {
-			self.local_spends.lock().unwrap().verified(tx.compute_txid())?;
+			let txid = tx.compute_txid();
+			self.local_spends.lock().unwrap().verified(txid)?;
+			self.arm_spend(txid);
 		}
 		locked_wallet.apply_unconfirmed_txs(unconfirmed_txs);
 		locked_wallet.apply_evicted_txs(evicted_txids);
@@ -428,6 +443,9 @@ impl Wallet {
 			}
 			return Err(error);
 		}
+		// Funding, fee bumps, and on-chain sends all get a permit before anyone
+		// can broadcast them. Release cancels that permit.
+		self.arm_spend(tx.compute_txid());
 		Ok(())
 	}
 
@@ -435,26 +453,35 @@ impl Wallet {
 		&self,
 		wallet: &PersistedWallet<KVStoreWalletPersister>,
 	) -> Result<(), Error> {
-		let mut local = self.local_spends.lock().unwrap();
-		let height = wallet.latest_checkpoint().height();
-		for tx in wallet.transactions() {
-			if let bdk_chain::ChainPosition::Confirmed { anchor, .. } = tx.chain_position {
-				// Confirmation makes change usable, but a shallow reorg can return
-				// this signed spend (or its replacement) to the mempool. Keep its
-				// durable input ownership until the same finality as payments.
-				if height.saturating_sub(anchor.block_id.height) >= ANTI_REORG_DELAY - 1 {
-					local.finalized(&tx.tx_node.tx)?;
-				} else {
-					local.verified(tx.tx_node.txid)?;
+		let mut verified = Vec::new();
+		{
+			let mut local = self.local_spends.lock().unwrap();
+			let height = wallet.latest_checkpoint().height();
+			for tx in wallet.transactions() {
+				if let bdk_chain::ChainPosition::Confirmed { anchor, .. } = tx.chain_position {
+					// Confirmation makes change usable, but a shallow reorg can return
+					// this signed spend (or its replacement) to the mempool. Keep its
+					// durable input ownership until the same finality as payments.
+					if height.saturating_sub(anchor.block_id.height) >= ANTI_REORG_DELAY - 1 {
+						local.finalized(&tx.tx_node.tx)?;
+					} else {
+						local.verified(tx.tx_node.txid)?;
+						verified.push(tx.tx_node.txid);
+					}
 				}
 			}
+		}
+		for txid in verified {
+			self.arm_spend(txid);
 		}
 		Ok(())
 	}
 
 	pub(crate) fn transaction_verified(&self, txid: Txid) -> Result<(), Error> {
 		let _wallet = self.inner.lock().unwrap();
-		self.local_spends.lock().unwrap().verified(txid)
+		self.local_spends.lock().unwrap().verified(txid)?;
+		self.arm_spend(txid);
+		Ok(())
 	}
 
 	pub(crate) fn discard_funding(
@@ -553,9 +580,10 @@ impl Wallet {
 			if Self::has_confirmed_input_spend(&wallet, &tx) {
 				return Ok(false);
 			}
-			// The permit is armed before enqueue. Release flips it before the
-			// inputs can be selected, including while a 429 retry is waiting.
-			self.broadcaster.arm_local_spend(txid);
+			// Refresh the quiet deadline under the reservation lock, then enqueue.
+			if let Some(quiet_at) = local.quiet_deadline(txid) {
+				self.broadcaster.arm_local_spend(txid, quiet_at);
+			}
 			self.broadcaster.broadcast_transactions(&[&tx]);
 			true
 		};
@@ -600,19 +628,26 @@ impl Wallet {
 		wallet: &mut PersistedWallet<KVStoreWalletPersister>,
 		tx: &Transaction,
 	) -> Result<(), Error> {
+		let txid = tx.compute_txid();
+		// Stop new retries, then wait for a POST that already started. If that
+		// attempt's outcome is ambiguous, keep the reservation.
+		if self.broadcaster.stop_for_release(txid).is_err() {
+			log_error!(
+				self.logger,
+				"Refusing to release {} while a broadcast attempt is still in flight",
+				txid
+			);
+			return Err(Error::WalletOperationFailed);
+		}
 		let now = local_spends::now().saturating_add(1);
 		wallet.cancel_tx(tx);
-		wallet.apply_evicted_txs([(tx.compute_txid(), now)]);
-		wallet
-			.persist(&mut self.persister.lock().unwrap())
-			.map_err(|_| Error::PersistenceFailed)?;
-		// Retain durable retry ownership if eviction cannot be persisted. A
-		// restart must still be able to reconcile an already-broadcast spend.
-		// Stop retries before the reservation drops. Inputs stay unspendable
-		// until that drop, so a waiting worker cannot submit after release.
-		let mut local = self.local_spends.lock().unwrap();
-		self.broadcaster.cancel_local_spend(tx.compute_txid());
-		local.abandon(tx.compute_txid())
+		wallet.apply_evicted_txs([(txid, now)]);
+		if wallet.persist(&mut self.persister.lock().unwrap()).is_err() {
+			// Eviction did not stick. Keep the reservation and let retries resume.
+			self.broadcaster.resume_local_spend(txid);
+			return Err(Error::PersistenceFailed);
+		}
+		self.local_spends.lock().unwrap().abandon(txid)
 	}
 
 	pub(crate) fn get_new_address(&self) -> Result<bitcoin::Address, Error> {
@@ -881,7 +916,7 @@ impl Wallet {
 		};
 
 		let txid = tx.compute_txid();
-		self.broadcaster.arm_local_spend(txid);
+		self.arm_spend(txid);
 		self.broadcaster.broadcast_transactions(&[&tx]);
 
 		match send_amount {

@@ -10,30 +10,115 @@ use std::ops::Deref;
 use bitcoin::{Transaction, Txid};
 use lightning::chain::chaininterface::BroadcasterInterface;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, Mutex, MutexGuard};
 use tokio::time::Instant;
 
-/// In-memory stop for one local spend. Flipped before its inputs are released
-/// so a worker already waiting on a retry does not submit the old transaction.
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+struct PermitState {
+    cancelled: bool,
+    /// Unix second when retries must stop. This is the start of the quiet window.
+    quiet_at: u64,
+    inflight: usize,
+    /// A POST was in flight after the spend was no longer allowed to broadcast.
+    ambiguous: bool,
+}
+
+/// In-memory stop for one reserved spend. The retry loop checks it before and
+/// after every submission. Release waits until no POST is in flight.
 struct LocalSpendPermit {
-    cancelled: AtomicBool,
+    state: StdMutex<PermitState>,
+    idle: Condvar,
 }
 
 impl LocalSpendPermit {
-    fn new() -> Arc<Self> {
-        Arc::new(Self { cancelled: AtomicBool::new(false) })
+    fn new(quiet_at: u64) -> Arc<Self> {
+        Arc::new(Self {
+            state: StdMutex::new(PermitState {
+                cancelled: false,
+                quiet_at,
+                inflight: 0,
+                ambiguous: false,
+            }),
+            idle: Condvar::new(),
+        })
     }
 
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+    fn allows(&self, at: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.cancelled && at < state.quiet_at
+    }
+
+    fn set_quiet_at(&self, quiet_at: u64) {
+        let mut state = self.state.lock().unwrap();
+        if !state.cancelled {
+            state.quiet_at = quiet_at;
+        }
+    }
+
+    /// Mark a POST as started. False means the caller must not send.
+    fn begin(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.cancelled || unix_now() >= state.quiet_at {
+            return false;
+        }
+        state.inflight += 1;
+        true
+    }
+
+    /// Finish the POST. False means it overlapped a cancel or the quiet window.
+    fn finish(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.inflight = state.inflight.saturating_sub(1);
+        let allowed = !state.cancelled && unix_now() < state.quiet_at;
+        if !allowed {
+            state.ambiguous = true;
+        }
+        if state.inflight == 0 {
+            self.idle.notify_all();
+        }
+        allowed
+    }
+
+    fn cancel_and_wait(&self, timeout: Duration) -> Result<(), ()> {
+        let mut state = self.state.lock().unwrap();
+        state.cancelled = true;
+        let started = std::time::Instant::now();
+        while state.inflight > 0 {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(());
+            }
+            let (guard, status) = self.idle.wait_timeout(state, remaining).unwrap();
+            state = guard;
+            if status.timed_out() && state.inflight > 0 {
+                return Err(());
+            }
+        }
+        if state.ambiguous { Err(()) } else { Ok(()) }
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.state.lock().unwrap().cancelled
     }
+
+    fn resume(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.ambiguous {
+            state.cancelled = false;
+        }
+    }
+}
+
+/// What the Esplora retry loop asks before and after each POST.
+pub(crate) trait SpendSubmission: Send + Sync {
+    fn submission_allowed(&self, txid: Txid) -> bool;
+    fn begin_submission(&self, txid: Txid) -> bool;
+    fn finish_submission(&self, txid: Txid) -> bool;
 }
 
 use crate::logger::{log_error, LdkLogger};
@@ -71,25 +156,33 @@ where
         }
     }
 
-    /// Remember a local spend so a later release can stop its broadcast retries.
-    /// A permit that is already cancelled stays cancelled.
-    pub(crate) fn arm_local_spend(&self, txid: Txid) {
-        self.local_permits.lock().unwrap().entry(txid).or_insert_with(LocalSpendPermit::new);
+    /// Remember a reserved spend. `quiet_at` is the unix second when retries stop.
+    /// A cancelled permit stays cancelled.
+    pub(crate) fn arm_local_spend(&self, txid: Txid, quiet_at: u64) {
+        let mut permits = self.local_permits.lock().unwrap();
+        let permit = permits.entry(txid).or_insert_with(|| LocalSpendPermit::new(quiet_at)).clone();
+        drop(permits);
+        permit.set_quiet_at(quiet_at);
     }
 
-    /// Stop every retry of this local spend. Call this before its inputs can be selected again.
-    pub(crate) fn cancel_local_spend(&self, txid: Txid) {
-        if let Some(permit) = self.local_permits.lock().unwrap().get(&txid) {
-            permit.cancel();
+    /// Cancel retries and wait until any POST that already started has finished.
+    /// `Err` means the outcome is ambiguous or still in flight: keep the reservation.
+    pub(crate) fn stop_for_release(&self, txid: Txid) -> Result<(), ()> {
+        let permit = self.local_permits.lock().unwrap().get(&txid).cloned();
+        let Some(permit) = permit else { return Ok(()) };
+        permit.cancel_and_wait(Duration::from_secs(crate::config::TX_BROADCAST_TIMEOUT_SECS + 2))
+    }
+
+    /// Eviction could not be persisted. Keep broadcasting unless a POST already
+    /// overlapped the cancelled release.
+    pub(crate) fn resume_local_spend(&self, txid: Txid) {
+        if let Some(permit) = self.local_permits.lock().unwrap().get(&txid).cloned() {
+            permit.resume();
         }
     }
 
     pub(crate) fn local_spend_cancelled(&self, txid: Txid) -> bool {
-        self.local_permits
-            .lock()
-            .unwrap()
-            .get(&txid)
-            .is_some_and(|permit| permit.is_cancelled())
+        self.local_permits.lock().unwrap().get(&txid).is_some_and(|permit| permit.is_cancelled())
     }
 
     // Save before the first await. A dropped/aborted worker leaves this package
@@ -119,6 +212,32 @@ where
         &self,
     ) -> MutexGuard<'_, mpsc::Receiver<Vec<Transaction>>> {
         self.queue_receiver.lock().await
+    }
+}
+
+impl<L: Deref + Send + Sync> SpendSubmission for TransactionBroadcaster<L>
+where
+    L::Target: LdkLogger,
+{
+    fn submission_allowed(&self, txid: Txid) -> bool {
+        match self.local_permits.lock().unwrap().get(&txid) {
+            Some(permit) => permit.allows(unix_now()),
+            None => true,
+        }
+    }
+
+    fn begin_submission(&self, txid: Txid) -> bool {
+        match self.local_permits.lock().unwrap().get(&txid).cloned() {
+            Some(permit) => permit.begin(),
+            None => true,
+        }
+    }
+
+    fn finish_submission(&self, txid: Txid) -> bool {
+        match self.local_permits.lock().unwrap().get(&txid).cloned() {
+            Some(permit) => permit.finish(),
+            None => true,
+        }
     }
 }
 

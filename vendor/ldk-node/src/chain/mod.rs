@@ -172,9 +172,8 @@ impl ChainSource {
 		)?;
         if let Some(transport) = transport { esplora_chain_source.set_transport(transport); }
 		let broadcaster = Arc::clone(&tx_broadcaster);
-		esplora_chain_source.set_spend_cancelled(Arc::new(move |txid| {
-			broadcaster.local_spend_cancelled(txid)
-		}));
+		esplora_chain_source
+			.set_submission(broadcaster as Arc<dyn crate::tx_broadcaster::SpendSubmission>);
 		let kind = ChainSourceKind::Esplora(esplora_chain_source);
 		Ok((Self { kind, tx_broadcaster, logger, sync_health: RwLock::new(SyncHealth::default()), funding_verifier: RwLock::new(None) }, None))
 	}

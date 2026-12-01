@@ -244,6 +244,27 @@ impl LocalSpends {
 			.collect()
 	}
 
+	fn anchor(spend: &Spend) -> u64 {
+		spend.last_seen_at.unwrap_or(spend.created_at).max(spend.created_at)
+	}
+
+	/// Unix second when a retry must stop: one quiet hour before the release.
+	pub(super) fn quiet_deadline(&self, txid: Txid) -> Option<u64> {
+		self.spends.get(&txid).map(|spend| {
+			Self::anchor(spend)
+				.saturating_add(ABSENCE_WINDOW_SECS.saturating_sub(REBROADCAST_QUIET_SECS))
+		})
+	}
+
+	pub(super) fn broadcast_deadlines(&self) -> Vec<(Txid, u64)> {
+		self.spends
+			.iter()
+			.map(|(txid, spend)| {
+				(*txid, Self::anchor(spend).saturating_add(ABSENCE_WINDOW_SECS.saturating_sub(REBROADCAST_QUIET_SECS)))
+			})
+			.collect()
+	}
+
 	/// Age is measured from the later of creation and the last chain-source
 	/// sighting. A legacy verified row without a sighting uses its creation time.
 	pub(super) fn expired(&self, txid: Txid, at: u64) -> bool {
