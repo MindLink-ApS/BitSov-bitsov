@@ -100,11 +100,24 @@ impl ReloadingRpcClient {
 		Arc::clone(&self.current.read().unwrap().1)
 	}
 
-	/// Installs re-read credentials. Returns a client only if they changed.
-	fn reload_client(&self) -> Option<Arc<RpcClient>> {
-		let (user, password) = (self.reload.as_ref()?.0)()?;
+	/// Returns the client to retry with after `used` got HTTP 401, or `None`
+	/// if there is nothing newer to try. Under the write lock, a client that
+	/// another request installed since `used` wins; otherwise the credentials
+	/// are re-read and installed only if they changed.
+	fn reload_client(&self, used: &Arc<RpcClient>) -> Option<Arc<RpcClient>> {
+		let reload = self.reload.as_ref()?;
+		{
+			let current = self.current.read().unwrap();
+			if !Arc::ptr_eq(&current.1, used) {
+				return Some(Arc::clone(&current.1));
+			}
+		}
+		let (user, password) = (reload.0)()?;
 		let credentials = encode_credentials(&user, &password);
 		let mut current = self.current.write().unwrap();
+		if !Arc::ptr_eq(&current.1, used) {
+			return Some(Arc::clone(&current.1));
+		}
 		if current.0 == credentials {
 			return None;
 		}
@@ -123,13 +136,11 @@ impl ReloadingRpcClient {
 		let used = self.client();
 		let mut result = used.call_method(method, params).await;
 		if matches!(&result, Err(e) if is_auth_failure(e)) {
-			// Another request may already have installed the new credentials.
-			let fresh = self.client();
-			let reloaded = Arc::ptr_eq(&fresh, &used);
-			let retry = if reloaded { self.reload_client() } else { Some(fresh) };
-			if let Some(client) = retry {
+			// Another request may already have installed the new credentials;
+			// `reload_client` re-checks that under the lock before re-reading.
+			if let Some(client) = self.reload_client(&used) {
 				result = client.call_method(method, params).await;
-				if reloaded && result.is_ok() {
+				if result.is_ok() {
 					log::warn!(target: "ldk_node::chain_sync",
 						"chain_auth_reloaded source=bitcoind: Bitcoin Core RPC credentials re-read after rotation");
 				}
@@ -273,6 +284,31 @@ mod bitsov_cookie_rotation_tests {
 			let (user, password) = text.trim_end().split_once(':')?;
 			Some((user.to_string(), password.to_string()))
 		})
+	}
+
+	/// Two requests that both got 401 with the old client: whichever reloads
+	/// second must still get the newly installed client, not `None`.
+	#[test]
+	fn concurrent_401s_both_retry_with_the_installed_client() {
+		let dir = tempfile::tempdir().unwrap();
+		let cookie = dir.path().join(".cookie");
+		std::fs::write(&cookie, "__cookie__:old\n").unwrap();
+		let client = ReloadingRpcClient::new(
+			"127.0.0.1".into(),
+			1,
+			"__cookie__".into(),
+			"old".into(),
+			Some(cookie_reload(cookie.clone())),
+		);
+		let used_a = client.client();
+		let used_b = client.client();
+		std::fs::write(&cookie, "__cookie__:new\n").unwrap();
+		let first = client.reload_client(&used_a).expect("first reload installs new credentials");
+		assert!(!Arc::ptr_eq(&first, &used_a));
+		let second = client.reload_client(&used_b).expect("second request retries too");
+		assert!(Arc::ptr_eq(&first, &second));
+		// A request that already used the installed client has nothing newer.
+		assert!(client.reload_client(&second).is_none());
 	}
 
 	#[tokio::test]
