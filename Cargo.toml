@@ -65,7 +65,7 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-feature
 
 # Metrics / observability (P10: runtime monitoring)
 metrics = "0.24"
-metrics-exporter-prometheus = { version = "0.16", default-features = false }
+metrics-exporter-prometheus = { version = "0.18", default-features = false }
 
 # Cryptography
 ed25519-dalek = { version = "2.1", features = ["serde", "rand_core", "zeroize"] }
