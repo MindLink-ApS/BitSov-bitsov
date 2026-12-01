@@ -444,12 +444,23 @@ shares its observation between quoting and payment where possible, for at
 most 30 seconds; a longer wait for an invoice or admission refreshes it before
 dispatch. Without a usable observation, nothing is paid.
 
+A live channel open (`POST /api/v1/payments/open-channel` without `dry_run`)
+and an on-chain send (`POST /api/v1/payments/send-onchain`) also need a usable
+tip. Without one they answer `503` `"code":"not_ready","reason":"chain_unavailable"`
+before an operation is recorded, before any wallet input is reserved and
+before anything is signed or broadcast; a retry with the same `operation_id`
+or `request_id` may dispatch once the tip is usable again. A channel-open
+preview (`dry_run`) does not need the tip, and a recorded operation still
+answers from its record. The tip read can be up to 30 seconds old, so this
+narrows, but does not close, the window in which an outage that starts just
+before the request lets it through.
+
 Direct invoice and keysend payments are outside this peer-price check, both
 with the owner's credential and with a paired spend grant. Paired payments
-still enforce the grant's payee, amount and routing-fee limits. On-chain sends,
-channel opens, liquidity and sponsor gifts are also outside this check, as
-are the dormant daily hosting keysend and opt-in invite auto-channel opens.
-These payment classes are not priced against this tip.
+still enforce the grant's payee, amount and routing-fee limits. Liquidity and
+sponsor gifts are also outside this check, as are the dormant daily hosting
+keysend and opt-in invite auto-channel opens. These payment classes are not
+priced against this tip.
 
 A wrapped source that has refused itself for good (another network) serves
 no kept tip either.
