@@ -31,12 +31,14 @@ struct Options {
     network: &'static str,
     session: bool,
     ln_key: bool,
+    /// The contact's Lightning key is known but carries no identity binding.
+    unsigned_ln_key: bool,
     prior_admission: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { network: "regtest", session: true, ln_key: true, prior_admission: true }
+        Self { network: "regtest", session: true, ln_key: true, unsigned_ln_key: false, prior_admission: true }
     }
 }
 
@@ -72,7 +74,9 @@ async fn fixture_on(
     let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new());
     let mut state = common::test_state_with_lightning(wallet.clone());
     Arc::get_mut(&mut state).unwrap().session_manager = sessions;
-    if options.ln_key {
+    if options.unsigned_ln_key {
+        state.peer_ln_pubkeys.lock().await.insert(peer, konsensus_api::state::PeerLightningKey::Unsigned);
+    } else if options.ln_key {
         state.peer_ln_pubkeys.lock().await.insert(
             peer,
             konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "ab".repeat(32))),
@@ -213,11 +217,11 @@ async fn offline_compose_without_opt_in_is_refused_and_not_held() {
 }
 
 #[tokio::test]
-async fn held_delivery_requires_prior_settled_admission_session_and_lightning_key() {
+async fn held_delivery_requires_prior_settled_admission_session_and_bound_lightning_key() {
     for (options, why) in [
         (Options { prior_admission: false, ..Default::default() }, "no prior settled admission"),
         (Options { session: false, ..Default::default() }, "no ratchet session"),
-        (Options { ln_key: false, ..Default::default() }, "no verified Lightning key"),
+        (Options { unsigned_ln_key: true, ..Default::default() }, "an unbound Lightning key"),
     ] {
         let fx = fixture(options).await;
         let op = id();
@@ -460,4 +464,28 @@ async fn mainnet_refuses_the_opt_in_and_never_pays_a_carried_over_held_row() {
     assert_eq!(fx.payments().await, 0, "recovery never spends a held row on mainnet");
     assert!(fx.sent().is_empty());
     assert_ne!(fx.row(&op).await.unwrap().state, "paid");
+}
+
+#[tokio::test]
+async fn delivery_waits_for_the_contacts_verified_lightning_key() {
+    // Offline contacts are dropped from the in-memory key map, so a held
+    // compose accepts a missing key; delivery pays only a verified one.
+    let fx = fixture(Options { ln_key: false, ..Default::default() }).await;
+    let op = id();
+    let (_, held) = fx.compose(&op, "key comes later", true, 50_000).await;
+    assert_eq!(held["state"], "held", "{held}");
+    fx.connect();
+    fx.price(2_000).await;
+    fx.sweep().await;
+    assert_eq!(fx.row(&op).await.unwrap().state, "held");
+    assert_eq!(fx.payments().await, 0, "no key, no payment");
+    fx.state.peer_ln_pubkeys.lock().await.insert(fx.peer,
+        konsensus_api::state::PeerLightningKey::Unsigned);
+    fx.sweep().await;
+    assert_eq!(fx.row(&op).await.unwrap().state, "held");
+    assert_eq!(fx.payments().await, 0, "an unbound key is never paid");
+    fx.state.peer_ln_pubkeys.lock().await.insert(fx.peer,
+        konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "ab".repeat(32))));
+    fx.sweep().await;
+    assert_eq!(fx.payments().await, 1);
 }

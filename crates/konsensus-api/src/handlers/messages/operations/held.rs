@@ -108,12 +108,15 @@ pub(super) async fn compose(
             .ok_or_else(|| ApiError::PriceCapExceeded("recipient cap missing".into()))?),
         None => None,
     };
-    // Contacts only: a prior settled, recipient-bound admission, a ratchet
-    // session that can send, and the contact's verified Lightning key.
+    // Contacts only: a prior settled, recipient-bound admission and a ratchet
+    // session that can send. The contact's Lightning key is learned again on
+    // every connection and dropped from memory while it is offline, so an
+    // offline contact has none here; a key known to be unbound (unsigned)
+    // refuses now, and delivery waits for a verified key (see `deliver`).
     let f1 = || ApiError::BadRequest(F1_REFUSAL.into()).with_reason("held_needs_prior_admission");
     if !state.storage.has_settled_delivery_to(&peer.to_hex()).await.map_err(storage)?
         || !state.session_manager.can_send(&peer).await
-        || !matches!(state.peer_ln_pubkeys.lock().await.get(&peer), Some(PeerLightningKey::Verified(_)))
+        || matches!(state.peer_ln_pubkeys.lock().await.get(&peer), Some(PeerLightningKey::Unsigned))
     {
         return Err(f1());
     }
@@ -240,6 +243,10 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
     let mut data = recovery(&op)?;
     let terms = data.held.clone().ok_or_else(|| storage("held operation without consented caps"))?;
     let kind = u16::try_from(op.kind).map_err(storage)?;
+    // Pay only the contact's identity-bound key, learned on this connection.
+    let Some(PeerLightningKey::Verified(ln_key)) = state.peer_ln_pubkeys.lock().await.get(&peer).cloned() else {
+        return Ok(());
+    };
     if !state.lightning.money_ready().await {
         return Ok(());
     }
@@ -251,6 +258,9 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
         return Ok(());
     };
     let price = super::super::caps::payable(quoted);
+    if !lightning_path_ready(state, &ln_key, price).await {
+        return Ok(());
+    }
     let direct = super::super::caps::direct_channel(state, &peer, &[price]).await;
     let fee_cap = if direct { Some(0) } else { terms.max_routing_fee_msat };
     if terms.max_recipient_msat.is_some_and(|cap| price > cap) {
@@ -300,6 +310,25 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
     tracing::info!(operation_id = %operation.id, peer = %peer, amount_msat = amount, delivered,
         "held message paid on reconnect");
     Ok(())
+}
+
+/// Whether a payment of `amount` can leave now. Right after the contact
+/// reconnects its direct channel is still being re-established; trying then
+/// fails at the wallet (an unpaid attempt, but a recorded one), so wait for a
+/// usable channel. A backend that lists no channels leaves it to the wallet.
+async fn lightning_path_ready(state: &AppState, ln_key: &str, amount: u64) -> bool {
+    let Ok(channels) = state.lightning.list_channels().await else { return false };
+    if channels.is_empty() {
+        return true;
+    }
+    let usable = |c: &&konsensus_core::traits::lightning::ChannelInfo| {
+        c.active && c.is_channel_ready != Some(false) && c.outbound_capacity_msat.is_some_and(|cap| cap >= amount)
+    };
+    let direct: Vec<_> = channels.iter().filter(|c| c.peer_pubkey.eq_ignore_ascii_case(ln_key)).collect();
+    if !direct.is_empty() && !direct.iter().any(|c| c.active) {
+        return false;
+    }
+    channels.iter().any(|c| usable(&c))
 }
 
 /// The payment did not settle. Positive evidence of non-dispatch returns the
