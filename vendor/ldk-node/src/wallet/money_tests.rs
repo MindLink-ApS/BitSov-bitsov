@@ -1,6 +1,107 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use super::*;
 use bitcoin::{OutPoint, Sequence, TxIn, Witness};
-use lightning::util::persist::KVStoreSync;
+use lightning::chain::chaininterface::BroadcasterInterface;
+use lightning::io;
+use lightning::util::persist::{KVStore, KVStoreSync};
+
+use crate::io::test_utils::InMemoryStore;
+use crate::types::DynStore;
+
+/// Fails writes and removes in the local-spend namespace. Every other key,
+/// including the BDK wallet, keeps working. Counters record that both failures
+/// were actually injected.
+struct LocalSpendFaultStore {
+	inner: InMemoryStore,
+	fail: AtomicBool,
+	failed_writes: AtomicUsize,
+	failed_removes: AtomicUsize,
+}
+
+impl LocalSpendFaultStore {
+	fn new() -> Self {
+		Self {
+			inner: InMemoryStore::new(),
+			fail: AtomicBool::new(false),
+			failed_writes: AtomicUsize::new(0),
+			failed_removes: AtomicUsize::new(0),
+		}
+	}
+
+	fn fail_local_spend_persistence(&self, fail: bool) {
+		self.fail.store(fail, Ordering::SeqCst);
+	}
+
+	fn rejects(&self, primary_namespace: &str) -> bool {
+		self.fail.load(Ordering::SeqCst) && primary_namespace == "bitsov_local_spends"
+	}
+}
+
+impl KVStoreSync for LocalSpendFaultStore {
+	fn read(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> io::Result<Vec<u8>> {
+		KVStoreSync::read(&self.inner, primary_namespace, secondary_namespace, key)
+	}
+
+	fn write(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+	) -> io::Result<()> {
+		if self.rejects(primary_namespace) {
+			self.failed_writes.fetch_add(1, Ordering::SeqCst);
+			return Err(io::Error::new(io::ErrorKind::Other, "injected local spend write failure"));
+		}
+		KVStoreSync::write(&self.inner, primary_namespace, secondary_namespace, key, buf)
+	}
+
+	fn remove(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+	) -> io::Result<()> {
+		if self.rejects(primary_namespace) {
+			self.failed_removes.fetch_add(1, Ordering::SeqCst);
+			return Err(io::Error::new(io::ErrorKind::Other, "injected local spend remove failure"));
+		}
+		KVStoreSync::remove(&self.inner, primary_namespace, secondary_namespace, key, lazy)
+	}
+
+	fn list(&self, primary_namespace: &str, secondary_namespace: &str) -> io::Result<Vec<String>> {
+		KVStoreSync::list(&self.inner, primary_namespace, secondary_namespace)
+	}
+}
+
+impl KVStore for LocalSpendFaultStore {
+	fn read(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, io::Error>> + 'static + Send>> {
+		let res = KVStoreSync::read(self, primary_namespace, secondary_namespace, key);
+		Box::pin(async move { res })
+	}
+
+	fn write(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+	) -> Pin<Box<dyn Future<Output = Result<(), io::Error>> + 'static + Send>> {
+		let res = KVStoreSync::write(self, primary_namespace, secondary_namespace, key, buf);
+		Box::pin(async move { res })
+	}
+
+	fn remove(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+	) -> Pin<Box<dyn Future<Output = Result<(), io::Error>> + 'static + Send>> {
+		let res = KVStoreSync::remove(self, primary_namespace, secondary_namespace, key, lazy);
+		Box::pin(async move { res })
+	}
+
+	fn list(
+		&self, primary_namespace: &str, secondary_namespace: &str,
+	) -> Pin<Box<dyn Future<Output = Result<Vec<String>, io::Error>> + 'static + Send>> {
+		let res = KVStoreSync::list(self, primary_namespace, secondary_namespace);
+		Box::pin(async move { res })
+	}
+}
 
 fn node(dir: &std::path::Path) -> crate::Node {
 	let mut builder = crate::Builder::new();
@@ -642,6 +743,70 @@ fn failed_bdk_persist_does_not_pin_prebroadcast_funding() {
 	assert_distinct_inputs(&first, &second);
 }
 
+fn fault_node(dir: &std::path::Path, store: &Arc<LocalSpendFaultStore>) -> crate::Node {
+	let mut builder = crate::Builder::new();
+	builder.set_network(bitcoin::Network::Regtest);
+	builder.set_entropy_seed_bytes([73; 64]);
+	builder.set_storage_dir_path(dir.to_str().unwrap().into());
+	let kv_store: Arc<DynStore> = Arc::clone(store) as Arc<DynStore>;
+	builder.build_with_store(kv_store).unwrap()
+}
+
+/// The reservation write and the cleanup removal both fail. The in-memory
+/// on-chain row stays, but it was never persisted and must not be broadcast.
+/// A restart has no reservation at all.
+#[tokio::test]
+async fn failed_reservation_and_cleanup_writes_are_not_rebroadcast() {
+	let dir = tempfile::tempdir().unwrap();
+	let store = Arc::new(LocalSpendFaultStore::new());
+	let node = fault_node(dir.path(), &store);
+	fund(&node.wallet);
+	store.fail_local_spend_persistence(true);
+	let address = node.wallet.get_new_address().unwrap();
+	let error = node
+		.wallet
+		.send_to_address(
+			&address,
+			OnchainSendAmount::ExactRetainingReserve {
+				amount_sats: 80_000,
+				cur_anchor_reserve_sats: 0,
+			},
+			Some(FeeRate::from_sat_per_vb(2).unwrap()),
+		)
+		.unwrap_err();
+	assert_eq!(error, Error::PersistenceFailed);
+	assert!(store.failed_writes.load(Ordering::SeqCst) >= 1, "the reservation write must fail");
+	assert!(store.failed_removes.load(Ordering::SeqCst) >= 1, "the cleanup removal must fail");
+	let reserved = node.local_spend_reservations();
+	assert_eq!(reserved.len(), 1, "the failed pre-broadcast row stays in memory");
+	let txid = reserved[0].txid;
+	assert!(
+		KVStoreSync::list(&*store, "bitsov_local_spends", "").unwrap().is_empty(),
+		"a failed reservation write must not become durable"
+	);
+	assert!(!node.wallet.rebroadcast_local_spend(txid, local_spends::now()).unwrap());
+	node.reconcile_local_spend(txid, false).unwrap();
+	let mut queue = node.tx_broadcaster.get_broadcast_queue().await;
+	assert!(
+		queue.try_recv().is_err(),
+		"absence reconciliation must not broadcast a row that has no durable reservation"
+	);
+	drop(queue);
+	drop(node);
+	store.fail_local_spend_persistence(false);
+	let restarted = fault_node(dir.path(), &store);
+	assert!(
+		restarted.local_spend_reservations().iter().all(|row| row.txid != txid),
+		"restart loses a reservation whose write never succeeded"
+	);
+	restarted.reconcile_local_spend(txid, false).unwrap();
+	let mut queue = restarted.tx_broadcaster.get_broadcast_queue().await;
+	assert!(queue.try_recv().is_err(), "restart must not offer the pre-broadcast transaction");
+	drop(queue);
+	let next = funding(&restarted.wallet, 4);
+	assert_eq!(next.input.len(), 1);
+}
+
 fn send(wallet: &Wallet) -> Txid {
 	let address = wallet.get_new_address().unwrap();
 	wallet
@@ -661,16 +826,15 @@ fn age_reservation(node: &crate::Node, txid: Txid, at: u64, last_seen: Option<u6
 	let store = node.wallet.persister.lock().unwrap().kv_store.clone();
 	let mut bytes =
 		KVStoreSync::read(&*store, "bitsov_local_spends", "", &txid.to_string()).unwrap();
-	assert_eq!(bytes.first().copied(), Some(3), "aged reservations are version 3");
-	bytes[4..12].copy_from_slice(&at.to_le_bytes());
-	bytes[12..20].copy_from_slice(&last_seen.unwrap_or(0).to_le_bytes());
+	assert_eq!(bytes.first().copied(), Some(4), "aged reservations are version 4");
+	bytes[5..13].copy_from_slice(&at.to_le_bytes());
+	bytes[13..21].copy_from_slice(&last_seen.unwrap_or(0).to_le_bytes());
 	KVStoreSync::write(&*store, "bitsov_local_spends", "", &txid.to_string(), bytes).unwrap();
 	*node.wallet.local_spends.lock().unwrap() = local_spends::LocalSpends::load(store).unwrap();
 }
 
 #[tokio::test]
 async fn restart_reconcile_rebroadcasts_an_absent_spend_and_keeps_its_inputs() {
-	use lightning::chain::chaininterface::BroadcasterInterface;
 	let dir = tempfile::tempdir().unwrap();
 	let node = node(dir.path());
 	fund(&node.wallet);
@@ -705,7 +869,6 @@ async fn restart_reconcile_rebroadcasts_an_absent_spend_and_keeps_its_inputs() {
 
 #[tokio::test]
 async fn day_old_absence_releases_without_offering_the_transaction_again() {
-	use lightning::chain::chaininterface::BroadcasterInterface;
 	let dir = tempfile::tempdir().unwrap();
 	let node = node(dir.path());
 	fund(&node.wallet);
@@ -848,19 +1011,42 @@ async fn rebroadcast_stops_one_hour_before_the_absence_release() {
 	assert!(queue.try_recv().is_err(), "the 24-hour release must not offer the transaction");
 }
 
+/// A confirmed on-chain send is inside the rebroadcast window, so the
+/// confirmed-input guard is what keeps it off the broadcaster. A funding
+/// reservation is excluded before that guard runs. The node is restarted so
+/// the original send's backoff cannot hide a missing guard either.
 #[tokio::test]
 async fn confirmed_spend_of_the_same_inputs_is_not_offered_again() {
-	use lightning::chain::chaininterface::BroadcasterInterface;
 	let dir = tempfile::tempdir().unwrap();
 	let node = node(dir.path());
 	fund(&node.wallet);
-	let first = funding(&node.wallet, 2);
+	let txid = send(&node.wallet);
+	let signed = node
+		.wallet
+		.inner
+		.lock()
+		.unwrap()
+		.transactions()
+		.find(|tx| tx.tx_node.txid == txid)
+		.unwrap()
+		.tx_node
+		.tx
+		.as_ref()
+		.clone();
+	drop(node);
+	let node = self::node(dir.path());
 	let mut block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
 	block.header.prev_blockhash = node.wallet.current_best_block().block_hash;
-	block.txdata = vec![first.clone()];
+	block.txdata = vec![signed];
 	node.wallet.block_connected(&block, 2);
-	node.reconcile_local_spend(first.compute_txid(), false).unwrap();
-	assert!(node.local_spend_reservations().iter().any(|r| r.txid == first.compute_txid()));
+	assert!(
+		node.wallet.inner.lock().unwrap().transactions().any(|tx| {
+			tx.tx_node.txid == txid && tx.chain_position.is_confirmed()
+		}),
+		"the on-chain send must be confirmed before the absence lookup"
+	);
+	node.reconcile_local_spend(txid, false).unwrap();
+	assert!(node.local_spend_reservations().iter().any(|r| r.txid == txid));
 	let mut queue = node.tx_broadcaster.get_broadcast_queue().await;
 	assert!(queue.try_recv().is_err(), "a confirmed spend of these inputs must not be broadcast again");
 }
@@ -994,7 +1180,6 @@ fn owner_release_keeps_retry_record_if_bdk_eviction_persist_fails() {
 
 #[tokio::test(start_paused = true)]
 async fn signed_pending_funding_keeps_rebroadcasting_with_bounded_backoff() {
-	use lightning::chain::chaininterface::BroadcasterInterface;
 	let dir = tempfile::tempdir().unwrap();
 	let node = node(dir.path());
 	fund(&node.wallet);

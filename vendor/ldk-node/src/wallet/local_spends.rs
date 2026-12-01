@@ -8,6 +8,11 @@ use lightning::util::persist::KVStoreSync;
 use crate::{types::DynStore, Error};
 
 const NAMESPACE: &str = "bitsov_local_spends";
+/// Reservation rows that record whether the spend may be broadcast again.
+/// Versions 2 and 3 stay readable. Version 3 has no ready bit; those rows were
+/// written by the previous format and an on-chain row of that version remains
+/// eligible. New rows are not eligible until the ready bit is stored.
+const READY_VERSION: u8 = 4;
 /// Last-resort release. A signed spend the chain source has not reported can
 /// still propagate, so absence inside this window keeps the inputs reserved.
 /// The window is 24 hours.
@@ -80,6 +85,10 @@ struct Spend {
 	tx: Transaction,
 	bump: bool,
 	kind: SpendKind,
+	/// Set only after the reservation and the BDK changeset have both been
+	/// persisted. A failed pre-broadcast row stays in memory so its inputs
+	/// cannot be selected again, and absence reconciliation does not offer it.
+	broadcast_ready: bool,
 	verified: bool,
 	created_at: u64,
 	last_seen_at: Option<u64>,
@@ -107,10 +116,11 @@ impl LocalSpends {
 		{
 			let bytes = KVStoreSync::read(&*result.store, NAMESPACE, "", &key).ok();
 			// Version 2 rows predate the kind tag and may be channel funding.
-			// Version 3 rows carry the tag. Anything older is migrated once.
+			// Version 3 rows carry the tag. Version 4 also carries the
+			// broadcast-ready bit. Anything older is migrated once.
 			let legacy = bytes.as_ref().is_some_and(|b| {
 				let version = b.first().copied();
-				version != Some(2) && version != Some(3)
+				version != Some(2) && version != Some(3) && version != Some(READY_VERSION)
 			});
 			let decoded = bytes.as_ref().and_then(|bytes| Self::decode(bytes));
 			match decoded {
@@ -129,66 +139,94 @@ impl LocalSpends {
 	}
 
 	fn decode(bytes: &[u8]) -> Option<Spend> {
-		let (bump, verified, kind, created_at, last_seen_at, tx_bytes) = match bytes.first().copied()
-		{
-			Some(3) => {
-				if bytes.len() < 20 {
-					return None;
-				}
-				let bump = *bytes.get(1)?;
-				let verified = *bytes.get(2)?;
-				if bump > 1 || verified > 1 {
-					return None;
-				}
-				let created = u64::from_le_bytes(bytes.get(4..12)?.try_into().ok()?);
-				let seen = u64::from_le_bytes(bytes.get(12..20)?.try_into().ok()?);
-				(
-					bump == 1,
-					verified == 1,
-					SpendKind::from_stored(*bytes.get(3)?),
-					created,
-					(seen != 0).then_some(seen),
-					bytes.get(20..)?,
-				)
-			},
-			Some(2) => {
-				// No kind byte. The row may be channel funding, so it must not
-				// be offered again.
-				if bytes.len() < 19 {
-					return None;
-				}
-				let bump = *bytes.get(1)?;
-				let verified = *bytes.get(2)?;
-				if bump > 1 || verified > 1 {
-					return None;
-				}
-				let created = u64::from_le_bytes(bytes.get(3..11)?.try_into().ok()?);
-				let seen = u64::from_le_bytes(bytes.get(11..19)?.try_into().ok()?);
-				(
-					bump == 1,
-					verified == 1,
-					SpendKind::Legacy,
-					created,
-					(seen != 0).then_some(seen),
-					bytes.get(19..)?,
-				)
-			},
-			_ => {
-				if bytes.len() < 3 {
-					return None;
-				}
-				let bump = *bytes.first()?;
-				let verified = *bytes.get(1)?;
-				if bump > 1 || verified > 1 {
-					return None;
-				}
-				(bump == 1, verified == 1, SpendKind::Legacy, now(), None, bytes.get(2..)?)
-			},
-		};
+		let (bump, verified, broadcast_ready, kind, created_at, last_seen_at, tx_bytes) =
+			match bytes.first().copied()
+			{
+				Some(READY_VERSION) => {
+					if bytes.len() < 21 {
+						return None;
+					}
+					let bump = *bytes.get(1)?;
+					let verified = *bytes.get(2)?;
+					let ready = *bytes.get(4)?;
+					if bump > 1 || verified > 1 || ready > 1 {
+						return None;
+					}
+					let created = u64::from_le_bytes(bytes.get(5..13)?.try_into().ok()?);
+					let seen = u64::from_le_bytes(bytes.get(13..21)?.try_into().ok()?);
+					(
+						bump == 1,
+						verified == 1,
+						ready == 1,
+						SpendKind::from_stored(*bytes.get(3)?),
+						created,
+						(seen != 0).then_some(seen),
+						bytes.get(21..)?,
+					)
+				},
+				Some(3) => {
+					// No ready bit. An on-chain row in this format was retained
+					// for a spend this process had already handed off.
+					if bytes.len() < 20 {
+						return None;
+					}
+					let bump = *bytes.get(1)?;
+					let verified = *bytes.get(2)?;
+					if bump > 1 || verified > 1 {
+						return None;
+					}
+					let created = u64::from_le_bytes(bytes.get(4..12)?.try_into().ok()?);
+					let seen = u64::from_le_bytes(bytes.get(12..20)?.try_into().ok()?);
+					(
+						bump == 1,
+						verified == 1,
+						true,
+						SpendKind::from_stored(*bytes.get(3)?),
+						created,
+						(seen != 0).then_some(seen),
+						bytes.get(20..)?,
+					)
+				},
+				Some(2) => {
+					// No kind byte. The row may be channel funding, so it must not
+					// be offered again.
+					if bytes.len() < 19 {
+						return None;
+					}
+					let bump = *bytes.get(1)?;
+					let verified = *bytes.get(2)?;
+					if bump > 1 || verified > 1 {
+						return None;
+					}
+					let created = u64::from_le_bytes(bytes.get(3..11)?.try_into().ok()?);
+					let seen = u64::from_le_bytes(bytes.get(11..19)?.try_into().ok()?);
+					(
+						bump == 1,
+						verified == 1,
+						false,
+						SpendKind::Legacy,
+						created,
+						(seen != 0).then_some(seen),
+						bytes.get(19..)?,
+					)
+				},
+				_ => {
+					if bytes.len() < 3 {
+						return None;
+					}
+					let bump = *bytes.first()?;
+					let verified = *bytes.get(1)?;
+					if bump > 1 || verified > 1 {
+						return None;
+					}
+					(bump == 1, verified == 1, false, SpendKind::Legacy, now(), None, bytes.get(2..)?)
+				},
+			};
 		Some(Spend {
 			tx: bitcoin::consensus::deserialize(tx_bytes).ok()?,
 			bump,
 			kind,
+			broadcast_ready,
 			verified,
 			created_at,
 			last_seen_at,
@@ -216,12 +254,14 @@ impl LocalSpends {
 
 	/// Plain on-chain sends only, and only while a full quiet hour remains
 	/// before [`ABSENCE_WINDOW_SECS`]. Channel funding, fee bumps, and untagged
-	/// rows are not offered.
+	/// rows are not offered. A row is offered only after its reservation and
+	/// the BDK changeset have both been persisted; a failed pre-broadcast row
+	/// stays reserved and is not offered.
 	pub(super) fn should_rebroadcast(&self, txid: Txid, at: u64) -> bool {
 		let Some(spend) = self.spends.get(&txid) else {
 			return false;
 		};
-		if spend.kind != SpendKind::Onchain || spend.bump {
+		if !spend.broadcast_ready || spend.kind != SpendKind::Onchain || spend.bump {
 			return false;
 		}
 		reserved_age(spend, at) < ABSENCE_WINDOW_SECS.saturating_sub(REBROADCAST_QUIET_SECS)
@@ -230,10 +270,11 @@ impl LocalSpends {
 	fn persist(&self, txid: Txid) -> Result<(), Error> {
 		let spend = &self.spends[&txid];
 		let mut bytes = vec![
-			3,
+			READY_VERSION,
 			u8::from(spend.bump),
 			u8::from(spend.verified),
 			spend.kind.as_byte(),
+			u8::from(spend.broadcast_ready),
 		];
 		bytes.extend(spend.created_at.to_le_bytes());
 		bytes.extend(spend.last_seen_at.unwrap_or(0).to_le_bytes());
@@ -248,13 +289,35 @@ impl LocalSpends {
 			tx: tx.clone(),
 			bump: kind == SpendKind::Bump,
 			kind,
+			broadcast_ready: false,
 			verified: false,
 			created_at: now(),
 			last_seen_at: None,
 		});
-		// Keep the in-memory reservation even on a failed write. No broadcast is
-		// allowed until this and BDK persistence both succeed.
+		// Keep the in-memory reservation even on a failed write so the inputs
+		// cannot be selected again. It stays ineligible for rebroadcast until
+		// `mark_broadcast_ready` persists after the BDK changeset.
 		self.persist(txid)
+	}
+
+	/// Persist the broadcast-ready bit for an on-chain send whose reservation
+	/// and BDK changeset are already durable. The bit is cleared again before
+	/// this returns if that write fails.
+	pub(super) fn mark_broadcast_ready(&mut self, txid: Txid) -> Result<(), Error> {
+		let Some(spend) = self.spends.get_mut(&txid) else {
+			return Err(Error::PersistenceFailed);
+		};
+		if spend.broadcast_ready {
+			return Ok(());
+		}
+		spend.broadcast_ready = true;
+		if let Err(error) = self.persist(txid) {
+			if let Some(spend) = self.spends.get_mut(&txid) {
+				spend.broadcast_ready = false;
+			}
+			return Err(error);
+		}
+		Ok(())
 	}
 
 	pub(super) fn verified(&mut self, txid: Txid) -> Result<(), Error> {

@@ -388,6 +388,9 @@ impl Wallet {
 	/// the transaction under the same wallet lock also protects the asynchronous LDK
 	/// funding handshake, cancelled API requests, and restarts before chain sync.
 	/// This is local spend knowledge, NOT evidence of chain-source acceptance.
+	/// An on-chain send is marked broadcast-ready only after the reservation and
+	/// the BDK changeset have both been persisted. A row that never reaches that
+	/// mark is not offered again.
 	fn record_outgoing_transaction(
 		&self,
 		wallet: &mut PersistedWallet<KVStoreWalletPersister>,
@@ -405,6 +408,12 @@ impl Wallet {
 				log_error!(self.logger, "Failed to persist outgoing transaction: {}", e);
 				Error::PersistenceFailed
 			})?;
+			// Both durable writes have succeeded. Persist the ready bit before
+			// the caller is allowed to broadcast. A failed ready write clears
+			// the in-memory bit before this returns.
+			if kind == local_spends::SpendKind::Onchain {
+				self.local_spends.lock().unwrap().mark_broadcast_ready(tx.compute_txid())?;
+			}
 			Ok(())
 		})();
 		if let Err(error) = result {
@@ -515,11 +524,13 @@ impl Wallet {
 
 	/// Offer a stored plain on-chain send to the broadcaster again. Called only
 	/// after a definitive absence lookup. Channel funding, fee bumps, and
-	/// untagged rows are not offered. A send inside the final quiet hour
-	/// before the 24-hour release is not offered either: it could still
-	/// propagate after the inputs unlock. A confirmed spend of those inputs
-	/// is not offered. The broadcaster's own backoff applies, so a periodic
-	/// reconcile does not submit the same transaction on every pass.
+	/// untagged rows are not offered. A row is not offered until its
+	/// reservation and the BDK changeset have both been persisted; a failed
+	/// pre-broadcast row stays in memory and is not offered. A send inside the
+	/// final quiet hour before the 24-hour release is not offered either: it
+	/// could still propagate after the inputs unlock. A confirmed spend of
+	/// those inputs is not offered. The broadcaster's own backoff applies, so
+	/// a periodic reconcile does not submit the same transaction on every pass.
 	///
 	/// The wallet lock and the reservation lock are the locks abandonment
 	/// takes, in that order. Both are held through the enqueue so an owner
