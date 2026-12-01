@@ -866,3 +866,77 @@ a restart, and a task that spawns a child while a stop is in progress: the child
 is never polled and nothing stays tracked after the stop.
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib -- inbound:: runtime::
+
+## Bitcoin Core RPC credential reload (2026-12-01)
+
+Bitcoin Core writes a new `.cookie` every time it starts. Upstream's
+`lightning-block-sync` `RpcClient` keeps the credentials it was built with, so
+after a clean Core restart every request was rejected with HTTP 401 until the
+node itself restarted, and owner status only showed a generic sync failure.
+
+- `chain/bitcoind_rpc_auth.rs` (new): `ReloadingRpcClient` wraps the upstream
+  `RpcClient` and implements the same `call_method`, `BlockSource` and
+  `UtxoSource` calls. On HTTP 401 it asks an optional
+  `BitcoindCredentialsReload` for fresh credentials; only if they differ from
+  the ones in use does it install a new `RpcClient` and retry that one request
+  once. Unchanged or unreadable credentials are not retried. Core answers 401
+  with `Content-Length: 0`, which the upstream client reports as an empty
+  response before reading the status; without that header it reports its
+  crate-private HTTP error with status 401. The latter is recognized from its
+  fixed display text. An empty response can also be any other status (for
+  example a proxy's empty 503), and the upstream error carrying the status is
+  crate-private and never reached for an empty body, so on an empty response
+  the wrapper sends one minimal request of its own (a read-only
+  `getblockcount` with the same credentials, `Connection: close`, 5 s timeout)
+  and reads only its status line. Only a 401 counts as a credential rejection;
+  any other status or an unreadable probe does not, so no reload and no
+  `auth_failed`. No response contents are inspected or kept.
+- Network re-verification: changed credentials mean Core restarted, possibly
+  on another network. A newly installed client starts unverified; before it
+  serves any request (the retry included) it asks Core's `getblockchaininfo`
+  and compares `chain` with the node's `Config::network`. On a mismatch or an
+  unknown chain the request fails with the exported typed error
+  `BitcoindNetworkMismatch` (an `io::Error` of kind `Other`), logs
+  `chain_network_mismatch source=bitcoind`, and the client stays unverified,
+  so every later request asks Core again and nothing from the wrong network is
+  served until Core reports the node's network. The credentials configured at
+  startup keep upstream behavior (no extra check before the first request).
+  The
+  client records whether Core's last answer was a 401 and logs one
+  `chain_auth_failed source=bitcoind` line on entering that state (target
+  `ldk_node::chain_sync`). Credentials never appear in logs, errors or `Debug`.
+- `chain/bitcoind.rs`: both the RPC and REST variants hold the wrapper instead
+  of `Arc<RpcClient>` and pass the node's network to it; the unused
+  `rpc_credentials` helper is removed.
+  `sync_failure` sets `ChainSyncFailure::auth_failed` from the wrapper while a
+  sync failure is outstanding.
+- `builder.rs`, `chain/mod.rs`, `lib.rs`: new
+  `NodeBuilder::set_chain_source_bitcoind_rpc_with_reload` and exported
+  `BitcoindCredentialsReload` and `BitcoindNetworkMismatch`. The existing
+  bitcoind setters pass no reload and keep upstream behavior apart from the
+  typed status and the status probe.
+- `Cargo.toml`: the `tokio` dependency names the `net` and `io-util` features
+  the status probe uses (already enabled through `lightning-block-sync`; no
+  lockfile change).
+- `ChainSyncFailure` (defined in the vendored esplora-client) gains
+  `auth_failed`; `chain/sync_health.rs` sets it to `false`.
+
+Only how requests authenticate, and the network check after a rotation,
+change. Request content, the upstream HTTP client's own reconnect-and-resend,
+polling intervals, sync results, channel manager, chain monitor, sweeper,
+broadcast and persistence behavior are unchanged; a retried request is the
+same idempotent read or the same `sendrawtransaction`, and it is sent only
+after the network check passed.
+
+Tests: `bitsov_cookie_rotation_tests` run a loopback fake Core on an ephemeral
+port that accepts one cookie and answers a configurable rejection to any other.
+They rotate a temporary cookie file and check the reread, the status probe and
+the single retry, that later requests use the new cookie directly, that a Core
+restarted on another network gets only `getblockchaininfo` (typed
+`BitcoindNetworkMismatch`, also on the next request) until it reports the
+node's network again, that an empty 503 is neither `auth_failed` nor a reason
+to re-read, that an unchanged or missing cookie is not retried and marks the
+typed failure without exposing the secret, that a later success clears it,
+and that only HTTP 401 counts.
+
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib -- bitsov_cookie_rotation_tests sync_health

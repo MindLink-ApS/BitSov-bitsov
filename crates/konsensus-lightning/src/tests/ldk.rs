@@ -1160,6 +1160,35 @@ fn dispatch_error_classification_retains_ambiguous_liabilities() {
     }
 }
 
+#[test]
+fn onchain_send_errors_before_the_broadcast_are_not_dispatched() {
+    use ldk_node::NodeError;
+    for error in [
+        NodeError::NotRunning,
+        NodeError::InvalidAddress,
+        NodeError::InsufficientFunds,
+        NodeError::OnchainTxCreationFailed,
+        NodeError::OnchainTxSigningFailed,
+        NodeError::WalletOperationFailed,
+        NodeError::PersistenceFailed,
+    ] {
+        let result = super::classify_onchain_send_error(error);
+        assert!(
+            matches!(result, LightningError::PaymentNotDispatched(_)),
+            "{result:?}"
+        );
+    }
+    // Variants the pinned send path never returns stay ambiguous.
+    for error in [
+        NodeError::TxSyncFailed,
+        NodeError::ChannelCreationFailed,
+        NodeError::PaymentSendingFailed,
+    ] {
+        let result = super::classify_onchain_send_error(error);
+        assert!(matches!(result, LightningError::Backend(_)), "{result:?}");
+    }
+}
+
 const CHANNEL_PEER: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
 #[test]
@@ -1793,6 +1822,30 @@ fn gate_settlement_cutoff_follows_the_last_good_lightning_sync() {
     assert_eq!(gate_settlement_cutoff(None, 60), None, "never synced: confirms nothing");
     assert_eq!(gate_settlement_cutoff(Some(1_000), 60), Some(1_000 + 120 + GATE_SETTLEMENT_GRACE_SECS));
     assert_eq!(gate_settlement_cutoff(Some(u64::MAX), 60), Some(u64::MAX));
+}
+
+#[test]
+fn chain_sync_status_names_a_credential_rejection() {
+    use konsensus_core::traits::lightning::{ChainSyncErrorKind, ChainSyncStatus};
+    let kind = |rate_limited, auth_failed| {
+        match chain_sync_status_from(ldk_node::ChainSyncFailure {
+            since: 42,
+            rate_limited,
+            auth_failed,
+        }) {
+            ChainSyncStatus::Stalled {
+                since,
+                last_error_kind,
+            } => {
+                assert_eq!(since, 42);
+                last_error_kind
+            }
+        }
+    };
+    assert_eq!(kind(false, false), ChainSyncErrorKind::SyncFailed);
+    assert_eq!(kind(true, false), ChainSyncErrorKind::RateLimited);
+    assert_eq!(kind(false, true), ChainSyncErrorKind::AuthFailed);
+    assert_eq!(kind(true, true), ChainSyncErrorKind::AuthFailed);
 }
 
 /// The window has to stay short against the time a channel's to_self_delay gives
