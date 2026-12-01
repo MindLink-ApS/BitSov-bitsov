@@ -24,8 +24,13 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod held;
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Recovery {
+    /// Caps consented to by a `deliver_when_reachable` compose (`held`).
+    #[serde(default)]
+    held: Option<held::HeldTerms>,
     /// Original offer binding, retained with caller provenance for closing.
     #[serde(default)]
     call_offer: Option<String>,
@@ -603,6 +608,7 @@ fn response(backend: &str, op: &OutboxOperation, delivered: bool) -> Result<Comp
         delivered,
         amount_msat: (op.settled_msat as u64).saturating_add(data.admission_msat),
         readmission_msat: (op.readmission_msat > 0).then_some(op.readmission_msat as u64),
+        held_until: op.held_until,
     })
 }
 fn contextual(error: ApiError, op: &OutboxOperation) -> ApiError {
@@ -824,6 +830,14 @@ async fn compose_locked(
     policy: super::compose::ComposePolicy,
 ) -> Result<Json<ComposeResponse>, ApiError> {
     let digest = request_digest(&peer, &req)?;
+    // Sender-held delivery applies only to a new operation for an offline
+    // contact; a connected contact is paid now, as without the opt-in.
+    if req.deliver_when_reachable
+        && state.storage.get_outbox_operation(&id).await.map_err(storage)?.is_none()
+        && !state.transport.is_connected(&peer).await
+    {
+        return held::compose(auth, state, req, references, peer, id, digest).await;
+    }
     let mut op = OutboxOperation::prepared(id.clone(), peer.to_hex(), req.kind, digest.clone());
     encode(
         &mut op,
@@ -857,6 +871,13 @@ async fn compose_locked(
         }
         if op.request_hash != digest {
             return Err(mismatch(&op));
+        }
+        // A held operation is never paid from a POST: the retry reads it.
+        if op.state == "held" {
+            return Ok(Json(response(&state.lightning_backend, &op, false)?));
+        }
+        if op.state == "expired_unpaid" {
+            return Err(contextual(ApiError::OperationConflict("operation_expired_unpaid"), &op));
         }
         recover_budget(&state, &mut op).await?;
         // Pre-fix rows may have terminalized incomplete settlement as failed_paid.
@@ -1187,8 +1208,8 @@ pub(super) async fn abandon_operation(
     if op.state == "abandoned" {
         crate::calls::release_abandoned(state.storage.as_ref(), &id).await.map_err(storage)?;
     }
-    if matches!(op.state.as_str(), "prepared" | "released")
-        && proven_unpaid(&state, &op, &data).await
+    if (op.state == "held" && held::unpaid(&op, &data))
+        || (matches!(op.state.as_str(), "prepared" | "released") && proven_unpaid(&state, &op, &data).await)
     {
         recover_budget(&state, &mut op).await?;
         data = recovery(&op)?;
@@ -1746,6 +1767,9 @@ pub async fn reconcile_operations(state: &Arc<AppState>) -> Result<(), ApiError>
         }
     }
     prune_paces(state, &ids);
+    if let Err(error) = held::sweep(state).await {
+        tracing::warn!(%error, "held operation sweep deferred");
+    }
     if let Err(error) = crate::calls::prune_free_reply_receipts(state).await {
         tracing::warn!(%error, "free call reply receipt cleanup deferred");
     }

@@ -1,0 +1,324 @@
+//! Sender-held delivery ("deliver when reachable", `message_held_delivery_v1`).
+//!
+//! A compose with `deliver_when_reachable: true` to an offline contact seals
+//! the message once (the ratchet advances at hold time and the message id is
+//! fixed), keeps it unpaid in this node's outbox as `held`, and makes no
+//! Lightning call. The recovery sweep leaves `held` only in three ways:
+//!
+//! - the deadline passes: terminal, unpaid `expired_unpaid`;
+//! - the contact is connected and its fresh price breaks a cap consented at
+//!   compose: terminal, unpaid `abandoned`;
+//! - the contact is connected and its fresh price fits every cap: `held →
+//!   paying` under the operation lock and version CAS, then the ordinary paid
+//!   path (one payment, the sealed envelope, ACK-bound completion).
+//!
+//! No unpaid envelope leaves this node. A missing fresh price keeps the
+//! operation `held`; a payment that was positively not dispatched returns it
+//! to `held`. Mainnet never advertises, accepts or spends held delivery.
+use super::*;
+use crate::state::PeerLightningKey;
+
+pub const CAPABILITY: &str = "message_held_delivery_v1";
+/// Sender `held` lifetime (design §4: 72 h, then `expired_unpaid`).
+pub(crate) const HELD_TTL_MS: i64 = 72 * 60 * 60 * 1000;
+/// `held` operations per (sender, recipient); the next one is refused.
+pub(crate) const HELD_PER_PEER: u64 = 100;
+/// `held` operations per sender node.
+pub(crate) const HELD_PER_NODE: u64 = 1_000;
+
+/// The first-contact refusal held delivery reuses: without a prior settled
+/// admission (and a session and verified Lightning key) the contact must be
+/// online to quote.
+const F1_REFUSAL: &str = "Recipient is offline. A first-contact quote needs a connected node.";
+
+/// Caps consented at compose, enforced again at `held → paying`.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct HeldTerms {
+    /// All-in ceiling: message price plus the enforced routing-fee ceiling.
+    pub(super) max_total_msat: u64,
+    /// Recipient amount ceiling, when the caller gave one.
+    #[serde(default)]
+    pub(super) max_recipient_msat: Option<u64>,
+    /// Routing-fee ceiling the caller asked for (None: the node's policy).
+    #[serde(default)]
+    pub(super) max_routing_fee_msat: Option<u64>,
+    /// The plaintext cache entry, already encrypted under the cache key, kept
+    /// until the paid envelope exists so this node can still show it.
+    #[serde(default)]
+    pub(super) plaintext_cache: Option<Vec<u8>>,
+}
+
+/// Held delivery is offered on the test networks only; an unknown network
+/// fails closed.
+pub(crate) fn network_allows(state: &AppState) -> bool {
+    matches!(state.introduction.network.as_deref(), Some("signet" | "regtest" | "testnet"))
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// Refusals that need no lookup, made before anything else in compose.
+pub(crate) fn check_opt_in(state: &AppState, req: &ComposeRequest) -> Result<(), ApiError> {
+    if !network_allows(state) {
+        return Err(ApiError::BadRequest(
+            "deliver_when_reachable is not available on this network; nothing was held or paid".into(),
+        ).with_reason("held_delivery_unavailable"));
+    }
+    if req.is_room
+        || !matches!(req.kind, konsensus_core::kind::KIND_CHAT | konsensus_core::kind::KIND_FILE_REF)
+    {
+        return Err(ApiError::BadRequest(
+            "deliver_when_reachable covers one contact's chat and file messages only; nothing was held or paid".into(),
+        ).with_reason("held_kind_unsupported"));
+    }
+    Ok(())
+}
+
+fn admission_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(Default::default)
+}
+
+/// Hold a new operation for an offline contact. Caller holds the operation
+/// lock and has checked that no row exists for `id`.
+pub(super) async fn compose(
+    auth: MeteredSpend,
+    state: Arc<AppState>,
+    req: ComposeRequest,
+    references: Vec<MessageId>,
+    peer: NodeId,
+    id: String,
+    digest: String,
+) -> Result<Json<ComposeResponse>, ApiError> {
+    check_opt_in(&state, &req)?;
+    if auth.is_metered() {
+        // A paired caller's budget reservation cannot yet be carried across
+        // a delayed spend; refuse before any row, reservation or payment.
+        return Err(ApiError::Forbidden(
+            "deliver_when_reachable needs the owner's key in this version; nothing was held or paid".into(),
+        ).with_reason("held_delivery_owner_only"));
+    }
+    let max_total_msat = req.max_total_msat.ok_or_else(|| ApiError::PriceCapExceeded(
+        "deliver_when_reachable needs max_total_msat, the most this message may cost when it is sent; \
+         nothing was held or paid".into(),
+    ).with_reason("total_cap_required"))?;
+    let max_recipient_msat = match &req.max_recipient_msat {
+        Some(per) => Some(*per.get(&peer.to_hex())
+            .ok_or_else(|| ApiError::PriceCapExceeded("recipient cap missing".into()))?),
+        None => None,
+    };
+    // Contacts only: a prior settled, recipient-bound admission, a ratchet
+    // session that can send, and the contact's verified Lightning key.
+    let f1 = || ApiError::BadRequest(F1_REFUSAL.into()).with_reason("held_needs_prior_admission");
+    if !state.storage.has_settled_delivery_to(&peer.to_hex()).await.map_err(storage)?
+        || !state.session_manager.can_send(&peer).await
+        || !matches!(state.peer_ln_pubkeys.lock().await.get(&peer), Some(PeerLightningKey::Verified(_)))
+    {
+        return Err(f1());
+    }
+    // The last price this node knows, against the consented caps, before any
+    // row exists. Delivery re-quotes and checks again.
+    let known = match state.peer_prices.get_discounted_peer_price(&peer, req.kind).await {
+        Some(price) => price,
+        None => state.pricing.get_price_msat(req.kind).await.map_err(crate::error::pricing_error)?,
+    };
+    let price = super::super::caps::payable(known);
+    if max_recipient_msat.is_some_and(|cap| price > cap) {
+        return Err(ApiError::PriceCapExceeded(format!(
+            "the contact's last known price {price} msat exceeds the recipient cap; nothing was held or paid"
+        )));
+    }
+    let fee_cap = if super::super::caps::direct_channel(&state, &peer, &[price]).await { Some(0) } else { req.max_routing_fee_msat };
+    super::super::caps::check_payment(&state, price, fee_cap, Some(max_total_msat))?;
+
+    let _admit = admission_lock().lock().await;
+    if state.storage.count_held_operations(Some(&peer.to_hex())).await.map_err(storage)? >= HELD_PER_PEER
+        || state.storage.count_held_operations(None).await.map_err(storage)? >= HELD_PER_NODE
+    {
+        return Err(ApiError::OperationConflict("held_queue_full"));
+    }
+    // Seal once: the ratchet advances here and the message id never changes.
+    let message = state.session_manager.encrypt(&peer, req.plaintext.as_bytes()).await.map_err(|e| {
+        ApiError::from_encrypt_failure(e, |e| ApiError::BadRequest(format!(
+            "E2EE encryption failed (session may not be established): {e}"
+        )))
+    })?;
+    let draft = konsensus_core::UkmEnvelopeBuilder::new(
+        req.kind, *state.identity.node_id(), konsensus_core::Recipient::Node(peer),
+        konsensus_crypto::ratchet_message_to_bytes(&message),
+        PaymentProof::new([0; 32], [0; 32], 0),
+    ).references(references).build();
+    let plaintext_cache = state.plaintext_cipher.as_ref()
+        .and_then(|cipher| cipher.encrypt(&draft.id.to_hex(), req.plaintext.as_bytes()).ok());
+    let mut op = OutboxOperation::prepared(id, peer.to_hex(), req.kind, digest);
+    op.state = "held".into();
+    op.held_until = Some(op.created_at.saturating_add(HELD_TTL_MS));
+    op.message_id = Some(draft.id.to_hex());
+    encode(&mut op, &Recovery {
+        caller: caller(&auth),
+        admission_fee_msat: Some(0),
+        draft: Some(draft),
+        held: Some(HeldTerms {
+            max_total_msat,
+            max_recipient_msat,
+            max_routing_fee_msat: req.max_routing_fee_msat,
+            plaintext_cache,
+        }),
+        ..Default::default()
+    })?;
+    if !state.storage.insert_outbox_operation(&op).await.map_err(storage)? {
+        return Err(ApiError::Conflict("operation changed concurrently; read its current state".into()));
+    }
+    tracing::info!(operation_id = %op.operation_id, peer = %peer, "message held until the contact is reachable");
+    Ok(Json(response(&state.lightning_backend, &op, false)?))
+}
+
+/// A held row carries no payment evidence by construction.
+pub(super) fn unpaid(op: &OutboxOperation, data: &Recovery) -> bool {
+    op.state == "held"
+        && !data.dispatched
+        && !data.admission_pending
+        && data.settlement.is_none()
+        && op.payment_hash.is_none()
+        && op.settled_msat == 0
+        && op.readmission_msat == 0
+}
+
+/// Expire, refuse or deliver every held operation. Called by the recovery
+/// sweep; an operation another task holds is left for the next sweep.
+pub(super) async fn sweep(state: &Arc<AppState>) -> Result<(), ApiError> {
+    for candidate in state.storage.list_held_operations().await.map_err(storage)? {
+        let Ok(_guard) = operation_lock(state, &candidate.operation_id)?.try_lock_owned() else {
+            continue;
+        };
+        if let Err(error) = advance(state, &candidate.operation_id).await {
+            tracing::warn!(operation_id = %candidate.operation_id, %error, "held operation deferred");
+        }
+    }
+    Ok(())
+}
+
+async fn advance(state: &Arc<AppState>, id: &str) -> Result<(), ApiError> {
+    let Some(mut op) = state.storage.get_outbox_operation(id).await.map_err(storage)? else {
+        return Ok(());
+    };
+    if op.state != "held" {
+        return Ok(());
+    }
+    if op.held_until.is_none_or(|until| now_ms() >= until) {
+        return finish_unpaid(state, &mut op, "expired_unpaid", "held_expired: the contact was not reachable before the deadline".into()).await;
+    }
+    // Mainnet (or an unknown network): a carried-over row is never spent.
+    if !network_allows(state) {
+        return Ok(());
+    }
+    let peer = NodeId::from_hex(&op.recipient).map_err(storage)?;
+    if !state.transport.is_connected(&peer).await {
+        return Ok(());
+    }
+    deliver(state, op, peer).await
+}
+
+/// Terminal and unpaid: `expired_unpaid` or `abandoned`. Any reservation is
+/// released through the accounting queue.
+async fn finish_unpaid(state: &AppState, op: &mut OutboxOperation, to: &str, reason: String) -> Result<(), ApiError> {
+    let mut data = recovery(op)?;
+    if !unpaid(op, &data) {
+        return Err(storage("held operation carries payment evidence"));
+    }
+    queue_message_resolution(&mut data, 0, Some(0));
+    data.execution_id = None;
+    op.state = to.into();
+    op.last_error = Some(reason);
+    encode(op, &data)?;
+    save(state, op).await?;
+    drain_resolutions(state, op).await
+}
+
+async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -> Result<(), ApiError> {
+    let mut data = recovery(&op)?;
+    let terms = data.held.clone().ok_or_else(|| storage("held operation without consented caps"))?;
+    let kind = u16::try_from(op.kind).map_err(storage)?;
+    if !state.lightning.money_ready().await {
+        return Ok(());
+    }
+    let Ok(tip) = crate::error::observe_tip(state).await else { return Ok(()) };
+    // Re-quote: only R's fresh authenticated price; never the compose-time one.
+    let Some(quoted) = state.peer_prices
+        .get_fresh_discounted_peer_price(&peer, kind, tip.height(), super::super::compose::MAX_PRICE_AGE).await
+    else {
+        return Ok(());
+    };
+    let price = super::super::caps::payable(quoted);
+    let direct = super::super::caps::direct_channel(state, &peer, &[price]).await;
+    let fee_cap = if direct { Some(0) } else { terms.max_routing_fee_msat };
+    if terms.max_recipient_msat.is_some_and(|cap| price > cap) {
+        return finish_unpaid(state, &mut op, "abandoned",
+            format!("price_above_consent: the contact now asks {price} msat, above the recipient cap")).await;
+    }
+    if super::super::caps::check_payment(state, price, fee_cap, Some(terms.max_total_msat)).is_err() {
+        return finish_unpaid(state, &mut op, "abandoned",
+            format!("price_above_consent: {price} msat plus the routing-fee ceiling exceeds max_total_msat {}", terms.max_total_msat)).await;
+    }
+    // held → paying: the only way to money, under the lock and version CAS.
+    let execution_id = uuid::Uuid::new_v4().to_string();
+    data.execution_id = Some(execution_id.clone());
+    data.dispatched = false;
+    data.settlement = None;
+    data.reservation = None;
+    data.envelope_ready = false;
+    op.state = "paying".into();
+    op.payment_hash = None;
+    op.last_error = None;
+    encode(&mut op, &data)?;
+    save(state, &mut op).await?;
+    let operation = Operation { state: state.clone(), id: op.operation_id.clone(), execution_id };
+    let debit = Debit::unmetered()
+        .with_fee_limit(fee_cap)
+        .with_direct_channel(direct)
+        .with_operation(operation.clone());
+    let readmission = super::super::compose::Readmission::for_cap(Some(
+        if kind == konsensus_core::kind::KIND_CHAT { terms.max_total_msat } else { 0 },
+    ));
+    let mut charge = super::super::compose::FirstContactCharge::for_operation(operation.clone());
+    let paid = super::super::compose::create_metered_payment_proof(
+        state, price, &peer, &debit, &readmission, Some(kind), &mut charge, Some(&tip),
+    ).await;
+    let (hash, preimage, amount) = match paid {
+        Ok(proof) => proof,
+        Err(error) => return payment_failed(state, &operation, error).await,
+    };
+    let fee_ceiling = debit.fee_limit(state, amount).saturating_add(readmission.fee_ceiling_msat());
+    let env = operation.settled_envelope(PaymentProof::new(hash, preimage, amount), fee_ceiling).await?;
+    if let Some(cache) = terms.plaintext_cache.as_deref() {
+        if let Err(error) = state.storage.store_message_plaintext(&env.id, cache).await {
+            tracing::warn!(msg_id = %env.id, %error, "failed to cache held message plaintext");
+        }
+    }
+    let delivered = operation.resend().await?;
+    tracing::info!(operation_id = %operation.id, peer = %peer, amount_msat = amount, delivered,
+        "held message paid on reconnect");
+    Ok(())
+}
+
+/// The payment did not settle. Positive evidence of non-dispatch returns the
+/// operation to `held`; anything else stays unresolved for payment recovery
+/// and is never paid again.
+async fn payment_failed(state: &AppState, operation: &Operation, error: ApiError) -> Result<(), ApiError> {
+    let mut op = operation.load().await?;
+    if op.state != "paying" {
+        return Ok(());
+    }
+    let mut data = recovery(&op)?;
+    if !data.dispatched && !data.admission_pending && data.settlement.is_none() && op.readmission_msat == 0 {
+        data.execution_id = None;
+        op.state = "held".into();
+        op.payment_hash = None;
+    } else {
+        op.state = "payment_unknown".into();
+    }
+    op.last_error = Some(error.to_string());
+    encode(&mut op, &data)?;
+    save(state, &mut op).await
+}

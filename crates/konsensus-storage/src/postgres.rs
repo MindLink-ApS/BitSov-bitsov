@@ -535,6 +535,7 @@ impl PostgresStorage {
     (40, "call media detach intents", include_str!("../migrations/postgres/040_call_media_detach_intents.sql")),
     (41, "call offer binding", include_str!("../migrations/041_call_offer_binding.sql")),
     (42, "call free reply receipts", include_str!("../migrations/042_call_free_reply_receipts.sql")),
+    (43, "outbox held", include_str!("../migrations/postgres/043_outbox_held.sql")),
         ]
     }
 
@@ -855,7 +856,7 @@ impl PostgresStorage {
         let mut tx = self.pool.begin().await?;
 
         if let Some(previous) = previous {
-            let current: Option<crate::OutboxOperation> = sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted FROM outbox_operations WHERE operation_id = $1")
+            let current: Option<crate::OutboxOperation> = sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE operation_id = $1")
                 .bind(&op.operation_id).fetch_optional(&mut *tx).await?;
             let Some(current) = current else { tx.rollback().await?; return Ok(false); };
             if !crate::outbox::validate_handover_replacement(&current, op, previous, envelope)? {
@@ -1147,7 +1148,7 @@ impl Storage for PostgresStorage {
     }
 
     async fn insert_outbox_operation(&self, op: &crate::OutboxOperation) -> Result<bool, StorageError> {
-        Ok(sqlx::query("INSERT INTO outbox_operations (operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) ON CONFLICT(operation_id) DO NOTHING")
+        Ok(sqlx::query("INSERT INTO outbox_operations (operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) ON CONFLICT(operation_id) DO NOTHING")
             .bind(&op.operation_id)
             .bind(&op.recipient)
             .bind(op.kind)
@@ -1167,6 +1168,7 @@ impl Storage for PostgresStorage {
             .bind(&op.recovery)
             .bind(op.accounting_pending)
             .bind(op.recovery_compacted)
+            .bind(op.held_until)
             .execute(&self.pool).await?.rows_affected() == 1)
     }
     async fn update_outbox_operation(&self, op: &crate::OutboxOperation) -> Result<bool, StorageError> {
@@ -1189,10 +1191,10 @@ impl Storage for PostgresStorage {
     }
 
     async fn get_outbox_operation(&self, id: &str) -> Result<Option<crate::OutboxOperation>, StorageError> {
-        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted FROM outbox_operations WHERE operation_id = $1").bind(id).fetch_optional(&self.pool).await?)
+        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE operation_id = $1").bind(id).fetch_optional(&self.pool).await?)
     }
     async fn get_outbox_operation_by_message(&self, id: &MessageId) -> Result<Option<crate::OutboxOperation>, StorageError> {
-        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted FROM outbox_operations WHERE message_id = $1").bind(id.to_hex()).fetch_optional(&self.pool).await?)
+        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE message_id = $1").bind(id.to_hex()).fetch_optional(&self.pool).await?)
     }
     async fn starter_update(&self, update: crate::starter::StarterUpdate, now: Option<i64>) -> Result<crate::starter::StarterOutcome, StorageError> {
         crate::starter::postgres::update(&self.pool, update, now).await
@@ -1252,13 +1254,26 @@ impl Storage for PostgresStorage {
             .execute(&self.pool).await?.rows_affected() == 1)
     }
     async fn list_recoverable_operations(&self) -> Result<Vec<crate::OutboxOperation>, StorageError> {
-        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted FROM outbox_operations WHERE (accounting_pending = TRUE OR state IN ('paying', 'payment_unknown', 'paid', 'sent', 'rejected_retryable')) ORDER BY created_at").fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE (accounting_pending = TRUE OR state IN ('paying', 'payment_unknown', 'paid', 'sent', 'rejected_retryable')) ORDER BY created_at").fetch_all(&self.pool).await?)
     }
     async fn list_failed_prepared_operations(&self) -> Result<Vec<crate::OutboxOperation>, StorageError> {
-        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted FROM outbox_operations WHERE state = 'prepared' AND last_error IS NOT NULL ORDER BY created_at").fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE state = 'prepared' AND last_error IS NOT NULL ORDER BY created_at").fetch_all(&self.pool).await?)
+    }
+    async fn list_held_operations(&self) -> Result<Vec<crate::OutboxOperation>, StorageError> {
+        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE state = 'held' ORDER BY held_until").fetch_all(&self.pool).await?)
+    }
+    async fn count_held_operations(&self, recipient: Option<&str>) -> Result<u64, StorageError> {
+        let count: i64 = match recipient {
+            Some(recipient) => sqlx::query_scalar("SELECT COUNT(*) FROM outbox_operations WHERE state = 'held' AND recipient = $1").bind(recipient).fetch_one(&self.pool).await?,
+            None => sqlx::query_scalar("SELECT COUNT(*) FROM outbox_operations WHERE state = 'held'").fetch_one(&self.pool).await?,
+        };
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+    async fn has_settled_delivery_to(&self, recipient: &str) -> Result<bool, StorageError> {
+        Ok(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM outbox_operations WHERE recipient = $1 AND state = 'acked' AND settled_msat > 0 AND payment_hash IS NOT NULL").bind(recipient).fetch_one(&self.pool).await? > 0)
     }
     async fn list_compactable_operations(&self, before_ms: i64, limit: u32) -> Result<Vec<crate::OutboxOperation>, StorageError> {
-        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted FROM outbox_operations WHERE accounting_pending = FALSE AND recovery_compacted = FALSE AND state IN ('acked', 'failed_paid', 'released', 'abandoned') AND updated_at < $1 ORDER BY updated_at LIMIT $2")
+        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE accounting_pending = FALSE AND recovery_compacted = FALSE AND state IN ('acked', 'failed_paid', 'released', 'abandoned', 'expired_unpaid') AND updated_at < $1 ORDER BY updated_at LIMIT $2")
             .bind(before_ms).bind(i64::from(limit)).fetch_all(&self.pool).await?)
     }
 

@@ -1,0 +1,463 @@
+//! Sender-held delivery ("deliver when reachable"): `deliver_when_reachable`
+//! compose to an offline contact, the `held` state, abandon, bounds, expiry,
+//! restart recovery, and exactly one payment when the contact is back.
+#![allow(dead_code)]
+mod common;
+
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use konsensus_core::{traits::lightning::LightningProvider, NodeId, NodeIdentity};
+use konsensus_storage::{OutboxOperation, SqliteStorage, Storage};
+use std::sync::Arc;
+use tower::ServiceExt;
+
+const CAPABILITY: &str = "message_held_delivery_v1";
+const HELD_TTL_MS: i64 = 72 * 3600 * 1000;
+
+struct Fixture {
+    state: Arc<konsensus_api::state::AppState>,
+    db: Arc<SqliteStorage>,
+    wallet: Arc<konsensus_lightning::MockLightningProvider>,
+    transport: Arc<common::ConnectedStubTransport>,
+    peer: NodeId,
+    token: String,
+    app: axum::Router,
+    _dir: Option<tempfile::TempDir>,
+}
+
+struct Options {
+    network: &'static str,
+    session: bool,
+    ln_key: bool,
+    prior_admission: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { network: "regtest", session: true, ln_key: true, prior_admission: true }
+    }
+}
+
+/// A new contact and the sender's ratchet state, with a session to that
+/// contact unless `session` is false.
+async fn contact(session: bool) -> (NodeId, Arc<konsensus_crypto::SessionManager>) {
+    let (_, identity) = NodeIdentity::generate().unwrap();
+    let peer = *identity.node_id();
+    let target = konsensus_crypto::SessionManager::new(Arc::new(identity));
+    let sessions = Arc::new(konsensus_crypto::SessionManager::new(Arc::new(common::test_identity())));
+    if session {
+        sessions.initiate_session(&peer, &target.prekey_bundle().await).await.unwrap();
+    }
+    (peer, sessions)
+}
+
+async fn fixture(options: Options) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("held.db");
+    let db = Arc::new(SqliteStorage::open(path.to_str().unwrap()).await.unwrap());
+    let (peer, sessions) = contact(options.session).await;
+    let mut fx = fixture_on(db, options, peer, sessions).await;
+    fx._dir = Some(dir);
+    fx
+}
+
+async fn fixture_on(
+    db: Arc<SqliteStorage>,
+    options: Options,
+    peer: NodeId,
+    sessions: Arc<konsensus_crypto::SessionManager>,
+) -> Fixture {
+    let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new());
+    let mut state = common::test_state_with_lightning(wallet.clone());
+    Arc::get_mut(&mut state).unwrap().session_manager = sessions;
+    if options.ln_key {
+        state.peer_ln_pubkeys.lock().await.insert(
+            peer,
+            konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "ab".repeat(32))),
+        );
+    }
+    let transport = Arc::new(common::ConnectedStubTransport::new(vec![], state.invoice_requests.clone()));
+    let mutable = Arc::get_mut(&mut state).unwrap();
+    mutable.storage = db.clone();
+    mutable.transport = transport.clone();
+    mutable.introduction.network = Some(options.network.into());
+    if options.prior_admission {
+        let mut earlier = OutboxOperation::prepared(uuid::Uuid::new_v4().to_string(), peer.to_hex(), 0, "earlier".into());
+        earlier.state = "acked".into();
+        earlier.settled_msat = 1_000;
+        earlier.payment_hash = Some("ee".repeat(32));
+        earlier.accounting_pending = false;
+        earlier.recovery = b"{}".to_vec();
+        assert!(db.insert_outbox_operation(&earlier).await.unwrap());
+    }
+    let token = common::auth_header(&state);
+    let app = common::test_router(state.clone());
+    Fixture { state, db, wallet, transport, peer, token, app, _dir: None }
+}
+
+async fn json(response: axum::response::Response) -> (StatusCode, serde_json::Value) {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+}
+
+impl Fixture {
+    async fn call(&self, method: &str, uri: &str, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
+        let builder = Request::builder().method(method).uri(uri).header("authorization", &self.token);
+        let request = match body {
+            Some(body) => builder.header("content-type", "application/json").body(Body::from(body.to_string())).unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        json(self.app.clone().oneshot(request).await.unwrap()).await
+    }
+    fn body(&self, id: &str, text: &str, held: bool, max_total: u64) -> serde_json::Value {
+        let mut body = serde_json::json!({"operation_id": id, "recipient": self.peer.to_hex(), "kind": 0,
+            "plaintext": text, "max_total_msat": max_total, "wait_ack_ms": 0});
+        if held {
+            body["deliver_when_reachable"] = true.into();
+        }
+        body
+    }
+    async fn compose(&self, id: &str, text: &str, held: bool, max_total: u64) -> (StatusCode, serde_json::Value) {
+        self.call("POST", "/api/v1/messages/compose", Some(self.body(id, text, held, max_total))).await
+    }
+    async fn view(&self, id: &str) -> (StatusCode, serde_json::Value) {
+        self.call("GET", &format!("/api/v1/messages/operations/{id}"), None).await
+    }
+    async fn payments(&self) -> usize {
+        self.wallet.list_payments(1000).await.unwrap().len()
+    }
+    fn connect(&self) {
+        self.transport.connected.lock().unwrap().insert(self.peer);
+    }
+    async fn price(&self, msat: u64) {
+        self.state.peer_prices.update_kind_price(self.peer, 0, msat, 850_000).await;
+    }
+    async fn sweep(&self) {
+        konsensus_api::handlers::messages::reconcile_operations(&self.state).await.unwrap();
+    }
+    async fn row(&self, id: &str) -> Option<OutboxOperation> {
+        self.db.get_outbox_operation(id).await.unwrap()
+    }
+    fn sent(&self) -> Vec<konsensus_core::UkmEnvelope> {
+        self.transport.sent_envelopes.lock().unwrap().iter().map(|(_, env)| env.clone()).collect()
+    }
+}
+
+fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+#[tokio::test]
+async fn capability_is_advertised_off_mainnet_only() {
+    let fx = fixture(Options::default()).await;
+    let (status, body) = fx.call("GET", "/api/v1/status", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["api_capabilities"].as_array().unwrap().contains(&CAPABILITY.into()), "{body}");
+    let main = fixture(Options { network: "bitcoin", ..Default::default() }).await;
+    let (_, body) = main.call("GET", "/api/v1/status", None).await;
+    assert!(!body["api_capabilities"].as_array().unwrap().contains(&CAPABILITY.into()), "{body}");
+}
+
+#[tokio::test]
+async fn offline_compose_with_opt_in_is_held_with_zero_lightning_calls() {
+    let fx = fixture(Options::default()).await;
+    let op = id();
+    let before = chrono::Utc::now().timestamp_millis();
+    let (status, held) = fx.compose(&op, "hello later", true, 50_000).await;
+    assert_eq!(status, StatusCode::OK, "{held}");
+    assert_eq!(held["state"], "held");
+    assert_eq!(held["accepted"], false);
+    assert!(held["payment_hash"].is_null());
+    assert_eq!(held["retry_allowed"], false);
+    assert_eq!(held["delivered"], false);
+    let until = held["held_until"].as_i64().expect("held_until");
+    assert!(until >= before + HELD_TTL_MS && until <= chrono::Utc::now().timestamp_millis() + HELD_TTL_MS, "{held}");
+    assert!(!held["message_id"].as_str().unwrap().is_empty());
+    assert_eq!(fx.payments().await, 0, "zero Lightning calls while held");
+    assert!(fx.sent().is_empty(), "no unpaid envelope leaves the sender");
+    // GET and a retry of the same POST return the held view and never pay.
+    let (status, view) = fx.view(&op).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["state"], "held");
+    assert_eq!(view["held_until"], until);
+    assert_eq!(view["message_id"], held["message_id"]);
+    let (status, retry) = fx.compose(&op, "hello later", true, 50_000).await;
+    assert_eq!(status, StatusCode::OK, "{retry}");
+    assert_eq!(retry["state"], "held");
+    assert_eq!(retry["retry_allowed"], false);
+    assert_eq!(retry["message_id"], held["message_id"], "the ratchet advanced once");
+    // A different request under the same id is refused, unpaid.
+    let (status, mismatch) = fx.compose(&op, "something else", true, 50_000).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{mismatch}");
+    // Offline sweeps never pay.
+    fx.sweep().await;
+    assert_eq!(fx.row(&op).await.unwrap().state, "held");
+    assert_eq!(fx.payments().await, 0);
+}
+
+#[tokio::test]
+async fn offline_compose_without_opt_in_is_refused_and_not_held() {
+    let fx = fixture(Options::default()).await;
+    let op = id();
+    let (status, body) = fx.compose(&op, "plain", false, 50_000).await;
+    assert!(status.is_client_error(), "{status} {body}");
+    assert_ne!(body["state"], "held");
+    assert_ne!(fx.row(&op).await.map(|r| r.state), Some("held".into()));
+    fx.connect();
+    fx.price(2_000).await;
+    fx.sweep().await;
+    assert_eq!(fx.payments().await, 0, "a refused plain send is never queued or paid");
+}
+
+#[tokio::test]
+async fn held_delivery_requires_prior_settled_admission_session_and_lightning_key() {
+    for (options, why) in [
+        (Options { prior_admission: false, ..Default::default() }, "no prior settled admission"),
+        (Options { session: false, ..Default::default() }, "no ratchet session"),
+        (Options { ln_key: false, ..Default::default() }, "no verified Lightning key"),
+    ] {
+        let fx = fixture(options).await;
+        let op = id();
+        let (status, body) = fx.compose(&op, "to a stranger", true, 50_000).await;
+        assert!(status.is_client_error(), "{why}: {status} {body}");
+        assert_eq!(body["reason"], "held_needs_prior_admission", "{why}: {body}");
+        assert!(body["error"].as_str().unwrap().contains("first-contact quote needs a connected node"), "{why}: {body}");
+        assert!(fx.row(&op).await.is_none(), "{why}: no held row");
+        assert_eq!(fx.payments().await, 0, "{why}");
+    }
+}
+
+#[tokio::test]
+async fn opt_in_is_refused_for_rooms_calls_and_without_a_total_cap() {
+    let fx = fixture(Options::default()).await;
+    let op = id();
+    let mut body = fx.body(&op, "{}", true, 50_000);
+    body["kind"] = konsensus_core::kind::KIND_CALL_INVITE.into();
+    let (status, refused) = fx.call("POST", "/api/v1/messages/compose", Some(body)).await;
+    assert!(status.is_client_error(), "{refused}");
+    assert_eq!(refused["reason"], "held_kind_unsupported", "{refused}");
+    let mut body = fx.body(&id(), "hi", true, 50_000);
+    body.as_object_mut().unwrap().remove("max_total_msat");
+    let (status, refused) = fx.call("POST", "/api/v1/messages/compose", Some(body)).await;
+    assert!(status.is_client_error(), "{refused}");
+    assert_eq!(refused["reason"], "total_cap_required", "{refused}");
+    let mut body = fx.body(&id(), "hi", true, 50_000);
+    body["is_room"] = true.into();
+    body["recipient"] = uuid::Uuid::new_v4().to_string().into();
+    let (status, refused) = fx.call("POST", "/api/v1/messages/compose", Some(body)).await;
+    assert!(status.is_client_error(), "{refused}");
+    assert_eq!(fx.db.count_held_operations(None).await.unwrap(), 0);
+    assert_eq!(fx.payments().await, 0);
+}
+
+#[tokio::test]
+async fn compose_time_price_over_the_cap_is_refused_before_any_row() {
+    let fx = fixture(Options::default()).await;
+    fx.price(20_000).await;
+    let op = id();
+    let (status, body) = fx.compose(&op, "too dear", true, 5_000).await;
+    assert!(status.is_client_error(), "{body}");
+    assert!(fx.row(&op).await.is_none());
+    assert_eq!(fx.payments().await, 0);
+}
+
+#[tokio::test]
+async fn abandon_from_held_is_terminal_and_unpaid_after_reconnect() {
+    let fx = fixture(Options::default()).await;
+    let op = id();
+    let (_, held) = fx.compose(&op, "never mind", true, 50_000).await;
+    assert_eq!(held["state"], "held");
+    let (status, abandoned) = fx.call("POST", &format!("/api/v1/messages/operations/{op}/abandon"), Some(serde_json::json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{abandoned}");
+    assert_eq!(abandoned["state"], "abandoned");
+    assert_eq!(abandoned["retry_allowed"], false);
+    let (status, _) = fx.compose(&op, "never mind", true, 50_000).await;
+    assert_eq!(status, StatusCode::CONFLICT, "an abandoned id cannot be revived");
+    fx.connect();
+    fx.price(2_000).await;
+    fx.sweep().await;
+    assert_eq!(fx.row(&op).await.unwrap().state, "abandoned");
+    assert_eq!(fx.payments().await, 0);
+    assert!(fx.sent().is_empty());
+}
+
+#[tokio::test]
+async fn the_101st_held_message_for_a_peer_is_refused_before_any_row() {
+    let fx = fixture(Options::default()).await;
+    // 99 held rows already queued for this contact (the API test router's
+    // rate limit allows 100 requests), then the 100th through the API.
+    for n in 0..99 {
+        let mut row = OutboxOperation::prepared(id(), fx.peer.to_hex(), 0, format!("fill {n}"));
+        row.state = "held".into();
+        row.held_until = Some(chrono::Utc::now().timestamp_millis() + HELD_TTL_MS);
+        row.accounting_pending = false;
+        row.recovery = b"{}".to_vec();
+        assert!(fx.db.insert_outbox_operation(&row).await.unwrap());
+    }
+    let (status, body) = fx.compose(&id(), "fill 100", true, 50_000).await;
+    assert_eq!(body["state"], "held", "100th: {status} {body}");
+    let op = id();
+    let (status, body) = fx.compose(&op, "one too many", true, 50_000).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "held_queue_full", "{body}");
+    assert!(fx.row(&op).await.is_none());
+    assert_eq!(fx.db.count_held_operations(Some(&fx.peer.to_hex())).await.unwrap(), 100);
+    assert_eq!(fx.payments().await, 0);
+}
+
+#[tokio::test]
+async fn reconnect_pays_exactly_once_under_concurrent_triggers() {
+    let fx = fixture(Options::default()).await;
+    let op = id();
+    let (_, held) = fx.compose(&op, "deliver me", true, 50_000).await;
+    assert_eq!(held["state"], "held");
+    fx.connect();
+    fx.price(20_000).await;
+    let (a, b, retry) = tokio::join!(fx.sweep(), fx.sweep(), fx.compose(&op, "deliver me", true, 50_000));
+    let _ = (a, b);
+    assert!(retry.0.is_success() || retry.0 == StatusCode::CONFLICT, "{retry:?}");
+    fx.sweep().await;
+    let payments = fx.wallet.list_payments(100).await.unwrap();
+    assert_eq!(payments.len(), 1, "exactly one payment: {payments:?}");
+    assert_eq!(payments[0].amount_msat, 20_000, "paid at the re-quoted price");
+    let row = fx.row(&op).await.unwrap();
+    assert!(matches!(row.state.as_str(), "paid" | "sent"), "{}", row.state);
+    assert_eq!(row.message_id.as_deref(), held["message_id"].as_str(), "same message id as at hold");
+    let sent = fx.sent();
+    assert!(!sent.is_empty());
+    assert!(sent.iter().all(|env| env.id.to_hex() == held["message_id"].as_str().unwrap()));
+    assert_eq!(sent[0].payment_proof.amount_msat, 20_000);
+    // The recipient's ACK completes it; later sweeps never pay again.
+    let sender = *fx.state.identity.node_id();
+    assert!(fx.db.acknowledge_pending(&sent[0].id, &fx.peer, &sender).await.unwrap());
+    fx.sweep().await;
+    fx.sweep().await;
+    let (_, view) = fx.view(&op).await;
+    assert_eq!(view["state"], "acked", "{view}");
+    assert_eq!(view["message_id"], held["message_id"]);
+    assert_eq!(fx.payments().await, 1);
+}
+
+#[tokio::test]
+async fn price_over_the_consented_caps_at_reconnect_abandons_unpaid() {
+    let fx = fixture(Options::default()).await;
+    let total = id();
+    // No direct channel here: a zero routing-fee ceiling keeps the
+    // compose-time quote (1,000 msat) within the 5,000 msat all-in cap.
+    let mut body = fx.body(&total, "all-in cap", true, 5_000);
+    body["max_routing_fee_msat"] = 0.into();
+    let (_, held) = fx.call("POST", "/api/v1/messages/compose", Some(body)).await;
+    assert_eq!(held["state"], "held", "{held}");
+    let per = id();
+    let mut body = fx.body(&per, "recipient cap", true, 50_000);
+    body["max_recipient_msat"] = serde_json::json!({ fx.peer.to_hex(): 1_500 });
+    let (_, held) = fx.call("POST", "/api/v1/messages/compose", Some(body)).await;
+    assert_eq!(held["state"], "held", "{held}");
+    fx.connect();
+    fx.price(20_000).await;
+    fx.sweep().await;
+    fx.sweep().await;
+    for op in [&total, &per] {
+        let (_, view) = fx.view(op).await;
+        assert_eq!(view["state"], "abandoned", "{view}");
+        assert!(view["payment_hash"].is_null());
+        assert_eq!(view["retry_allowed"], false);
+    }
+    assert_eq!(fx.payments().await, 0);
+    assert!(fx.sent().is_empty());
+}
+
+#[tokio::test]
+async fn no_fresh_price_keeps_the_operation_held_and_unpaid() {
+    let fx = fixture(Options::default()).await;
+    let op = id();
+    let (_, held) = fx.compose(&op, "wait for a price", true, 50_000).await;
+    assert_eq!(held["state"], "held");
+    fx.connect();
+    fx.sweep().await;
+    fx.sweep().await;
+    assert_eq!(fx.row(&op).await.unwrap().state, "held");
+    assert_eq!(fx.payments().await, 0);
+    // A fresh quote later still delivers within the original deadline.
+    fx.price(2_000).await;
+    fx.sweep().await;
+    assert_eq!(fx.payments().await, 1);
+}
+
+#[tokio::test]
+async fn expiry_moves_held_to_expired_unpaid() {
+    let fx = fixture(Options::default()).await;
+    let op = id();
+    let (_, held) = fx.compose(&op, "too late", true, 50_000).await;
+    assert_eq!(held["state"], "held");
+    sqlx::query("UPDATE outbox_operations SET held_until = 1 WHERE operation_id = ?")
+        .bind(&op).execute(fx.db.pool()).await.unwrap();
+    fx.connect();
+    fx.price(2_000).await;
+    fx.sweep().await;
+    let (_, view) = fx.view(&op).await;
+    assert_eq!(view["state"], "expired_unpaid", "{view}");
+    assert_eq!(view["retry_allowed"], false);
+    assert_eq!(fx.payments().await, 0);
+    assert!(fx.sent().is_empty());
+    let (status, _) = fx.compose(&op, "too late", true, 50_000).await;
+    assert_eq!(status, StatusCode::CONFLICT, "an expired id cannot be revived");
+    assert_eq!(fx.payments().await, 0);
+}
+
+#[tokio::test]
+async fn restart_keeps_held_and_its_deadline_then_delivers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restart.db");
+    let db = Arc::new(SqliteStorage::open(path.to_str().unwrap()).await.unwrap());
+    let (peer, sessions) = contact(true).await;
+    let fx = fixture_on(db, Options::default(), peer, sessions).await;
+    let op = id();
+    let (_, held) = fx.compose(&op, "survive a restart", true, 50_000).await;
+    assert_eq!(held["state"], "held");
+    let sessions = fx.state.session_manager.clone();
+    drop(fx);
+    let db = Arc::new(SqliteStorage::open(path.to_str().unwrap()).await.unwrap());
+    let fx = fixture_on(db, Options { prior_admission: false, ..Default::default() }, peer, sessions).await;
+    let (_, view) = fx.view(&op).await;
+    assert_eq!(view["state"], "held");
+    assert_eq!(view["held_until"], held["held_until"]);
+    fx.sweep().await;
+    assert_eq!(fx.payments().await, 0, "still offline after the restart");
+    fx.connect();
+    fx.price(2_000).await;
+    fx.sweep().await;
+    assert_eq!(fx.payments().await, 1);
+    assert_eq!(fx.row(&op).await.unwrap().message_id.as_deref(), held["message_id"].as_str());
+}
+
+#[tokio::test]
+async fn mainnet_refuses_the_opt_in_and_never_pays_a_carried_over_held_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mainnet.db");
+    let db = Arc::new(SqliteStorage::open(path.to_str().unwrap()).await.unwrap());
+    let (peer, sessions) = contact(true).await;
+    let fx = fixture_on(db, Options::default(), peer, sessions).await;
+    let op = id();
+    let (_, held) = fx.compose(&op, "carried over", true, 50_000).await;
+    assert_eq!(held["state"], "held");
+    let sessions = fx.state.session_manager.clone();
+    drop(fx);
+    let db = Arc::new(SqliteStorage::open(path.to_str().unwrap()).await.unwrap());
+    let fx = fixture_on(db, Options { network: "bitcoin", prior_admission: false, ..Default::default() }, peer, sessions).await;
+    let fresh = id();
+    let (status, body) = fx.compose(&fresh, "on mainnet", true, 50_000).await;
+    assert!(status.is_client_error(), "{body}");
+    assert_eq!(body["reason"], "held_delivery_unavailable", "{body}");
+    assert!(fx.row(&fresh).await.is_none());
+    fx.connect();
+    fx.price(2_000).await;
+    fx.sweep().await;
+    fx.sweep().await;
+    assert_eq!(fx.payments().await, 0, "recovery never spends a held row on mainnet");
+    assert!(fx.sent().is_empty());
+    assert_ne!(fx.row(&op).await.unwrap().state, "paid");
+}

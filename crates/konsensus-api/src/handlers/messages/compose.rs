@@ -71,6 +71,11 @@ pub struct ComposeRequest {
     /// Optional references to other messages (for threading/replies).
     #[serde(default)]
     pub references: Vec<String>,
+    /// Opt in to sender-held delivery (`message_held_delivery_v1`): when the
+    /// contact is offline, seal the message now, keep it unpaid on this node
+    /// and pay and deliver it once the contact is reachable again.
+    #[serde(default)]
+    pub deliver_when_reachable: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -115,6 +120,9 @@ pub struct ComposeResponse {
     /// the grant bounds this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub readmission_msat: Option<u64>,
+    /// Deadline (unix ms) of a sender-held operation; absent for other sends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_until: Option<i64>,
 }
 
 /// One room recipient's payment result. Unknown is never retry permission.
@@ -191,7 +199,7 @@ const MAX_SEND_TIMESTAMPS: usize = 10_000;
 
 /// Maximum age for cached peer prices. If a peer's announced price table
 /// is older than this, fall back to our own pricing engine.
-const MAX_PRICE_AGE: Duration = Duration::from_secs(3600);
+pub(super) const MAX_PRICE_AGE: Duration = Duration::from_secs(3600);
 
 /// Maximum number of members a single room compose may fan out to.
 ///
@@ -2274,6 +2282,11 @@ pub(crate) struct FirstContactCharge {
     prior_settled_msat: u64,
 }
 impl FirstContactCharge {
+    /// A charge whose admission bookkeeping is journaled on `operation`.
+    pub(crate) fn for_operation(operation: super::operations::Operation) -> Self {
+        Self { operation: Some(operation), ..Self::default() }
+    }
+
     /// A connection can change again during one compose. Retain every paid or
     /// uncertain admission instead of overwriting the earlier attempt.
     fn include_attempt(&mut self, attempt: Self) {
@@ -3703,6 +3716,10 @@ pub(super) async fn compose_message_with_policy(
         .with_reason("porch_room"));
     }
 
+    if req.deliver_when_reachable {
+        super::operations::held::check_opt_in(&state, &req)?;
+    }
+
     // Parse references (shared by peer and room paths)
     let references: Vec<MessageId> = req
         .references
@@ -3740,7 +3757,7 @@ pub(super) async fn compose_message_with_policy(
                 operation_id: None, state: "untracked".into(), accepted: false, payment_hash: None, retry_allowed: false,
                 fee_paid_msat: None,
                 max_routing_fee_msat: 0, member_outcomes: Some(skipped), message_id: String::new(),
-                delivered: false, amount_msat: 0, readmission_msat: None,
+                delivered: false, amount_msat: 0, readmission_msat: None, held_until: None,
             }));
         }
         let debit_prices = prices.iter().map(|(peer, price)|
@@ -3875,6 +3892,7 @@ pub(super) async fn compose_message_with_policy(
             delivered: any_delivered,
             amount_msat: total_amount_msat,
             readmission_msat: readmission.paid_msat(),
+            held_until: None,
         }));
     }
     // A room-bound chat to one member: checked before any quote or payment.
@@ -4488,6 +4506,7 @@ pub(super) async fn compose_peer(
             delivered,
             amount_msat: admission.settled_msat.saturating_sub(admission.readmission_msat) + amount_msat,
             readmission_msat: readmission.paid_msat(),
+            held_until: None,
         }))
         }.await;
         // Told apart here: `admission.error` turns this into the settled class below,
