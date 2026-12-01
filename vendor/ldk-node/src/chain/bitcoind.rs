@@ -10,8 +10,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64::prelude::BASE64_STANDARD;
-use base64::Engine;
 use bitcoin::{BlockHash, FeeRate, Network, Transaction, Txid};
 use lightning::chain::chaininterface::ConfirmationTarget as LdkConfirmationTarget;
 use lightning::chain::{BestBlock, Listen};
@@ -21,7 +19,7 @@ use lightning_block_sync::http::{HttpEndpoint, JsonResponse};
 use lightning_block_sync::init::{synchronize_listeners, validate_best_block_header};
 use lightning_block_sync::poll::{ChainPoller, ChainTip, ValidatedBlockHeader};
 use lightning_block_sync::rest::RestClient;
-use lightning_block_sync::rpc::{RpcClient, RpcError};
+use lightning_block_sync::rpc::RpcError;
 use lightning_block_sync::{
 	AsyncBlockSourceResult, BlockData, BlockHeaderData, BlockSource, BlockSourceErrorKind, Cache,
 	SpvClient,
@@ -41,6 +39,7 @@ use crate::logger::{log_bytes, log_error, log_info, log_trace, LdkLogger, Logger
 use crate::types::{ChainMonitor, ChannelManager, DynStore, Sweeper, Wallet};
 use crate::{Error, NodeMetrics};
 
+use super::bitcoind_rpc_auth::{BitcoindCredentialsReload, ReloadingRpcClient};
 use super::sync_health::{ChainSyncFailure, SyncHealth};
 
 const CHAIN_POLLING_INTERVAL_SECS: u64 = 2;
@@ -61,11 +60,16 @@ pub(super) struct BitcoindChainSource {
 
 impl BitcoindChainSource {
 	pub(super) fn sync_failure(&self) -> Option<ChainSyncFailure> {
-		self.sync_health.read().unwrap().failure()
+		let auth_failed = self.api_client.auth_failed();
+		self.sync_health.read().unwrap().failure().map(|mut failure| {
+			failure.auth_failed = auth_failed;
+			failure
+		})
 	}
 
 	pub(crate) fn new_rpc(
 		rpc_host: String, rpc_port: u16, rpc_user: String, rpc_password: String,
+		credentials_reload: Option<BitcoindCredentialsReload>,
 		fee_estimator: Arc<OnchainFeeEstimator>, kv_store: Arc<DynStore>, config: Arc<Config>,
 		logger: Arc<Logger>, node_metrics: Arc<RwLock<NodeMetrics>>,
 	) -> Self {
@@ -74,6 +78,8 @@ impl BitcoindChainSource {
 			rpc_port.clone(),
 			rpc_user.clone(),
 			rpc_password.clone(),
+			credentials_reload,
+			config.network,
 		));
 
 		let header_cache = tokio::sync::Mutex::new(BoundedHeaderCache::new());
@@ -95,6 +101,7 @@ impl BitcoindChainSource {
 
 	pub(crate) fn new_rest(
 		rpc_host: String, rpc_port: u16, rpc_user: String, rpc_password: String,
+		credentials_reload: Option<BitcoindCredentialsReload>,
 		fee_estimator: Arc<OnchainFeeEstimator>, kv_store: Arc<DynStore>, config: Arc<Config>,
 		rest_client_config: BitcoindRestClientConfig, logger: Arc<Logger>,
 		node_metrics: Arc<RwLock<NodeMetrics>>,
@@ -106,6 +113,8 @@ impl BitcoindChainSource {
 			rpc_port,
 			rpc_user,
 			rpc_password,
+			credentials_reload,
+			config.network,
 		));
 
 		let header_cache = tokio::sync::Mutex::new(BoundedHeaderCache::new());
@@ -664,14 +673,14 @@ impl BitcoindChainSource {
 
 pub enum BitcoindClient {
 	Rpc {
-		rpc_client: Arc<RpcClient>,
+		rpc_client: Arc<ReloadingRpcClient>,
 		latest_mempool_timestamp: AtomicU64,
 		mempool_entries_cache: tokio::sync::Mutex<HashMap<Txid, MempoolEntry>>,
 		mempool_txs_cache: tokio::sync::Mutex<HashMap<Txid, (Transaction, u64)>>,
 	},
 	Rest {
 		rest_client: Arc<RestClient>,
-		rpc_client: Arc<RpcClient>,
+		rpc_client: Arc<ReloadingRpcClient>,
 		latest_mempool_timestamp: AtomicU64,
 		mempool_entries_cache: tokio::sync::Mutex<HashMap<Txid, MempoolEntry>>,
 		mempool_txs_cache: tokio::sync::Mutex<HashMap<Txid, (Transaction, u64)>>,
@@ -680,11 +689,18 @@ pub enum BitcoindClient {
 
 impl BitcoindClient {
 	/// Creates a new RPC API client for the chain interactions with Bitcoin Core.
-	pub(crate) fn new_rpc(host: String, port: u16, rpc_user: String, rpc_password: String) -> Self {
-		let http_endpoint = endpoint(host, port);
-		let rpc_credentials = rpc_credentials(rpc_user, rpc_password);
-
-		let rpc_client = Arc::new(RpcClient::new(&rpc_credentials, http_endpoint));
+	pub(crate) fn new_rpc(
+		host: String, port: u16, rpc_user: String, rpc_password: String,
+		credentials_reload: Option<BitcoindCredentialsReload>, network: Network,
+	) -> Self {
+		let rpc_client = Arc::new(ReloadingRpcClient::new(
+			host,
+			port,
+			rpc_user,
+			rpc_password,
+			credentials_reload,
+			network,
+		));
 
 		let latest_mempool_timestamp = AtomicU64::new(0);
 
@@ -698,16 +714,23 @@ impl BitcoindClient {
 	///
 	/// Aside the required REST host and port, we provide RPC configuration
 	/// options for necessary calls not supported by the REST interface.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn new_rest(
 		rest_host: String, rest_port: u16, rpc_host: String, rpc_port: u16, rpc_user: String,
-		rpc_password: String,
+		rpc_password: String, credentials_reload: Option<BitcoindCredentialsReload>,
+		network: Network,
 	) -> Self {
 		let rest_endpoint = endpoint(rest_host, rest_port).with_path("/rest".to_string());
 		let rest_client = Arc::new(RestClient::new(rest_endpoint));
 
-		let rpc_endpoint = endpoint(rpc_host, rpc_port);
-		let rpc_credentials = rpc_credentials(rpc_user, rpc_password);
-		let rpc_client = Arc::new(RpcClient::new(&rpc_credentials, rpc_endpoint));
+		let rpc_client = Arc::new(ReloadingRpcClient::new(
+			rpc_host,
+			rpc_port,
+			rpc_user,
+			rpc_password,
+			credentials_reload,
+			network,
+		));
 
 		let latest_mempool_timestamp = AtomicU64::new(0);
 
@@ -720,6 +743,15 @@ impl BitcoindClient {
 			latest_mempool_timestamp,
 			mempool_entries_cache,
 			mempool_txs_cache,
+		}
+	}
+
+	/// True while Bitcoin Core rejects the RPC credentials (HTTP 401).
+	pub(crate) fn auth_failed(&self) -> bool {
+		match self {
+			BitcoindClient::Rpc { rpc_client, .. } | BitcoindClient::Rest { rpc_client, .. } => {
+				rpc_client.auth_failed()
+			},
 		}
 	}
 
@@ -747,7 +779,7 @@ impl BitcoindClient {
 	}
 
 	async fn broadcast_transaction_inner(
-		rpc_client: Arc<RpcClient>, tx: &Transaction,
+		rpc_client: Arc<ReloadingRpcClient>, tx: &Transaction,
 	) -> std::io::Result<Txid> {
 		let tx_serialized = bitcoin::consensus::encode::serialize_hex(tx);
 		let tx_json = serde_json::json!(tx_serialized);
@@ -783,7 +815,7 @@ impl BitcoindClient {
 
 	/// Estimate the fee rate for the provided target number of blocks.
 	async fn get_fee_estimate_for_target_inner(
-		rpc_client: Arc<RpcClient>, num_blocks: usize, estimation_mode: FeeRateEstimationMode,
+		rpc_client: Arc<ReloadingRpcClient>, num_blocks: usize, estimation_mode: FeeRateEstimationMode,
 	) -> std::io::Result<FeeRate> {
 		let num_blocks_json = serde_json::json!(num_blocks);
 		let estimation_mode_json = serde_json::json!(estimation_mode);
@@ -810,7 +842,7 @@ impl BitcoindClient {
 
 	/// Get the mempool minimum fee rate via RPC interface.
 	async fn get_mempool_minimum_fee_rate_rpc(
-		rpc_client: Arc<RpcClient>,
+		rpc_client: Arc<ReloadingRpcClient>,
 	) -> std::io::Result<FeeRate> {
 		rpc_client
 			.call_method::<MempoolMinFeeResponse>("getmempoolinfo", &[])
@@ -844,7 +876,7 @@ impl BitcoindClient {
 
 	/// Retrieve raw transaction for provided transaction ID via the RPC interface.
 	async fn get_raw_transaction_rpc(
-		rpc_client: Arc<RpcClient>, txid: &Txid,
+		rpc_client: Arc<ReloadingRpcClient>, txid: &Txid,
 	) -> std::io::Result<Option<Transaction>> {
 		let txid_hex = txid.to_string();
 		let txid_json = serde_json::json!(txid_hex);
@@ -945,7 +977,7 @@ impl BitcoindClient {
 	}
 
 	/// Retrieves the raw mempool via the RPC interface.
-	async fn get_raw_mempool_rpc(rpc_client: Arc<RpcClient>) -> std::io::Result<Vec<Txid>> {
+	async fn get_raw_mempool_rpc(rpc_client: Arc<ReloadingRpcClient>) -> std::io::Result<Vec<Txid>> {
 		let verbose_flag_json = serde_json::json!(false);
 		rpc_client
 			.call_method::<GetRawMempoolResponse>("getrawmempool", &[verbose_flag_json])
@@ -979,7 +1011,7 @@ impl BitcoindClient {
 
 	/// Retrieves the mempool entry of the provided transaction ID.
 	async fn get_mempool_entry_inner(
-		client: Arc<RpcClient>, txid: Txid,
+		client: Arc<ReloadingRpcClient>, txid: Txid,
 	) -> std::io::Result<Option<MempoolEntry>> {
 		let txid_hex = txid.to_string();
 		let txid_json = serde_json::json!(txid_hex);
@@ -1476,10 +1508,6 @@ impl Listen for ChainListener {
 		self.chain_monitor.blocks_disconnected(fork_point_block);
 		self.output_sweeper.blocks_disconnected(fork_point_block);
 	}
-}
-
-pub(crate) fn rpc_credentials(rpc_user: String, rpc_password: String) -> String {
-	BASE64_STANDARD.encode(format!("{}:{}", rpc_user, rpc_password))
 }
 
 pub(crate) fn endpoint(host: String, port: u16) -> HttpEndpoint {

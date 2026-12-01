@@ -39,3 +39,9 @@ suite above is the behavioral verification. Run under OS network denial as
 specified in the LDK patch notes. Optional standalone client feature combinations
 are not claimed verified; its standalone dependency resolution requires uncached
 native-tls. The workspace's locked, shipped async-rustls combination is verified.
+
+## Credential failure flag (2026-12-01)
+
+`rate_limit::ChainSyncFailure` gains `auth_failed: bool`, false for every
+Esplora rate-limit failure. The vendored LDK sets it for a Bitcoin Core source
+that rejects its RPC credentials. No request, retry or error behavior changes.

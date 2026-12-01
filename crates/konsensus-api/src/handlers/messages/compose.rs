@@ -541,7 +541,7 @@ pub(crate) async fn create_metered_payment_proof(
     // Peer must be connected to receive the invoice request.
     if !state.transport.is_connected(peer_id).await {
         return Err(ApiError::BadRequest(
-            "Recipient is offline. Message will be queued and sent when they reconnect.".into(),
+            "Recipient is offline. The message was not sent; try again when they are online.".into(),
         ));
     }
 

@@ -205,9 +205,20 @@ Use restrictive file permissions (for example 0600); configure the matching
 credentials in Core, preferably using Core's `rpcauth` facility. Inline
 `rpc_password`, cookie values and credential-bearing URLs are rejected. Never
 put passwords in command arguments. Specifying both authentication modes is an
-error. The chain provider rereads credentials per request; **restart BitSov after
-Core rotates its cookie**, because the vendored LDK RPC client captures it at
-startup.
+error. The chain provider rereads credentials per request. Core writes a new
+cookie each time it starts; when Core answers HTTP 401, both the chain provider
+and the embedded Lightning wallet reread the cookie (or password) file and retry
+that request once, so a clean Core restart needs no BitSov restart. A rotated
+cookie means Core restarted, possibly on another network: before the retry,
+both ask Core's `getblockchaininfo` and refuse the request if Core is now on
+another network than `[lightning] network`; the Lightning wallet keeps refusing
+until Core reports the right network again. Only an HTTP 401 counts as a
+credential rejection: an empty answer with another status (for example 503
+from a proxy) is a connection failure, not `auth_failed`. If Core
+still rejects the credentials, owner status shows
+`chain_sync.last_error_kind: "auth_failed"` and the log has one
+`chain_auth_failed source=bitcoind` line: check that `cookie_file` points at the
+running Core's cookie and that BitSov can read it, then restart BitSov if needed.
 
 Both Core modes fully validate blocks. Headers survive pruning. LDK needs the
 blocks since its last sync: retain enough history for outages and wallet recovery;
@@ -486,6 +497,9 @@ diagnostic does not gate money operations: `money_ready` retains its running,
 post-startup wallet sync and timestamp freshness checks. `sync_failed` is a fixed,
 non-secret kind: it does not diagnose pruning versus an unreachable RPC or Electrum server. No remote error text, credentials or paths
 are returned. Restore required block history or chain-server access and let LDK retry.
+With Bitcoin Core, `auth_failed` means Core rejected the RPC credentials even after
+a reread of the configured cookie or password file; fix that file or its
+permissions, or restart BitSov.
 `chain_sync: null` means no observed wallet sync failure (or a backend without
 this diagnostic), **not** proof of synchronization. Use `money_ready` for money
 readiness. Diagnostics reset on restart; existing freshness checks still apply.

@@ -6,6 +6,7 @@
 // accordance with one or both of these licenses.
 
 mod bitcoind;
+mod bitcoind_rpc_auth;
 mod electrum;
 mod esplora;
 mod broadcast;
@@ -13,6 +14,7 @@ mod rate_limit;
 pub(crate) mod sync_health;
 mod sync_retry;
 use sync_health::{ChainSyncFailure, SyncHealth};
+pub use bitcoind_rpc_auth::{BitcoindCredentialsReload, BitcoindNetworkMismatch};
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -237,6 +239,7 @@ impl ChainSource {
 
 	pub(crate) async fn new_bitcoind_rpc(
 		rpc_host: String, rpc_port: u16, rpc_user: String, rpc_password: String,
+		credentials_reload: Option<BitcoindCredentialsReload>,
 		fee_estimator: Arc<OnchainFeeEstimator>, tx_broadcaster: Arc<Broadcaster>,
 		kv_store: Arc<DynStore>, config: Arc<Config>, logger: Arc<Logger>,
 		node_metrics: Arc<RwLock<NodeMetrics>>,
@@ -246,6 +249,7 @@ impl ChainSource {
 			rpc_port,
 			rpc_user,
 			rpc_password,
+			credentials_reload,
 			fee_estimator,
 			kv_store,
 			config,
@@ -259,6 +263,7 @@ impl ChainSource {
 
 	pub(crate) async fn new_bitcoind_rest(
 		rpc_host: String, rpc_port: u16, rpc_user: String, rpc_password: String,
+		credentials_reload: Option<BitcoindCredentialsReload>,
 		fee_estimator: Arc<OnchainFeeEstimator>, tx_broadcaster: Arc<Broadcaster>,
 		kv_store: Arc<DynStore>, config: Arc<Config>, rest_client_config: BitcoindRestClientConfig,
 		logger: Arc<Logger>, node_metrics: Arc<RwLock<NodeMetrics>>,
@@ -268,6 +273,7 @@ impl ChainSource {
 			rpc_port,
 			rpc_user,
 			rpc_password,
+			credentials_reload,
 			fee_estimator,
 			kv_store,
 			config,
