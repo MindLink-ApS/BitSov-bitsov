@@ -695,7 +695,7 @@ impl BitcoindClient {
 			rpc_user,
 			rpc_password,
 			credentials_reload,
-			Some(network),
+			network,
 		));
 
 		let latest_mempool_timestamp = AtomicU64::new(0);
@@ -725,7 +725,7 @@ impl BitcoindClient {
 			rpc_user,
 			rpc_password,
 			credentials_reload,
-			Some(network),
+			network,
 		));
 
 		let latest_mempool_timestamp = AtomicU64::new(0);

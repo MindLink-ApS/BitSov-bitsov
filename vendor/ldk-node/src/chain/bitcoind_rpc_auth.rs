@@ -115,6 +115,28 @@ fn auth_signal(error: &std::io::Error) -> AuthSignal {
 /// Upper bound for the status probe after an empty response.
 const STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// What a request's outcome says about the credentials it used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialVerdict {
+	/// Core answered HTTP 401.
+	Rejected,
+	/// Core, or whatever answered in its place, confirmed a status other than
+	/// 401, so the credentials are not what failed.
+	NotRejected,
+	/// Nothing was confirmed either way, for example a transport error or a
+	/// status probe that could not be read.
+	Unknown,
+}
+
+/// `Host` header value for `host`, with an IPv6 literal in brackets.
+fn host_header(host: &str, port: u16) -> String {
+	if host.contains(':') && !host.starts_with('[') {
+		format!("[{}]:{}", host, port)
+	} else {
+		format!("{}:{}", host, port)
+	}
+}
+
 /// One set of credentials with its client. `network_verified` is false from
 /// the moment credentials change until Core reports the node's network.
 struct Installed {
@@ -126,7 +148,7 @@ struct Installed {
 pub struct ReloadingRpcClient {
 	host: String,
 	port: u16,
-	network: Option<Network>,
+	network: Network,
 	current: RwLock<Arc<Installed>>,
 	reload: Option<BitcoindCredentialsReload>,
 	auth_failed: AtomicBool,
@@ -135,7 +157,7 @@ pub struct ReloadingRpcClient {
 impl ReloadingRpcClient {
 	pub(crate) fn new(
 		host: String, port: u16, rpc_user: String, rpc_password: String,
-		reload: Option<BitcoindCredentialsReload>, network: Option<Network>,
+		reload: Option<BitcoindCredentialsReload>, network: Network,
 	) -> Self {
 		let credentials = encode_credentials(&rpc_user, &rpc_password);
 		// The configured credentials keep upstream behavior: no extra network
@@ -202,12 +224,14 @@ impl ReloadingRpcClient {
 	/// mismatch is refused with [`BitcoindNetworkMismatch`] and stays refused:
 	/// the next request asks Core again.
 	async fn ensure_network(&self, installed: &Installed) -> std::io::Result<()> {
-		let Some(expected) = self.network else { return Ok(()) };
+		let expected = self.network;
 		if installed.network_verified.load(Ordering::Acquire) {
 			return Ok(());
 		}
 		let info: serde_json::Value =
 			installed.client.call_method("getblockchaininfo", &[]).await?;
+		// Core accepted these credentials, whatever network it is on.
+		self.auth_failed.store(false, Ordering::Release);
 		let reported = info["chain"].as_str().and_then(|chain| Network::from_core_arg(chain).ok());
 		if reported != Some(expected) {
 			log::error!(target: "ldk_node::chain_sync",
@@ -228,14 +252,26 @@ impl ReloadingRpcClient {
 		installed.client.call_method(method, params).await
 	}
 
-	/// True only if `result` is Core's credential rejection. An empty response
-	/// is confirmed by [`Self::probe_status`].
-	async fn is_auth_rejection<T>(&self, result: &std::io::Result<T>, installed: &Installed) -> bool {
-		let Err(error) = result else { return false };
+	/// Rejected only if `result` is Core's credential rejection. An empty
+	/// response is confirmed by [`Self::probe_status`]; a probe that reads a
+	/// status other than 401 confirms the credentials were not what failed.
+	async fn credential_verdict<T>(
+		&self, result: &std::io::Result<T>, installed: &Installed,
+	) -> CredentialVerdict {
+		let Err(error) = result else { return CredentialVerdict::NotRejected };
 		match auth_signal(error) {
-			AuthSignal::Rejected => true,
-			AuthSignal::EmptyBody => self.probe_status(&installed.credentials).await == Some(401),
-			AuthSignal::Other => false,
+			AuthSignal::Rejected => CredentialVerdict::Rejected,
+			AuthSignal::EmptyBody => match self.probe_status(&installed.credentials).await {
+				Some(401) => CredentialVerdict::Rejected,
+				Some(_) => CredentialVerdict::NotRejected,
+				None => CredentialVerdict::Unknown,
+			},
+			// A non-401 status, a JSON-RPC error or a network mismatch is an
+			// answer past the credential check; a transport error says nothing.
+			AuthSignal::Other if error.kind() == std::io::ErrorKind::Other => {
+				CredentialVerdict::NotRejected
+			},
+			AuthSignal::Other => CredentialVerdict::Unknown,
 		}
 	}
 
@@ -249,15 +285,14 @@ impl ReloadingRpcClient {
 		let body = r#"{"method":"getblockcount","params":[],"id":"status-probe"}"#;
 		let request = format!(
 			"POST / HTTP/1.1\r\n\
-			 Host: {}:{}\r\n\
+			 Host: {}\r\n\
 			 Authorization: Basic {}\r\n\
 			 Connection: close\r\n\
 			 Content-Type: application/json\r\n\
 			 Content-Length: {}\r\n\
 			 \r\n\
 			 {}",
-			self.host,
-			self.port,
+			host_header(&self.host, self.port),
 			credentials,
 			body.len(),
 			body
@@ -286,35 +321,34 @@ impl ReloadingRpcClient {
 	{
 		let used = self.client();
 		let mut result = self.call_verified(&used, method, params).await;
-		let mut rejected = self.is_auth_rejection(&result, &used).await;
-		if rejected {
+		let mut verdict = self.credential_verdict(&result, &used).await;
+		if verdict == CredentialVerdict::Rejected {
 			// Another request may already have installed the new credentials;
 			// `reload_client` re-checks that under the lock before re-reading.
 			if let Some(installed) = self.reload_client(&used) {
 				result = self.call_verified(&installed, method, params).await;
-				rejected = self.is_auth_rejection(&result, &installed).await;
+				verdict = self.credential_verdict(&result, &installed).await;
 				if result.is_ok() {
 					log::warn!(target: "ldk_node::chain_sync",
 						"chain_auth_reloaded source=bitcoind: Bitcoin Core RPC credentials re-read after rotation");
 				}
 			}
 		}
-		self.observe(&result, rejected);
+		self.observe(verdict);
 		result
 	}
 
-	fn observe<T>(&self, result: &std::io::Result<T>, rejected: bool) {
-		match result {
-			Err(_) if rejected => {
+	fn observe(&self, verdict: CredentialVerdict) {
+		match verdict {
+			CredentialVerdict::Rejected => {
 				if !self.auth_failed.swap(true, Ordering::AcqRel) {
 					log::error!(target: "ldk_node::chain_sync",
 						"chain_auth_failed source=bitcoind: Bitcoin Core rejected the RPC credentials; \
 						check the configured cookie or password file, or restart BitSov");
 				}
 			},
-			// A transport error says nothing about the credentials.
-			Err(e) if e.kind() != std::io::ErrorKind::Other => {},
-			_ => self.auth_failed.store(false, Ordering::Release),
+			CredentialVerdict::NotRejected => self.auth_failed.store(false, Ordering::Release),
+			CredentialVerdict::Unknown => {},
 		}
 	}
 }
@@ -390,7 +424,7 @@ mod bitsov_cookie_rotation_tests {
 		seen: Arc<Mutex<Vec<String>>>,
 		calls: Arc<Mutex<Vec<(String, String)>>>,
 		chain: Arc<Mutex<&'static str>>,
-		reject: &'static str,
+		reject: Arc<Mutex<&'static str>>,
 	}
 
 	impl FakeCore {
@@ -400,7 +434,7 @@ mod bitsov_cookie_rotation_tests {
 				seen: Arc::new(Mutex::new(Vec::new())),
 				calls: Arc::new(Mutex::new(Vec::new())),
 				chain: Arc::new(Mutex::new("regtest")),
-				reject,
+				reject: Arc::new(Mutex::new(reject)),
 			}
 		}
 
@@ -472,7 +506,7 @@ mod bitsov_cookie_rotation_tests {
 						body
 					)
 				} else {
-					self.reject.to_string()
+					self.reject.lock().unwrap().to_string()
 				};
 				if writer.write_all(response.as_bytes()).is_err() {
 					return;
@@ -490,7 +524,7 @@ mod bitsov_cookie_rotation_tests {
 	}
 
 	fn cookie_client(
-		port: u16, secret: &str, cookie: &std::path::Path, network: Option<Network>,
+		port: u16, secret: &str, cookie: &std::path::Path, network: Network,
 	) -> ReloadingRpcClient {
 		ReloadingRpcClient::new(
 			"127.0.0.1".into(),
@@ -509,7 +543,7 @@ mod bitsov_cookie_rotation_tests {
 		let dir = tempfile::tempdir().unwrap();
 		let cookie = dir.path().join(".cookie");
 		std::fs::write(&cookie, "__cookie__:old\n").unwrap();
-		let client = cookie_client(1, "old", &cookie, None);
+		let client = cookie_client(1, "old", &cookie, Network::Regtest);
 		let used_a = client.client();
 		let used_b = client.client();
 		std::fs::write(&cookie, "__cookie__:new\n").unwrap();
@@ -529,7 +563,7 @@ mod bitsov_cookie_rotation_tests {
 		std::fs::write(&cookie, "__cookie__:old\n").unwrap();
 		let core = FakeCore::new(&encode_credentials("__cookie__", "old"), CORE_401);
 		let port = core.start();
-		let client = cookie_client(port, "old", &cookie, Some(Network::Regtest));
+		let client = cookie_client(port, "old", &cookie, Network::Regtest);
 		let height: serde_json::Value = client.call_method("getblockcount", &[]).await.unwrap();
 		assert_eq!(height, 101);
 
@@ -567,7 +601,7 @@ mod bitsov_cookie_rotation_tests {
 		std::fs::write(&cookie, "__cookie__:old\n").unwrap();
 		let core = FakeCore::new(&encode_credentials("__cookie__", "old"), CORE_401);
 		let port = core.start();
-		let client = cookie_client(port, "old", &cookie, Some(Network::Regtest));
+		let client = cookie_client(port, "old", &cookie, Network::Regtest);
 		let _: serde_json::Value = client.call_method("getblockcount", &[]).await.unwrap();
 
 		std::fs::write(&cookie, "__cookie__:new\n").unwrap();
@@ -606,7 +640,7 @@ mod bitsov_cookie_rotation_tests {
 		std::fs::write(&cookie, "__cookie__:old\n").unwrap();
 		let core = FakeCore::new("never", EMPTY_503);
 		let port = core.start();
-		let client = cookie_client(port, "old", &cookie, None);
+		let client = cookie_client(port, "old", &cookie, Network::Regtest);
 		// A changed cookie on disk would be retried if this counted as a 401.
 		std::fs::write(&cookie, "__cookie__:new\n").unwrap();
 		let error = client.call_method::<serde_json::Value>("getblockcount", &[]).await.unwrap_err();
@@ -625,7 +659,7 @@ mod bitsov_cookie_rotation_tests {
 		std::fs::write(&cookie, "__cookie__:SECRET\n").unwrap();
 		let core = FakeCore::new(&encode_credentials("__cookie__", "other"), CORE_401);
 		let port = core.start();
-		let client = cookie_client(port, "SECRET", &cookie, None);
+		let client = cookie_client(port, "SECRET", &cookie, Network::Regtest);
 		// Same cookie on disk: no retry, the failure is typed as authentication.
 		let error = client.call_method::<serde_json::Value>("getblockcount", &[]).await.unwrap_err();
 		assert_eq!(auth_signal(&error), AuthSignal::EmptyBody);
@@ -647,18 +681,100 @@ mod bitsov_cookie_rotation_tests {
 
 		// Without a reload source (upstream API) a 401 still marks the failure,
 		// also when the 401 carries no Content-Length header.
-		let bare = FakeCore { reject: BARE_401, ..core };
-		let port = bare.start();
+		*core.reject.lock().unwrap() = BARE_401;
+		let port = core.start();
 		let fixed = ReloadingRpcClient::new(
 			"127.0.0.1".into(),
 			port,
 			"__cookie__".into(),
 			"stale".into(),
 			None,
-			None,
+			Network::Regtest,
 		);
 		assert!(fixed.call_method::<serde_json::Value>("getblockcount", &[]).await.is_err());
 		assert!(fixed.auth_failed());
+	}
+
+	/// After a 401, a later empty answer whose probe reads another status (for
+	/// example a proxy's 503) shows the credentials are no longer what fails,
+	/// so the flag is cleared; an unreadable probe leaves it as it was.
+	#[tokio::test]
+	async fn confirmed_non_401_after_401_clears_auth_failed() {
+		let dir = tempfile::tempdir().unwrap();
+		let cookie = dir.path().join(".cookie");
+		std::fs::write(&cookie, "__cookie__:old\n").unwrap();
+		let core = FakeCore::new("never", CORE_401);
+		let port = core.start();
+		let client = cookie_client(port, "old", &cookie, Network::Regtest);
+		assert!(client.call_method::<serde_json::Value>("getblockcount", &[]).await.is_err());
+		assert!(client.auth_failed());
+
+		*core.reject.lock().unwrap() = EMPTY_503;
+		let error = client.call_method::<serde_json::Value>("getblockcount", &[]).await.unwrap_err();
+		assert_eq!(auth_signal(&error), AuthSignal::EmptyBody);
+		assert!(!client.auth_failed());
+
+		// Unknown outcomes keep the last confirmed state.
+		client.observe(CredentialVerdict::Rejected);
+		client.observe(CredentialVerdict::Unknown);
+		assert!(client.auth_failed());
+	}
+
+	/// A 401 followed by a rotation onto another network: Core accepted the new
+	/// credentials, so the flag is cleared even though the request is refused.
+	#[tokio::test]
+	async fn auth_into_network_mismatch_clears_auth_failed() {
+		let dir = tempfile::tempdir().unwrap();
+		let cookie = dir.path().join(".cookie");
+		std::fs::write(&cookie, "__cookie__:old\n").unwrap();
+		let core = FakeCore::new("never", CORE_401);
+		let port = core.start();
+		let client = cookie_client(port, "old", &cookie, Network::Regtest);
+		assert!(client.call_method::<serde_json::Value>("getblockcount", &[]).await.is_err());
+		assert!(client.auth_failed());
+
+		std::fs::write(&cookie, "__cookie__:new\n").unwrap();
+		*core.accepted.lock().unwrap() = encode_credentials("__cookie__", "new");
+		*core.chain.lock().unwrap() = "signet";
+		let error = client.call_method::<serde_json::Value>("getblockcount", &[]).await.unwrap_err();
+		assert!(error.get_ref().and_then(|e| e.downcast_ref::<BitcoindNetworkMismatch>()).is_some());
+		assert!(!client.auth_failed());
+	}
+
+	/// The status probe brackets an IPv6 literal in its `Host` header.
+	#[tokio::test]
+	async fn status_probe_brackets_ipv6_host() {
+		let Ok(listener) = TcpListener::bind("[::1]:0") else { return };
+		let port = listener.local_addr().unwrap().port();
+		let host = Arc::new(Mutex::new(String::new()));
+		let seen = Arc::clone(&host);
+		std::thread::spawn(move || {
+			let (stream, _) = listener.accept().unwrap();
+			let mut reader = BufReader::new(stream.try_clone().unwrap());
+			loop {
+				let mut line = String::new();
+				if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim_end().is_empty() {
+					break;
+				}
+				if let Some(value) = line.trim_end().strip_prefix("Host:") {
+					*seen.lock().unwrap() = value.trim().to_string();
+				}
+			}
+			let mut stream = stream;
+			let _ = stream.write_all(CORE_401.as_bytes());
+		});
+		let client = ReloadingRpcClient::new(
+			"::1".into(),
+			port,
+			"__cookie__".into(),
+			"x".into(),
+			None,
+			Network::Regtest,
+		);
+		assert_eq!(client.probe_status(&encode_credentials("__cookie__", "x")).await, Some(401));
+		assert_eq!(*host.lock().unwrap(), format!("[::1]:{}", port));
+		assert_eq!(host_header("127.0.0.1", 8332), "127.0.0.1:8332");
+		assert_eq!(host_header("[::1]", 8332), "[::1]:8332");
 	}
 
 	#[test]
