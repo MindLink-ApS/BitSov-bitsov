@@ -293,6 +293,24 @@ fn gate_settlement_cutoff(last_lightning_sync: Option<u64>, sync_period_secs: u6
     })
 }
 
+/// Owner status for an observed chain sync failure. A credential rejection is
+/// named so the owner can act on it instead of seeing a generic failure.
+fn chain_sync_status_from(
+    failure: ldk_node::ChainSyncFailure,
+) -> konsensus_core::traits::lightning::ChainSyncStatus {
+    use konsensus_core::traits::lightning::{ChainSyncErrorKind, ChainSyncStatus};
+    ChainSyncStatus::Stalled {
+        since: failure.since,
+        last_error_kind: if failure.auth_failed {
+            ChainSyncErrorKind::AuthFailed
+        } else if failure.rate_limited {
+            ChainSyncErrorKind::RateLimited
+        } else {
+            ChainSyncErrorKind::SyncFailed
+        },
+    }
+}
+
 fn sync_status_is_ready(
     status: &ldk_node::NodeStatus,
     baseline: (Option<u64>, Option<u64>),
@@ -967,11 +985,17 @@ impl LdkProvider {
             let (user, password) = rpc
                 .credentials()
                 .map_err(|e| LightningError::InvalidStartupConfig(e.to_string()))?;
-            builder.set_chain_source_bitcoind_rpc(
+            // Core writes a new cookie on every start; re-read it after a 401.
+            let reload = rpc.clone();
+            builder.set_chain_source_bitcoind_rpc_with_reload(
                 rpc.rpc_host.clone(),
                 rpc.rpc_port,
                 user.to_string(),
                 password.to_string(),
+                ldk_node::BitcoindCredentialsReload::new(move || {
+                    let (user, password) = reload.credentials().ok()?;
+                    Some((user.to_string(), password.to_string()))
+                }),
             );
             let node = builder.build().map_err(startup_build_error)?;
             let baseline = node.status();
@@ -1766,16 +1790,10 @@ impl LightningProvider for LdkProvider {
     }
 
     fn chain_sync_status(&self) -> Option<konsensus_core::traits::lightning::ChainSyncStatus> {
-        self.node.status().chain_sync_failure.map(|failure| {
-            konsensus_core::traits::lightning::ChainSyncStatus::Stalled {
-                since: failure.since,
-                last_error_kind: if failure.rate_limited {
-                    konsensus_core::traits::lightning::ChainSyncErrorKind::RateLimited
-                } else {
-                    konsensus_core::traits::lightning::ChainSyncErrorKind::SyncFailed
-                },
-            }
-        })
+        self.node
+            .status()
+            .chain_sync_failure
+            .map(chain_sync_status_from)
     }
 
     async fn money_ready(&self) -> bool {

@@ -1795,6 +1795,30 @@ fn gate_settlement_cutoff_follows_the_last_good_lightning_sync() {
     assert_eq!(gate_settlement_cutoff(Some(u64::MAX), 60), Some(u64::MAX));
 }
 
+#[test]
+fn chain_sync_status_names_a_credential_rejection() {
+    use konsensus_core::traits::lightning::{ChainSyncErrorKind, ChainSyncStatus};
+    let kind = |rate_limited, auth_failed| {
+        match chain_sync_status_from(ldk_node::ChainSyncFailure {
+            since: 42,
+            rate_limited,
+            auth_failed,
+        }) {
+            ChainSyncStatus::Stalled {
+                since,
+                last_error_kind,
+            } => {
+                assert_eq!(since, 42);
+                last_error_kind
+            }
+        }
+    };
+    assert_eq!(kind(false, false), ChainSyncErrorKind::SyncFailed);
+    assert_eq!(kind(true, false), ChainSyncErrorKind::RateLimited);
+    assert_eq!(kind(false, true), ChainSyncErrorKind::AuthFailed);
+    assert_eq!(kind(true, true), ChainSyncErrorKind::AuthFailed);
+}
+
 /// The window has to stay short against the time a channel's to_self_delay gives
 /// this node to act on what it sees once sync returns.
 #[test]
