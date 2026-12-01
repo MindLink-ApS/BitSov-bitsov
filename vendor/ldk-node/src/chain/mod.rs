@@ -15,10 +15,12 @@ mod sync_retry;
 use sync_health::{ChainSyncFailure, SyncHealth};
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use bitcoin::{Script, Txid};
+use bitcoin::{Script, Transaction, Txid};
 use lightning::chain::{BestBlock, Filter};
 use lightning_block_sync::gossip::UtxoSource;
 
@@ -110,10 +112,46 @@ impl Drop for WalletSyncGuard<'_> {
 
 type FundingVerifier = Arc<dyn Fn(Txid) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + Send>> + Send + Sync>;
 
+/// Hold the local-spend permit from before the blocking broadcast until that
+/// call returns. A release during the call waits, then keeps the reservation.
+pub(super) async fn submit_while_reserved(
+	submission: &dyn crate::tx_broadcaster::SpendSubmission,
+	logger: &Logger,
+	tx: &Transaction,
+	call: impl Future<Output = ()>,
+) {
+	let txid = tx.compute_txid();
+	if !submission.submission_allowed(txid) || !submission.begin_submission(txid) {
+		log_info!(
+			logger,
+			"Stopped broadcast of {} because its reservation no longer allows it",
+			txid
+		);
+		return;
+	}
+	call.await;
+	if !submission.finish_submission(txid) {
+		log_info!(
+			logger,
+			"Broadcast of {} overlapped a release; the reservation stays",
+			txid
+		);
+	}
+}
+
+/// Test stand-in for the blocking Core or Electrum broadcast. The permit stays
+/// held until `submit` returns, the same way an Esplora POST is owned.
+pub(crate) trait BroadcastStandIn: Send + Sync {
+	fn submit<'a>(
+		&'a self, tx: &'a Transaction,
+	) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
 pub(crate) struct ChainSource {
 	kind: ChainSourceKind,
 	sync_health: RwLock<SyncHealth>,
 	funding_verifier: RwLock<Option<FundingVerifier>>,
+	broadcast_stand_in: Mutex<Option<Arc<dyn BroadcastStandIn>>>,
 	tx_broadcaster: Arc<Broadcaster>,
 	logger: Arc<Logger>,
 }
@@ -175,7 +213,7 @@ impl ChainSource {
 		esplora_chain_source
 			.set_submission(broadcaster as Arc<dyn crate::tx_broadcaster::SpendSubmission>);
 		let kind = ChainSourceKind::Esplora(esplora_chain_source);
-		Ok((Self { kind, tx_broadcaster, logger, sync_health: RwLock::new(SyncHealth::default()), funding_verifier: RwLock::new(None) }, None))
+		Ok((Self::assemble(kind, tx_broadcaster, logger), None))
 	}
 
 	pub(crate) fn new_electrum(
@@ -194,7 +232,7 @@ impl ChainSource {
 			node_metrics,
 		);
 		let kind = ChainSourceKind::Electrum(electrum_chain_source);
-		(Self { kind, tx_broadcaster, logger, sync_health: RwLock::new(SyncHealth::default()), funding_verifier: RwLock::new(None) }, None)
+		(Self::assemble(kind, tx_broadcaster, logger), None)
 	}
 
 	pub(crate) async fn new_bitcoind_rpc(
@@ -216,7 +254,7 @@ impl ChainSource {
 		);
 		let best_block = bitcoind_chain_source.poll_best_block().await.ok();
 		let kind = ChainSourceKind::Bitcoind(bitcoind_chain_source);
-		(Self { kind, tx_broadcaster, logger, sync_health: RwLock::new(SyncHealth::default()), funding_verifier: RwLock::new(None) }, best_block)
+		(Self::assemble(kind, tx_broadcaster, logger), best_block)
 	}
 
 	pub(crate) async fn new_bitcoind_rest(
@@ -239,7 +277,23 @@ impl ChainSource {
 		);
 		let best_block = bitcoind_chain_source.poll_best_block().await.ok();
 		let kind = ChainSourceKind::Bitcoind(bitcoind_chain_source);
-		(Self { kind, tx_broadcaster, logger, sync_health: RwLock::new(SyncHealth::default()), funding_verifier: RwLock::new(None) }, best_block)
+		(Self::assemble(kind, tx_broadcaster, logger), best_block)
+	}
+
+	fn assemble(kind: ChainSourceKind, tx_broadcaster: Arc<Broadcaster>, logger: Arc<Logger>) -> Self {
+		Self {
+			kind,
+			tx_broadcaster,
+			logger,
+			sync_health: RwLock::new(SyncHealth::default()),
+			funding_verifier: RwLock::new(None),
+			broadcast_stand_in: Mutex::new(None),
+		}
+	}
+
+	#[cfg(test)]
+	pub(crate) fn set_broadcast_stand_in(&self, stand_in: Arc<dyn BroadcastStandIn>) {
+		*self.broadcast_stand_in.lock().unwrap() = Some(stand_in);
 	}
 
 	pub(crate) fn start(&self, runtime: Arc<Runtime>) -> Result<(), Error> {
@@ -507,15 +561,21 @@ impl ChainSource {
             .collect();
         let package = broadcast::eligible_package(package, &closed, |id| self.funding_present(id)).await;
         // Drop a local spend whose reservation was released while this package waited.
-        // Esplora also rechecks before every 429 retry inside the package.
+        // Every backend also takes the permit around its own blocking call.
         let package: Vec<_> = package
             .into_iter()
             .filter(|tx| !self.tx_broadcaster.local_spend_cancelled(tx.compute_txid()))
             .collect();
+        let submission = Arc::clone(&self.tx_broadcaster);
+        let stand_in = self.broadcast_stand_in.lock().unwrap().clone();
         match &self.kind {
             ChainSourceKind::Esplora(source) => source.process_broadcast_package(package).await,
-            ChainSourceKind::Electrum(source) => source.process_broadcast_package(package).await,
-            ChainSourceKind::Bitcoind(source) => source.process_broadcast_package(package).await,
+            ChainSourceKind::Electrum(source) => {
+                source.process_broadcast_package(package, submission.as_ref(), stand_in).await
+            },
+            ChainSourceKind::Bitcoind(source) => {
+                source.process_broadcast_package(package, submission.as_ref(), stand_in).await
+            },
         }
         txids
     }

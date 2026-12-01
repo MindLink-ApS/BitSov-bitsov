@@ -427,16 +427,41 @@ impl EsploraChainSource {
             if !self.begin_submission(txid) {
                 return Ok(None);
             }
-            let result = tokio::time::timeout(Duration::from_secs(TX_BROADCAST_TIMEOUT_SECS), self.esplora_client.broadcast(tx)).await;
+            // Do not drop the POST when the bound elapses. finish_submission
+            // runs only after broadcast returns, so a release cannot treat the
+            // inputs as free while this call can still reach the server.
+            let (result, past_bound) = {
+                let mut call = std::pin::pin!(self.esplora_client.broadcast(tx));
+                let mut bound = std::pin::pin!(tokio::time::sleep(Duration::from_secs(
+                    TX_BROADCAST_TIMEOUT_SECS,
+                )));
+                let mut past_bound = false;
+                loop {
+                    tokio::select! {
+                        result = call.as_mut() => break (result, past_bound),
+                        _ = bound.as_mut(), if !past_bound => {
+                            past_bound = true;
+                        }
+                    }
+                }
+            };
+            if past_bound {
+                log_error!(
+                    self.logger,
+                    "Broadcast of {} outlived the {}s bound and was not cancelled",
+                    txid,
+                    TX_BROADCAST_TIMEOUT_SECS
+                );
+            }
             // A release or the quiet window during the POST makes the outcome ambiguous.
             if !self.finish_submission(txid) {
                 return Ok(None);
             }
-            if matches!(&result, Ok(Err(esplora_client::Error::HttpResponse { status: 429, .. }))) {
+            if matches!(&result, Err(esplora_client::Error::HttpResponse { status: 429, .. })) {
                 // Retain this transaction while other packages progress independently.
                 continue;
             }
-            return result.map(Some);
+            return Ok(Some(result));
         }
     }
 
@@ -810,6 +835,7 @@ mod bitsov_http_rate_tests {
             kind: super::super::ChainSourceKind::Esplora(source),
             sync_health: RwLock::new(super::super::SyncHealth::default()),
             funding_verifier: RwLock::new(verifier), tx_broadcaster: node.tx_broadcaster.clone(), logger: node.logger.clone(),
+            broadcast_stand_in: Mutex::new(None),
         });
         // All provider callers and ghost suppression share this lookup.
         let funding = node.funding_present(Txid::all_zeros()).await;
@@ -834,6 +860,7 @@ mod bitsov_http_rate_tests {
             kind: super::super::ChainSourceKind::Esplora(source),
             sync_health: RwLock::new(super::super::SyncHealth::default()),
             funding_verifier: RwLock::new(None), tx_broadcaster: node.tx_broadcaster.clone(), logger: node.logger.clone(),
+            broadcast_stand_in: Mutex::new(None),
         });
         // #192 balances and reservation reconciliation both use this public API.
         assert_eq!(node.funding_present(txid).await, Ok(false));
@@ -886,6 +913,7 @@ mod bitsov_http_rate_tests {
             kind: super::super::ChainSourceKind::Esplora(source),
             sync_health: RwLock::new(super::super::SyncHealth::default()),
             funding_verifier: RwLock::new(None), tx_broadcaster: node.tx_broadcaster.clone(), logger: node.logger.clone(),
+            broadcast_stand_in: Mutex::new(None),
         });
         let (stop, receiver) = tokio::sync::watch::channel(());
         let worker_chain = chain.clone();

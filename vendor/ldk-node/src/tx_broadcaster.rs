@@ -157,11 +157,12 @@ where
     }
 
     /// Remember a reserved spend. `quiet_at` is the unix second when retries stop.
-    /// A cancelled permit stays cancelled.
+    /// A cancelled permit stays cancelled. The deadline is published before the
+    /// map lock is released, so two arms cannot apply an older deadline after
+    /// a newer one.
     pub(crate) fn arm_local_spend(&self, txid: Txid, quiet_at: u64) {
         let mut permits = self.local_permits.lock().unwrap();
         let permit = permits.entry(txid).or_insert_with(|| LocalSpendPermit::new(quiet_at)).clone();
-        drop(permits);
         permit.set_quiet_at(quiet_at);
     }
 
@@ -288,6 +289,7 @@ where
 #[cfg(test)]
 mod bitsov_rebroadcast_tests {
     use super::*;
+    use bitcoin::hashes::Hash;
     #[tokio::test(start_paused = true)]
     async fn repeated_pending_transaction_is_backed_off_but_not_lost() {
         let dir = tempfile::tempdir().unwrap();
@@ -390,6 +392,31 @@ mod bitsov_rebroadcast_tests {
         assert!(broadcaster.interrupted_broadcasts().is_empty());
         broadcaster.broadcast_transactions(&[&tx]);
         assert!(queue.try_recv().is_ok());
+    }
+
+    #[test]
+    fn later_arm_wins_and_a_cancelled_permit_stays_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut builder = crate::Builder::new();
+        builder.set_storage_dir_path(dir.path().to_str().unwrap().to_owned());
+        let node = builder.build().unwrap();
+        let broadcaster = &node.tx_broadcaster;
+        let txid = Txid::all_zeros();
+        let now = super::unix_now();
+        broadcaster.arm_local_spend(txid, now + 10);
+        broadcaster.arm_local_spend(txid, now + 40);
+        assert!(broadcaster.submission_allowed(txid), "the later deadline is the one that applies");
+        broadcaster.arm_local_spend(txid, now.saturating_sub(5));
+        assert!(
+            !broadcaster.submission_allowed(txid),
+            "a deadline already in the past stops submission"
+        );
+        broadcaster.arm_local_spend(txid, now + 40);
+        assert!(broadcaster.submission_allowed(txid));
+        assert!(broadcaster.stop_for_release(txid).is_ok());
+        broadcaster.arm_local_spend(txid, now + 100);
+        assert!(broadcaster.local_spend_cancelled(txid));
+        assert!(!broadcaster.submission_allowed(txid), "arming again must not reopen a cancelled permit");
     }
     #[tokio::test]
     async fn completing_one_package_retains_other_interrupted_packages() {

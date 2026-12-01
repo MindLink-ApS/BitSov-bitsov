@@ -1346,6 +1346,252 @@ async fn release_keeps_the_reservation_when_a_post_is_in_flight() {
 	worker.await.unwrap();
 }
 
+/// The POST is still inside `broadcast` when the timeout bound elapses. The
+/// permit stays held until that call returns, so release cannot unlock the inputs.
+#[tokio::test(start_paused = true)]
+async fn esplora_timeout_does_not_drop_an_in_flight_post() {
+	let dir = tempfile::tempdir().unwrap();
+	let gate = Arc::new(HoldGate {
+		posts: Mutex::new(Vec::new()),
+		entered: AtomicBool::new(false),
+		proceed: tokio::sync::Notify::new(),
+	});
+	let mut builder = crate::Builder::new();
+	builder.set_network(bitcoin::Network::Regtest);
+	builder.set_entropy_seed_bytes([73; 64]);
+	builder.set_storage_dir_path(dir.path().to_str().unwrap().into());
+	builder.set_chain_source_esplora_with_transport(
+		"https://chain.invalid".into(),
+		None,
+		Arc::clone(&gate) as Arc<dyn HttpTransport>,
+	);
+	let node = builder.build().unwrap();
+	let (stop, receiver) = tokio::sync::watch::channel(());
+	let chain = Arc::clone(&node.chain_source);
+	let manager = Arc::clone(&node.channel_manager);
+	let monitor = Arc::clone(&node.chain_monitor);
+	let broadcaster = Arc::clone(&node.tx_broadcaster);
+	let worker = tokio::spawn(async move {
+		chain.continuously_process_broadcast_queue(receiver, manager, monitor).await
+	});
+	fund(&node.wallet);
+	let txid = send(&node.wallet);
+	for _ in 0..100 {
+		tokio::task::yield_now().await;
+		if gate.entered.load(Ordering::SeqCst) {
+			break;
+		}
+	}
+	assert!(gate.entered.load(Ordering::SeqCst), "the POST must be in flight");
+	tokio::time::advance(Duration::from_secs(crate::config::TX_BROADCAST_TIMEOUT_SECS + 1)).await;
+	for _ in 0..20 {
+		tokio::task::yield_now().await;
+	}
+	assert!(
+		!broadcaster.local_spend_cancelled(txid),
+		"the timeout alone must not cancel the permit"
+	);
+	age_reservation(&node, txid, local_spends::now() - local_spends::ABSENCE_WINDOW_SECS - 1, None);
+	let (done_tx, done_rx) = std::sync::mpsc::channel();
+	let started = std::time::Instant::now();
+	let release = std::thread::spawn(move || {
+		let result = node.reconcile_local_spend(txid, false);
+		let kept = node.local_spend_reservations().iter().any(|row| row.txid == txid);
+		let _ = done_tx.send(());
+		(result, kept)
+	});
+	while !broadcaster.local_spend_cancelled(txid) {
+		assert!(started.elapsed() < std::time::Duration::from_secs(2), "release did not cancel");
+		tokio::task::yield_now().await;
+	}
+	gate.proceed.notify_one();
+	while done_rx.try_recv().is_err() {
+		assert!(
+			started.elapsed() < std::time::Duration::from_secs(2),
+			"release treated the timed-out POST as finished"
+		);
+		tokio::task::yield_now().await;
+	}
+	let (result, kept) = release.join().unwrap();
+	assert!(result.is_err(), "a POST past the bound still overlaps release");
+	assert!(kept, "the reservation stays until the POST returns");
+	stop.send(()).unwrap();
+	worker.await.unwrap();
+}
+
+struct HoldBroadcast {
+	posts: Mutex<Vec<Txid>>,
+	entered: AtomicBool,
+	proceed: tokio::sync::Notify,
+}
+
+impl crate::chain::BroadcastStandIn for HoldBroadcast {
+	fn submit<'a>(
+		&'a self, tx: &'a Transaction,
+	) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+		self.posts.lock().unwrap().push(tx.compute_txid());
+		self.entered.store(true, Ordering::SeqCst);
+		Box::pin(async move { self.proceed.notified().await })
+	}
+}
+
+struct CountBroadcast {
+	posts: Mutex<Vec<Txid>>,
+}
+
+impl crate::chain::BroadcastStandIn for CountBroadcast {
+	fn submit<'a>(
+		&'a self, tx: &'a Transaction,
+	) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+		self.posts.lock().unwrap().push(tx.compute_txid());
+		Box::pin(async {})
+	}
+}
+
+enum ChainBackend {
+	Electrum,
+	CoreRpc,
+	CoreRest,
+}
+
+fn node_for_backend(backend: ChainBackend) -> (tempfile::TempDir, crate::Node) {
+	let dir = tempfile::tempdir().unwrap();
+	let mut builder = crate::Builder::new();
+	builder.set_network(bitcoin::Network::Regtest);
+	builder.set_entropy_seed_bytes([73; 64]);
+	builder.set_storage_dir_path(dir.path().to_str().unwrap().into());
+	match backend {
+		ChainBackend::Electrum => {
+			builder.set_chain_source_electrum("127.0.0.1:1".into(), None);
+		},
+		ChainBackend::CoreRpc => {
+			builder.set_chain_source_bitcoind_rpc(
+				"127.0.0.1".into(),
+				1,
+				"regtest".into(),
+				"regtest".into(),
+			);
+		},
+		ChainBackend::CoreRest => {
+			builder.set_chain_source_bitcoind_rest(
+				"127.0.0.1".into(),
+				1,
+				"127.0.0.1".into(),
+				1,
+				"regtest".into(),
+				"regtest".into(),
+			);
+		},
+	}
+	(dir, builder.build().unwrap())
+}
+
+fn start_broadcast_worker(
+	node: &crate::Node,
+) -> (tokio::sync::watch::Sender<()>, tokio::task::JoinHandle<()>) {
+	let (stop, receiver) = tokio::sync::watch::channel(());
+	let chain = Arc::clone(&node.chain_source);
+	let manager = Arc::clone(&node.channel_manager);
+	let monitor = Arc::clone(&node.chain_monitor);
+	let worker = tokio::spawn(async move {
+		chain.continuously_process_broadcast_queue(receiver, manager, monitor).await
+	});
+	(stop, worker)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn core_and_electrum_keep_a_reservation_while_broadcast_is_in_flight() {
+	for backend in [ChainBackend::Electrum, ChainBackend::CoreRpc, ChainBackend::CoreRest] {
+		let stand = Arc::new(HoldBroadcast {
+			posts: Mutex::new(Vec::new()),
+			entered: AtomicBool::new(false),
+			proceed: tokio::sync::Notify::new(),
+		});
+		let (_dir, node) = node_for_backend(backend);
+		node.chain_source.set_broadcast_stand_in(
+			Arc::clone(&stand) as Arc<dyn crate::chain::BroadcastStandIn>,
+		);
+		let (stop, worker) = start_broadcast_worker(&node);
+		fund(&node.wallet);
+		let txid = send(&node.wallet);
+		let started_wait = std::time::Instant::now();
+		while !stand.entered.load(Ordering::SeqCst) {
+			assert!(
+				started_wait.elapsed() < std::time::Duration::from_secs(2),
+				"the broadcast must be in flight before release"
+			);
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		age_reservation(&node, txid, local_spends::now() - local_spends::ABSENCE_WINDOW_SECS - 1, None);
+		let broadcaster = Arc::clone(&node.tx_broadcaster);
+		let (done_tx, done_rx) = std::sync::mpsc::channel();
+		let started = std::time::Instant::now();
+		let release = std::thread::spawn(move || {
+			let result = node.reconcile_local_spend(txid, false);
+			let kept = node.local_spend_reservations().iter().any(|row| row.txid == txid);
+			let _ = done_tx.send(());
+			(result, kept)
+		});
+		while !broadcaster.local_spend_cancelled(txid) {
+			assert!(started.elapsed() < std::time::Duration::from_secs(2), "release did not cancel");
+			tokio::task::yield_now().await;
+		}
+		stand.proceed.notify_one();
+		while done_rx.try_recv().is_err() {
+			assert!(
+				started.elapsed() < std::time::Duration::from_secs(2),
+				"release timed out instead of observing the in-flight broadcast"
+			);
+			tokio::task::yield_now().await;
+		}
+		let (result, kept) = release.join().unwrap();
+		assert!(result.is_err(), "an in-flight broadcast makes release fail closed");
+		assert!(kept, "the reservation stays while the submission is ambiguous");
+		assert_eq!(stand.posts.lock().unwrap().iter().filter(|id| **id == txid).count(), 1);
+		stop.send(()).unwrap();
+		worker.await.unwrap();
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn core_and_electrum_do_not_broadcast_a_released_spend() {
+	for backend in [ChainBackend::Electrum, ChainBackend::CoreRpc, ChainBackend::CoreRest] {
+		let stand = Arc::new(CountBroadcast { posts: Mutex::new(Vec::new()) });
+		let (_dir, node) = node_for_backend(backend);
+		node.chain_source.set_broadcast_stand_in(
+			Arc::clone(&stand) as Arc<dyn crate::chain::BroadcastStandIn>,
+		);
+		fund(&node.wallet);
+		let txid = send(&node.wallet);
+		age_reservation(&node, txid, local_spends::now() - local_spends::ABSENCE_WINDOW_SECS - 1, None);
+		node.reconcile_local_spend(txid, false).unwrap();
+		assert!(node.local_spend_reservations().iter().all(|row| row.txid != txid));
+		let (stop, worker) = start_broadcast_worker(&node);
+		let sentinel = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::absolute::LockTime::from_consensus(9),
+			input: vec![],
+			output: vec![],
+		};
+		let sentinel_id = sentinel.compute_txid();
+		node.tx_broadcaster.broadcast_transactions(&[&sentinel]);
+		let started_wait = std::time::Instant::now();
+		while !stand.posts.lock().unwrap().contains(&sentinel_id) {
+			assert!(
+				started_wait.elapsed() < std::time::Duration::from_secs(2),
+				"the worker did not reach a later package"
+			);
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		assert!(
+			stand.posts.lock().unwrap().iter().all(|id| *id != txid),
+			"a queued spend must not be broadcast after its reservation is released"
+		);
+		stop.send(()).unwrap();
+		worker.await.unwrap();
+	}
+}
+
 /// A confirmed on-chain send is inside the rebroadcast window, so the
 /// confirmed-input guard is what keeps it off the broadcaster. A funding
 /// reservation is excluded before that guard runs. The node is restarted so
