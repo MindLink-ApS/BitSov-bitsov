@@ -119,6 +119,14 @@ impl BitcoindConfig {
     }
 }
 
+/// Core rejected the RPC credentials (HTTP 401), also after a re-read.
+fn auth_failed() -> ChainError {
+    ChainError::Connection(
+        "bitcoind RPC authentication failed (HTTP 401): check cookie_file or rpc_password_file"
+            .into(),
+    )
+}
+
 pub struct BitcoindProvider {
     config: BitcoindConfig,
     client: reqwest::Client,
@@ -259,6 +267,11 @@ impl BitcoindProvider {
                     if method != "getblockchaininfo" {
                         let probe = json!({"jsonrpc":"1.0","id":1,"method":"getblockchaininfo","params":[]});
                         let reply = self.post(&fresh_user, &fresh_password, &probe).await?;
+                        // Core rejected the fresh credentials too (for example
+                        // another rotation): that is an authentication failure.
+                        if reply.status() == reqwest::StatusCode::UNAUTHORIZED {
+                            return Err(auth_failed());
+                        }
                         if !reply.status().is_success() {
                             return Err(ChainError::Connection(format!(
                                 "bitcoind RPC HTTP {}",
@@ -283,10 +296,7 @@ impl BitcoindProvider {
             }
         }
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(ChainError::Connection(
-                "bitcoind RPC authentication failed (HTTP 401): check cookie_file or rpc_password_file"
-                    .into(),
-            ));
+            return Err(auth_failed());
         }
         // Core returns HTTP 500 for JSON-RPC errors. Never echo the response
         // body, error message, authentication header or a secret-bearing URL.

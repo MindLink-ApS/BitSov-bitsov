@@ -14,7 +14,7 @@ mod rate_limit;
 pub(crate) mod sync_health;
 mod sync_retry;
 use sync_health::{ChainSyncFailure, SyncHealth};
-pub use bitcoind_rpc_auth::BitcoindCredentialsReload;
+pub use bitcoind_rpc_auth::{BitcoindCredentialsReload, BitcoindNetworkMismatch};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
