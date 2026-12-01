@@ -9,6 +9,12 @@ updates:
       time: "08:00"
       timezone: Europe/Copenhagen
     open-pull-requests-limit: 5
+    ignore:
+      # aes-gcm 0.10 still depends on aes 0.8. A direct aes 0.9 would put two AES
+      # versions in the tree and split zeroize handling. Drop this once aes-gcm
+      # moves to aes 0.9.
+      - dependency-name: aes
+        versions: [">= 0.9"]
     groups:
       rust-minor-and-patch:
         update-types:
