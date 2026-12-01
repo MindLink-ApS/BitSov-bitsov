@@ -531,6 +531,8 @@ impl Wallet {
 	/// could still propagate after the inputs unlock. A confirmed spend of
 	/// those inputs is not offered. The broadcaster's own backoff applies, so
 	/// a periodic reconcile does not submit the same transaction on every pass.
+	/// A retry already waiting, including on HTTP 429, is cancelled before the
+	/// reservation is released.
 	///
 	/// The wallet lock and the reservation lock are the locks abandonment
 	/// takes, in that order. Both are held through the enqueue so an owner
@@ -551,6 +553,9 @@ impl Wallet {
 			if Self::has_confirmed_input_spend(&wallet, &tx) {
 				return Ok(false);
 			}
+			// The permit is armed before enqueue. Release flips it before the
+			// inputs can be selected, including while a 429 retry is waiting.
+			self.broadcaster.arm_local_spend(txid);
 			self.broadcaster.broadcast_transactions(&[&tx]);
 			true
 		};
@@ -603,7 +608,11 @@ impl Wallet {
 			.map_err(|_| Error::PersistenceFailed)?;
 		// Retain durable retry ownership if eviction cannot be persisted. A
 		// restart must still be able to reconcile an already-broadcast spend.
-		self.local_spends.lock().unwrap().abandon(tx.compute_txid())
+		// Stop retries before the reservation drops. Inputs stay unspendable
+		// until that drop, so a waiting worker cannot submit after release.
+		let mut local = self.local_spends.lock().unwrap();
+		self.broadcaster.cancel_local_spend(tx.compute_txid());
+		local.abandon(tx.compute_txid())
 	}
 
 	pub(crate) fn get_new_address(&self) -> Result<bitcoin::Address, Error> {
@@ -871,9 +880,9 @@ impl Wallet {
 			tx
 		};
 
-		self.broadcaster.broadcast_transactions(&[&tx]);
-
 		let txid = tx.compute_txid();
+		self.broadcaster.arm_local_spend(txid);
+		self.broadcaster.broadcast_transactions(&[&tx]);
 
 		match send_amount {
 			OnchainSendAmount::ExactRetainingReserve { amount_sats, .. } => {

@@ -44,6 +44,8 @@ pub(super) struct EsploraChainSource {
 	config: Arc<Config>,
 	logger: Arc<Logger>,
 	node_metrics: Arc<RwLock<NodeMetrics>>,
+	/// Set for a running node. Absent in direct client tests, which are not local spends.
+	spend_cancelled: Option<Arc<dyn Fn(Txid) -> bool + Send + Sync>>,
 }
 
 // Keep a per-request deadline in addition to the aggregate wallet deadlines.
@@ -75,6 +77,7 @@ impl EsploraChainSource {
 			.build()
 			.map_err(|_| BuildError::EsploraClientSetupFailed)?;
 		let rate_limit = super::rate_limit::RateLimitedTransport::shared(&server_url);
+		let spend_cancelled = None;
 		let esplora_client = EsploraAsyncClient::from_client(server_url, http_client)
             .with_timeout(Duration::from_secs(DEFAULT_ESPLORA_CLIENT_TIMEOUT_SECS))
             .with_transport(rate_limit.clone());
@@ -96,7 +99,16 @@ impl EsploraChainSource {
 			config,
 			logger,
 			node_metrics,
+			spend_cancelled,
 		})
+	}
+
+	pub(super) fn set_spend_cancelled(&mut self, check: Arc<dyn Fn(Txid) -> bool + Send + Sync>) {
+		self.spend_cancelled = Some(check);
+	}
+
+	fn spend_released(&self, txid: Txid) -> bool {
+		self.spend_cancelled.as_ref().is_some_and(|check| check(txid))
 	}
 
     pub(super) fn set_transport(&mut self, transport: Arc<dyn esplora_client::r#async::HttpTransport>) {
@@ -386,20 +398,32 @@ impl EsploraChainSource {
         }
     }
 
-    async fn broadcast_with_backoff(&self, tx: &Transaction) -> Result<Result<(), esplora_client::Error>, tokio::time::error::Elapsed> {
+    /// `Ok(None)` means the local reservation was released and the transaction was not submitted.
+    async fn broadcast_with_backoff(
+        &self, tx: &Transaction,
+    ) -> Result<Option<Result<(), esplora_client::Error>>, tokio::time::error::Elapsed> {
+        let txid = tx.compute_txid();
         loop {
+            // Before the wait and again before the POST. A release during the
+            // cooldown must not submit on the next retry, including HTTP 429.
+            if self.spend_released(txid) {
+                return Ok(None);
+            }
             // A single bounded wait, never extended by another package or GET.
             // The transport admits the following POST as its own recovery probe.
             let delay = self.live_transport.as_ref().map_or_else(|| self.rate_limit.retry_delay(), |t| t.retry_delay()).min(Duration::from_secs(300));
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
+            if self.spend_released(txid) {
+                return Ok(None);
+            }
             let result = tokio::time::timeout(Duration::from_secs(TX_BROADCAST_TIMEOUT_SECS), self.esplora_client.broadcast(tx)).await;
             if matches!(&result, Ok(Err(esplora_client::Error::HttpResponse { status: 429, .. }))) {
                 // Retain this transaction while other packages progress independently.
                 continue;
             }
-            return result;
+            return result.map(Some);
         }
     }
 
@@ -408,7 +432,14 @@ impl EsploraChainSource {
 			let txid = tx.compute_txid();
             let timeout_fut = self.broadcast_with_backoff(tx);
 			match timeout_fut.await {
-				Ok(res) => match res {
+				Ok(None) => {
+					log_info!(
+						self.logger,
+						"Stopped broadcast of {} because its reservation was released",
+						txid
+					);
+				},
+				Ok(Some(res)) => match res {
 					Ok(()) => {
 						log_trace!(self.logger, "Successfully broadcast transaction {}", txid);
 					},

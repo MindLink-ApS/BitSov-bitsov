@@ -10,9 +10,31 @@ use std::ops::Deref;
 use bitcoin::{Transaction, Txid};
 use lightning::chain::chaininterface::BroadcasterInterface;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex, MutexGuard};
 use tokio::time::Instant;
+
+/// In-memory stop for one local spend. Flipped before its inputs are released
+/// so a worker already waiting on a retry does not submit the old transaction.
+struct LocalSpendPermit {
+    cancelled: AtomicBool,
+}
+
+impl LocalSpendPermit {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { cancelled: AtomicBool::new(false) })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
 
 use crate::logger::{log_error, LdkLogger};
 
@@ -28,6 +50,8 @@ where
     attempts: std::sync::Mutex<HashMap<Txid, (Instant, u64)>>,
     pending: std::sync::Mutex<HashMap<Txid, usize>>,
     in_flight: std::sync::Mutex<HashMap<Vec<Txid>, Vec<Transaction>>>,
+    /// Local on-chain spends only. Unset txids are LDK packages and are not stopped.
+    local_permits: std::sync::Mutex<HashMap<Txid, Arc<LocalSpendPermit>>>,
 }
 
 impl<L: Deref> TransactionBroadcaster<L>
@@ -43,7 +67,29 @@ where
             attempts: std::sync::Mutex::new(HashMap::new()),
             pending: std::sync::Mutex::new(HashMap::new()),
             in_flight: std::sync::Mutex::new(HashMap::new()),
+            local_permits: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Remember a local spend so a later release can stop its broadcast retries.
+    /// A permit that is already cancelled stays cancelled.
+    pub(crate) fn arm_local_spend(&self, txid: Txid) {
+        self.local_permits.lock().unwrap().entry(txid).or_insert_with(LocalSpendPermit::new);
+    }
+
+    /// Stop every retry of this local spend. Call this before its inputs can be selected again.
+    pub(crate) fn cancel_local_spend(&self, txid: Txid) {
+        if let Some(permit) = self.local_permits.lock().unwrap().get(&txid) {
+            permit.cancel();
+        }
+    }
+
+    pub(crate) fn local_spend_cancelled(&self, txid: Txid) -> bool {
+        self.local_permits
+            .lock()
+            .unwrap()
+            .get(&txid)
+            .is_some_and(|permit| permit.is_cancelled())
     }
 
     // Save before the first await. A dropped/aborted worker leaves this package

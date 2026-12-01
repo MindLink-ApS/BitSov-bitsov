@@ -171,6 +171,10 @@ impl ChainSource {
 			node_metrics,
 		)?;
         if let Some(transport) = transport { esplora_chain_source.set_transport(transport); }
+		let broadcaster = Arc::clone(&tx_broadcaster);
+		esplora_chain_source.set_spend_cancelled(Arc::new(move |txid| {
+			broadcaster.local_spend_cancelled(txid)
+		}));
 		let kind = ChainSourceKind::Esplora(esplora_chain_source);
 		Ok((Self { kind, tx_broadcaster, logger, sync_health: RwLock::new(SyncHealth::default()), funding_verifier: RwLock::new(None) }, None))
 	}
@@ -503,6 +507,12 @@ impl ChainSource {
             .filter_map(|id| chain_monitor.get_monitor(id).ok().map(|monitor| monitor.get_funding_txo().into_bitcoin_outpoint()))
             .collect();
         let package = broadcast::eligible_package(package, &closed, |id| self.funding_present(id)).await;
+        // Drop a local spend whose reservation was released while this package waited.
+        // Esplora also rechecks before every 429 retry inside the package.
+        let package: Vec<_> = package
+            .into_iter()
+            .filter(|tx| !self.tx_broadcaster.local_spend_cancelled(tx.compute_txid()))
+            .collect();
         match &self.kind {
             ChainSourceKind::Esplora(source) => source.process_broadcast_package(package).await,
             ChainSourceKind::Electrum(source) => source.process_broadcast_package(package).await,

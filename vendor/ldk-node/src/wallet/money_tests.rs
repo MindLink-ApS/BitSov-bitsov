@@ -1,7 +1,11 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use esplora_client::r#async::HttpTransport;
+use tokio::time::Instant;
 
 use super::*;
 use bitcoin::{OutPoint, Sequence, TxIn, Witness};
@@ -1009,6 +1013,127 @@ async fn rebroadcast_stops_one_hour_before_the_absence_release() {
 	assert!(node.local_spend_reservations().iter().all(|row| row.txid != txid));
 	let mut queue = node.tx_broadcaster.get_broadcast_queue().await;
 	assert!(queue.try_recv().is_err(), "the 24-hour release must not offer the transaction");
+}
+
+/// The first POST is the original send. Later POSTs of that txid are 429 until
+/// `recover`, which is what the backend does after the reservation is gone.
+#[derive(Debug)]
+struct RebroadcastRetryGate {
+	posts: Mutex<Vec<Txid>>,
+	recover: AtomicBool,
+	retry_at: Mutex<Option<Instant>>,
+}
+
+impl RebroadcastRetryGate {
+	fn posts_of(&self, txid: Txid) -> usize {
+		self.posts.lock().unwrap().iter().filter(|id| **id == txid).count()
+	}
+}
+
+impl HttpTransport for RebroadcastRetryGate {
+	fn retry_delay(&self) -> Duration {
+		self.retry_at
+			.lock()
+			.unwrap()
+			.map(|until| until.saturating_duration_since(Instant::now()))
+			.unwrap_or(Duration::ZERO)
+	}
+
+	fn execute(
+		&self, request: reqwest::RequestBuilder,
+	) -> Pin<Box<dyn Future<Output = Result<reqwest::Response, esplora_client::Error>> + Send + '_>>
+	{
+		let request = request.build().unwrap();
+		let response = if request.method() != reqwest::Method::POST {
+			http::Response::builder().status(200).body(String::new()).unwrap()
+		} else {
+			let hex = std::str::from_utf8(request.body().unwrap().as_bytes().unwrap()).unwrap();
+			let tx: Transaction =
+				bitcoin::consensus::encode::deserialize_hex(hex).unwrap();
+			let txid = tx.compute_txid();
+			let mut posts = self.posts.lock().unwrap();
+			let seen = posts.iter().filter(|id| **id == txid).count();
+			posts.push(txid);
+			drop(posts);
+			if seen == 0 {
+				http::Response::builder().status(200).body(String::new()).unwrap()
+			} else if !self.recover.load(Ordering::SeqCst) {
+				*self.retry_at.lock().unwrap() = Some(Instant::now() + Duration::from_secs(300));
+				http::Response::builder()
+					.status(429)
+					.header("retry-after", "300")
+					.body(String::new())
+					.unwrap()
+			} else {
+				http::Response::builder().status(200).body(String::new()).unwrap()
+			}
+		};
+		Box::pin(async move { Ok(response.into()) })
+	}
+}
+
+/// One node, one worker. The rebroadcast is already inside the 429 retry when
+/// the reservation expires. After the backend would accept the transaction,
+/// that retry must not submit it.
+#[tokio::test(start_paused = true)]
+async fn released_reservation_stops_a_retained_rebroadcast_retry() {
+	let dir = tempfile::tempdir().unwrap();
+	let gate = Arc::new(RebroadcastRetryGate {
+		posts: Mutex::new(Vec::new()),
+		recover: AtomicBool::new(false),
+		retry_at: Mutex::new(None),
+	});
+	let mut builder = crate::Builder::new();
+	builder.set_network(bitcoin::Network::Regtest);
+	builder.set_entropy_seed_bytes([73; 64]);
+	builder.set_storage_dir_path(dir.path().to_str().unwrap().into());
+	builder.set_chain_source_esplora_with_transport(
+		"https://chain.invalid".into(),
+		None,
+		Arc::clone(&gate) as Arc<dyn HttpTransport>,
+	);
+	let node = builder.build().unwrap();
+	let (stop, receiver) = tokio::sync::watch::channel(());
+	let chain = Arc::clone(&node.chain_source);
+	let manager = Arc::clone(&node.channel_manager);
+	let monitor = Arc::clone(&node.chain_monitor);
+	let worker = tokio::spawn(async move {
+		chain.continuously_process_broadcast_queue(receiver, manager, monitor).await
+	});
+	fund(&node.wallet);
+	let txid = send(&node.wallet);
+	for _ in 0..100 {
+		tokio::task::yield_now().await;
+		if gate.posts_of(txid) >= 1 && node.tx_broadcaster.interrupted_broadcasts().is_empty() {
+			break;
+		}
+	}
+	assert_eq!(gate.posts_of(txid), 1, "the original send must be submitted once");
+	tokio::time::advance(Duration::from_secs(30)).await;
+	assert!(node.wallet.rebroadcast_local_spend(txid, local_spends::now()).unwrap());
+	for _ in 0..100 {
+		tokio::task::yield_now().await;
+		if gate.posts_of(txid) >= 2 {
+			break;
+		}
+	}
+	assert_eq!(gate.posts_of(txid), 2, "the rebroadcast must be held in the 429 retry");
+	age_reservation(&node, txid, local_spends::now() - local_spends::ABSENCE_WINDOW_SECS - 1, None);
+	node.reconcile_local_spend(txid, false).unwrap();
+	assert!(node.local_spend_reservations().iter().all(|row| row.txid != txid));
+	gate.recover.store(true, Ordering::SeqCst);
+	tokio::time::advance(Duration::from_secs(300)).await;
+	for _ in 0..50 {
+		tokio::task::yield_now().await;
+	}
+	assert_eq!(
+		gate.posts_of(txid),
+		2,
+		"the old payment must not be submitted after the reservation is released"
+	);
+	assert!(node.tx_broadcaster.interrupted_broadcasts().is_empty());
+	stop.send(()).unwrap();
+	worker.await.unwrap();
 }
 
 /// A confirmed on-chain send is inside the rebroadcast window, so the
