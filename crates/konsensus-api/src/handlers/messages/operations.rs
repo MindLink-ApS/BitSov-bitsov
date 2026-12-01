@@ -1,4 +1,6 @@
-//! Durable single-recipient compose operations. Recovery never dispatches money.
+//! Durable single-recipient compose operations. Recovery never dispatches money,
+//! except a held message (deliver when reachable) whose recipient is back: that
+//! is paid once, at the re-quoted price and within the sender's caps.
 use super::compose::{ComposeRequest, ComposeResponse};
 use crate::{
     error::ApiError,
