@@ -1127,12 +1127,88 @@ fn invoice_and_keysend_ldk_call_arguments_include_exact_fee_ceiling() {
             assert_eq!(arg, &invoice);
             assert_eq!(route.unwrap().max_total_routing_fee_msat, Some(ceiling));
         });
-        dispatch_keysend_with_fee_limit(1000, dest, ceiling, |amount, recipient, route| {
-            assert_eq!(amount, 1000);
-            assert_eq!(recipient, dest);
-            assert_eq!(route.unwrap().max_total_routing_fee_msat, Some(ceiling));
-        });
+        let hints = crate::peer_route_hints::PeerRouteHints::default();
+        let sent: Result<_, ()> = dispatch_keysend_with_fee_limit(
+            1000,
+            dest,
+            ceiling,
+            &hints,
+            |amount, recipient, route, route_hints| {
+                assert_eq!(amount, 1000);
+                assert_eq!(recipient, dest);
+                assert_eq!(route.unwrap().max_total_routing_fee_msat, Some(ceiling));
+                assert!(route_hints.is_empty());
+                Ok(ldk_node::lightning::ln::channelmanager::PaymentId([1; 32]))
+            },
+        );
+        assert!(sent.is_ok());
     }
+}
+
+/// Mesh: a payee behind an unannounced channel is reachable by keysend once
+/// one of its signed invoices was paid; the hints never widen the fee limit,
+/// and a refused or failed hinted keysend forgets them.
+#[test]
+fn keysend_reuses_private_last_hops_from_the_payees_paid_invoice() {
+    use bitcoin::hashes::{sha256, Hash};
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use ldk_node::lightning::ln::channelmanager::PaymentId;
+    use ldk_node::lightning::routing::router::{RouteHint, RouteHintHop};
+    use ldk_node::lightning_types::routing::RoutingFees;
+    use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+    let secp = Secp256k1::new();
+    let payee_key = SecretKey::from_slice(&[42; 32]).unwrap();
+    let payee = payee_key.public_key(&secp);
+    let router = SecretKey::from_slice(&[43; 32]).unwrap().public_key(&secp);
+    let other = SecretKey::from_slice(&[44; 32]).unwrap().public_key(&secp);
+    let hint = RouteHint(vec![RouteHintHop {
+        src_node_id: router,
+        short_channel_id: 118_747_255_930_881,
+        fees: RoutingFees { base_msat: 10, proportional_millionths: 1000 },
+        cltv_expiry_delta: 72,
+        htlc_minimum_msat: None,
+        htlc_maximum_msat: None,
+    }]);
+    let invoice = InvoiceBuilder::new(Currency::Regtest)
+        .description("message".into())
+        .payment_hash(sha256::Hash::hash(&[7; 32]))
+        .payment_secret(PaymentSecret([8; 32]))
+        .current_timestamp()
+        .min_final_cltv_expiry_delta(18)
+        .amount_milli_satoshis(1000)
+        .private_route(hint.clone())
+        .build_signed(|h| secp.sign_ecdsa_recoverable(h, &payee_key))
+        .unwrap();
+    let hints = crate::peer_route_hints::PeerRouteHints::default();
+    super::learn_invoice_route_hints(&hints, &invoice);
+
+    let id = PaymentId([5; 32]);
+    let seen = std::cell::RefCell::new(Vec::new());
+    let ok: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, |_, _, route, h| {
+        assert_eq!(route.unwrap().max_total_routing_fee_msat, Some(5000));
+        seen.borrow_mut().push(h);
+        Ok(id)
+    });
+    assert_eq!(ok, Ok(id));
+    assert_eq!(seen.borrow()[0], vec![hint.clone()], "payee's own hints reach the router");
+    // Hints are filed under the signer only.
+    let _: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, other, 5000, &hints, |_, _, _, h| {
+        assert!(h.is_empty());
+        Ok(PaymentId([6; 32]))
+    });
+    // A successful hinted keysend keeps them; an async failure forgets them.
+    hints.settled(&id.0, false);
+    assert_eq!(hints.for_payee(&payee), vec![hint.clone()]);
+    let _: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, |_, _, _, _| Ok(PaymentId([9; 32])));
+    hints.settled(&[9; 32], true);
+    assert!(hints.for_payee(&payee).is_empty());
+    // A refusal before dispatch also forgets them, so the invoice fallback
+    // refreshes the route.
+    super::learn_invoice_route_hints(&hints, &invoice);
+    let refused: Result<PaymentId, &str> =
+        dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, |_, _, _, _| Err("no route"));
+    assert!(refused.is_err());
+    assert!(hints.for_payee(&payee).is_empty());
 }
 
 #[test]

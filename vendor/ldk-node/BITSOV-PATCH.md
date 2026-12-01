@@ -945,3 +945,16 @@ typed failure without exposing the secret, that a later success clears it,
 and that only HTTP 401 counts.
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib -- bitsov_cookie_rotation_tests sync_health
+
+## Spontaneous payments with recipient route hints
+
+`SpontaneousPayment::send_with_route_hints` and
+`send_with_custom_tlvs_and_route_hints` pass last-hop route hints to
+`PaymentParameters::with_route_hints` before routing. Hints let a keysend reach
+a recipient behind an unannounced channel, the same way a BOLT11 invoice's
+hints do. Destination, amount, preimage, custom TLVs, the route parameter
+overrides and the duplicate-payment guard are unchanged; the existing entry
+points pass no hints and behave as before. The caller supplies only hints taken
+from invoices the recipient signed.
+
+    cargo test --offline --locked -p konsensus-lightning --lib keysend_reuses_private_last_hops
