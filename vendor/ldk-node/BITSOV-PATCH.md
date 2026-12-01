@@ -887,10 +887,11 @@ node itself restarted, and owner status only showed a generic sync failure.
   example a proxy's empty 503), and the upstream error carrying the status is
   crate-private and never reached for an empty body, so on an empty response
   the wrapper sends one minimal request of its own (a read-only
-  `getblockcount` with the same credentials, `Connection: close`, 5 s timeout)
-  and reads only its status line. Only a 401 counts as a credential rejection;
-  any other status or an unreadable probe does not, so no reload and no
-  `auth_failed`. No response contents are inspected or kept.
+  `getblockcount` with the same credentials, `Connection: close`, 5 s timeout,
+  an IPv6 literal host bracketed in its `Host` header) and reads only its
+  status line. Only a 401 counts as a credential rejection; any other status
+  or an unreadable probe does not, so no reload and no `auth_failed`. No
+  response contents are inspected or kept.
 - Network re-verification: changed credentials mean Core restarted, possibly
   on another network. A newly installed client starts unverified; before it
   serves any request (the retry included) it asks Core's `getblockchaininfo`
@@ -904,7 +905,11 @@ node itself restarted, and owner status only showed a generic sync failure.
   The
   client records whether Core's last answer was a 401 and logs one
   `chain_auth_failed source=bitcoind` line on entering that state (target
-  `ldk_node::chain_sync`). Credentials never appear in logs, errors or `Debug`.
+  `ldk_node::chain_sync`). The flag is cleared by any confirmed non-401
+  answer: a success, a non-401 status (including one read by the status
+  probe after an empty response), or Core accepting rotated credentials even
+  when it then reports another network. A transport error or an unreadable
+  probe leaves it unchanged. The wrapper always takes the node's network. Credentials never appear in logs, errors or `Debug`.
 - `chain/bitcoind.rs`: both the RPC and REST variants hold the wrapper instead
   of `Arc<RpcClient>` and pass the node's network to it; the unused
   `rpc_credentials` helper is removed.
