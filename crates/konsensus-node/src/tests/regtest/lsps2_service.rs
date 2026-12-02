@@ -637,14 +637,13 @@ async fn hub_jit_then_stateless_admission() {
     // Both directions use fresh, ordinary stateless admission quotes. The app
     // pays from its JIT balance; receiving on the overprovisioned side earns
     // the hub its configured positive tariff without skimming the principal.
+    // The hub's ordinary channel to the sponsor carries the node's default
+    // forwarding fee and the JIT channel the LSPS2 tariff: wait until the
+    // recipient holds whatever policy the hub has applied to that channel.
     for (payer, recipient) in [(&client, sponsor.as_ref()), (sponsor.as_ref(), &client)] {
         let amount = 2_001;
         wait("admission route policy", || async {
-            recipient
-                .node()
-                .list_channels()
-                .iter()
-                .any(|c| c.counterparty_forwarding_info_fee_base_msat == Some(1000))
+            hop_policy(recipient.node(), hub.node()).is_some_and(|(base, _)| base > 0)
         })
         .await;
         let fee = hop_fee(hop_policy(recipient.node(), hub.node()).unwrap(), amount);

@@ -102,8 +102,9 @@ impl Wallet {
 
 		// record_outgoing_transaction is idempotent by txid; a crash here can only
 		// lead to replay of the same transaction saved in the migration journal.
-		self.record_outgoing_transaction(&mut wallet, tx, false)?;
+		self.record_outgoing_transaction(&mut wallet, tx, local_spends::SpendKind::Onchain)?;
 		drop(wallet);
+		self.arm_spend(tx.compute_txid());
 		self.broadcaster.broadcast_transactions(&[tx]);
 		Ok(())
 	}

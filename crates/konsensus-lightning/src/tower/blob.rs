@@ -122,4 +122,40 @@ mod tests {
         bad.ciphertext[0] ^= 1;
         assert!(bad.decrypt(txid).is_err());
     }
+
+    /// Frozen blob sealed by the pre-upgrade cipher library (0.10). Pins that
+    /// blobs already stored at a tower still open after a dependency update.
+    #[test]
+    fn tower_blob_frozen_fixture_still_decrypts() {
+        use bitcoin::{Amount, ScriptBuf, TxOut};
+        let txid = Txid::from_byte_array(core::array::from_fn(|i| i as u8));
+        let ciphertext = (0..40)
+            .map(|i| {
+                u8::from_str_radix(
+                    &"dd48ff81809e2cc5287dd9580b6f650c59284a80cfb50139c1a779f2dcd68bcf0002959ee9c82b77"
+                        [2 * i..2 * i + 2],
+                    16,
+                )
+                .unwrap()
+            })
+            .collect();
+        let blob = SealedBlob {
+            hint: core::array::from_fn(|i| i as u8),
+            nonce: core::array::from_fn(|i| 0xA0 + i as u8),
+            ciphertext,
+        };
+        let expected = vec![Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![],
+            output: vec![TxOut {
+                value: Amount::from_sat(12_345),
+                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            }],
+        }];
+        assert_eq!(blob.decrypt(txid).unwrap(), expected);
+        let mut tampered = blob;
+        tampered.ciphertext[39] ^= 1;
+        assert!(tampered.decrypt(txid).is_err());
+    }
 }

@@ -945,3 +945,28 @@ typed failure without exposing the secret, that a later success clears it,
 and that only HTTP 401 counts.
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib -- bitsov_cookie_rotation_tests sync_health
+
+## Spontaneous payments with recipient route hints
+
+`SpontaneousPayment::send_with_route_hints` and
+`send_with_custom_tlvs_and_route_hints` pass last-hop route hints to
+`PaymentParameters::with_route_hints` before routing. Hints let a keysend reach
+a recipient behind an unannounced channel, the same way a BOLT11 invoice's
+hints do. Destination, amount, preimage, custom TLVs, the route parameter
+overrides and the duplicate-payment guard are unchanged; the existing entry
+points pass no hints and behave as before. The caller supplies only hints taken
+from invoices the recipient signed.
+
+    cargo test --offline --locked -p konsensus-lightning --lib keysend_reuses_private_last_hops
+
+## Node-wide default channel config
+
+`Config::default_channel_config` (default `None`, upstream behavior) seeds
+`UserConfig::channel_config`, which LDK applies to accepted inbound channels,
+and is used by `open_channel_inner` when the caller passes no channel config.
+New channels therefore start on the node's chosen forwarding fee, so the first
+channel_update a peer receives (and the route hints in the peer's invoices)
+already carry it. Callers that pass an explicit config (for example the LSPS2
+JIT open) are unchanged.
+
+    cargo test --offline --manifest-path vendor/ldk-node/Cargo.toml --locked --lib config::tests

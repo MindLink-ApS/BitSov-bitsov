@@ -1093,7 +1093,9 @@ async fn run_channel_open(
         ));
     }
     // A live open reserves wallet inputs and signs funding: it needs a usable
-    // chain tip, read before the operation is recorded. A preview does not.
+    // chain tip, read before the operation is recorded. Wallet readiness can
+    // stay true for a sync interval after the owned chain source stops
+    // answering. A preview does not need the tip.
     crate::error::chain_tip(&state).await?;
     // #331: record the operation before dispatch. Losing the insert race means
     // another request owns this id; answer from its record.
