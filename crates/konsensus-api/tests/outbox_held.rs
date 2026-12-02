@@ -1277,3 +1277,43 @@ async fn a_failed_write_after_sealing_leaves_a_row_a_retry_completes() {
     assert_eq!(fx.payments().await, 1, "exactly one payment");
 }
 
+#[tokio::test]
+async fn a_settlement_recovered_after_a_stop_reports_the_routing_fee_ceiling() {
+    // The message payment settles, but the node stops before it sees the
+    // proof. Recovery finds the settlement and sends the message; the
+    // routing-fee ceiling that payment was authorized under is reported.
+    let hold = Arc::new(AtomicBool::new(true));
+    let routed = channel(&format!("03{}", "cd".repeat(32)), true, 1_000_000);
+    let fx = fixture(Options {
+        hold_settlement: Some(hold.clone()), channels: Some(vec![routed]), ..Default::default()
+    }).await;
+    let op = id();
+    let (_, held) = fx.compose(&op, "fee ceiling survives", true, 50_000).await;
+    assert_eq!(held["state"], "held", "{held}");
+    fx.connect();
+    fx.price(20_000).await;
+    // The wallet keeps the payment by its hash, so its status can be read later.
+    fx.wallet.defer_next_keysend_settlement(0).await;
+    let state = fx.state.clone();
+    let sweep = tokio::spawn(async move { konsensus_api::handlers::messages::reconcile_operations(&state).await });
+    let started = std::time::Instant::now();
+    while fx.row(&op).await.unwrap().payment_hash.is_none() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "payment never dispatched");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // The stop: the delivery is cut off while it waits for the proof.
+    sweep.abort();
+    let _ = sweep.await;
+    assert_eq!(fx.row(&op).await.unwrap().state, "paying");
+    hold.store(false, Ordering::SeqCst);
+    fx.sweep().await;
+    fx.sweep().await;
+    let (_, view) = fx.view(&op).await;
+    assert!(matches!(view["state"].as_str(), Some("paid" | "sent")), "{view}");
+    assert_eq!(view["message_id"], held["message_id"]);
+    let ceiling = fx.state.lightning.routing_fee_policy().ceiling(20_000, None);
+    assert!(ceiling > 0);
+    assert_eq!(view["max_routing_fee_msat"], ceiling, "{view}");
+    assert_eq!(fx.payments().await, 1, "exactly one payment");
+}
+

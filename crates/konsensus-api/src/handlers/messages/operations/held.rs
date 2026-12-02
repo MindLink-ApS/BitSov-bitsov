@@ -264,6 +264,7 @@ pub(super) fn message_unpaid(op: &OutboxOperation, data: &Recovery) -> bool {
 /// sealed draft, caps, deadline and any recorded re-admission are kept, the
 /// failed attempt's evidence is cleared, and the sweep owns it again.
 pub(super) fn rehold(op: &mut OutboxOperation, data: &mut Recovery) {
+    data.fee_ceiling_msat = 0;
     data.dispatched = false;
     data.settlement = None;
     data.envelope_ready = false;
@@ -403,21 +404,25 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
     }
     // held → paying: the only way to money, under the lock and version CAS.
     let execution_id = uuid::Uuid::new_v4().to_string();
-    data.execution_id = Some(execution_id.clone());
+    let operation = Operation { state: state.clone(), id: op.operation_id.clone(), execution_id: execution_id.clone() };
+    let debit = Debit::unmetered()
+        .with_fee_limit(fee_cap)
+        .with_direct_channel(direct)
+        .with_operation(operation.clone());
+    data.execution_id = Some(execution_id);
     data.dispatched = false;
     data.settlement = None;
     data.reservation = None;
     data.envelope_ready = false;
+    // The routing-fee ceiling this payment is authorized under, recorded
+    // before dispatch (as an ordinary send records it with its draft), so
+    // recovery of a settlement whose proof never returned still reports it.
+    data.fee_ceiling_msat = debit.fee_limit(state, price);
     op.state = "paying".into();
     op.payment_hash = None;
     op.last_error = None;
     encode(&mut op, &data)?;
     save(state, &mut op).await?;
-    let operation = Operation { state: state.clone(), id: op.operation_id.clone(), execution_id };
-    let debit = Debit::unmetered()
-        .with_fee_limit(fee_cap)
-        .with_direct_channel(direct)
-        .with_operation(operation.clone());
     // A re-admission may reprice a chat message from R's signed quote: that
     // price is held to the same per-message ceiling, before admission is paid.
     // A held file reference pays re-admission within the same consented total;
@@ -483,6 +488,7 @@ async fn payment_failed(state: &AppState, operation: &Operation, error: ApiError
     // settled stays recorded on the row and is never paid again.
     if !data.dispatched && !data.admission_pending && data.settlement.is_none() && op.settled_msat == 0 {
         data.execution_id = None;
+        data.fee_ceiling_msat = 0;
         op.payment_hash = None;
         if cap_refusal(&error) {
             // A fresh quote (or re-admission quote) above a consented cap is
