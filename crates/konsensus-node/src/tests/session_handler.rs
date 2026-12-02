@@ -3076,6 +3076,7 @@ fn demo_pre_payment_frames_count_without_retaining_strangers() {
                     ln_pubkey: "private-ln-key".into(),
                     ln_addr: Some("192.0.2.123:9735".into()),
                     identity_sig: vec![],
+                    route_hops: Vec::new(),
                     privileged,
                 },
                 ControlEvent::PeerExchangeRequested {
@@ -3937,6 +3938,119 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
     source.shutdown();
     stranger.shutdown();
     target.shutdown();
+}
+
+/// Shares a fixed key and a settable list of inbound route hops.
+struct HopsWallet {
+    key: String,
+    hops: std::sync::Mutex<Vec<RouteHop>>,
+    learned: std::sync::Mutex<Vec<(String, Vec<RouteHop>)>>,
+}
+#[async_trait::async_trait]
+impl LightningProvider for HopsWallet {
+    async fn create_invoice(&self, _: u64, _: &str, _: u32) -> Result<konsensus_core::traits::lightning::Invoice, LightningError> {
+        panic!("no invoice")
+    }
+    async fn pay_invoice(&self, _: &str) -> Result<konsensus_core::traits::lightning::PaymentDetails, LightningError> {
+        panic!("no payment")
+    }
+    async fn get_payment_status(&self, _: &str) -> Result<konsensus_core::traits::lightning::PaymentDetails, LightningError> {
+        panic!("no payment state")
+    }
+    async fn get_balance_msat(&self) -> Result<u64, LightningError> {
+        Ok(0)
+    }
+    async fn is_available(&self) -> bool {
+        true
+    }
+    async fn get_node_pubkey(&self) -> Option<String> {
+        Some(self.key.clone())
+    }
+    async fn inbound_route_hops(&self) -> Vec<RouteHop> {
+        self.hops.lock().unwrap().clone()
+    }
+    async fn learn_contact_route_hops(&self, contact: &str, hops: &[RouteHop]) {
+        self.learned.lock().unwrap().push((contact.to_string(), hops.to_vec()));
+    }
+}
+
+/// Mesh multi-hop: a change in the private channels into us is re-shared,
+/// signed, with settled (privileged) contacts only, and an unchanged list is
+/// not re-sent.
+#[tokio::test]
+async fn changed_route_hops_are_shared_once_with_privileged_contacts_only() {
+    use konsensus_message::{ReachabilityMode, TransportConfig};
+    let (_, a) = NodeIdentity::generate().unwrap();
+    let (_, b) = NodeIdentity::generate().unwrap();
+    let (_, c) = NodeIdentity::generate().unwrap();
+    let (a, b, c) = (Arc::new(a), Arc::new(b), Arc::new(c));
+    let build = |id: Arc<NodeIdentity>, whitelist| {
+        Arc::new(NoiseTransport::new(
+            id,
+            TransportConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                admission_mode: ReachabilityMode::PriceOpen,
+                whitelist,
+                ..Default::default()
+            },
+        ))
+    };
+    let contact = build(a.clone(), vec![*b.node_id()]);
+    let stranger = build(c, vec![*b.node_id()]);
+    let us = build(b.clone(), vec![*a.node_id()]);
+    us.start_listener().await.unwrap();
+    let addr = us.listen_addr().unwrap().to_string();
+    contact.connect(b.node_id(), &addr).await.unwrap();
+    stranger.connect(b.node_id(), &addr).await.unwrap();
+    for t in [&contact, &stranger] {
+        assert!(matches!(t.recv_control().await, Some(ControlEvent::PeerConnected { .. })));
+    }
+    let key = valid_ln_pubkey();
+    let wallet = Arc::new(HopsWallet {
+        key: key.clone(),
+        hops: Default::default(),
+        learned: Default::default(),
+    });
+    let lightning: Arc<dyn LightningProvider> = wallet.clone();
+    let hop = RouteHop {
+        src: "03".repeat(33),
+        scid: 7,
+        fee_base_msat: 10,
+        fee_ppm: 1_000,
+        cltv_expiry_delta: 72,
+        htlc_minimum_msat: Some(1),
+        htlc_maximum_msat: None,
+    };
+    let shared = tokio::sync::Mutex::new(Vec::new());
+    // Nothing into us yet: nothing to share.
+    refresh_route_hops(&shared, b.as_ref(), &us, &lightning, &None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(100), contact.recv_control()).await.is_err());
+    *wallet.hops.lock().unwrap() = vec![hop.clone()];
+    refresh_route_hops(&shared, b.as_ref(), &us, &lightning, &None).await;
+    match tokio::time::timeout(Duration::from_secs(2), contact.recv_control()).await.unwrap().unwrap() {
+        ControlEvent::LightningInfoReceived { ln_pubkey, identity_sig, route_hops, .. } => {
+            assert_eq!(route_hops, vec![hop.clone()]);
+            lightning_binding::verify(b.node_id(), &ln_pubkey, &identity_sig).unwrap();
+        }
+        other => panic!("expected LightningInfoReceived, got {other:?}"),
+    }
+    // Unchanged: not re-sent.
+    refresh_route_hops(&shared, b.as_ref(), &us, &lightning, &None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(100), contact.recv_control()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), stranger.recv_control()).await.is_err(),
+        "an unpaid stranger never receives our channels"
+    );
+    // Channels gone: the empty list is shared so contacts forget them.
+    wallet.hops.lock().unwrap().clear();
+    refresh_route_hops(&shared, b.as_ref(), &us, &lightning, &None).await;
+    match tokio::time::timeout(Duration::from_secs(2), contact.recv_control()).await.unwrap().unwrap() {
+        ControlEvent::LightningInfoReceived { route_hops, .. } => assert!(route_hops.is_empty()),
+        other => panic!("expected LightningInfoReceived, got {other:?}"),
+    }
+    contact.shutdown();
+    stranger.shutdown();
+    us.shutdown();
 }
 
 struct NoInvoiceWallet;

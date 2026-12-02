@@ -527,6 +527,19 @@ impl LightningProvider for RecoveringLightning {
             None => None,
         }
     }
+    async fn inbound_route_hops(&self) -> Vec<RouteHop> {
+        let backend = self.state.read().unwrap().backend.clone();
+        match backend {
+            Some(p) => p.inbound_route_hops().await,
+            None => Vec::new(),
+        }
+    }
+    async fn learn_contact_route_hops(&self, contact_ln_pubkey: &str, hops: &[RouteHop]) {
+        let backend = self.state.read().unwrap().backend.clone();
+        if let Some(p) = backend {
+            p.learn_contact_route_hops(contact_ln_pubkey, hops).await;
+        }
+    }
     async fn get_funding_address(&self) -> Option<String> {
         match self.backend() {
             Ok(p) => p.get_funding_address().await,

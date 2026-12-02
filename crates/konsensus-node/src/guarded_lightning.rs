@@ -359,6 +359,12 @@ impl LightningProvider for GuardedLightning {
     async fn get_node_pubkey(&self) -> Option<String> {
         self.inner.get_node_pubkey().await
     }
+    async fn inbound_route_hops(&self) -> Vec<RouteHop> {
+        self.inner.inbound_route_hops().await
+    }
+    async fn learn_contact_route_hops(&self, contact_ln_pubkey: &str, hops: &[RouteHop]) {
+        self.inner.learn_contact_route_hops(contact_ln_pubkey, hops).await
+    }
     async fn get_funding_address(&self) -> Option<String> {
         self.inner.get_funding_address().await
     }

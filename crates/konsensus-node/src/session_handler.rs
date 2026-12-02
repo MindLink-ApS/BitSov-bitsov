@@ -23,7 +23,7 @@ use konsensus_core::lightning_binding::{self, PeerLightningKey};
 use konsensus_core::kind::KindCategory;
 use konsensus_core::payloads::call as calls;
 use konsensus_core::traits::chain::ChainProvider;
-use konsensus_core::traits::lightning::{LightningError, LightningProvider};
+use konsensus_core::traits::lightning::{LightningError, LightningProvider, RouteHop};
 use konsensus_core::traits::pricing::PricingEngine;
 use konsensus_core::traits::transport::MessageTransport;
 use konsensus_core::types::NodeId;
@@ -364,6 +364,9 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
     // restart/flap without a fresh application message; this loop makes the
     // session membrane repair itself without operator intervention.
     let mut lightning_was_ready = lightning.money_ready().await;
+    // Inbound route hops last shared with settled contacts; a change is
+    // re-sent so contacts can route to and through us over private channels.
+    let shared_route_hops: Arc<tokio::sync::Mutex<Vec<RouteHop>>> = Default::default();
     let mut session_self_heal_interval = tokio::time::interval(SESSION_SELF_HEAL_INTERVAL);
     session_self_heal_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut session_maintenance = tokio::task::JoinSet::new();
@@ -685,7 +688,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                             }
                         }
                     }
-                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, privileged } => {
+                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, route_hops, privileged } => {
                         if !privileged {
                             continue;
                         }
@@ -698,6 +701,10 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                             &peer_id, &ln_pubkey, &identity_sig, &peer_ln_pubkeys,
                         ).await;
                         if let Some(ln_pubkey) = verified {
+                            // Hops are filed only under the key the peer's
+                            // identity signed, and only from a settled
+                            // (privileged) contact.
+                            lightning.learn_contact_route_hops(&ln_pubkey, &route_hops).await;
                             match funding_poll::record_inviter_lightning_info(
                                 storage.as_ref(),
                                 &ws_delivery_tx,
@@ -835,9 +842,11 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                 let mut checked = std::mem::take(&mut connections_checked);
                 let mut ready = lightning_was_ready;
                 let identity = identity.clone();
+                let shared_route_hops = Arc::clone(&shared_route_hops);
                 session_maintenance.spawn(async move {
                     refresh_recovered_lightning(&mut ready, &identity, &transport, &lightning, &lightning_addr,
                         &storage, &ws_delivery_tx, our_node_id).await;
+                    refresh_route_hops(&shared_route_hops, &identity, &transport, &lightning, &lightning_addr).await;
                     heal_connected_e2ee_sessions(&session_manager, &transport).await;
                     check_connected_e2ee_sessions(&session_manager, &transport, &negotiation, &mut checked).await;
                     (ready, checked)
@@ -897,6 +906,42 @@ fn sign_lightning_info(identity: &NodeIdentity, ln_pubkey: &str) -> Vec<u8> {
     }
 }
 
+/// Re-send our Lightning info to every settled (privileged) contact when the
+/// private channels into us changed since the last share, so contacts can
+/// build multi-hop routes to and through us. No onboarding side effects: the
+/// first share on connect already recorded them.
+pub(crate) async fn refresh_route_hops(
+    shared: &tokio::sync::Mutex<Vec<RouteHop>>,
+    identity: &NodeIdentity,
+    transport: &Arc<NoiseTransport>,
+    lightning: &Arc<dyn LightningProvider>,
+    lightning_addr: &Option<String>,
+) {
+    let hops = lightning.inbound_route_hops().await;
+    let mut last = shared.lock().await;
+    if *last == hops {
+        return;
+    }
+    let Some(ln_pubkey) = lightning.get_node_pubkey().await else {
+        return;
+    };
+    let identity_sig = sign_lightning_info(identity, &ln_pubkey);
+    let frame = Frame::LightningInfo {
+        ln_pubkey,
+        ln_addr: lightning_addr.clone(),
+        identity_sig,
+        route_hops: hops.clone(),
+    };
+    let peers = transport.connected_privileged_peers().await;
+    for peer in &peers {
+        if let Err(e) = transport.send_frame(peer, &frame).await {
+            warn!(peer = %peer, error = %e, "failed to share route hops");
+        }
+    }
+    info!(hops = hops.len(), contacts = peers.len(), "shared private route hops with settled contacts");
+    *last = hops;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_lightning_info(
     peer_id: &NodeId,
@@ -915,6 +960,7 @@ async fn send_lightning_info(
             ln_pubkey,
             ln_addr: lightning_addr.clone(),
             identity_sig,
+            route_hops: lightning.inbound_route_hops().await,
         };
         if let Err(e) = transport.send_frame(peer_id, &ln_frame).await {
             warn!(peer = %peer_id, error = %e, "failed to send Lightning info");

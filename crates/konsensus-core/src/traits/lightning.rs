@@ -36,6 +36,28 @@ pub const FUNDING_FEE_CAP_EXCEEDED: &str = "funding_fee_cap_exceeded";
 pub const CHANNEL_CAPACITY_EXCEEDED: &str = "CHANNEL_CAPACITY_EXCEEDED";
 pub const TOTAL_CHANNEL_CAPACITY_EXCEEDED: &str = "TOTAL_CHANNEL_CAPACITY_EXCEEDED";
 
+/// One private channel into a node, as that node's own invoices describe it:
+/// the counterparty `src` may forward to the node over `scid` for these fees.
+///
+/// A node shares these with its settled contacts (the same hops its BOLT11
+/// invoices already carry to them), so a contact can route a payment over
+/// several unannounced channels. They only help a router find a path; they
+/// never change a payment's destination, amount or fee limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteHop {
+    /// Compressed Lightning key of the forwarding counterparty (hex).
+    pub src: String,
+    /// Short channel id (or the inbound alias) the counterparty forwards over.
+    pub scid: u64,
+    pub fee_base_msat: u32,
+    pub fee_ppm: u32,
+    pub cltv_expiry_delta: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub htlc_minimum_msat: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub htlc_maximum_msat: Option<u64>,
+}
+
 /// Routing-fee authorization, independent of the recipient's principal price.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1032,6 +1054,17 @@ pub trait LightningProvider: Send + Sync {
     async fn get_node_pubkey(&self) -> Option<String> {
         None
     }
+
+    /// Private channels into this node, described as its invoices describe
+    /// them. Shared only with settled contacts. Empty when unsupported.
+    async fn inbound_route_hops(&self) -> Vec<RouteHop> {
+        Vec::new()
+    }
+
+    /// Remember the inbound hops a settled contact shared, filed under the
+    /// contact's identity-bound Lightning key. Replaces earlier hops from the
+    /// same contact; an empty list forgets them. A no-op when unsupported.
+    async fn learn_contact_route_hops(&self, _contact_ln_pubkey: &str, _hops: &[RouteHop]) {}
 
     /// Get a new on-chain Bitcoin address for funding this node's wallet.
     async fn get_funding_address(&self) -> Option<String> {

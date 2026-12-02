@@ -730,6 +730,7 @@ pub(super) fn spawn_reader_task(
                     ln_pubkey,
                     ln_addr,
                     identity_sig,
+                    route_hops,
                 } => {
                     debug!(
                         peer = %peer_id,
@@ -742,6 +743,7 @@ pub(super) fn spawn_reader_task(
                             ln_pubkey,
                             ln_addr,
                             identity_sig,
+                            route_hops,
                             privileged,
                         })
                         .await
