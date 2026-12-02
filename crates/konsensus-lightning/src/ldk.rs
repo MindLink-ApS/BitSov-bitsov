@@ -179,6 +179,7 @@ impl LdkConfig {
             accept_forwards_to_priv_channels: self.forward_to_private_channels,
             our_to_self_delay: self.our_to_self_delay_blocks,
             work_admission: admission.map(ldk_node::config::WorkAdmissionCheck::new),
+            default_channel_config: Some(crate::forwarding_fees::default_channel_config()),
             ..Default::default()
         }
     }
@@ -550,6 +551,9 @@ pub struct LdkProvider {
     invoice_expiry_path: Option<PathBuf>,
     /// Re-checks the chain source's network while LDK runs.
     network_watch: Option<Arc<NetworkWatch>>,
+    /// Private last hops of payees, learned from invoices this node paid, so
+    /// a later keysend can reach a payee behind an unannounced channel.
+    route_hints: Arc<crate::peer_route_hints::PeerRouteHints>,
 }
 
 impl std::fmt::Debug for LdkProvider {
@@ -647,6 +651,7 @@ impl LdkProvider {
                 self.node.bolt11_payment().send(invoice, route)
             })
             .map_err(|e| classify_dispatch_error(e, &self.payment_capable))?;
+        learn_invoice_route_hints(&self.route_hints, &invoice);
 
         // Successful send — ensure the capability flag is set
         self.payment_capable.store(true, Ordering::Relaxed);
@@ -1086,6 +1091,7 @@ impl LdkProvider {
         // subscribers come from `watch_inbound_keysend` via `.subscribe()`.
         let (inbound_tx, _) = broadcast::channel(INBOUND_BROADCAST_CAPACITY);
         let (outgoing_tx, _) = broadcast::channel(OUTGOING_BROADCAST_CAPACITY);
+        let route_hints: Arc<crate::peer_route_hints::PeerRouteHints> = Default::default();
         Self::spawn_event_drainer(
             Arc::clone(&node),
             Arc::clone(&drainer_shutdown),
@@ -1093,6 +1099,7 @@ impl LdkProvider {
             inbound_tx.clone(),
             outgoing_tx.clone(),
             config.lsps2_service.clone(),
+            Arc::clone(&route_hints),
         );
         Self::spawn_scb_timer(Arc::clone(&drainer_shutdown), scb_producer);
 
@@ -1164,6 +1171,7 @@ impl LdkProvider {
             invoice_expiry_path: Some(invoice_expiry_path),
             invoice_expiries,
             network_watch: Some(network_watch),
+            route_hints,
         };
         // Reconcile durable reservations against the selected chain source on
         // startup, then retry periodically. Source failure never unlocks coins.
@@ -1216,6 +1224,7 @@ impl LdkProvider {
             invoice_expiries: std::sync::Mutex::new(std::collections::HashMap::new()),
             invoice_expiry_path: None,
             network_watch: None,
+            route_hints: Default::default(),
         }
     }
 
@@ -1310,6 +1319,7 @@ impl LdkProvider {
         inbound_tx: broadcast::Sender<InboundPayment>,
         outgoing_tx: broadcast::Sender<String>,
         lsps2_service: crate::lsps2_service::Lsps2ServiceConfig,
+        route_hints: Arc<crate::peer_route_hints::PeerRouteHints>,
     ) {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<ldk_node::Event>(64);
 
@@ -1326,8 +1336,10 @@ impl LdkProvider {
                     crate::lsps2_service::record_metrics(&drain_node);
                     next_metrics = Instant::now() + Duration::from_secs(1);
                 }
-                tariff_retry
-                    .apply_if_due(Instant::now(), || lsps2_service.apply_tariffs(&drain_node));
+                tariff_retry.apply_if_due(Instant::now(), || {
+                    lsps2_service.apply_tariffs(&drain_node)?;
+                    crate::forwarding_fees::apply(&drain_node, lsps2_service.enabled)
+                });
                 let mut drained_any = false;
                 while let Some(event) = drain_node.next_event() {
                     drained_any = true;
@@ -1336,8 +1348,10 @@ impl LdkProvider {
                     }
                     // Also service retries under a continuously busy event queue.
                     // Failures never hold ChannelReady or unrelated payment events.
-                    tariff_retry
-                        .apply_if_due(Instant::now(), || lsps2_service.apply_tariffs(&drain_node));
+                    tariff_retry.apply_if_due(Instant::now(), || {
+                        lsps2_service.apply_tariffs(&drain_node)?;
+                        crate::forwarding_fees::apply(&drain_node, lsps2_service.enabled)
+                    });
                     if tx.blocking_send(event).is_err() {
                         // Consumer dropped (shutdown or panic) — exit cleanly.
                         debug!("LDK event drainer: consumer gone, exiting");
@@ -1363,6 +1377,9 @@ impl LdkProvider {
         tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
                 Self::log_event(&event);
+                if let Some((hash, failed)) = outgoing_terminal_hash(&event) {
+                    route_hints.settled(&hash, failed);
+                }
                 if let Some(hash) = outgoing_update_hash(&event) {
                     // Err only means no settlement poll is waiting right now.
                     let _ = outgoing_tx.send(hash);
@@ -1599,6 +1616,17 @@ fn outgoing_update_hash(event: &ldk_node::Event) -> Option<String> {
         ldk_node::Event::PaymentFailed { payment_id, .. } => {
             Some(payment_id.map(|id| hex::encode(id.0)).unwrap_or_default())
         }
+        _ => None,
+    }
+}
+
+/// Payment hash (spontaneous payments: id == hash) and failure flag of a
+/// terminal outgoing payment event.
+fn outgoing_terminal_hash(event: &ldk_node::Event) -> Option<([u8; 32], bool)> {
+    match event {
+        ldk_node::Event::PaymentSuccessful { payment_hash, .. } => Some((payment_hash.0, false)),
+        ldk_node::Event::PaymentFailed { payment_hash: Some(hash), .. } => Some((hash.0, true)),
+        ldk_node::Event::PaymentFailed { payment_id: Some(id), .. } => Some((id.0, true)),
         _ => None,
     }
 }
@@ -2153,7 +2181,12 @@ impl LightningProvider for LdkProvider {
             amount_msat,
             pubkey,
             max_fee_msat,
-            |amount, dest, route| self.node.spontaneous_payment().send(amount, dest, route),
+            &self.route_hints,
+            |amount, dest, route, hints| {
+                self.node
+                    .spontaneous_payment()
+                    .send_with_route_hints(amount, dest, route, hints)
+            },
         )
         .map_err(|e| classify_dispatch_error(e, &self.payment_capable))?;
 
@@ -2206,13 +2239,11 @@ impl LightningProvider for LdkProvider {
             amount_msat,
             pubkey,
             self.routing_fee_policy.ceiling(amount_msat, None),
-            |amount, dest, route| {
-                self.node.spontaneous_payment().send_with_custom_tlvs(
-                    amount,
-                    dest,
-                    route,
-                    custom_tlvs,
-                )
+            &self.route_hints,
+            |amount, dest, route, hints| {
+                self.node
+                    .spontaneous_payment()
+                    .send_with_custom_tlvs_and_route_hints(amount, dest, route, custom_tlvs, hints)
             },
         )
         .map_err(|e| classify_dispatch_error(e, &self.payment_capable))?;
@@ -3535,17 +3566,40 @@ fn dispatch_invoice_with_fee_limit<T>(
 ) -> T {
     send(invoice, Some(routing_fee_parameters(max_fee_msat)))
 }
-fn dispatch_keysend_with_fee_limit<T>(
+/// Keysend with any private last hops the payee's own invoices advertised.
+/// Hints never widen the fee limit. A hinted send is tracked so a failure
+/// forgets the hints; a refusal before dispatch forgets them at once, so the
+/// caller's invoice fallback fetches fresh ones.
+fn dispatch_keysend_with_fee_limit<E>(
     amount: u64,
     dest: bitcoin::secp256k1::PublicKey,
     max_fee_msat: u64,
+    hints: &crate::peer_route_hints::PeerRouteHints,
     send: impl FnOnce(
         u64,
         bitcoin::secp256k1::PublicKey,
         Option<ldk_node::lightning::routing::router::RouteParametersConfig>,
-    ) -> T,
-) -> T {
-    send(amount, dest, Some(routing_fee_parameters(max_fee_msat)))
+        Vec<ldk_node::lightning::routing::router::RouteHint>,
+    ) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E>,
+) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E> {
+    let route_hints = hints.for_payee(&dest);
+    let hinted = !route_hints.is_empty();
+    let result = send(amount, dest, Some(routing_fee_parameters(max_fee_msat)), route_hints);
+    if hinted {
+        match &result {
+            Ok(id) => hints.track(id.0, dest),
+            Err(_) => hints.forget(&dest),
+        }
+    }
+    result
+}
+
+/// File a paid invoice's private last hops under the key that signed it.
+fn learn_invoice_route_hints(
+    hints: &crate::peer_route_hints::PeerRouteHints,
+    invoice: &ldk_node::lightning_invoice::Bolt11Invoice,
+) {
+    hints.learn(invoice.get_payee_pub_key(), &invoice.route_hints());
 }
 
 /// Pinned ldk-node `OnchainPayment::send_to_address` broadcasts exactly once,
