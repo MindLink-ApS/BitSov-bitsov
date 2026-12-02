@@ -329,6 +329,11 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
         return Ok(());
     };
     let price = super::super::caps::payable(quoted);
+    // A held message is never sent without its payment (D-1): a zero price is
+    // no valid price. Stay held and re-quote; the deadline still applies.
+    if price == 0 {
+        return Ok(());
+    }
     if !lightning_path_ready(state, price).await {
         return Ok(());
     }
@@ -374,6 +379,11 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
         state, price, &peer, &debit, &readmission, Some(kind), &mut charge, Some(&tip),
     ).await;
     let (hash, preimage, amount) = match paid {
+        // A re-admission quote can re-price the message to zero; a zero proof
+        // is no payment, so the message is not sealed or sent and stays held.
+        Ok((_, _, 0)) => return payment_failed(state, &operation, ApiError::NotDispatched(
+            "the contact priced this held message at zero; it is sent only with a payment".into(),
+        )).await,
         Ok(proof) => proof,
         Err(error) => return payment_failed(state, &operation, error).await,
     };

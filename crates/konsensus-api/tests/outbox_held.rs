@@ -685,6 +685,8 @@ mod readmission_ceiling {
         refuse_after_admission: AtomicBool,
         /// The live connection's generation; a reconnect is a new one.
         since: std::sync::Mutex<std::time::Instant>,
+        /// The payment proof amount of every message envelope sent.
+        message_amounts: std::sync::Mutex<Vec<u64>>,
     }
 
     impl Transport {
@@ -703,6 +705,7 @@ mod readmission_ceiling {
                 self.admitted.store(true, Ordering::SeqCst);
             } else {
                 self.messages.fetch_add(1, Ordering::SeqCst);
+                self.message_amounts.lock().unwrap().push(env.payment_proof.amount_msat);
             }
             Ok(())
         }
@@ -775,6 +778,7 @@ mod readmission_ceiling {
             admitted: AtomicBool::new(false), messages: AtomicUsize::new(0), signed_message_msat,
             proofs: AtomicUsize::new(0), refuse_after_admission: AtomicBool::new(refuse_after_admission),
             since: std::sync::Mutex::new(std::time::Instant::now()),
+            message_amounts: std::sync::Mutex::new(Vec::new()),
         });
         let mutable = Arc::get_mut(&mut state).unwrap();
         mutable.session_manager = sessions;
@@ -1025,6 +1029,37 @@ mod readmission_ceiling {
     }
 
     #[tokio::test]
+    async fn a_zero_message_price_in_the_readmission_quote_never_sends_unpaid() {
+        // The contact's signed re-admission quote prices the message at 0, so
+        // the payment step returns a zero proof with no payment behind it. A
+        // held message never leaves with such a proof: it stays held, and is
+        // sent only once a real price is paid.
+        let fx = setup(0, false).await;
+        let op = id();
+        assert_eq!(hold(&fx, &op, "never free", None).await["state"], "held");
+        let before = fx.payer.get_balance_msat().await.unwrap();
+        fx.transport.online.store(true, Ordering::SeqCst);
+        fx.state.peer_prices.update_kind_price(fx.peer, 0, 1_000, 850_000).await;
+        konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        let amounts = fx.transport.message_amounts.lock().unwrap().clone();
+        assert!(amounts.is_empty(), "no envelope on the zero quote, sent: {amounts:?}");
+        let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
+        assert_eq!(row.state, "held", "{row:?}");
+        assert_eq!(row.settled_msat, 0);
+        // The next attempt pays the contact's real price and sends once.
+        konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        let amounts = fx.transport.message_amounts.lock().unwrap().clone();
+        assert!(amounts.iter().all(|amount| *amount >= 1_000), "every sent envelope is paid: {amounts:?}");
+        let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
+        if !amounts.is_empty() {
+            assert!(matches!(row.state.as_str(), "paid" | "sent"), "{row:?}");
+            assert_eq!(u64::try_from(row.settled_msat).unwrap(), amounts[0]);
+            let spent = before - fx.payer.get_balance_msat().await.unwrap();
+            assert_eq!(spent, u64::try_from(row.readmission_msat).unwrap() + amounts[0], "admission + the message, both paid");
+        }
+    }
+
+    #[tokio::test]
     async fn signed_message_price_above_the_recipient_ceiling_abandons_unpaid() {
         let fx = setup(2_000, false).await;
         let op = id();
@@ -1145,4 +1180,28 @@ async fn an_inactive_direct_channel_does_not_block_a_routed_delivery() {
     assert!(matches!(row.state.as_str(), "paid" | "sent"), "{row:?}");
     assert_eq!(row.message_id.as_deref(), held["message_id"].as_str());
     assert_eq!(fx.payments().await, 1);
+}
+
+#[tokio::test]
+async fn a_zero_fresh_quote_is_never_sent_unpaid() {
+    // A contact that announces 0 for the kind: the price table floors every
+    // payable price (1,000 msat), so the message is paid at the floor. Every
+    // envelope that leaves carries a settled payment of that amount.
+    let fx = fixture(Options::default()).await;
+    let op = id();
+    let (_, held) = fx.compose(&op, "never free", true, 50_000).await;
+    assert_eq!(held["state"], "held");
+    fx.connect();
+    fx.price(0).await;
+    fx.sweep().await;
+    fx.sweep().await;
+    let sent = fx.sent();
+    let payments = fx.wallet.list_payments(100).await.unwrap();
+    assert!(sent.iter().all(|env| env.payment_proof.amount_msat >= 1_000), "no zero-proof envelope");
+    for env in &sent {
+        let hash = hex::encode(env.payment_proof.payment_hash);
+        assert!(payments.iter().any(|p| p.payment_hash == hash && p.amount_msat == env.payment_proof.amount_msat),
+            "every sent envelope has its own settled payment");
+    }
+    assert!(payments.len() <= 1, "paid at most once: {payments:?}");
 }
