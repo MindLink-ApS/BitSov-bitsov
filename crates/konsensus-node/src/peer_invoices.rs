@@ -25,6 +25,12 @@ pub(crate) const RATE_WINDOW: Duration = Duration::from_secs(10);
 /// Wallet expiry for a service invoice requested by a peer.
 pub(crate) const INVOICE_EXPIRY_SECS: u32 = 120;
 pub(crate) const CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
+/// A message invoice still unpaid this long after issue is a failed attempt:
+/// the payer dispatches as soon as it holds the invoice and gives up routing
+/// after about ten seconds. When the peer is at its cap, its oldest such
+/// invoice is deleted from the wallet to make room, instead of locking the
+/// peer out until expiry. An HTLC arriving later for it is refused.
+pub(crate) const REPLACE_UNPAID_AFTER_SECS: u64 = 30;
 
 pub(crate) const RECONCILIATION_BUDGET: Duration = Duration::from_secs(2);
 const STATUS_BUDGET: Duration = Duration::from_millis(100);
@@ -62,6 +68,9 @@ struct Row {
     /// A creation attempt whose outcome is unknown: no hash, but it may have
     /// left a wallet invoice. It holds both caps until it expires.
     unconfirmed: bool,
+    /// From this time an unpaid message invoice may be deleted to make room
+    /// for the same peer. `None`: never (call-bound or restored invoices).
+    replaceable_from: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -93,6 +102,11 @@ impl PeerInvoiceBook {
         {
             return Err(InvoiceLimit::Global);
         }
+        self.take_rate(peer, now)
+    }
+
+    /// Count one request against the peer's burst.
+    fn take_rate(&mut self, peer: &NodeId, now: Instant) -> Result<(), InvoiceLimit> {
         if !self.rates.contains_key(peer) && self.rates.len() >= MAX_RATE_PEERS {
             return Err(InvoiceLimit::Rate);
         }
@@ -122,7 +136,40 @@ impl PeerInvoiceBook {
             hash,
             expires_at,
             unconfirmed: false,
+            replaceable_from: None,
         });
+    }
+
+    /// Record a message invoice. Unlike call-bound invoices, it may be
+    /// replaced once unpaid for [`REPLACE_UNPAID_AFTER_SECS`].
+    pub(crate) fn commit_message(
+        &mut self,
+        peer: NodeId,
+        hash: String,
+        created_at: u64,
+        expires_at: u64,
+    ) {
+        self.rows.push(Row {
+            peer: Some(peer),
+            hash,
+            expires_at,
+            unconfirmed: false,
+            replaceable_from: Some(created_at.saturating_add(REPLACE_UNPAID_AFTER_SECS)),
+        });
+    }
+
+    /// The peer's counted, hash-known rows, oldest first.
+    fn peer_rows(&self, peer: &NodeId, now_unix: u64) -> Vec<(String, Option<u64>)> {
+        let mut rows: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| {
+                !row.unconfirmed && row.peer == Some(*peer) && now_unix < row.expires_at
+            })
+            .map(|row| (row.hash.clone(), row.replaceable_from, row.expires_at))
+            .collect();
+        rows.sort_by_key(|(_, from, expires_at)| (from.unwrap_or(u64::MAX), *expires_at));
+        rows.into_iter().map(|(hash, from, _)| (hash, from)).collect()
     }
 
     /// Keep a slot for a creation attempt that may have left an invoice in the
@@ -133,6 +180,7 @@ impl PeerInvoiceBook {
             hash: format!("unconfirmed:{request_id}"),
             expires_at,
             unconfirmed: true,
+            replaceable_from: None,
         });
     }
 
@@ -146,6 +194,7 @@ impl PeerInvoiceBook {
             hash,
             expires_at,
             unconfirmed: false,
+            replaceable_from: None,
         });
     }
 
@@ -167,6 +216,82 @@ impl PeerInvoiceBook {
             .filter(|row| now_unix < row.expires_at && peer.is_none_or(|id| row.peer == Some(*id)))
             .count()
     }
+}
+
+/// A peer at its outstanding cap asks again. Free its slots that no longer
+/// hold an unpaid invoice (paid or failed rows wait for the next sweep
+/// otherwise), else delete its oldest message invoice unpaid for
+/// [`REPLACE_UNPAID_AFTER_SECS`]. Returns whether a slot was freed.
+///
+/// Every attempt costs the peer one rate slot, so a peer at its cap cannot
+/// make this node do unbounded wallet reads. Nothing here raises a cap: the
+/// peer still holds at most [`PEER_OUTSTANDING_CAP`] unpaid invoices.
+///
+/// Money: a row is dropped only when the wallet reports it settled, failed
+/// or expired, or confirms it deleted a still-pending invoice. A deleted
+/// invoice has no wallet record, so an HTLC arriving for it later is failed
+/// back unpaid. A settled invoice is never deleted.
+pub(crate) async fn make_room_for_peer(
+    book: &mut PeerInvoiceBook,
+    lightning: &dyn LightningProvider,
+    peer: &NodeId,
+    now: Instant,
+    now_unix: u64,
+) -> bool {
+    if !book.reconciled || book.take_rate(peer, now).is_err() {
+        return false;
+    }
+    let rows = book.peer_rows(peer, now_unix);
+    use futures::{stream, StreamExt};
+    let mut statuses = stream::iter(
+        rows.iter()
+            .map(|(hash, _)| hash.clone())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|hash| async move {
+                let status =
+                    tokio::time::timeout(STATUS_BUDGET, lightning.get_payment_status(&hash)).await;
+                let closed = matches!(
+                    status,
+                    Ok(Ok(ref details))
+                        if matches!(
+                            details.status,
+                            PaymentStatus::Settled | PaymentStatus::Failed | PaymentStatus::Expired
+                        )
+                );
+                (hash, closed)
+            }),
+    )
+    .buffer_unordered(PEER_OUTSTANDING_CAP);
+    let mut freed = false;
+    while let Some((hash, is_closed)) = statuses.next().await {
+        if is_closed {
+            book.rows.retain(|row| row.hash != hash);
+            freed = true;
+        }
+    }
+    drop(statuses);
+    if freed {
+        return true;
+    }
+    let Some((stale, _)) = rows
+        .into_iter()
+        .find(|(_, from)| from.is_some_and(|from| now_unix >= from))
+    else {
+        return false;
+    };
+    // Only a confirmed deletion of a pending invoice frees the slot. A
+    // backend that cannot delete keeps the invoice payable, so it keeps
+    // counting.
+    let forgotten = matches!(
+        tokio::time::timeout(STATUS_BUDGET, lightning.forget_pending_invoice(&stale)).await,
+        Ok(Ok(true))
+    );
+    if forgotten {
+        tracing::debug!(peer = %peer, "replaced a stale unpaid message invoice");
+        book.rows.retain(|row| row.hash != stale);
+    }
+    forgotten
 }
 
 /// `u64::MAX` is an unknown deadline: nothing proves the invoice is one of
@@ -588,5 +713,207 @@ mod tests {
         let peer = peer(9);
         assert_eq!(book.outstanding(Some(&peer), unix), 0);
         assert_eq!(book.try_issue(&peer, now, unix), Err(InvoiceLimit::Global));
+    }
+
+    /// Recipient and payer on one shared mock ledger, no network or funds.
+    fn shared_wallets() -> (
+        tempfile::TempDir,
+        konsensus_lightning::shared_mock::SharedMockProvider,
+        konsensus_lightning::shared_mock::SharedMockProvider,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ledger.sqlite");
+        let recipient =
+            konsensus_lightning::shared_mock::SharedMockProvider::new(&db, "recipient", 0).unwrap();
+        let payer =
+            konsensus_lightning::shared_mock::SharedMockProvider::new(&db, "payer", 1_000_000)
+                .unwrap();
+        (dir, recipient, payer)
+    }
+
+    /// Fill the payer's slots with message invoices, as four sends whose
+    /// routes failed do. Returns (created_at of the oldest, bolt11s).
+    async fn fill_with_message_invoices(
+        book: &mut PeerInvoiceBook,
+        wallet: &dyn LightningProvider,
+        payer: &NodeId,
+        now: Instant,
+    ) -> (u64, Vec<(String, String)>) {
+        let mut issued = Vec::new();
+        let mut first = u64::MAX;
+        for n in 0..PEER_OUTSTANDING_CAP {
+            let unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            book.try_issue(payer, now, unix).unwrap();
+            let invoice = wallet
+                .create_invoice(1_000, &format!("konsensus:req{n}"), INVOICE_EXPIRY_SECS)
+                .await
+                .unwrap();
+            first = first.min(invoice.created_at);
+            book.commit_message(
+                *payer,
+                invoice.payment_hash.clone(),
+                invoice.created_at,
+                invoice.created_at + u64::from(INVOICE_EXPIRY_SECS),
+            );
+            issued.push((invoice.payment_hash, invoice.bolt11));
+        }
+        (first, issued)
+    }
+
+    fn ready() -> PeerInvoiceBook {
+        PeerInvoiceBook {
+            reconciled: true,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_sends_no_longer_lock_the_payer_out_until_expiry() {
+        let (_dir, recipient, payer_wallet) = shared_wallets();
+        let mut book = ready();
+        let payer = peer(5);
+        let now = Instant::now();
+        let (created, issued) = fill_with_message_invoices(&mut book, &recipient, &payer, now).await;
+        // Four unpaid invoices: the fifth request is refused, as before.
+        assert_eq!(
+            book.try_issue(&payer, now, created),
+            Err(InvoiceLimit::PeerOutstanding)
+        );
+        // Before the replace age nothing is deleted: a payment may be in flight.
+        let young = created + REPLACE_UNPAID_AFTER_SECS - 1;
+        assert!(!make_room_for_peer(&mut book, &recipient, &payer, now, young).await);
+        assert_eq!(book.outstanding(Some(&payer), young), PEER_OUTSTANDING_CAP);
+        assert_eq!(recipient.pending_invoice_expiries().await.unwrap().len(), 4);
+
+        // Unpaid for the replace age: the oldest is deleted and the payer is
+        // served at once, not after the 120 s expiry.
+        let stale = created + REPLACE_UNPAID_AFTER_SECS + 1;
+        let later = now + RATE_WINDOW;
+        assert!(make_room_for_peer(&mut book, &recipient, &payer, later, stale).await);
+        assert_eq!(book.try_issue(&payer, later, stale), Ok(()));
+        assert_eq!(recipient.pending_invoice_expiries().await.unwrap().len(), 3);
+
+        // The replaced invoice can never be settled; nothing moved.
+        let (dropped_hash, dropped_bolt11) = &issued[0];
+        assert!(payer_wallet.pay_invoice(dropped_bolt11).await.is_err());
+        assert!(recipient.get_payment_status(dropped_hash).await.is_err());
+        assert_eq!(payer_wallet.get_balance_msat().await.unwrap(), 1_000_000);
+
+        // A kept invoice still pays exactly once.
+        let (kept_hash, kept_bolt11) = &issued[1];
+        payer_wallet.pay_invoice(kept_bolt11).await.unwrap();
+        assert_eq!(
+            recipient.get_payment_status(kept_hash).await.unwrap().status,
+            PaymentStatus::Settled
+        );
+        let _ = payer_wallet.pay_invoice(kept_bolt11).await;
+        assert_eq!(payer_wallet.get_balance_msat().await.unwrap(), 999_000);
+    }
+
+    #[tokio::test]
+    async fn a_paid_invoice_frees_its_slot_at_once_and_stays_settled() {
+        let (_dir, recipient, payer_wallet) = shared_wallets();
+        let mut book = ready();
+        let payer = peer(6);
+        let now = Instant::now();
+        let (created, issued) = fill_with_message_invoices(&mut book, &recipient, &payer, now).await;
+        payer_wallet.pay_invoice(&issued[2].1).await.unwrap();
+        // Quick resends: no replace age needed, the paid row is released.
+        assert!(make_room_for_peer(&mut book, &recipient, &payer, now, created).await);
+        assert_eq!(book.outstanding(Some(&payer), created), PEER_OUTSTANDING_CAP - 1);
+        assert_eq!(
+            recipient.get_payment_status(&issued[2].0).await.unwrap().status,
+            PaymentStatus::Settled,
+            "a settled receipt is never deleted"
+        );
+        // The unpaid ones were left alone.
+        assert_eq!(recipient.pending_invoice_expiries().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn call_bound_unconfirmed_and_other_peers_invoices_are_never_replaced() {
+        let (_dir, recipient, _payer) = shared_wallets();
+        let mut book = ready();
+        let payer = peer(7);
+        let other = peer(8);
+        let now = Instant::now();
+        let unix = 50_000u64;
+        // Call-bound invoices (plain commit) and unknown creations hold the cap.
+        for n in 0..PEER_OUTSTANDING_CAP - 1 {
+            let invoice = recipient.create_invoice(1_000, "konsensus:call", 600).await.unwrap();
+            book.commit(payer, invoice.payment_hash, unix + 600 + n as u64);
+        }
+        book.hold_unconfirmed(payer, "lost", unix + 120);
+        let theirs = recipient.create_invoice(1_000, "konsensus:x", 120).await.unwrap();
+        book.commit_message(other, theirs.payment_hash.clone(), unix - 100, unix + 20);
+        assert_eq!(book.try_issue(&payer, now, unix), Err(InvoiceLimit::PeerOutstanding));
+        assert!(!make_room_for_peer(&mut book, &recipient, &payer, now, unix).await);
+        assert_eq!(book.outstanding(Some(&payer), unix), PEER_OUTSTANDING_CAP);
+        assert_eq!(book.outstanding(Some(&other), unix), 1);
+        assert_eq!(recipient.pending_invoice_expiries().await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_cannot_delete_keeps_the_slot() {
+        use konsensus_core::traits::lightning::{Invoice, LightningError, PaymentDetails, PaymentDirection};
+        struct NoDelete;
+        #[async_trait::async_trait]
+        impl LightningProvider for NoDelete {
+            async fn create_invoice(&self, _: u64, _: &str, _: u32) -> Result<Invoice, LightningError> {
+                Err(LightningError::Backend("unused".into()))
+            }
+            async fn pay_invoice(&self, _: &str) -> Result<PaymentDetails, LightningError> {
+                Err(LightningError::Backend("unused".into()))
+            }
+            async fn get_payment_status(&self, hash: &str) -> Result<PaymentDetails, LightningError> {
+                Ok(PaymentDetails {
+                    payment_hash: hash.into(),
+                    preimage: None,
+                    amount_msat: 1_000,
+                    timestamp: 0,
+                    memo: None,
+                    fee_msat: None,
+                    direction: PaymentDirection::Incoming,
+                    status: PaymentStatus::Pending,
+                })
+            }
+            async fn get_balance_msat(&self) -> Result<u64, LightningError> { Ok(0) }
+            async fn is_available(&self) -> bool { true }
+        }
+        let mut book = ready();
+        let payer = peer(9);
+        let unix = 70_000u64;
+        for n in 0..PEER_OUTSTANDING_CAP {
+            book.commit_message(payer, format!("h{n}"), unix - 60, unix + 60);
+        }
+        assert!(!make_room_for_peer(&mut book, &NoDelete, &payer, Instant::now(), unix).await);
+        assert_eq!(book.outstanding(Some(&payer), unix), PEER_OUTSTANDING_CAP);
+    }
+
+    #[tokio::test]
+    async fn making_room_costs_rate_slots_and_never_raises_the_cap() {
+        let (_dir, recipient, _payer) = shared_wallets();
+        let mut book = ready();
+        let payer = peer(10);
+        let now = Instant::now();
+        let unix = 90_000u64;
+        for n in 0..PEER_OUTSTANDING_CAP {
+            let invoice = recipient.create_invoice(1_000, &format!("m{n}"), 120).await.unwrap();
+            book.commit_message(payer, invoice.payment_hash, unix - 60, unix + 60);
+        }
+        // A peer hammering at its cap runs out of rate slots: no unbounded
+        // wallet work, and no slot is freed once the burst is spent.
+        let mut freed = 0;
+        for _ in 0..PEER_RATE_BURST + 4 {
+            if make_room_for_peer(&mut book, &recipient, &payer, now, unix).await {
+                freed += 1;
+            }
+            assert!(book.outstanding(Some(&payer), unix) <= PEER_OUTSTANDING_CAP);
+        }
+        assert_eq!(freed, PEER_OUTSTANDING_CAP);
+        assert_eq!(book.try_issue(&payer, now, unix), Err(InvoiceLimit::Rate));
     }
 }

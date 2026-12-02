@@ -2224,7 +2224,22 @@ async fn handle_invoice_requested(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    if let Err(limit) = invoices.try_issue(peer_id, std::time::Instant::now(), now_unix) {
+    let mut issued = invoices.try_issue(peer_id, std::time::Instant::now(), now_unix);
+    // At its cap, a peer whose earlier sends failed would wait for expiry.
+    // Free a paid slot or replace a stale unpaid invoice first.
+    if issued == Err(crate::peer_invoices::InvoiceLimit::PeerOutstanding)
+        && crate::peer_invoices::make_room_for_peer(
+            invoices,
+            lightning.as_ref(),
+            peer_id,
+            std::time::Instant::now(),
+            now_unix,
+        )
+        .await
+    {
+        issued = invoices.try_issue(peer_id, std::time::Instant::now(), now_unix);
+    }
+    if let Err(limit) = issued {
         debug!(peer = %peer_id, %request_id, ?limit, "refusing peer invoice request");
         if refusals.permit(source_ip, tokio::time::Instant::now()) {
             send_invoice_refusal(transport, peer_id, request_id, limit.reason()).await;
@@ -2313,7 +2328,12 @@ async fn handle_invoice_requested(
             let expires_at = invoice
                 .created_at
                 .saturating_add(u64::from(crate::peer_invoices::INVOICE_EXPIRY_SECS));
-            invoices.commit(*peer_id, invoice.payment_hash.clone(), expires_at);
+            invoices.commit_message(
+                *peer_id,
+                invoice.payment_hash.clone(),
+                invoice.created_at,
+                expires_at,
+            );
             // Creation can await the wallet while the session changes. Keep its
             // inventory slot, but withhold the invoice until a fresh request.
             if !service_session_ready(session_manager, peer_id).await {
