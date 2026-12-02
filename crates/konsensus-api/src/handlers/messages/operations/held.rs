@@ -190,6 +190,40 @@ pub(super) fn undispatched_state(op: &OutboxOperation, data: &Recovery) -> &'sta
     }
 }
 
+/// A row that was held: it keeps its consented caps and its deadline for
+/// life, whatever state an attempt to pay it left behind.
+pub(super) fn origin(op: &OutboxOperation, data: &Recovery) -> bool {
+    data.held.is_some() && op.held_until.is_some()
+}
+
+/// The message payment is provably not made: never dispatched, or dispatched
+/// and definitively failed at the wallet (the same hash and amount). A settled
+/// re-admission does not count; it stays recorded on the row.
+pub(super) fn message_unpaid(op: &OutboxOperation, data: &Recovery) -> bool {
+    op.settled_msat == 0
+        && !data.admission_pending
+        && !data.envelope_ready
+        && (!data.dispatched
+            || data.settlement.as_ref().is_some_and(|p| {
+                p.direction == PaymentDirection::Outgoing
+                    && matches!(p.status, PaymentStatus::Failed | PaymentStatus::Expired)
+                    && op.payment_hash.as_deref() == Some(p.payment_hash.as_str())
+                    && p.amount_msat == data.expected_msat
+            }))
+}
+
+/// Put a held-origin row whose message is provably unpaid back on hold: its
+/// sealed draft, caps, deadline and any recorded re-admission are kept, the
+/// failed attempt's evidence is cleared, and the sweep owns it again.
+pub(super) fn rehold(op: &mut OutboxOperation, data: &mut Recovery) {
+    data.dispatched = false;
+    data.settlement = None;
+    data.envelope_ready = false;
+    data.execution_id = None;
+    op.payment_hash = None;
+    op.state = "held".into();
+}
+
 /// A refusal on the consented caps, made before anything was dispatched.
 fn cap_refusal(error: &ApiError) -> bool {
     match error {

@@ -665,6 +665,7 @@ mod readmission_ceiling {
         mutable.storage = db.clone();
         mutable.transport = transport.clone();
         mutable.introduction.network = Some("regtest".into());
+        mutable.data_dir = Some(dir.path().to_path_buf());
         let mut earlier = OutboxOperation::prepared(id(), peer.to_hex(), 0, "earlier".into());
         earlier.state = "acked".into();
         earlier.settled_msat = 1_000;
@@ -741,6 +742,51 @@ mod readmission_ceiling {
     }
 
     #[tokio::test]
+    async fn another_send_clearing_an_undispatched_readmission_journal_keeps_the_held_message() {
+        // A stop during the held message's re-admission, after its journal was
+        // written (`dispatch_started: false`) but before any dispatch. Another
+        // send to the same contact then clears that journal; the held message
+        // must stay recoverable and be delivered once by the sweep.
+        let fx = setup(1_000, false).await;
+        let op = id();
+        let held = hold(&fx, &op, "survives a journal cleanup", None).await;
+        assert_eq!(held["state"], "held", "{held}");
+        let execution = uuid::Uuid::new_v4().to_string();
+        sqlx::query("UPDATE outbox_operations SET state = 'paying', version = version + 1, \
+                     recovery = CAST(json_set(CAST(recovery AS TEXT), '$.execution_id', ?) AS BLOB) WHERE operation_id = ?")
+            .bind(&execution).bind(&op).execute(fx.db.pool()).await.unwrap();
+        let journal = serde_json::json!({
+            "dispatch_started": false,
+            "operation": {"operation_id": op, "execution_id": execution, "readmission": true},
+            "payment_hash": "ab".repeat(32), "amount_msat": 1_000, "quote": null, "envelope": null,
+            "proof_delivered": false,
+        });
+        let dir = fx.state.data_dir.as_ref().unwrap().join("admission-attempts");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(fx.peer.to_hex()), serde_json::to_vec(&journal).unwrap()).unwrap();
+        fx.transport.online.store(true, Ordering::SeqCst);
+        fx.state.peer_prices.update_kind_price(fx.peer, 0, 1_000, 850_000).await;
+        // Another send to the same contact, while the held row still waits.
+        let other = id();
+        let body = serde_json::json!({"operation_id": other, "recipient": fx.peer.to_hex(), "kind": 0,
+            "plaintext": "a later message", "max_total_msat": 50_000, "wait_ack_ms": 0});
+        let response = common::test_router(fx.state.clone()).oneshot(Request::builder().method("POST")
+            .uri("/api/v1/messages/compose").header("authorization", common::auth_header(&fx.state))
+            .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        let (status, sent) = json(response).await;
+        assert!(status.is_success(), "{status} {sent}");
+        let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
+        assert!(matches!(row.state.as_str(), "held" | "paying"), "not stranded after the cleanup: {}", row.state);
+        for _ in 0..3 {
+            konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        }
+        let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
+        assert!(matches!(row.state.as_str(), "paid" | "sent"), "{row:?}");
+        assert_eq!(row.message_id.as_deref(), held["message_id"].as_str(), "same sealed message");
+        assert_eq!(fx.transport.messages.load(Ordering::SeqCst), 2, "both messages delivered once");
+    }
+
+    #[tokio::test]
     async fn signed_message_price_above_the_recipient_ceiling_abandons_unpaid() {
         let fx = setup(2_000, false).await;
         let op = id();
@@ -783,4 +829,53 @@ async fn expired_unpaid_payloads_are_compacted_after_retention() {
     let (status, _) = fx.compose(&op, "expire and compact", true, 50_000).await;
     assert_eq!(status, StatusCode::CONFLICT, "a compacted expired id cannot be revived");
     assert_eq!(fx.payments().await, 0);
+}
+
+/// Every transition a held-origin row can take while its message is unpaid
+/// must leave it where the held sweep (or payment recovery) still owns it.
+#[tokio::test]
+async fn no_transition_strands_a_held_origin_row() {
+    const OWNED: &[&str] = &["held", "paying", "paid", "sent", "acked", "abandoned", "expired_unpaid", "payment_unknown"];
+    let failed = |hash: &str| serde_json::json!({"payment_hash": hash, "preimage": null, "amount_msat": 2_000,
+        "status": "Failed", "direction": "Outgoing", "timestamp": 0, "memo": null, "fee_msat": null}).to_string();
+    // (name, SQL that puts the row in the state the transition starts from, deadline passed?, expected end states)
+    let hash = "cd".repeat(32);
+    let cases: Vec<(&str, String, bool, &[&str])> = vec![
+        ("claim interrupted before dispatch", "UPDATE outbox_operations SET state = 'paying' WHERE operation_id = ?1".into(), false, &["paid", "sent"]),
+        ("claim interrupted, deadline passed", "UPDATE outbox_operations SET state = 'paying', held_until = 1 WHERE operation_id = ?1".into(), true, &["expired_unpaid"]),
+        ("message payment definitively failed", format!(
+            "UPDATE outbox_operations SET state = 'paying', payment_hash = '{hash}', recovery = CAST(json_set(json_set(json_set(\
+             CAST(recovery AS TEXT), '$.dispatched', json('true')), '$.expected_msat', 2000), '$.settlement', json('{}')) AS BLOB) \
+             WHERE operation_id = ?1", failed(&hash)), false, &["paid", "sent"]),
+        ("stranded prepared row from an earlier build", "UPDATE outbox_operations SET state = 'prepared', last_error = 'stopped' WHERE operation_id = ?1".into(), false, &["paid", "sent"]),
+        ("stranded released row from an earlier build", "UPDATE outbox_operations SET state = 'released' WHERE operation_id = ?1".into(), false, &["held", "paid", "sent"]),
+    ];
+    for (name, sql, late, expected) in cases {
+        let fx = fixture(Options::default()).await;
+        let op = id();
+        let (_, held) = fx.compose(&op, "table", true, 50_000).await;
+        assert_eq!(held["state"], "held", "{name}");
+        sqlx::query(&sql.replace("?1", "?")).bind(&op).execute(fx.db.pool()).await.unwrap();
+        sqlx::query("UPDATE outbox_operations SET version = version + 1 WHERE operation_id = ?").bind(&op).execute(fx.db.pool()).await.unwrap();
+        fx.connect();
+        fx.price(2_000).await;
+        // A client retry of the same operation never re-seals or bypasses the hold.
+        let (status, retry) = fx.compose(&op, "table", true, 50_000).await;
+        assert!(status.is_success(), "{name}: {status} {retry}");
+        assert_eq!(retry["message_id"], held["message_id"], "{name}: never re-sealed: {retry}");
+        assert_eq!(retry["state"], "held", "{name}: a retry reads the hold: {retry}");
+        assert_eq!(fx.payments().await, 0, "{name}: a retry never pays");
+        for _ in 0..3 {
+            fx.sweep().await;
+        }
+        let row = fx.row(&op).await.unwrap();
+        assert!(OWNED.contains(&row.state.as_str()), "{name}: stranded in {}", row.state);
+        assert!(expected.contains(&row.state.as_str()), "{name}: {} not in {expected:?}", row.state);
+        if !late && row.state != "held" {
+            assert_eq!(row.message_id.as_deref(), held["message_id"].as_str(), "{name}: same sealed message");
+            assert_eq!(fx.payments().await, 1, "{name}: exactly one message payment");
+        } else {
+            assert_eq!(fx.payments().await, 0, "{name}: nothing paid");
+        }
+    }
 }
