@@ -10,9 +10,116 @@ use std::ops::Deref;
 use bitcoin::{Transaction, Txid};
 use lightning::chain::chaininterface::BroadcasterInterface;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, Mutex, MutexGuard};
 use tokio::time::Instant;
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+struct PermitState {
+    cancelled: bool,
+    /// Unix second when retries must stop. This is the start of the quiet window.
+    quiet_at: u64,
+    inflight: usize,
+    /// A POST was in flight after the spend was no longer allowed to broadcast.
+    ambiguous: bool,
+}
+
+/// In-memory stop for one reserved spend. The retry loop checks it before and
+/// after every submission. Release waits until no POST is in flight.
+struct LocalSpendPermit {
+    state: StdMutex<PermitState>,
+    idle: Condvar,
+}
+
+impl LocalSpendPermit {
+    fn new(quiet_at: u64) -> Arc<Self> {
+        Arc::new(Self {
+            state: StdMutex::new(PermitState {
+                cancelled: false,
+                quiet_at,
+                inflight: 0,
+                ambiguous: false,
+            }),
+            idle: Condvar::new(),
+        })
+    }
+
+    fn allows(&self, at: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.cancelled && at < state.quiet_at
+    }
+
+    fn set_quiet_at(&self, quiet_at: u64) {
+        let mut state = self.state.lock().unwrap();
+        if !state.cancelled {
+            state.quiet_at = quiet_at;
+        }
+    }
+
+    /// Mark a POST as started. False means the caller must not send.
+    fn begin(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.cancelled || unix_now() >= state.quiet_at {
+            return false;
+        }
+        state.inflight += 1;
+        true
+    }
+
+    /// Finish the POST. False means it overlapped a cancel or the quiet window.
+    fn finish(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.inflight = state.inflight.saturating_sub(1);
+        let allowed = !state.cancelled && unix_now() < state.quiet_at;
+        if !allowed {
+            state.ambiguous = true;
+        }
+        if state.inflight == 0 {
+            self.idle.notify_all();
+        }
+        allowed
+    }
+
+    fn cancel_and_wait(&self, timeout: Duration) -> Result<(), ()> {
+        let mut state = self.state.lock().unwrap();
+        state.cancelled = true;
+        let started = std::time::Instant::now();
+        while state.inflight > 0 {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(());
+            }
+            let (guard, status) = self.idle.wait_timeout(state, remaining).unwrap();
+            state = guard;
+            if status.timed_out() && state.inflight > 0 {
+                return Err(());
+            }
+        }
+        if state.ambiguous { Err(()) } else { Ok(()) }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.state.lock().unwrap().cancelled
+    }
+
+    fn resume(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.ambiguous {
+            state.cancelled = false;
+        }
+    }
+}
+
+/// What the Esplora retry loop asks before and after each POST.
+pub(crate) trait SpendSubmission: Send + Sync {
+    fn submission_allowed(&self, txid: Txid) -> bool;
+    fn begin_submission(&self, txid: Txid) -> bool;
+    fn finish_submission(&self, txid: Txid) -> bool;
+}
 
 use crate::logger::{log_error, LdkLogger};
 
@@ -28,6 +135,8 @@ where
     attempts: std::sync::Mutex<HashMap<Txid, (Instant, u64)>>,
     pending: std::sync::Mutex<HashMap<Txid, usize>>,
     in_flight: std::sync::Mutex<HashMap<Vec<Txid>, Vec<Transaction>>>,
+    /// Local on-chain spends only. Unset txids are LDK packages and are not stopped.
+    local_permits: std::sync::Mutex<HashMap<Txid, Arc<LocalSpendPermit>>>,
 }
 
 impl<L: Deref> TransactionBroadcaster<L>
@@ -43,7 +152,38 @@ where
             attempts: std::sync::Mutex::new(HashMap::new()),
             pending: std::sync::Mutex::new(HashMap::new()),
             in_flight: std::sync::Mutex::new(HashMap::new()),
+            local_permits: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Remember a reserved spend. `quiet_at` is the unix second when retries stop.
+    /// A cancelled permit stays cancelled. The deadline is published before the
+    /// map lock is released, so two arms cannot apply an older deadline after
+    /// a newer one.
+    pub(crate) fn arm_local_spend(&self, txid: Txid, quiet_at: u64) {
+        let mut permits = self.local_permits.lock().unwrap();
+        let permit = permits.entry(txid).or_insert_with(|| LocalSpendPermit::new(quiet_at)).clone();
+        permit.set_quiet_at(quiet_at);
+    }
+
+    /// Cancel retries and wait until any POST that already started has finished.
+    /// `Err` means the outcome is ambiguous or still in flight: keep the reservation.
+    pub(crate) fn stop_for_release(&self, txid: Txid) -> Result<(), ()> {
+        let permit = self.local_permits.lock().unwrap().get(&txid).cloned();
+        let Some(permit) = permit else { return Ok(()) };
+        permit.cancel_and_wait(Duration::from_secs(crate::config::TX_BROADCAST_TIMEOUT_SECS + 2))
+    }
+
+    /// Eviction could not be persisted. Keep broadcasting unless a POST already
+    /// overlapped the cancelled release.
+    pub(crate) fn resume_local_spend(&self, txid: Txid) {
+        if let Some(permit) = self.local_permits.lock().unwrap().get(&txid).cloned() {
+            permit.resume();
+        }
+    }
+
+    pub(crate) fn local_spend_cancelled(&self, txid: Txid) -> bool {
+        self.local_permits.lock().unwrap().get(&txid).is_some_and(|permit| permit.is_cancelled())
     }
 
     // Save before the first await. A dropped/aborted worker leaves this package
@@ -73,6 +213,32 @@ where
         &self,
     ) -> MutexGuard<'_, mpsc::Receiver<Vec<Transaction>>> {
         self.queue_receiver.lock().await
+    }
+}
+
+impl<L: Deref + Send + Sync> SpendSubmission for TransactionBroadcaster<L>
+where
+    L::Target: LdkLogger,
+{
+    fn submission_allowed(&self, txid: Txid) -> bool {
+        match self.local_permits.lock().unwrap().get(&txid) {
+            Some(permit) => permit.allows(unix_now()),
+            None => true,
+        }
+    }
+
+    fn begin_submission(&self, txid: Txid) -> bool {
+        match self.local_permits.lock().unwrap().get(&txid).cloned() {
+            Some(permit) => permit.begin(),
+            None => true,
+        }
+    }
+
+    fn finish_submission(&self, txid: Txid) -> bool {
+        match self.local_permits.lock().unwrap().get(&txid).cloned() {
+            Some(permit) => permit.finish(),
+            None => true,
+        }
     }
 }
 
@@ -123,6 +289,7 @@ where
 #[cfg(test)]
 mod bitsov_rebroadcast_tests {
     use super::*;
+    use bitcoin::hashes::Hash;
     #[tokio::test(start_paused = true)]
     async fn repeated_pending_transaction_is_backed_off_but_not_lost() {
         let dir = tempfile::tempdir().unwrap();
@@ -225,6 +392,31 @@ mod bitsov_rebroadcast_tests {
         assert!(broadcaster.interrupted_broadcasts().is_empty());
         broadcaster.broadcast_transactions(&[&tx]);
         assert!(queue.try_recv().is_ok());
+    }
+
+    #[test]
+    fn later_arm_wins_and_a_cancelled_permit_stays_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut builder = crate::Builder::new();
+        builder.set_storage_dir_path(dir.path().to_str().unwrap().to_owned());
+        let node = builder.build().unwrap();
+        let broadcaster = &node.tx_broadcaster;
+        let txid = Txid::all_zeros();
+        let now = super::unix_now();
+        broadcaster.arm_local_spend(txid, now + 10);
+        broadcaster.arm_local_spend(txid, now + 40);
+        assert!(broadcaster.submission_allowed(txid), "the later deadline is the one that applies");
+        broadcaster.arm_local_spend(txid, now.saturating_sub(5));
+        assert!(
+            !broadcaster.submission_allowed(txid),
+            "a deadline already in the past stops submission"
+        );
+        broadcaster.arm_local_spend(txid, now + 40);
+        assert!(broadcaster.submission_allowed(txid));
+        assert!(broadcaster.stop_for_release(txid).is_ok());
+        broadcaster.arm_local_spend(txid, now + 100);
+        assert!(broadcaster.local_spend_cancelled(txid));
+        assert!(!broadcaster.submission_allowed(txid), "arming again must not reopen a cancelled permit");
     }
     #[tokio::test]
     async fn completing_one_package_retains_other_interrupted_packages() {
