@@ -353,7 +353,7 @@ The transport's 16 MiB frame limit is never approached.
 - **App integration.** Apps should use the path-specific quote and distinguish
   recipient principal, routing allowance, and actual paid fees. Older apps may
   still preview cached prices and may treat new prepayment refusals as unknown
-  outcomes. See `NOTES-PORCH.md` for the walkthrough app trace.
+  outcomes.
 
 ## 10. Invariants (tested)
 
