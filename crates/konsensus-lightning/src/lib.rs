@@ -12,6 +12,7 @@
 mod balance;
 pub mod circuit_breaker;
 pub mod cln;
+pub mod forwarding_fees;
 pub mod move_home;
 mod onchain;
 pub mod recover;
@@ -25,6 +26,7 @@ pub mod lnbits;
 pub mod lnd;
 pub mod lsps2_service;
 pub mod mock;
+mod peer_route_hints;
 pub mod scb_export;
 pub mod scb_restore;
 pub mod scb_rotate;

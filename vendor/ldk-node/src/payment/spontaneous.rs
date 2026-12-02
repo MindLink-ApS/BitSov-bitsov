@@ -11,7 +11,9 @@ use std::sync::{Arc, RwLock};
 
 use bitcoin::secp256k1::PublicKey;
 use lightning::ln::channelmanager::{PaymentId, RecipientOnionFields, Retry, RetryableSendFailure};
-use lightning::routing::router::{PaymentParameters, RouteParameters, RouteParametersConfig};
+use lightning::routing::router::{
+	PaymentParameters, RouteHint, RouteParameters, RouteParametersConfig,
+};
 use lightning::sign::EntropySource;
 use lightning_types::payment::{PaymentHash, PaymentPreimage};
 
@@ -55,7 +57,28 @@ impl SpontaneousPayment {
 		&self, amount_msat: u64, node_id: PublicKey,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
-		self.send_inner(amount_msat, node_id, route_parameters, None, None)
+		self.send_inner(amount_msat, node_id, route_parameters, None, None, Vec::new())
+	}
+
+	/// Send a spontaneous payment using last-hop route hints the recipient
+	/// published earlier (for example in a BOLT11 invoice it issued). Hints
+	/// let the router reach a recipient behind an unannounced channel; they
+	/// never change the destination, the amount or the fee limit.
+	pub fn send_with_route_hints(
+		&self, amount_msat: u64, node_id: PublicKey,
+		route_parameters: Option<RouteParametersConfig>, route_hints: Vec<RouteHint>,
+	) -> Result<PaymentId, Error> {
+		self.send_inner(amount_msat, node_id, route_parameters, None, None, route_hints)
+	}
+
+	/// [`Self::send_with_custom_tlvs`] with recipient route hints, see
+	/// [`Self::send_with_route_hints`].
+	pub fn send_with_custom_tlvs_and_route_hints(
+		&self, amount_msat: u64, node_id: PublicKey,
+		route_parameters: Option<RouteParametersConfig>, custom_tlvs: Vec<CustomTlvRecord>,
+		route_hints: Vec<RouteHint>,
+	) -> Result<PaymentId, Error> {
+		self.send_inner(amount_msat, node_id, route_parameters, Some(custom_tlvs), None, route_hints)
 	}
 
 	/// Send a spontaneous payment including a list of custom TLVs.
@@ -63,7 +86,7 @@ impl SpontaneousPayment {
 		&self, amount_msat: u64, node_id: PublicKey,
 		route_parameters: Option<RouteParametersConfig>, custom_tlvs: Vec<CustomTlvRecord>,
 	) -> Result<PaymentId, Error> {
-		self.send_inner(amount_msat, node_id, route_parameters, Some(custom_tlvs), None)
+		self.send_inner(amount_msat, node_id, route_parameters, Some(custom_tlvs), None, Vec::new())
 	}
 
 	/// Send a spontaneous payment with custom preimage
@@ -71,7 +94,7 @@ impl SpontaneousPayment {
 		&self, amount_msat: u64, node_id: PublicKey, preimage: PaymentPreimage,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
-		self.send_inner(amount_msat, node_id, route_parameters, None, Some(preimage))
+		self.send_inner(amount_msat, node_id, route_parameters, None, Some(preimage), Vec::new())
 	}
 
 	/// Send a spontaneous payment with custom preimage including a list of custom TLVs.
@@ -79,13 +102,20 @@ impl SpontaneousPayment {
 		&self, amount_msat: u64, node_id: PublicKey, custom_tlvs: Vec<CustomTlvRecord>,
 		preimage: PaymentPreimage, route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
-		self.send_inner(amount_msat, node_id, route_parameters, Some(custom_tlvs), Some(preimage))
+		self.send_inner(
+			amount_msat,
+			node_id,
+			route_parameters,
+			Some(custom_tlvs),
+			Some(preimage),
+			Vec::new(),
+		)
 	}
 
 	fn send_inner(
 		&self, amount_msat: u64, node_id: PublicKey,
 		route_parameters: Option<RouteParametersConfig>, custom_tlvs: Option<Vec<CustomTlvRecord>>,
-		preimage: Option<PaymentPreimage>,
+		preimage: Option<PaymentPreimage>, route_hints: Vec<RouteHint>,
 	) -> Result<PaymentId, Error> {
 		if !*self.is_running.read().unwrap() {
 			return Err(Error::NotRunning);
@@ -106,10 +136,15 @@ impl SpontaneousPayment {
 			}
 		}
 
-		let mut route_params = RouteParameters::from_payment_params_and_value(
-			PaymentParameters::from_node_id(node_id, LDK_DEFAULT_FINAL_CLTV_EXPIRY_DELTA),
-			amount_msat,
-		);
+		let mut payment_params =
+			PaymentParameters::from_node_id(node_id, LDK_DEFAULT_FINAL_CLTV_EXPIRY_DELTA);
+		if !route_hints.is_empty() {
+			// `from_node_id` always builds a clear (unblinded) payee, which accepts hints.
+			payment_params =
+				payment_params.with_route_hints(route_hints).map_err(|()| Error::InvalidAmount)?;
+		}
+		let mut route_params =
+			RouteParameters::from_payment_params_and_value(payment_params, amount_msat);
 
 		if let Some(RouteParametersConfig {
 			max_total_routing_fee_msat,
