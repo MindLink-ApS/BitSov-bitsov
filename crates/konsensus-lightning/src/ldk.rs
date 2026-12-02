@@ -3639,13 +3639,16 @@ fn dispatch_keysend_with_fee_limit<E>(
 /// hints describe them (`lightning::ln::invoice_utils`): the counterparty
 /// forwards to us over our inbound SCID (alias, else the real one) at its own
 /// forwarding fee. Channels without the counterparty's forwarding info yet are
-/// skipped. Sorted and capped so an unchanged channel set gives the same list.
+/// skipped, and so are channels whose counterparty is offline: a contact would
+/// otherwise dispatch a payment over a hop that cannot forward and see it stay
+/// in flight instead of a clean "no route". Sorted and capped so an unchanged
+/// channel set gives the same list.
 fn inbound_route_hops(
     channels: &[ldk_node::ChannelDetails],
 ) -> Vec<konsensus_core::traits::lightning::RouteHop> {
     let mut hops: Vec<_> = channels
         .iter()
-        .filter(|c| c.is_channel_ready && !c.is_announced)
+        .filter(|c| c.is_channel_ready && c.is_usable && !c.is_announced)
         .filter_map(|c| {
             Some(konsensus_core::traits::lightning::RouteHop {
                 src: c.counterparty_node_id.to_string(),
