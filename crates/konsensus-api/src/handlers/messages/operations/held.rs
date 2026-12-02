@@ -444,16 +444,39 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
         Err(error) => return payment_failed(state, &operation, error).await,
     };
     let fee_ceiling = debit.fee_limit(state, amount).saturating_add(readmission.fee_ceiling_msat());
-    let env = operation.settled_envelope(PaymentProof::new(hash, preimage, amount), fee_ceiling).await?;
-    if let Some(cache) = terms.plaintext_cache.as_deref() {
-        if let Err(error) = state.storage.store_message_plaintext(&env.id, cache).await {
-            tracing::warn!(msg_id = %env.id, %error, "failed to cache held message plaintext");
-        }
-    }
+    // The paid commit also restores the plaintext cache entry kept with the
+    // hold (see `restore_plaintext`).
+    operation.settled_envelope(PaymentProof::new(hash, preimage, amount), fee_ceiling).await?;
     let delivered = operation.resend().await?;
     tracing::info!(operation_id = %operation.id, peer = %peer, amount_msat = amount, delivered,
         "held message paid on reconnect");
     Ok(())
+}
+
+/// Put a held message's plaintext cache entry on its paid envelope. The entry
+/// was encrypted for the sealed message at hold time and kept with the hold,
+/// because the envelope does not exist until the message is paid. It is
+/// written whenever the paid envelope `id` has none, so a stop between the
+/// paid commit and this write is repaired by recovery, and writing it again
+/// changes nothing. Only an entry made for `id` is written: a handover
+/// re-encryption gives the message a new id, saved with its own entry.
+/// Best effort: a failure here never holds up the paid message.
+pub(super) async fn restore_plaintext(state: &AppState, op: &OutboxOperation, data: &Recovery, id: &MessageId) {
+    let Some(cache) = data.held.as_ref().and_then(|terms| terms.plaintext_cache.as_deref()) else { return };
+    let Some(cipher) = state.plaintext_cipher.as_ref() else { return };
+    if !origin(op, data) || op.message_id.as_deref() != Some(id.to_hex().as_str())
+        || cipher.decrypt(&id.to_hex(), cache).is_err()
+    {
+        return;
+    }
+    let restored = match state.storage.get_message_plaintext(id).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => state.storage.store_message_plaintext(id, cache).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = restored {
+        tracing::warn!(msg_id = %id, %error, "held message plaintext cache not restored; retried by recovery");
+    }
 }
 
 /// Whether a payment of `amount` can leave now. Right after the contact

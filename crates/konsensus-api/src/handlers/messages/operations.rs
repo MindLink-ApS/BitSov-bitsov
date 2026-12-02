@@ -585,6 +585,9 @@ async fn materialize(
         ));
     }
     op.version += 1;
+    if let Ok(data) = recovery(op) {
+        held::restore_plaintext(state, op, &data, &env.id).await;
+    }
     Ok(())
 }
 
@@ -1798,6 +1801,13 @@ pub async fn reconcile_operations(state: &Arc<AppState>) -> Result<(), ApiError>
             // A call signal's reservation follows its operation here too, and
             // before any resend (review N1).
             crate::calls::settle_operation(state, &op, true).await;
+            // A paid held message whose cache entry a stop lost gets it back,
+            // whether or not it is due for a resend.
+            if matches!(op.state.as_str(), "paid" | "sent" | "rejected_retryable") {
+                if let (Ok(data), Some(Ok(id))) = (recovery(&op), op.message_id.as_deref().map(MessageId::from_hex)) {
+                    held::restore_plaintext(state, &op, &data, &id).await;
+                }
+            }
             if op.state == "paid" || handover_deferred(&op) {
                 recover_paid(state, &mut op).await?;
             }

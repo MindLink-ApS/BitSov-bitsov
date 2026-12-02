@@ -1317,3 +1317,55 @@ async fn a_settlement_recovered_after_a_stop_reports_the_routing_fee_ceiling() {
     assert_eq!(fx.payments().await, 1, "exactly one payment");
 }
 
+#[tokio::test]
+async fn restart_before_the_plaintext_cache_write_restores_it_for_a_handover() {
+    // The paid envelope is committed, but the node stops before the held
+    // message's plaintext cache entry is written. Recovery restores it from
+    // the copy kept with the hold, so the message stays readable here and a
+    // recipient's session-handover deferral can be re-encrypted and resent
+    // under the same payment.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.db");
+    let db = Arc::new(SqliteStorage::open(path.to_str().unwrap()).await.unwrap());
+    let (peer, sessions) = contact(true).await;
+    let fx = fixture_on(db, Options { plaintext_cache: true, ..Default::default() }, peer, sessions).await;
+    let op = id();
+    let (_, held) = fx.compose(&op, "cached for later", true, 50_000).await;
+    assert_eq!(held["state"], "held");
+    fx.connect();
+    fx.price(2_000).await;
+    fx.sweep().await;
+    let row = fx.row(&op).await.unwrap();
+    assert!(matches!(row.state.as_str(), "paid" | "sent"), "{row:?}");
+    let first = row.message_id.clone().unwrap();
+    assert_eq!(fx.payments().await, 1);
+    // The stop: the paid commit landed, the cache write did not.
+    sqlx::query("UPDATE messages SET plaintext_enc = NULL WHERE id = ?").bind(&first).execute(fx.db.pool()).await.unwrap();
+    let sessions = fx.state.session_manager.clone();
+    drop(fx);
+    let db = Arc::new(SqliteStorage::open(path.to_str().unwrap()).await.unwrap());
+    let fx = fixture_on(db, Options { plaintext_cache: true, prior_admission: false, ..Default::default() }, peer, sessions).await;
+    fx.connect();
+    fx.sweep().await;
+    let (status, body) = fx.call("GET", &format!("/api/v1/messages/{first}/plaintext"), None).await;
+    assert_eq!(status, StatusCode::OK, "cache restored: {body}");
+    assert!(body.to_string().contains("cached for later"), "{body}");
+    // Restoring is idempotent.
+    fx.sweep().await;
+    assert_eq!(fx.call("GET", &format!("/api/v1/messages/{first}/plaintext"), None).await.0, StatusCode::OK);
+    // The recipient defers the paid message for a session handover.
+    let sender = *fx.state.identity.node_id();
+    let first_id = konsensus_core::MessageId::from_hex(&first).unwrap();
+    assert!(fx.db.reject_pending(&first_id, &fx.peer, &sender, "session_handover: session recovering", false).await.unwrap());
+    for _ in 0..3 {
+        fx.sweep().await;
+    }
+    let row = fx.row(&op).await.unwrap();
+    let second = row.message_id.clone().unwrap();
+    assert_ne!(second, first, "re-encrypted for the new session: {row:?}");
+    assert!(matches!(row.state.as_str(), "paid" | "sent"), "{row:?}");
+    let resent: Vec<_> = fx.sent().into_iter().filter(|env| env.id.to_hex() == second).collect();
+    assert!(!resent.is_empty(), "the re-encrypted envelope left");
+    assert_eq!(hex::encode(resent[0].payment_proof.payment_hash), row.payment_hash.clone().unwrap(), "same payment");
+    assert_eq!(fx.payments().await, 0, "nothing paid again after the restart");
+}
