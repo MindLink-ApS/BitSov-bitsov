@@ -14,8 +14,13 @@
 //! fills it again. A hinted keysend that fails forgets that payee's hints, so
 //! the next payment falls back to a fresh invoice instead of reusing stale
 //! hints.
+//!
+//! Every learn starts a new generation. A send remembers the generation it
+//! used, and its failure forgets only that generation, so hints refreshed
+//! while it was in flight survive. A terminal outcome that arrives before the
+//! send is registered is kept briefly and applied on registration.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use bitcoin::secp256k1::PublicKey;
@@ -29,12 +34,17 @@ pub(crate) const MAX_HINTS_PER_PAYEE: usize = 8;
 pub(crate) const MAX_HOPS_PER_HINT: usize = 3;
 /// Hinted keysends awaiting a terminal outcome.
 pub(crate) const MAX_PENDING: usize = 1024;
+/// Terminal outcomes kept for sends not yet registered (oldest dropped).
+pub(crate) const MAX_EARLY_OUTCOMES: usize = 1024;
 
 #[derive(Default)]
 struct Inner {
     hints: HashMap<PublicKey, (Vec<RouteHint>, u64)>,
-    /// Payment hash of a hinted keysend in flight → its payee.
-    pending: HashMap<[u8; 32], PublicKey>,
+    /// Payment hash of a hinted keysend in flight → its payee and the hint
+    /// generation it used.
+    pending: HashMap<[u8; 32], (PublicKey, u64)>,
+    /// Recent terminal outcomes (hash, failed) of payments not registered yet.
+    early: VecDeque<([u8; 32], bool)>,
     seq: u64,
 }
 
@@ -80,33 +90,63 @@ impl PeerRouteHints {
     }
 
     /// Hints for a keysend to `payee`; empty when none are known.
+    #[cfg(test)]
     pub(crate) fn for_payee(&self, payee: &PublicKey) -> Vec<RouteHint> {
-        self.lock()
+        self.snapshot(payee).map(|(h, _)| h).unwrap_or_default()
+    }
+
+    /// Hints for a keysend to `payee` and their generation.
+    pub(crate) fn snapshot(&self, payee: &PublicKey) -> Option<(Vec<RouteHint>, u64)> {
+        self.lock().hints.get(payee).cloned()
+    }
+
+    /// Forget `payee`'s hints if they are still the generation a send used.
+    pub(crate) fn forget(&self, payee: &PublicKey, generation: u64) {
+        Self::forget_locked(&mut self.lock(), payee, generation);
+    }
+
+    fn forget_locked(inner: &mut Inner, payee: &PublicKey, generation: u64) {
+        if inner
             .hints
             .get(payee)
-            .map(|(h, _)| h.clone())
-            .unwrap_or_default()
+            .is_some_and(|(_, g)| *g == generation)
+        {
+            inner.hints.remove(payee);
+        }
     }
 
-    pub(crate) fn forget(&self, payee: &PublicKey) {
-        self.lock().hints.remove(payee);
-    }
-
-    /// Remember a dispatched hinted keysend until it settles or fails.
-    pub(crate) fn track(&self, payment_hash: [u8; 32], payee: PublicKey) {
+    /// Remember a dispatched hinted keysend until it settles or fails. An
+    /// outcome that already arrived is applied now instead.
+    pub(crate) fn track(&self, payment_hash: [u8; 32], payee: PublicKey, generation: u64) {
         let mut inner = self.lock();
+        if let Some(i) = inner.early.iter().position(|(h, _)| *h == payment_hash) {
+            let (_, failed) = inner.early.remove(i).unwrap_or((payment_hash, false));
+            if failed {
+                Self::forget_locked(&mut inner, &payee, generation);
+            }
+            return;
+        }
         if inner.pending.len() < MAX_PENDING || inner.pending.contains_key(&payment_hash) {
-            inner.pending.insert(payment_hash, payee);
+            inner.pending.insert(payment_hash, (payee, generation));
         }
     }
 
     /// Terminal outcome of an outgoing payment. A failed hinted keysend drops
-    /// its payee's hints; a successful one keeps them.
+    /// its payee's hints of the generation it used; a successful one keeps
+    /// them. An outcome for a send not registered yet is kept for `track`.
     pub(crate) fn settled(&self, payment_hash: &[u8; 32], failed: bool) {
         let mut inner = self.lock();
-        if let Some(payee) = inner.pending.remove(payment_hash) {
-            if failed {
-                inner.hints.remove(&payee);
+        match inner.pending.remove(payment_hash) {
+            Some((payee, generation)) => {
+                if failed {
+                    Self::forget_locked(&mut inner, &payee, generation);
+                }
+            }
+            None => {
+                if inner.early.len() >= MAX_EARLY_OUTCOMES {
+                    inner.early.pop_front();
+                }
+                inner.early.push_back((*payment_hash, failed));
             }
         }
     }
@@ -114,6 +154,16 @@ impl PeerRouteHints {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.lock().hints.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.lock().pending.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn early_len(&self) -> usize {
+        self.lock().early.len()
     }
 }
 
@@ -205,8 +255,10 @@ mod tests {
         let hint = RouteHint(vec![hop(key(3), 42)]);
         store.learn(key(1), std::slice::from_ref(&hint));
         store.learn(key(2), std::slice::from_ref(&hint));
-        store.track([1; 32], key(1));
-        store.track([2; 32], key(2));
+        let (_, g1) = store.snapshot(&key(1)).unwrap();
+        let (_, g2) = store.snapshot(&key(2)).unwrap();
+        store.track([1; 32], key(1), g1);
+        store.track([2; 32], key(2), g2);
         store.settled(&[1; 32], false);
         store.settled(&[2; 32], true);
         assert_eq!(store.for_payee(&key(1)), vec![hint]);
@@ -214,5 +266,70 @@ mod tests {
         // An untracked hash changes nothing.
         store.settled(&[9; 32], true);
         assert!(!store.for_payee(&key(1)).is_empty());
+    }
+
+    #[test]
+    fn older_failure_keeps_hints_learned_while_it_was_in_flight() {
+        let store = PeerRouteHints::default();
+        let old = RouteHint(vec![hop(key(3), 42)]);
+        let new = RouteHint(vec![hop(key(3), 43)]);
+        store.learn(key(1), std::slice::from_ref(&old));
+        let (_, used) = store.snapshot(&key(1)).unwrap();
+        store.track([1; 32], key(1), used);
+        // A fresh invoice refreshes the route while the keysend is in flight.
+        store.learn(key(1), std::slice::from_ref(&new));
+        store.settled(&[1; 32], true);
+        assert_eq!(store.for_payee(&key(1)), vec![new.clone()]);
+        // Same for a refusal before dispatch that used the older generation.
+        store.forget(&key(1), used);
+        assert_eq!(store.for_payee(&key(1)), vec![new]);
+        assert_eq!(store.pending_len(), 0);
+    }
+
+    #[test]
+    fn refreshing_with_identical_hints_is_a_new_generation() {
+        let store = PeerRouteHints::default();
+        let hint = RouteHint(vec![hop(key(3), 42)]);
+        store.learn(key(1), std::slice::from_ref(&hint));
+        let (_, used) = store.snapshot(&key(1)).unwrap();
+        store.learn(key(1), std::slice::from_ref(&hint));
+        let (_, now) = store.snapshot(&key(1)).unwrap();
+        assert_ne!(used, now);
+        store.forget(&key(1), now);
+        assert!(store.for_payee(&key(1)).is_empty());
+    }
+
+    #[test]
+    fn terminal_outcome_before_registration_is_reconciled() {
+        let store = PeerRouteHints::default();
+        let hint = RouteHint(vec![hop(key(3), 42)]);
+        store.learn(key(1), std::slice::from_ref(&hint));
+        store.learn(key(2), std::slice::from_ref(&hint));
+        let (_, g1) = store.snapshot(&key(1)).unwrap();
+        let (_, g2) = store.snapshot(&key(2)).unwrap();
+        // The event consumer sees the outcome before dispatch returns.
+        store.settled(&[1; 32], true);
+        store.settled(&[2; 32], false);
+        store.track([1; 32], key(1), g1);
+        store.track([2; 32], key(2), g2);
+        assert!(store.for_payee(&key(1)).is_empty(), "early failure forgets");
+        assert_eq!(store.for_payee(&key(2)), vec![hint], "early success keeps");
+        assert_eq!(store.pending_len(), 0, "nothing left waiting");
+        // The early outcome is consumed once.
+        store.learn(key(1), &[RouteHint(vec![hop(key(3), 44)])]);
+        let (_, g) = store.snapshot(&key(1)).unwrap();
+        store.track([1; 32], key(1), g);
+        assert_eq!(store.pending_len(), 1);
+    }
+
+    #[test]
+    fn early_outcomes_are_bounded() {
+        let store = PeerRouteHints::default();
+        for i in 0..(MAX_EARLY_OUTCOMES as u32 + 10) {
+            let mut h = [0u8; 32];
+            h[..4].copy_from_slice(&i.to_be_bytes());
+            store.settled(&h, true);
+        }
+        assert_eq!(store.early_len(), MAX_EARLY_OUTCOMES);
     }
 }

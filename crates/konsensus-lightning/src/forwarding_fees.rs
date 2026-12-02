@@ -73,6 +73,18 @@ pub(crate) fn apply(
     Ok(())
 }
 
+/// Run the hub tariff step and the private-channel fee step independently:
+/// an error in one never skips the other. The first error is returned so the
+/// caller's retry still runs.
+pub(crate) fn reconcile(
+    hub: impl FnOnce() -> Result<(), ldk_node::NodeError>,
+    private: impl FnOnce() -> Result<(), ldk_node::NodeError>,
+) -> Result<(), ldk_node::NodeError> {
+    let hub = hub();
+    let private = private();
+    hub.and(private)
+}
+
 /// Fee a forwarding node on this tariff charges for `amount_msat`.
 pub fn default_fee_msat(amount_msat: u64) -> u64 {
     u64::from(DEFAULT_FORWARDING_FEE_BASE_MSAT)
@@ -158,5 +170,30 @@ mod tests {
             ..hub
         };
         assert!(default_tariff(inbound, true, ChannelConfig::default()).is_some());
+    }
+
+    #[test]
+    fn private_fee_applies_even_when_the_hub_tariff_step_fails() {
+        let mut private_ran = false;
+        let result = reconcile(
+            || Err(ldk_node::NodeError::ChannelConfigUpdateFailed),
+            || {
+                private_ran = true;
+                Ok(())
+            },
+        );
+        assert!(private_ran);
+        assert!(result.is_err(), "the hub error still schedules a retry");
+        let mut hub_ran = false;
+        let result = reconcile(
+            || {
+                hub_ran = true;
+                Ok(())
+            },
+            || Err(ldk_node::NodeError::ChannelConfigUpdateFailed),
+        );
+        assert!(hub_ran);
+        assert!(result.is_err());
+        assert!(reconcile(|| Ok(()), || Ok(())).is_ok());
     }
 }

@@ -1336,8 +1336,10 @@ impl LdkProvider {
                     next_metrics = Instant::now() + Duration::from_secs(1);
                 }
                 tariff_retry.apply_if_due(Instant::now(), || {
-                    lsps2_service.apply_tariffs(&drain_node)?;
-                    crate::forwarding_fees::apply(&drain_node, lsps2_service.enabled)
+                    crate::forwarding_fees::reconcile(
+                        || lsps2_service.apply_tariffs(&drain_node),
+                        || crate::forwarding_fees::apply(&drain_node, lsps2_service.enabled),
+                    )
                 });
                 let mut drained_any = false;
                 while let Some(event) = drain_node.next_event() {
@@ -1348,8 +1350,10 @@ impl LdkProvider {
                     // Also service retries under a continuously busy event queue.
                     // Failures never hold ChannelReady or unrelated payment events.
                     tariff_retry.apply_if_due(Instant::now(), || {
-                        lsps2_service.apply_tariffs(&drain_node)?;
-                        crate::forwarding_fees::apply(&drain_node, lsps2_service.enabled)
+                        crate::forwarding_fees::reconcile(
+                            || lsps2_service.apply_tariffs(&drain_node),
+                            || crate::forwarding_fees::apply(&drain_node, lsps2_service.enabled),
+                        )
                     });
                     if tx.blocking_send(event).is_err() {
                         // Consumer dropped (shutdown or panic) — exit cleanly.
@@ -3581,13 +3585,15 @@ fn dispatch_keysend_with_fee_limit<E>(
         Vec<ldk_node::lightning::routing::router::RouteHint>,
     ) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E>,
 ) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E> {
-    let route_hints = hints.for_payee(&dest);
+    let (route_hints, generation) = hints.snapshot(&dest).unwrap_or_default();
     let hinted = !route_hints.is_empty();
     let result = send(amount, dest, Some(routing_fee_parameters(max_fee_msat)), route_hints);
     if hinted {
+        // A terminal event consumed before this point is reconciled by
+        // `track`; failures forget only the generation this send used.
         match &result {
-            Ok(id) => hints.track(id.0, dest),
-            Err(_) => hints.forget(&dest),
+            Ok(id) => hints.track(id.0, dest, generation),
+            Err(_) => hints.forget(&dest, generation),
         }
     }
     result
