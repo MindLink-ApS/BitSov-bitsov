@@ -890,15 +890,10 @@ async fn compose_locked(
             return Err(mismatch(&op));
         }
         // A held message is never paid or re-sealed from a POST. One that an
-        // earlier attempt left `prepared` or `released` with its message
-        // provably unpaid goes back on hold first.
+        // earlier attempt left `prepared` or `released` goes back on hold if
+        // its message is proven unpaid, or to payment recovery if not.
         if matches!(op.state.as_str(), "prepared" | "released") {
-            let mut data = recovery(&op)?;
-            if held::origin(&op, &data) && held::message_unpaid(&op, &data) {
-                held::rehold(&mut op, &mut data);
-                encode(&mut op, &data)?;
-                save(&state, &mut op).await?;
-            }
+            held::rehold_if_unpaid(&state, &mut op).await?;
         }
         if op.state == "held" {
             return Ok(Json(response(&state.lightning_backend, &op, false)?));
@@ -1919,13 +1914,12 @@ async fn release_failed_prepared(state: &AppState) -> Result<(), ApiError> {
             if op.state != "prepared" || op.last_error.is_none() {
                 return Ok(());
             }
-            let mut data = recovery(&op)?;
-            if held::origin(&op, &data) && held::message_unpaid(&op, &data) {
-                // A held message left `prepared` by an earlier build: back on hold.
-                held::rehold(&mut op, &mut data);
-                encode(&mut op, &data)?;
-                return save(state, &mut op).await;
+            // A held message left `prepared` by an earlier build: back on hold
+            // when proven unpaid, else to payment recovery.
+            if held::rehold_if_unpaid(state, &mut op).await? {
+                return Ok(());
             }
+            let data = recovery(&op)?;
             if !proven_unpaid(state, &op, &data).await {
                 return Ok(());
             }

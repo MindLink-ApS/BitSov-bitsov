@@ -244,14 +244,17 @@ pub(super) fn origin(op: &OutboxOperation, data: &Recovery) -> bool {
     data.held.is_some() && op.held_until.is_some() && data.draft.is_some()
 }
 
-/// The message payment is provably not made: never dispatched, or dispatched
-/// and definitively failed at the wallet (the same hash and amount). A settled
-/// re-admission does not count; it stays recorded on the row.
+/// The message payment is provably not made, from the row alone: never
+/// dispatched and no payment hash recorded, or dispatched and definitively
+/// failed at the wallet (the same hash and amount). A recorded payment hash
+/// is payment evidence even without the dispatched flag; only the wallet can
+/// clear it ([`rehold_if_unpaid`]). A settled re-admission does not count; it
+/// stays recorded on the row.
 pub(super) fn message_unpaid(op: &OutboxOperation, data: &Recovery) -> bool {
     op.settled_msat == 0
         && !data.admission_pending
         && !data.envelope_ready
-        && (!data.dispatched
+        && ((!data.dispatched && op.payment_hash.is_none())
             || data.settlement.as_ref().is_some_and(|p| {
                 p.direction == PaymentDirection::Outgoing
                     && matches!(p.status, PaymentStatus::Failed | PaymentStatus::Expired)
@@ -271,6 +274,57 @@ pub(super) fn rehold(op: &mut OutboxOperation, data: &mut Recovery) {
     data.execution_id = None;
     op.payment_hash = None;
     op.state = "held".into();
+}
+
+/// A held-origin row an earlier attempt left `prepared` or `released`: put it
+/// back on hold only when its message is proven unpaid. The row alone proves
+/// it when it carries no payment evidence ([`message_unpaid`]). A recorded
+/// payment hash is evidence, so the wallet is asked, as payment recovery asks
+/// it: a matching failed or expired payment, or (with no dispatch recorded)
+/// no such payment at all, is proof, and the row goes back on hold. A payment
+/// the wallet holds settled or in flight is marked dispatched and left to
+/// payment recovery, which completes it with the sealed message; any other
+/// answer also leaves it to recovery. It is never paid again. Returns whether
+/// the row changed (and was saved).
+pub(super) async fn rehold_if_unpaid(state: &AppState, op: &mut OutboxOperation) -> Result<bool, ApiError> {
+    let mut data = recovery(op)?;
+    if !origin(op, &data) {
+        return Ok(false);
+    }
+    if !message_unpaid(op, &data) {
+        let Some(hash) = op.payment_hash.clone() else { return Ok(false) };
+        let unpaid = if op.settled_msat != 0 || data.admission_pending || data.envelope_ready {
+            false
+        } else {
+            match state.lightning.get_payment_status(&hash).await {
+                Ok(details) if details.payment_hash == hash
+                    && details.amount_msat == data.expected_msat
+                    && details.direction == PaymentDirection::Outgoing =>
+                {
+                    match details.status {
+                        PaymentStatus::Failed | PaymentStatus::Expired => true,
+                        PaymentStatus::Settled | PaymentStatus::Pending | PaymentStatus::InFlight => {
+                            // The wallet holds this payment: recovery owns it.
+                            data.dispatched = true;
+                            false
+                        }
+                    }
+                }
+                Err(LightningError::PaymentNotFound(_)) => !data.dispatched,
+                _ => false,
+            }
+        };
+        if !unpaid {
+            op.state = "payment_unknown".into();
+            encode(op, &data)?;
+            save(state, op).await?;
+            return Ok(true);
+        }
+    }
+    rehold(op, &mut data);
+    encode(op, &data)?;
+    save(state, op).await?;
+    Ok(true)
 }
 
 /// A refusal on the consented caps, made before anything was dispatched.

@@ -1437,3 +1437,66 @@ async fn restart_before_the_plaintext_cache_write_restores_it_for_a_handover() {
     assert_eq!(fx.payments().await, 0, "nothing paid again after the restart");
 }
 
+#[tokio::test]
+async fn a_recorded_payment_hash_without_the_dispatched_flag_is_never_paid_twice() {
+    // A held message's payment went out and its hash was recorded, but the
+    // row was left `prepared` without the dispatched flag (a stop, or a row
+    // from an older build). The hash is payment evidence: the wallet is asked
+    // before anything goes back on hold. While the payment is in flight the
+    // row is kept for payment recovery; once it settles the sealed message is
+    // sent with that same payment. It is never paid a second time.
+    let hold = Arc::new(AtomicBool::new(true));
+    let routed = channel(&format!("03{}", "cd".repeat(32)), true, 1_000_000);
+    let fx = fixture(Options {
+        hold_settlement: Some(hold.clone()), channels: Some(vec![routed]), ..Default::default()
+    }).await;
+    let op = id();
+    let (_, held) = fx.compose(&op, "paid once", true, 50_000).await;
+    assert_eq!(held["state"], "held", "{held}");
+    fx.connect();
+    fx.price(2_000).await;
+    let before = fx.wallet.get_balance_msat().await.unwrap();
+    fx.wallet.defer_next_keysend_settlement(0).await;
+    let state = fx.state.clone();
+    let sweep = tokio::spawn(async move { konsensus_api::handlers::messages::reconcile_operations(&state).await });
+    let started = std::time::Instant::now();
+    while fx.row(&op).await.unwrap().payment_hash.is_none() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "payment never dispatched");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    sweep.abort();
+    let _ = sweep.await;
+    assert_eq!(fx.payments().await, 1);
+    let paid = before - fx.wallet.get_balance_msat().await.unwrap();
+    assert!(paid >= 2_000, "the first payment left the wallet: {paid}");
+    // The row as an older build could leave it: `prepared`, the hash kept, no
+    // dispatched flag.
+    sqlx::query("UPDATE outbox_operations SET state = 'prepared', last_error = 'stopped', version = version + 1, \
+                 recovery = CAST(json_set(CAST(recovery AS TEXT), '$.dispatched', json('false')) AS BLOB) WHERE operation_id = ?")
+        .bind(&op).execute(fx.db.pool()).await.unwrap();
+    let hash = fx.row(&op).await.unwrap().payment_hash.unwrap();
+    // In flight: a retry and the sweep keep it for recovery, unpaid again.
+    let (status, retry) = fx.compose(&op, "paid once", true, 50_000).await;
+    assert_ne!(retry["state"], "held", "never back on hold with a payment in flight: {status} {retry}");
+    for _ in 0..2 {
+        fx.sweep().await;
+    }
+    let row = fx.row(&op).await.unwrap();
+    assert_eq!(row.state, "payment_unknown", "{row:?}");
+    assert_eq!(row.payment_hash.as_deref(), Some(hash.as_str()), "the evidence is kept");
+    assert_eq!(fx.payments().await, 1, "in flight: never paid again");
+    // Settled: recovery sends the sealed message with that payment.
+    hold.store(false, Ordering::SeqCst);
+    for _ in 0..3 {
+        fx.sweep().await;
+    }
+    let row = fx.row(&op).await.unwrap();
+    assert!(matches!(row.state.as_str(), "paid" | "sent"), "{row:?}");
+    assert_eq!(row.message_id.as_deref(), held["message_id"].as_str(), "same sealed message");
+    assert_eq!(row.payment_hash.as_deref(), Some(hash.as_str()), "the same payment");
+    assert_eq!(fx.payments().await, 1, "exactly one payment");
+    assert_eq!(before - fx.wallet.get_balance_msat().await.unwrap(), paid, "the wallet paid once");
+    let sent = fx.sent();
+    assert!(!sent.is_empty() && sent.iter().all(|env| hex::encode(env.payment_proof.payment_hash) == hash),
+        "only the one payment's proof leaves");
+}
