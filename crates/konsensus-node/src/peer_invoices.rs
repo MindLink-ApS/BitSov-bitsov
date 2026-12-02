@@ -78,9 +78,10 @@ pub(crate) struct PeerInvoiceBook {
     reconciled: bool,
     rates: HashMap<NodeId, (Instant, usize)>,
     rows: Vec<Row>,
-    /// Hashes [`make_room_for_peer`] deleted from the wallet since the last
+    /// Hashes [`make_room_for_peer`] released from the live book (deleted
+    /// from the wallet, or found settled, failed or expired) since the last
     /// reconciliation was applied. That worker may have read the wallet before
-    /// the delete; its result must not bring them back. Cleared on apply: at
+    /// the release; its result must not bring them back. Cleared on apply: at
     /// most one reconciliation runs at a time, and the next one reads the
     /// wallet after these deletes.
     replaced: HashSet<String>,
@@ -290,6 +291,9 @@ pub(crate) async fn make_room_for_peer(
     while let Some((hash, is_closed)) = statuses.next().await {
         if is_closed {
             book.rows.retain(|row| row.hash != hash);
+            // A worker that read the wallet before this release may still
+            // list it (a paid invoice keeps its expiry entry until swept).
+            book.replaced.insert(hash);
             freed = true;
         }
     }
@@ -957,6 +961,7 @@ mod tests {
     struct RacingWallet {
         inventory: std::sync::Mutex<Vec<(String, u64)>>,
         pending: std::sync::Mutex<HashSet<String>>,
+        settled: std::sync::Mutex<HashSet<String>>,
     }
 
     #[async_trait::async_trait]
@@ -983,9 +988,11 @@ mod tests {
             konsensus_core::traits::lightning::LightningError,
         > {
             use konsensus_core::traits::lightning::{LightningError, PaymentDetails, PaymentDirection};
-            if !self.pending.lock().unwrap().contains(hash) {
+            let settled = self.settled.lock().unwrap().contains(hash);
+            if !settled && !self.pending.lock().unwrap().contains(hash) {
                 return Err(LightningError::PaymentNotFound(hash.into()));
             }
+            let status = if settled { PaymentStatus::Settled } else { PaymentStatus::Pending };
             Ok(PaymentDetails {
                 payment_hash: hash.into(),
                 preimage: None,
@@ -994,7 +1001,7 @@ mod tests {
                 memo: None,
                 fee_msat: None,
                 direction: PaymentDirection::Incoming,
-                status: PaymentStatus::Pending,
+                status,
             })
         }
         async fn create_invoice(
@@ -1030,6 +1037,7 @@ mod tests {
         let wallet = Arc::new(RacingWallet {
             inventory: std::sync::Mutex::new(Vec::new()),
             pending: std::sync::Mutex::new(HashSet::new()),
+            settled: std::sync::Mutex::new(HashSet::new()),
         });
         let lightning: Arc<dyn LightningProvider> = wallet.clone();
         let payer = peer(11);
@@ -1067,6 +1075,7 @@ mod tests {
         let wallet = RacingWallet {
             inventory: std::sync::Mutex::new(Vec::new()),
             pending: std::sync::Mutex::new(HashSet::new()),
+            settled: std::sync::Mutex::new(HashSet::new()),
         };
         let unix = 200_000u64;
         let mut book = ready();
@@ -1097,5 +1106,39 @@ mod tests {
         book.rows.retain(|row| row.hash != "r3");
         assert_eq!(book.try_issue_reserved(&payer, unix), Ok(()));
         assert_eq!(book.try_issue(&payer, now, unix), Err(InvoiceLimit::Rate));
+    }
+
+    #[tokio::test]
+    async fn a_stale_reconciliation_never_brings_back_a_released_paid_invoice() {
+        let wallet = Arc::new(RacingWallet {
+            inventory: std::sync::Mutex::new(Vec::new()),
+            pending: std::sync::Mutex::new(HashSet::new()),
+            settled: std::sync::Mutex::new(HashSet::new()),
+        });
+        let lightning: Arc<dyn LightningProvider> = wallet.clone();
+        let payer = peer(14);
+        let unix = 400_000u64;
+        let mut book = ready();
+        let hashes: Vec<String> = (0..PEER_OUTSTANDING_CAP).map(|n| format!("{:064x}", 0xa0 + n)).collect();
+        for hash in &hashes {
+            wallet.pending.lock().unwrap().insert(hash.clone());
+            book.commit_message(payer, hash.clone(), unix - 5, unix + 115);
+        }
+        // The wallet keeps listing a paid invoice's expiry until it is swept.
+        *wallet.inventory.lock().unwrap() =
+            hashes.iter().map(|hash| (hash.clone(), unix + 115)).collect();
+        // The worker reads every invoice while all are still pending ...
+        let result = reconcile(book.clone(), lightning.clone(), unix).await;
+        // ... then the payer pays the first one, and the live book releases it.
+        wallet.pending.lock().unwrap().remove(&hashes[0]);
+        wallet.settled.lock().unwrap().insert(hashes[0].clone());
+        assert!(make_room_for_peer(&mut book, lightning.as_ref(), &payer, Instant::now(), unix).await);
+        assert_eq!(book.outstanding(None, unix), PEER_OUTSTANDING_CAP - 1);
+        book.apply_reconciliation(result);
+        assert!(
+            !book.rows.iter().any(|row| row.hash == hashes[0]),
+            "a released paid invoice was re-imported"
+        );
+        assert_eq!(book.outstanding(None, unix), PEER_OUTSTANDING_CAP - 1);
     }
 }
