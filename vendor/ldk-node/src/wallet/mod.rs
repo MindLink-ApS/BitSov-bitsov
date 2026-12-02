@@ -734,9 +734,13 @@ impl Wallet {
 				return Err(AbandonFailure::Refused);
 			},
 		}
-		let now = local_spends::now().saturating_add(1);
+		// BDK keeps a transaction evicted only while the eviction is not older
+		// than its last-seen time. A reservation renewed after an earlier
+		// release can be seen ahead of the clock, so evict after that too.
+		let last_seen = wallet.tx_graph().get_tx_node(txid).and_then(|node| node.last_seen);
+		let evicted_at = local_spends::now().max(last_seen.unwrap_or(0)).saturating_add(1);
 		wallet.cancel_tx(tx);
-		wallet.apply_evicted_txs([(txid, now)]);
+		wallet.apply_evicted_txs([(txid, evicted_at)]);
 		if wallet.persist(&mut self.persister.lock().unwrap()).is_err() {
 			// Eviction did not stick. Keep the reservation and let retries resume.
 			self.broadcaster.resume_local_spend(txid);

@@ -1890,6 +1890,77 @@ async fn identical_spend_reserved_after_release_is_broadcast() {
 	}
 }
 
+#[track_caller]
+fn assert_spend_released(node: &crate::Node, tx: &Transaction) {
+	let txid = tx.compute_txid();
+	assert!(node.local_spend_reservations().iter().all(|row| row.txid != txid));
+	let wallet = node.wallet.inner.lock().unwrap();
+	assert!(
+		wallet.transactions().all(|t| t.tx_node.txid != txid),
+		"a released spend must leave the wallet's view"
+	);
+	let unspent: Vec<OutPoint> = wallet.list_unspent().map(|u| u.outpoint).collect();
+	for input in &tx.input {
+		assert!(
+			unspent.contains(&input.previous_output),
+			"the inputs of a released spend must be spendable again"
+		);
+	}
+}
+
+/// A spend is released, reserved again and released again, all within one
+/// second. The second release must evict the transaction even though the
+/// new reservation was seen after the first eviction.
+#[test]
+fn second_release_within_a_second_frees_the_inputs() {
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund(&node.wallet);
+	let txid = send(&node.wallet);
+	let tx = node.wallet.local_spends.lock().unwrap().transaction(txid).unwrap();
+	node.release_local_spend(txid).unwrap();
+	assert_spend_released(&node, &tx);
+	{
+		let mut wallet = node.wallet.inner.lock().unwrap();
+		node.wallet
+			.record_outgoing_transaction(&mut wallet, &tx, local_spends::SpendKind::Onchain)
+			.unwrap();
+	}
+	assert!(node.wallet.inner.lock().unwrap().transactions().any(|t| t.tx_node.txid == txid));
+	node.release_local_spend(txid).unwrap();
+	assert_spend_released(&node, &tx);
+	assert!(node.tx_broadcaster.local_spend_cancelled(txid));
+}
+
+/// A spend is released and reserved again within one second, and the new
+/// reservation's ready write fails after the BDK write succeeded. The
+/// rollback must evict the transaction again, and the permit stays
+/// cancelled.
+#[test]
+fn rollback_of_a_re_reservation_within_a_second_frees_the_inputs() {
+	let dir = tempfile::tempdir().unwrap();
+	let store = Arc::new(LocalSpendFaultStore::new());
+	let node = fault_node(dir.path(), &store);
+	fund(&node.wallet);
+	let txid = send(&node.wallet);
+	let tx = node.wallet.local_spends.lock().unwrap().transaction(txid).unwrap();
+	node.release_local_spend(txid).unwrap();
+	assert_spend_released(&node, &tx);
+	// The reservation row write passes; the broadcast-ready write fails.
+	let (entered, proceed) = store.pause_local_spend_write_after(1);
+	proceed.send(()).unwrap();
+	let result = {
+		let mut wallet = node.wallet.inner.lock().unwrap();
+		node.wallet.record_outgoing_transaction(&mut wallet, &tx, local_spends::SpendKind::Onchain)
+	};
+	entered.try_recv().expect("the ready write must be reached");
+	assert!(result.is_err(), "the failed ready write fails the re-reservation");
+	assert_spend_released(&node, &tx);
+	assert!(node.tx_broadcaster.local_spend_cancelled(txid), "the permit stays cancelled");
+	use crate::tx_broadcaster::SpendSubmission;
+	assert!(!node.tx_broadcaster.submission_allowed(txid));
+}
+
 /// A spend that is final on chain cannot be released any more. Its permit is
 /// dropped instead of being kept for the life of the process.
 #[test]
