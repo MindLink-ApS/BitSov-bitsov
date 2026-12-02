@@ -389,7 +389,13 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
     if !lightning_path_ready(state, price).await {
         return Ok(());
     }
-    let direct = super::super::caps::direct_channel(state, &peer, &[price]).await;
+    // A direct channel pins a zero routing fee only if it also carries any
+    // admission this connection already quoted, as compose decides it
+    // (`direct_admission_fits`); a held file is checked at its own price. If
+    // it does not, the message is routed within the consented caps instead of
+    // being refused on the direct channel at every sweep until the deadline.
+    let direct = super::super::caps::direct_channel(state, &peer, &[price]).await
+        && super::super::compose::held_admission_fits_direct(state, &peer, kind, price).await;
     let fee_cap = if direct { Some(0) } else { terms.max_routing_fee_msat };
     if terms.max_recipient_msat.is_some_and(|cap| price > cap) {
         return finish_unpaid(state, &mut op, "abandoned",

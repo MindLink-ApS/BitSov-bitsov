@@ -810,6 +810,7 @@ async fn readmit_then_pay(
             reprice_message: kind == Some(konsensus_core::kind::KIND_CHAT),
             message_ceiling_msat: readmission.message_ceiling_msat,
             message_all_in_msat: (kind != Some(konsensus_core::kind::KIND_CHAT)).then_some(message_all_in),
+            message_principal_msat: (kind != Some(konsensus_core::kind::KIND_CHAT)).then_some(amount_msat),
         };
         charge.readmission_blocks_message = true;
         // Remaining call-wide cap (not the original total) — finding 4.
@@ -1585,6 +1586,9 @@ struct Readmit<'a> {
     /// The send's own all-in amount when the quote's chat price does not
     /// price it (a non-chat send): the cap check uses this instead.
     message_all_in_msat: Option<u64>,
+    /// The send's own principal in that case: it, not the quote's chat
+    /// price, is what a direct channel must carry after the admission.
+    message_principal_msat: Option<u64>,
 }
 
 /// Record of one admission attempt to one peer.
@@ -2803,10 +2807,26 @@ async fn direct_admission_fits(state: &AppState, peer: &NodeId, first_contact: b
     if !first_contact && kind != konsensus_core::kind::KIND_CHAT {
         return true;
     }
+    cached_admission_fits_direct(state, peer, None).await
+}
+
+/// A held message re-quoted on reconnect: whether a direct channel carries
+/// the admission this connection already quoted plus the message, as
+/// [`direct_admission_fits`] decides for compose. A chat message is priced by
+/// the quote; any other kind pays its own `price_msat`, never the quote's
+/// chat price.
+pub(crate) async fn held_admission_fits_direct(state: &AppState, peer: &NodeId, kind: u16, price_msat: u64) -> bool {
+    cached_admission_fits_direct(state, peer, (kind != konsensus_core::kind::KIND_CHAT).then_some(price_msat)).await
+}
+
+/// The admission quote held for this connection, if any, and `message` (or,
+/// when `None`, the quote's chat price) paid after it, fit a direct channel.
+/// No quote held: true; the send then checks the quote it obtains.
+async fn cached_admission_fits_direct(state: &AppState, peer: &NodeId, message: Option<u64>) -> bool {
     let generation = state.transport.connected_since(peer).await;
     let Some((request_id, response)) = peek_cached_quote(peer, generation) else { return true };
     match validate_admission_invoice(state, peer, &request_id, &response).await {
-        Ok(quote) => super::caps::direct_channel(state, peer, &[quote.admission_msat, quote.message_price]).await,
+        Ok(quote) => super::caps::direct_channel(state, peer, &[quote.admission_msat, message.unwrap_or(quote.message_price)]).await,
         // Not payable as held: the send asks for a fresh quote, checked then.
         Err(_) => true,
     }
@@ -3258,7 +3278,8 @@ async fn first_contact_admission_at(
     // channel carries this admission and the message after it. Refuse before
     // anything is reserved or paid, and keep this quote: a send that finds it
     // held classifies by it (`direct_admission_fits`) and is routed within its cap.
-    if debit.is_direct() && !super::caps::direct_channel(state, peer_id, &[admission_msat, message_price]).await {
+    let paid_message_msat = readmit.as_ref().and_then(|r| r.message_principal_msat).unwrap_or(message_price);
+    if debit.is_direct() && !super::caps::direct_channel(state, peer_id, &[admission_msat, paid_message_msat]).await {
         state.transport.reconnect_for(peer_id,
             Duration::from_secs(expires_at_unix.saturating_sub(now_unix()))).await;
         cache_quote(*peer_id, request_id, response, expires_at_unix, quote_generation);

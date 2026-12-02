@@ -691,7 +691,7 @@ mod readmission_ceiling {
     use konsensus_core::{traits::transport::{MessageTransport, TransportError}, UkmEnvelope};
     use konsensus_lightning::shared_mock::SharedMockProvider;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     struct Transport {
         peer: NodeId,
@@ -700,7 +700,8 @@ mod readmission_ceiling {
         online: AtomicBool,
         admitted: AtomicBool,
         messages: AtomicUsize,
-        signed_message_msat: u64,
+        /// The message price the contact signs into its admission quote.
+        signed_message_msat: AtomicU64,
         /// Admission proofs received.
         proofs: AtomicUsize,
         /// Refuse the next message invoice after admission, once.
@@ -756,7 +757,7 @@ mod readmission_ceiling {
                 Err(InvoiceResponseError { recipient: *peer, reason: "message invoice unavailable".into() })
             } else {
                 let description = if admission {
-                    format!("konsensus:{request_id}:message={}", self.signed_message_msat)
+                    format!("konsensus:{request_id}:message={}", self.signed_message_msat.load(Ordering::SeqCst))
                 } else { "message".into() };
                 let invoice = self.payee.create_invoice(amount_msat, &description, 55).await.unwrap();
                 Ok(InvoiceResponseData { recipient: *peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
@@ -784,20 +785,31 @@ mod readmission_ceiling {
     /// `backend` labels the wallet (`ldk` reports actual fees; others never
     /// do), and `fee_msat` is the routing fee the wallet reports per payment.
     async fn setup_with(signed_message_msat: u64, refuse_after_admission: bool, backend: &str, fee_msat: Option<u64>) -> Setup {
+        setup_full(signed_message_msat, refuse_after_admission, backend, fee_msat, None).await
+    }
+
+    /// As [`setup_with`]; with `direct_outbound_msat`, the wallet lists one
+    /// active direct channel to the contact with that outbound capacity.
+    async fn setup_full(
+        signed_message_msat: u64, refuse_after_admission: bool, backend: &str, fee_msat: Option<u64>,
+        direct_outbound_msat: Option<u64>,
+    ) -> Setup {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(SqliteStorage::open(dir.path().join("readmit.db").to_str().unwrap()).await.unwrap());
         let ledger = dir.path().join("payments.sqlite");
         let payer = Arc::new(SharedMockProvider::new(&ledger, "payer", 100_000).unwrap());
         let payee = Arc::new(SharedMockProvider::new(&ledger, "payee", 0).unwrap());
         let (peer, sessions) = contact(true).await;
-        let mut state = common::test_state_with_lightning(Arc::new(Wrapped {
-            inner: payer.clone(), fee_msat, channels: None, hold_settlement: None,
-        }));
         let payee_key = payee.get_node_pubkey().await.unwrap();
+        let channels = direct_outbound_msat.map(|outbound| vec![channel(&payee_key, true, outbound)]);
+        let mut state = common::test_state_with_lightning(Arc::new(Wrapped {
+            inner: payer.clone(), fee_msat, channels, hold_settlement: None,
+        }));
         state.peer_ln_pubkeys.lock().await.insert(peer, konsensus_api::state::PeerLightningKey::Verified(payee_key));
         let transport = Arc::new(Transport {
             peer, payee, pending: state.invoice_requests.clone(), online: AtomicBool::new(false),
-            admitted: AtomicBool::new(false), messages: AtomicUsize::new(0), signed_message_msat,
+            admitted: AtomicBool::new(false), messages: AtomicUsize::new(0),
+            signed_message_msat: AtomicU64::new(signed_message_msat),
             proofs: AtomicUsize::new(0), refuse_after_admission: AtomicBool::new(refuse_after_admission),
             since: std::sync::Mutex::new(std::time::Instant::now()),
             message_amounts: std::sync::Mutex::new(Vec::new()),
@@ -1079,6 +1091,57 @@ mod readmission_ceiling {
             let spent = before - fx.payer.get_balance_msat().await.unwrap();
             assert_eq!(spent, u64::try_from(row.readmission_msat).unwrap() + amounts[0], "admission + the message, both paid");
         }
+    }
+
+    #[tokio::test]
+    async fn held_chat_whose_readmission_overflows_the_direct_channel_is_routed_and_paid_once() {
+        // The direct channel carries the 1,000 msat message alone, not the
+        // 1,000 msat admission the contact asks again plus the message. The
+        // held sweep classifies by that quote, as compose does, and pays both
+        // over a routed path within the consented caps, once; it never keeps
+        // refusing on the direct channel until the deadline.
+        let fx = setup_full(1_000, false, "mock", None, Some(1_500)).await;
+        let op = id();
+        let held = hold(&fx, &op, "routed after the quote", None).await;
+        assert_eq!(held["state"], "held", "{held}");
+        let before = fx.payer.get_balance_msat().await.unwrap();
+        fx.transport.online.store(true, Ordering::SeqCst);
+        fx.state.peer_prices.update_kind_price(fx.peer, 0, 1_000, 850_000).await;
+        for _ in 0..3 {
+            konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        }
+        let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
+        assert!(matches!(row.state.as_str(), "paid" | "sent"), "{row:?}");
+        assert_eq!(row.message_id.as_deref(), held["message_id"].as_str(), "same sealed message");
+        assert_eq!(row.readmission_msat, 1_000);
+        assert_eq!(fx.transport.proofs.load(Ordering::SeqCst), 1, "one admission");
+        assert_eq!(fx.transport.message_amounts.lock().unwrap().clone(), vec![1_000], "delivered once, paid");
+        assert_eq!(fx.payer.get_balance_msat().await.unwrap(), before - 2_000, "admission once, message once");
+    }
+
+    #[tokio::test]
+    async fn held_file_readmission_is_checked_against_the_direct_channel_with_the_file_price() {
+        // The contact's admission quote prices chat at 2,000 msat, but the
+        // held file reference costs 1,000. Admission (1,000) plus the file fit
+        // the 2,500 msat direct channel; the chat quote is not what is paid
+        // and must not decide it. Delivered once, admission and file paid once.
+        let fx = setup_full(2_000, false, "mock", None, Some(2_500)).await;
+        let op = id();
+        let held = hold_file(&fx, &op, 50_000).await;
+        assert_eq!(held["state"], "held", "{held}");
+        let before = fx.payer.get_balance_msat().await.unwrap();
+        fx.transport.online.store(true, Ordering::SeqCst);
+        fx.state.peer_prices.update_kind_price(fx.peer, konsensus_core::kind::KIND_FILE_REF, 1_000, 850_000).await;
+        for _ in 0..3 {
+            konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        }
+        let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
+        assert!(matches!(row.state.as_str(), "paid" | "sent"), "{row:?}");
+        assert_eq!(row.message_id.as_deref(), held["message_id"].as_str(), "same sealed file reference");
+        assert_eq!(row.readmission_msat, 1_000);
+        assert_eq!(fx.transport.proofs.load(Ordering::SeqCst), 1, "one admission");
+        assert_eq!(fx.transport.message_amounts.lock().unwrap().clone(), vec![1_000], "delivered once, paid");
+        assert_eq!(fx.payer.get_balance_msat().await.unwrap(), before - 2_000, "admission once, file once");
     }
 
     #[tokio::test]
@@ -1369,3 +1432,4 @@ async fn restart_before_the_plaintext_cache_write_restores_it_for_a_handover() {
     assert_eq!(hex::encode(resent[0].payment_proof.payment_hash), row.payment_hash.clone().unwrap(), "same payment");
     assert_eq!(fx.payments().await, 0, "nothing paid again after the restart");
 }
+
