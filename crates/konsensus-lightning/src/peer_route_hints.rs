@@ -45,6 +45,9 @@ struct Inner {
     pending: HashMap<[u8; 32], (PublicKey, u64)>,
     /// Recent terminal outcomes (hash, failed) of payments not registered yet.
     early: VecDeque<([u8; 32], bool)>,
+    /// Hashes whose terminal outcome was already applied (oldest dropped). A
+    /// repeated terminal event for one of them is ignored.
+    done: VecDeque<[u8; 32]>,
     seq: u64,
 }
 
@@ -119,11 +122,18 @@ impl PeerRouteHints {
     /// outcome that already arrived is applied now instead.
     pub(crate) fn track(&self, payment_hash: [u8; 32], payee: PublicKey, generation: u64) {
         let mut inner = self.lock();
-        if let Some(i) = inner.early.iter().position(|(h, _)| *h == payment_hash) {
-            let (_, failed) = inner.early.remove(i).unwrap_or((payment_hash, false));
+        let early = inner
+            .early
+            .iter()
+            .position(|(h, _)| *h == payment_hash)
+            .and_then(|i| inner.early.remove(i));
+        // Only an outcome actually taken from the queue is applied. If none
+        // is found the send is tracked and waits for its event as usual.
+        if let Some((_, failed)) = early {
             if failed {
                 Self::forget_locked(&mut inner, &payee, generation);
             }
+            Self::mark_done(&mut inner, payment_hash);
             return;
         }
         if inner.pending.len() < MAX_PENDING || inner.pending.contains_key(&payment_hash) {
@@ -141,14 +151,29 @@ impl PeerRouteHints {
                 if failed {
                     Self::forget_locked(&mut inner, &payee, generation);
                 }
+                Self::mark_done(&mut inner, *payment_hash);
             }
             None => {
+                // A repeat of an outcome already applied or already queued is
+                // not a new outcome.
+                if inner.done.contains(payment_hash)
+                    || inner.early.iter().any(|(h, _)| h == payment_hash)
+                {
+                    return;
+                }
                 if inner.early.len() >= MAX_EARLY_OUTCOMES {
                     inner.early.pop_front();
                 }
                 inner.early.push_back((*payment_hash, failed));
             }
         }
+    }
+
+    fn mark_done(inner: &mut Inner, payment_hash: [u8; 32]) {
+        if inner.done.len() >= MAX_EARLY_OUTCOMES {
+            inner.done.pop_front();
+        }
+        inner.done.push_back(payment_hash);
     }
 
     #[cfg(test)]
@@ -332,4 +357,22 @@ mod tests {
         }
         assert_eq!(store.early_len(), MAX_EARLY_OUTCOMES);
     }
+
+    #[test]
+    fn duplicate_terminal_outcome_is_not_kept_as_early() {
+        let store = PeerRouteHints::default();
+        let hint = RouteHint(vec![hop(key(3), 42)]);
+        store.learn(key(1), std::slice::from_ref(&hint));
+        let (_, g) = store.snapshot(&key(1)).unwrap();
+        store.track([1; 32], key(1), g);
+        store.settled(&[1; 32], false);
+        // The same terminal event delivered again is ignored, not queued.
+        store.settled(&[1; 32], true);
+        assert_eq!(store.early_len(), 0);
+        // So a later send under the same hash is tracked, not settled by it.
+        store.track([1; 32], key(1), g);
+        assert_eq!(store.pending_len(), 1);
+        assert_eq!(store.for_payee(&key(1)), vec![hint]);
+    }
+
 }
