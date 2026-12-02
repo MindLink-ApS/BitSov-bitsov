@@ -33,6 +33,14 @@ struct Recovery {
     /// Caps consented to by a `deliver_when_reachable` compose (`held`).
     #[serde(default)]
     held: Option<held::HeldTerms>,
+    /// Routing-fee ceiling authorized for the admission now in flight.
+    #[serde(default)]
+    admission_fee_ceiling_msat: u64,
+    /// Every settled re-admission, all-in, summed per payment: its principal
+    /// plus its actual fee, or the fee ceiling authorized for it when the
+    /// backend does not report the fee.
+    #[serde(default)]
+    readmission_spent_msat: u64,
     /// Original offer binding, retained with caller provenance for closing.
     #[serde(default)]
     call_offer: Option<String>,
@@ -280,6 +288,7 @@ impl Operation {
         op.admission_payment_hash = Some(hash);
         data.admission_pending = true;
         data.admission_expected_msat = amount;
+        data.admission_fee_ceiling_msat = debit.fee_limit(&self.state, amount);
         data.admission_is_readmission = readmission;
         data.admission_reservation = debit.reservation();
         encode(&mut op, &data)?;
@@ -315,6 +324,7 @@ impl Operation {
             if data.admission_is_readmission {
                 let prior = if op.readmission_msat == 0 { Some(0) } else { data.readmission_fee_paid_msat };
                 data.readmission_fee_paid_msat = prior.and_then(|a| crate::handlers::payments::fee_paid_msat(&self.state.lightning_backend, details).and_then(|b| a.checked_add(b)));
+                record_readmission_spend(&mut data, &self.state.lightning_backend, details);
                 op.readmission_msat = op
                     .readmission_msat
                     .saturating_add(details.amount_msat as i64);
@@ -1470,6 +1480,7 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
                     if principal > 0 {
                         let prior = if op.readmission_msat == 0 { Some(0) } else { data.readmission_fee_paid_msat };
                         data.readmission_fee_paid_msat = prior.and_then(|a| crate::handlers::payments::fee_paid_msat(&state.lightning_backend, &details).and_then(|b| a.checked_add(b)));
+                        record_readmission_spend(&mut data, &state.lightning_backend, &details);
                     }
                     op.readmission_msat = op.readmission_msat.saturating_add(principal as i64);
                 } else {
@@ -1638,6 +1649,15 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
     }
     Ok(())
 }
+/// Add one settled re-admission to the per-payment spend: its actual fee when
+/// the backend reports it, else the ceiling authorized for that payment.
+fn record_readmission_spend(data: &mut Recovery, backend: &str, details: &PaymentDetails) {
+    let fee = crate::handlers::payments::fee_paid_msat(backend, details).unwrap_or(data.admission_fee_ceiling_msat);
+    data.readmission_spent_msat = data.readmission_spent_msat
+        .saturating_add(details.amount_msat)
+        .saturating_add(fee);
+}
+
 fn settlement_preimage(details: &PaymentDetails) -> Option<[u8; 32]> {
     details
         .preimage

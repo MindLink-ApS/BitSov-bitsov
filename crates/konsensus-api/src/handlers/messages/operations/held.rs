@@ -245,9 +245,10 @@ pub(super) fn unpaid(op: &OutboxOperation, data: &Recovery) -> bool {
         && op.settled_msat == 0
 }
 
-/// What an earlier attempt already spent on re-admission, all-in. An unknown
-/// fee counts at the routing-fee ceiling, so the remaining budget is never
-/// overstated.
+/// What earlier attempts already spent on re-admission, all-in, summed per
+/// payment (`Recovery::readmission_spent_msat`). A row written before that
+/// ledger existed falls back to the aggregate estimate; the larger of the two
+/// is used, so the remaining budget is never overstated.
 fn readmission_spent(state: &AppState, op: &OutboxOperation, data: &Recovery) -> u64 {
     let principal = u64::try_from(op.readmission_msat).unwrap_or(u64::MAX);
     if principal == 0 {
@@ -255,7 +256,7 @@ fn readmission_spent(state: &AppState, op: &OutboxOperation, data: &Recovery) ->
     }
     let fee = data.readmission_fee_paid_msat
         .unwrap_or_else(|| state.lightning.routing_fee_policy().ceiling(principal, None));
-    principal.saturating_add(fee)
+    principal.saturating_add(fee).max(data.readmission_spent_msat)
 }
 
 /// Expire, refuse or deliver every held operation. Called by the recovery
@@ -314,9 +315,9 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
     let terms = data.held.clone().ok_or_else(|| storage("held operation without consented caps"))?;
     let kind = u16::try_from(op.kind).map_err(storage)?;
     // Pay only the contact's identity-bound key, learned on this connection.
-    let Some(PeerLightningKey::Verified(ln_key)) = state.peer_ln_pubkeys.lock().await.get(&peer).cloned() else {
+    if !matches!(state.peer_ln_pubkeys.lock().await.get(&peer), Some(PeerLightningKey::Verified(_))) {
         return Ok(());
-    };
+    }
     if !state.lightning.money_ready().await {
         return Ok(());
     }
@@ -328,7 +329,7 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
         return Ok(());
     };
     let price = super::super::caps::payable(quoted);
-    if !lightning_path_ready(state, &ln_key, price).await {
+    if !lightning_path_ready(state, price).await {
         return Ok(());
     }
     let direct = super::super::caps::direct_channel(state, &peer, &[price]).await;
@@ -388,10 +389,12 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
 }
 
 /// Whether a payment of `amount` can leave now. Right after the contact
-/// reconnects its direct channel is still being re-established; trying then
-/// fails at the wallet (an unpaid attempt, but a recorded one), so wait for a
-/// usable channel. A backend that lists no channels leaves it to the wallet.
-async fn lightning_path_ready(state: &AppState, ln_key: &str, amount: u64) -> bool {
+/// reconnects its direct channel is still being re-established; trying with
+/// no usable channel at all fails at the wallet (an unpaid attempt, but a
+/// recorded one), so wait for one. An inactive direct channel does not block
+/// a routed payment over another usable channel. A backend that lists no
+/// channels leaves it to the wallet.
+async fn lightning_path_ready(state: &AppState, amount: u64) -> bool {
     let Ok(channels) = state.lightning.list_channels().await else { return false };
     if channels.is_empty() {
         return true;
@@ -399,10 +402,8 @@ async fn lightning_path_ready(state: &AppState, ln_key: &str, amount: u64) -> bo
     let usable = |c: &&konsensus_core::traits::lightning::ChannelInfo| {
         c.active && c.is_channel_ready != Some(false) && c.outbound_capacity_msat.is_some_and(|cap| cap >= amount)
     };
-    let direct: Vec<_> = channels.iter().filter(|c| c.peer_pubkey.eq_ignore_ascii_case(ln_key)).collect();
-    if !direct.is_empty() && !direct.iter().any(|c| c.active) {
-        return false;
-    }
+    // Any usable channel can carry the payment: the direct one once it is
+    // re-established, or another that routes to the contact meanwhile.
     channels.iter().any(|c| usable(&c))
 }
 

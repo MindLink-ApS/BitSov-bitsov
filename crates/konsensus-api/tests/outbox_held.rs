@@ -14,6 +14,96 @@ use std::sync::Arc;
 use tower::ServiceExt;
 
 const CAPABILITY: &str = "message_held_delivery_v1";
+
+use konsensus_core::traits::lightning::{ChannelInfo, Invoice, LightningError, PaymentDetails, PaymentDirection};
+
+/// A test wallet over another: it can report a fixed routing fee on every
+/// outgoing payment and list a fixed set of channels.
+struct Wrapped {
+    inner: Arc<dyn LightningProvider>,
+    fee_msat: Option<u64>,
+    channels: Option<Vec<ChannelInfo>>,
+}
+
+impl Wrapped {
+    fn fee(&self, mut details: PaymentDetails) -> PaymentDetails {
+        if let (Some(fee), PaymentDirection::Outgoing) = (self.fee_msat, details.direction) {
+            details.fee_msat = Some(fee);
+        }
+        details
+    }
+}
+
+#[async_trait::async_trait]
+impl LightningProvider for Wrapped {
+    async fn create_invoice(&self, amount_msat: u64, description: &str, expiry_secs: u32) -> Result<Invoice, LightningError> {
+        self.inner.create_invoice(amount_msat, description, expiry_secs).await
+    }
+    async fn forget_pending_invoice(&self, payment_hash: &str) -> Result<bool, LightningError> {
+        self.inner.forget_pending_invoice(payment_hash).await
+    }
+    async fn purge_expired_pending_invoices(&self, now_unix: u64) -> Result<u32, LightningError> {
+        self.inner.purge_expired_pending_invoices(now_unix).await
+    }
+    async fn pending_invoice_expiries(&self) -> Result<Vec<(String, u64)>, LightningError> {
+        self.inner.pending_invoice_expiries().await
+    }
+    async fn create_stateless_invoice(&self, amount_msat: u64, description: &str, expiry_secs: u32) -> Result<Invoice, LightningError> {
+        self.inner.create_stateless_invoice(amount_msat, description, expiry_secs).await
+    }
+    async fn pay_invoice(&self, bolt11: &str) -> Result<PaymentDetails, LightningError> {
+        self.inner.pay_invoice(bolt11).await.map(|d| self.fee(d))
+    }
+    async fn pay_invoice_with_fee_limit(&self, bolt11: &str, max_fee_msat: u64) -> Result<PaymentDetails, LightningError> {
+        self.inner.pay_invoice_with_fee_limit(bolt11, max_fee_msat).await.map(|d| self.fee(d))
+    }
+    async fn get_payment_status(&self, payment_hash: &str) -> Result<PaymentDetails, LightningError> {
+        self.inner.get_payment_status(payment_hash).await.map(|d| self.fee(d))
+    }
+    async fn get_balance_msat(&self) -> Result<u64, LightningError> {
+        self.inner.get_balance_msat().await
+    }
+    async fn list_payments(&self, limit: u32) -> Result<Vec<PaymentDetails>, LightningError> {
+        self.inner.list_payments(limit).await.map(|all| all.into_iter().map(|d| self.fee(d)).collect())
+    }
+    async fn is_available(&self) -> bool {
+        self.inner.is_available().await
+    }
+    fn outgoing_payment_updates(&self) -> Option<futures::stream::BoxStream<'static, String>> {
+        self.inner.outgoing_payment_updates()
+    }
+    async fn keysend(&self, dest: &str, amount_msat: u64, memo: Option<&str>) -> Result<PaymentDetails, LightningError> {
+        self.inner.keysend(dest, amount_msat, memo).await.map(|d| self.fee(d))
+    }
+    async fn keysend_with_fee_limit(&self, dest: &str, amount: u64, memo: Option<&str>, max_fee_msat: u64) -> Result<PaymentDetails, LightningError> {
+        self.inner.keysend_with_fee_limit(dest, amount, memo, max_fee_msat).await.map(|d| self.fee(d))
+    }
+    async fn get_node_pubkey(&self) -> Option<String> {
+        self.inner.get_node_pubkey().await
+    }
+    async fn money_ready(&self) -> bool {
+        self.inner.money_ready().await
+    }
+    fn routing_fee_policy(&self) -> konsensus_core::traits::lightning::RoutingFeePolicy {
+        self.inner.routing_fee_policy()
+    }
+    async fn list_channels(&self) -> Result<Vec<ChannelInfo>, LightningError> {
+        match &self.channels {
+            Some(channels) => Ok(channels.clone()),
+            None => self.inner.list_channels().await,
+        }
+    }
+}
+
+fn channel(peer_pubkey: &str, active: bool, outbound_msat: u64) -> ChannelInfo {
+    ChannelInfo {
+        is_outbound: Some(true), is_announced: Some(false), is_channel_ready: Some(true),
+        local_reserve_msat: None, initial_push_msat: None, channel_id: format!("{peer_pubkey}-{active}"),
+        user_channel_id: None, funding_txo: None, peer_pubkey: peer_pubkey.into(),
+        capacity_msat: outbound_msat, local_balance_msat: outbound_msat,
+        outbound_capacity_msat: Some(outbound_msat), remote_balance_msat: 0, active, short_channel_id: None,
+    }
+}
 const HELD_TTL_MS: i64 = 72 * 3600 * 1000;
 
 struct Fixture {
@@ -34,11 +124,13 @@ struct Options {
     /// The contact's Lightning key is known but carries no identity binding.
     unsigned_ln_key: bool,
     prior_admission: bool,
+    /// Channels the wallet lists; `None` lists none (the wallet decides).
+    channels: Option<Vec<ChannelInfo>>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { network: "regtest", session: true, ln_key: true, unsigned_ln_key: false, prior_admission: true }
+        Self { network: "regtest", session: true, ln_key: true, unsigned_ln_key: false, prior_admission: true, channels: None }
     }
 }
 
@@ -72,7 +164,12 @@ async fn fixture_on(
     sessions: Arc<konsensus_crypto::SessionManager>,
 ) -> Fixture {
     let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new());
-    let mut state = common::test_state_with_lightning(wallet.clone());
+    let mut state = match options.channels.clone() {
+        Some(channels) => common::test_state_with_lightning(Arc::new(Wrapped {
+            inner: wallet.clone(), fee_msat: None, channels: Some(channels),
+        })),
+        None => common::test_state_with_lightning(wallet.clone()),
+    };
     Arc::get_mut(&mut state).unwrap().session_manager = sessions;
     if options.unsigned_ln_key {
         state.peer_ln_pubkeys.lock().await.insert(peer, konsensus_api::state::PeerLightningKey::Unsigned);
@@ -586,6 +683,16 @@ mod readmission_ceiling {
         proofs: AtomicUsize,
         /// Refuse the next message invoice after admission, once.
         refuse_after_admission: AtomicBool,
+        /// The live connection's generation; a reconnect is a new one.
+        since: std::sync::Mutex<std::time::Instant>,
+    }
+
+    impl Transport {
+        /// The contact reconnects: a new connection that starts unadmitted.
+        fn reconnect(&self) {
+            *self.since.lock().unwrap() = std::time::Instant::now();
+            self.admitted.store(false, Ordering::SeqCst);
+        }
     }
 
     #[async_trait::async_trait]
@@ -608,8 +715,8 @@ mod readmission_ceiling {
             *peer == self.peer && self.online.load(Ordering::SeqCst)
         }
         async fn connected_since(&self, peer: &NodeId) -> Option<std::time::Instant> {
-            static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            self.is_connected(peer).await.then(|| *SINCE.get_or_init(std::time::Instant::now))
+            let since = *self.since.lock().unwrap();
+            self.is_connected(peer).await.then_some(since)
         }
         async fn connected_peers(&self) -> Vec<NodeId> {
             if self.online.load(Ordering::SeqCst) { vec![self.peer] } else { vec![] }
@@ -646,19 +753,28 @@ mod readmission_ceiling {
     }
 
     async fn setup(signed_message_msat: u64, refuse_after_admission: bool) -> Setup {
+        setup_with(signed_message_msat, refuse_after_admission, "mock", None).await
+    }
+
+    /// `backend` labels the wallet (`ldk` reports actual fees; others never
+    /// do), and `fee_msat` is the routing fee the wallet reports per payment.
+    async fn setup_with(signed_message_msat: u64, refuse_after_admission: bool, backend: &str, fee_msat: Option<u64>) -> Setup {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(SqliteStorage::open(dir.path().join("readmit.db").to_str().unwrap()).await.unwrap());
         let ledger = dir.path().join("payments.sqlite");
         let payer = Arc::new(SharedMockProvider::new(&ledger, "payer", 100_000).unwrap());
         let payee = Arc::new(SharedMockProvider::new(&ledger, "payee", 0).unwrap());
         let (peer, sessions) = contact(true).await;
-        let mut state = common::test_state_with_lightning(payer.clone());
+        let mut state = common::test_state_with_lightning(Arc::new(Wrapped {
+            inner: payer.clone(), fee_msat, channels: None,
+        }));
         let payee_key = payee.get_node_pubkey().await.unwrap();
         state.peer_ln_pubkeys.lock().await.insert(peer, konsensus_api::state::PeerLightningKey::Verified(payee_key));
         let transport = Arc::new(Transport {
             peer, payee, pending: state.invoice_requests.clone(), online: AtomicBool::new(false),
             admitted: AtomicBool::new(false), messages: AtomicUsize::new(0), signed_message_msat,
             proofs: AtomicUsize::new(0), refuse_after_admission: AtomicBool::new(refuse_after_admission),
+            since: std::sync::Mutex::new(std::time::Instant::now()),
         });
         let mutable = Arc::get_mut(&mut state).unwrap();
         mutable.session_manager = sessions;
@@ -666,6 +782,7 @@ mod readmission_ceiling {
         mutable.transport = transport.clone();
         mutable.introduction.network = Some("regtest".into());
         mutable.data_dir = Some(dir.path().to_path_buf());
+        mutable.lightning_backend = backend.into();
         let mut earlier = OutboxOperation::prepared(id(), peer.to_hex(), 0, "earlier".into());
         earlier.state = "acked".into();
         earlier.settled_msat = 1_000;
@@ -786,6 +903,71 @@ mod readmission_ceiling {
         assert_eq!(fx.transport.messages.load(Ordering::SeqCst), 2, "both messages delivered once");
     }
 
+    /// Two reconnects each settle a 1,000 msat re-admission and then lose the
+    /// message invoice. The consented total then shrinks (`held.max_total_msat`
+    /// is rewritten) so that only an exact per-payment account decides it.
+    async fn two_interrupted_readmissions(fx: &Setup, op: &str, total_after: u64) -> serde_json::Value {
+        let held = hold(fx, op, "after two paid readmissions", None).await;
+        assert_eq!(held["state"], "held", "{held}");
+        fx.transport.online.store(true, Ordering::SeqCst);
+        fx.state.peer_prices.update_kind_price(fx.peer, 0, 1_000, 850_000).await;
+        for round in 1..=2 {
+            if round == 2 {
+                fx.transport.reconnect();
+                fx.transport.refuse_after_admission.store(true, Ordering::SeqCst);
+            }
+            konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+            let row = fx.db.get_outbox_operation(op).await.unwrap().unwrap();
+            assert_eq!(row.state, "held", "round {round}: {row:?}");
+            assert_eq!(row.readmission_msat, 1_000 * round, "round {round}");
+        }
+        assert_eq!(fx.transport.proofs.load(Ordering::SeqCst), 2);
+        sqlx::query("UPDATE outbox_operations SET version = version + 1, recovery = CAST(json_set(CAST(recovery AS TEXT), '$.held.max_total_msat', ?) AS BLOB) WHERE operation_id = ?")
+            .bind(total_after as i64).bind(op).execute(fx.db.pool()).await.unwrap();
+        held
+    }
+
+    #[tokio::test]
+    async fn unknown_readmission_fees_count_at_each_payments_ceiling() {
+        // This backend never reports fees, so each 1,000 msat re-admission
+        // counts at its own 5,000 msat routing ceiling: 12,000 spent, not the
+        // 7,000 one aggregate ceiling gives. Under a 15,000 total, the 6,000
+        // msat message all-in no longer fits.
+        let fx = setup_with(1_000, true, "mock", None).await;
+        let op = id();
+        two_interrupted_readmissions(&fx, &op, 15_000).await;
+        let before = fx.payer.get_balance_msat().await.unwrap();
+        konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
+        assert_eq!(row.state, "abandoned", "{row:?}");
+        assert_eq!(row.readmission_msat, 2_000, "both admissions stay recorded");
+        assert_eq!(fx.payer.get_balance_msat().await.unwrap(), before, "the message was not paid");
+        assert_eq!(fx.transport.messages.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn known_readmission_fees_count_exactly() {
+        // A backend that reports each fee (4,000 msat here): 2 x (1,000 +
+        // 4,000) = 10,000 spent. A 16,000 total leaves exactly the 6,000 msat
+        // message all-in, so it is paid; at 15,999 it would not be.
+        let fx = setup_with(1_000, true, "ldk", Some(4_000)).await;
+        let op = id();
+        let held = two_interrupted_readmissions(&fx, &op, 16_000).await;
+        konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
+        assert!(matches!(row.state.as_str(), "paid" | "sent"), "{row:?}");
+        assert_eq!(row.message_id.as_deref(), held["message_id"].as_str());
+        assert_eq!(fx.transport.proofs.load(Ordering::SeqCst), 2, "no third admission");
+        assert_eq!(fx.transport.messages.load(Ordering::SeqCst), 1);
+
+        let fx = setup_with(1_000, true, "ldk", Some(4_000)).await;
+        let op = id();
+        two_interrupted_readmissions(&fx, &op, 15_999).await;
+        konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        assert_eq!(fx.db.get_outbox_operation(&op).await.unwrap().unwrap().state, "abandoned");
+        assert_eq!(fx.transport.messages.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test]
     async fn signed_message_price_above_the_recipient_ceiling_abandons_unpaid() {
         let fx = setup(2_000, false).await;
@@ -878,4 +1060,33 @@ async fn no_transition_strands_a_held_origin_row() {
             assert_eq!(fx.payments().await, 0, "{name}: nothing paid");
         }
     }
+}
+
+#[tokio::test]
+async fn an_inactive_direct_channel_does_not_block_a_routed_delivery() {
+    let contact_key = format!("02{}", "ab".repeat(32));
+    // Only the direct channel, still re-establishing: wait, nothing recorded.
+    let fx = fixture(Options { channels: Some(vec![channel(&contact_key, false, 1_000_000)]), ..Default::default() }).await;
+    let op = id();
+    assert_eq!(fx.compose(&op, "waits for a channel", true, 50_000).await.1["state"], "held");
+    fx.connect();
+    fx.price(2_000).await;
+    fx.sweep().await;
+    assert_eq!(fx.row(&op).await.unwrap().state, "held");
+    assert_eq!(fx.payments().await, 0, "no attempt without a usable channel");
+    // The direct channel is down but another usable channel can route: deliver.
+    let fx = fixture(Options { channels: Some(vec![
+        channel(&contact_key, false, 1_000_000),
+        channel(&format!("03{}", "cd".repeat(32)), true, 1_000_000),
+    ]), ..Default::default() }).await;
+    let op = id();
+    let (_, held) = fx.compose(&op, "routed meanwhile", true, 50_000).await;
+    assert_eq!(held["state"], "held");
+    fx.connect();
+    fx.price(2_000).await;
+    fx.sweep().await;
+    let row = fx.row(&op).await.unwrap();
+    assert!(matches!(row.state.as_str(), "paid" | "sent"), "{row:?}");
+    assert_eq!(row.message_id.as_deref(), held["message_id"].as_str());
+    assert_eq!(fx.payments().await, 1);
 }
