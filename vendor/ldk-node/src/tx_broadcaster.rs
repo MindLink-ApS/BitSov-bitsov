@@ -82,12 +82,17 @@ impl LocalSpendPermit {
             return None;
         }
         state.inflight += 1;
-        Some(SubmissionGuard { permit: Some(Arc::clone(self)) })
+        Some(SubmissionGuard {
+            submission: Some(Arc::new(Submission {
+                permit: Arc::clone(self),
+                returned: std::sync::atomic::AtomicBool::new(false),
+            })),
+        })
     }
 
-    /// End one submission. `dropped` means the call did not return, so its
-    /// outcome is unknown. Returns false when no further retry is allowed.
-    fn end(&self, dropped: bool) -> bool {
+    /// End one submission. `dropped` means the caller stopped waiting before
+    /// the call returned, so its outcome is unknown.
+    fn end(&self, dropped: bool) {
         let mut state = self.state.lock().unwrap();
         state.inflight = state.inflight.saturating_sub(1);
         // Only an overlap with a release makes the outcome ambiguous. Reaching
@@ -96,12 +101,10 @@ impl LocalSpendPermit {
         if state.cancelled || state.overlapped || dropped {
             state.ambiguous = true;
         }
-        let allowed = !state.cancelled && unix_now() < state.quiet_at;
         if state.inflight == 0 {
             state.overlapped = false;
             self.idle.notify_all();
         }
-        allowed
     }
 
     fn cancel_and_wait(&self, timeout: Duration) -> Result<(), ReleaseRefused> {
@@ -154,32 +157,57 @@ pub(crate) enum ReleaseRefused {
     Ambiguous,
 }
 
+/// One started submission. It ends when the last holder lets go: the guard,
+/// and any [`SubmissionHold`] moved into a call that can outlive the guard
+/// (Electrum's `spawn_blocking`).
+struct Submission {
+    permit: Arc<LocalSpendPermit>,
+    returned: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for Submission {
+    fn drop(&mut self) {
+        // Not returned to the guard: the caller stopped waiting, so the
+        // call's outcome is unknown.
+        let returned = self.returned.load(std::sync::atomic::Ordering::SeqCst);
+        self.permit.end(!returned);
+    }
+}
+
 /// Held for the whole of one submission. Dropping it without [`Self::finish`]
-/// (for example when the broadcast worker is cancelled mid-call) still ends
-/// the submission, and marks its outcome as unknown.
+/// (for example when the broadcast worker is cancelled mid-call) ends the
+/// submission once no [`SubmissionHold`] is left, and marks its outcome as
+/// unknown.
 #[must_use]
 pub(crate) struct SubmissionGuard {
-    permit: Option<Arc<LocalSpendPermit>>,
+    submission: Option<Arc<Submission>>,
+}
+
+/// Keeps a submission in flight while a detached call (a blocking thread)
+/// is still running. Move it into that call and drop it when the call ends.
+#[derive(Clone)]
+pub(crate) struct SubmissionHold {
+    _submission: Option<Arc<Submission>>,
 }
 
 impl SubmissionGuard {
     /// A submission that no reservation tracks.
     pub(crate) fn untracked() -> Self {
-        Self { permit: None }
+        Self { submission: None }
+    }
+
+    pub(crate) fn hold(&self) -> SubmissionHold {
+        SubmissionHold { _submission: self.submission.clone() }
     }
 
     /// The call returned. False means it overlapped a release or the quiet
     /// window, and no further retry is allowed.
     pub(crate) fn finish(mut self) -> bool {
-        self.permit.take().map_or(true, |permit| permit.end(false))
-    }
-}
-
-impl Drop for SubmissionGuard {
-    fn drop(&mut self) {
-        if let Some(permit) = self.permit.take() {
-            permit.end(true);
-        }
+        let Some(submission) = self.submission.take() else { return true };
+        submission.returned.store(true, std::sync::atomic::Ordering::SeqCst);
+        let permit = Arc::clone(&submission.permit);
+        drop(submission);
+        permit.allows(unix_now())
     }
 }
 
@@ -246,6 +274,14 @@ where
             None => {
                 permits.insert(txid, LocalSpendPermit::new(quiet_at));
             },
+        }
+    }
+
+    /// Stop retries of a spend without waiting. Used when a reservation is
+    /// kept because a broadcast of it is unresolved.
+    pub(crate) fn stop_local_spend(&self, txid: Txid) {
+        if let Some(permit) = self.local_permits.lock().unwrap().get(&txid).cloned() {
+            permit.state.lock().unwrap().cancelled = true;
         }
     }
 

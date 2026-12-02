@@ -24,6 +24,9 @@ struct LocalSpendFaultStore {
 	fail: AtomicBool,
 	failed_writes: AtomicUsize,
 	failed_removes: AtomicUsize,
+	/// Local-spend writes still let through before one is paused and failed.
+	pause_after: AtomicUsize,
+	paused: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 impl LocalSpendFaultStore {
@@ -33,7 +36,42 @@ impl LocalSpendFaultStore {
 			fail: AtomicBool::new(false),
 			failed_writes: AtomicUsize::new(0),
 			failed_removes: AtomicUsize::new(0),
+			pause_after: AtomicUsize::new(usize::MAX),
+			paused: Mutex::new(None),
 		}
+	}
+
+	/// Let `pass` local-spend writes through, then hold the next one until
+	/// the returned sender fires, and fail it. The receiver reports that the
+	/// write is being held.
+	fn pause_local_spend_write_after(
+		&self, pass: usize,
+	) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+		let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+		let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+		*self.paused.lock().unwrap() = Some((entered_tx, proceed_rx));
+		self.pause_after.store(pass, Ordering::SeqCst);
+		(entered_rx, proceed_tx)
+	}
+
+	fn hold_paused_write(&self, primary_namespace: &str) -> bool {
+		if primary_namespace != "bitsov_local_spends" {
+			return false;
+		}
+		let left = self.pause_after.load(Ordering::SeqCst);
+		if left == usize::MAX {
+			return false;
+		}
+		if left > 0 {
+			self.pause_after.store(left - 1, Ordering::SeqCst);
+			return false;
+		}
+		self.pause_after.store(usize::MAX, Ordering::SeqCst);
+		if let Some((entered, proceed)) = self.paused.lock().unwrap().take() {
+			let _ = entered.send(());
+			let _ = proceed.recv();
+		}
+		true
 	}
 
 	fn fail_local_spend_persistence(&self, fail: bool) {
@@ -55,7 +93,7 @@ impl KVStoreSync for LocalSpendFaultStore {
 	fn write(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
 	) -> io::Result<()> {
-		if self.rejects(primary_namespace) {
+		if self.rejects(primary_namespace) || self.hold_paused_write(primary_namespace) {
 			self.failed_writes.fetch_add(1, Ordering::SeqCst);
 			return Err(io::Error::new(io::ErrorKind::Other, "injected local spend write failure"));
 		}
@@ -1592,13 +1630,13 @@ async fn core_and_electrum_do_not_broadcast_a_released_spend() {
 	}
 }
 
-/// Stopping the broadcast worker while a submission is in flight still ends
-/// that submission. The next release is refused once, because the call's
-/// outcome is unknown, and does not wait for it; the release after that frees
-/// the inputs.
+/// Stopping the broadcast worker while a Core submission is in flight cancels
+/// that call and ends the submission. The next release is refused once,
+/// because the call's outcome is unknown, and does not wait for it; the
+/// release after that frees the inputs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_the_worker_mid_broadcast_does_not_strand_the_reservation() {
-	for backend in [ChainBackend::Electrum, ChainBackend::CoreRpc, ChainBackend::CoreRest] {
+	for backend in [ChainBackend::CoreRpc, ChainBackend::CoreRest] {
 		let stand = Arc::new(HoldBroadcast {
 			posts: Mutex::new(Vec::new()),
 			entered: AtomicBool::new(false),
@@ -1624,6 +1662,116 @@ async fn stopping_the_worker_mid_broadcast_does_not_strand_the_reservation() {
 		age_reservation(&node, txid, local_spends::now() - local_spends::ABSENCE_WINDOW_SECS - 1, None);
 		assert_released_after_one_refusal(&node, txid);
 	}
+}
+
+/// Electrum broadcasts on a blocking thread that a stopped worker cannot
+/// cancel. Until that thread returns, a release must keep waiting and then
+/// refuse; once it returns, the next release is refused once and the one
+/// after frees the inputs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn electrum_release_waits_for_a_blocking_broadcast_that_outlives_the_worker() {
+	let stand = Arc::new(HoldBroadcast {
+		posts: Mutex::new(Vec::new()),
+		entered: AtomicBool::new(false),
+		proceed: tokio::sync::Notify::new(),
+	});
+	let (_dir, node) = node_for_backend(ChainBackend::Electrum);
+	node.chain_source.set_broadcast_stand_in(
+		Arc::clone(&stand) as Arc<dyn crate::chain::BroadcastStandIn>,
+	);
+	let (stop, worker) = start_broadcast_worker(&node);
+	fund(&node.wallet);
+	let txid = send(&node.wallet);
+	let started_wait = std::time::Instant::now();
+	while !stand.entered.load(Ordering::SeqCst) {
+		assert!(started_wait.elapsed() < std::time::Duration::from_secs(2), "the broadcast must be in flight");
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+	stop.send(()).unwrap();
+	worker.await.unwrap();
+	age_reservation(&node, txid, local_spends::now() - local_spends::ABSENCE_WINDOW_SECS - 1, None);
+	let node = Arc::new(node);
+	let releasing = Arc::clone(&node);
+	let (done_tx, done_rx) = std::sync::mpsc::channel();
+	let release = std::thread::spawn(move || {
+		let result = releasing.reconcile_local_spend(txid, false);
+		let _ = done_tx.send(());
+		result
+	});
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	assert!(
+		done_rx.try_recv().is_err(),
+		"release must keep waiting while the blocking broadcast is still running"
+	);
+	stand.proceed.notify_one();
+	let started = std::time::Instant::now();
+	while done_rx.try_recv().is_err() {
+		assert!(started.elapsed() < std::time::Duration::from_secs(5), "release did not see the call end");
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+	assert!(release.join().unwrap().is_err(), "the call ended after the cancel, so release is refused");
+	assert!(node.local_spend_reservations().iter().any(|row| row.txid == txid));
+	node.reconcile_local_spend(txid, false).unwrap();
+	assert!(node.local_spend_reservations().iter().all(|row| row.txid != txid));
+}
+
+fn fault_core_node(dir: &std::path::Path, store: &Arc<LocalSpendFaultStore>) -> crate::Node {
+	let mut builder = crate::Builder::new();
+	builder.set_network(bitcoin::Network::Regtest);
+	builder.set_entropy_seed_bytes([73; 64]);
+	builder.set_storage_dir_path(dir.to_str().unwrap().into());
+	builder.set_chain_source_bitcoind_rpc("127.0.0.1".into(), 1, "regtest".into(), "regtest".into());
+	let kv_store: Arc<DynStore> = Arc::clone(store) as Arc<DynStore>;
+	builder.build_with_store(kv_store).unwrap()
+}
+
+/// A released transaction is reserved again and one of its retries is
+/// already queued. While the new reservation's durable writes are still
+/// running, that retry must not be submitted; when a write fails, nothing
+/// has escaped and the permit stays cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_retry_waits_until_a_re_reservation_is_durable() {
+	let dir = tempfile::tempdir().unwrap();
+	let store = Arc::new(LocalSpendFaultStore::new());
+	let node = fault_core_node(dir.path(), &store);
+	let stand = Arc::new(HoldBroadcast {
+		posts: Mutex::new(Vec::new()),
+		entered: AtomicBool::new(false),
+		proceed: tokio::sync::Notify::new(),
+	});
+	node.chain_source.set_broadcast_stand_in(
+		Arc::clone(&stand) as Arc<dyn crate::chain::BroadcastStandIn>,
+	);
+	fund(&node.wallet);
+	let txid = send(&node.wallet);
+	let tx = node.wallet.local_spends.lock().unwrap().transaction(txid).unwrap();
+	age_reservation(&node, txid, local_spends::now() - local_spends::ABSENCE_WINDOW_SECS - 1, None);
+	node.reconcile_local_spend(txid, false).unwrap();
+	assert!(node.tx_broadcaster.local_spend_cancelled(txid));
+	// The reservation row write passes; the broadcast-ready write is held, then fails.
+	let (entered, proceed) = store.pause_local_spend_write_after(1);
+	let node = Arc::new(node);
+	let recording = Arc::clone(&node);
+	let record = std::thread::spawn(move || {
+		let mut wallet = recording.wallet.inner.lock().unwrap();
+		recording.wallet.record_outgoing_transaction(&mut wallet, &tx, local_spends::SpendKind::Onchain)
+	});
+	entered.recv_timeout(std::time::Duration::from_secs(5)).expect("the ready write must be reached");
+	let (stop, worker) = start_broadcast_worker(&node);
+	let started = std::time::Instant::now();
+	while started.elapsed() < std::time::Duration::from_millis(500) && !stand.entered.load(Ordering::SeqCst) {
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+	let escaped = stand.entered.load(Ordering::SeqCst);
+	stand.proceed.notify_one();
+	proceed.send(()).unwrap();
+	let result = record.join().unwrap();
+	stop.send(()).unwrap();
+	worker.await.unwrap();
+	assert!(!escaped, "a queued retry must not run before the new reservation is durable");
+	assert!(result.is_err(), "the failed ready write fails the re-reservation");
+	assert!(node.tx_broadcaster.local_spend_cancelled(txid), "the permit stays cancelled");
+	assert!(stand.posts.lock().unwrap().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
