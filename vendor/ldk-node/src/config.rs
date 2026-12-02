@@ -215,6 +215,10 @@ pub struct Config {
 	/// **Note:** If unset, default parameters will be used, and you will be able to override the
 	/// parameters on a per-payment basis in the corresponding method calls.
 	pub route_parameters: Option<RouteParametersConfig>,
+	/// BitSov: channel config for new channels that do not pass their own, both
+	/// accepted inbound channels and outbound opens without a config. `None`
+	/// keeps LDK's default.
+	pub default_channel_config: Option<ChannelConfig>,
 }
 
 /// Host-local admission callback. Must be quick, synchronous and non-panicking.
@@ -253,6 +257,7 @@ impl Default for Config {
 			anchor_channels_config: Some(AnchorChannelsConfig::default()),
 			route_parameters: None,
 			node_alias: None,
+			default_channel_config: None,
 		}
 	}
 }
@@ -415,6 +420,12 @@ pub(crate) fn default_user_config(config: &Config) -> UserConfig {
 	// Apply only the opt-in so an unset flag preserves upstream behavior.
 	if config.accept_forwards_to_priv_channels {
 		user_config.accept_forwards_to_priv_channels = true;
+	}
+
+	// BitSov: new channels start on the node's chosen channel config, so the
+	// first channel_update a peer receives already carries it.
+	if let Some(channel_config) = &config.default_channel_config {
+		user_config.channel_config = channel_config.clone().into();
 	}
 
 	// BitSov: a box that may be locked or offline needs a longer breach window.
@@ -647,6 +658,23 @@ mod tests {
 	use std::str::FromStr;
 
 	use super::{may_announce_channel, AnnounceError, Config, NodeAlias, SocketAddress};
+
+	#[test]
+	fn default_channel_config_seeds_inbound_channels() {
+		let stock = super::default_user_config(&Config::default()).channel_config;
+		assert_eq!(stock.forwarding_fee_base_msat, 1000);
+		let chosen = super::ChannelConfig {
+			forwarding_fee_base_msat: 10,
+			forwarding_fee_proportional_millionths: 1000,
+			..Default::default()
+		};
+		let config =
+			Config { default_channel_config: Some(chosen.clone()), ..Default::default() };
+		let user = super::default_user_config(&config).channel_config;
+		assert_eq!(user.forwarding_fee_base_msat, 10);
+		assert_eq!(user.forwarding_fee_proportional_millionths, 1000);
+		assert_eq!(user.cltv_expiry_delta, stock.cltv_expiry_delta);
+	}
 
 	#[test]
 	fn private_forwarding_preserves_announcement_restrictions() {

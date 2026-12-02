@@ -103,6 +103,12 @@ impl Beats {
 /// The forwarding policy `node`'s peer C announced on their channel, as `node`
 /// sees it: this is what C charges on its hop towards `node`, and what `node`'s
 /// invoices carry in their route hints.
+///
+/// `None` until `node` has received C's current policy. C moves a new private
+/// channel off LDK's stock fee when the channel becomes ready, so its first
+/// channel_update can still carry the stock fee; the update with the new fee
+/// follows. Callers poll this, so a policy that never reaches the peer still
+/// fails their wait.
 fn hop_policy(node: &ldk_node::Node, c: &ldk_node::Node) -> Option<(u64, u64)> {
     let c_id = c.node_id();
     let seen = node
@@ -117,15 +123,11 @@ fn hop_policy(node: &ldk_node::Node, c: &ldk_node::Node) -> Option<(u64, u64)> {
         u64::from(seen.counterparty_forwarding_info_fee_base_msat?),
         u64::from(seen.counterparty_forwarding_info_fee_proportional_millionths?),
     );
-    assert_eq!(
-        policy,
-        (
-            u64::from(own.config.forwarding_fee_base_msat),
-            u64::from(own.config.forwarding_fee_proportional_millionths)
-        ),
-        "C's announced policy must match its own channel config"
+    let configured = (
+        u64::from(own.config.forwarding_fee_base_msat),
+        u64::from(own.config.forwarding_fee_proportional_millionths),
     );
-    Some(policy)
+    (policy == configured).then_some(policy)
 }
 
 fn hop_fee((base, ppm): (u64, u64), amount_msat: u64) -> u64 {
