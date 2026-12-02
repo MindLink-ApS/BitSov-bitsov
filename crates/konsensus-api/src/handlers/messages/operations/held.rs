@@ -362,11 +362,13 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
         .with_fee_limit(fee_cap)
         .with_direct_channel(direct)
         .with_operation(operation.clone());
-    // A re-admission may reprice the message from R's signed quote: that price
-    // is held to the same per-message ceiling, before admission is paid.
-    let readmission = super::super::compose::Readmission::for_cap(Some(
-        if kind == konsensus_core::kind::KIND_CHAT { total_left } else { 0 },
-    )).with_message_ceiling(terms.max_recipient_msat);
+    // A re-admission may reprice a chat message from R's signed quote: that
+    // price is held to the same per-message ceiling, before admission is paid.
+    // A held file reference pays re-admission within the same consented total;
+    // its own price counts against that total before admission is paid.
+    let readmission = super::super::compose::Readmission::for_cap(Some(total_left))
+        .with_message_ceiling(terms.max_recipient_msat);
+    let readmission = if kind == konsensus_core::kind::KIND_CHAT { readmission } else { readmission.allow_non_chat_within_cap() };
     let mut charge = super::super::compose::FirstContactCharge::for_operation(operation.clone());
     let paid = super::super::compose::create_metered_payment_proof(
         state, price, &peer, &debit, &readmission, Some(kind), &mut charge, Some(&tip),

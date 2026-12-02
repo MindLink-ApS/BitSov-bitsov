@@ -499,6 +499,10 @@ pub(crate) struct Readmission {
     /// Ceiling on the message principal a re-admission quote may set (a held
     /// message's consented recipient cap). Checked before admission is paid.
     message_ceiling_msat: Option<u64>,
+    /// A capped non-chat send may pay re-admission within its cap (a held
+    /// file reference, whose own consent covers admission plus the file).
+    /// Off for every other capped non-chat send, which refuses before a quote.
+    non_chat_within_cap: bool,
 }
 
 impl Readmission {
@@ -514,6 +518,13 @@ impl Readmission {
     /// Refuse a re-quoted message principal above `ceiling`, unpaid.
     pub(crate) fn with_message_ceiling(mut self, ceiling: Option<u64>) -> Self {
         self.message_ceiling_msat = ceiling;
+        self
+    }
+    /// Let a capped non-chat send pay re-admission within its cap. The
+    /// admission quote's chat price never reprices it; the send's own price
+    /// counts against the cap before admission is paid.
+    pub(crate) fn allow_non_chat_within_cap(mut self) -> Self {
+        self.non_chat_within_cap = true;
         self
     }
 
@@ -760,7 +771,7 @@ async fn readmit_then_pay(
         .map(|cap| cap.saturating_sub(already_spent_all_in));
     let refuse_capped = match remaining_cap {
         Some(0) => true,
-        Some(_) if kind != Some(konsensus_core::kind::KIND_CHAT) => true,
+        Some(_) if kind != Some(konsensus_core::kind::KIND_CHAT) && !readmission.non_chat_within_cap => true,
         Some(cap) if cap < message_all_in => true,
         _ => false,
     };
@@ -798,6 +809,7 @@ async fn readmit_then_pay(
             parent: debit, reserved: None, fee_ceiling: &readmission.fee_ceiling_msat,
             reprice_message: kind == Some(konsensus_core::kind::KIND_CHAT),
             message_ceiling_msat: readmission.message_ceiling_msat,
+            message_all_in_msat: (kind != Some(konsensus_core::kind::KIND_CHAT)).then_some(message_all_in),
         };
         charge.readmission_blocks_message = true;
         // Remaining call-wide cap (not the original total) — finding 4.
@@ -1570,6 +1582,9 @@ struct Readmit<'a> {
     reprice_message: bool,
     /// Ceiling on that signed message price; above it nothing is paid.
     message_ceiling_msat: Option<u64>,
+    /// The send's own all-in amount when the quote's chat price does not
+    /// price it (a non-chat send): the cap check uses this instead.
+    message_all_in_msat: Option<u64>,
 }
 
 /// Record of one admission attempt to one peer.
@@ -3217,6 +3232,8 @@ async fn first_contact_admission_at(
     // spuriously reject a stranger or cause an additional unchecked payment.
     let admission_all_in = admission_msat.checked_add(debit.fee_limit(state, admission_msat)).ok_or_else(|| ApiError::PriceCapExceeded("admission debit overflow".into()))?;
     let message_all_in = message_price.checked_add(debit.fee_limit(state, message_price)).ok_or_else(|| ApiError::PriceCapExceeded("message debit overflow".into()))?;
+    // A non-chat send keeps its own price: the cap must cover admission plus it.
+    let message_all_in = readmit.as_ref().and_then(|r| r.message_all_in_msat).unwrap_or(message_all_in);
     if let Err(error) = super::caps::first_contact_total(
         admission_all_in,
         message_all_in,

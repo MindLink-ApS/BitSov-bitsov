@@ -968,6 +968,62 @@ mod readmission_ceiling {
         assert_eq!(fx.transport.messages.load(Ordering::SeqCst), 0);
     }
 
+    /// Hold a file reference (kind 200) under `total` msat.
+    async fn hold_file(setup: &Setup, op: &str, total: u64) -> serde_json::Value {
+        let body = serde_json::json!({"operation_id": op, "recipient": setup.peer.to_hex(),
+            "kind": konsensus_core::kind::KIND_FILE_REF, "plaintext": "held file reference",
+            "max_total_msat": total, "wait_ack_ms": 0, "deliver_when_reachable": true});
+        let response = common::test_router(setup.state.clone()).oneshot(Request::builder().method("POST")
+            .uri("/api/v1/messages/compose").header("authorization", common::auth_header(&setup.state))
+            .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        json(response).await.1
+    }
+
+    #[tokio::test]
+    async fn held_file_is_readmitted_within_its_caps_and_delivered_once() {
+        // The contact comes back on a new connection and asks for admission
+        // again. A held file pays that admission within its consented total,
+        // like a held chat message, and is delivered once.
+        let fx = setup(1_000, false).await;
+        let op = id();
+        let held = hold_file(&fx, &op, 50_000).await;
+        assert_eq!(held["state"], "held", "{held}");
+        let before = fx.payer.get_balance_msat().await.unwrap();
+        fx.transport.online.store(true, Ordering::SeqCst);
+        fx.state.peer_prices.update_kind_price(fx.peer, konsensus_core::kind::KIND_FILE_REF, 1_000, 850_000).await;
+        for _ in 0..2 {
+            konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        }
+        let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
+        assert!(matches!(row.state.as_str(), "paid" | "sent"), "{row:?}");
+        assert_eq!(row.message_id.as_deref(), held["message_id"].as_str(), "same sealed file reference");
+        assert_eq!(row.readmission_msat, 1_000);
+        assert_eq!(fx.transport.proofs.load(Ordering::SeqCst), 1, "one admission");
+        assert_eq!(fx.transport.messages.load(Ordering::SeqCst), 1, "delivered once");
+        assert_eq!(fx.payer.get_balance_msat().await.unwrap(), before - 2_000, "admission once, file once");
+    }
+
+    #[tokio::test]
+    async fn held_file_whose_caps_cannot_cover_readmission_is_abandoned_unpaid() {
+        // 8,000 msat covers the file alone (1,000 + 5,000 fee ceiling) but not
+        // admission plus file (12,000): refused before admission, unpaid.
+        let fx = setup(1_000, false).await;
+        let op = id();
+        assert_eq!(hold_file(&fx, &op, 8_000).await["state"], "held");
+        let before = fx.payer.get_balance_msat().await.unwrap();
+        fx.transport.online.store(true, Ordering::SeqCst);
+        fx.state.peer_prices.update_kind_price(fx.peer, konsensus_core::kind::KIND_FILE_REF, 1_000, 850_000).await;
+        konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
+        assert_eq!(row.state, "abandoned", "{row:?}");
+        assert!(row.last_error.as_deref().is_some_and(|e| e.starts_with("price_above_consent") && e.contains("cap")),
+            "abandoned for the cap, not for being a file: {:?}", row.last_error);
+        assert_eq!(row.readmission_msat, 0);
+        assert_eq!(fx.transport.proofs.load(Ordering::SeqCst), 0, "no admission paid");
+        assert_eq!(fx.payer.get_balance_msat().await.unwrap(), before, "nothing paid");
+        assert_eq!(fx.transport.messages.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test]
     async fn signed_message_price_above_the_recipient_ceiling_abandons_unpaid() {
         let fx = setup(2_000, false).await;
