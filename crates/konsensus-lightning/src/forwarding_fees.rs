@@ -51,6 +51,17 @@ pub(crate) fn default_tariff(
     Some(config)
 }
 
+/// Channel config new channels start with (inbound and outbound), so a peer's
+/// first channel_update and the invoices it issues already carry the small
+/// fee. The reconciliation below covers channels opened before this existed.
+pub fn default_channel_config() -> ChannelConfig {
+    ChannelConfig {
+        forwarding_fee_base_msat: DEFAULT_FORWARDING_FEE_BASE_MSAT,
+        forwarding_fee_proportional_millionths: DEFAULT_FORWARDING_FEE_PPM,
+        ..Default::default()
+    }
+}
+
 /// Idempotent startup/ChannelReady reconciliation.
 pub(crate) fn apply(
     node: &ldk_node::Node,
@@ -195,5 +206,20 @@ mod tests {
         assert!(hub_ran);
         assert!(result.is_err());
         assert!(reconcile(|| Ok(()), || Ok(())).is_ok());
+    }
+
+    #[test]
+    fn new_channels_start_on_the_small_default_so_peers_never_see_the_stock_fee() {
+        let config = default_channel_config();
+        assert_eq!(
+            config.forwarding_fee_base_msat,
+            DEFAULT_FORWARDING_FEE_BASE_MSAT
+        );
+        assert_eq!(
+            config.forwarding_fee_proportional_millionths,
+            DEFAULT_FORWARDING_FEE_PPM
+        );
+        // Nothing left for the reconciliation to rewrite on a new channel.
+        assert!(default_tariff(PRIVATE, false, config).is_none());
     }
 }

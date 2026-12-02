@@ -179,6 +179,7 @@ impl LdkConfig {
             accept_forwards_to_priv_channels: self.forward_to_private_channels,
             our_to_self_delay: self.our_to_self_delay_blocks,
             work_admission: admission.map(ldk_node::config::WorkAdmissionCheck::new),
+            default_channel_config: Some(crate::forwarding_fees::default_channel_config()),
             ..Default::default()
         }
     }

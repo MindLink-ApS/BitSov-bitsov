@@ -1499,6 +1499,61 @@ async fn invoice_requested_creates_invoice_on_local_wallet() {
     );
 }
 
+/// A peer whose earlier sends failed has four stale unpaid invoices and one
+/// rate slot left. Making room spends that slot; the replacement must be
+/// issued on the same reservation, not refused as rate limited after an
+/// unpaid invoice was already deleted.
+#[tokio::test]
+async fn invoice_replacement_with_the_last_rate_slot_issues_the_new_invoice() {
+    use crate::peer_invoices::{INVOICE_EXPIRY_SECS, PEER_OUTSTANDING_CAP, PEER_RATE_BURST};
+    let peer = test_peer_id();
+    let lightning: Arc<dyn LightningProvider> =
+        Arc::new(konsensus_lightning::MockLightningProvider::new());
+    let mut invoices = ready_invoice_book().await;
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let started = std::time::Instant::now();
+    let mut stale = Vec::new();
+    for n in 0..PEER_RATE_BURST - 1 {
+        invoices.try_issue(&peer, started, unix).unwrap();
+        // The first attempts were refused after the rate check and left nothing.
+        if n < PEER_RATE_BURST - 1 - PEER_OUTSTANDING_CAP {
+            continue;
+        }
+        let invoice = lightning
+            .create_invoice(1_000, &format!("konsensus:old{n}"), INVOICE_EXPIRY_SECS)
+            .await
+            .unwrap();
+        // Issued a minute ago and never paid: the payer's route had failed.
+        invoices.commit_message(peer, invoice.payment_hash.clone(), unix - 60, unix + 60);
+        stale.push(invoice.payment_hash);
+    }
+    assert_eq!(lightning.list_payments(10).await.unwrap().len(), PEER_OUTSTANDING_CAP);
+
+    handle_invoice_requested(
+        &peer, "last-slot", 1_000, "konsensus message", &admission_pricing(),
+        &crate::session_handler::ConfiguredPriceCeilingCache::new(), &lightning,
+        &make_gossip_test_transport(), "127.0.0.1".parse().unwrap(),
+        &mut crate::invoice_refusals::RefusalLimits::default(), 0, &mut invoices,
+        &session_with(&peer).await,
+    )
+    .await;
+
+    let payments = lightning.list_payments(10).await.unwrap();
+    assert!(
+        lightning.get_payment_status(&stale[0]).await.is_err(),
+        "the oldest stale invoice was replaced"
+    );
+    assert_eq!(
+        payments.len(),
+        PEER_OUTSTANDING_CAP,
+        "the replacement was issued, not refused as rate limited"
+    );
+    assert!(payments.iter().any(|p| p.memo.as_deref() == Some("konsensus:last-slot")));
+}
+
 #[tokio::test]
 async fn generic_invoice_handler_cannot_issue_block_purpose_invoices() {
     let lightning: Arc<dyn LightningProvider> = Arc::new(konsensus_lightning::MockLightningProvider::new());
