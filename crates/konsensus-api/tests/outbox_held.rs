@@ -15,7 +15,8 @@ use tower::ServiceExt;
 
 const CAPABILITY: &str = "message_held_delivery_v1";
 
-use konsensus_core::traits::lightning::{ChannelInfo, Invoice, LightningError, PaymentDetails, PaymentDirection};
+use konsensus_core::traits::lightning::{ChannelInfo, Invoice, LightningError, PaymentDetails, PaymentDirection, PaymentStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A test wallet over another: it can report a fixed routing fee on every
 /// outgoing payment and list a fixed set of channels.
@@ -23,12 +24,21 @@ struct Wrapped {
     inner: Arc<dyn LightningProvider>,
     fee_msat: Option<u64>,
     channels: Option<Vec<ChannelInfo>>,
+    /// While set, a settled outgoing payment is reported in flight without its
+    /// preimage: the sender has dispatched it but has not seen the proof yet.
+    hold_settlement: Option<Arc<AtomicBool>>,
 }
 
 impl Wrapped {
     fn fee(&self, mut details: PaymentDetails) -> PaymentDetails {
         if let (Some(fee), PaymentDirection::Outgoing) = (self.fee_msat, details.direction) {
             details.fee_msat = Some(fee);
+        }
+        if self.hold_settlement.as_ref().is_some_and(|hold| hold.load(Ordering::SeqCst))
+            && details.direction == PaymentDirection::Outgoing
+        {
+            details.status = PaymentStatus::InFlight;
+            details.preimage = None;
         }
         details
     }
@@ -126,11 +136,18 @@ struct Options {
     prior_admission: bool,
     /// Channels the wallet lists; `None` lists none (the wallet decides).
     channels: Option<Vec<ChannelInfo>>,
+    /// The node keeps an encrypted plaintext cache of its messages.
+    plaintext_cache: bool,
+    /// See [`Wrapped::hold_settlement`].
+    hold_settlement: Option<Arc<AtomicBool>>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { network: "regtest", session: true, ln_key: true, unsigned_ln_key: false, prior_admission: true, channels: None }
+        Self {
+            network: "regtest", session: true, ln_key: true, unsigned_ln_key: false, prior_admission: true,
+            channels: None, plaintext_cache: false, hold_settlement: None,
+        }
     }
 }
 
@@ -164,11 +181,13 @@ async fn fixture_on(
     sessions: Arc<konsensus_crypto::SessionManager>,
 ) -> Fixture {
     let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new());
-    let mut state = match options.channels.clone() {
-        Some(channels) => common::test_state_with_lightning(Arc::new(Wrapped {
-            inner: wallet.clone(), fee_msat: None, channels: Some(channels),
-        })),
-        None => common::test_state_with_lightning(wallet.clone()),
+    let mut state = if options.channels.is_some() || options.hold_settlement.is_some() {
+        common::test_state_with_lightning(Arc::new(Wrapped {
+            inner: wallet.clone(), fee_msat: None, channels: options.channels.clone(),
+            hold_settlement: options.hold_settlement.clone(),
+        }))
+    } else {
+        common::test_state_with_lightning(wallet.clone())
     };
     Arc::get_mut(&mut state).unwrap().session_manager = sessions;
     if options.unsigned_ln_key {
@@ -184,6 +203,9 @@ async fn fixture_on(
     mutable.storage = db.clone();
     mutable.transport = transport.clone();
     mutable.introduction.network = Some(options.network.into());
+    if options.plaintext_cache {
+        mutable.plaintext_cipher = Some(Arc::new(common::test_plaintext_cipher()));
+    }
     if options.prior_admission {
         let mut earlier = OutboxOperation::prepared(uuid::Uuid::new_v4().to_string(), peer.to_hex(), 0, "earlier".into());
         earlier.state = "acked".into();
@@ -769,7 +791,7 @@ mod readmission_ceiling {
         let payee = Arc::new(SharedMockProvider::new(&ledger, "payee", 0).unwrap());
         let (peer, sessions) = contact(true).await;
         let mut state = common::test_state_with_lightning(Arc::new(Wrapped {
-            inner: payer.clone(), fee_msat, channels: None,
+            inner: payer.clone(), fee_msat, channels: None, hold_settlement: None,
         }));
         let payee_key = payee.get_node_pubkey().await.unwrap();
         state.peer_ln_pubkeys.lock().await.insert(peer, konsensus_api::state::PeerLightningKey::Verified(payee_key));
@@ -1205,3 +1227,53 @@ async fn a_zero_fresh_quote_is_never_sent_unpaid() {
     }
     assert!(payments.len() <= 1, "paid at most once: {payments:?}");
 }
+
+#[tokio::test]
+async fn a_failed_write_after_sealing_leaves_a_row_a_retry_completes() {
+    // The ratchet advances when the message is sealed. The operation's row is
+    // written before that, so a failed write (or a stop) after sealing never
+    // leaves a sealed message this node has no record of; a retry of the same
+    // request finishes the hold. Nothing is paid or sent meanwhile.
+    let fx = fixture(Options::default()).await;
+    for trigger in [
+        "CREATE TRIGGER refuse_held_insert BEFORE INSERT ON outbox_operations WHEN NEW.state = 'held' \
+         BEGIN SELECT RAISE(ABORT, 'storage full'); END",
+        "CREATE TRIGGER refuse_held_update BEFORE UPDATE ON outbox_operations WHEN NEW.state = 'held' \
+         BEGIN SELECT RAISE(ABORT, 'storage full'); END",
+    ] {
+        sqlx::query(trigger).execute(fx.db.pool()).await.unwrap();
+    }
+    let op = id();
+    let (status, body) = fx.compose(&op, "written first", true, 50_000).await;
+    assert!(!status.is_success(), "the hold could not be recorded: {status} {body}");
+    let row = fx.row(&op).await.expect("a row exists for a message whose ratchet step was taken");
+    assert_eq!(row.state, "prepared", "{row:?}");
+    assert!(row.payment_hash.is_none() && row.settled_msat == 0, "{row:?}");
+    assert_eq!(fx.payments().await, 0);
+    assert!(fx.sent().is_empty());
+    // The sweep never pays or sends it, even with the contact reachable.
+    fx.connect();
+    fx.price(2_000).await;
+    fx.sweep().await;
+    assert_eq!(fx.payments().await, 0, "an unsealed row is never paid");
+    assert!(fx.sent().is_empty());
+    fx.transport.connected.lock().unwrap().clear();
+    for trigger in ["refuse_held_insert", "refuse_held_update"] {
+        sqlx::query(&format!("DROP TRIGGER {trigger}")).execute(fx.db.pool()).await.unwrap();
+    }
+    let (status, held) = fx.compose(&op, "written first", true, 50_000).await;
+    assert_eq!(status, StatusCode::OK, "{held}");
+    assert_eq!(held["state"], "held", "{held}");
+    assert!(!held["message_id"].as_str().unwrap_or_default().is_empty(), "{held}");
+    assert_eq!(held["held_until"].as_i64(), Some(row.created_at + HELD_TTL_MS), "deadline from the first request");
+    let (status, again) = fx.compose(&op, "written first", true, 50_000).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["message_id"], held["message_id"], "sealed once");
+    fx.connect();
+    fx.sweep().await;
+    let row = fx.row(&op).await.unwrap();
+    assert!(matches!(row.state.as_str(), "paid" | "sent"), "{row:?}");
+    assert_eq!(row.message_id.as_deref(), held["message_id"].as_str());
+    assert_eq!(fx.payments().await, 1, "exactly one payment");
+}
+

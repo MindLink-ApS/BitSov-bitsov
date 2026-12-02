@@ -80,8 +80,34 @@ fn admission_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(Default::default)
 }
 
+/// A hold whose row was written but whose message was never sealed (a write
+/// failed, or the node stopped, after the row and before the sealed draft
+/// was saved). It is `prepared` with its deadline but without a draft or any
+/// payment evidence: it is not held-origin ([`origin`]), nothing pays or
+/// sends it, and a retry of the same request finishes the hold.
+pub(super) fn unsealed(op: &OutboxOperation, digest: &str) -> bool {
+    op.state == "prepared"
+        && op.request_hash == digest
+        && op.held_until.is_some()
+        && op.message_id.is_none()
+        && op.payment_hash.is_none()
+        && op.admission_payment_hash.is_none()
+        && op.settled_msat == 0
+        && op.readmission_msat == 0
+        && recovery(op).is_ok_and(|data| {
+            data.held.is_some()
+                && data.draft.is_none()
+                && !data.dispatched
+                && !data.admission_pending
+                && !data.envelope_ready
+                && data.settlement.is_none()
+        })
+}
+
 /// Hold a new operation for an offline contact. Caller holds the operation
-/// lock and has checked that no row exists for `id`.
+/// lock; `existing` is this id's row, which is either absent or
+/// [`unsealed`].
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn compose(
     auth: MeteredSpend,
     state: Arc<AppState>,
@@ -90,6 +116,7 @@ pub(super) async fn compose(
     peer: NodeId,
     id: String,
     digest: String,
+    existing: Option<OutboxOperation>,
 ) -> Result<Json<ComposeResponse>, ApiError> {
     check_opt_in(&state, &req)?;
     if auth.is_metered() {
@@ -141,6 +168,35 @@ pub(super) async fn compose(
     {
         return Err(ApiError::OperationConflict("held_queue_full"));
     }
+    let terms = HeldTerms {
+        max_total_msat,
+        max_recipient_msat,
+        max_routing_fee_msat: req.max_routing_fee_msat,
+        plaintext_cache: None,
+    };
+    // The row is written before the ratchet advances, so a failed write or a
+    // stop after sealing never leaves a sealed message without its operation.
+    // Until the sealed draft is saved below it is `prepared` with no draft:
+    // nothing pays or sends it, and a retry of this request finishes the hold.
+    let mut op = match existing {
+        Some(op) if unsealed(&op, &digest) => op,
+        Some(op) => return Err(mismatch(&op)),
+        None => {
+            let mut op = OutboxOperation::prepared(id, peer.to_hex(), req.kind, digest);
+            // The deadline is fixed when the row is first written.
+            op.held_until = Some(op.created_at.saturating_add(HELD_TTL_MS));
+            encode(&mut op, &Recovery {
+                caller: caller(&auth),
+                admission_fee_msat: Some(0),
+                held: Some(terms.clone()),
+                ..Default::default()
+            })?;
+            if !state.storage.insert_outbox_operation(&op).await.map_err(storage)? {
+                return Err(ApiError::Conflict("operation changed concurrently; read its current state".into()));
+            }
+            op
+        }
+    };
     // Seal once: the ratchet advances here and the message id never changes.
     let message = state.session_manager.encrypt(&peer, req.plaintext.as_bytes()).await.map_err(|e| {
         ApiError::from_encrypt_failure(e, |e| ApiError::BadRequest(format!(
@@ -154,25 +210,16 @@ pub(super) async fn compose(
     ).references(references).build();
     let plaintext_cache = state.plaintext_cipher.as_ref()
         .and_then(|cipher| cipher.encrypt(&draft.id.to_hex(), req.plaintext.as_bytes()).ok());
-    let mut op = OutboxOperation::prepared(id, peer.to_hex(), req.kind, digest);
     op.state = "held".into();
-    op.held_until = Some(op.created_at.saturating_add(HELD_TTL_MS));
     op.message_id = Some(draft.id.to_hex());
     encode(&mut op, &Recovery {
         caller: caller(&auth),
         admission_fee_msat: Some(0),
         draft: Some(draft),
-        held: Some(HeldTerms {
-            max_total_msat,
-            max_recipient_msat,
-            max_routing_fee_msat: req.max_routing_fee_msat,
-            plaintext_cache,
-        }),
+        held: Some(HeldTerms { plaintext_cache, ..terms }),
         ..Default::default()
     })?;
-    if !state.storage.insert_outbox_operation(&op).await.map_err(storage)? {
-        return Err(ApiError::Conflict("operation changed concurrently; read its current state".into()));
-    }
+    save(&state, &mut op).await?;
     tracing::info!(operation_id = %op.operation_id, peer = %peer, "message held until the contact is reachable");
     Ok(Json(response(&state.lightning_backend, &op, false)?))
 }
@@ -183,7 +230,7 @@ pub(super) async fn compose(
 /// delivers it (paying the message only) or expires it, exactly once; any
 /// other send returns to `prepared`.
 pub(super) fn undispatched_state(op: &OutboxOperation, data: &Recovery) -> &'static str {
-    if data.held.is_some() && op.held_until.is_some() && op.settled_msat == 0 {
+    if origin(op, data) && op.settled_msat == 0 {
         "held"
     } else {
         "prepared"
@@ -191,9 +238,10 @@ pub(super) fn undispatched_state(op: &OutboxOperation, data: &Recovery) -> &'sta
 }
 
 /// A row that was held: it keeps its consented caps and its deadline for
-/// life, whatever state an attempt to pay it left behind.
+/// life, whatever state an attempt to pay it left behind. Only a sealed hold
+/// counts; an [`unsealed`] row is never put on hold without its draft.
 pub(super) fn origin(op: &OutboxOperation, data: &Recovery) -> bool {
-    data.held.is_some() && op.held_until.is_some()
+    data.held.is_some() && op.held_until.is_some() && data.draft.is_some()
 }
 
 /// The message payment is provably not made: never dispatched, or dispatched
@@ -313,6 +361,9 @@ async fn finish_unpaid(state: &AppState, op: &mut OutboxOperation, to: &str, rea
 async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -> Result<(), ApiError> {
     let mut data = recovery(&op)?;
     let terms = data.held.clone().ok_or_else(|| storage("held operation without consented caps"))?;
+    if data.draft.is_none() {
+        return Err(storage("held operation without its sealed message"));
+    }
     let kind = u16::try_from(op.kind).map_err(storage)?;
     // Pay only the contact's identity-bound key, learned on this connection.
     if !matches!(state.peer_ln_pubkeys.lock().await.get(&peer), Some(PeerLightningKey::Verified(_))) {

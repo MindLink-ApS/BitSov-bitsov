@@ -844,11 +844,13 @@ async fn compose_locked(
     let digest = request_digest(&peer, &req)?;
     // Sender-held delivery applies only to a new operation for an offline
     // contact; a connected contact is paid now, as without the opt-in.
-    if req.deliver_when_reachable
-        && state.storage.get_outbox_operation(&id).await.map_err(storage)?.is_none()
-        && !state.transport.is_connected(&peer).await
+    // A row whose hold was recorded but never sealed is only ever finished
+    // as a hold, whatever this retry asks or the contact's link.
+    let existing = state.storage.get_outbox_operation(&id).await.map_err(storage)?;
+    if existing.as_ref().is_some_and(|op| held::unsealed(op, &digest))
+        || (existing.is_none() && req.deliver_when_reachable && !state.transport.is_connected(&peer).await)
     {
-        return held::compose(auth, state, req, references, peer, id, digest).await;
+        return held::compose(auth, state, req, references, peer, id, digest, existing).await;
     }
     let mut op = OutboxOperation::prepared(id.clone(), peer.to_hex(), req.kind, digest.clone());
     encode(
