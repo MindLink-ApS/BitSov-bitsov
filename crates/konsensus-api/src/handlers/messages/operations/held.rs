@@ -433,8 +433,11 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
     // price is held to the same per-message ceiling, before admission is paid.
     // A held file reference pays re-admission within the same consented total;
     // its own price counts against that total before admission is paid.
+    // A re-admission quote that prices the message at zero is refused before
+    // admission is paid: no admission is settled for a message left unsent.
     let readmission = super::super::compose::Readmission::for_cap(Some(total_left))
-        .with_message_ceiling(terms.max_recipient_msat);
+        .with_message_ceiling(terms.max_recipient_msat)
+        .requiring_paid_message();
     let readmission = if kind == konsensus_core::kind::KIND_CHAT { readmission } else { readmission.allow_non_chat_within_cap() };
     let mut charge = super::super::compose::FirstContactCharge::for_operation(operation.clone());
     let paid = super::super::compose::create_metered_payment_proof(

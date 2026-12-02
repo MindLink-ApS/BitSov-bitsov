@@ -503,6 +503,10 @@ pub(crate) struct Readmission {
     /// file reference, whose own consent covers admission plus the file).
     /// Off for every other capped non-chat send, which refuses before a quote.
     non_chat_within_cap: bool,
+    /// The message is sent only with a payment (a held message): a
+    /// re-admission quote that prices it at zero is refused before admission
+    /// is paid, so no admission is ever settled for a message left unsent.
+    paid_message_only: bool,
 }
 
 impl Readmission {
@@ -525,6 +529,11 @@ impl Readmission {
     /// counts against the cap before admission is paid.
     pub(crate) fn allow_non_chat_within_cap(mut self) -> Self {
         self.non_chat_within_cap = true;
+        self
+    }
+    /// Refuse, unpaid, a re-admission quote that prices the message at zero.
+    pub(crate) fn requiring_paid_message(mut self) -> Self {
+        self.paid_message_only = true;
         self
     }
 
@@ -811,6 +820,7 @@ async fn readmit_then_pay(
             message_ceiling_msat: readmission.message_ceiling_msat,
             message_all_in_msat: (kind != Some(konsensus_core::kind::KIND_CHAT)).then_some(message_all_in),
             message_principal_msat: (kind != Some(konsensus_core::kind::KIND_CHAT)).then_some(amount_msat),
+            paid_message_only: readmission.paid_message_only,
         };
         charge.readmission_blocks_message = true;
         // Remaining call-wide cap (not the original total) — finding 4.
@@ -1589,6 +1599,8 @@ struct Readmit<'a> {
     /// The send's own principal in that case: it, not the quote's chat
     /// price, is what a direct channel must carry after the admission.
     message_principal_msat: Option<u64>,
+    /// See [`Readmission::requiring_paid_message`].
+    paid_message_only: bool,
 }
 
 /// Record of one admission attempt to one peer.
@@ -3244,6 +3256,15 @@ async fn first_contact_admission_at(
             "{peer_id} asks {message_price} msat for this message with admission again, above the \
              consented {ceiling} msat per-message ceiling; no invoice was paid."
         )).with_reason(READMISSION_REQUIRED));
+    }
+    // A message sent only with a payment is never re-priced to zero: refuse
+    // this quote before anything is reserved or paid, so no admission is
+    // settled for a message that would then stay unsent.
+    if message_price == 0 && readmit.as_ref().is_some_and(|r| r.reprice_message && r.paid_message_only) {
+        return Err(ApiError::NotDispatched(format!(
+            "{peer_id} prices this message at zero with admission again; it is sent only with a \
+             payment, so no invoice was paid."
+        )).with_reason("zero_message_price"));
     }
     // G1: the caller reserved the aggregate cap once before this invoice was
     // requested and resolves that same reservation once with the actual total.

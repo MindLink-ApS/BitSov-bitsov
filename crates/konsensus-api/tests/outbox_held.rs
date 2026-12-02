@@ -1064,10 +1064,10 @@ mod readmission_ceiling {
 
     #[tokio::test]
     async fn a_zero_message_price_in_the_readmission_quote_never_sends_unpaid() {
-        // The contact's signed re-admission quote prices the message at 0, so
-        // the payment step returns a zero proof with no payment behind it. A
-        // held message never leaves with such a proof: it stays held, and is
-        // sent only once a real price is paid.
+        // The contact's signed re-admission quote prices the message at 0. A
+        // held message is never sent without a payment, so that quote is
+        // refused before its admission is paid: nothing is paid or sent, the
+        // message stays held, and it is sent only once a real price is paid.
         let fx = setup(0, false).await;
         let op = id();
         assert_eq!(hold(&fx, &op, "never free", None).await["state"], "held");
@@ -1080,17 +1080,21 @@ mod readmission_ceiling {
         let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
         assert_eq!(row.state, "held", "{row:?}");
         assert_eq!(row.settled_msat, 0);
-        // The next attempt pays the contact's real price and sends once.
+        assert_eq!(row.readmission_msat, 0, "no admission settled for a zero quote: {row:?}");
+        assert_eq!(fx.transport.proofs.load(Ordering::SeqCst), 0, "no admission paid");
+        assert_eq!(fx.payer.get_balance_msat().await.unwrap(), before, "nothing paid on the zero quote");
+        // The contact quotes a real price: the next sweep pays admission and
+        // the message once each and sends the sealed message once.
+        fx.transport.signed_message_msat.store(1_000, Ordering::SeqCst);
         konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
         let amounts = fx.transport.message_amounts.lock().unwrap().clone();
-        assert!(amounts.iter().all(|amount| *amount >= 1_000), "every sent envelope is paid: {amounts:?}");
+        assert_eq!(amounts, vec![1_000], "sent once, paid");
         let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
-        if !amounts.is_empty() {
-            assert!(matches!(row.state.as_str(), "paid" | "sent"), "{row:?}");
-            assert_eq!(u64::try_from(row.settled_msat).unwrap(), amounts[0]);
-            let spent = before - fx.payer.get_balance_msat().await.unwrap();
-            assert_eq!(spent, u64::try_from(row.readmission_msat).unwrap() + amounts[0], "admission + the message, both paid");
-        }
+        assert!(matches!(row.state.as_str(), "paid" | "sent"), "{row:?}");
+        assert_eq!(row.settled_msat, 1_000);
+        assert_eq!(row.readmission_msat, 1_000);
+        assert_eq!(fx.transport.proofs.load(Ordering::SeqCst), 1, "one admission");
+        assert_eq!(fx.payer.get_balance_msat().await.unwrap(), before - 2_000, "admission once, message once");
     }
 
     #[tokio::test]
