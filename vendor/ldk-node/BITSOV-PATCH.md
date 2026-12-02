@@ -1013,15 +1013,25 @@ local spend before its release (`tx_broadcaster.rs`, `chain/mod.rs`,
   attempt has reached the broadcaster. If the rollback's release is refused
   (an earlier broadcast of the txid is unresolved), the reservation is kept
   and the permit stays cancelled instead of the KV owner being removed.
+  A refused release and a failed write are told apart by type
+  (`AbandonFailure`), not by error value. When the rollback's own eviction
+  write fails, the KV owner is removed and the permit is cancelled again, so
+  no retry of the txid runs while its inputs are free.
+- **Renewal clears an earlier overlap.** Reopening a permit for a new
+  reservation also clears the overlap flag of a release that timed out
+  earlier. The in-flight count is kept, so a call still running is waited for.
 - **Release wait.** `LOCAL_SPEND_RELEASE_WAIT_SECS` (Esplora client timeout
   + 2 = 12 s) replaces `TX_BROADCAST_TIMEOUT_SECS + 2` (7 s); a compile-time
   check keeps it above the Electrum client timeout.
-- **Finality prunes permits.** `LocalSpends::finalized` returns the rows it
-  removed and the wallet drops their permits. Released spends keep their
+- **Finality prunes permits.** `LocalSpends::finalized` reports the rows it
+  removed and the wallet drops their permits, also for rows removed before a
+  later removal in the same pass failed. Released spends keep their
   cancelled permit so queued retries stay stopped.
 - **Blocking callers.** `Node::reconcile_local_spend` documents that it can
   wait for an in-flight broadcast; the adapter's reconciliation pass now runs
-  it in `spawn_blocking` with the operation gate moved into the closure.
+  it in `spawn_blocking` with the operation gate moved into the closure. A
+  row whose release fails, or has not returned when the pass budget ends, is
+  tried first in the next pass, once.
 
 Tests (`tx_broadcaster::bitsov_rebroadcast_tests`, `wallet::bitsov_money_tests`):
 quiet-window crossing then release, release wait bound, timed-out release
@@ -1029,8 +1039,10 @@ then late submission, dropped guard, permit renewal and pruning, stopping the
 worker mid-broadcast on Core RPC/Core REST stand-ins and mid-Esplora
 POST, identical re-reservation after release on all three stand-ins,
 finality dropping the permit, an Electrum blocking broadcast that outlives a
-stopped worker, and a queued retry held back while a re-reservation's
-broadcast-ready write is paused and then fails.
+stopped worker, a queued retry held back while a re-reservation's
+broadcast-ready write is paused and then fails, a failed re-reservation whose
+rollback write also fails, a renewal after a timed-out release, and a
+removal failure part-way through a finality pass.
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_
     cargo test --offline --locked -p konsensus-lightning -p konsensus-api
