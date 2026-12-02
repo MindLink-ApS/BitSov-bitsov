@@ -18,7 +18,7 @@ also live on the corresponding GitHub pre-release pages.
   `accept_third_party_tip = true`, and reports `third_party`. Every refusal happens before a password prompt or any file.
   Light and Cloud keep Mock. Existing configs are not migrated; the
   start-time explorer warning still covers them. Mainnet still needs
-  `[node] allow_mainnet = true` to start.
+  `[node] allow_mainnet = true` to start (#648).
 - Add `[calls] call_hangup_invoice_v1` (off by default; anything but `true`
   leaves it off). With it on at both ends, a hangup of a live call is paid
   only through an invoice the other node issues for that call
@@ -34,7 +34,7 @@ also live on the corresponding GitHub pre-release pages.
   `GET /api/v1/status` only while the switch is on; with it off, or to a peer
   without it, hangups are paid as before. Unpaid and duration-cap notices
   keep their existing path. No migration: the invoice is bound in the
-  existing call invoice bindings.
+  existing call invoice bindings (#623).
 
 ## [0.3.0-rc25] — 2026-11-22
 
