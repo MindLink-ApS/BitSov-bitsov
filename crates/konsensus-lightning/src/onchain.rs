@@ -94,15 +94,35 @@ async fn reconcile_local_spends_with<F, Fut>(
     }
     let pass = async {
         for reservation in reservations {
-            let _guard = node.onchain_operation_lock().lock_owned().await;
+            let guard = node.onchain_operation_lock().lock_owned().await;
             let txid = reservation.txid;
             // Advance before querying: one hung source lookup cannot starve
             // every later reservation across all subsequent bounded passes.
             *resume_after = Some(txid);
             match visible(txid.to_string()).await {
                 Ok(visible) => {
-                    if let Err(error) = node.reconcile_local_spend(txid, visible) {
-                        tracing::warn!(%txid, %error, "local spend reconciliation persistence failed");
+                    // A release can wait for a broadcast in flight. Run it off
+                    // the async workers, like the owner release. The gate moves
+                    // with it, so it stays held until the call returns even if
+                    // the pass budget ends first.
+                    let node = Arc::clone(node);
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
+                        node.reconcile_local_spend(txid, visible)
+                    })
+                    .await;
+                    match outcome {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => tracing::warn!(
+                            %txid,
+                            %error,
+                            "local spend reconciliation persistence failed"
+                        ),
+                        Err(error) => tracing::warn!(
+                            %txid,
+                            %error,
+                            "local spend reconciliation task failed; reservation retained"
+                        ),
                     }
                 }
                 Err(_) => {
