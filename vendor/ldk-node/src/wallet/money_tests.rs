@@ -27,6 +27,8 @@ struct LocalSpendFaultStore {
 	/// Local-spend writes still let through before one is paused and failed.
 	pause_after: AtomicUsize,
 	paused: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+	/// Local-spend removes still let through before every later one fails.
+	removes_left: AtomicUsize,
 }
 
 impl LocalSpendFaultStore {
@@ -38,6 +40,7 @@ impl LocalSpendFaultStore {
 			failed_removes: AtomicUsize::new(0),
 			pause_after: AtomicUsize::new(usize::MAX),
 			paused: Mutex::new(None),
+			removes_left: AtomicUsize::new(usize::MAX),
 		}
 	}
 
@@ -74,6 +77,26 @@ impl LocalSpendFaultStore {
 		true
 	}
 
+	/// Let `pass` local-spend removes through, then fail every later one.
+	fn fail_local_spend_removes_after(&self, pass: usize) {
+		self.removes_left.store(pass, Ordering::SeqCst);
+	}
+
+	fn remove_rejected(&self, primary_namespace: &str) -> bool {
+		if primary_namespace != "bitsov_local_spends" {
+			return false;
+		}
+		let left = self.removes_left.load(Ordering::SeqCst);
+		if left == usize::MAX {
+			return false;
+		}
+		if left > 0 {
+			self.removes_left.store(left - 1, Ordering::SeqCst);
+			return false;
+		}
+		true
+	}
+
 	fn fail_local_spend_persistence(&self, fail: bool) {
 		self.fail.store(fail, Ordering::SeqCst);
 	}
@@ -103,7 +126,7 @@ impl KVStoreSync for LocalSpendFaultStore {
 	fn remove(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
 	) -> io::Result<()> {
-		if self.rejects(primary_namespace) {
+		if self.rejects(primary_namespace) || self.remove_rejected(primary_namespace) {
 			self.failed_removes.fetch_add(1, Ordering::SeqCst);
 			return Err(io::Error::new(io::ErrorKind::Other, "injected local spend remove failure"));
 		}
@@ -1881,6 +1904,81 @@ fn finality_drops_the_spend_permit() {
 	advance_confirmations(&node.wallet, true, ANTI_REORG_DELAY + 1);
 	assert!(node.local_spend_reservations().iter().all(|row| row.txid != txid));
 	assert!(!node.tx_broadcaster.tracks_local_spend(txid));
+}
+
+/// A released transaction is reserved again and the BDK write fails, and so
+/// does the eviction write of the rollback. No reservation is left, so the
+/// permit must stay cancelled: a queued retry of the same transaction must
+/// not be offered with its inputs free.
+#[test]
+fn failed_re_reservation_with_a_failed_rollback_keeps_the_permit_cancelled() {
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund(&node.wallet);
+	let txid = send(&node.wallet);
+	let tx = node.wallet.local_spends.lock().unwrap().transaction(txid).unwrap();
+	age_reservation(&node, txid, local_spends::now() - local_spends::ABSENCE_WINDOW_SECS - 1, None);
+	node.reconcile_local_spend(txid, false).unwrap();
+	assert!(node.tx_broadcaster.local_spend_cancelled(txid));
+	// An uninitialized BDK persister fails every write; the reservation
+	// store keeps working.
+	let store = node.wallet.persister.lock().unwrap().kv_store.clone();
+	let replacement = KVStoreWalletPersister::new(store.clone(), node.logger.clone());
+	let original = std::mem::replace(&mut *node.wallet.persister.lock().unwrap(), replacement);
+	let result = {
+		let mut wallet = node.wallet.inner.lock().unwrap();
+		node.wallet.record_outgoing_transaction(&mut wallet, &tx, local_spends::SpendKind::Onchain)
+	};
+	*node.wallet.persister.lock().unwrap() = original;
+	assert_eq!(result, Err(Error::PersistenceFailed));
+	assert!(
+		node.local_spend_reservations().iter().all(|row| row.txid != txid),
+		"a never-broadcast re-reservation does not pin its inputs"
+	);
+	assert!(KVStoreSync::read(&*store, "bitsov_local_spends", "", &txid.to_string()).is_err());
+	assert!(
+		node.tx_broadcaster.local_spend_cancelled(txid),
+		"with no reservation left, retries of the transaction stay stopped"
+	);
+	use crate::tx_broadcaster::SpendSubmission;
+	assert!(!node.tx_broadcaster.submission_allowed(txid));
+}
+
+/// Two spends become final in the same pass and the second removal fails.
+/// The first reservation is already gone, so its permit must be dropped too.
+#[test]
+fn a_failed_removal_still_drops_permits_of_spends_already_finalized() {
+	let dir = tempfile::tempdir().unwrap();
+	let store = Arc::new(LocalSpendFaultStore::new());
+	let node = fault_node(dir.path(), &store);
+	fund(&node.wallet);
+	let first = send(&node.wallet);
+	let second = send(&node.wallet);
+	let txs: Vec<_> = [first, second]
+		.iter()
+		.map(|txid| node.wallet.local_spends.lock().unwrap().transaction(*txid).unwrap())
+		.collect();
+	let mut block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+	block.header.prev_blockhash = node.wallet.current_best_block().block_hash;
+	block.txdata = txs;
+	node.wallet.block_connected(&block, 2);
+	advance_confirmations(&node.wallet, true, ANTI_REORG_DELAY);
+	assert_eq!(node.local_spend_reservations().len(), 2);
+	store.fail_local_spend_removes_after(1);
+	let mut final_block = block.clone();
+	final_block.header.prev_blockhash = node.wallet.current_best_block().block_hash;
+	final_block.txdata.clear();
+	node.wallet.block_connected(&final_block, ANTI_REORG_DELAY + 1);
+	assert_eq!(store.failed_removes.load(Ordering::SeqCst), 1, "the second removal must fail");
+	let left: Vec<_> = node.local_spend_reservations().iter().map(|row| row.txid).collect();
+	assert_eq!(left.len(), 1, "one reservation was removed before the failure");
+	for txid in [first, second] {
+		assert_eq!(
+			node.tx_broadcaster.tracks_local_spend(txid),
+			left.contains(&txid),
+			"a removed reservation keeps no permit; a kept one keeps its permit"
+		);
+	}
 }
 
 /// A confirmed on-chain send is inside the rebroadcast window, so the

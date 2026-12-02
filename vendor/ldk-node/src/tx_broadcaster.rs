@@ -66,12 +66,14 @@ impl LocalSpendPermit {
         }
     }
 
-    /// A new reservation of this txid. A cancel or ambiguity left by an earlier,
-    /// released reservation does not apply to it.
+    /// A new reservation of this txid. A cancel, ambiguity or overlap left by
+    /// an earlier, released reservation does not apply to it. `inflight` is
+    /// kept: a call that is still running must still be waited for.
     fn reopen(&self, quiet_at: u64) {
         let mut state = self.state.lock().unwrap();
         state.cancelled = false;
         state.ambiguous = false;
+        state.overlapped = false;
         state.quiet_at = quiet_at;
     }
 
@@ -660,6 +662,34 @@ mod bitsov_rebroadcast_tests {
         assert!(broadcaster.submission_allowed(txid), "a new reservation of the same txid is offered");
         broadcaster.forget_local_spend(txid);
         assert!(!broadcaster.tracks_local_spend(txid));
+    }
+
+    #[test]
+    fn a_renewed_permit_does_not_inherit_an_earlier_overlap() {
+        let (_dir, node) = permit_node();
+        let broadcaster = &node.tx_broadcaster;
+        let txid = Txid::all_zeros();
+        let now = super::unix_now();
+        broadcaster.arm_local_spend(txid, now + 40);
+        let guard = broadcaster.begin_submission(txid).unwrap();
+        assert_eq!(
+            release_with_wait(broadcaster, txid, Duration::from_millis(10)),
+            Err(ReleaseRefused::InFlight)
+        );
+        broadcaster.renew_local_spend(txid, now + 40);
+        let (inflight, overlapped) = {
+            let permit = broadcaster.local_permits.lock().unwrap().get(&txid).cloned().unwrap();
+            let state = permit.state.lock().unwrap();
+            (state.inflight, state.overlapped)
+        };
+        assert_eq!(inflight, 1, "a call still running stays counted");
+        assert!(!overlapped, "the new reservation has not been released");
+        assert!(guard.finish());
+        assert_eq!(
+            broadcaster.stop_for_release(txid),
+            Ok(()),
+            "a submission that overlapped no release of the new reservation is not ambiguous"
+        );
     }
 
 }

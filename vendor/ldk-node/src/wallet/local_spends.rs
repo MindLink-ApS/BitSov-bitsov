@@ -361,10 +361,12 @@ impl LocalSpends {
 		Ok(())
 	}
 
-	/// Returns the txids whose reservation this removed.
-	pub(super) fn finalized(&mut self, tx: &Transaction) -> Result<Vec<Txid>, Error> {
+	/// Pushes each txid whose reservation this removed onto `removed`, also
+	/// those removed before an error.
+	pub(super) fn finalized(
+		&mut self, tx: &Transaction, removed: &mut Vec<Txid>,
+	) -> Result<(), Error> {
 		let txid = tx.compute_txid();
-		let mut removed = Vec::new();
 		if self.spends.contains_key(&txid) {
 			self.abandon(txid)?;
 			removed.push(txid);
@@ -388,7 +390,7 @@ impl LocalSpends {
 			self.abandon(id)?;
 			removed.push(id);
 		}
-		Ok(removed)
+		Ok(())
 	}
 
 	pub(super) fn bump_inputs(
