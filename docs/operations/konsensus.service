@@ -14,6 +14,8 @@ ExecStart=%h/.local/bin/konsensus start --config %h/.local/share/konsensus/konse
 Restart=on-failure
 RestartSec=10
 # The node allows 15s for Lightning, 10s for cleanup, and enforces a 30s deadline.
+# Keep this at 30s or more: a kill before the node finishes can force-close a
+# channel. See clean-stop.md.
 TimeoutStopSec=45
 StandardOutput=journal
 StandardError=journal
