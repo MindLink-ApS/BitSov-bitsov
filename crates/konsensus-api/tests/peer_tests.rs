@@ -2312,3 +2312,83 @@ async fn peers_export_read_scope_contains_only_listed_peer_fields() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
+
+/// `ln_pubkey` on the peers API is the contact's identity-signed Lightning key
+/// and nothing else: absent with no key and with an unsigned one, present on
+/// the list, single-peer and update responses once the key is verified.
+#[tokio::test]
+async fn peers_report_only_an_identity_signed_lightning_key() {
+    use konsensus_api::state::PeerLightningKey;
+    let state = test_state();
+    let auth = auth_header(&state);
+    let peer_id = {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[43u8; 32]);
+        NodeId::from_verifying_key(&signing.verifying_key())
+    };
+    let send = |method: &str, uri: String, body: Option<serde_json::Value>| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", &auth);
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        let req = req
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        let app = build_router(Arc::clone(&state));
+        async move {
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), 16384)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        }
+    };
+    let one = format!("/api/v1/peers/{}", peer_id.to_hex());
+    let added = send(
+        "POST",
+        "/api/v1/peers".into(),
+        Some(serde_json::json!({ "node_id": peer_id.to_hex(), "addr": "10.0.0.2:9735" })),
+    )
+    .await;
+    assert!(added.get("ln_pubkey").is_none(), "no key known: {added}");
+    let list = send("GET", "/api/v1/peers".into(), None).await;
+    assert!(list[0].get("ln_pubkey").is_none(), "no key known: {list}");
+
+    // A key advertised without a valid identity signature is never reported.
+    state
+        .peer_ln_pubkeys
+        .lock()
+        .await
+        .insert(peer_id, PeerLightningKey::Unsigned);
+    let list = send("GET", "/api/v1/peers".into(), None).await;
+    assert!(list[0].get("ln_pubkey").is_none(), "unsigned key: {list}");
+    assert!(send("GET", one.clone(), None).await.get("ln_pubkey").is_none());
+
+    let key = format!("02{}", "ab".repeat(32));
+    state
+        .peer_ln_pubkeys
+        .lock()
+        .await
+        .insert(peer_id, PeerLightningKey::Verified(key.clone()));
+    let list = send("GET", "/api/v1/peers".into(), None).await;
+    assert_eq!(list[0]["ln_pubkey"], key.as_str());
+    assert_eq!(send("GET", one.clone(), None).await["ln_pubkey"], key.as_str());
+    let updated = send(
+        "PUT",
+        one.clone(),
+        Some(serde_json::json!({ "label": "Signed key" })),
+    )
+    .await;
+    assert_eq!(updated["ln_pubkey"], key.as_str());
+
+    // A later unsigned announcement withdraws the key from the response too.
+    state
+        .peer_ln_pubkeys
+        .lock()
+        .await
+        .insert(peer_id, PeerLightningKey::Unsigned);
+    assert!(send("GET", one, None).await.get("ln_pubkey").is_none());
+}

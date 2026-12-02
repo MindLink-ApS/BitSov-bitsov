@@ -43,6 +43,15 @@ pub struct PeerResponse {
     /// Only present when the peer is connected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
+    /// The contact's Lightning node key (compressed pubkey, lowercase hex),
+    /// only when the contact's identity key signed it. Absent when this node
+    /// holds no verified key for the contact: none announced since it last
+    /// connected (keys of contacts disconnected for a few minutes are
+    /// dropped), or its latest announcement was unsigned or invalid. A client
+    /// may match it against its own channel list to tell a direct channel
+    /// peer from a routed one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ln_pubkey: Option<String>,
 }
 
 /// Request to add a peer.
@@ -159,6 +168,7 @@ fn peer_response(
     connected: bool,
     local_id: &NodeId,
     info: Option<konsensus_core::traits::ConnectedPeerInfo>,
+    ln_pubkey: Option<String>,
 ) -> PeerResponse {
     PeerResponse {
         node_id: entry.node_id.to_hex(),
@@ -170,7 +180,19 @@ fn peer_response(
         safety_number: local_id.safety_number(&entry.node_id),
         tier: info.as_ref().map(|i| i.tier.clone()),
         capabilities: info.map(|i| i.capabilities),
+        ln_pubkey,
     }
+}
+
+/// The contact's identity-signed Lightning key, never an unverified one.
+async fn verified_ln_pubkey(state: &AppState, node_id: &NodeId) -> Option<String> {
+    state
+        .peer_ln_pubkeys
+        .lock()
+        .await
+        .get(node_id)
+        .and_then(|key| key.verified())
+        .map(str::to_owned)
 }
 
 /// `GET /api/v1/peers` — list all known peers with connection status.
@@ -202,7 +224,8 @@ async fn list_peers(
         } else {
             None
         };
-        peers.push(peer_response(entry, is_connected, local_id, info));
+        let ln_pubkey = verified_ln_pubkey(&state, &entry.node_id).await;
+        peers.push(peer_response(entry, is_connected, local_id, info, ln_pubkey));
     }
 
     Ok((read_at, diagnostics, Json(peers)))
@@ -225,11 +248,13 @@ async fn add_peer(
     Json(req): Json<AddPeerRequest>,
 ) -> Result<Json<PeerResponse>, ApiError> {
     let outcome = admit_peer(&state, &_auth.node_id, "http_admin", req, false).await?;
+    let ln_pubkey = verified_ln_pubkey(&state, &outcome.entry.node_id).await;
     Ok(Json(peer_response(
         &outcome.entry,
         false,
         state.identity.node_id(),
         None,
+        ln_pubkey,
     )))
 }
 
@@ -415,7 +440,14 @@ async fn get_peer(
     };
 
     let local_id = state.identity.node_id();
-    Ok(Json(peer_response(entry, is_connected, local_id, info)))
+    let ln_pubkey = verified_ln_pubkey(&state, &node_id).await;
+    Ok(Json(peer_response(
+        entry,
+        is_connected,
+        local_id,
+        info,
+        ln_pubkey,
+    )))
 }
 
 /// `PUT /api/v1/peers/:node_id` — update a peer's label, address, or auto-connect.
@@ -510,11 +542,13 @@ async fn update_peer(
         label: new_label,
         auto_connect: new_auto_connect,
     };
+    let ln_pubkey = verified_ln_pubkey(&state, &node_id).await;
     Ok(Json(peer_response(
         &result_entry,
         is_connected,
         local_id,
         info,
+        ln_pubkey,
     )))
 }
 
