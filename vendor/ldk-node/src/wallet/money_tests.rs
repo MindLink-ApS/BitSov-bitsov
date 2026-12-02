@@ -1592,6 +1592,149 @@ async fn core_and_electrum_do_not_broadcast_a_released_spend() {
 	}
 }
 
+/// Stopping the broadcast worker while a submission is in flight still ends
+/// that submission. The next release is refused once, because the call's
+/// outcome is unknown, and does not wait for it; the release after that frees
+/// the inputs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_the_worker_mid_broadcast_does_not_strand_the_reservation() {
+	for backend in [ChainBackend::Electrum, ChainBackend::CoreRpc, ChainBackend::CoreRest] {
+		let stand = Arc::new(HoldBroadcast {
+			posts: Mutex::new(Vec::new()),
+			entered: AtomicBool::new(false),
+			proceed: tokio::sync::Notify::new(),
+		});
+		let (_dir, node) = node_for_backend(backend);
+		node.chain_source.set_broadcast_stand_in(
+			Arc::clone(&stand) as Arc<dyn crate::chain::BroadcastStandIn>,
+		);
+		let (stop, worker) = start_broadcast_worker(&node);
+		fund(&node.wallet);
+		let txid = send(&node.wallet);
+		let started_wait = std::time::Instant::now();
+		while !stand.entered.load(Ordering::SeqCst) {
+			assert!(
+				started_wait.elapsed() < std::time::Duration::from_secs(2),
+				"the broadcast must be in flight before the worker stops"
+			);
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		stop.send(()).unwrap();
+		worker.await.unwrap();
+		age_reservation(&node, txid, local_spends::now() - local_spends::ABSENCE_WINDOW_SECS - 1, None);
+		assert_released_after_one_refusal(&node, txid);
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_the_worker_mid_esplora_post_does_not_strand_the_reservation() {
+	let dir = tempfile::tempdir().unwrap();
+	let gate = Arc::new(HoldGate {
+		posts: Mutex::new(Vec::new()),
+		entered: AtomicBool::new(false),
+		proceed: tokio::sync::Notify::new(),
+	});
+	let mut builder = crate::Builder::new();
+	builder.set_network(bitcoin::Network::Regtest);
+	builder.set_entropy_seed_bytes([73; 64]);
+	builder.set_storage_dir_path(dir.path().to_str().unwrap().into());
+	builder.set_chain_source_esplora_with_transport(
+		"https://chain.invalid".into(),
+		None,
+		Arc::clone(&gate) as Arc<dyn HttpTransport>,
+	);
+	let node = builder.build().unwrap();
+	let (stop, worker) = start_broadcast_worker(&node);
+	fund(&node.wallet);
+	let txid = send(&node.wallet);
+	for _ in 0..100 {
+		tokio::task::yield_now().await;
+		if gate.entered.load(Ordering::SeqCst) {
+			break;
+		}
+	}
+	assert!(gate.entered.load(Ordering::SeqCst), "the POST must be in flight before the worker stops");
+	stop.send(()).unwrap();
+	worker.await.unwrap();
+	age_reservation(&node, txid, local_spends::now() - local_spends::ABSENCE_WINDOW_SECS - 1, None);
+	assert_released_after_one_refusal(&node, txid);
+}
+
+fn assert_released_after_one_refusal(node: &crate::Node, txid: Txid) {
+	let started = std::time::Instant::now();
+	assert!(node.reconcile_local_spend(txid, false).is_err(), "an interrupted call is refused once");
+	assert!(
+		started.elapsed() < std::time::Duration::from_secs(5),
+		"release must not wait for a submission the stopped worker dropped"
+	);
+	assert!(node.local_spend_reservations().iter().any(|row| row.txid == txid));
+	node.reconcile_local_spend(txid, false).unwrap();
+	assert!(
+		node.local_spend_reservations().iter().all(|row| row.txid != txid),
+		"the next release frees the inputs"
+	);
+}
+
+/// The same input drained to the same address at the same fee and tip gives
+/// the same txid. A new reservation of that transaction after a release must
+/// be broadcast, including a retry that was already queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identical_spend_reserved_after_release_is_broadcast() {
+	for backend in [ChainBackend::Electrum, ChainBackend::CoreRpc, ChainBackend::CoreRest] {
+		let stand = Arc::new(CountBroadcast { posts: Mutex::new(Vec::new()) });
+		let (_dir, node) = node_for_backend(backend);
+		node.chain_source.set_broadcast_stand_in(
+			Arc::clone(&stand) as Arc<dyn crate::chain::BroadcastStandIn>,
+		);
+		fund(&node.wallet);
+		let txid = send(&node.wallet);
+		let tx = node.wallet.local_spends.lock().unwrap().transaction(txid).unwrap();
+		age_reservation(&node, txid, local_spends::now() - local_spends::ABSENCE_WINDOW_SECS - 1, None);
+		node.reconcile_local_spend(txid, false).unwrap();
+		assert!(node.local_spend_reservations().iter().all(|row| row.txid != txid));
+		assert!(node.tx_broadcaster.local_spend_cancelled(txid));
+		{
+			let mut wallet = node.wallet.inner.lock().unwrap();
+			node.wallet
+				.record_outgoing_transaction(&mut wallet, &tx, local_spends::SpendKind::Onchain)
+				.unwrap();
+		}
+		assert!(node.local_spend_reservations().iter().any(|row| row.txid == txid));
+		assert!(!node.tx_broadcaster.local_spend_cancelled(txid));
+		let (stop, worker) = start_broadcast_worker(&node);
+		let started_wait = std::time::Instant::now();
+		while !stand.posts.lock().unwrap().contains(&txid) {
+			assert!(
+				started_wait.elapsed() < std::time::Duration::from_secs(2),
+				"the new reservation's transaction was not broadcast"
+			);
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		stop.send(()).unwrap();
+		worker.await.unwrap();
+	}
+}
+
+/// A spend that is final on chain cannot be released any more. Its permit is
+/// dropped instead of being kept for the life of the process.
+#[test]
+fn finality_drops_the_spend_permit() {
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund(&node.wallet);
+	let txid = send(&node.wallet);
+	assert!(node.tx_broadcaster.tracks_local_spend(txid));
+	let signed = node.wallet.local_spends.lock().unwrap().transaction(txid).unwrap();
+	let mut block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+	block.header.prev_blockhash = node.wallet.current_best_block().block_hash;
+	block.txdata = vec![signed];
+	node.wallet.block_connected(&block, 2);
+	assert!(node.tx_broadcaster.tracks_local_spend(txid), "a shallow confirmation keeps it");
+	advance_confirmations(&node.wallet, true, ANTI_REORG_DELAY + 1);
+	assert!(node.local_spend_reservations().iter().all(|row| row.txid != txid));
+	assert!(!node.tx_broadcaster.tracks_local_spend(txid));
+}
+
 /// A confirmed on-chain send is inside the rebroadcast window, so the
 /// confirmed-input guard is what keeps it off the broadcaster. A funding
 /// reservation is excluded before that guard runs. The node is restarted so

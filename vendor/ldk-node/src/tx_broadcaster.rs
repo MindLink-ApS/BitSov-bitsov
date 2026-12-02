@@ -24,13 +24,18 @@ struct PermitState {
     /// Unix second when retries must stop. This is the start of the quiet window.
     quiet_at: u64,
     inflight: usize,
-    /// A POST was in flight after the spend was no longer allowed to broadcast.
+    /// A submission ended (or was dropped) after a release had cancelled this
+    /// spend, so the absence lookup behind that release may be stale. The next
+    /// release is refused once and consumes this flag.
     ambiguous: bool,
+    /// A release gave up waiting while a submission was still in flight. That
+    /// submission makes the outcome ambiguous when it ends.
+    overlapped: bool,
 }
 
 /// In-memory stop for one reserved spend. The retry loop checks it before and
-/// after every submission. Release waits until no POST is in flight.
-struct LocalSpendPermit {
+/// after every submission. Release waits until no submission is in flight.
+pub(crate) struct LocalSpendPermit {
     state: StdMutex<PermitState>,
     idle: Condvar,
 }
@@ -43,6 +48,7 @@ impl LocalSpendPermit {
                 quiet_at,
                 inflight: 0,
                 ambiguous: false,
+                overlapped: false,
             }),
             idle: Condvar::new(),
         })
@@ -60,46 +66,70 @@ impl LocalSpendPermit {
         }
     }
 
-    /// Mark a POST as started. False means the caller must not send.
-    fn begin(&self) -> bool {
+    /// A new reservation of this txid. A cancel or ambiguity left by an earlier,
+    /// released reservation does not apply to it.
+    fn reopen(&self, quiet_at: u64) {
         let mut state = self.state.lock().unwrap();
-        if state.cancelled || unix_now() >= state.quiet_at {
-            return false;
-        }
-        state.inflight += 1;
-        true
+        state.cancelled = false;
+        state.ambiguous = false;
+        state.quiet_at = quiet_at;
     }
 
-    /// Finish the POST. False means it overlapped a cancel or the quiet window.
-    fn finish(&self) -> bool {
+    /// Mark a submission as started. `None` means the caller must not send.
+    fn begin(self: &Arc<Self>) -> Option<SubmissionGuard> {
+        let mut state = self.state.lock().unwrap();
+        if state.cancelled || unix_now() >= state.quiet_at {
+            return None;
+        }
+        state.inflight += 1;
+        Some(SubmissionGuard { permit: Some(Arc::clone(self)) })
+    }
+
+    /// End one submission. `dropped` means the call did not return, so its
+    /// outcome is unknown. Returns false when no further retry is allowed.
+    fn end(&self, dropped: bool) -> bool {
         let mut state = self.state.lock().unwrap();
         state.inflight = state.inflight.saturating_sub(1);
-        let allowed = !state.cancelled && unix_now() < state.quiet_at;
-        if !allowed {
+        // Only an overlap with a release makes the outcome ambiguous. Reaching
+        // the quiet window just stops further retries: the release comes a
+        // full quiet hour later.
+        if state.cancelled || state.overlapped || dropped {
             state.ambiguous = true;
         }
+        let allowed = !state.cancelled && unix_now() < state.quiet_at;
         if state.inflight == 0 {
+            state.overlapped = false;
             self.idle.notify_all();
         }
         allowed
     }
 
-    fn cancel_and_wait(&self, timeout: Duration) -> Result<(), ()> {
+    fn cancel_and_wait(&self, timeout: Duration) -> Result<(), ReleaseRefused> {
         let mut state = self.state.lock().unwrap();
         state.cancelled = true;
         let started = std::time::Instant::now();
         while state.inflight > 0 {
             let remaining = timeout.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return Err(());
+            if !remaining.is_zero() {
+                state = self.idle.wait_timeout(state, remaining).unwrap().0;
+                continue;
             }
-            let (guard, status) = self.idle.wait_timeout(state, remaining).unwrap();
-            state = guard;
-            if status.timed_out() && state.inflight > 0 {
-                return Err(());
+            // Still in flight. The reservation stays, so retries resume; the
+            // late submission marks the next release ambiguous when it ends.
+            state.overlapped = true;
+            if !state.ambiguous {
+                state.cancelled = false;
             }
+            return Err(ReleaseRefused::InFlight);
         }
-        if state.ambiguous { Err(()) } else { Ok(()) }
+        if state.ambiguous {
+            // This refusal is the one the ambiguity asked for. A later release
+            // follows a lookup made after every submission had ended. Retries
+            // stay stopped: a release was requested for this spend.
+            state.ambiguous = false;
+            return Err(ReleaseRefused::Ambiguous);
+        }
+        Ok(())
     }
 
     fn is_cancelled(&self) -> bool {
@@ -114,11 +144,50 @@ impl LocalSpendPermit {
     }
 }
 
-/// What the Esplora retry loop asks before and after each POST.
+/// Why a release did not free a reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReleaseRefused {
+    /// A submission was still running when the wait ended. Retries resume.
+    InFlight,
+    /// A submission ended after the cancel. Retries stay stopped; the next
+    /// release can proceed.
+    Ambiguous,
+}
+
+/// Held for the whole of one submission. Dropping it without [`Self::finish`]
+/// (for example when the broadcast worker is cancelled mid-call) still ends
+/// the submission, and marks its outcome as unknown.
+#[must_use]
+pub(crate) struct SubmissionGuard {
+    permit: Option<Arc<LocalSpendPermit>>,
+}
+
+impl SubmissionGuard {
+    /// A submission that no reservation tracks.
+    pub(crate) fn untracked() -> Self {
+        Self { permit: None }
+    }
+
+    /// The call returned. False means it overlapped a release or the quiet
+    /// window, and no further retry is allowed.
+    pub(crate) fn finish(mut self) -> bool {
+        self.permit.take().map_or(true, |permit| permit.end(false))
+    }
+}
+
+impl Drop for SubmissionGuard {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            permit.end(true);
+        }
+    }
+}
+
+/// What the broadcast paths ask before and around each submission.
 pub(crate) trait SpendSubmission: Send + Sync {
     fn submission_allowed(&self, txid: Txid) -> bool;
-    fn begin_submission(&self, txid: Txid) -> bool;
-    fn finish_submission(&self, txid: Txid) -> bool;
+    /// `None` means the caller must not send. The guard ends the submission.
+    fn begin_submission(&self, txid: Txid) -> Option<SubmissionGuard>;
 }
 
 use crate::logger::{log_error, LdkLogger};
@@ -166,16 +235,39 @@ where
         permit.set_quiet_at(quiet_at);
     }
 
-    /// Cancel retries and wait until any POST that already started has finished.
-    /// `Err` means the outcome is ambiguous or still in flight: keep the reservation.
-    pub(crate) fn stop_for_release(&self, txid: Txid) -> Result<(), ()> {
-        let permit = self.local_permits.lock().unwrap().get(&txid).cloned();
-        let Some(permit) = permit else { return Ok(()) };
-        permit.cancel_and_wait(Duration::from_secs(crate::config::TX_BROADCAST_TIMEOUT_SECS + 2))
+    /// A new reservation was just recorded for `txid` (none existed). A permit
+    /// left cancelled by an earlier, released reservation of the same txid is
+    /// reopened for it. Queued retries of the identical transaction are then
+    /// allowed again, which is what the new reservation wants.
+    pub(crate) fn renew_local_spend(&self, txid: Txid, quiet_at: u64) {
+        let mut permits = self.local_permits.lock().unwrap();
+        match permits.get(&txid) {
+            Some(permit) => permit.reopen(quiet_at),
+            None => {
+                permits.insert(txid, LocalSpendPermit::new(quiet_at));
+            },
+        }
     }
 
-    /// Eviction could not be persisted. Keep broadcasting unless a POST already
-    /// overlapped the cancelled release.
+    /// The spend is final on chain (or superseded by a final replacement).
+    /// Nothing can release it any more, so its permit is dropped. Released
+    /// spends keep their cancelled permit so queued retries stay stopped.
+    pub(crate) fn forget_local_spend(&self, txid: Txid) {
+        self.local_permits.lock().unwrap().remove(&txid);
+    }
+
+    /// Cancel retries and wait until any submission that already started has
+    /// finished. `Err` means the outcome is ambiguous or still in flight: keep
+    /// the reservation. The wait outlasts every backend client's own timeout,
+    /// so a slow but normal call ends before the release gives up.
+    pub(crate) fn stop_for_release(&self, txid: Txid) -> Result<(), ReleaseRefused> {
+        let permit = self.local_permits.lock().unwrap().get(&txid).cloned();
+        let Some(permit) = permit else { return Ok(()) };
+        permit.cancel_and_wait(Duration::from_secs(crate::config::LOCAL_SPEND_RELEASE_WAIT_SECS))
+    }
+
+    /// Eviction could not be persisted. Keep broadcasting unless a submission
+    /// already overlapped the cancelled release.
     pub(crate) fn resume_local_spend(&self, txid: Txid) {
         if let Some(permit) = self.local_permits.lock().unwrap().get(&txid).cloned() {
             permit.resume();
@@ -184,6 +276,11 @@ where
 
     pub(crate) fn local_spend_cancelled(&self, txid: Txid) -> bool {
         self.local_permits.lock().unwrap().get(&txid).is_some_and(|permit| permit.is_cancelled())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracks_local_spend(&self, txid: Txid) -> bool {
+        self.local_permits.lock().unwrap().contains_key(&txid)
     }
 
     // Save before the first await. A dropped/aborted worker leaves this package
@@ -227,17 +324,10 @@ where
         }
     }
 
-    fn begin_submission(&self, txid: Txid) -> bool {
+    fn begin_submission(&self, txid: Txid) -> Option<SubmissionGuard> {
         match self.local_permits.lock().unwrap().get(&txid).cloned() {
             Some(permit) => permit.begin(),
-            None => true,
-        }
-    }
-
-    fn finish_submission(&self, txid: Txid) -> bool {
-        match self.local_permits.lock().unwrap().get(&txid).cloned() {
-            Some(permit) => permit.finish(),
-            None => true,
+            None => Some(SubmissionGuard::untracked()),
         }
     }
 }
@@ -439,6 +529,101 @@ mod bitsov_rebroadcast_tests {
         assert_eq!(broadcaster.interrupted_broadcasts(), vec![vec![first.clone()]]);
         broadcaster.broadcast_transactions(&[&first]);
         assert!(queue.try_recv().is_err(), "incomplete package must remain coalesced");
+    }
+
+    fn permit_node() -> (tempfile::TempDir, crate::Node) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut builder = crate::Builder::new();
+        builder.set_storage_dir_path(dir.path().to_str().unwrap().to_owned());
+        let node = builder.build().unwrap();
+        (dir, node)
+    }
+
+    fn release_with_wait(
+        broadcaster: &TransactionBroadcaster<Arc<crate::logger::Logger>>, txid: Txid, wait: Duration,
+    ) -> Result<(), ReleaseRefused> {
+        let permit = broadcaster.local_permits.lock().unwrap().get(&txid).cloned().unwrap();
+        permit.cancel_and_wait(wait)
+    }
+
+    #[test]
+    fn crossing_the_quiet_window_mid_submission_does_not_block_a_later_release() {
+        let (_dir, node) = permit_node();
+        let broadcaster = &node.tx_broadcaster;
+        let txid = Txid::all_zeros();
+        let now = super::unix_now();
+        broadcaster.arm_local_spend(txid, now + 40);
+        let guard = broadcaster.begin_submission(txid).expect("allowed before the quiet window");
+        broadcaster.arm_local_spend(txid, now.saturating_sub(5));
+        assert!(!guard.finish(), "no retry once the quiet window has started");
+        assert!(!broadcaster.submission_allowed(txid));
+        assert_eq!(broadcaster.stop_for_release(txid), Ok(()), "the quiet window alone is not ambiguous");
+    }
+
+    #[test]
+    fn release_wait_outlasts_every_backend_client_timeout() {
+        use crate::config::{
+            DEFAULT_ESPLORA_CLIENT_TIMEOUT_SECS, LOCAL_SPEND_RELEASE_WAIT_SECS, TX_BROADCAST_TIMEOUT_SECS,
+        };
+        assert!(LOCAL_SPEND_RELEASE_WAIT_SECS >= 12);
+        assert!(LOCAL_SPEND_RELEASE_WAIT_SECS > DEFAULT_ESPLORA_CLIENT_TIMEOUT_SECS);
+        assert!(LOCAL_SPEND_RELEASE_WAIT_SECS > TX_BROADCAST_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn timed_out_release_keeps_offering_the_spend_and_flags_the_late_submission() {
+        let (_dir, node) = permit_node();
+        let broadcaster = &node.tx_broadcaster;
+        let txid = Txid::all_zeros();
+        broadcaster.arm_local_spend(txid, super::unix_now() + 40);
+        let guard = broadcaster.begin_submission(txid).unwrap();
+        assert_eq!(
+            release_with_wait(broadcaster, txid, Duration::from_millis(10)),
+            Err(ReleaseRefused::InFlight)
+        );
+        assert!(!broadcaster.local_spend_cancelled(txid), "a kept reservation is not left cancelled");
+        assert!(broadcaster.submission_allowed(txid), "a kept reservation keeps being offered");
+        assert!(guard.finish());
+        assert_eq!(
+            broadcaster.stop_for_release(txid),
+            Err(ReleaseRefused::Ambiguous),
+            "the submission outlived a release, so the next one is refused once"
+        );
+        assert!(broadcaster.local_spend_cancelled(txid), "retries stay stopped after an ambiguous refusal");
+        assert_eq!(broadcaster.stop_for_release(txid), Ok(()), "a later release can proceed");
+    }
+
+    #[test]
+    fn dropped_submission_ends_and_does_not_hold_a_release() {
+        let (_dir, node) = permit_node();
+        let broadcaster = &node.tx_broadcaster;
+        let txid = Txid::all_zeros();
+        broadcaster.arm_local_spend(txid, super::unix_now() + 40);
+        drop(broadcaster.begin_submission(txid).unwrap());
+        let started = std::time::Instant::now();
+        assert_eq!(
+            release_with_wait(broadcaster, txid, Duration::from_secs(30)),
+            Err(ReleaseRefused::Ambiguous),
+            "a dropped call has an unknown outcome"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "nothing is left in flight");
+        assert_eq!(broadcaster.stop_for_release(txid), Ok(()));
+    }
+
+    #[test]
+    fn a_new_reservation_reopens_a_released_permit_and_finality_drops_it() {
+        let (_dir, node) = permit_node();
+        let broadcaster = &node.tx_broadcaster;
+        let txid = Txid::all_zeros();
+        let now = super::unix_now();
+        broadcaster.arm_local_spend(txid, now + 40);
+        assert_eq!(broadcaster.stop_for_release(txid), Ok(()));
+        broadcaster.arm_local_spend(txid, now + 40);
+        assert!(!broadcaster.submission_allowed(txid), "re-arming the released reservation stays stopped");
+        broadcaster.renew_local_spend(txid, now + 40);
+        assert!(broadcaster.submission_allowed(txid), "a new reservation of the same txid is offered");
+        broadcaster.forget_local_spend(txid);
+        assert!(!broadcaster.tracks_local_spend(txid));
     }
 
 }

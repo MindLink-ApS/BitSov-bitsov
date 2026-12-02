@@ -42,6 +42,10 @@ use crate::NodeMetrics;
 const BDK_ELECTRUM_CLIENT_BATCH_SIZE: usize = 5;
 const ELECTRUM_CLIENT_NUM_RETRIES: u8 = 3;
 const ELECTRUM_CLIENT_TIMEOUT_SECS: u8 = 10;
+// A release must outwait one Electrum broadcast call.
+const _: () = assert!(
+	crate::config::LOCAL_SPEND_RELEASE_WAIT_SECS > ELECTRUM_CLIENT_TIMEOUT_SECS as u64
+);
 
 pub(super) struct ElectrumChainSource {
 	server_url: String,

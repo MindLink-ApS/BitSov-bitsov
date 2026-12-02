@@ -416,8 +416,19 @@ impl Wallet {
 			.duration_since(std::time::UNIX_EPOCH)
 			.map_err(|_| Error::WalletOperationFailed)?
 			.as_secs();
+		let txid = tx.compute_txid();
 		let result = (|| {
-			self.local_spends.lock().unwrap().record(tx, kind)?;
+			let fresh_deadline = {
+				let mut local = self.local_spends.lock().unwrap();
+				let fresh = local.quiet_deadline(txid).is_none();
+				local.record(tx, kind)?;
+				if fresh { local.quiet_deadline(txid) } else { None }
+			};
+			// A new reservation of a txid that an earlier reservation released
+			// (for example an identical re-drain) gets an open permit.
+			if let Some(quiet_at) = fresh_deadline {
+				self.broadcaster.renew_local_spend(txid, quiet_at);
+			}
 			wallet.apply_unconfirmed_txs([(tx.clone(), now)]);
 			wallet.persist(&mut self.persister.lock().unwrap()).map_err(|e| {
 				log_error!(self.logger, "Failed to persist outgoing transaction: {}", e);
@@ -454,6 +465,7 @@ impl Wallet {
 		wallet: &PersistedWallet<KVStoreWalletPersister>,
 	) -> Result<(), Error> {
 		let mut verified = Vec::new();
+		let mut finalized = Vec::new();
 		{
 			let mut local = self.local_spends.lock().unwrap();
 			let height = wallet.latest_checkpoint().height();
@@ -463,13 +475,16 @@ impl Wallet {
 					// this signed spend (or its replacement) to the mempool. Keep its
 					// durable input ownership until the same finality as payments.
 					if height.saturating_sub(anchor.block_id.height) >= ANTI_REORG_DELAY - 1 {
-						local.finalized(&tx.tx_node.tx)?;
+						finalized.extend(local.finalized(&tx.tx_node.tx)?);
 					} else {
 						local.verified(tx.tx_node.txid)?;
 						verified.push(tx.tx_node.txid);
 					}
 				}
 			}
+		}
+		for txid in finalized {
+			self.broadcaster.forget_local_spend(txid);
 		}
 		for txid in verified {
 			self.arm_spend(txid);
@@ -631,13 +646,24 @@ impl Wallet {
 		let txid = tx.compute_txid();
 		// Stop new retries, then wait for a POST that already started. If that
 		// attempt's outcome is ambiguous, keep the reservation.
-		if self.broadcaster.stop_for_release(txid).is_err() {
-			log_error!(
-				self.logger,
-				"Refusing to release {} while a broadcast attempt is still in flight",
-				txid
-			);
-			return Err(Error::WalletOperationFailed);
+		match self.broadcaster.stop_for_release(txid) {
+			Ok(()) => {},
+			Err(crate::tx_broadcaster::ReleaseRefused::InFlight) => {
+				log_error!(
+					self.logger,
+					"Refusing to release {} while a broadcast attempt is still in flight; the reservation stays and retries continue",
+					txid
+				);
+				return Err(Error::WalletOperationFailed);
+			},
+			Err(crate::tx_broadcaster::ReleaseRefused::Ambiguous) => {
+				log_error!(
+					self.logger,
+					"Refusing to release {}: a broadcast attempt overlapped the release; retries stay stopped and a later release can proceed",
+					txid
+				);
+				return Err(Error::WalletOperationFailed);
+			},
 		}
 		let now = local_spends::now().saturating_add(1);
 		wallet.cancel_tx(tx);

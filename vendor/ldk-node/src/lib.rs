@@ -307,6 +307,9 @@ impl Node {
 	/// LDK broadcasts it after `funding_signed`. A failure to offer one
 	/// transaction is logged and does not fail reconciliation of this or any
 	/// other reservation.
+	///
+	/// A release may wait for a broadcast already in flight, so call this from
+	/// a blocking context (for example `spawn_blocking`), not an async task.
 	pub fn reconcile_local_spend(
 		&self,
 		txid: bitcoin::Txid,
