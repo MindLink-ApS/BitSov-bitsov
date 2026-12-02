@@ -513,3 +513,170 @@ async fn routing_fee_ceiling_counts_against_the_all_in_cap_at_delivery() {
     fx.sweep().await;
     assert_eq!(fx.payments().await, 1);
 }
+
+#[tokio::test]
+async fn restart_between_the_paying_claim_and_dispatch_returns_to_held_and_pays_once() {
+    // A stop after `held → paying` was saved but before any dispatch was
+    // recorded: nothing was paid, so recovery must put the message back on
+    // hold, and the sweep then delivers it exactly once.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("claimed.db");
+    let db = Arc::new(SqliteStorage::open(path.to_str().unwrap()).await.unwrap());
+    let (peer, sessions) = contact(true).await;
+    let fx = fixture_on(db, Options::default(), peer, sessions).await;
+    let op = id();
+    let (_, held) = fx.compose(&op, "claimed then stopped", true, 50_000).await;
+    assert_eq!(held["state"], "held");
+    sqlx::query("UPDATE outbox_operations SET state = 'paying', version = version + 1 WHERE operation_id = ?")
+        .bind(&op).execute(fx.db.pool()).await.unwrap();
+    let sessions = fx.state.session_manager.clone();
+    drop(fx);
+    let db = Arc::new(SqliteStorage::open(path.to_str().unwrap()).await.unwrap());
+    let fx = fixture_on(db, Options { prior_admission: false, ..Default::default() }, peer, sessions).await;
+    fx.connect();
+    fx.price(2_000).await;
+    fx.sweep().await;
+    fx.sweep().await;
+    fx.sweep().await;
+    let row = fx.row(&op).await.unwrap();
+    assert!(matches!(row.state.as_str(), "paid" | "sent"), "state {}", row.state);
+    assert_eq!(row.message_id.as_deref(), held["message_id"].as_str(), "same sealed message");
+    assert_eq!(row.held_until, held["held_until"].as_i64(), "deadline kept");
+    assert_eq!(fx.payments().await, 1, "exactly one payment");
+}
+
+#[tokio::test]
+async fn recovered_claim_past_the_deadline_expires_unpaid() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("claimed-late.db");
+    let db = Arc::new(SqliteStorage::open(path.to_str().unwrap()).await.unwrap());
+    let (peer, sessions) = contact(true).await;
+    let fx = fixture_on(db, Options::default(), peer, sessions).await;
+    let op = id();
+    let (_, held) = fx.compose(&op, "claimed, then too late", true, 50_000).await;
+    assert_eq!(held["state"], "held");
+    sqlx::query("UPDATE outbox_operations SET state = 'paying', held_until = 1, version = version + 1 WHERE operation_id = ?")
+        .bind(&op).execute(fx.db.pool()).await.unwrap();
+    fx.sweep().await;
+    fx.sweep().await;
+    assert_eq!(fx.row(&op).await.unwrap().state, "expired_unpaid");
+    assert_eq!(fx.payments().await, 0);
+}
+
+mod readmission_ceiling {
+    //! A reconnect that asks for admission again can carry the recipient's
+    //! signed message price. That price must stay within the per-message
+    //! ceiling consented at compose, or the held message ends unpaid.
+    use super::*;
+    use konsensus_api::state::{InvoiceRequestOutcome, InvoiceResponseData, InvoiceResponseError};
+    use konsensus_core::{traits::transport::{MessageTransport, TransportError}, UkmEnvelope};
+    use konsensus_lightning::shared_mock::SharedMockProvider;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct Transport {
+        peer: NodeId,
+        payee: Arc<SharedMockProvider>,
+        pending: Arc<tokio::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<InvoiceRequestOutcome>>>>,
+        online: AtomicBool,
+        admitted: AtomicBool,
+        messages: AtomicUsize,
+        signed_message_msat: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl MessageTransport for Transport {
+        async fn send(&self, _: &NodeId, env: &UkmEnvelope) -> Result<(), TransportError> {
+            if env.ciphertext == b"konsensus:admission:v1" {
+                self.admitted.store(true, Ordering::SeqCst);
+            } else {
+                self.messages.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+        async fn recv(&self) -> Result<UkmEnvelope, TransportError> {
+            futures::future::pending().await
+        }
+        async fn connect(&self, _: &NodeId, _: &str) -> Result<(), TransportError> { Ok(()) }
+        async fn disconnect(&self, _: &NodeId) -> Result<(), TransportError> { Ok(()) }
+        async fn is_connected(&self, peer: &NodeId) -> bool {
+            *peer == self.peer && self.online.load(Ordering::SeqCst)
+        }
+        async fn connected_since(&self, peer: &NodeId) -> Option<std::time::Instant> {
+            static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            self.is_connected(peer).await.then(|| *SINCE.get_or_init(std::time::Instant::now))
+        }
+        async fn connected_peers(&self) -> Vec<NodeId> {
+            if self.online.load(Ordering::SeqCst) { vec![self.peer] } else { vec![] }
+        }
+        async fn send_raw_frame(&self, peer: &NodeId, bytes: &[u8]) -> Result<(), TransportError> {
+            let konsensus_message::wire::Frame::RequestInvoice { request_id, amount_msat, purpose } =
+                konsensus_message::wire::Frame::from_bytes(bytes).unwrap() else { return Ok(()) };
+            let admission = purpose.starts_with("konsensus:admission:");
+            let result = if !admission && !self.admitted.load(Ordering::SeqCst) {
+                Err(InvoiceResponseError { recipient: *peer, reason: konsensus_api::invoice_refusal::ADMISSION_REQUIRED.into() })
+            } else {
+                let description = if admission {
+                    format!("konsensus:{request_id}:message={}", self.signed_message_msat)
+                } else { "message".into() };
+                let invoice = self.payee.create_invoice(amount_msat, &description, 55).await.unwrap();
+                Ok(InvoiceResponseData { recipient: *peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
+            };
+            if let Some(tx) = self.pending.lock().await.remove(&request_id) {
+                let _ = tx.send(result);
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_message_price_above_the_recipient_ceiling_abandons_unpaid() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(SqliteStorage::open(dir.path().join("readmit.db").to_str().unwrap()).await.unwrap());
+        let ledger = dir.path().join("payments.sqlite");
+        let payer = Arc::new(SharedMockProvider::new(&ledger, "payer", 100_000).unwrap());
+        let payee = Arc::new(SharedMockProvider::new(&ledger, "payee", 0).unwrap());
+        let (peer, sessions) = contact(true).await;
+        let mut state = common::test_state_with_lightning(payer.clone());
+        let payee_key = payee.get_node_pubkey().await.unwrap();
+        state.peer_ln_pubkeys.lock().await.insert(peer, konsensus_api::state::PeerLightningKey::Verified(payee_key));
+        let transport = Arc::new(Transport {
+            peer, payee, pending: state.invoice_requests.clone(), online: AtomicBool::new(false),
+            admitted: AtomicBool::new(false), messages: AtomicUsize::new(0), signed_message_msat: 2_000,
+        });
+        let mutable = Arc::get_mut(&mut state).unwrap();
+        mutable.session_manager = sessions;
+        mutable.storage = db.clone();
+        mutable.transport = transport.clone();
+        mutable.introduction.network = Some("regtest".into());
+        let mut earlier = OutboxOperation::prepared(id(), peer.to_hex(), 0, "earlier".into());
+        earlier.state = "acked".into();
+        earlier.settled_msat = 1_000;
+        earlier.payment_hash = Some("ee".repeat(32));
+        earlier.accounting_pending = false;
+        earlier.recovery = b"{}".to_vec();
+        assert!(db.insert_outbox_operation(&earlier).await.unwrap());
+        let app = common::test_router(state.clone());
+        let op = id();
+        let body = serde_json::json!({"operation_id": op, "recipient": peer.to_hex(), "kind": 0,
+            "plaintext": "ceiling holds", "max_total_msat": 50_000, "wait_ack_ms": 0,
+            "max_recipient_msat": { peer.to_hex(): 1_500 }, "deliver_when_reachable": true});
+        let response = app.clone().oneshot(Request::builder().method("POST").uri("/api/v1/messages/compose")
+            .header("authorization", common::auth_header(&state)).header("content-type", "application/json")
+            .body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        let (_, held) = json(response).await;
+        assert_eq!(held["state"], "held", "{held}");
+        let before = payer.get_balance_msat().await.unwrap();
+        // Back online: the announced price fits the ceiling, the signed one does not.
+        transport.online.store(true, Ordering::SeqCst);
+        state.peer_prices.update_kind_price(peer, 0, 1_000, 850_000).await;
+        konsensus_api::handlers::messages::reconcile_operations(&state).await.unwrap();
+        konsensus_api::handlers::messages::reconcile_operations(&state).await.unwrap();
+        let row = db.get_outbox_operation(&op).await.unwrap().unwrap();
+        assert_eq!(row.state, "abandoned", "{row:?}");
+        assert!(row.last_error.as_deref().is_some_and(|e| e.contains("per-message ceiling")), "{:?}", row.last_error);
+        assert!(row.payment_hash.is_none());
+        assert_eq!(payer.get_balance_msat().await.unwrap(), before, "neither admission nor message was paid");
+        assert_eq!(transport.messages.load(Ordering::SeqCst), 0, "nothing was delivered");
+    }
+}

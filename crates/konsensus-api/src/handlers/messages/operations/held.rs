@@ -177,6 +177,27 @@ pub(super) async fn compose(
     Ok(Json(response(&state.lightning_backend, &op, false)?))
 }
 
+/// Where an execution that provably never dispatched returns to: a held
+/// message goes back on hold, keeping its sealed draft, consented caps and
+/// deadline, so the sweep re-quotes it (or expires it) exactly once; any other
+/// send returns to `prepared`.
+pub(super) fn undispatched_state(op: &OutboxOperation, data: &Recovery) -> &'static str {
+    if data.held.is_some() && op.held_until.is_some() && op.settled_msat == 0 && op.readmission_msat == 0 {
+        "held"
+    } else {
+        "prepared"
+    }
+}
+
+/// A refusal on the consented caps, made before anything was dispatched.
+fn cap_refusal(error: &ApiError) -> bool {
+    match error {
+        ApiError::PriceCapExceeded(_) => true,
+        ApiError::Reasoned { source, .. } | ApiError::RoutingFee { source, .. } => cap_refusal(source),
+        _ => false,
+    }
+}
+
 /// A held row carries no payment evidence by construction.
 pub(super) fn unpaid(op: &OutboxOperation, data: &Recovery) -> bool {
     op.state == "held"
@@ -288,9 +309,11 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
         .with_fee_limit(fee_cap)
         .with_direct_channel(direct)
         .with_operation(operation.clone());
+    // A re-admission may reprice the message from R's signed quote: that price
+    // is held to the same per-message ceiling, before admission is paid.
     let readmission = super::super::compose::Readmission::for_cap(Some(
         if kind == konsensus_core::kind::KIND_CHAT { terms.max_total_msat } else { 0 },
-    ));
+    )).with_message_ceiling(terms.max_recipient_msat);
     let mut charge = super::super::compose::FirstContactCharge::for_operation(operation.clone());
     let paid = super::super::compose::create_metered_payment_proof(
         state, price, &peer, &debit, &readmission, Some(kind), &mut charge, Some(&tip),
@@ -342,8 +365,15 @@ async fn payment_failed(state: &AppState, operation: &Operation, error: ApiError
     let mut data = recovery(&op)?;
     if !data.dispatched && !data.admission_pending && data.settlement.is_none() && op.readmission_msat == 0 {
         data.execution_id = None;
-        op.state = "held".into();
         op.payment_hash = None;
+        if cap_refusal(&error) {
+            // A fresh quote (or re-admission quote) above a consented cap is
+            // terminal and unpaid, as at the sweep's own re-quote.
+            op.state = "held".into();
+            encode(&mut op, &data)?;
+            return finish_unpaid(state, &mut op, "abandoned", format!("price_above_consent: {error}")).await;
+        }
+        op.state = "held".into();
     } else {
         op.state = "payment_unknown".into();
     }

@@ -496,6 +496,9 @@ pub(crate) struct Readmission {
     fee_ceiling_msat: std::sync::atomic::AtomicU64,
     /// Reporting only: Some(total) once every paid re-admission fee is known.
     fee_paid_msat: std::sync::Mutex<Option<u64>>,
+    /// Ceiling on the message principal a re-admission quote may set (a held
+    /// message's consented recipient cap). Checked before admission is paid.
+    message_ceiling_msat: Option<u64>,
 }
 
 impl Readmission {
@@ -507,6 +510,11 @@ impl Readmission {
     }
     pub(crate) fn for_cap(caller_cap: Option<u64>) -> Self {
         Self { caller_cap, ..Self::default() }
+    }
+    /// Refuse a re-quoted message principal above `ceiling`, unpaid.
+    pub(crate) fn with_message_ceiling(mut self, ceiling: Option<u64>) -> Self {
+        self.message_ceiling_msat = ceiling;
+        self
     }
 
     /// Admission paid again during this send, if any, msat.
@@ -789,6 +797,7 @@ async fn readmit_then_pay(
         let mut readmit = Readmit {
             parent: debit, reserved: None, fee_ceiling: &readmission.fee_ceiling_msat,
             reprice_message: kind == Some(konsensus_core::kind::KIND_CHAT),
+            message_ceiling_msat: readmission.message_ceiling_msat,
         };
         charge.readmission_blocks_message = true;
         // Remaining call-wide cap (not the original total) — finding 4.
@@ -831,6 +840,12 @@ async fn readmit_then_pay(
     let amount_msat = quoted_msat;
     if amount_msat == 0 { return Ok(generate_valid_proof(0)); }
     let amount_msat = amount_msat.max(MIN_INVOICE_AMOUNT_MSAT);
+    if let Some(ceiling) = readmission.message_ceiling_msat.filter(|ceiling| amount_msat > *ceiling) {
+        return Err(ApiError::PriceCapExceeded(format!(
+            "{peer_id} prices this message at {amount_msat} msat, above the consented {ceiling} msat \
+             per-message ceiling; nothing more was paid."
+        )).with_reason(READMISSION_REQUIRED));
+    }
     // Whatever branch the re-admission took (a fresh quote, a recovered or
     // in-flight admission, or a connection already covered), the message price
     // it produced is checked again here, before the message is paid (#127
@@ -1553,6 +1568,8 @@ struct Readmit<'a> {
     /// The message is chat, so the quote's signed chat price replaces the
     /// reserved one: its increase is reserved together with the admission.
     reprice_message: bool,
+    /// Ceiling on that signed message price; above it nothing is paid.
+    message_ceiling_msat: Option<u64>,
 }
 
 /// Record of one admission attempt to one peer.
@@ -3181,6 +3198,18 @@ async fn first_contact_admission_at(
     };
     let AdmissionQuote { invoice, admission_msat, message_price, expires_at_unix } =
         validate_admission_invoice(state, peer_id, &request_id, &response).await?;
+    // A re-admission's signed message price stays within any per-message
+    // ceiling the caller consented to; refuse before anything is reserved or paid.
+    if let Some(ceiling) = readmit.as_ref()
+        .filter(|r| r.reprice_message)
+        .and_then(|r| r.message_ceiling_msat)
+        .filter(|ceiling| message_price > *ceiling)
+    {
+        return Err(ApiError::PriceCapExceeded(format!(
+            "{peer_id} asks {message_price} msat for this message with admission again, above the \
+             consented {ceiling} msat per-message ceiling; no invoice was paid."
+        )).with_reason(READMISSION_REQUIRED));
+    }
     // G1: the caller reserved the aggregate cap once before this invoice was
     // requested and resolves that same reservation once with the actual total.
     // See docs/v2/F1-CAPPED-FIRST-CONTACT.md; never debit only the message.

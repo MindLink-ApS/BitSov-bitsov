@@ -1421,7 +1421,7 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
                 }
                 queue_message_resolution(&mut data, 0, Some(0));
                 data.execution_id = None;
-                op.state = "prepared".into();
+                op.state = held::undispatched_state(op, &data).into();
                 encode(op, &data)?;
                 save(state, op).await?;
                 drain_resolutions(state, op).await?;
@@ -1479,7 +1479,7 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
                 // liability. A new POST must pass today's caps and grant checks.
                 data.reservation = None;
                 data.execution_id = None;
-                op.state = "prepared".into();
+                op.state = held::undispatched_state(op, &data).into();
                 encode(op, &data)?;
                 save(state, op).await?;
                 drain_resolutions(state, op).await?;
@@ -1502,7 +1502,7 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
         queue_message_resolution(&mut data, 0, Some(0));
         data.reservation = None;
         data.execution_id = None;
-        op.state = "prepared".into();
+        op.state = held::undispatched_state(op, &data).into();
         encode(op, &data)?;
         save(state, op).await?;
         drain_resolutions(state, op).await?;
