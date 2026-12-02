@@ -209,3 +209,63 @@ async fn keysend_reaches_private_payee_with_learned_route_hints() {
     b.shutdown().await.unwrap();
     hub.shutdown().await.unwrap();
 }
+
+/// A new private channel starts on the small default fee, so the peer's very
+/// first view of the router's policy (and every route hint in its invoices)
+/// already carries it: no window with LDK's stock 1,000 msat fee.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
+async fn peer_never_sees_the_stock_fee_on_a_new_private_channel() {
+    use konsensus_lightning::forwarding_fees::{
+        DEFAULT_FORWARDING_FEE_BASE_MSAT, DEFAULT_FORWARDING_FEE_PPM,
+    };
+    let chain = infra::Chain::start().await;
+    let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+    let (b, b_addr) = infra::lightning(dirs[0].path(), &chain).await;
+    let mut config = infra::lightning_config(dirs[1].path(), &chain.url);
+    config.forward_to_private_channels = true;
+    let hub = Arc::new(LdkProvider::new(config).await.unwrap());
+    chain.fund(b.node()).await;
+    chain.fund(hub.node()).await;
+    hub.open_channel(&b.node().node_id().to_string(), &b_addr, 1_000_000, false, None)
+        .await
+        .unwrap();
+    let small = (DEFAULT_FORWARDING_FEE_BASE_MSAT, DEFAULT_FORWARDING_FEE_PPM);
+    // Sample the peer's view every few ms from before confirmation until the
+    // channel is usable and settled.
+    let (peer, router) = (b.clone(), hub.clone());
+    let probe = tokio::spawn(async move {
+        let router_id = router.node().node_id();
+        let mut seen = Vec::new();
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(25) {
+            if let Some(policy) = peer
+                .node()
+                .list_channels()
+                .into_iter()
+                .find(|c| c.counterparty_node_id == router_id)
+                .and_then(|c| {
+                    c.counterparty_forwarding_info_fee_base_msat
+                        .zip(c.counterparty_forwarding_info_fee_proportional_millionths)
+                })
+            {
+                if seen.last() != Some(&policy) {
+                    seen.push(policy);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        seen
+    });
+    chain.confirm_channel(hub.node(), b.node(), &[]).await;
+    let seen = probe.await.unwrap();
+    println!("peer's view of the router's policy over time: {seen:?}");
+    assert_eq!(seen, vec![small], "the peer must only ever see the small fee");
+    let own = hub.node().list_channels()[0].config;
+    assert_eq!(
+        (own.forwarding_fee_base_msat, own.forwarding_fee_proportional_millionths),
+        small
+    );
+    b.shutdown().await.unwrap();
+    hub.shutdown().await.unwrap();
+}

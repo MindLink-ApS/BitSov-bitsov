@@ -179,6 +179,15 @@ fn ldk_config_construction() {
         assert_eq!(node_config.accept_forwards_to_priv_channels, enabled);
         assert!(node_config.node_alias.is_none());
         assert!(node_config.announcement_addresses.is_none());
+        // New channels, inbound or outbound, start on the small default fee.
+        let seeded = node_config.default_channel_config.unwrap();
+        assert_eq!(
+            (seeded.forwarding_fee_base_msat, seeded.forwarding_fee_proportional_millionths),
+            (
+                crate::forwarding_fees::DEFAULT_FORWARDING_FEE_BASE_MSAT,
+                crate::forwarding_fees::DEFAULT_FORWARDING_FEE_PPM
+            )
+        );
     }
     // Trust is scoped to the enabled, selected provider, never the registry.
     let other = "0379be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";

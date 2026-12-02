@@ -958,3 +958,15 @@ points pass no hints and behave as before. The caller supplies only hints taken
 from invoices the recipient signed.
 
     cargo test --offline --locked -p konsensus-lightning --lib keysend_reuses_private_last_hops
+
+## Node-wide default channel config
+
+`Config::default_channel_config` (default `None`, upstream behavior) seeds
+`UserConfig::channel_config`, which LDK applies to accepted inbound channels,
+and is used by `open_channel_inner` when the caller passes no channel config.
+New channels therefore start on the node's chosen forwarding fee, so the first
+channel_update a peer receives (and the route hints in the peer's invoices)
+already carry it. Callers that pass an explicit config (for example the LSPS2
+JIT open) are unchanged.
+
+    cargo test --offline --manifest-path vendor/ldk-node/Cargo.toml --locked --lib config::tests
