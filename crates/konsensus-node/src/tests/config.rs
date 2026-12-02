@@ -2533,8 +2533,8 @@ fn fresh_full_tier_config_owns_tip_without_public_explorers() {
                 Some(
                     default_core_data_dir(
                         CoreDataDirOs::current(),
-                        std::env::var_os("HOME").as_deref(),
-                        std::env::var_os("APPDATA").as_deref(),
+                        &CoreDataDirBases::from_env(),
+                        &|path: &Path| path.is_dir(),
                     )
                     .join(".cookie")
                     .as_path()
@@ -4307,18 +4307,47 @@ backend = "sqlite"
 /// build host, so every platform's rule is checked on every host.
 #[test]
 fn core_data_dir_follows_the_platform_default() {
-    let home = std::env::temp_dir().join("you");
-    let appdata = std::env::temp_dir().join("AppData").join("Roaming");
-    let (home, appdata) = (Some(home.as_os_str()), Some(appdata.as_os_str()));
-    let dir = |os| default_core_data_dir(os, home, appdata);
+    let tmp = std::env::temp_dir();
+    let bases = CoreDataDirBases {
+        home: Some(tmp.join("you").into_os_string()),
+        appdata: Some(tmp.join("AppData").join("Roaming").into_os_string()),
+        localappdata: Some(tmp.join("AppData").join("Local").into_os_string()),
+    };
+    let none_exist = |_: &Path| false;
+    let dir = |os| default_core_data_dir(os, &bases, &none_exist);
     assert_eq!(
         dir(CoreDataDirOs::MacOs),
-        std::env::temp_dir().join("you").join("Library").join("Application Support").join("Bitcoin")
+        tmp.join("you").join("Library").join("Application Support").join("Bitcoin")
     );
-    assert_eq!(dir(CoreDataDirOs::Unix), std::env::temp_dir().join("you").join(".bitcoin"));
+    assert_eq!(dir(CoreDataDirOs::Unix), tmp.join("you").join(".bitcoin"));
+    // A new Windows install of Core 28+ uses %LOCALAPPDATA%.
     assert_eq!(
         dir(CoreDataDirOs::Windows),
-        std::env::temp_dir().join("AppData").join("Roaming").join("Bitcoin")
+        tmp.join("AppData").join("Local").join("Bitcoin")
+    );
+}
+
+/// Core 28+ keeps using a legacy %APPDATA%\Bitcoin that already exists.
+#[test]
+fn windows_core_data_dir_keeps_an_existing_legacy_dir() {
+    let tmp = std::env::temp_dir();
+    let roaming = tmp.join("AppData").join("Roaming");
+    let legacy = roaming.join("Bitcoin");
+    let bases = CoreDataDirBases {
+        home: None,
+        appdata: Some(roaming.into_os_string()),
+        localappdata: Some(tmp.join("AppData").join("Local").into_os_string()),
+    };
+    let only_legacy = |path: &Path| path == legacy.as_path();
+    assert_eq!(
+        default_core_data_dir(CoreDataDirOs::Windows, &bases, &only_legacy),
+        legacy
+    );
+    // Without %LOCALAPPDATA%, the roaming location is the remaining choice.
+    let roaming_only = CoreDataDirBases { localappdata: None, ..bases };
+    assert_eq!(
+        default_core_data_dir(CoreDataDirOs::Windows, &roaming_only, &|_: &Path| false),
+        legacy
     );
 }
 
@@ -4326,21 +4355,28 @@ fn core_data_dir_follows_the_platform_default() {
 /// owner to replace, never as a path relative to the working directory.
 #[test]
 fn core_data_dir_without_a_usable_base_is_a_placeholder() {
-    use std::ffi::OsStr;
-    let home = std::env::temp_dir().join("you");
-    for base in [None, Some(OsStr::new("relative"))] {
+    use std::ffi::OsString;
+    let home = std::env::temp_dir().join("you").into_os_string();
+    let exists = |_: &Path| true;
+    for base in [None, Some(OsString::from("relative"))] {
+        let unix_like = CoreDataDirBases { home: base.clone(), ..Default::default() };
         assert_eq!(
-            default_core_data_dir(CoreDataDirOs::MacOs, base, None),
+            default_core_data_dir(CoreDataDirOs::MacOs, &unix_like, &exists),
             PathBuf::from("$HOME").join("Library").join("Application Support").join("Bitcoin")
         );
         assert_eq!(
-            default_core_data_dir(CoreDataDirOs::Unix, base, None),
+            default_core_data_dir(CoreDataDirOs::Unix, &unix_like, &exists),
             PathBuf::from("$HOME").join(".bitcoin")
         );
-        // Windows reads APPDATA, never HOME.
+        // Windows reads APPDATA and LOCALAPPDATA, never HOME.
+        let windows = CoreDataDirBases {
+            home: Some(home.clone()),
+            appdata: base.clone(),
+            localappdata: base.clone(),
+        };
         assert_eq!(
-            default_core_data_dir(CoreDataDirOs::Windows, Some(home.as_os_str()), base),
-            PathBuf::from("%APPDATA%").join("Bitcoin")
+            default_core_data_dir(CoreDataDirOs::Windows, &windows, &exists),
+            PathBuf::from("%LOCALAPPDATA%").join("Bitcoin")
         );
     }
 }

@@ -36,11 +36,11 @@ on:
 | --- | --- |
 | macOS | `$HOME/Library/Application Support/Bitcoin` |
 | Linux and other Unix | `$HOME/.bitcoin` |
-| Windows | `%APPDATA%\Bitcoin` |
+| Windows | `%APPDATA%\Bitcoin` if that directory already exists (older Core installs), otherwise `%LOCALAPPDATA%\Bitcoin` (Core 28 and later) |
 
 So a fresh signet config on macOS names
 `$HOME/Library/Application Support/Bitcoin/signet/.cookie`, and on Linux
-`$HOME/.bitcoin/signet/.cookie`. `$HOME` (`%APPDATA%` on Windows) is expanded
+`$HOME/.bitcoin/signet/.cookie`. `$HOME` (`%APPDATA%` or `%LOCALAPPDATA%` on Windows) is expanded
 when the config is generated; if it is unavailable, replace the literal
 placeholder before starting. A Core with a custom
 data directory or port needs those two keys edited. Configure Core and grant
@@ -60,7 +60,7 @@ Public Esplora is an explicit `third_party` opt-in:
 konsensus init --tier full --non-interactive --chain esplora --accept-third-party-tip
 ```
 
-Without `--accept-third-party-tip`, Full Esplora init refuses to write state.
+Without `--accept-third-party-tip`, Full Esplora init refuses to write state. The flag applies only to `--chain esplora`; with any other backend `init` refuses it.
 With acceptance, the generated config names the public Esplora pair for the
 chosen network (mempool.space and Blockstream on signet; Blockstream and
 mempool.space on mainnet; a local Esplora on regtest) in both `[chain]` and
@@ -175,7 +175,7 @@ Replace the node's `[chain]` stanza (absolute paths recommended):
 In the examples below, replace `<home>` with the absolute home directory of the
 account running BitSov. They use Core's Linux data directory, `<home>/.bitcoin`;
 on macOS it is `<home>/Library/Application Support/Bitcoin`, on Windows
-`%APPDATA%\Bitcoin`.
+`%LOCALAPPDATA%\Bitcoin` (or `%APPDATA%\Bitcoin` for an older install).
 
 ```toml
 [chain]

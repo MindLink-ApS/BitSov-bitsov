@@ -98,6 +98,33 @@ fn full_esplora_without_acceptance_writes_nothing() {
     assert!(!dir.exists() || std::fs::read_dir(dir).unwrap().next().is_none());
 }
 
+/// The acceptance flag only means something for public Esplora. With any other
+/// backend it is refused rather than silently ignored.
+#[test]
+fn third_party_acceptance_without_esplora_is_refused_and_writes_nothing() {
+    for args in [
+        vec!["--accept-third-party-tip"],
+        vec!["--chain", "bitcoind", "--accept-third-party-tip"],
+        vec![
+            "--chain",
+            "electrum",
+            "--electrum-server-url",
+            "tcp://127.0.0.1:50001",
+            "--electrum-operator",
+            "own",
+            "--accept-third-party-tip",
+        ],
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("node");
+        let output = init(&dir, "full", &args);
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("applies only to --chain esplora"), "{args:?}: {stderr}");
+        assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none());
+    }
+}
+
 #[test]
 fn accepted_esplora_is_written_and_reported_as_third_party() {
     let dir = tempfile::tempdir().unwrap();
