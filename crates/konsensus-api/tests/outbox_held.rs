@@ -582,12 +582,17 @@ mod readmission_ceiling {
         admitted: AtomicBool,
         messages: AtomicUsize,
         signed_message_msat: u64,
+        /// Admission proofs received.
+        proofs: AtomicUsize,
+        /// Refuse the next message invoice after admission, once.
+        refuse_after_admission: AtomicBool,
     }
 
     #[async_trait::async_trait]
     impl MessageTransport for Transport {
         async fn send(&self, _: &NodeId, env: &UkmEnvelope) -> Result<(), TransportError> {
             if env.ciphertext == b"konsensus:admission:v1" {
+                self.proofs.fetch_add(1, Ordering::SeqCst);
                 self.admitted.store(true, Ordering::SeqCst);
             } else {
                 self.messages.fetch_add(1, Ordering::SeqCst);
@@ -615,6 +620,8 @@ mod readmission_ceiling {
             let admission = purpose.starts_with("konsensus:admission:");
             let result = if !admission && !self.admitted.load(Ordering::SeqCst) {
                 Err(InvoiceResponseError { recipient: *peer, reason: konsensus_api::invoice_refusal::ADMISSION_REQUIRED.into() })
+            } else if !admission && self.refuse_after_admission.swap(false, Ordering::SeqCst) {
+                Err(InvoiceResponseError { recipient: *peer, reason: "message invoice unavailable".into() })
             } else {
                 let description = if admission {
                     format!("konsensus:{request_id}:message={}", self.signed_message_msat)
@@ -629,8 +636,16 @@ mod readmission_ceiling {
         }
     }
 
-    #[tokio::test]
-    async fn signed_message_price_above_the_recipient_ceiling_abandons_unpaid() {
+    struct Setup {
+        state: Arc<konsensus_api::state::AppState>,
+        db: Arc<SqliteStorage>,
+        payer: Arc<SharedMockProvider>,
+        transport: Arc<Transport>,
+        peer: NodeId,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn setup(signed_message_msat: u64, refuse_after_admission: bool) -> Setup {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(SqliteStorage::open(dir.path().join("readmit.db").to_str().unwrap()).await.unwrap());
         let ledger = dir.path().join("payments.sqlite");
@@ -642,7 +657,8 @@ mod readmission_ceiling {
         state.peer_ln_pubkeys.lock().await.insert(peer, konsensus_api::state::PeerLightningKey::Verified(payee_key));
         let transport = Arc::new(Transport {
             peer, payee, pending: state.invoice_requests.clone(), online: AtomicBool::new(false),
-            admitted: AtomicBool::new(false), messages: AtomicUsize::new(0), signed_message_msat: 2_000,
+            admitted: AtomicBool::new(false), messages: AtomicUsize::new(0), signed_message_msat,
+            proofs: AtomicUsize::new(0), refuse_after_admission: AtomicBool::new(refuse_after_admission),
         });
         let mutable = Arc::get_mut(&mut state).unwrap();
         mutable.session_manager = sessions;
@@ -656,27 +672,115 @@ mod readmission_ceiling {
         earlier.accounting_pending = false;
         earlier.recovery = b"{}".to_vec();
         assert!(db.insert_outbox_operation(&earlier).await.unwrap());
-        let app = common::test_router(state.clone());
+        Setup { state, db, payer, transport, peer, _dir: dir }
+    }
+
+    async fn hold(setup: &Setup, op: &str, text: &str, ceiling: Option<u64>) -> serde_json::Value {
+        let mut body = serde_json::json!({"operation_id": op, "recipient": setup.peer.to_hex(), "kind": 0,
+            "plaintext": text, "max_total_msat": 50_000, "wait_ack_ms": 0, "deliver_when_reachable": true});
+        if let Some(ceiling) = ceiling {
+            body["max_recipient_msat"] = serde_json::json!({ setup.peer.to_hex(): ceiling });
+        }
+        let response = common::test_router(setup.state.clone()).oneshot(Request::builder().method("POST")
+            .uri("/api/v1/messages/compose").header("authorization", common::auth_header(&setup.state))
+            .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        json(response).await.1
+    }
+
+    #[tokio::test]
+    async fn interruption_after_settled_readmission_pays_only_the_message_later() {
+        // The contact asks for admission again; it settles, then the message
+        // invoice is refused. Later a stop leaves the claim `paying`. The held
+        // message must still be delivered, paying the message only.
+        let fx = setup(1_000, true).await;
         let op = id();
-        let body = serde_json::json!({"operation_id": op, "recipient": peer.to_hex(), "kind": 0,
-            "plaintext": "ceiling holds", "max_total_msat": 50_000, "wait_ack_ms": 0,
-            "max_recipient_msat": { peer.to_hex(): 1_500 }, "deliver_when_reachable": true});
-        let response = app.clone().oneshot(Request::builder().method("POST").uri("/api/v1/messages/compose")
-            .header("authorization", common::auth_header(&state)).header("content-type", "application/json")
-            .body(Body::from(body.to_string())).unwrap()).await.unwrap();
-        let (_, held) = json(response).await;
+        let held = hold(&fx, &op, "after a paid readmission", None).await;
         assert_eq!(held["state"], "held", "{held}");
-        let before = payer.get_balance_msat().await.unwrap();
+        let before = fx.payer.get_balance_msat().await.unwrap();
+        fx.transport.online.store(true, Ordering::SeqCst);
+        fx.state.peer_prices.update_kind_price(fx.peer, 0, 1_000, 850_000).await;
+        konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
+        assert_eq!(row.state, "held", "admission settled, message unpaid: back on hold: {row:?}");
+        assert_eq!(row.readmission_msat, 1_000);
+        assert_eq!(fx.transport.proofs.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.payer.get_balance_msat().await.unwrap(), before - 1_000);
+        // A stop right after the next claim, before anything is dispatched.
+        sqlx::query("UPDATE outbox_operations SET state = 'paying', version = version + 1 WHERE operation_id = ?")
+            .bind(&op).execute(fx.db.pool()).await.unwrap();
+        for _ in 0..3 {
+            konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        }
+        let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
+        assert!(matches!(row.state.as_str(), "paid" | "sent"), "{row:?}");
+        assert_eq!(row.message_id.as_deref(), held["message_id"].as_str(), "same sealed message");
+        assert_eq!(row.readmission_msat, 1_000, "the admission is recorded once");
+        assert_eq!(fx.transport.proofs.load(Ordering::SeqCst), 1, "admission never paid again");
+        assert_eq!(fx.transport.messages.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.payer.get_balance_msat().await.unwrap(), before - 2_000, "admission once, message once");
+    }
+
+    #[tokio::test]
+    async fn held_message_with_settled_readmission_still_expires_unpaid() {
+        let fx = setup(1_000, true).await;
+        let op = id();
+        assert_eq!(hold(&fx, &op, "then too late", None).await["state"], "held");
+        fx.transport.online.store(true, Ordering::SeqCst);
+        fx.state.peer_prices.update_kind_price(fx.peer, 0, 1_000, 850_000).await;
+        konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        let before = fx.payer.get_balance_msat().await.unwrap();
+        sqlx::query("UPDATE outbox_operations SET state = 'paying', held_until = 1, version = version + 1 WHERE operation_id = ?")
+            .bind(&op).execute(fx.db.pool()).await.unwrap();
+        konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
+        assert_eq!(row.state, "expired_unpaid", "{row:?}");
+        assert_eq!(row.readmission_msat, 1_000, "the settled admission stays recorded");
+        assert_eq!(fx.payer.get_balance_msat().await.unwrap(), before, "the message was never paid");
+        assert_eq!(fx.transport.messages.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn signed_message_price_above_the_recipient_ceiling_abandons_unpaid() {
+        let fx = setup(2_000, false).await;
+        let op = id();
+        let held = hold(&fx, &op, "ceiling holds", Some(1_500)).await;
+        assert_eq!(held["state"], "held", "{held}");
+        let before = fx.payer.get_balance_msat().await.unwrap();
         // Back online: the announced price fits the ceiling, the signed one does not.
-        transport.online.store(true, Ordering::SeqCst);
-        state.peer_prices.update_kind_price(peer, 0, 1_000, 850_000).await;
-        konsensus_api::handlers::messages::reconcile_operations(&state).await.unwrap();
-        konsensus_api::handlers::messages::reconcile_operations(&state).await.unwrap();
-        let row = db.get_outbox_operation(&op).await.unwrap().unwrap();
+        fx.transport.online.store(true, Ordering::SeqCst);
+        fx.state.peer_prices.update_kind_price(fx.peer, 0, 1_000, 850_000).await;
+        konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
         assert_eq!(row.state, "abandoned", "{row:?}");
         assert!(row.last_error.as_deref().is_some_and(|e| e.contains("per-message ceiling")), "{:?}", row.last_error);
         assert!(row.payment_hash.is_none());
-        assert_eq!(payer.get_balance_msat().await.unwrap(), before, "neither admission nor message was paid");
-        assert_eq!(transport.messages.load(Ordering::SeqCst), 0, "nothing was delivered");
+        assert_eq!(fx.payer.get_balance_msat().await.unwrap(), before, "neither admission nor message was paid");
+        assert_eq!(fx.transport.messages.load(Ordering::SeqCst), 0, "nothing was delivered");
     }
+}
+
+#[tokio::test]
+async fn expired_unpaid_payloads_are_compacted_after_retention() {
+    let fx = fixture(Options::default()).await;
+    let op = id();
+    assert_eq!(fx.compose(&op, "expire and compact", true, 50_000).await.1["state"], "held");
+    sqlx::query("UPDATE outbox_operations SET held_until = 1 WHERE operation_id = ?")
+        .bind(&op).execute(fx.db.pool()).await.unwrap();
+    fx.sweep().await;
+    let row = fx.row(&op).await.unwrap();
+    assert_eq!(row.state, "expired_unpaid");
+    assert!(!row.recovery_compacted, "recent terminal rows keep their evidence");
+    // Past the 30-day retention the sealed draft is dropped; the id stays fenced.
+    sqlx::query("UPDATE outbox_operations SET updated_at = 1 WHERE operation_id = ?")
+        .bind(&op).execute(fx.db.pool()).await.unwrap();
+    fx.sweep().await;
+    let row = fx.row(&op).await.unwrap();
+    assert_eq!(row.state, "expired_unpaid");
+    assert!(row.recovery_compacted, "expired payload compacted: {row:?}");
+    assert!(!String::from_utf8_lossy(&row.recovery).contains(r#""draft":{"#), "draft gone");
+    let (status, _) = fx.compose(&op, "expire and compact", true, 50_000).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a compacted expired id cannot be revived");
+    assert_eq!(fx.payments().await, 0);
 }

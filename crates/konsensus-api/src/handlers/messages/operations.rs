@@ -1964,7 +1964,7 @@ async fn compact_terminal_operations(
             if op.accounting_pending
                 || op.recovery_compacted
                 || op.updated_at >= cutoff
-                || !matches!(op.state.as_str(), "acked" | "failed_paid" | "released" | "abandoned")
+                || !matches!(op.state.as_str(), "acked" | "failed_paid" | "released" | "abandoned" | "expired_unpaid")
             {
                 return Ok(());
             }

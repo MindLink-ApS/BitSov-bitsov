@@ -177,12 +177,13 @@ pub(super) async fn compose(
     Ok(Json(response(&state.lightning_backend, &op, false)?))
 }
 
-/// Where an execution that provably never dispatched returns to: a held
-/// message goes back on hold, keeping its sealed draft, consented caps and
-/// deadline, so the sweep re-quotes it (or expires it) exactly once; any other
-/// send returns to `prepared`.
+/// Where an execution whose message payment provably never dispatched returns
+/// to: a held message goes back on hold, keeping its sealed draft, consented
+/// caps, deadline and any re-admission it already settled, so the sweep
+/// delivers it (paying the message only) or expires it, exactly once; any
+/// other send returns to `prepared`.
 pub(super) fn undispatched_state(op: &OutboxOperation, data: &Recovery) -> &'static str {
-    if data.held.is_some() && op.held_until.is_some() && op.settled_msat == 0 && op.readmission_msat == 0 {
+    if data.held.is_some() && op.held_until.is_some() && op.settled_msat == 0 {
         "held"
     } else {
         "prepared"
@@ -198,7 +199,9 @@ fn cap_refusal(error: &ApiError) -> bool {
     }
 }
 
-/// A held row carries no payment evidence by construction.
+/// A held row carries no message payment evidence by construction. A
+/// re-admission settled on an earlier attempt stays recorded on the row
+/// (`readmission_msat`); it is a separate, finished act.
 pub(super) fn unpaid(op: &OutboxOperation, data: &Recovery) -> bool {
     op.state == "held"
         && !data.dispatched
@@ -206,7 +209,19 @@ pub(super) fn unpaid(op: &OutboxOperation, data: &Recovery) -> bool {
         && data.settlement.is_none()
         && op.payment_hash.is_none()
         && op.settled_msat == 0
-        && op.readmission_msat == 0
+}
+
+/// What an earlier attempt already spent on re-admission, all-in. An unknown
+/// fee counts at the routing-fee ceiling, so the remaining budget is never
+/// overstated.
+fn readmission_spent(state: &AppState, op: &OutboxOperation, data: &Recovery) -> u64 {
+    let principal = u64::try_from(op.readmission_msat).unwrap_or(u64::MAX);
+    if principal == 0 {
+        return 0;
+    }
+    let fee = data.readmission_fee_paid_msat
+        .unwrap_or_else(|| state.lightning.routing_fee_policy().ceiling(principal, None));
+    principal.saturating_add(fee)
 }
 
 /// Expire, refuse or deliver every held operation. Called by the recovery
@@ -288,9 +303,12 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
         return finish_unpaid(state, &mut op, "abandoned",
             format!("price_above_consent: the contact now asks {price} msat, above the recipient cap")).await;
     }
-    if super::super::caps::check_payment(state, price, fee_cap, Some(terms.max_total_msat)).is_err() {
+    // A re-admission settled on an earlier attempt already used part of the
+    // consented total; only the rest is left for this message.
+    let total_left = terms.max_total_msat.saturating_sub(readmission_spent(state, &op, &data));
+    if super::super::caps::check_payment(state, price, fee_cap, Some(total_left)).is_err() {
         return finish_unpaid(state, &mut op, "abandoned",
-            format!("price_above_consent: {price} msat plus the routing-fee ceiling exceeds max_total_msat {}", terms.max_total_msat)).await;
+            format!("price_above_consent: {price} msat plus the routing-fee ceiling exceeds the {total_left} msat left of max_total_msat {}", terms.max_total_msat)).await;
     }
     // held → paying: the only way to money, under the lock and version CAS.
     let execution_id = uuid::Uuid::new_v4().to_string();
@@ -312,7 +330,7 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
     // A re-admission may reprice the message from R's signed quote: that price
     // is held to the same per-message ceiling, before admission is paid.
     let readmission = super::super::compose::Readmission::for_cap(Some(
-        if kind == konsensus_core::kind::KIND_CHAT { terms.max_total_msat } else { 0 },
+        if kind == konsensus_core::kind::KIND_CHAT { total_left } else { 0 },
     )).with_message_ceiling(terms.max_recipient_msat);
     let mut charge = super::super::compose::FirstContactCharge::for_operation(operation.clone());
     let paid = super::super::compose::create_metered_payment_proof(
@@ -363,7 +381,9 @@ async fn payment_failed(state: &AppState, operation: &Operation, error: ApiError
         return Ok(());
     }
     let mut data = recovery(&op)?;
-    if !data.dispatched && !data.admission_pending && data.settlement.is_none() && op.readmission_msat == 0 {
+    // The message payment was never dispatched. A re-admission this attempt
+    // settled stays recorded on the row and is never paid again.
+    if !data.dispatched && !data.admission_pending && data.settlement.is_none() && op.settled_msat == 0 {
         data.execution_id = None;
         op.payment_hash = None;
         if cap_refusal(&error) {
