@@ -1083,6 +1083,18 @@ mod readmission_ceiling {
         assert_eq!(row.readmission_msat, 0, "no admission settled for a zero quote: {row:?}");
         assert_eq!(fx.transport.proofs.load(Ordering::SeqCst), 0, "no admission paid");
         assert_eq!(fx.payer.get_balance_msat().await.unwrap(), before, "nothing paid on the zero quote");
+        // The contact keeps quoting zero across several reconnects, each a new
+        // connection that asks for admission again: none of them pays it.
+        for reconnect in 1..=3 {
+            fx.transport.reconnect();
+            konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+            let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
+            assert_eq!(row.state, "held", "reconnect {reconnect}: {row:?}");
+            assert_eq!(row.readmission_msat, 0, "reconnect {reconnect}: no admission settled");
+            assert_eq!(fx.transport.proofs.load(Ordering::SeqCst), 0, "reconnect {reconnect}: no admission paid");
+            assert!(fx.transport.message_amounts.lock().unwrap().is_empty(), "reconnect {reconnect}: nothing sent");
+            assert_eq!(fx.payer.get_balance_msat().await.unwrap(), before, "reconnect {reconnect}: wallet untouched");
+        }
         // The contact quotes a real price: the next sweep pays admission and
         // the message once each and sends the sealed message once.
         fx.transport.signed_message_msat.store(1_000, Ordering::SeqCst);
