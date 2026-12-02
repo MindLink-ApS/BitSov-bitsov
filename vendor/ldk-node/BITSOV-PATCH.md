@@ -970,3 +970,53 @@ already carry it. Callers that pass an explicit config (for example the LSPS2
 JIT open) are unchanged.
 
     cargo test --offline --manifest-path vendor/ldk-node/Cargo.toml --locked --lib config::tests
+
+## Local spend broadcast permits: lifecycle fixes (2026-12-02)
+
+Follow-ups to the in-memory broadcast permit that stops retries of a reserved
+local spend before its release (`tx_broadcaster.rs`, `chain/mod.rs`,
+`chain/esplora.rs`, `chain/electrum.rs`, `wallet/mod.rs`,
+`wallet/local_spends.rs`, `config.rs`, `lib.rs`).
+
+- **Submission guard.** `SpendSubmission::begin_submission` returns a
+  `SubmissionGuard` instead of a bool, and `finish_submission` is gone. The
+  guard ends the submission on `finish()` and also on drop, so a broadcast
+  worker stopped mid-call (its `JoinSet` aborts the package task) no longer
+  leaves the in-flight count raised. A dropped call's outcome is unknown: the
+  next release is refused once and the one after it proceeds. The guard holds
+  the permit it started on, so a renewed permit never receives an old call's
+  finish.
+- **Ambiguity is consumed, and only a release overlap sets it.** Ending a
+  submission after the quiet window started stops further retries but is no
+  longer ambiguous (the release comes a full quiet hour later). A submission
+  that ends after a release cancelled it, or after a release gave up waiting
+  for it, marks the permit ambiguous; the next release is refused once and
+  clears the flag, so a later release (after a fresh lookup) can proceed.
+- **Refusal reasons.** `stop_for_release` returns `ReleaseRefused::InFlight`
+  or `ReleaseRefused::Ambiguous`. On `InFlight` the permit is reopened: the
+  reservation stays, so retries continue. On `Ambiguous` retries stay stopped
+  because a release was requested. Both are logged distinctly.
+- **Fresh reservations reopen their permit.** `record_outgoing_transaction`
+  calls `renew_local_spend` when it creates a new row. An identical
+  transaction reserved again after a release (same input, address, fee and
+  tip give the same txid) is broadcast, including a retry already queued.
+  Re-arming an existing reservation still never reopens a cancelled permit.
+- **Release wait.** `LOCAL_SPEND_RELEASE_WAIT_SECS` (Esplora client timeout
+  + 2 = 12 s) replaces `TX_BROADCAST_TIMEOUT_SECS + 2` (7 s); a compile-time
+  check keeps it above the Electrum client timeout.
+- **Finality prunes permits.** `LocalSpends::finalized` returns the rows it
+  removed and the wallet drops their permits. Released spends keep their
+  cancelled permit so queued retries stay stopped.
+- **Blocking callers.** `Node::reconcile_local_spend` documents that it can
+  wait for an in-flight broadcast; the adapter's reconciliation pass now runs
+  it in `spawn_blocking` with the operation gate moved into the closure.
+
+Tests (`tx_broadcaster::bitsov_rebroadcast_tests`, `wallet::bitsov_money_tests`):
+quiet-window crossing then release, release wait bound, timed-out release
+then late submission, dropped guard, permit renewal and pruning, stopping the
+worker mid-broadcast on Electrum/Core RPC/Core REST stand-ins and mid-Esplora
+POST, identical re-reservation after release on all three stand-ins, and
+finality dropping the permit.
+
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_
+    cargo test --offline --locked -p konsensus-lightning -p konsensus-api
