@@ -1001,6 +1001,18 @@ local spend before its release (`tx_broadcaster.rs`, `chain/mod.rs`,
   transaction reserved again after a release (same input, address, fee and
   tip give the same txid) is broadcast, including a retry already queued.
   Re-arming an existing reservation still never reopens a cancelled permit.
+- **Detached blocking calls keep the submission open.** The broadcast
+  closure receives a `SubmissionHold`; Electrum moves it into its
+  `spawn_blocking` closure. A stopped worker drops the guard, but the
+  submission ends only when the blocking thread returns, so a release keeps
+  waiting (and refusing) until then. Core RPC/REST calls are cancelled with
+  the worker and take no hold.
+- **Renewal waits for durability.** The permit of a re-reserved txid is
+  reopened only after the reservation row, the BDK changeset and the
+  broadcast-ready bit are all written. If a write fails, nothing of this
+  attempt has reached the broadcaster. If the rollback's release is refused
+  (an earlier broadcast of the txid is unresolved), the reservation is kept
+  and the permit stays cancelled instead of the KV owner being removed.
 - **Release wait.** `LOCAL_SPEND_RELEASE_WAIT_SECS` (Esplora client timeout
   + 2 = 12 s) replaces `TX_BROADCAST_TIMEOUT_SECS + 2` (7 s); a compile-time
   check keeps it above the Electrum client timeout.
@@ -1014,9 +1026,11 @@ local spend before its release (`tx_broadcaster.rs`, `chain/mod.rs`,
 Tests (`tx_broadcaster::bitsov_rebroadcast_tests`, `wallet::bitsov_money_tests`):
 quiet-window crossing then release, release wait bound, timed-out release
 then late submission, dropped guard, permit renewal and pruning, stopping the
-worker mid-broadcast on Electrum/Core RPC/Core REST stand-ins and mid-Esplora
-POST, identical re-reservation after release on all three stand-ins, and
-finality dropping the permit.
+worker mid-broadcast on Core RPC/Core REST stand-ins and mid-Esplora
+POST, identical re-reservation after release on all three stand-ins,
+finality dropping the permit, an Electrum blocking broadcast that outlives a
+stopped worker, and a queued retry held back while a re-reservation's
+broadcast-ready write is paused and then fails.
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_
     cargo test --offline --locked -p konsensus-lightning -p konsensus-api
