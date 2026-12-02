@@ -3588,6 +3588,9 @@ fn dispatch_keysend_with_fee_limit<E>(
 ) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E> {
     let (route_hints, generation) = hints.snapshot(&dest).unwrap_or_default();
     let hinted = !route_hints.is_empty();
+    // Held until the send is registered, so an outcome consumed before then
+    // is kept for `track`; outcomes of other payments are not.
+    let _dispatching = hinted.then(|| hints.begin_dispatch());
     let result = send(amount, dest, Some(routing_fee_parameters(max_fee_msat)), route_hints);
     if hinted {
         // A terminal event consumed before this point is reconciled by

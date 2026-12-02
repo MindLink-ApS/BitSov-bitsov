@@ -18,7 +18,9 @@
 //! Every learn starts a new generation. A send remembers the generation it
 //! used, and its failure forgets only that generation, so hints refreshed
 //! while it was in flight survive. A terminal outcome that arrives before the
-//! send is registered is kept briefly and applied on registration.
+//! send is registered is kept briefly and applied on registration. Such
+//! outcomes are only kept while a hinted send is being dispatched; outcomes
+//! of other payments are not ours and are not stored.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -48,6 +50,9 @@ struct Inner {
     /// Hashes whose terminal outcome was already applied (oldest dropped). A
     /// repeated terminal event for one of them is ignored.
     done: VecDeque<[u8; 32]>,
+    /// Hinted sends between dispatch and registration. Early outcomes are
+    /// only kept while this is non-zero and cleared when it drops to zero.
+    dispatching: usize,
     seq: u64,
 }
 
@@ -118,6 +123,14 @@ impl PeerRouteHints {
         }
     }
 
+    /// Mark a hinted send as dispatching until the guard is dropped. Take it
+    /// before the send and drop it after `track` or `forget`: an outcome
+    /// consumed in between is kept for `track`.
+    pub(crate) fn begin_dispatch(&self) -> DispatchGuard<'_> {
+        self.lock().dispatching += 1;
+        DispatchGuard { store: self }
+    }
+
     /// Remember a dispatched hinted keysend until it settles or fails. An
     /// outcome that already arrived is applied now instead.
     pub(crate) fn track(&self, payment_hash: [u8; 32], payee: PublicKey, generation: u64) {
@@ -154,9 +167,11 @@ impl PeerRouteHints {
                 Self::mark_done(&mut inner, *payment_hash);
             }
             None => {
-                // A repeat of an outcome already applied or already queued is
-                // not a new outcome.
-                if inner.done.contains(payment_hash)
+                // With no hinted send dispatching this is some other
+                // payment. A repeat of an outcome already applied or already
+                // queued is not a new outcome.
+                if inner.dispatching == 0
+                    || inner.done.contains(payment_hash)
                     || inner.early.iter().any(|(h, _)| h == payment_hash)
                 {
                     return;
@@ -189,6 +204,23 @@ impl PeerRouteHints {
     #[cfg(test)]
     pub(crate) fn early_len(&self) -> usize {
         self.lock().early.len()
+    }
+}
+
+/// A hinted send in dispatch; see [`PeerRouteHints::begin_dispatch`].
+pub(crate) struct DispatchGuard<'a> {
+    store: &'a PeerRouteHints,
+}
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.store.lock();
+        inner.dispatching = inner.dispatching.saturating_sub(1);
+        if inner.dispatching == 0 {
+            // Every hinted send has registered: what is left belongs to
+            // other payments.
+            inner.early.clear();
+        }
     }
 }
 
@@ -332,6 +364,7 @@ mod tests {
         store.learn(key(2), std::slice::from_ref(&hint));
         let (_, g1) = store.snapshot(&key(1)).unwrap();
         let (_, g2) = store.snapshot(&key(2)).unwrap();
+        let dispatching = store.begin_dispatch();
         // The event consumer sees the outcome before dispatch returns.
         store.settled(&[1; 32], true);
         store.settled(&[2; 32], false);
@@ -345,11 +378,13 @@ mod tests {
         let (_, g) = store.snapshot(&key(1)).unwrap();
         store.track([1; 32], key(1), g);
         assert_eq!(store.pending_len(), 1);
+        drop(dispatching);
     }
 
     #[test]
     fn early_outcomes_are_bounded() {
         let store = PeerRouteHints::default();
+        let _dispatching = store.begin_dispatch();
         for i in 0..(MAX_EARLY_OUTCOMES as u32 + 10) {
             let mut h = [0u8; 32];
             h[..4].copy_from_slice(&i.to_be_bytes());
@@ -364,6 +399,8 @@ mod tests {
         let hint = RouteHint(vec![hop(key(3), 42)]);
         store.learn(key(1), std::slice::from_ref(&hint));
         let (_, g) = store.snapshot(&key(1)).unwrap();
+        // Another hinted send is dispatching, so untracked outcomes are kept.
+        let _other = store.begin_dispatch();
         store.track([1; 32], key(1), g);
         store.settled(&[1; 32], false);
         // The same terminal event delivered again is ignored, not queued.
@@ -375,4 +412,23 @@ mod tests {
         assert_eq!(store.for_payee(&key(1)), vec![hint]);
     }
 
+    #[test]
+    fn outcomes_of_unrelated_payments_are_not_kept() {
+        let store = PeerRouteHints::default();
+        // No hinted send is dispatching: an untracked outcome is not ours.
+        for i in 0..10u8 {
+            store.settled(&[i; 32], true);
+        }
+        assert_eq!(store.early_len(), 0);
+        // During a hinted dispatch they are kept, and dropped once every
+        // hinted send has registered.
+        let first = store.begin_dispatch();
+        let second = store.begin_dispatch();
+        store.settled(&[20; 32], true);
+        store.settled(&[21; 32], false);
+        drop(first);
+        assert_eq!(store.early_len(), 2, "a send is still dispatching");
+        drop(second);
+        assert_eq!(store.early_len(), 0);
+    }
 }
