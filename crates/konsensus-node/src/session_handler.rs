@@ -2237,7 +2237,8 @@ async fn handle_invoice_requested(
         )
         .await
     {
-        issued = invoices.try_issue(peer_id, std::time::Instant::now(), now_unix);
+        // Making room took this request's rate slot; do not charge it twice.
+        issued = invoices.try_issue_reserved(peer_id, now_unix);
     }
     if let Err(limit) = issued {
         debug!(peer = %peer_id, %request_id, ?limit, "refusing peer invoice request");

@@ -78,6 +78,12 @@ pub(crate) struct PeerInvoiceBook {
     reconciled: bool,
     rates: HashMap<NodeId, (Instant, usize)>,
     rows: Vec<Row>,
+    /// Hashes [`make_room_for_peer`] deleted from the wallet since the last
+    /// reconciliation was applied. That worker may have read the wallet before
+    /// the delete; its result must not bring them back. Cleared on apply: at
+    /// most one reconciliation runs at a time, and the next one reads the
+    /// wallet after these deletes.
+    replaced: HashSet<String>,
 }
 
 impl PeerInvoiceBook {
@@ -89,11 +95,16 @@ impl PeerInvoiceBook {
         now: Instant,
         now_unix: u64,
     ) -> Result<(), InvoiceLimit> {
+        self.rates
+            .retain(|_, (start, _)| now.saturating_duration_since(*start) < RATE_WINDOW);
+        self.check_caps(peer, now_unix)?;
+        self.take_rate(peer, now)
+    }
+
+    fn check_caps(&self, peer: &NodeId, now_unix: u64) -> Result<(), InvoiceLimit> {
         if !self.reconciled {
             return Err(InvoiceLimit::Recovering);
         }
-        self.rates
-            .retain(|_, (start, _)| now.saturating_duration_since(*start) < RATE_WINDOW);
         if self.outstanding(Some(peer), now_unix) >= PEER_OUTSTANDING_CAP {
             return Err(InvoiceLimit::PeerOutstanding);
         }
@@ -102,7 +113,18 @@ impl PeerInvoiceBook {
         {
             return Err(InvoiceLimit::Global);
         }
-        self.take_rate(peer, now)
+        Ok(())
+    }
+
+    /// Like [`Self::try_issue`] for a request whose rate slot was already
+    /// taken by [`make_room_for_peer`]: the caps are checked again, the rate
+    /// is not charged twice.
+    pub(crate) fn try_issue_reserved(
+        &mut self,
+        peer: &NodeId,
+        now_unix: u64,
+    ) -> Result<(), InvoiceLimit> {
+        self.check_caps(peer, now_unix)
     }
 
     /// Count one request against the peer's burst.
@@ -203,8 +225,9 @@ impl PeerInvoiceBook {
     pub(crate) fn apply_reconciliation(&mut self, result: Reconciliation) {
         self.reconciled = result.ready;
         self.rows.retain(|row| !result.removed.contains(&row.hash));
+        let replaced = std::mem::take(&mut self.replaced);
         for (hash, expires_at) in result.imported {
-            if !result.removed.contains(&hash) {
+            if !result.removed.contains(&hash) && !replaced.contains(&hash) {
                 self.note_unattributed(hash, expires_at);
             }
         }
@@ -290,6 +313,7 @@ pub(crate) async fn make_room_for_peer(
     if forgotten {
         tracing::debug!(peer = %peer, "replaced a stale unpaid message invoice");
         book.rows.retain(|row| row.hash != stale);
+        book.replaced.insert(stale);
     }
     forgotten
 }
@@ -384,7 +408,7 @@ pub(crate) async fn purge_expired_peer_invoices(
             book.rows.retain(|row| row.hash != hash);
         }
     }
-    release_closed_rows(book, lightning).await;
+    release_closed_rows(book, lightning, now_unix).await;
     if let Ok(Err(error)) = tokio::time::timeout(
         STATUS_BUDGET,
         lightning.purge_expired_pending_invoices(now_unix),
@@ -397,26 +421,37 @@ pub(crate) async fn purge_expired_peer_invoices(
 
 /// A paid, failed, or missing invoice no longer holds a cap slot. The wallet
 /// record is left untouched here; expiry deletion is a separate step.
-async fn release_closed_rows(book: &mut PeerInvoiceBook, lightning: &dyn LightningProvider) {
+///
+/// A row past its expiry that the wallet answers `PaymentNotFound` for has
+/// nothing left to delete or pay: it ages out here, from the status read this
+/// sweep already makes, instead of being retained forever. Before expiry the
+/// same answer stays inconclusive and keeps the slot.
+async fn release_closed_rows(
+    book: &mut PeerInvoiceBook,
+    lightning: &dyn LightningProvider,
+    now_unix: u64,
+) {
     use futures::{stream, StreamExt};
     let mut statuses = stream::iter(
         book.rows
             .iter()
             .filter(|row| !row.unconfirmed)
-            .map(|row| row.hash.clone())
+            .map(|row| (row.hash.clone(), now_unix >= row.expires_at))
             .collect::<Vec<_>>()
             .into_iter()
-            .map(|hash| async move {
+            .map(|(hash, expired)| async move {
                 let status =
                     tokio::time::timeout(STATUS_BUDGET, lightning.get_payment_status(&hash)).await;
-                let closed = matches!(
-                    status,
-                    Ok(Ok(ref details))
-                        if matches!(
-                            details.status,
-                            PaymentStatus::Settled | PaymentStatus::Failed | PaymentStatus::Expired
-                        )
-                );
+                let closed = match status {
+                    Ok(Ok(ref details)) => matches!(
+                        details.status,
+                        PaymentStatus::Settled | PaymentStatus::Failed | PaymentStatus::Expired
+                    ),
+                    Ok(Err(
+                        konsensus_core::traits::lightning::LightningError::PaymentNotFound(_),
+                    )) => expired,
+                    _ => false,
+                };
                 (hash, closed)
             }),
     )
@@ -914,6 +949,153 @@ mod tests {
             assert!(book.outstanding(Some(&payer), unix) <= PEER_OUTSTANDING_CAP);
         }
         assert_eq!(freed, PEER_OUTSTANDING_CAP);
+        assert_eq!(book.try_issue(&payer, now, unix), Err(InvoiceLimit::Rate));
+    }
+
+    /// A wallet whose inventory read can be stale: it reports what it held
+    /// when a reconciliation worker read it, while live deletes go on.
+    struct RacingWallet {
+        inventory: std::sync::Mutex<Vec<(String, u64)>>,
+        pending: std::sync::Mutex<HashSet<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LightningProvider for RacingWallet {
+        async fn receive_invoice_capable(&self) -> bool {
+            true
+        }
+        async fn pending_invoice_expiries(
+            &self,
+        ) -> Result<Vec<(String, u64)>, konsensus_core::traits::lightning::LightningError> {
+            Ok(self.inventory.lock().unwrap().clone())
+        }
+        async fn forget_pending_invoice(
+            &self,
+            hash: &str,
+        ) -> Result<bool, konsensus_core::traits::lightning::LightningError> {
+            Ok(self.pending.lock().unwrap().remove(hash))
+        }
+        async fn get_payment_status(
+            &self,
+            hash: &str,
+        ) -> Result<
+            konsensus_core::traits::lightning::PaymentDetails,
+            konsensus_core::traits::lightning::LightningError,
+        > {
+            use konsensus_core::traits::lightning::{LightningError, PaymentDetails, PaymentDirection};
+            if !self.pending.lock().unwrap().contains(hash) {
+                return Err(LightningError::PaymentNotFound(hash.into()));
+            }
+            Ok(PaymentDetails {
+                payment_hash: hash.into(),
+                preimage: None,
+                amount_msat: 1_000,
+                timestamp: 0,
+                memo: None,
+                fee_msat: None,
+                direction: PaymentDirection::Incoming,
+                status: PaymentStatus::Pending,
+            })
+        }
+        async fn create_invoice(
+            &self,
+            _: u64,
+            _: &str,
+            _: u32,
+        ) -> Result<
+            konsensus_core::traits::lightning::Invoice,
+            konsensus_core::traits::lightning::LightningError,
+        > {
+            Err(konsensus_core::traits::lightning::LightningError::Backend("unused".into()))
+        }
+        async fn pay_invoice(
+            &self,
+            _: &str,
+        ) -> Result<
+            konsensus_core::traits::lightning::PaymentDetails,
+            konsensus_core::traits::lightning::LightningError,
+        > {
+            Err(konsensus_core::traits::lightning::LightningError::Backend("unused".into()))
+        }
+        async fn get_balance_msat(&self) -> Result<u64, konsensus_core::traits::lightning::LightningError> {
+            Ok(0)
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_reconciliation_never_brings_back_a_replaced_invoice() {
+        let wallet = Arc::new(RacingWallet {
+            inventory: std::sync::Mutex::new(Vec::new()),
+            pending: std::sync::Mutex::new(HashSet::new()),
+        });
+        let lightning: Arc<dyn LightningProvider> = wallet.clone();
+        let payer = peer(11);
+        let unix = 100_000u64;
+        let mut book = ready();
+        let start = Instant::now();
+        // More races than the book may retain: each must leave nothing behind.
+        for n in 0..=MAX_RETAINED_ROWS {
+            let hash = format!("{n:064x}");
+            wallet.pending.lock().unwrap().insert(hash.clone());
+            book.commit_message(payer, hash.clone(), unix - 60, unix + 60);
+            // The worker takes its snapshot and reads the wallet ...
+            let snapshot = book.clone();
+            *wallet.inventory.lock().unwrap() = vec![(hash.clone(), unix + 60)];
+            // ... while the live book replaces the stale invoice.
+            let now = start + RATE_WINDOW * (n as u32 + 1);
+            assert!(make_room_for_peer(&mut book, lightning.as_ref(), &payer, now, unix).await);
+            let result = reconcile(snapshot, lightning.clone(), unix).await;
+            book.apply_reconciliation(result);
+            assert!(
+                !book.rows.iter().any(|row| row.hash == hash),
+                "race {n}: a replaced invoice was re-imported"
+            );
+        }
+        assert!(book.rows.is_empty());
+        assert_eq!(
+            book.try_issue(&peer(12), start + RATE_WINDOW * 200, unix),
+            Ok(()),
+            "service invoices must not be blocked by replaced invoices"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_row_the_wallet_no_longer_knows_ages_out() {
+        let wallet = RacingWallet {
+            inventory: std::sync::Mutex::new(Vec::new()),
+            pending: std::sync::Mutex::new(HashSet::new()),
+        };
+        let unix = 200_000u64;
+        let mut book = ready();
+        book.note_unattributed("aa".repeat(32), unix - 1);
+        // Not yet expired and missing: inconclusive, keep it (see
+        // inconclusive_status_lookup_keeps_the_cap_slot).
+        book.note_unattributed("bb".repeat(32), unix + 60);
+        purge_expired_peer_invoices(&mut book, &wallet, unix).await;
+        assert!(!book.rows.iter().any(|row| row.hash == "aa".repeat(32)));
+        assert!(book.rows.iter().any(|row| row.hash == "bb".repeat(32)));
+    }
+
+    #[test]
+    fn a_replacement_uses_the_rate_slot_making_room_reserved() {
+        let mut book = ready();
+        let payer = peer(13);
+        let now = Instant::now();
+        let unix = 300_000u64;
+        // Spend all but one rate slot: three already-expired rows, four live.
+        for n in 0..PEER_RATE_BURST - 1 {
+            book.try_issue(&payer, now, unix).unwrap();
+            let expires_at = if n < 3 { unix } else { unix + 60 };
+            book.commit_message(payer, format!("r{n}"), unix - 60, expires_at);
+        }
+        assert_eq!(book.try_issue(&payer, now, unix), Err(InvoiceLimit::PeerOutstanding));
+        // The last slot pays for making room; the replacement needs no other.
+        book.take_rate(&payer, now).unwrap();
+        book.rows.retain(|row| row.hash != "r3");
+        assert_eq!(book.try_issue_reserved(&payer, unix), Ok(()));
         assert_eq!(book.try_issue(&payer, now, unix), Err(InvoiceLimit::Rate));
     }
 }
