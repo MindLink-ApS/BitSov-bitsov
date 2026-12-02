@@ -296,17 +296,25 @@ impl ElectrumChainSource {
 		Ok(())
 	}
 
-	pub(crate) async fn process_broadcast_package(&self, package: Vec<Transaction>) {
-		let electrum_client: Arc<ElectrumRuntimeClient> =
-			if let Some(client) = self.electrum_runtime_status.read().unwrap().client().as_ref() {
-				Arc::clone(client)
-			} else {
-				debug_assert!(false, "We should have started the chain source before broadcasting");
-				return;
-			};
-
+	pub(crate) async fn process_broadcast_package(
+		&self, package: Vec<Transaction>, submission: &dyn crate::tx_broadcaster::SpendSubmission,
+		stand_in: Option<Arc<dyn super::BroadcastStandIn>>,
+	) {
 		for tx in package {
-			electrum_client.broadcast(tx).await;
+			let electrum_client =
+				self.electrum_runtime_status.read().unwrap().client().as_ref().map(Arc::clone);
+			let stand_in = stand_in.clone();
+			let owned = tx.clone();
+			super::submit_while_reserved(submission, &self.logger, &tx, async move {
+				if let Some(stand_in) = stand_in {
+					stand_in.submit(&owned).await;
+				} else if let Some(electrum_client) = electrum_client {
+					electrum_client.broadcast(owned).await;
+				} else {
+					debug_assert!(false, "We should have started the chain source before broadcasting");
+				}
+			})
+			.await;
 		}
 	}
 }
@@ -532,39 +540,36 @@ impl ElectrumRuntimeClient {
 
 		let txid = tx.compute_txid();
 		let tx_bytes = tx.encode();
+		let started = Instant::now();
 
+		// Do not drop this task on the timeout. The caller holds the spend
+		// permit until this returns, so a release cannot unlock the inputs
+		// while transaction_broadcast is still running.
 		let spawn_fut =
 			self.runtime.spawn_blocking(move || electrum_client.transaction_broadcast(&tx));
-		let timeout_fut =
-			tokio::time::timeout(Duration::from_secs(TX_BROADCAST_TIMEOUT_SECS), spawn_fut);
-
-		match timeout_fut.await {
-			Ok(res) => match res {
-				Ok(_) => {
-					log_trace!(self.logger, "Successfully broadcast transaction {}", txid);
-				},
-				Err(e) => {
-					log_error!(self.logger, "Failed to broadcast transaction {}: {}", txid, e);
-					log_trace!(
-						self.logger,
-						"Failed broadcast transaction bytes: {}",
-						log_bytes!(tx_bytes)
-					);
-				},
+		match spawn_fut.await {
+			Ok(Ok(_)) => {
+				log_trace!(self.logger, "Successfully broadcast transaction {}", txid);
 			},
-			Err(e) => {
-				log_error!(
-					self.logger,
-					"Failed to broadcast transaction due to timeout {}: {}",
-					txid,
-					e
-				);
+			Ok(Err(e)) => {
+				log_error!(self.logger, "Failed to broadcast transaction {}: {}", txid, e);
 				log_trace!(
 					self.logger,
 					"Failed broadcast transaction bytes: {}",
 					log_bytes!(tx_bytes)
 				);
 			},
+			Err(e) => {
+				log_error!(self.logger, "Failed to broadcast transaction {}: {}", txid, e);
+			},
+		}
+		if started.elapsed() >= Duration::from_secs(TX_BROADCAST_TIMEOUT_SECS) {
+			log_error!(
+				self.logger,
+				"Broadcast of {} outlived the {}s bound and was not cancelled",
+				txid,
+				TX_BROADCAST_TIMEOUT_SECS
+			);
 		}
 	}
 

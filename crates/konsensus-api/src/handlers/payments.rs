@@ -1043,6 +1043,9 @@ async fn run_channel_open(
     validate_channel_amount_sats(req.amount_sats)
         .map_err(|message| ApiError::NotDispatched(message.into()))?;
     crate::error::require_money_ready(&state).await?;
+    // Same tip read the peer-priced paths use. Wallet readiness can stay true
+    // for a sync interval after the owned chain source stops answering.
+    crate::error::chain_tip(&state).await?;
     // L0a: shared validator rejects NaN/Inf and enforces 1.0–10_000.0 sat/vB.
     // The naive `<= 0.0` check accepts NaN (NaN compares false everywhere) and
     // ignores fractional floors that would silently produce a 0-rate tx.

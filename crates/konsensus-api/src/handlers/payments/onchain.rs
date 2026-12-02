@@ -225,6 +225,8 @@ async fn record_outcome(
 
 async fn validate(state: &AppState, req: &SendOnchainRequest) -> Result<(), ApiError> {
     crate::error::require_money_ready(state).await?;
+    // Same tip read the peer-priced paths use, before a send is recorded or signed.
+    crate::error::chain_tip(state).await?;
     if let Some(rate) = req.fee_rate_sat_per_vb {
         validate_fee_rate_sat_per_vb(rate).map_err(|e| ApiError::NotDispatched(e.to_string()))?;
     }
