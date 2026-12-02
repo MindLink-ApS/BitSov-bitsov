@@ -1872,6 +1872,10 @@ async fn identical_spend_reserved_after_release_is_broadcast() {
 		}
 		assert!(node.local_spend_reservations().iter().any(|row| row.txid == txid));
 		assert!(!node.tx_broadcaster.local_spend_cancelled(txid));
+		assert!(
+			node.wallet.inner.lock().unwrap().transactions().any(|t| t.tx_node.txid == txid),
+			"the wallet spends the inputs again right after the release"
+		);
 		let (stop, worker) = start_broadcast_worker(&node);
 		let started_wait = std::time::Instant::now();
 		while !stand.posts.lock().unwrap().contains(&txid) {

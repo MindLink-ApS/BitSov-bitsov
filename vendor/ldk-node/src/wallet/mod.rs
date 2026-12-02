@@ -432,7 +432,16 @@ impl Wallet {
 				local.record(tx, kind)?;
 				fresh
 			};
-			wallet.apply_unconfirmed_txs([(tx.clone(), now)]);
+			// A release evicts the transaction one second ahead of its clock.
+			// BDK keeps a transaction evicted unless it was seen strictly after
+			// the eviction, so a new reservation of the same txid must be seen
+			// later than that; otherwise BDK would keep its inputs free and the
+			// write below could be skipped as unchanged.
+			let seen_at = match wallet.tx_graph().get_last_evicted(txid) {
+				Some(evicted_at) => now.max(evicted_at.saturating_add(1)),
+				None => now,
+			};
+			wallet.apply_unconfirmed_txs([(tx.clone(), seen_at)]);
 			wallet.persist(&mut self.persister.lock().unwrap()).map_err(|e| {
 				log_error!(self.logger, "Failed to persist outgoing transaction: {}", e);
 				Error::PersistenceFailed
