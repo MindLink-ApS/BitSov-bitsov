@@ -213,6 +213,15 @@ async fn keysend_reaches_private_payee_with_learned_route_hints() {
 /// A new private channel starts on the small default fee, so the peer's very
 /// first view of the router's policy (and every route hint in its invoices)
 /// already carries it: no window with LDK's stock 1,000 msat fee.
+///
+/// The router builds its first channel_update for a private channel from the
+/// channel's config when the channel becomes ready, before the application
+/// sees ChannelReady and runs the fee reconciliation. So the deterministic
+/// check is the config both ends hold while the channel is still pending (no
+/// block mined yet, so no ChannelReady and no reconciliation can have run):
+/// that config is what the first update carries. Sampling the peer's view
+/// below is supporting evidence only, since a poll can miss an update that a
+/// later one overwrote.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
 async fn peer_never_sees_the_stock_fee_on_a_new_private_channel() {
@@ -231,6 +240,34 @@ async fn peer_never_sees_the_stock_fee_on_a_new_private_channel() {
         .await
         .unwrap();
     let small = (DEFAULT_FORWARDING_FEE_BASE_MSAT, DEFAULT_FORWARDING_FEE_PPM);
+    let (router_id, peer_id) = (hub.node().node_id(), b.node().node_id());
+    let pending_config = |node: &ldk_node::Node, other| {
+        node.list_channels()
+            .into_iter()
+            .find(|c| c.counterparty_node_id == other)
+            .map(|c| {
+                assert!(!c.is_channel_ready, "checked before any block is mined");
+                (
+                    c.config.forwarding_fee_base_msat,
+                    c.config.forwarding_fee_proportional_millionths,
+                )
+            })
+    };
+    wait("pending channel at both ends", || async {
+        pending_config(hub.node(), peer_id).is_some()
+            && pending_config(b.node(), router_id).is_some()
+    })
+    .await;
+    assert_eq!(
+        pending_config(hub.node(), peer_id),
+        Some(small),
+        "the router's first channel_update is built from this config: it must already be the small fee"
+    );
+    assert_eq!(
+        pending_config(b.node(), router_id),
+        Some(small),
+        "an accepted inbound channel starts on the small fee too"
+    );
     // Sample the peer's view every few ms from before confirmation until the
     // channel is usable, then for a short settle window after that. The probe
     // stops on that signal, not on a fixed budget, so a slow confirmation
