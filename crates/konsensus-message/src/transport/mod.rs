@@ -369,6 +369,9 @@ pub enum ControlEvent {
         /// the session handler then records the key as unsigned and the
         /// payer refuses keysend to it.
         identity_sig: Vec<u8>,
+        /// Private channels into the peer (`Frame::LightningInfo`). Acted on
+        /// only for a privileged peer whose key binding verifies.
+        route_hops: Vec<konsensus_core::traits::lightning::RouteHop>,
         /// M1b: privileged tag stamped from `conn.privileged` by the reader.
         /// `false` => the session handler DROPS this frame so a stranger cannot
         /// drive the durable onboarding write or queue an auto-channel open
@@ -2809,6 +2812,7 @@ mod tests {
                     ln_pubkey: "02".repeat(33),
                     ln_addr: None,
                     identity_sig: vec![],
+                    route_hops: Vec::new(),
                 },
                 false,
             ),

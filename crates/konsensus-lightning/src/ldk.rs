@@ -554,6 +554,9 @@ pub struct LdkProvider {
     /// Private last hops of payees, learned from invoices this node paid, so
     /// a later keysend can reach a payee behind an unannounced channel.
     route_hints: Arc<crate::peer_route_hints::PeerRouteHints>,
+    /// Private channels into settled contacts, as they shared them, used to
+    /// build multi-hop hints to payees behind several unannounced channels.
+    contact_hops: crate::contact_hops::ContactHops,
 }
 
 impl std::fmt::Debug for LdkProvider {
@@ -1172,6 +1175,7 @@ impl LdkProvider {
             invoice_expiries,
             network_watch: Some(network_watch),
             route_hints,
+            contact_hops: Default::default(),
         };
         // Reconcile durable reservations against the selected chain source on
         // startup, then retry periodically. Source failure never unlocks coins.
@@ -1225,7 +1229,25 @@ impl LdkProvider {
             invoice_expiry_path: None,
             network_watch: None,
             route_hints: Default::default(),
+            contact_hops: Default::default(),
         }
+    }
+
+    /// Multi-hop hints to `dest` over channels our settled contacts shared,
+    /// starting at one of our ready channel peers.
+    fn contact_route_hints(
+        &self,
+        dest: &bitcoin::secp256k1::PublicKey,
+    ) -> Vec<ldk_node::lightning::routing::router::RouteHint> {
+        let first_hop_peers: Vec<_> = self
+            .node
+            .list_channels()
+            .iter()
+            .filter(|c| c.is_usable)
+            .map(|c| c.counterparty_node_id)
+            .collect();
+        self.contact_hops
+            .hints_to(dest, &self.node.node_id(), &first_hop_peers)
     }
 
     fn remember_invoice_expiry(&self, hash: &str, expires_at: u64) -> Result<(), LightningError> {
@@ -2182,6 +2204,7 @@ impl LightningProvider for LdkProvider {
             pubkey,
             max_fee_msat,
             &self.route_hints,
+            self.contact_route_hints(&pubkey),
             |amount, dest, route, hints| {
                 self.node
                     .spontaneous_payment()
@@ -2240,6 +2263,7 @@ impl LightningProvider for LdkProvider {
             pubkey,
             self.routing_fee_policy.ceiling(amount_msat, None),
             &self.route_hints,
+            self.contact_route_hints(&pubkey),
             |amount, dest, route, hints| {
                 self.node
                     .spontaneous_payment()
@@ -2323,6 +2347,22 @@ impl LightningProvider for LdkProvider {
         // `status().is_running` directly); that is a more sensitive operational gate
         // and is left for separate review rather than widened here.
         Some(self.node.node_id().to_string())
+    }
+
+    async fn inbound_route_hops(&self) -> Vec<konsensus_core::traits::lightning::RouteHop> {
+        inbound_route_hops(&self.node.list_channels())
+    }
+
+    async fn learn_contact_route_hops(
+        &self,
+        contact_id: &str,
+        contact_ln_pubkey: &str,
+        hops: &[konsensus_core::traits::lightning::RouteHop],
+    ) {
+        match contact_ln_pubkey.parse::<bitcoin::secp256k1::PublicKey>() {
+            Ok(contact) => self.contact_hops.learn(contact_id, contact, hops),
+            Err(e) => tracing::debug!(error = %e, "ignoring route hops for a malformed contact key"),
+        }
     }
 
     async fn get_funding_address(&self) -> Option<String> {
@@ -3575,6 +3615,7 @@ fn dispatch_keysend_with_fee_limit<E>(
     dest: bitcoin::secp256k1::PublicKey,
     max_fee_msat: u64,
     hints: &crate::peer_route_hints::PeerRouteHints,
+    contact_hints: Vec<ldk_node::lightning::routing::router::RouteHint>,
     send: impl FnOnce(
         u64,
         bitcoin::secp256k1::PublicKey,
@@ -3582,8 +3623,9 @@ fn dispatch_keysend_with_fee_limit<E>(
         Vec<ldk_node::lightning::routing::router::RouteHint>,
     ) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E>,
 ) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E> {
-    let route_hints = hints.for_payee(&dest);
-    let hinted = !route_hints.is_empty();
+    let learned = hints.for_payee(&dest);
+    let hinted = !learned.is_empty();
+    let route_hints = crate::contact_hops::merge_hints(learned, contact_hints);
     let result = send(amount, dest, Some(routing_fee_parameters(max_fee_msat)), route_hints);
     if hinted {
         match &result {
@@ -3592,6 +3634,37 @@ fn dispatch_keysend_with_fee_limit<E>(
         }
     }
     result
+}
+
+/// Private channels into this node, described exactly as LDK's own invoice
+/// hints describe them (`lightning::ln::invoice_utils`): the counterparty
+/// forwards to us over our inbound SCID (alias, else the real one) at its own
+/// forwarding fee. Channels without the counterparty's forwarding info yet are
+/// skipped, and so are channels whose counterparty is offline: a contact would
+/// otherwise dispatch a payment over a hop that cannot forward and see it stay
+/// in flight instead of a clean "no route". Sorted and capped so an unchanged
+/// channel set gives the same list.
+fn inbound_route_hops(
+    channels: &[ldk_node::ChannelDetails],
+) -> Vec<konsensus_core::traits::lightning::RouteHop> {
+    let mut hops: Vec<_> = channels
+        .iter()
+        .filter(|c| c.is_channel_ready && c.is_usable && !c.is_announced)
+        .filter_map(|c| {
+            Some(konsensus_core::traits::lightning::RouteHop {
+                src: c.counterparty_node_id.to_string(),
+                scid: c.inbound_scid_alias.or(c.short_channel_id)?,
+                fee_base_msat: c.counterparty_forwarding_info_fee_base_msat?,
+                fee_ppm: c.counterparty_forwarding_info_fee_proportional_millionths?,
+                cltv_expiry_delta: c.counterparty_forwarding_info_cltv_expiry_delta?,
+                htlc_minimum_msat: Some(c.inbound_htlc_minimum_msat),
+                htlc_maximum_msat: c.inbound_htlc_maximum_msat,
+            })
+        })
+        .collect();
+    hops.sort_by(|a, b| (&a.src, a.scid).cmp(&(&b.src, b.scid)));
+    hops.truncate(crate::contact_hops::MAX_HOPS_PER_CONTACT);
+    hops
 }
 
 /// File a paid invoice's private last hops under the key that signed it.

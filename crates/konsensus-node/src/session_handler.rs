@@ -23,7 +23,7 @@ use konsensus_core::lightning_binding::{self, PeerLightningKey};
 use konsensus_core::kind::KindCategory;
 use konsensus_core::payloads::call as calls;
 use konsensus_core::traits::chain::ChainProvider;
-use konsensus_core::traits::lightning::{LightningError, LightningProvider};
+use konsensus_core::traits::lightning::{LightningError, LightningProvider, RouteHop};
 use konsensus_core::traits::pricing::PricingEngine;
 use konsensus_core::traits::transport::MessageTransport;
 use konsensus_core::types::NodeId;
@@ -96,6 +96,12 @@ pub(crate) const SESSION_NEGOTIATION_COOLDOWN: std::time::Duration = std::time::
 /// Periodic self-heal cadence for connected peers that have Noise transport
 /// but no bidirectional E2EE sending chain yet.
 const SESSION_SELF_HEAL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How often the private channels into us are re-checked for a change. A
+/// channel stops counting the moment its counterparty disconnects, so a
+/// downed router's hops are withdrawn from contacts within about this long
+/// instead of after a full self-heal tick. Only a change is sent.
+const ROUTE_HOP_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// An offer that counts towards replacing a healthy session expires after this,
 /// so stale frames far apart never add up. Long enough for a jittered tick to miss
@@ -364,6 +370,19 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
     // restart/flap without a fresh application message; this loop makes the
     // session membrane repair itself without operator intervention.
     let mut lightning_was_ready = lightning.money_ready().await;
+    // Inbound route hops last shared with settled contacts; a change is
+    // re-sent so contacts can route to and through us over private channels.
+    let shared_route_hops: Arc<tokio::sync::Mutex<Vec<RouteHop>>> = Default::default();
+    // Its own task: a slow send to one contact never stalls the dispatcher.
+    let route_hop_watch = tokio::spawn(watch_route_hops(
+        Arc::clone(&shared_route_hops),
+        identity.clone(),
+        transport.clone(),
+        lightning.clone(),
+        lightning_addr.clone(),
+        ROUTE_HOP_WATCH_INTERVAL,
+        shutdown_rx.clone(),
+    ));
     let mut session_self_heal_interval = tokio::time::interval(SESSION_SELF_HEAL_INTERVAL);
     session_self_heal_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut session_maintenance = tokio::task::JoinSet::new();
@@ -685,7 +704,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                             }
                         }
                     }
-                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, privileged } => {
+                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, route_hops, privileged } => {
                         if !privileged {
                             continue;
                         }
@@ -698,6 +717,12 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                             &peer_id, &ln_pubkey, &identity_sig, &peer_ln_pubkeys,
                         ).await;
                         if let Some(ln_pubkey) = verified {
+                            // Hops are filed only under the peer's own
+                            // identity and the key it signed, and only from a
+                            // settled (privileged) contact.
+                            learn_contact_route_hops(
+                                &peer_id, &ln_pubkey, &route_hops, &peer_ln_pubkeys, &lightning,
+                            ).await;
                             match funding_poll::record_inviter_lightning_info(
                                 storage.as_ref(),
                                 &ws_delivery_tx,
@@ -849,6 +874,33 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
             }
         }
     }
+    route_hop_watch.abort();
+}
+
+/// Re-share the private channels into us with settled contacts whenever they
+/// change, checked every `period`. When a channel's counterparty goes down the
+/// channel stops being usable at once, so contacts stop routing over it within
+/// one `period` rather than paying into a dead hop.
+pub(crate) async fn watch_route_hops<P: HopPublisher + ?Sized>(
+    shared: Arc<tokio::sync::Mutex<Vec<RouteHop>>>,
+    identity: Arc<NodeIdentity>,
+    transport: Arc<P>,
+    lightning: Arc<dyn LightningProvider>,
+    lightning_addr: Option<String>,
+    period: std::time::Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut tick = tokio::time::interval(period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                refresh_route_hops(&shared, &identity, &transport, &lightning, &lightning_addr).await;
+            }
+            // Same rule as the session handler loop: any change is shutdown.
+            _ = shutdown_rx.changed() => break,
+        }
+    }
 }
 
 /// Recovery reuses the existing session maintenance task, and only shares
@@ -897,6 +949,86 @@ fn sign_lightning_info(identity: &NodeIdentity, ln_pubkey: &str) -> Vec<u8> {
     }
 }
 
+/// Longest one contact's route hop share may take. A contact whose socket is
+/// backpressured past this is skipped (or its connection closed, if a record
+/// was half written), so it never delays the others or later shares.
+pub(crate) const ROUTE_HOP_SEND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Where route hop shares go: the settled contacts, and a send to each that
+/// must finish within a deadline.
+#[async_trait::async_trait]
+pub(crate) trait HopPublisher: Send + Sync {
+    async fn settled_contacts(&self) -> Vec<NodeId>;
+    async fn publish(
+        &self,
+        peer: &NodeId,
+        frame: &Frame,
+        deadline: std::time::Duration,
+    ) -> Result<(), konsensus_core::traits::transport::TransportError>;
+}
+
+#[async_trait::async_trait]
+impl HopPublisher for NoiseTransport {
+    async fn settled_contacts(&self) -> Vec<NodeId> {
+        self.connected_privileged_peers().await
+    }
+    async fn publish(
+        &self,
+        peer: &NodeId,
+        frame: &Frame,
+        deadline: std::time::Duration,
+    ) -> Result<(), konsensus_core::traits::transport::TransportError> {
+        self.send_frame_within(peer, frame, deadline).await
+    }
+}
+
+/// Re-send our Lightning info to every settled (privileged) contact when the
+/// private channels into us changed since the last share, so contacts can
+/// build multi-hop routes to and through us. No onboarding side effects: the
+/// first share on connect already recorded them.
+pub(crate) async fn refresh_route_hops<P: HopPublisher + ?Sized>(
+    shared: &tokio::sync::Mutex<Vec<RouteHop>>,
+    identity: &NodeIdentity,
+    transport: &Arc<P>,
+    lightning: &Arc<dyn LightningProvider>,
+    lightning_addr: &Option<String>,
+) {
+    let hops = lightning.inbound_route_hops().await;
+    let mut last = shared.lock().await;
+    if *last == hops {
+        return;
+    }
+    let Some(ln_pubkey) = lightning.get_node_pubkey().await else {
+        return;
+    };
+    let identity_sig = sign_lightning_info(identity, &ln_pubkey);
+    let frame = Frame::LightningInfo {
+        ln_pubkey,
+        ln_addr: lightning_addr.clone(),
+        identity_sig,
+        route_hops: hops.clone(),
+    };
+    let peers = transport.settled_contacts().await;
+    // All contacts at once, each bounded: a backpressured contact is skipped
+    // after the deadline and never delays the others or the next share.
+    let frame = &frame;
+    let sends = peers.iter().map(|peer| async move {
+        match tokio::time::timeout(
+            ROUTE_HOP_SEND_DEADLINE,
+            transport.publish(peer, frame, ROUTE_HOP_SEND_DEADLINE),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(peer = %peer, error = %e, "failed to share route hops"),
+            Err(_) => warn!(peer = %peer, "route hop share timed out; contact skipped"),
+        }
+    });
+    futures::future::join_all(sends).await;
+    info!(hops = hops.len(), contacts = peers.len(), "shared private route hops with settled contacts");
+    *last = hops;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_lightning_info(
     peer_id: &NodeId,
@@ -915,6 +1047,7 @@ async fn send_lightning_info(
             ln_pubkey,
             ln_addr: lightning_addr.clone(),
             identity_sig,
+            route_hops: lightning.inbound_route_hops().await,
         };
         if let Err(e) = transport.send_frame(peer_id, &ln_frame).await {
             warn!(peer = %peer_id, error = %e, "failed to send Lightning info");
@@ -2903,6 +3036,31 @@ async fn handle_lightning_info_received(
             None
         }
     }
+}
+
+/// File a settled contact's shared hops under its authenticated identity and
+/// the Lightning key bound to that identity. A hop list for any other key is
+/// refused, so one contact can never clear or replace another contact's routes
+/// (the store replaces entries per identity, not per Lightning key).
+pub(crate) async fn learn_contact_route_hops(
+    peer_id: &NodeId,
+    ln_pubkey: &str,
+    route_hops: &[RouteHop],
+    peer_ln_pubkeys: &Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>>,
+    lightning: &Arc<dyn LightningProvider>,
+) -> bool {
+    let bound = matches!(
+        peer_ln_pubkeys.lock().await.get(peer_id),
+        Some(PeerLightningKey::Verified(key)) if key == ln_pubkey
+    );
+    if !bound {
+        warn!(peer = %peer_id, "ignoring route hops for a Lightning key not bound to this contact");
+        return false;
+    }
+    lightning
+        .learn_contact_route_hops(&peer_id.to_hex(), ln_pubkey, route_hops)
+        .await;
+    true
 }
 
 /// A peer whose latest Lightning announcement we could not accept is not paid.
