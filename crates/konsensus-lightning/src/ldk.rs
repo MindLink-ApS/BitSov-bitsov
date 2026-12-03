@@ -1176,7 +1176,7 @@ impl LdkProvider {
         // Reconcile durable reservations against the selected chain source on
         // startup, then retry periodically. Source failure never unlocks coins.
         if !moving_home {
-            let mut cursor = None;
+            let mut cursor = crate::onchain::ReconcileCursor::default();
             crate::onchain::reconcile_local_spends(
                 &provider.node,
                 &provider.chain_visibility(),
@@ -1276,7 +1276,7 @@ impl LdkProvider {
         }
     }
 
-    fn spawn_reservation_reconciler(&self, mut cursor: Option<ldk_node::bitcoin::Txid>) {
+    fn spawn_reservation_reconciler(&self, mut cursor: crate::onchain::ReconcileCursor) {
         let node = self.node.clone();
         let chain = self.chain_visibility();
         let shutdown = self.drainer_shutdown.clone();

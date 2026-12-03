@@ -473,6 +473,9 @@ async fn status(
             if state.starter.config.enabled {
                 capabilities.push("starter_channel_request_v1");
             }
+            if super::messages::operations::held::network_allows(&state) {
+                capabilities.push(super::messages::operations::held::CAPABILITY);
+            }
             if state.call_reply_free {
                 capabilities.push(konsensus_core::payloads::call::FREE_REPLY_CAPABILITY);
             }

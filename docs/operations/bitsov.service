@@ -21,6 +21,8 @@ Restart=on-failure
 RestartForceExitStatus=75
 RestartSec=10
 # The node allows 15s for Lightning, 10s for cleanup, and enforces a 30s deadline.
+# Keep this at 30s or more: a kill before the node finishes can force-close a
+# channel. See clean-stop.md.
 TimeoutStopSec=45
 NoNewPrivileges=true
 ProtectSystem=strict
