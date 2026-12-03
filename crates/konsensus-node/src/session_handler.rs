@@ -717,10 +717,12 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                             &peer_id, &ln_pubkey, &identity_sig, &peer_ln_pubkeys,
                         ).await;
                         if let Some(ln_pubkey) = verified {
-                            // Hops are filed only under the key the peer's
-                            // identity signed, and only from a settled
-                            // (privileged) contact.
-                            lightning.learn_contact_route_hops(&ln_pubkey, &route_hops).await;
+                            // Hops are filed only under the peer's own
+                            // identity and the key it signed, and only from a
+                            // settled (privileged) contact.
+                            learn_contact_route_hops(
+                                &peer_id, &ln_pubkey, &route_hops, &peer_ln_pubkeys, &lightning,
+                            ).await;
                             match funding_poll::record_inviter_lightning_info(
                                 storage.as_ref(),
                                 &ws_delivery_tx,
@@ -2990,6 +2992,31 @@ async fn handle_lightning_info_received(
             None
         }
     }
+}
+
+/// File a settled contact's shared hops under its authenticated identity and
+/// the Lightning key bound to that identity. A hop list for any other key is
+/// refused, so one contact can never clear or replace another contact's routes
+/// (the store replaces entries per identity, not per Lightning key).
+pub(crate) async fn learn_contact_route_hops(
+    peer_id: &NodeId,
+    ln_pubkey: &str,
+    route_hops: &[RouteHop],
+    peer_ln_pubkeys: &Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>>,
+    lightning: &Arc<dyn LightningProvider>,
+) -> bool {
+    let bound = matches!(
+        peer_ln_pubkeys.lock().await.get(peer_id),
+        Some(PeerLightningKey::Verified(key)) if key == ln_pubkey
+    );
+    if !bound {
+        warn!(peer = %peer_id, "ignoring route hops for a Lightning key not bound to this contact");
+        return false;
+    }
+    lightning
+        .learn_contact_route_hops(&peer_id.to_hex(), ln_pubkey, route_hops)
+        .await;
+    true
 }
 
 /// A peer whose latest Lightning announcement we could not accept is not paid.

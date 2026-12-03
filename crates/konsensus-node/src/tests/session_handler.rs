@@ -3944,7 +3944,7 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
 struct HopsWallet {
     key: String,
     hops: std::sync::Mutex<Vec<RouteHop>>,
-    learned: std::sync::Mutex<Vec<(String, Vec<RouteHop>)>>,
+    learned: std::sync::Mutex<Vec<(String, String, Vec<RouteHop>)>>,
 }
 #[async_trait::async_trait]
 impl LightningProvider for HopsWallet {
@@ -3969,9 +3969,57 @@ impl LightningProvider for HopsWallet {
     async fn inbound_route_hops(&self) -> Vec<RouteHop> {
         self.hops.lock().unwrap().clone()
     }
-    async fn learn_contact_route_hops(&self, contact: &str, hops: &[RouteHop]) {
-        self.learned.lock().unwrap().push((contact.to_string(), hops.to_vec()));
+    async fn learn_contact_route_hops(&self, contact_id: &str, contact: &str, hops: &[RouteHop]) {
+        self.learned
+            .lock()
+            .unwrap()
+            .push((contact_id.to_string(), contact.to_string(), hops.to_vec()));
     }
+}
+
+/// Mesh multi-hop: contact A signs contact B's Lightning key with A's own
+/// identity. The binding verifies (A signed it), so the hops must be filed
+/// under A's identity, never as B's: A can then only add or clear its own
+/// entry. A hop list for a key that is not bound to the sender is refused.
+#[tokio::test]
+async fn contact_hops_are_filed_under_the_senders_identity_and_bound_key() {
+    let (a, a_id) = signing_peer();
+    let (_, b_id) = signing_peer();
+    let b_ln = valid_ln_pubkey();
+    let pubkeys = empty_peer_ln_keys();
+    let wallet = Arc::new(HopsWallet {
+        key: "03".repeat(33),
+        hops: Default::default(),
+        learned: Default::default(),
+    });
+    let lightning: Arc<dyn LightningProvider> = wallet.clone();
+    let hop = RouteHop {
+        src: "03".repeat(33),
+        scid: 9,
+        fee_base_msat: 1,
+        fee_ppm: 1,
+        cltv_expiry_delta: 40,
+        htlc_minimum_msat: None,
+        htlc_maximum_msat: None,
+    };
+    // B binds its own key.
+    pubkeys.lock().await.insert(b_id, PeerLightningKey::Verified(b_ln.clone()));
+    // A signs B's key with A's identity: accepted as A's own binding.
+    let sig = lightning_binding::sign(&a, &b_ln).unwrap();
+    let verified = handle_lightning_info_received(&a_id, &b_ln, &sig, &pubkeys).await.unwrap();
+    assert!(learn_contact_route_hops(&a_id, &verified, &[], &pubkeys, &lightning).await);
+    assert!(learn_contact_route_hops(&a_id, &verified, std::slice::from_ref(&hop), &pubkeys, &lightning).await);
+    let learned = wallet.learned.lock().unwrap().clone();
+    assert_eq!(learned.len(), 2);
+    for (id, key, _) in &learned {
+        assert_eq!(id, &a_id.to_hex(), "filed under the sender, never as B");
+        assert_eq!(key, &b_ln);
+    }
+    // A key not bound to the sender: refused, nothing filed.
+    assert!(!learn_contact_route_hops(&a_id, &"02".repeat(33), std::slice::from_ref(&hop), &pubkeys, &lightning).await);
+    pubkeys.lock().await.insert(a_id, PeerLightningKey::Unsigned);
+    assert!(!learn_contact_route_hops(&a_id, &b_ln, &[hop], &pubkeys, &lightning).await);
+    assert_eq!(wallet.learned.lock().unwrap().len(), 2);
 }
 
 /// Mesh multi-hop: a change in the private channels into us is re-shared,

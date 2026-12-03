@@ -1243,8 +1243,8 @@ fn keysend_adds_contact_built_multi_hop_hints_after_invoice_hints() {
         htlc_maximum_msat: None,
     };
     let contacts = crate::contact_hops::ContactHops::default();
-    contacts.learn(d, &[share(c, 23)]);
-    contacts.learn(payee, &[share(d, 34)]);
+    contacts.learn(&format!("id-{}", d), d, &[share(c, 23)]);
+    contacts.learn(&format!("id-{}", payee), payee, &[share(d, 34)]);
     let built = contacts.hints_to(&payee, &us, &[c]);
     assert_eq!(built.len(), 1);
     let hints = crate::peer_route_hints::PeerRouteHints::default();

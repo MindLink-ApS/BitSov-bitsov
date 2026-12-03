@@ -534,10 +534,16 @@ impl LightningProvider for RecoveringLightning {
             None => Vec::new(),
         }
     }
-    async fn learn_contact_route_hops(&self, contact_ln_pubkey: &str, hops: &[RouteHop]) {
+    async fn learn_contact_route_hops(
+        &self,
+        contact_id: &str,
+        contact_ln_pubkey: &str,
+        hops: &[RouteHop],
+    ) {
         let backend = self.state.read().unwrap().backend.clone();
         if let Some(p) = backend {
-            p.learn_contact_route_hops(contact_ln_pubkey, hops).await;
+            p.learn_contact_route_hops(contact_id, contact_ln_pubkey, hops)
+                .await;
         }
     }
     async fn get_funding_address(&self) -> Option<String> {

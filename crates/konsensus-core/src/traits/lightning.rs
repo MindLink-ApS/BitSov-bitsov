@@ -1061,10 +1061,19 @@ pub trait LightningProvider: Send + Sync {
         Vec::new()
     }
 
-    /// Remember the inbound hops a settled contact shared, filed under the
-    /// contact's identity-bound Lightning key. Replaces earlier hops from the
-    /// same contact; an empty list forgets them. A no-op when unsupported.
-    async fn learn_contact_route_hops(&self, _contact_ln_pubkey: &str, _hops: &[RouteHop]) {}
+    /// Remember the inbound hops a settled contact shared. `contact_id` is the
+    /// contact's authenticated identity (hex) and `contact_ln_pubkey` the
+    /// Lightning key that identity signed; the hops are filed under both, so a
+    /// contact only ever replaces or clears its own hops, never another
+    /// contact's. Replaces earlier hops from the same contact; an empty list
+    /// forgets them. A no-op when unsupported.
+    async fn learn_contact_route_hops(
+        &self,
+        _contact_id: &str,
+        _contact_ln_pubkey: &str,
+        _hops: &[RouteHop],
+    ) {
+    }
 
     /// Get a new on-chain Bitcoin address for funding this node's wallet.
     async fn get_funding_address(&self) -> Option<String> {

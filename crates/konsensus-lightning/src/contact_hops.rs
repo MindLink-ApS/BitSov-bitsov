@@ -11,11 +11,14 @@
 //! `D → B`, which together form the hint `C → D → B`. Our own channel to C is
 //! the first hop.
 //!
-//! Hops are filed under the contact's identity-bound Lightning key, and a
-//! contact can only describe channels **into itself**: the hop's destination
-//! is always the key it is filed under. A contact that lies about its hops
-//! can make our routes through it fail, never move a payment's destination,
-//! amount or fee limit. The store is in memory and bounded; contacts send
+//! Hops are filed under the contact's authenticated identity together with
+//! the Lightning key that identity signed, and a contact can only describe
+//! channels **into itself**: the hop's destination is always that key. A
+//! share replaces or clears only the sharing identity's own entry, so a
+//! contact that signs someone else's Lightning key can add hops toward it but
+//! never clear or replace the hops another contact shared. A contact that lies
+//! about its hops can make our routes through it fail, never move a payment's
+//! destination, amount or fee limit. The store is in memory and bounded; contacts send
 //! their list again after a restart and whenever it changes.
 
 use std::collections::{HashMap, HashSet};
@@ -37,11 +40,39 @@ pub(crate) const MAX_HINT_HOPS: usize = crate::peer_route_hints::MAX_HOPS_PER_HI
 /// Hints handed to the router per payment.
 pub(crate) const MAX_HINTS: usize = crate::peer_route_hints::MAX_HINTS_PER_PAYEE;
 
+/// What one contact identity shared: channels into the Lightning key it signed.
+struct Entry {
+    ln: PublicKey,
+    hops: Vec<RouteHintHop>,
+    seq: u64,
+}
+
 #[derive(Default)]
 struct Inner {
-    /// Contact key → (channels into that contact, update sequence).
-    inbound: HashMap<PublicKey, (Vec<RouteHintHop>, u64)>,
+    /// Contact identity → its signed Lightning key and the channels into it.
+    entries: HashMap<String, Entry>,
     seq: u64,
+}
+
+impl Inner {
+    /// Channels into each Lightning key, across every identity that shared
+    /// hops into it (oldest share first, duplicates dropped).
+    fn inbound(&self) -> HashMap<PublicKey, Vec<&RouteHintHop>> {
+        let mut entries: Vec<&Entry> = self.entries.values().collect();
+        entries.sort_by_key(|e| e.seq);
+        let mut into: HashMap<PublicKey, Vec<&RouteHintHop>> = HashMap::new();
+        for entry in entries {
+            let list = into.entry(entry.ln).or_default();
+            for hop in &entry.hops {
+                if !list.iter().any(|h| {
+                    h.src_node_id == hop.src_node_id && h.short_channel_id == hop.short_channel_id
+                }) {
+                    list.push(hop);
+                }
+            }
+        }
+        into
+    }
 }
 
 #[derive(Default)]
@@ -76,9 +107,12 @@ impl ContactHops {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Replace the hops into `contact`. Malformed hops are dropped, the list
-    /// is capped, and an empty result forgets the contact.
-    pub(crate) fn learn(&self, contact: PublicKey, hops: &[RouteHop]) {
+    /// Replace what the identity `contact_id` shared with the hops into
+    /// `contact`, the Lightning key that identity signed. Malformed hops are
+    /// dropped, the list is capped, and an empty result forgets the identity's
+    /// entry. Entries of other identities are never touched, even when they
+    /// claim the same Lightning key.
+    pub(crate) fn learn(&self, contact_id: &str, contact: PublicKey, hops: &[RouteHop]) {
         let mut seen = HashSet::new();
         let kept: Vec<RouteHintHop> = hops
             .iter()
@@ -88,22 +122,29 @@ impl ContactHops {
             .collect();
         let mut inner = self.lock();
         if kept.is_empty() {
-            inner.inbound.remove(&contact);
+            inner.entries.remove(contact_id);
             return;
         }
         inner.seq += 1;
         let seq = inner.seq;
-        if !inner.inbound.contains_key(&contact) && inner.inbound.len() >= MAX_CONTACTS {
+        if !inner.entries.contains_key(contact_id) && inner.entries.len() >= MAX_CONTACTS {
             if let Some(oldest) = inner
-                .inbound
+                .entries
                 .iter()
-                .min_by_key(|(_, (_, s))| *s)
-                .map(|(k, _)| *k)
+                .min_by_key(|(_, e)| e.seq)
+                .map(|(k, _)| k.clone())
             {
-                inner.inbound.remove(&oldest);
+                inner.entries.remove(&oldest);
             }
         }
-        inner.inbound.insert(contact, (kept, seq));
+        inner.entries.insert(
+            contact_id.to_owned(),
+            Entry {
+                ln: contact,
+                hops: kept,
+                seq,
+            },
+        );
     }
 
     /// Hints that reach `payee` from one of our channel peers over contacts'
@@ -119,16 +160,17 @@ impl ContactHops {
             return Vec::new();
         }
         let inner = self.lock();
+        let inbound = inner.inbound();
         let mut found: Vec<Vec<RouteHintHop>> = Vec::new();
         // Breadth-first from the payee backwards, so shorter hints come first.
         let mut frontier: Vec<(PublicKey, Vec<RouteHintHop>)> = vec![(*payee, Vec::new())];
         for _ in 0..MAX_HINT_HOPS {
             let mut next = Vec::new();
             for (node, path) in &frontier {
-                let Some((into, _)) = inner.inbound.get(node) else {
+                let Some(into) = inbound.get(node) else {
                     continue;
                 };
-                for hop in into {
+                for &hop in into {
                     let src = hop.src_node_id;
                     if &src == us
                         || &src == payee
@@ -158,7 +200,7 @@ impl ContactHops {
 
     #[cfg(test)]
     pub(crate) fn contacts(&self) -> usize {
-        self.lock().inbound.len()
+        self.lock().entries.len()
     }
 }
 
@@ -199,6 +241,11 @@ mod tests {
         }
     }
 
+    /// The authenticated identity a contact's share arrives under.
+    fn id(ln: PublicKey) -> String {
+        format!("id-{ln}")
+    }
+
     fn scids(hint: &RouteHint) -> Vec<u64> {
         hint.0.iter().map(|h| h.short_channel_id).collect()
     }
@@ -207,10 +254,10 @@ mod tests {
     fn line() -> (ContactHops, [PublicKey; 5]) {
         let k = [key(1), key(2), key(3), key(4), key(5)];
         let store = ContactHops::default();
-        store.learn(k[1], &[shared(k[0], 2)]);
-        store.learn(k[2], &[shared(k[1], 3)]);
-        store.learn(k[3], &[shared(k[2], 4)]);
-        store.learn(k[4], &[shared(k[3], 5)]);
+        store.learn(&id(k[1]), k[1], &[shared(k[0], 2)]);
+        store.learn(&id(k[2]), k[2], &[shared(k[1], 3)]);
+        store.learn(&id(k[3]), k[3], &[shared(k[2], 4)]);
+        store.learn(&id(k[4]), k[4], &[shared(k[3], 5)]);
         (store, k)
     }
 
@@ -238,7 +285,7 @@ mod tests {
         let k: Vec<PublicKey> = (1..=6).map(key).collect();
         let store = ContactHops::default();
         for i in 1..6 {
-            store.learn(k[i], &[shared(k[i - 1], i as u64 + 1)]);
+            store.learn(&id(k[i]), k[i], &[shared(k[i - 1], i as u64 + 1)]);
         }
         // Payee five hops away: the hint would need four channels.
         assert!(store.hints_to(&k[5], &k[0], &[k[1]]).is_empty());
@@ -256,9 +303,9 @@ mod tests {
         // Ring us(1) – c(2) – b(3) – d(4) – us(1).
         let k = [key(1), key(2), key(3), key(4)];
         let store = ContactHops::default();
-        store.learn(k[1], &[shared(k[0], 12), shared(k[2], 23)]);
-        store.learn(k[2], &[shared(k[1], 23), shared(k[3], 34)]);
-        store.learn(k[3], &[shared(k[2], 34), shared(k[0], 41)]);
+        store.learn(&id(k[1]), k[1], &[shared(k[0], 12), shared(k[2], 23)]);
+        store.learn(&id(k[2]), k[2], &[shared(k[1], 23), shared(k[3], 34)]);
+        store.learn(&id(k[3]), k[3], &[shared(k[2], 34), shared(k[0], 41)]);
         let hints = store.hints_to(&k[2], &k[0], &[k[1], k[3]]);
         let mut got: Vec<Vec<u64>> = hints.iter().map(scids).collect();
         got.sort();
@@ -281,7 +328,7 @@ mod tests {
             .map(|(i, p)| shared(*p, 100 + i as u64))
             .collect();
         into_payee.truncate(MAX_HOPS_PER_CONTACT);
-        store.learn(payee, &into_payee);
+        store.learn(&id(payee), payee, &into_payee);
         let hints = store.hints_to(&payee, &us, &peers);
         assert_eq!(hints.len(), MAX_HINTS);
         assert!(hints.iter().all(|h| h.0.len() == 1));
@@ -295,7 +342,7 @@ mod tests {
             src: "zz".into(),
             ..shared(key(1), 7)
         };
-        store.learn(c, &[shared(c, 5), bad_key, shared(key(1), 0)]);
+        store.learn(&id(c), c, &[shared(c, 5), bad_key, shared(key(1), 0)]);
         assert_eq!(store.contacts(), 0, "nothing usable, nothing kept");
     }
 
@@ -304,13 +351,13 @@ mod tests {
         let store = ContactHops::default();
         let c = key(2);
         let many: Vec<RouteHop> = (0..40).map(|i| shared(key(3), 1 + (i % 20))).collect();
-        store.learn(c, &many);
+        store.learn(&id(c), c, &many);
         let hints = store.hints_to(&c, &key(1), &[key(3)]);
         assert_eq!(hints.len(), MAX_HINTS);
-        let kept = store.lock().inbound.get(&c).unwrap().0.len();
+        let kept = store.lock().entries.get(&id(c)).unwrap().hops.len();
         assert_eq!(kept, MAX_HOPS_PER_CONTACT);
         // A fresh empty share forgets the contact.
-        store.learn(c, &[]);
+        store.learn(&id(c), c, &[]);
         assert_eq!(store.contacts(), 0);
     }
 
@@ -329,11 +376,53 @@ mod tests {
             })
             .collect();
         for k in &keys {
-            store.learn(*k, &[shared(key(3), 1)]);
+            store.learn(&id(*k), *k, &[shared(key(3), 1)]);
         }
         assert_eq!(store.contacts(), MAX_CONTACTS);
         assert!(store.hints_to(&keys[0], &key(1), &[key(3)]).is_empty());
         assert_eq!(store.hints_to(&keys[MAX_CONTACTS], &key(1), &[key(3)]).len(), 1);
+    }
+
+    /// A settled contact may sign any Lightning key with its own identity.
+    /// Signing another contact's key must not let it clear or replace the
+    /// routes that contact shared into itself.
+    #[test]
+    fn a_contact_cannot_clear_or_replace_another_contacts_hops() {
+        let (store, k) = line();
+        let b = k[3];
+        let attacker = "id-attacker";
+        let own = |store: &ContactHops| {
+            store
+                .hints_to(&b, &k[0], &[k[1]])
+                .iter()
+                .any(|h| scids(h) == vec![3, 4])
+        };
+        assert!(own(&store));
+        // A clears "its" hops under B's key: B's own hops stay.
+        store.learn(attacker, b, &[]);
+        assert!(own(&store), "another contact cleared B's routes");
+        // A replaces the hops under B's key: B's own hops stay.
+        store.learn(attacker, b, &[shared(key(9), 99)]);
+        assert!(own(&store), "another contact replaced B's routes");
+        // A's later clear removes only what A shared.
+        store.learn(attacker, b, &[]);
+        assert!(own(&store));
+        // B's own empty share clears B's routes.
+        store.learn(&id(b), b, &[]);
+        assert!(store.hints_to(&b, &k[0], &[k[1]]).is_empty());
+    }
+
+    /// One identity holds one entry: a contact that moves to a new Lightning
+    /// key leaves nothing behind under the old one.
+    #[test]
+    fn a_contact_that_rotates_its_key_keeps_one_entry() {
+        let store = ContactHops::default();
+        let (old, new) = (key(2), key(4));
+        store.learn("id-c", old, &[shared(key(3), 5)]);
+        store.learn("id-c", new, &[shared(key(3), 6)]);
+        assert!(store.hints_to(&old, &key(1), &[key(3)]).is_empty());
+        assert_eq!(store.hints_to(&new, &key(1), &[key(3)]).len(), 1);
+        assert_eq!(store.contacts(), 1);
     }
 
     #[test]

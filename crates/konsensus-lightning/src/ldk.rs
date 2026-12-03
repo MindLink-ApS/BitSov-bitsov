@@ -2355,11 +2355,12 @@ impl LightningProvider for LdkProvider {
 
     async fn learn_contact_route_hops(
         &self,
+        contact_id: &str,
         contact_ln_pubkey: &str,
         hops: &[konsensus_core::traits::lightning::RouteHop],
     ) {
         match contact_ln_pubkey.parse::<bitcoin::secp256k1::PublicKey>() {
-            Ok(contact) => self.contact_hops.learn(contact, hops),
+            Ok(contact) => self.contact_hops.learn(contact_id, contact, hops),
             Err(e) => tracing::debug!(error = %e, "ignoring route hops for a malformed contact key"),
         }
     }
