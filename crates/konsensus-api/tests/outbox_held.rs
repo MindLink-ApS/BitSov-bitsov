@@ -1356,6 +1356,111 @@ async fn a_failed_write_after_sealing_leaves_a_row_a_retry_completes() {
     assert_eq!(fx.payments().await, 1, "exactly one payment");
 }
 
+/// Leaves `op` as a hold whose row was written but whose message was never
+/// sealed: every write of a `held` row fails once, then works again.
+async fn unsealed_hold(fx: &Fixture, op: &str, text: &str, max_total: u64) -> OutboxOperation {
+    for trigger in [
+        "CREATE TRIGGER refuse_held_insert BEFORE INSERT ON outbox_operations WHEN NEW.state = 'held' \
+         BEGIN SELECT RAISE(ABORT, 'storage full'); END",
+        "CREATE TRIGGER refuse_held_update BEFORE UPDATE ON outbox_operations WHEN NEW.state = 'held' \
+         BEGIN SELECT RAISE(ABORT, 'storage full'); END",
+    ] {
+        sqlx::query(trigger).execute(fx.db.pool()).await.unwrap();
+    }
+    let (status, body) = fx.compose(op, text, true, max_total).await;
+    assert!(!status.is_success(), "the hold could not be recorded: {status} {body}");
+    for trigger in ["refuse_held_insert", "refuse_held_update"] {
+        sqlx::query(&format!("DROP TRIGGER {trigger}")).execute(fx.db.pool()).await.unwrap();
+    }
+    let row = fx.row(op).await.expect("the row is written before the ratchet step");
+    assert_eq!(row.state, "prepared", "{row:?}");
+    assert!(row.message_id.is_none() && row.payment_hash.is_none(), "{row:?}");
+    row
+}
+
+/// A retry that only finishes an unsealed hold is not a new hold. The gates
+/// a new hold passes before its row exists (the held queue, the last known
+/// price) were passed when the row was written; failing them now would leave
+/// a row no retry can finish and no sweep can pay or expire. The consented
+/// caps still apply at delivery, and the message is paid once.
+#[tokio::test]
+async fn a_retry_finishes_an_unsealed_hold_after_the_queue_fills_or_the_price_rises() {
+    for change in ["price_above_cap", "queue_full"] {
+        let fx = fixture(Options::default()).await;
+        let op = id();
+        let row = unsealed_hold(&fx, &op, "finish me", 50_000).await;
+        match change {
+            "queue_full" => {
+                for n in 0..100 {
+                    let mut held = OutboxOperation::prepared(id(), fx.peer.to_hex(), 0, format!("fill {n}"));
+                    held.state = "held".into();
+                    held.held_until = Some(chrono::Utc::now().timestamp_millis() + HELD_TTL_MS);
+                    held.accounting_pending = false;
+                    held.recovery = b"{}".to_vec();
+                    assert!(fx.db.insert_outbox_operation(&held).await.unwrap());
+                }
+                let (status, body) = fx.compose(&id(), "a new hold", true, 50_000).await;
+                assert_eq!(body["code"], "held_queue_full", "{change}: a new hold is refused: {status} {body}");
+            }
+            _ => {
+                fx.price(80_000).await;
+                let (status, body) = fx.compose(&id(), "a new hold", true, 50_000).await;
+                assert!(status.is_client_error(), "{change}: a new hold is refused: {status} {body}");
+            }
+        }
+        let (status, held) = fx.compose(&op, "finish me", true, 50_000).await;
+        assert_eq!(status, StatusCode::OK, "{change}: {held}");
+        assert_eq!(held["state"], "held", "{change}: {held}");
+        assert_eq!(held["held_until"].as_i64(), Some(row.created_at + HELD_TTL_MS), "{change}");
+        assert_eq!(fx.payments().await, 0, "{change}: holding pays nothing");
+        let (status, again) = fx.compose(&op, "finish me", true, 50_000).await;
+        assert_eq!(status, StatusCode::OK, "{change}: {again}");
+        assert_eq!(again["message_id"], held["message_id"], "{change}: sealed once");
+        // Delivery re-quotes and enforces the consented caps.
+        fx.connect();
+        fx.price(20_000).await;
+        fx.sweep().await;
+        fx.sweep().await;
+        let row = fx.row(&op).await.unwrap();
+        assert!(matches!(row.state.as_str(), "paid" | "sent"), "{change}: {row:?}");
+        assert_eq!(row.message_id.as_deref(), held["message_id"].as_str(), "{change}");
+        let paid: Vec<_> = fx.wallet.list_payments(1000).await.unwrap();
+        assert_eq!(paid.len(), 1, "{change}: paid exactly once: {paid:?}");
+        assert_eq!(paid[0].amount_msat, 20_000, "{change}");
+        let (status, _) = fx.compose(&op, "finish me", true, 50_000).await;
+        assert!(status.is_success(), "{change}: a later retry resends, it does not pay");
+        fx.sweep().await;
+        assert_eq!(fx.payments().await, 1, "{change}: never paid twice");
+    }
+}
+
+/// The session to the contact is gone between the first attempt and the
+/// retry, so the hold can never be sealed. The retry ends it, terminal and
+/// unpaid, instead of leaving a row that nothing finishes; later retries and
+/// sweeps never pay or send it.
+#[tokio::test]
+async fn a_retry_ends_an_unsealed_hold_unpaid_when_the_session_is_gone() {
+    let fx = fixture(Options::default()).await;
+    let op = id();
+    unsealed_hold(&fx, &op, "no session", 50_000).await;
+    assert!(fx.state.session_manager.remove_session(&fx.peer).await);
+    let (status, body) = fx.compose(&op, "no session", true, 50_000).await;
+    assert!(status.is_client_error(), "{status} {body}");
+    assert_eq!(body["reason"], "held_session_lost", "{body}");
+    let row = fx.row(&op).await.unwrap();
+    assert_eq!(row.state, "abandoned", "{row:?}");
+    assert!(row.message_id.is_none() && row.payment_hash.is_none() && row.settled_msat == 0, "{row:?}");
+    let (status, body) = fx.compose(&op, "no session", true, 50_000).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "operation_abandoned", "{body}");
+    fx.connect();
+    fx.price(2_000).await;
+    fx.sweep().await;
+    assert_eq!(fx.row(&op).await.unwrap().state, "abandoned");
+    assert_eq!(fx.payments().await, 0, "never paid");
+    assert!(fx.sent().is_empty(), "never sent");
+}
+
 #[tokio::test]
 async fn a_settlement_recovered_after_a_stop_reports_the_routing_fee_ceiling() {
     // The message payment settles, but the node stops before it sees the

@@ -135,67 +135,28 @@ pub(super) async fn compose(
             .ok_or_else(|| ApiError::PriceCapExceeded("recipient cap missing".into()))?),
         None => None,
     };
-    // Contacts only: a prior settled, recipient-bound admission and a ratchet
-    // session that can send. The contact's Lightning key is learned again on
-    // every connection and dropped from memory while it is offline, so an
-    // offline contact has none here; a key known to be unbound (unsigned)
-    // refuses now, and delivery waits for a verified key (see `deliver`).
-    let f1 = || ApiError::BadRequest(F1_REFUSAL.into()).with_reason("held_needs_prior_admission");
-    if !state.storage.has_settled_delivery_to(&peer.to_hex()).await.map_err(storage)?
-        || !state.session_manager.can_send(&peer).await
-        || matches!(state.peer_ln_pubkeys.lock().await.get(&peer), Some(PeerLightningKey::Unsigned))
-    {
-        return Err(f1());
-    }
-    // The last price this node knows, against the consented caps, before any
-    // row exists. Only the principal is checked here: the routing-fee ceiling
-    // depends on the channel at delivery (a direct channel to an offline
-    // contact is inactive now), and delivery enforces the full all-in cap.
-    let known = match state.peer_prices.get_discounted_peer_price(&peer, req.kind).await {
-        Some(price) => price,
-        None => state.pricing.get_price_msat(req.kind).await.map_err(crate::error::pricing_error)?,
-    };
-    let price = super::super::caps::payable(known);
-    if max_recipient_msat.is_some_and(|cap| price > cap) || price > max_total_msat {
-        return Err(ApiError::PriceCapExceeded(format!(
-            "the contact's last known price {price} msat exceeds the consented cap; nothing was held or paid"
-        )));
-    }
-
-    let _admit = admission_lock().lock().await;
-    if state.storage.count_held_operations(Some(&peer.to_hex())).await.map_err(storage)? >= HELD_PER_PEER
-        || state.storage.count_held_operations(None).await.map_err(storage)? >= HELD_PER_NODE
-    {
-        return Err(ApiError::OperationConflict("held_queue_full"));
-    }
     let terms = HeldTerms {
         max_total_msat,
         max_recipient_msat,
         max_routing_fee_msat: req.max_routing_fee_msat,
         plaintext_cache: None,
     };
-    // The row is written before the ratchet advances, so a failed write or a
-    // stop after sealing never leaves a sealed message without its operation.
-    // Until the sealed draft is saved below it is `prepared` with no draft:
-    // nothing pays or sends it, and a retry of this request finishes the hold.
     let mut op = match existing {
-        Some(op) if unsealed(&op, &digest) => op,
-        Some(op) => return Err(mismatch(&op)),
-        None => {
-            let mut op = OutboxOperation::prepared(id, peer.to_hex(), req.kind, digest);
-            // The deadline is fixed when the row is first written.
-            op.held_until = Some(op.created_at.saturating_add(HELD_TTL_MS));
-            encode(&mut op, &Recovery {
-                caller: caller(&auth),
-                admission_fee_msat: Some(0),
-                held: Some(terms.clone()),
-                ..Default::default()
-            })?;
-            if !state.storage.insert_outbox_operation(&op).await.map_err(storage)? {
-                return Err(ApiError::Conflict("operation changed concurrently; read its current state".into()));
+        // A retry that finishes a hold whose row exists but whose message was
+        // never sealed. That hold passed the gates in [`admit`] when its row was
+        // written, and the ratchet may already have advanced for it, so they
+        // are not run again: a fuller queue or a higher last known price must
+        // not leave a row that no retry can finish and no sweep can pay or
+        // expire. Delivery re-quotes and enforces the consented caps, and
+        // nothing has been paid. Only a missing session ends it, unpaid.
+        Some(op) if unsealed(&op, &digest) => {
+            if !state.session_manager.can_send(&peer).await {
+                return abandon_unsealed(&state, op).await;
             }
             op
         }
+        Some(op) => return Err(mismatch(&op)),
+        None => admit(&auth, &state, &req, peer, id, digest, &terms).await?,
     };
     // Seal once: the ratchet advances here and the message id never changes.
     let message = state.session_manager.encrypt(&peer, req.plaintext.as_bytes()).await.map_err(|e| {
@@ -222,6 +183,86 @@ pub(super) async fn compose(
     save(&state, &mut op).await?;
     tracing::info!(operation_id = %op.operation_id, peer = %peer, "message held until the contact is reachable");
     Ok(Json(response(&state.lightning_backend, &op, false)?))
+}
+
+/// The gates of a new hold, then its row. Contacts only: a prior settled,
+/// recipient-bound admission and a ratchet session that can send. The
+/// contact's Lightning key is learned again on every connection and dropped
+/// from memory while it is offline, so an offline contact has none here; a
+/// key known to be unbound (unsigned) refuses now, and delivery waits for a
+/// verified key (see `deliver`). Then the last price this node knows against
+/// the consented caps, and the held queue, before any row exists.
+async fn admit(
+    auth: &MeteredSpend,
+    state: &AppState,
+    req: &ComposeRequest,
+    peer: NodeId,
+    id: String,
+    digest: String,
+    terms: &HeldTerms,
+) -> Result<OutboxOperation, ApiError> {
+    let f1 = || ApiError::BadRequest(F1_REFUSAL.into()).with_reason("held_needs_prior_admission");
+    if !state.storage.has_settled_delivery_to(&peer.to_hex()).await.map_err(storage)?
+        || !state.session_manager.can_send(&peer).await
+        || matches!(state.peer_ln_pubkeys.lock().await.get(&peer), Some(PeerLightningKey::Unsigned))
+    {
+        return Err(f1());
+    }
+    // Only the principal is checked here: the routing-fee ceiling depends on
+    // the channel at delivery (a direct channel to an offline contact is
+    // inactive now), and delivery enforces the full all-in cap.
+    let known = match state.peer_prices.get_discounted_peer_price(&peer, req.kind).await {
+        Some(price) => price,
+        None => state.pricing.get_price_msat(req.kind).await.map_err(crate::error::pricing_error)?,
+    };
+    let price = super::super::caps::payable(known);
+    if terms.max_recipient_msat.is_some_and(|cap| price > cap) || price > terms.max_total_msat {
+        return Err(ApiError::PriceCapExceeded(format!(
+            "the contact's last known price {price} msat exceeds the consented cap; nothing was held or paid"
+        )));
+    }
+    let _admit = admission_lock().lock().await;
+    if state.storage.count_held_operations(Some(&peer.to_hex())).await.map_err(storage)? >= HELD_PER_PEER
+        || state.storage.count_held_operations(None).await.map_err(storage)? >= HELD_PER_NODE
+    {
+        return Err(ApiError::OperationConflict("held_queue_full"));
+    }
+    // The row is written before the ratchet advances, so a failed write or a
+    // stop after sealing never leaves a sealed message without its operation.
+    // Until the sealed draft is saved it is `prepared` with no draft: nothing
+    // pays or sends it, and a retry of this request finishes the hold.
+    let mut op = OutboxOperation::prepared(id, peer.to_hex(), req.kind, digest);
+    // The deadline is fixed when the row is first written.
+    op.held_until = Some(op.created_at.saturating_add(HELD_TTL_MS));
+    encode(&mut op, &Recovery {
+        caller: caller(auth),
+        admission_fee_msat: Some(0),
+        held: Some(terms.clone()),
+        ..Default::default()
+    })?;
+    if !state.storage.insert_outbox_operation(&op).await.map_err(storage)? {
+        return Err(ApiError::Conflict("operation changed concurrently; read its current state".into()));
+    }
+    Ok(op)
+}
+
+/// An [`unsealed`] hold whose session is gone can never be sealed. It ends
+/// terminal and unpaid (`abandoned`), so a later retry is refused rather
+/// than paid as an ordinary send, and the sweep never sees it. It carries no
+/// payment evidence and no budget reservation by construction.
+async fn abandon_unsealed(state: &AppState, mut op: OutboxOperation) -> Result<Json<ComposeResponse>, ApiError> {
+    let mut data = recovery(&op)?;
+    queue_message_resolution(&mut data, 0, Some(0));
+    data.execution_id = None;
+    op.state = "abandoned".into();
+    op.last_error = Some("held_session_lost: the session to the contact is gone; the message was never sealed".into());
+    encode(&mut op, &data)?;
+    save(state, &mut op).await?;
+    drain_resolutions(state, &mut op).await?;
+    tracing::warn!(operation_id = %op.operation_id, "unsealed hold ended unpaid: no session to the contact");
+    Err(ApiError::BadRequest(
+        "The session to this contact is gone, so the held message was never sealed; it was ended and nothing was paid".into(),
+    ).with_reason("held_session_lost"))
 }
 
 /// Where an execution whose message payment provably never dispatched returns
