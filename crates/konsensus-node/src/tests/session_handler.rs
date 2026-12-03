@@ -4101,6 +4101,86 @@ async fn changed_route_hops_are_shared_once_with_privileged_contacts_only() {
     us.shutdown();
 }
 
+/// A publisher whose first contact never drains its socket: every write to it
+/// stays pending. The other contacts record what they receive.
+struct StalledPublisher {
+    stalled: NodeId,
+    healthy: Vec<NodeId>,
+    got: tokio::sync::mpsc::UnboundedSender<(NodeId, Vec<RouteHop>)>,
+}
+#[async_trait::async_trait]
+impl HopPublisher for StalledPublisher {
+    async fn settled_contacts(&self) -> Vec<NodeId> {
+        std::iter::once(self.stalled).chain(self.healthy.iter().copied()).collect()
+    }
+    async fn publish(
+        &self,
+        peer: &NodeId,
+        frame: &Frame,
+        _deadline: Duration,
+    ) -> Result<(), konsensus_core::traits::transport::TransportError> {
+        if *peer == self.stalled {
+            std::future::pending::<()>().await;
+        }
+        if let Frame::LightningInfo { route_hops, .. } = frame {
+            let _ = self.got.send((*peer, route_hops.clone()));
+        }
+        Ok(())
+    }
+}
+
+/// One backpressured contact must not stall the share to the others, nor
+/// the next share (a withdrawal): each contact's send is bounded and they go
+/// out concurrently.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_contact_does_not_delay_route_hop_shares_to_others() {
+    let (_, b) = NodeIdentity::generate().unwrap();
+    let healthy = vec![NodeId::from_bytes([2; 32]), NodeId::from_bytes([3; 32])];
+    let (got_tx, mut got) = tokio::sync::mpsc::unbounded_channel();
+    let publisher = Arc::new(StalledPublisher {
+        stalled: NodeId::from_bytes([1; 32]),
+        healthy: healthy.clone(),
+        got: got_tx,
+    });
+    let wallet = Arc::new(HopsWallet {
+        key: valid_ln_pubkey(),
+        hops: Default::default(),
+        learned: Default::default(),
+    });
+    let lightning: Arc<dyn LightningProvider> = wallet.clone();
+    let hop = RouteHop {
+        src: "03".repeat(33),
+        scid: 7,
+        fee_base_msat: 10,
+        fee_ppm: 1_000,
+        cltv_expiry_delta: 72,
+        htlc_minimum_msat: Some(1),
+        htlc_maximum_msat: None,
+    };
+    let shared = tokio::sync::Mutex::new(Vec::new());
+    let bound = ROUTE_HOP_SEND_DEADLINE * 2;
+    // A new hop, then its withdrawal: both reach every healthy contact, and
+    // each share returns within the per-contact deadline.
+    for hops in [vec![hop.clone()], Vec::new()] {
+        *wallet.hops.lock().unwrap() = hops.clone();
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            bound,
+            refresh_route_hops(&shared, &b, &publisher, &lightning, &None),
+        )
+        .await
+        .expect("a stalled contact blocked the share");
+        assert!(started.elapsed() <= ROUTE_HOP_SEND_DEADLINE + Duration::from_millis(10));
+        let mut reached = Vec::new();
+        while let Ok((peer, sent)) = got.try_recv() {
+            assert_eq!(sent, hops);
+            reached.push(peer);
+        }
+        reached.sort_by_key(|p| p.to_hex());
+        assert_eq!(reached, healthy, "every healthy contact got the share");
+    }
+}
+
 /// Mesh multi-hop outage window: when a router next to us goes down, its
 /// channel into us stops being usable and the watcher withdraws that hop from
 /// settled contacts within one short check, far inside the 15 s self-heal tick,

@@ -36,13 +36,14 @@ struct MediaWriteGuard<'a> {
     conn: &'a Connection,
     peer: &'a NodeId,
     complete: bool,
+    record: &'static str,
 }
 
 impl Drop for MediaWriteGuard<'_> {
     fn drop(&mut self) {
         if !self.complete {
             self.conn.close();
-            info!(peer = %self.peer, "unfinished media record closed peer connection");
+            info!(peer = %self.peer, record = self.record, "unfinished record closed peer connection");
         }
     }
 }
@@ -88,6 +89,57 @@ impl NoiseTransport {
 
         if let Frame::PriceTable { trust_discount, .. } = frame {
             conn.advertised_trust_discount = Some(*trust_discount);
+        }
+        Ok(())
+    }
+
+    /// [`send_frame`](Self::send_frame) that gives up after `deadline`, for
+    /// fan-out to many peers where one backpressured peer must not hold up
+    /// the rest. A writer still busy or a socket not writable by the deadline
+    /// returns `Timeout` and leaves the connection usable (no nonce used).
+    /// Once encrypted, a record that cannot be written by the deadline, or
+    /// whose send is cancelled, closes this connection before the write lock
+    /// is released, so a half-written record is never followed by another.
+    pub async fn send_frame_within(
+        &self,
+        peer: &NodeId,
+        frame: &Frame,
+        deadline: std::time::Duration,
+    ) -> Result<(), TransportError> {
+        let deadline = tokio::time::Instant::now() + deadline;
+        let conn = {
+            let peers = self.peers.read().await;
+            Arc::clone(
+                peers
+                    .get(peer)
+                    .ok_or_else(|| TransportError::NotConnected(peer.to_hex()))?,
+            )
+        };
+        let frame_bytes = frame
+            .to_bytes()
+            .map_err(|e| TransportError::WireProtocol(e.to_string()))?;
+        let mut state = tokio::time::timeout_at(deadline, conn.lock())
+            .await
+            .map_err(|_| TransportError::Timeout("peer writer busy".into()))?;
+        if conn.is_closed() {
+            return Err(TransportError::NotConnected(peer.to_hex()));
+        }
+        tokio::time::timeout_at(deadline, state.writer.writable())
+            .await
+            .map_err(|_| TransportError::Timeout("peer socket not writable".into()))?
+            .map_err(|e| TransportError::Other(e.to_string()))?;
+        let mut guard = MediaWriteGuard { conn: &conn, peer, complete: false, record: "frame" };
+        let encrypted = state
+            .noise
+            .encrypt(&frame_bytes)
+            .map_err(|e| TransportError::NoiseError(e.to_string()))?;
+        tokio::time::timeout_at(deadline, write_noise_message(&mut state.writer, &encrypted))
+            .await
+            .map_err(|_| TransportError::Timeout("peer record write stalled; connection closed".into()))?
+            .map_err(|e| TransportError::Other(e.to_string()))?;
+        guard.complete = true;
+        if let Frame::PriceTable { trust_discount, .. } = frame {
+            state.advertised_trust_discount = Some(*trust_discount);
         }
         Ok(())
     }
@@ -247,7 +299,7 @@ impl NoiseTransport {
             .map_err(|e| TransportError::Other(e.to_string()))?;
         // Readiness can race or be a false positive. After encrypting we
         // must still close on an incomplete record; never reuse its nonce.
-        let mut guard = MediaWriteGuard { conn: &conn, peer, complete: false };
+        let mut guard = MediaWriteGuard { conn: &conn, peer, complete: false, record: "media" };
         let encrypted = state
             .noise
             .encrypt(frame_bytes)

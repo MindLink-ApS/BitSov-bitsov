@@ -881,10 +881,10 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
 /// change, checked every `period`. When a channel's counterparty goes down the
 /// channel stops being usable at once, so contacts stop routing over it within
 /// one `period` rather than paying into a dead hop.
-pub(crate) async fn watch_route_hops(
+pub(crate) async fn watch_route_hops<P: HopPublisher + ?Sized>(
     shared: Arc<tokio::sync::Mutex<Vec<RouteHop>>>,
     identity: Arc<NodeIdentity>,
-    transport: Arc<NoiseTransport>,
+    transport: Arc<P>,
     lightning: Arc<dyn LightningProvider>,
     lightning_addr: Option<String>,
     period: std::time::Duration,
@@ -949,14 +949,47 @@ fn sign_lightning_info(identity: &NodeIdentity, ln_pubkey: &str) -> Vec<u8> {
     }
 }
 
+/// Longest one contact's route hop share may take. A contact whose socket is
+/// backpressured past this is skipped (or its connection closed, if a record
+/// was half written), so it never delays the others or later shares.
+pub(crate) const ROUTE_HOP_SEND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Where route hop shares go: the settled contacts, and a send to each that
+/// must finish within a deadline.
+#[async_trait::async_trait]
+pub(crate) trait HopPublisher: Send + Sync {
+    async fn settled_contacts(&self) -> Vec<NodeId>;
+    async fn publish(
+        &self,
+        peer: &NodeId,
+        frame: &Frame,
+        deadline: std::time::Duration,
+    ) -> Result<(), konsensus_core::traits::transport::TransportError>;
+}
+
+#[async_trait::async_trait]
+impl HopPublisher for NoiseTransport {
+    async fn settled_contacts(&self) -> Vec<NodeId> {
+        self.connected_privileged_peers().await
+    }
+    async fn publish(
+        &self,
+        peer: &NodeId,
+        frame: &Frame,
+        deadline: std::time::Duration,
+    ) -> Result<(), konsensus_core::traits::transport::TransportError> {
+        self.send_frame_within(peer, frame, deadline).await
+    }
+}
+
 /// Re-send our Lightning info to every settled (privileged) contact when the
 /// private channels into us changed since the last share, so contacts can
 /// build multi-hop routes to and through us. No onboarding side effects: the
 /// first share on connect already recorded them.
-pub(crate) async fn refresh_route_hops(
+pub(crate) async fn refresh_route_hops<P: HopPublisher + ?Sized>(
     shared: &tokio::sync::Mutex<Vec<RouteHop>>,
     identity: &NodeIdentity,
-    transport: &Arc<NoiseTransport>,
+    transport: &Arc<P>,
     lightning: &Arc<dyn LightningProvider>,
     lightning_addr: &Option<String>,
 ) {
@@ -975,12 +1008,23 @@ pub(crate) async fn refresh_route_hops(
         identity_sig,
         route_hops: hops.clone(),
     };
-    let peers = transport.connected_privileged_peers().await;
-    for peer in &peers {
-        if let Err(e) = transport.send_frame(peer, &frame).await {
-            warn!(peer = %peer, error = %e, "failed to share route hops");
+    let peers = transport.settled_contacts().await;
+    // All contacts at once, each bounded: a backpressured contact is skipped
+    // after the deadline and never delays the others or the next share.
+    let frame = &frame;
+    let sends = peers.iter().map(|peer| async move {
+        match tokio::time::timeout(
+            ROUTE_HOP_SEND_DEADLINE,
+            transport.publish(peer, frame, ROUTE_HOP_SEND_DEADLINE),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(peer = %peer, error = %e, "failed to share route hops"),
+            Err(_) => warn!(peer = %peer, "route hop share timed out; contact skipped"),
         }
-    }
+    });
+    futures::future::join_all(sends).await;
     info!(hops = hops.len(), contacts = peers.len(), "shared private route hops with settled contacts");
     *last = hops;
 }
