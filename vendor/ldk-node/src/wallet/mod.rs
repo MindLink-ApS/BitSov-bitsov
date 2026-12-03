@@ -61,8 +61,22 @@ use crate::Error;
 enum AbandonFailure {
 	/// A broadcast of the transaction is in flight or its outcome is unknown.
 	Refused,
-	/// A write failed.
+	/// The eviction was not persisted. The reservation is untouched.
+	NotEvicted,
+	/// The eviction was persisted, but removing the reservation failed.
 	Failed(Error),
+}
+
+/// Who abandons a reservation, which decides what happens to its retries
+/// when the abandonment does not complete.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Abandoner {
+	/// An owner, expiry or funding release. A kept reservation keeps
+	/// broadcasting.
+	Release,
+	/// The rollback of a reservation whose durable writes failed. That
+	/// attempt never reached the broadcaster, so its retries never resume.
+	Rollback,
 }
 
 pub(crate) enum OnchainSendAmount {
@@ -425,6 +439,8 @@ impl Wallet {
 			.map_err(|_| Error::WalletOperationFailed)?
 			.as_secs();
 		let txid = tx.compute_txid();
+		// Set once BDK has persisted the new sighting.
+		let mut seen_durable = false;
 		let result = (|| {
 			let fresh = {
 				let mut local = self.local_spends.lock().unwrap();
@@ -446,6 +462,7 @@ impl Wallet {
 				log_error!(self.logger, "Failed to persist outgoing transaction: {}", e);
 				Error::PersistenceFailed
 			})?;
+			seen_durable = true;
 			// Both durable writes have succeeded. Persist the ready bit before
 			// the caller is allowed to broadcast. A failed ready write clears
 			// the in-memory bit before this returns.
@@ -457,7 +474,7 @@ impl Wallet {
 		let fresh = match result {
 			Ok(fresh) => fresh,
 			Err(error) => {
-				self.roll_back_unbroadcast(wallet, tx)?;
+				self.roll_back_unbroadcast(wallet, tx, seen_durable)?;
 				return Err(error);
 			},
 		};
@@ -476,15 +493,20 @@ impl Wallet {
 	}
 
 	/// A reservation whose durable writes failed. Its permit was not reopened,
-	/// so this attempt has not reached the broadcaster.
+	/// so this attempt has not reached the broadcaster. The rollback keeps
+	/// the permit cancelled from start to end: a retry queued for an earlier,
+	/// released reservation of the same txid must never start in between.
+	///
+	/// `seen_durable` means BDK has persisted the new sighting, so a restart
+	/// would load the transaction as spending its inputs until the eviction
+	/// is persisted too.
 	fn roll_back_unbroadcast(
 		&self,
 		wallet: &mut PersistedWallet<KVStoreWalletPersister>,
 		tx: &Transaction,
+		seen_durable: bool,
 	) -> Result<(), Error> {
-		// Roll back even if BDK persistence is still broken; never leave
-		// the KV owner pinned.
-		match self.abandon_funding_checked(wallet, tx) {
+		match self.abandon_funding_checked(wallet, tx, Abandoner::Rollback) {
 			Ok(()) => {},
 			Err(AbandonFailure::Refused) => {
 				// A broadcast of this txid (from an earlier, released
@@ -497,15 +519,36 @@ impl Wallet {
 					tx.compute_txid()
 				);
 			},
+			Err(AbandonFailure::NotEvicted) if seen_durable => {
+				// BDK on disk still counts the transaction as spending its
+				// inputs. Removing the reservation now would let a restart
+				// load a spend that no reservation owns. Keep it: it was
+				// never marked broadcast-ready, so it is not offered again,
+				// its inputs stay held, and an owner release or the absence
+				// window frees it with a persisted eviction.
+				log_error!(
+					self.logger,
+					"Pre-broadcast cleanup of {} could not persist its eviction; the reservation stays and is not broadcast",
+					tx.compute_txid()
+				);
+			},
+			Err(AbandonFailure::NotEvicted) => {
+				log_error!(
+					self.logger,
+					"Pre-broadcast cleanup of {} could not persist its eviction",
+					tx.compute_txid()
+				);
+				// The new sighting never reached BDK on disk, so a restart
+				// already sees the inputs free. This attempt never reached
+				// LDK/the broadcaster. Unlike an ordinary owner/expiry
+				// release, remove its KV owner even though the eviction
+				// could not be persisted yet.
+				self.local_spends.lock().unwrap().abandon(tx.compute_txid())?;
+			},
 			Err(AbandonFailure::Failed(cleanup)) => {
 				log_error!(self.logger, "Pre-broadcast cleanup persistence failed: {}", cleanup);
-				// The failed eviction resumed the permit for a kept
-				// reservation, but none is kept here. Stop retries of this
-				// txid again before its inputs can be selected.
-				self.broadcaster.stop_local_spend(tx.compute_txid());
-				// This attempt never reached LDK/the broadcaster. Unlike an
-				// ordinary owner/expiry release, remove its KV owner even if
-				// the BDK rollback could not be persisted yet.
+				// The eviction is persisted; the reservation removal failed
+				// and is tried once more.
 				self.local_spends.lock().unwrap().abandon(tx.compute_txid())?;
 			},
 		}
@@ -699,28 +742,34 @@ impl Wallet {
 		wallet: &mut PersistedWallet<KVStoreWalletPersister>,
 		tx: &Transaction,
 	) -> Result<(), Error> {
-		self.abandon_funding_checked(wallet, tx).map_err(|failure| match failure {
+		self.abandon_funding_checked(wallet, tx, Abandoner::Release).map_err(|failure| match failure {
 			AbandonFailure::Refused => Error::WalletOperationFailed,
+			AbandonFailure::NotEvicted => Error::PersistenceFailed,
 			AbandonFailure::Failed(error) => error,
 		})
 	}
 
 	/// Like `abandon_funding_inner`, but keeps a refused release apart from
-	/// a failed write.
+	/// a failed write. A rollback never lets retries resume.
 	fn abandon_funding_checked(
 		&self,
 		wallet: &mut PersistedWallet<KVStoreWalletPersister>,
 		tx: &Transaction,
+		by: Abandoner,
 	) -> Result<(), AbandonFailure> {
 		let txid = tx.compute_txid();
 		// Stop new retries, then wait for a POST that already started. If that
 		// attempt's outcome is ambiguous, keep the reservation.
-		match self.broadcaster.stop_for_release(txid) {
+		let stopped = match by {
+			Abandoner::Release => self.broadcaster.stop_for_release(txid),
+			Abandoner::Rollback => self.broadcaster.stop_for_rollback(txid),
+		};
+		match stopped {
 			Ok(()) => {},
 			Err(crate::tx_broadcaster::ReleaseRefused::InFlight) => {
 				log_error!(
 					self.logger,
-					"Refusing to release {} while a broadcast attempt is still in flight; the reservation stays and retries continue",
+					"Refusing to release {} while a broadcast attempt is still in flight; the reservation stays",
 					txid
 				);
 				return Err(AbandonFailure::Refused);
@@ -742,9 +791,12 @@ impl Wallet {
 		wallet.cancel_tx(tx);
 		wallet.apply_evicted_txs([(txid, evicted_at)]);
 		if wallet.persist(&mut self.persister.lock().unwrap()).is_err() {
-			// Eviction did not stick. Keep the reservation and let retries resume.
-			self.broadcaster.resume_local_spend(txid);
-			return Err(AbandonFailure::Failed(Error::PersistenceFailed));
+			// Eviction did not stick. Keep the reservation. A release lets
+			// its retries resume; a rollback does not.
+			if by == Abandoner::Release {
+				self.broadcaster.resume_local_spend(txid);
+			}
+			return Err(AbandonFailure::NotEvicted);
 		}
 		self.local_spends.lock().unwrap().abandon(txid).map_err(AbandonFailure::Failed)
 	}

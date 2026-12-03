@@ -109,7 +109,8 @@ impl LocalSpendPermit {
         }
     }
 
-    fn cancel_and_wait(&self, timeout: Duration) -> Result<(), ReleaseRefused> {
+    /// `keep_stopped` keeps the permit cancelled even when the wait gives up.
+    fn cancel_and_wait(&self, timeout: Duration, keep_stopped: bool) -> Result<(), ReleaseRefused> {
         let mut state = self.state.lock().unwrap();
         state.cancelled = true;
         let started = std::time::Instant::now();
@@ -122,7 +123,7 @@ impl LocalSpendPermit {
             // Still in flight. The reservation stays, so retries resume; the
             // late submission marks the next release ambiguous when it ends.
             state.overlapped = true;
-            if !state.ambiguous {
+            if !state.ambiguous && !keep_stopped {
                 state.cancelled = false;
             }
             return Err(ReleaseRefused::InFlight);
@@ -236,6 +237,9 @@ where
     in_flight: std::sync::Mutex<HashMap<Vec<Txid>, Vec<Transaction>>>,
     /// Local on-chain spends only. Unset txids are LDK packages and are not stopped.
     local_permits: std::sync::Mutex<HashMap<Txid, Arc<LocalSpendPermit>>>,
+    /// Test hook: runs whenever a cancelled permit allows submissions again.
+    #[cfg(test)]
+    reopen_probe: std::sync::Mutex<Option<Arc<dyn Fn(Txid) + Send + Sync>>>,
 }
 
 impl<L: Deref> TransactionBroadcaster<L>
@@ -252,7 +256,28 @@ where
             pending: std::sync::Mutex::new(HashMap::new()),
             in_flight: std::sync::Mutex::new(HashMap::new()),
             local_permits: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            reopen_probe: std::sync::Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_reopen_probe(&self, probe: Option<Arc<dyn Fn(Txid) + Send + Sync>>) {
+        *self.reopen_probe.lock().unwrap() = probe;
+    }
+
+    /// Called without the permit map lock, after `permit` may have stopped
+    /// being cancelled.
+    fn after_reopen(&self, txid: Txid, permit: &LocalSpendPermit) {
+        #[cfg(test)]
+        if !permit.is_cancelled() {
+            let probe = self.reopen_probe.lock().unwrap().clone();
+            if let Some(probe) = probe {
+                probe(txid);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = (txid, permit);
     }
 
     /// Remember a reserved spend. `quiet_at` is the unix second when retries stop.
@@ -270,13 +295,21 @@ where
     /// reopened for it. Queued retries of the identical transaction are then
     /// allowed again, which is what the new reservation wants.
     pub(crate) fn renew_local_spend(&self, txid: Txid, quiet_at: u64) {
-        let mut permits = self.local_permits.lock().unwrap();
-        match permits.get(&txid) {
-            Some(permit) => permit.reopen(quiet_at),
-            None => {
-                permits.insert(txid, LocalSpendPermit::new(quiet_at));
-            },
-        }
+        let permit = {
+            let mut permits = self.local_permits.lock().unwrap();
+            match permits.get(&txid) {
+                Some(permit) => {
+                    permit.reopen(quiet_at);
+                    Arc::clone(permit)
+                },
+                None => {
+                    let permit = LocalSpendPermit::new(quiet_at);
+                    permits.insert(txid, Arc::clone(&permit));
+                    permit
+                },
+            }
+        };
+        self.after_reopen(txid, &permit);
     }
 
     /// Stop retries of a spend without waiting. Used when a reservation is
@@ -301,14 +334,28 @@ where
     pub(crate) fn stop_for_release(&self, txid: Txid) -> Result<(), ReleaseRefused> {
         let permit = self.local_permits.lock().unwrap().get(&txid).cloned();
         let Some(permit) = permit else { return Ok(()) };
-        permit.cancel_and_wait(Duration::from_secs(crate::config::LOCAL_SPEND_RELEASE_WAIT_SECS))
+        let result = permit
+            .cancel_and_wait(Duration::from_secs(crate::config::LOCAL_SPEND_RELEASE_WAIT_SECS), false);
+        self.after_reopen(txid, &permit);
+        result
+    }
+
+    /// Like [`Self::stop_for_release`], for the rollback of a reservation
+    /// that never reached the broadcaster. The permit stays cancelled on
+    /// every outcome, so no retry can start while the rollback runs.
+    pub(crate) fn stop_for_rollback(&self, txid: Txid) -> Result<(), ReleaseRefused> {
+        let permit = self.local_permits.lock().unwrap().get(&txid).cloned();
+        let Some(permit) = permit else { return Ok(()) };
+        permit.cancel_and_wait(Duration::from_secs(crate::config::LOCAL_SPEND_RELEASE_WAIT_SECS), true)
     }
 
     /// Eviction could not be persisted. Keep broadcasting unless a submission
     /// already overlapped the cancelled release.
     pub(crate) fn resume_local_spend(&self, txid: Txid) {
-        if let Some(permit) = self.local_permits.lock().unwrap().get(&txid).cloned() {
+        let permit = self.local_permits.lock().unwrap().get(&txid).cloned();
+        if let Some(permit) = permit {
             permit.resume();
+            self.after_reopen(txid, &permit);
         }
     }
 
@@ -581,7 +628,7 @@ mod bitsov_rebroadcast_tests {
         broadcaster: &TransactionBroadcaster<Arc<crate::logger::Logger>>, txid: Txid, wait: Duration,
     ) -> Result<(), ReleaseRefused> {
         let permit = broadcaster.local_permits.lock().unwrap().get(&txid).cloned().unwrap();
-        permit.cancel_and_wait(wait)
+        permit.cancel_and_wait(wait, false)
     }
 
     #[test]
@@ -629,6 +676,26 @@ mod bitsov_rebroadcast_tests {
         );
         assert!(broadcaster.local_spend_cancelled(txid), "retries stay stopped after an ambiguous refusal");
         assert_eq!(broadcaster.stop_for_release(txid), Ok(()), "a later release can proceed");
+    }
+
+    /// A rollback that gives up waiting keeps retries stopped: unlike a
+    /// release, it keeps no reservation that wants them.
+    #[test]
+    fn timed_out_rollback_keeps_the_permit_cancelled() {
+        let (_dir, node) = permit_node();
+        let broadcaster = &node.tx_broadcaster;
+        let txid = Txid::all_zeros();
+        broadcaster.arm_local_spend(txid, super::unix_now() + 40);
+        let guard = broadcaster.begin_submission(txid).unwrap();
+        let permit = broadcaster.local_permits.lock().unwrap().get(&txid).cloned().unwrap();
+        assert_eq!(
+            permit.cancel_and_wait(Duration::from_millis(10), true),
+            Err(ReleaseRefused::InFlight)
+        );
+        assert!(broadcaster.local_spend_cancelled(txid));
+        assert!(!broadcaster.submission_allowed(txid));
+        assert!(!guard.finish(), "the late submission may not be retried");
+        assert!(broadcaster.local_spend_cancelled(txid));
     }
 
     #[test]

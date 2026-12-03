@@ -29,6 +29,9 @@ struct LocalSpendFaultStore {
 	paused: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 	/// Local-spend removes still let through before every later one fails.
 	removes_left: AtomicUsize,
+	/// Fails writes of the BDK wallet while set.
+	fail_bdk: AtomicBool,
+	failed_bdk_writes: AtomicUsize,
 }
 
 impl LocalSpendFaultStore {
@@ -41,7 +44,13 @@ impl LocalSpendFaultStore {
 			pause_after: AtomicUsize::new(usize::MAX),
 			paused: Mutex::new(None),
 			removes_left: AtomicUsize::new(usize::MAX),
+			fail_bdk: AtomicBool::new(false),
+			failed_bdk_writes: AtomicUsize::new(0),
 		}
+	}
+
+	fn fail_bdk_persistence(&self, fail: bool) {
+		self.fail_bdk.store(fail, Ordering::SeqCst);
 	}
 
 	/// Let `pass` local-spend writes through, then hold the next one until
@@ -119,6 +128,10 @@ impl KVStoreSync for LocalSpendFaultStore {
 		if self.rejects(primary_namespace) || self.hold_paused_write(primary_namespace) {
 			self.failed_writes.fetch_add(1, Ordering::SeqCst);
 			return Err(io::Error::new(io::ErrorKind::Other, "injected local spend write failure"));
+		}
+		if self.fail_bdk.load(Ordering::SeqCst) && primary_namespace == "bdk_wallet" {
+			self.failed_bdk_writes.fetch_add(1, Ordering::SeqCst);
+			return Err(io::Error::new(io::ErrorKind::Other, "injected wallet write failure"));
 		}
 		KVStoreSync::write(&self.inner, primary_namespace, secondary_namespace, key, buf)
 	}
@@ -2015,6 +2028,201 @@ fn failed_re_reservation_with_a_failed_rollback_keeps_the_permit_cancelled() {
 		node.tx_broadcaster.local_spend_cancelled(txid),
 		"with no reservation left, retries of the transaction stay stopped"
 	);
+	use crate::tx_broadcaster::SpendSubmission;
+	assert!(!node.tx_broadcaster.submission_allowed(txid));
+	// The new sighting never became durable, so neither view keeps the
+	// transaction: the inputs are free, in memory and after a restart.
+	assert_spend_released(&node, &tx);
+	assert_inputs_not_held(&node, &tx);
+	drop(node);
+	let restarted = self::node(dir.path());
+	assert_spend_released(&restarted, &tx);
+	assert_inputs_not_held(&restarted, &tx);
+	assert_inputs_selected(&restarted, &tx);
+}
+
+#[track_caller]
+fn assert_inputs_not_held(node: &crate::Node, tx: &Transaction) {
+	let unavailable = node.wallet.local_spends.lock().unwrap().unavailable();
+	for input in &tx.input {
+		assert!(
+			!unavailable.contains(&input.previous_output),
+			"no reservation may hold the inputs of a released spend"
+		);
+	}
+}
+
+/// Coin selection that needs every wallet coin takes the spend's inputs.
+#[track_caller]
+fn assert_inputs_selected(node: &crate::Node, tx: &Transaction) {
+	let key = bitcoin::secp256k1::PublicKey::from_secret_key(
+		&Secp256k1::new(),
+		&SecretKey::from_slice(&[9; 32]).unwrap(),
+	);
+	let script =
+		bitcoin::Address::p2wpkh(&bitcoin::CompressedPublicKey(key), bitcoin::Network::Regtest)
+			.script_pubkey();
+	let selected = node
+		.wallet
+		.create_funding_transaction(
+			script,
+			Amount::from_sat(250_000),
+			ConfirmationTarget::ChannelFunding,
+			LockTime::ZERO,
+		)
+		.expect("both coins must be selectable");
+	for input in &tx.input {
+		assert!(
+			selected.input.iter().any(|used| used.previous_output == input.previous_output),
+			"the released spend's inputs must be selectable again"
+		);
+	}
+}
+
+/// Reserves `tx` again. The reservation row and the BDK write succeed, the
+/// broadcast-ready write fails, and every BDK write after that fails too, so
+/// the rollback's eviction is not persisted. BDK writes stay failing.
+fn re_reserve_with_a_failed_rollback_eviction(
+	node: &crate::Node, store: &LocalSpendFaultStore, tx: &Transaction,
+) -> Result<(), Error> {
+	let (entered, proceed) = store.pause_local_spend_write_after(1);
+	let result = std::thread::scope(|scope| {
+		let record = scope.spawn(|| {
+			let mut wallet = node.wallet.inner.lock().unwrap();
+			node.wallet.record_outgoing_transaction(&mut wallet, tx, local_spends::SpendKind::Onchain)
+		});
+		entered
+			.recv_timeout(std::time::Duration::from_secs(5))
+			.expect("the ready write must be reached");
+		store.fail_bdk_persistence(true);
+		proceed.send(()).unwrap();
+		record.join().unwrap()
+	});
+	assert!(store.failed_bdk_writes.load(Ordering::SeqCst) >= 1, "the eviction write must fail");
+	result
+}
+
+/// A released spend is reserved again. The new sighting reaches BDK on disk,
+/// then the ready write fails and so does the rollback's eviction write. The
+/// node stops before any later write. After the reload, BDK and the
+/// reservations must agree: a transaction BDK still counts as spending the
+/// inputs keeps its reservation, is not offered to the broadcaster, and an
+/// owner release still frees it.
+#[test]
+fn reload_after_a_failed_rollback_eviction_keeps_wallet_and_reservation_in_step() {
+	let dir = tempfile::tempdir().unwrap();
+	let store = Arc::new(LocalSpendFaultStore::new());
+	let tx = {
+		let node = fault_node(dir.path(), &store);
+		fund(&node.wallet);
+		let txid = send(&node.wallet);
+		let tx = node.wallet.local_spends.lock().unwrap().transaction(txid).unwrap();
+		node.release_local_spend(txid).unwrap();
+		assert_spend_released(&node, &tx);
+		let result = re_reserve_with_a_failed_rollback_eviction(&node, &store, &tx);
+		assert!(result.is_err(), "the failed ready write fails the re-reservation");
+		assert!(node.tx_broadcaster.local_spend_cancelled(txid), "the permit stays cancelled");
+		tx
+	};
+	store.fail_bdk_persistence(false);
+	let node = fault_node(dir.path(), &store);
+	let txid = tx.compute_txid();
+	let canonical =
+		node.wallet.inner.lock().unwrap().transactions().any(|t| t.tx_node.txid == txid);
+	assert!(canonical, "the new sighting was durable and the eviction was not");
+	assert!(
+		node.local_spend_reservations().iter().any(|row| row.txid == txid),
+		"a transaction BDK counts as spending the inputs must keep its reservation"
+	);
+	assert!(
+		!node.wallet.rebroadcast_local_spend(txid, local_spends::now()).unwrap(),
+		"a reservation that never became broadcast-ready is not offered"
+	);
+	let unavailable = node.wallet.local_spends.lock().unwrap().unavailable();
+	assert!(tx.input.iter().all(|input| unavailable.contains(&input.previous_output)));
+	node.release_local_spend(txid).unwrap();
+	assert_spend_released(&node, &tx);
+	assert_inputs_selected(&node, &tx);
+}
+
+/// An owner released a spend a moment ago and a retry of it is still queued.
+/// The identical transaction is reserved again: the row and the BDK write
+/// succeed, the ready write fails, and the rollback's eviction write fails
+/// too. The queued retry must not start at any point of that rollback, so
+/// its permit must not allow submissions again, not even briefly. Whenever
+/// it does, the broadcast worker gets the chance to run the queued retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_retry_cannot_start_inside_a_failed_rollback_after_an_owner_release() {
+	let dir = tempfile::tempdir().unwrap();
+	let store = Arc::new(LocalSpendFaultStore::new());
+	let node = Arc::new(fault_core_node(dir.path(), &store));
+	let stand = Arc::new(CountBroadcast { posts: Mutex::new(Vec::new()) });
+	node.chain_source.set_broadcast_stand_in(
+		Arc::clone(&stand) as Arc<dyn crate::chain::BroadcastStandIn>,
+	);
+	fund(&node.wallet);
+	// No worker runs yet, so the send's broadcast stays queued.
+	let txid = send(&node.wallet);
+	let tx = node.wallet.local_spends.lock().unwrap().transaction(txid).unwrap();
+	node.release_local_spend(txid).unwrap();
+	assert!(node.tx_broadcaster.local_spend_cancelled(txid));
+	type Worker = (tokio::sync::watch::Sender<()>, tokio::task::JoinHandle<()>);
+	let worker: Arc<Mutex<Option<Worker>>> = Arc::new(Mutex::new(None));
+	let reopened = Arc::new(AtomicUsize::new(0));
+	{
+		let runtime = tokio::runtime::Handle::current();
+		let probe_node = Arc::downgrade(&node);
+		let probe_stand = Arc::clone(&stand);
+		let probe_worker = Arc::clone(&worker);
+		let probe_reopened = Arc::clone(&reopened);
+		node.tx_broadcaster.set_reopen_probe(Some(Arc::new(move |reopened_txid| {
+			if reopened_txid != txid {
+				return;
+			}
+			probe_reopened.fetch_add(1, Ordering::SeqCst);
+			let Some(node) = probe_node.upgrade() else { return };
+			{
+				let mut slot = probe_worker.lock().unwrap();
+				if slot.is_none() {
+					let _context = runtime.enter();
+					*slot = Some(start_broadcast_worker(&node));
+				}
+			}
+			let started = std::time::Instant::now();
+			while started.elapsed() < std::time::Duration::from_secs(2)
+				&& !probe_stand.posts.lock().unwrap().contains(&txid)
+			{
+				std::thread::sleep(std::time::Duration::from_millis(10));
+			}
+		})));
+	}
+	let recording = Arc::clone(&node);
+	let recording_store = Arc::clone(&store);
+	let recording_tx = tx.clone();
+	let record = std::thread::spawn(move || {
+		re_reserve_with_a_failed_rollback_eviction(&recording, &recording_store, &recording_tx)
+	});
+	while !record.is_finished() {
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+	let result = record.join().unwrap();
+	node.tx_broadcaster.set_reopen_probe(None);
+	assert!(result.is_err(), "the failed ready write fails the re-reservation");
+	// The rollback is over. Give a worker time to run anything still queued.
+	let running = worker.lock().unwrap().take();
+	let (stop, handle) = match running {
+		Some(running) => running,
+		None => start_broadcast_worker(&node),
+	};
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	stop.send(()).unwrap();
+	handle.await.unwrap();
+	assert!(
+		!stand.posts.lock().unwrap().contains(&txid),
+		"a queued retry of a released spend ran during the rollback"
+	);
+	assert_eq!(reopened.load(Ordering::SeqCst), 0, "the rollback reopened the permit");
+	assert!(node.tx_broadcaster.local_spend_cancelled(txid), "the permit stays cancelled");
 	use crate::tx_broadcaster::SpendSubmission;
 	assert!(!node.tx_broadcaster.submission_allowed(txid));
 }
