@@ -72,7 +72,7 @@ enum AbandonFailure {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Abandoner {
 	/// An owner, expiry or funding release. A kept reservation keeps
-	/// broadcasting.
+	/// broadcasting only if it was broadcast-ready.
 	Release,
 	/// The rollback of a reservation whose durable writes failed. That
 	/// attempt never reached the broadcaster, so its retries never resume.
@@ -750,7 +750,8 @@ impl Wallet {
 	}
 
 	/// Like `abandon_funding_inner`, but keeps a refused release apart from
-	/// a failed write. A rollback never lets retries resume.
+	/// a failed write. A rollback, or a release of a reservation that was
+	/// never broadcast-ready, never lets retries resume.
 	fn abandon_funding_checked(
 		&self,
 		wallet: &mut PersistedWallet<KVStoreWalletPersister>,
@@ -758,11 +759,19 @@ impl Wallet {
 		by: Abandoner,
 	) -> Result<(), AbandonFailure> {
 		let txid = tx.compute_txid();
+		// A reservation that was never broadcast-ready (kept by a failed
+		// rollback) must never be submitted, so releasing it keeps its
+		// retries stopped on every outcome, like a rollback. A retry still
+		// queued from an earlier, released reservation of the same txid
+		// would otherwise run while this one is not broadcast-ready.
+		let keep_stopped = by == Abandoner::Rollback
+			|| self.local_spends.lock().unwrap().never_broadcast_ready(txid);
 		// Stop new retries, then wait for a POST that already started. If that
 		// attempt's outcome is ambiguous, keep the reservation.
-		let stopped = match by {
-			Abandoner::Release => self.broadcaster.stop_for_release(txid),
-			Abandoner::Rollback => self.broadcaster.stop_for_rollback(txid),
+		let stopped = if keep_stopped {
+			self.broadcaster.stop_for_rollback(txid)
+		} else {
+			self.broadcaster.stop_for_release(txid)
 		};
 		match stopped {
 			Ok(()) => {},
@@ -791,9 +800,10 @@ impl Wallet {
 		wallet.cancel_tx(tx);
 		wallet.apply_evicted_txs([(txid, evicted_at)]);
 		if wallet.persist(&mut self.persister.lock().unwrap()).is_err() {
-			// Eviction did not stick. Keep the reservation. A release lets
-			// its retries resume; a rollback does not.
-			if by == Abandoner::Release {
+			// Eviction did not stick. Keep the reservation. A release of a
+			// broadcast-ready reservation lets its retries resume; a rollback
+			// or a reservation that was never broadcast-ready does not.
+			if !keep_stopped {
 				self.broadcaster.resume_local_spend(txid);
 			}
 			return Err(AbandonFailure::NotEvicted);
