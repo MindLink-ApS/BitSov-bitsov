@@ -235,6 +235,7 @@ async fn fetch(
             max_routing_fee_msat: req.max_routing_fee_msat,
             max_block_msat: None,
             max_hold_msat: None,
+            max_call_minutes: None,
             max_total_msat: req.max_total_msat,
             max_recipient_msat: None,
             recipient: req.node_id.clone(),

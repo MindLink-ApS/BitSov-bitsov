@@ -191,7 +191,7 @@ pub async fn maintain_calls(state: &std::sync::Arc<AppState>, now: u64) -> Resul
             let mut request = ComposeRequest {
                 operation_id: Some(uuid::Uuid::new_v4().to_string()), wait_ack_ms: Some(0),
                 max_routing_fee_msat: Some(0), max_total_msat: Some(crate::spend_budget::CALL_CLOSING_MSAT), max_recipient_msat: None,
-                max_block_msat: None, max_hold_msat: None,
+                max_block_msat: None, max_hold_msat: None, max_call_minutes: None,
                 recipient: peer.to_hex(), is_room: false, kind: konsensus_core::kind::KIND_CALL_HANGUP,
                 plaintext, references: Vec::new(), deliver_when_reachable: false,
             };
