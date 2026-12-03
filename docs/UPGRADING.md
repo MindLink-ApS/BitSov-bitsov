@@ -24,8 +24,10 @@ binary with `--version`.
 
 ## rc25 → rc26
 
-rc26 adds no migration and changes no storage format, so from rc25 the upgrade
-is a binary swap. End calls and reconcile pending payments using their existing
+rc26 adds one migration, **043** (held messages, #671), which runs once on the
+first start of rc26. **After it, rc25 refuses to start on the data**; there is
+no reverse migration, so the way back is a forward fix. rc26 also writes local
+spend reservations in a new row version that rc25 cannot read (#657). End calls and reconcile pending payments using their existing
 operation IDs before stopping BitSov. Take a consistent backup of the complete
 data directory and, when used, the PostgreSQL database. Verify the future
 signed artifact, stage it beside the retained binary, and check that
@@ -39,7 +41,8 @@ you upgrade. Turn it on for a pair only after both nodes run rc26 and a paid
 call between them works. See the changelog for what it changes.
 
 **From rc24 or older.** First start of rc26 on rc24 data applies the rc25
-migrations **040, 041 and 042** once, in order, on SQLite and PostgreSQL. Take
+migrations **040, 041 and 042**, then rc26's **043**, once, in order, on SQLite
+and PostgreSQL. Take
 the backup above before that first start, and follow [rc24 → rc25](#rc24--rc25)
 as well (and, from rc23 or earlier, the older sections below). After those
 migrations, running rc24 or older on the data is unsafe: there is no down
