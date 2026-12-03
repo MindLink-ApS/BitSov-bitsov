@@ -26,7 +26,8 @@ use konsensus_core::card_cache::Offer;
 use konsensus_core::front_door::FrontDoorCard;
 use konsensus_core::kind::{KIND_PAGE_REQUEST, KIND_PAGE_RESPONSE};
 use konsensus_core::payloads::content::{
-    is_porch_path, PageRequest, PageResponse, PageStatus, MAX_PORCH_BODY_BYTES, PORCH_CARD_PATH,
+    is_porch_path, PageRequest, PageResponse, PageStatus, SurfBundle, MAX_PORCH_BODY_BYTES,
+    PORCH_CARD_PATH, SURF_BUNDLE_PATH,
 };
 use konsensus_core::{MessageId, NodeId};
 
@@ -185,7 +186,7 @@ async fn fetch(
 ) -> Result<Json<FetchResponse>, ApiError> {
     if !is_porch_path(&req.path) {
         return Err(ApiError::BadRequest(format!(
-            "porch_path_invalid: {:?} is not {PORCH_CARD_PATH} or a flat .md/.txt page",
+            "porch_path_invalid: {:?} is not {PORCH_CARD_PATH}, {SURF_BUNDLE_PATH} or a flat .md/.txt page",
             req.path
         ))
         .with_reason("porch_path_invalid"));
@@ -271,6 +272,11 @@ async fn fetch(
             "body of {} bytes exceeds {MAX_PORCH_BODY_BYTES}",
             page.body.len()
         )));
+    }
+
+    // A surf bundle is checked against every limit before it is handed on.
+    if req.path == SURF_BUNDLE_PATH && page.status == PageStatus::Ok {
+        SurfBundle::parse(&page.body).map_err(|e| bad_reply(format!("surf bundle: {e}")))?;
     }
 
     let card = if req.path == PORCH_CARD_PATH && page.status == PageStatus::Ok {
@@ -551,6 +557,15 @@ pub(crate) async fn page_price(
             "page absent or empty; nothing paid".into(),
         )
         .with_reason("porch_not_found")),
+        // Mesh surf v0 refusals (docs/design/MESH-SURF-V0.md).
+        PageStatus::Forbidden if request.path == SURF_BUNDLE_PATH => Err(ApiError::Forbidden(
+            "their node serves its surf pages to its contacts only; nothing paid".into(),
+        )
+        .with_reason("surf_contacts_only")),
+        PageStatus::PayloadTooLarge if request.path == SURF_BUNDLE_PATH => Err(ApiError::Conflict(
+            "their surf pages are larger than one read; nothing paid".into(),
+        )
+        .with_reason("surf_too_large")),
         _ => Err(ApiError::Conflict("page unavailable; nothing paid".into())
             .with_reason("porch_unavailable")),
     }

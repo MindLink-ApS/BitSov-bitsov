@@ -750,6 +750,7 @@ async fn decrypt_no_session_is_refused() {
         &plaintext_cipher,
         &storage,
         &None,
+        &tokio::sync::RwLock::new(konsensus_message::PeerRegistry::new()),
         &Default::default(),
         &(Arc::new(konsensus_chain::MockChainProvider::new()) as Arc<dyn ChainProvider>),
         &(Arc::new(konsensus_pricing::StaticPricingEngine::new(
@@ -804,6 +805,7 @@ async fn decrypt_invalid_ratchet_message_is_refused() {
         &plaintext_cipher,
         &storage,
         &None,
+        &tokio::sync::RwLock::new(konsensus_message::PeerRegistry::new()),
         &Default::default(),
         &(Arc::new(konsensus_chain::MockChainProvider::new()) as Arc<dyn ChainProvider>),
         &(Arc::new(konsensus_pricing::StaticPricingEngine::new(
@@ -864,6 +866,7 @@ async fn decrypt_valid_message_returns_plaintext_and_caches() {
         &plaintext_cipher,
         &storage_dyn,
         &None,
+        &tokio::sync::RwLock::new(konsensus_message::PeerRegistry::new()),
         &Default::default(),
         &(Arc::new(konsensus_chain::MockChainProvider::new()) as Arc<dyn ChainProvider>),
         &(Arc::new(konsensus_pricing::StaticPricingEngine::new(
@@ -932,6 +935,7 @@ async fn decrypt_file_ref_stores_and_returns_label() {
         &plaintext_cipher,
         &storage_dyn,
         &None,
+        &tokio::sync::RwLock::new(konsensus_message::PeerRegistry::new()),
         &Default::default(),
         &(Arc::new(konsensus_chain::MockChainProvider::new()) as Arc<dyn ChainProvider>),
         &(Arc::new(konsensus_pricing::StaticPricingEngine::new(
@@ -1007,6 +1011,7 @@ async fn web_manifest_with_content_server_returns_label() {
             max_file_size: 4 * 1024 * 1024,
             cache_seconds: 3600,
             site_name: "Test Node".to_string(),
+            surf: None,
         })
         .unwrap(),
     );
@@ -1099,6 +1104,7 @@ async fn page_request_invalid_json_returns_none() {
         &sender,
         &envelope,
         &None,
+        &tokio::sync::RwLock::new(konsensus_message::PeerRegistry::new()),
         &Default::default(),
         &pricing,
         &bob,
@@ -1145,6 +1151,7 @@ async fn page_request_no_content_server_returns_label() {
         &sender,
         &envelope,
         &None,
+        &tokio::sync::RwLock::new(konsensus_message::PeerRegistry::new()),
         &Default::default(),
         &pricing,
         &bob,
@@ -1178,6 +1185,7 @@ async fn page_request_with_content_server_serves_page() {
             max_file_size: 4 * 1024 * 1024,
             cache_seconds: 3600,
             site_name: "Test Node".to_string(),
+            surf: None,
         })
         .unwrap(),
     );
@@ -1203,6 +1211,7 @@ async fn page_request_with_content_server_serves_page() {
         &sender,
         &envelope,
         &Some(cs),
+        &tokio::sync::RwLock::new(konsensus_message::PeerRegistry::new()),
         &Default::default(),
         &pricing,
         &bob,
@@ -1235,6 +1244,7 @@ async fn page_request_nonexistent_path_returns_label() {
             max_file_size: 4 * 1024 * 1024,
             cache_seconds: 3600,
             site_name: "Test Node".to_string(),
+            surf: None,
         })
         .unwrap(),
     );
@@ -1260,6 +1270,7 @@ async fn page_request_nonexistent_path_returns_label() {
         &sender,
         &envelope,
         &Some(cs),
+        &tokio::sync::RwLock::new(konsensus_message::PeerRegistry::new()),
         &Default::default(),
         &pricing,
         &bob,
@@ -1322,6 +1333,7 @@ async fn decrypt_failure_keeps_the_session_and_asks_to_renegotiate() {
         &plaintext_cipher,
         &storage,
         &None,
+        &tokio::sync::RwLock::new(konsensus_message::PeerRegistry::new()),
         &Default::default(),
         &(Arc::new(konsensus_chain::MockChainProvider::new()) as Arc<dyn ChainProvider>),
         &(Arc::new(konsensus_pricing::StaticPricingEngine::new(
@@ -1440,6 +1452,7 @@ async fn decrypt_non_utf8_returns_none() {
         &plaintext_cipher,
         &storage,
         &None,
+        &tokio::sync::RwLock::new(konsensus_message::PeerRegistry::new()),
         &Default::default(),
         &(Arc::new(konsensus_chain::MockChainProvider::new()) as Arc<dyn ChainProvider>),
         &(Arc::new(konsensus_pricing::StaticPricingEngine::new(
@@ -4227,6 +4240,7 @@ async fn porch_wire_manifest_matches_discounted_gate_price() {
         max_file_size: 4096,
         cache_seconds: 60,
         site_name: "Porch".into(),
+        surf: None,
     })
     .unwrap();
     let gate = PaymentGate::with_config(konsensus_core::gate::GateConfig {
@@ -4483,6 +4497,7 @@ async fn deliver_to_bob(
         &plaintext_cipher,
         &storage_dyn,
         &None,
+        &tokio::sync::RwLock::new(konsensus_message::PeerRegistry::new()),
         &Default::default(),
         &(Arc::new(konsensus_chain::MockChainProvider::new()) as Arc<dyn ChainProvider>),
         &(Arc::new(konsensus_pricing::StaticPricingEngine::new(
@@ -5876,6 +5891,7 @@ async fn restored_session_survives_an_unreadable_envelope() {
         &PlaintextCacheCipher::new(bob.aes_key()),
         &storage,
         &None,
+        &tokio::sync::RwLock::new(konsensus_message::PeerRegistry::new()),
         &Default::default(),
         &(Arc::new(konsensus_chain::MockChainProvider::new()) as Arc<dyn ChainProvider>),
         &(Arc::new(konsensus_pricing::StaticPricingEngine::new(
@@ -5939,6 +5955,7 @@ async fn block_stale_at_its_real_decrypt_does_not_cost_the_new_session() {
         &PlaintextCacheCipher::new(bob.aes_key()),
         &storage,
         &None,
+        &tokio::sync::RwLock::new(konsensus_message::PeerRegistry::new()),
         &Default::default(),
         &(Arc::new(konsensus_chain::MockChainProvider::new()) as Arc<dyn ChainProvider>),
         &(Arc::new(konsensus_pricing::StaticPricingEngine::new(
@@ -6763,6 +6780,7 @@ async fn web_manifest_is_not_sent_without_a_chain_tip() {
             max_file_size: 4 * 1024 * 1024,
             cache_seconds: 3600,
             site_name: "Test Node".to_string(),
+            surf: None,
         })
         .unwrap(),
     ));
