@@ -97,6 +97,12 @@ pub(crate) const SESSION_NEGOTIATION_COOLDOWN: std::time::Duration = std::time::
 /// but no bidirectional E2EE sending chain yet.
 const SESSION_SELF_HEAL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// How often the private channels into us are re-checked for a change. A
+/// channel stops counting the moment its counterparty disconnects, so a
+/// downed router's hops are withdrawn from contacts within about this long
+/// instead of after a full self-heal tick. Only a change is sent.
+const ROUTE_HOP_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// An offer that counts towards replacing a healthy session expires after this,
 /// so stale frames far apart never add up. Long enough for a jittered tick to miss
 /// the spacing once and the next one to qualify.
@@ -367,6 +373,16 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
     // Inbound route hops last shared with settled contacts; a change is
     // re-sent so contacts can route to and through us over private channels.
     let shared_route_hops: Arc<tokio::sync::Mutex<Vec<RouteHop>>> = Default::default();
+    // Its own task: a slow send to one contact never stalls the dispatcher.
+    let route_hop_watch = tokio::spawn(watch_route_hops(
+        Arc::clone(&shared_route_hops),
+        identity.clone(),
+        transport.clone(),
+        lightning.clone(),
+        lightning_addr.clone(),
+        ROUTE_HOP_WATCH_INTERVAL,
+        shutdown_rx.clone(),
+    ));
     let mut session_self_heal_interval = tokio::time::interval(SESSION_SELF_HEAL_INTERVAL);
     session_self_heal_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut session_maintenance = tokio::task::JoinSet::new();
@@ -842,11 +858,9 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                 let mut checked = std::mem::take(&mut connections_checked);
                 let mut ready = lightning_was_ready;
                 let identity = identity.clone();
-                let shared_route_hops = Arc::clone(&shared_route_hops);
                 session_maintenance.spawn(async move {
                     refresh_recovered_lightning(&mut ready, &identity, &transport, &lightning, &lightning_addr,
                         &storage, &ws_delivery_tx, our_node_id).await;
-                    refresh_route_hops(&shared_route_hops, &identity, &transport, &lightning, &lightning_addr).await;
                     heal_connected_e2ee_sessions(&session_manager, &transport).await;
                     check_connected_e2ee_sessions(&session_manager, &transport, &negotiation, &mut checked).await;
                     (ready, checked)
@@ -856,6 +870,33 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                 info!("session handler shutting down");
                 break;
             }
+        }
+    }
+    route_hop_watch.abort();
+}
+
+/// Re-share the private channels into us with settled contacts whenever they
+/// change, checked every `period`. When a channel's counterparty goes down the
+/// channel stops being usable at once, so contacts stop routing over it within
+/// one `period` rather than paying into a dead hop.
+pub(crate) async fn watch_route_hops(
+    shared: Arc<tokio::sync::Mutex<Vec<RouteHop>>>,
+    identity: Arc<NodeIdentity>,
+    transport: Arc<NoiseTransport>,
+    lightning: Arc<dyn LightningProvider>,
+    lightning_addr: Option<String>,
+    period: std::time::Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut tick = tokio::time::interval(period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                refresh_route_hops(&shared, &identity, &transport, &lightning, &lightning_addr).await;
+            }
+            // Same rule as the session handler loop: any change is shutdown.
+            _ = shutdown_rx.changed() => break,
         }
     }
 }

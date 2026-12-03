@@ -4053,6 +4053,89 @@ async fn changed_route_hops_are_shared_once_with_privileged_contacts_only() {
     us.shutdown();
 }
 
+/// Mesh multi-hop outage window: when a router next to us goes down, its
+/// channel into us stops being usable and the watcher withdraws that hop from
+/// settled contacts within one short check, far inside the 15 s self-heal tick,
+/// so contacts stop dispatching payments into a dead hop.
+#[tokio::test]
+async fn downed_router_hop_is_withdrawn_from_contacts_within_one_watch_period() {
+    use konsensus_message::{ReachabilityMode, TransportConfig};
+    let (_, a) = NodeIdentity::generate().unwrap();
+    let (_, b) = NodeIdentity::generate().unwrap();
+    let (a, b) = (Arc::new(a), Arc::new(b));
+    let build = |id: Arc<NodeIdentity>, whitelist| {
+        Arc::new(NoiseTransport::new(
+            id,
+            TransportConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                admission_mode: ReachabilityMode::PriceOpen,
+                whitelist,
+                ..Default::default()
+            },
+        ))
+    };
+    let contact = build(a.clone(), vec![*b.node_id()]);
+    let us = build(b.clone(), vec![*a.node_id()]);
+    us.start_listener().await.unwrap();
+    let addr = us.listen_addr().unwrap().to_string();
+    contact.connect(b.node_id(), &addr).await.unwrap();
+    assert!(matches!(contact.recv_control().await, Some(ControlEvent::PeerConnected { .. })));
+    let hop = |src: &str, scid| RouteHop {
+        src: src.repeat(33),
+        scid,
+        fee_base_msat: 10,
+        fee_ppm: 1_000,
+        cltv_expiry_delta: 72,
+        htlc_minimum_msat: Some(1),
+        htlc_maximum_msat: None,
+    };
+    let (router, other) = (hop("02", 7), hop("03", 8));
+    let wallet = Arc::new(HopsWallet {
+        key: valid_ln_pubkey(),
+        hops: std::sync::Mutex::new(vec![router.clone(), other.clone()]),
+        learned: Default::default(),
+    });
+    let lightning: Arc<dyn LightningProvider> = wallet.clone();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let period = Duration::from_millis(100);
+    let watcher = tokio::spawn(watch_route_hops(
+        Default::default(),
+        b.clone(),
+        us.clone(),
+        lightning,
+        None,
+        period,
+        shutdown_rx,
+    ));
+    match tokio::time::timeout(Duration::from_secs(2), contact.recv_control()).await.unwrap().unwrap() {
+        ControlEvent::LightningInfoReceived { route_hops, .. } => {
+            assert_eq!(route_hops, vec![router.clone(), other.clone()]);
+        }
+        other => panic!("expected LightningInfoReceived, got {other:?}"),
+    }
+    // The router disconnects: its channel is no longer usable.
+    let dropped_at = std::time::Instant::now();
+    wallet.hops.lock().unwrap().retain(|h| h.scid != router.scid);
+    match tokio::time::timeout(Duration::from_secs(2), contact.recv_control()).await.unwrap().unwrap() {
+        ControlEvent::LightningInfoReceived { route_hops, .. } => {
+            assert_eq!(route_hops, vec![other.clone()], "only the downed router's hop is withdrawn");
+        }
+        other => panic!("expected LightningInfoReceived, got {other:?}"),
+    }
+    assert!(
+        dropped_at.elapsed() < SESSION_SELF_HEAL_INTERVAL,
+        "withdrawn in {:?}, not after the self-heal tick",
+        dropped_at.elapsed()
+    );
+    // Unchanged list: nothing more is sent.
+    assert!(tokio::time::timeout(period * 4, contact.recv_control()).await.is_err());
+    // Shutdown ends the watcher.
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), watcher).await.unwrap().unwrap();
+    contact.shutdown();
+    us.shutdown();
+}
+
 struct NoInvoiceWallet;
 #[async_trait::async_trait]
 impl LightningProvider for NoInvoiceWallet {
