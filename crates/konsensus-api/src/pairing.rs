@@ -5084,6 +5084,10 @@ mod token_challenge_tests;
 mod pending_tests;
 
 #[cfg(test)]
+#[path = "pairing/self_grant_tests.rs"]
+mod self_grant_tests;
+
+#[cfg(test)]
 mod refusal_reason_tests {
     use super::{PairingError, PairingRefusal};
 
