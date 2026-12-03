@@ -432,6 +432,33 @@ async fn the_101st_held_message_for_a_peer_is_refused_before_any_row() {
 }
 
 #[tokio::test]
+async fn concurrent_new_holds_never_exceed_the_per_peer_queue() {
+    let fx = fixture(Options::default()).await;
+    // 99 held rows queued for this contact; two new holds race for the
+    // last place. Exactly one is held and the other is refused.
+    for n in 0..99 {
+        let mut row = OutboxOperation::prepared(id(), fx.peer.to_hex(), 0, format!("fill {n}"));
+        row.state = "held".into();
+        row.held_until = Some(chrono::Utc::now().timestamp_millis() + HELD_TTL_MS);
+        row.accounting_pending = false;
+        row.recovery = b"{}".to_vec();
+        assert!(fx.db.insert_outbox_operation(&row).await.unwrap());
+    }
+    let (a, b) = (id(), id());
+    let ((status_a, body_a), (status_b, body_b)) = tokio::join!(
+        fx.compose(&a, "race a", true, 50_000),
+        fx.compose(&b, "race b", true, 50_000),
+    );
+    let held = [&body_a, &body_b].iter().filter(|body| body["state"] == "held").count();
+    assert_eq!(held, 1, "a: {status_a} {body_a}; b: {status_b} {body_b}");
+    let (status, body) = if body_a["state"] == "held" { (status_b, body_b) } else { (status_a, body_a) };
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "held_queue_full", "{body}");
+    assert_eq!(fx.db.count_held_operations(Some(&fx.peer.to_hex())).await.unwrap(), 100);
+    assert_eq!(fx.payments().await, 0);
+}
+
+#[tokio::test]
 async fn reconnect_pays_exactly_once_under_concurrent_triggers() {
     let fx = fixture(Options::default()).await;
     let op = id();

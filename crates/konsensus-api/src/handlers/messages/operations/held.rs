@@ -141,7 +141,10 @@ pub(super) async fn compose(
         max_routing_fee_msat: req.max_routing_fee_msat,
         plaintext_cache: None,
     };
-    let mut op = match existing {
+    // A new hold keeps the admission guard until its row is saved `held`:
+    // the queue counts `held` rows only, so a concurrent new hold must not
+    // pass the queue gate while this one is still `prepared`.
+    let (mut op, _admitted) = match existing {
         // A retry that finishes a hold whose row exists but whose message was
         // never sealed. That hold passed the gates in [`admit`] when its row was
         // written, and the ratchet may already have advanced for it, so they
@@ -153,10 +156,13 @@ pub(super) async fn compose(
             if !state.session_manager.can_send(&peer).await {
                 return abandon_unsealed(&state, op).await;
             }
-            op
+            (op, None)
         }
         Some(op) => return Err(mismatch(&op)),
-        None => admit(&auth, &state, &req, peer, id, digest, &terms).await?,
+        None => {
+            let (op, guard) = admit(&auth, &state, &req, peer, id, digest, &terms).await?;
+            (op, Some(guard))
+        }
     };
     // Seal once: the ratchet advances here and the message id never changes.
     let message = state.session_manager.encrypt(&peer, req.plaintext.as_bytes()).await.map_err(|e| {
@@ -191,7 +197,9 @@ pub(super) async fn compose(
 /// from memory while it is offline, so an offline contact has none here; a
 /// key known to be unbound (unsigned) refuses now, and delivery waits for a
 /// verified key (see `deliver`). Then the last price this node knows against
-/// the consented caps, and the held queue, before any row exists.
+/// the consented caps, and the held queue, before any row exists. The
+/// returned guard is the admission lock; the caller keeps it until the row
+/// is saved `held`, so the queue it checked cannot be overfilled.
 async fn admit(
     auth: &MeteredSpend,
     state: &AppState,
@@ -200,7 +208,7 @@ async fn admit(
     id: String,
     digest: String,
     terms: &HeldTerms,
-) -> Result<OutboxOperation, ApiError> {
+) -> Result<(OutboxOperation, tokio::sync::MutexGuard<'static, ()>), ApiError> {
     let f1 = || ApiError::BadRequest(F1_REFUSAL.into()).with_reason("held_needs_prior_admission");
     if !state.storage.has_settled_delivery_to(&peer.to_hex()).await.map_err(storage)?
         || !state.session_manager.can_send(&peer).await
@@ -221,7 +229,7 @@ async fn admit(
             "the contact's last known price {price} msat exceeds the consented cap; nothing was held or paid"
         )));
     }
-    let _admit = admission_lock().lock().await;
+    let admitted = admission_lock().lock().await;
     if state.storage.count_held_operations(Some(&peer.to_hex())).await.map_err(storage)? >= HELD_PER_PEER
         || state.storage.count_held_operations(None).await.map_err(storage)? >= HELD_PER_NODE
     {
@@ -243,7 +251,7 @@ async fn admit(
     if !state.storage.insert_outbox_operation(&op).await.map_err(storage)? {
         return Err(ApiError::Conflict("operation changed concurrently; read its current state".into()));
     }
-    Ok(op)
+    Ok((op, admitted))
 }
 
 /// An [`unsealed`] hold whose session is gone can never be sealed. It ends
