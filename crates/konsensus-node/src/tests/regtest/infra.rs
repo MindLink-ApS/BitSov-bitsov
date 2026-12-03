@@ -163,7 +163,26 @@ impl Chain {
             _dir: dir,
         };
         chain.indexed().await;
+        chain.network_verified().await;
         chain
+    }
+
+    /// Wait until electrs passes the same network check that `LdkProvider::new`
+    /// runs before it builds LDK. A tip height alone does not show that the
+    /// genesis endpoints answer yet, and a provider built before they do
+    /// reports the source unavailable (the node itself would retry).
+    async fn network_verified(&self) {
+        wait("electrs passes the chain-source network check", || async {
+            konsensus_chain::network::verify_esplora_api_urls(
+                bitcoin::Network::Regtest,
+                &[self.url.as_str()],
+                None::<&konsensus_chain::bearer::BearerFailover>,
+            )
+            .await
+            .verified
+                == [true]
+        })
+        .await;
     }
 
     async fn indexed(&self) {

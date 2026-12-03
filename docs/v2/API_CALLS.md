@@ -266,6 +266,42 @@ The refusal uses the existing paid-but-refused path, with no extra caller
 charge. There is no additional payment, invoice, caller
 timer anchoring, or new wire acknowledgment field.
 
+## Sender-held delivery (`message_held_delivery_v1`)
+
+Off mainnet, `GET /api/v1/status` lists `message_held_delivery_v1` in
+`api_capabilities`, and `POST /api/v1/messages/compose` accepts the optional
+boolean `deliver_when_reachable` (design:
+[M2-OFFLINE-DELIVERY.md](../design/M2-OFFLINE-DELIVERY.md) §11 S3). With it,
+a single-contact chat (kind 0) or file reference (kind 200) to a contact that
+is offline is sealed once and kept unpaid on this node:
+
+- The response is `state` `held`, `accepted` `false`, `payment_hash` `null`,
+  `retry_allowed` `false`, the fixed `message_id`, and `held_until` (unix ms,
+  compose time + 72 h). Nothing is paid and nothing leaves the node.
+- `max_total_msat` is required; `max_recipient_msat` and
+  `max_routing_fee_msat` are kept as consented caps. The last known price is
+  checked against them before anything is held; the routing-fee ceiling counts
+  against `max_total_msat` at delivery.
+- Refused before any row or payment: mainnet (`held_delivery_unavailable`),
+  rooms and other kinds (`held_kind_unsupported`), no cap
+  (`total_cap_required`), a paired caller (`held_delivery_owner_only`), and a
+  contact without a prior settled delivery or a ratchet session, or whose
+  Lightning key is known to be unbound (`held_needs_prior_admission`, the
+  first-contact message). Delivery pays only the contact's verified key,
+  learned again when it reconnects, and waits for a usable channel.
+  The 101st held message to one contact, or the 1,001st on the node, is
+  `409` `held_queue_full`.
+- A POST of the same `operation_id` returns the held view and never pays.
+  `POST /messages/operations/:id/abandon` moves it to `abandoned`, unpaid.
+- When the contact is connected, the recovery sweep re-reads its fresh price.
+  Within every cap it pays once and sends the sealed message (`paid` → `sent`
+  → `acked`, same `message_id`). Over a cap it ends `abandoned`, unpaid. With
+  no fresh price it stays `held`. After `held_until` it ends `expired_unpaid`,
+  unpaid and terminal. A held row is never spent on mainnet.
+
+Storage migration 043 adds the `held` and `expired_unpaid` states and the
+`held_until` column. Its merge needs the owner's GO.
+
 ## Contract goldens (app–node)
 
 The responses the app consumes for calls and for the owner-only STUN fields

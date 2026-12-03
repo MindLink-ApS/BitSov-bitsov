@@ -42,6 +42,10 @@ use crate::NodeMetrics;
 const BDK_ELECTRUM_CLIENT_BATCH_SIZE: usize = 5;
 const ELECTRUM_CLIENT_NUM_RETRIES: u8 = 3;
 const ELECTRUM_CLIENT_TIMEOUT_SECS: u8 = 10;
+// A release must outwait one Electrum broadcast call.
+const _: () = assert!(
+	crate::config::LOCAL_SPEND_RELEASE_WAIT_SECS > ELECTRUM_CLIENT_TIMEOUT_SECS as u64
+);
 
 pub(super) struct ElectrumChainSource {
 	server_url: String,
@@ -296,17 +300,32 @@ impl ElectrumChainSource {
 		Ok(())
 	}
 
-	pub(crate) async fn process_broadcast_package(&self, package: Vec<Transaction>) {
-		let electrum_client: Arc<ElectrumRuntimeClient> =
-			if let Some(client) = self.electrum_runtime_status.read().unwrap().client().as_ref() {
-				Arc::clone(client)
-			} else {
-				debug_assert!(false, "We should have started the chain source before broadcasting");
-				return;
-			};
-
+	pub(crate) async fn process_broadcast_package(
+		&self, package: Vec<Transaction>, submission: &dyn crate::tx_broadcaster::SpendSubmission,
+		stand_in: Option<Arc<dyn super::BroadcastStandIn>>,
+	) {
 		for tx in package {
-			electrum_client.broadcast(tx).await;
+			let electrum_client =
+				self.electrum_runtime_status.read().unwrap().client().as_ref().map(Arc::clone);
+			let stand_in = stand_in.clone();
+			let owned = tx.clone();
+			super::submit_while_reserved(submission, &self.logger, &tx, |hold| async move {
+				if let Some(stand_in) = stand_in {
+					// Same shape as the real client: the call runs on a
+					// blocking thread that outlives a cancelled caller.
+					let handle = tokio::runtime::Handle::current();
+					let _ = tokio::task::spawn_blocking(move || {
+						let _hold = hold;
+						handle.block_on(stand_in.submit(&owned));
+					})
+					.await;
+				} else if let Some(electrum_client) = electrum_client {
+					electrum_client.broadcast(owned, hold).await;
+				} else {
+					debug_assert!(false, "We should have started the chain source before broadcasting");
+				}
+			})
+			.await;
 		}
 	}
 }
@@ -527,44 +546,44 @@ impl ElectrumRuntimeClient {
 			})
 	}
 
-	async fn broadcast(&self, tx: Transaction) {
+	async fn broadcast(&self, tx: Transaction, hold: crate::tx_broadcaster::SubmissionHold) {
 		let electrum_client = Arc::clone(&self.electrum_client);
 
 		let txid = tx.compute_txid();
 		let tx_bytes = tx.encode();
+		let started = Instant::now();
 
-		let spawn_fut =
-			self.runtime.spawn_blocking(move || electrum_client.transaction_broadcast(&tx));
-		let timeout_fut =
-			tokio::time::timeout(Duration::from_secs(TX_BROADCAST_TIMEOUT_SECS), spawn_fut);
-
-		match timeout_fut.await {
-			Ok(res) => match res {
-				Ok(_) => {
-					log_trace!(self.logger, "Successfully broadcast transaction {}", txid);
-				},
-				Err(e) => {
-					log_error!(self.logger, "Failed to broadcast transaction {}: {}", txid, e);
-					log_trace!(
-						self.logger,
-						"Failed broadcast transaction bytes: {}",
-						log_bytes!(tx_bytes)
-					);
-				},
+		// Do not drop this task on the timeout. The blocking thread keeps the
+		// submission hold until transaction_broadcast returns, so a release
+		// cannot unlock the inputs while it is still running, even if this
+		// future is cancelled.
+		let spawn_fut = self.runtime.spawn_blocking(move || {
+			let _hold = hold;
+			electrum_client.transaction_broadcast(&tx)
+		});
+		match spawn_fut.await {
+			Ok(Ok(_)) => {
+				log_trace!(self.logger, "Successfully broadcast transaction {}", txid);
 			},
-			Err(e) => {
-				log_error!(
-					self.logger,
-					"Failed to broadcast transaction due to timeout {}: {}",
-					txid,
-					e
-				);
+			Ok(Err(e)) => {
+				log_error!(self.logger, "Failed to broadcast transaction {}: {}", txid, e);
 				log_trace!(
 					self.logger,
 					"Failed broadcast transaction bytes: {}",
 					log_bytes!(tx_bytes)
 				);
 			},
+			Err(e) => {
+				log_error!(self.logger, "Failed to broadcast transaction {}: {}", txid, e);
+			},
+		}
+		if started.elapsed() >= Duration::from_secs(TX_BROADCAST_TIMEOUT_SECS) {
+			log_error!(
+				self.logger,
+				"Broadcast of {} outlived the {}s bound and was not cancelled",
+				txid,
+				TX_BROADCAST_TIMEOUT_SECS
+			);
 		}
 	}
 

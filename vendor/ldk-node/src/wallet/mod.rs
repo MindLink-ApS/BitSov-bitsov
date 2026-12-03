@@ -57,6 +57,28 @@ use crate::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
 use crate::types::{Broadcaster, PaymentStore};
 use crate::Error;
 
+/// Why a reservation could not be abandoned.
+enum AbandonFailure {
+	/// A broadcast of the transaction is in flight or its outcome is unknown.
+	Refused,
+	/// The eviction was not persisted. The reservation is untouched.
+	NotEvicted,
+	/// The eviction was persisted, but removing the reservation failed.
+	Failed(Error),
+}
+
+/// Who abandons a reservation, which decides what happens to its retries
+/// when the abandonment does not complete.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Abandoner {
+	/// An owner, expiry or funding release. A kept reservation keeps
+	/// broadcasting only if it was broadcast-ready.
+	Release,
+	/// The rollback of a reservation whose durable writes failed. That
+	/// attempt never reached the broadcaster, so its retries never resume.
+	Rollback,
+}
+
 pub(crate) enum OnchainSendAmount {
 	ExactRetainingReserve { amount_sats: u64, cur_anchor_reserve_sats: u64 },
 	AllRetainingReserve { cur_anchor_reserve_sats: u64 },
@@ -93,6 +115,7 @@ impl Wallet {
 		logger: Arc<Logger>,
 	) -> Result<Self, Error> {
 		let local_spends = local_spends::LocalSpends::load(Arc::clone(&wallet_persister.kv_store))?;
+		let deadlines = local_spends.broadcast_deadlines();
 		if local_spends.unreadable_rows > 0 {
 			log_warn!(
 				logger,
@@ -102,7 +125,7 @@ impl Wallet {
 		}
 		let inner = Mutex::new(wallet);
 		let persister = Mutex::new(wallet_persister);
-		Ok(Self {
+		let wallet = Self {
 			inner,
 			persister,
 			broadcaster,
@@ -112,7 +135,17 @@ impl Wallet {
 			logger,
 			local_spends: Mutex::new(local_spends),
 			operation_lock: Arc::new(tokio::sync::Mutex::new(())),
-		})
+		};
+		for (txid, quiet_at) in deadlines {
+			wallet.broadcaster.arm_local_spend(txid, quiet_at);
+		}
+		Ok(wallet)
+	}
+
+	pub(super) fn arm_spend(&self, txid: Txid) {
+		if let Some(quiet_at) = self.local_spends.lock().unwrap().quiet_deadline(txid) {
+			self.broadcaster.arm_local_spend(txid, quiet_at);
+		}
 	}
 
 	pub(crate) fn get_full_scan_request(&self) -> FullScanRequest<KeychainKind> {
@@ -147,9 +180,11 @@ impl Wallet {
 		let update = update.into();
 		for (txid, _) in &update.tx_update.seen_ats {
 			self.local_spends.lock().unwrap().verified(*txid)?;
+			self.arm_spend(*txid);
 		}
 		for (_, txid) in &update.tx_update.anchors {
 			self.local_spends.lock().unwrap().verified(*txid)?;
+			self.arm_spend(*txid);
 		}
 		match locked_wallet.apply_update(update) {
 			Ok(()) => {
@@ -181,7 +216,9 @@ impl Wallet {
 	) -> Result<(), Error> {
 		let mut locked_wallet = self.inner.lock().unwrap();
 		for (tx, _) in &unconfirmed_txs {
-			self.local_spends.lock().unwrap().verified(tx.compute_txid())?;
+			let txid = tx.compute_txid();
+			self.local_spends.lock().unwrap().verified(txid)?;
+			self.arm_spend(txid);
 		}
 		locked_wallet.apply_unconfirmed_txs(unconfirmed_txs);
 		locked_wallet.apply_evicted_txs(evicted_txids);
@@ -379,7 +416,7 @@ impl Wallet {
 			log_error!(self.logger, "Failed to extract transaction: {}", e);
 			e
 		})?;
-		self.record_outgoing_transaction(&mut locked_wallet, &tx, false)?;
+		self.record_outgoing_transaction(&mut locked_wallet, &tx, local_spends::SpendKind::Funding)?;
 		Ok(tx)
 	}
 
@@ -388,36 +425,132 @@ impl Wallet {
 	/// the transaction under the same wallet lock also protects the asynchronous LDK
 	/// funding handshake, cancelled API requests, and restarts before chain sync.
 	/// This is local spend knowledge, NOT evidence of chain-source acceptance.
+	/// An on-chain send is marked broadcast-ready only after the reservation and
+	/// the BDK changeset have both been persisted. A row that never reaches that
+	/// mark is not offered again.
 	fn record_outgoing_transaction(
 		&self,
 		wallet: &mut PersistedWallet<KVStoreWalletPersister>,
 		tx: &Transaction,
-		bump: bool,
+		kind: local_spends::SpendKind,
 	) -> Result<(), Error> {
 		let now = std::time::SystemTime::now()
 			.duration_since(std::time::UNIX_EPOCH)
 			.map_err(|_| Error::WalletOperationFailed)?
 			.as_secs();
+		let txid = tx.compute_txid();
+		// Set once BDK has persisted the new sighting.
+		let mut seen_durable = false;
 		let result = (|| {
-			self.local_spends.lock().unwrap().record(tx, bump)?;
-			wallet.apply_unconfirmed_txs([(tx.clone(), now)]);
+			let fresh = {
+				let mut local = self.local_spends.lock().unwrap();
+				let fresh = local.quiet_deadline(txid).is_none();
+				local.record(tx, kind)?;
+				fresh
+			};
+			// A release evicts the transaction one second ahead of its clock.
+			// BDK keeps a transaction evicted unless it was seen strictly after
+			// the eviction, so a new reservation of the same txid must be seen
+			// later than that; otherwise BDK would keep its inputs free and the
+			// write below could be skipped as unchanged.
+			let seen_at = match wallet.tx_graph().get_last_evicted(txid) {
+				Some(evicted_at) => now.max(evicted_at.saturating_add(1)),
+				None => now,
+			};
+			wallet.apply_unconfirmed_txs([(tx.clone(), seen_at)]);
 			wallet.persist(&mut self.persister.lock().unwrap()).map_err(|e| {
 				log_error!(self.logger, "Failed to persist outgoing transaction: {}", e);
 				Error::PersistenceFailed
 			})?;
-			Ok(())
-		})();
-		if let Err(error) = result {
-			// No transaction has escaped to LDK/the broadcaster. Roll back even
-			// if BDK persistence is still broken; never leave the KV owner pinned.
-			if let Err(cleanup) = self.abandon_funding_inner(wallet, tx) {
-				log_error!(self.logger, "Pre-broadcast cleanup persistence failed: {}", cleanup);
-				// This tx has never escaped to LDK/the broadcaster. Unlike an
-				// ordinary owner/expiry release, remove its KV owner even if
-				// the BDK rollback could not be persisted yet.
-				self.local_spends.lock().unwrap().abandon(tx.compute_txid())?;
+			seen_durable = true;
+			// Both durable writes have succeeded. Persist the ready bit before
+			// the caller is allowed to broadcast. A failed ready write clears
+			// the in-memory bit before this returns.
+			if kind == local_spends::SpendKind::Onchain {
+				self.local_spends.lock().unwrap().mark_broadcast_ready(tx.compute_txid())?;
 			}
-			return Err(error);
+			Ok(fresh)
+		})();
+		let fresh = match result {
+			Ok(fresh) => fresh,
+			Err(error) => {
+				self.roll_back_unbroadcast(wallet, tx, seen_durable)?;
+				return Err(error);
+			},
+		};
+		// Every durable write succeeded. Only now may a new reservation of a
+		// txid that an earlier reservation released (for example an identical
+		// re-drain) reopen its permit; until here a queued retry stays stopped.
+		if fresh {
+			if let Some(quiet_at) = self.local_spends.lock().unwrap().quiet_deadline(txid) {
+				self.broadcaster.renew_local_spend(txid, quiet_at);
+			}
+		}
+		// Funding, fee bumps, and on-chain sends all get a permit before anyone
+		// can broadcast them. Release cancels that permit.
+		self.arm_spend(txid);
+		Ok(())
+	}
+
+	/// A reservation whose durable writes failed. Its permit was not reopened,
+	/// so this attempt has not reached the broadcaster. The rollback keeps
+	/// the permit cancelled from start to end: a retry queued for an earlier,
+	/// released reservation of the same txid must never start in between.
+	///
+	/// `seen_durable` means BDK has persisted the new sighting, so a restart
+	/// would load the transaction as spending its inputs until the eviction
+	/// is persisted too.
+	fn roll_back_unbroadcast(
+		&self,
+		wallet: &mut PersistedWallet<KVStoreWalletPersister>,
+		tx: &Transaction,
+		seen_durable: bool,
+	) -> Result<(), Error> {
+		match self.abandon_funding_checked(wallet, tx, Abandoner::Rollback) {
+			Ok(()) => {},
+			Err(AbandonFailure::Refused) => {
+				// A broadcast of this txid (from an earlier, released
+				// reservation) is still in flight or its outcome is unknown.
+				// Keep the reservation and keep retries stopped.
+				self.broadcaster.stop_local_spend(tx.compute_txid());
+				log_error!(
+					self.logger,
+					"Pre-broadcast cleanup of {} refused while a broadcast of it is unresolved; the reservation stays",
+					tx.compute_txid()
+				);
+			},
+			Err(AbandonFailure::NotEvicted) if seen_durable => {
+				// BDK on disk still counts the transaction as spending its
+				// inputs. Removing the reservation now would let a restart
+				// load a spend that no reservation owns. Keep it: it was
+				// never marked broadcast-ready, so it is not offered again,
+				// its inputs stay held, and an owner release or the absence
+				// window frees it with a persisted eviction.
+				log_error!(
+					self.logger,
+					"Pre-broadcast cleanup of {} could not persist its eviction; the reservation stays and is not broadcast",
+					tx.compute_txid()
+				);
+			},
+			Err(AbandonFailure::NotEvicted) => {
+				log_error!(
+					self.logger,
+					"Pre-broadcast cleanup of {} could not persist its eviction",
+					tx.compute_txid()
+				);
+				// The new sighting never reached BDK on disk, so a restart
+				// already sees the inputs free. This attempt never reached
+				// LDK/the broadcaster. Unlike an ordinary owner/expiry
+				// release, remove its KV owner even though the eviction
+				// could not be persisted yet.
+				self.local_spends.lock().unwrap().abandon(tx.compute_txid())?;
+			},
+			Err(AbandonFailure::Failed(cleanup)) => {
+				log_error!(self.logger, "Pre-broadcast cleanup persistence failed: {}", cleanup);
+				// The eviction is persisted; the reservation removal failed
+				// and is tried once more.
+				self.local_spends.lock().unwrap().abandon(tx.compute_txid())?;
+			},
 		}
 		Ok(())
 	}
@@ -426,26 +559,43 @@ impl Wallet {
 		&self,
 		wallet: &PersistedWallet<KVStoreWalletPersister>,
 	) -> Result<(), Error> {
-		let mut local = self.local_spends.lock().unwrap();
-		let height = wallet.latest_checkpoint().height();
-		for tx in wallet.transactions() {
-			if let bdk_chain::ChainPosition::Confirmed { anchor, .. } = tx.chain_position {
-				// Confirmation makes change usable, but a shallow reorg can return
-				// this signed spend (or its replacement) to the mempool. Keep its
-				// durable input ownership until the same finality as payments.
-				if height.saturating_sub(anchor.block_id.height) >= ANTI_REORG_DELAY - 1 {
-					local.finalized(&tx.tx_node.tx)?;
-				} else {
-					local.verified(tx.tx_node.txid)?;
+		let mut verified = Vec::new();
+		let mut finalized = Vec::new();
+		let result = (|| -> Result<(), Error> {
+			let mut local = self.local_spends.lock().unwrap();
+			let height = wallet.latest_checkpoint().height();
+			for tx in wallet.transactions() {
+				if let bdk_chain::ChainPosition::Confirmed { anchor, .. } = tx.chain_position {
+					// Confirmation makes change usable, but a shallow reorg can return
+					// this signed spend (or its replacement) to the mempool. Keep its
+					// durable input ownership until the same finality as payments.
+					if height.saturating_sub(anchor.block_id.height) >= ANTI_REORG_DELAY - 1 {
+						local.finalized(&tx.tx_node.tx, &mut finalized)?;
+					} else {
+						local.verified(tx.tx_node.txid)?;
+						verified.push(tx.tx_node.txid);
+					}
 				}
 			}
+			Ok(())
+		})();
+		// Rows removed before a failure are gone for good; a later pass cannot
+		// find them again. Drop their permits even when this pass failed.
+		for txid in finalized {
+			self.broadcaster.forget_local_spend(txid);
+		}
+		result?;
+		for txid in verified {
+			self.arm_spend(txid);
 		}
 		Ok(())
 	}
 
 	pub(crate) fn transaction_verified(&self, txid: Txid) -> Result<(), Error> {
 		let _wallet = self.inner.lock().unwrap();
-		self.local_spends.lock().unwrap().verified(txid)
+		self.local_spends.lock().unwrap().verified(txid)?;
+		self.arm_spend(txid);
+		Ok(())
 	}
 
 	pub(crate) fn discard_funding(
@@ -505,11 +655,60 @@ impl Wallet {
 			if Self::has_confirmed_input_spend(&wallet, &tx) {
 				return Ok(false);
 			}
+			let txid = tx.compute_txid();
 			self.abandon_funding_inner(&mut wallet, &tx)?;
 			log_warn!(self.logger, "Released local spend {} after bounded chain-source absence; transaction may still propagate", txid);
 			return Ok(true);
 		}
 		Ok(false)
+	}
+
+	/// Offer a stored plain on-chain send to the broadcaster again. Called only
+	/// after a definitive absence lookup. Channel funding, fee bumps, and
+	/// untagged rows are not offered. A row is not offered until its
+	/// reservation and the BDK changeset have both been persisted; a failed
+	/// pre-broadcast row stays in memory and is not offered. A send inside the
+	/// final quiet hour before the 24-hour release is not offered either: it
+	/// could still propagate after the inputs unlock. A confirmed spend of
+	/// those inputs is not offered. The broadcaster's own backoff applies, so
+	/// a periodic reconcile does not submit the same transaction on every pass.
+	/// A retry already waiting, including on HTTP 429, is cancelled before the
+	/// reservation is released.
+	///
+	/// The wallet lock and the reservation lock are the locks abandonment
+	/// takes, in that order. Both are held through the enqueue so an owner
+	/// release cannot drop the reservation and spend the inputs in between.
+	pub(crate) fn rebroadcast_local_spend(&self, txid: Txid, at: u64) -> Result<bool, Error> {
+		let offered = {
+			let wallet = self.inner.lock().unwrap();
+			let local = self.local_spends.lock().unwrap();
+			if !local.should_rebroadcast(txid, at) {
+				return Ok(false);
+			}
+			// Membership is read again under the same locks. Abandonment needs
+			// both of them, so the transaction cannot leave `local_spends`
+			// before the enqueue returns.
+			let Some(tx) = local.transaction(txid) else {
+				return Ok(false);
+			};
+			if Self::has_confirmed_input_spend(&wallet, &tx) {
+				return Ok(false);
+			}
+			// Refresh the quiet deadline under the reservation lock, then enqueue.
+			if let Some(quiet_at) = local.quiet_deadline(txid) {
+				self.broadcaster.arm_local_spend(txid, quiet_at);
+			}
+			self.broadcaster.broadcast_transactions(&[&tx]);
+			true
+		};
+		if offered {
+			log_info!(
+				self.logger,
+				"Rebroadcast local spend {}; chain source reported it absent and its inputs stay reserved",
+				txid
+			);
+		}
+		Ok(offered)
 	}
 
 	/// Owner-directed abandonment. The caller must hold the operation gate and
@@ -543,15 +742,73 @@ impl Wallet {
 		wallet: &mut PersistedWallet<KVStoreWalletPersister>,
 		tx: &Transaction,
 	) -> Result<(), Error> {
-		let now = local_spends::now().saturating_add(1);
+		self.abandon_funding_checked(wallet, tx, Abandoner::Release).map_err(|failure| match failure {
+			AbandonFailure::Refused => Error::WalletOperationFailed,
+			AbandonFailure::NotEvicted => Error::PersistenceFailed,
+			AbandonFailure::Failed(error) => error,
+		})
+	}
+
+	/// Like `abandon_funding_inner`, but keeps a refused release apart from
+	/// a failed write. A rollback, or a release of a reservation that was
+	/// never broadcast-ready, never lets retries resume.
+	fn abandon_funding_checked(
+		&self,
+		wallet: &mut PersistedWallet<KVStoreWalletPersister>,
+		tx: &Transaction,
+		by: Abandoner,
+	) -> Result<(), AbandonFailure> {
+		let txid = tx.compute_txid();
+		// A reservation that was never broadcast-ready (kept by a failed
+		// rollback) must never be submitted, so releasing it keeps its
+		// retries stopped on every outcome, like a rollback. A retry still
+		// queued from an earlier, released reservation of the same txid
+		// would otherwise run while this one is not broadcast-ready.
+		let keep_stopped = by == Abandoner::Rollback
+			|| self.local_spends.lock().unwrap().never_broadcast_ready(txid);
+		// Stop new retries, then wait for a POST that already started. If that
+		// attempt's outcome is ambiguous, keep the reservation.
+		let stopped = if keep_stopped {
+			self.broadcaster.stop_for_rollback(txid)
+		} else {
+			self.broadcaster.stop_for_release(txid)
+		};
+		match stopped {
+			Ok(()) => {},
+			Err(crate::tx_broadcaster::ReleaseRefused::InFlight) => {
+				log_error!(
+					self.logger,
+					"Refusing to release {} while a broadcast attempt is still in flight; the reservation stays",
+					txid
+				);
+				return Err(AbandonFailure::Refused);
+			},
+			Err(crate::tx_broadcaster::ReleaseRefused::Ambiguous) => {
+				log_error!(
+					self.logger,
+					"Refusing to release {}: a broadcast attempt overlapped the release; retries stay stopped and a later release can proceed",
+					txid
+				);
+				return Err(AbandonFailure::Refused);
+			},
+		}
+		// BDK keeps a transaction evicted only while the eviction is not older
+		// than its last-seen time. A reservation renewed after an earlier
+		// release can be seen ahead of the clock, so evict after that too.
+		let last_seen = wallet.tx_graph().get_tx_node(txid).and_then(|node| node.last_seen);
+		let evicted_at = local_spends::now().max(last_seen.unwrap_or(0)).saturating_add(1);
 		wallet.cancel_tx(tx);
-		wallet.apply_evicted_txs([(tx.compute_txid(), now)]);
-		wallet
-			.persist(&mut self.persister.lock().unwrap())
-			.map_err(|_| Error::PersistenceFailed)?;
-		// Retain durable retry ownership if eviction cannot be persisted. A
-		// restart must still be able to reconcile an already-broadcast spend.
-		self.local_spends.lock().unwrap().abandon(tx.compute_txid())
+		wallet.apply_evicted_txs([(txid, evicted_at)]);
+		if wallet.persist(&mut self.persister.lock().unwrap()).is_err() {
+			// Eviction did not stick. Keep the reservation. A release of a
+			// broadcast-ready reservation lets its retries resume; a rollback
+			// or a reservation that was never broadcast-ready does not.
+			if !keep_stopped {
+				self.broadcaster.resume_local_spend(txid);
+			}
+			return Err(AbandonFailure::NotEvicted);
+		}
+		self.local_spends.lock().unwrap().abandon(txid).map_err(AbandonFailure::Failed)
 	}
 
 	pub(crate) fn get_new_address(&self) -> Result<bitcoin::Address, Error> {
@@ -811,13 +1068,17 @@ impl Wallet {
 				log_error!(self.logger, "Failed to extract transaction: {}", e);
 				e
 			})?;
-			self.record_outgoing_transaction(&mut locked_wallet, &tx, false)?;
+			self.record_outgoing_transaction(
+				&mut locked_wallet,
+				&tx,
+				local_spends::SpendKind::Onchain,
+			)?;
 			tx
 		};
 
-		self.broadcaster.broadcast_transactions(&[&tx]);
-
 		let txid = tx.compute_txid();
+		self.arm_spend(txid);
+		self.broadcaster.broadcast_transactions(&[&tx]);
 
 		match send_amount {
 			OnchainSendAmount::ExactRetainingReserve { amount_sats, .. } => {
@@ -1092,7 +1353,8 @@ impl Wallet {
 			()
 		})?;
 
-		self.record_outgoing_transaction(&mut locked_wallet, &tx, true).map_err(|_| ())?;
+		self.record_outgoing_transaction(&mut locked_wallet, &tx, local_spends::SpendKind::Bump)
+			.map_err(|_| ())?;
 		Ok(tx)
 	}
 }

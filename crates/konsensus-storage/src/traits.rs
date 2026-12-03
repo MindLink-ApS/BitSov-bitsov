@@ -385,6 +385,25 @@ pub trait Storage: Send + Sync {
         Err(StorageError::Unsupported("outbox operations".into()))
     }
 
+    /// Sender-held operations (`held`), oldest deadline first. The held sweep
+    /// expires or delivers each one; no other row is listed.
+    async fn list_held_operations(&self) -> Result<Vec<crate::OutboxOperation>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Number of `held` operations, for one recipient or (None) for the node.
+    /// Storage without outbox support refuses, so held compose fails closed.
+    async fn count_held_operations(&self, _recipient: Option<&str>) -> Result<u64, StorageError> {
+        Err(StorageError::Unsupported("held outbox operations".into()))
+    }
+
+    /// Whether an earlier send to `recipient` was admitted there with a settled
+    /// payment: an `acked` operation whose message payment settled. This is the
+    /// prior settled, recipient-bound admission held delivery requires.
+    async fn has_settled_delivery_to(&self, _recipient: &str) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
     /// `prepared` rows that recorded a failure (`last_error`): compose attempts
     /// that stopped before paying. Recovery proves each unpaid and releases it.
     async fn list_failed_prepared_operations(&self) -> Result<Vec<crate::OutboxOperation>, StorageError> {

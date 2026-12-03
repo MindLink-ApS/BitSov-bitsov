@@ -101,6 +101,11 @@ pub(crate) const FEE_RATE_CACHE_UPDATE_TIMEOUT_SECS: u64 = 5;
 // The timeout after which we abort a transaction broadcast operation.
 pub(crate) const TX_BROADCAST_TIMEOUT_SECS: u64 = 5;
 
+// How long a local-spend release waits for a broadcast already in flight. It
+// outlasts the Esplora and Electrum client timeouts (10 s), so a slow but
+// normal call ends before the release gives up and refuses.
+pub(crate) const LOCAL_SPEND_RELEASE_WAIT_SECS: u64 = DEFAULT_ESPLORA_CLIENT_TIMEOUT_SECS + 2;
+
 // The timeout after which we abort a RGS sync operation.
 pub(crate) const RGS_SYNC_TIMEOUT_SECS: u64 = 5;
 

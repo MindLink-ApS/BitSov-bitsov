@@ -154,7 +154,7 @@ use lightning::routing::gossip::NodeAlias;
 use lightning::util::persist::KVStoreSync;
 use lightning_background_processor::process_events_async;
 use liquidity::{LSPS1Liquidity, LiquiditySource};
-use logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
+use logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use payment::asynchronous::om_mailbox::OnionMessageMailbox;
 use payment::asynchronous::static_invoice_store::StaticInvoiceStore;
 use payment::{
@@ -300,6 +300,16 @@ impl Node {
 	/// Reconcile a successful lookup against the configured chain source.
 	/// Hold onchain_operation_lock across lookup and reconciliation. A lookup
 	/// error must never be represented as `visible = false`.
+	///
+	/// Absence keeps the inputs reserved for 24 hours. A plain on-chain send
+	/// is offered again only while more than an hour remains before that
+	/// release. A channel funding transaction is not offered from this path:
+	/// LDK broadcasts it after `funding_signed`. A failure to offer one
+	/// transaction is logged and does not fail reconciliation of this or any
+	/// other reservation.
+	///
+	/// A release may wait for a broadcast already in flight, so call this from
+	/// a blocking context (for example `spawn_blocking`), not an async task.
 	pub fn reconcile_local_spend(
 		&self,
 		txid: bitcoin::Txid,
@@ -308,7 +318,19 @@ impl Node {
 		if visible {
 			self.wallet.transaction_verified(txid)
 		} else {
-			self.wallet.reconcile_absent_spend(txid, wallet::reservation_time()).map(|_| ())
+			let at = wallet::reservation_time();
+			let released = self.wallet.reconcile_absent_spend(txid, at)?;
+			if !released {
+				if let Err(error) = self.wallet.rebroadcast_local_spend(txid, at) {
+					log_warn!(
+						self.logger,
+						"Rebroadcast of absent local spend {} failed; other reservations are still reconciled: {}",
+						txid,
+						error
+					);
+				}
+			}
+			Ok(())
 		}
 	}
 
