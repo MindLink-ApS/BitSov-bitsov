@@ -623,19 +623,28 @@ impl BitcoindChainSource {
 		Ok(())
 	}
 
-	pub(crate) async fn process_broadcast_package(&self, package: Vec<Transaction>) {
+	pub(crate) async fn process_broadcast_package(
+		&self, package: Vec<Transaction>, submission: &dyn crate::tx_broadcaster::SpendSubmission,
+		stand_in: Option<Arc<dyn super::BroadcastStandIn>>,
+	) {
 		// While it's a bit unclear when we'd be able to lean on Bitcoin Core >v28
 		// features, we should eventually switch to use `submitpackage` via the
 		// `rust-bitcoind-json-rpc` crate rather than just broadcasting individual
-		// transactions.
+		// transactions. RPC and REST both broadcast through this RPC client.
 		for tx in &package {
-			let txid = tx.compute_txid();
-			let timeout_fut = tokio::time::timeout(
-				Duration::from_secs(TX_BROADCAST_TIMEOUT_SECS),
-				self.api_client.broadcast_transaction(tx),
-			);
-			match timeout_fut.await {
-				Ok(res) => match res {
+			let stand_in = stand_in.clone();
+			let owned = tx.clone();
+			// The RPC future is cancelled with this one, so it needs no hold.
+			super::submit_while_reserved(submission, &self.logger, tx, |_hold| async move {
+				if let Some(stand_in) = stand_in {
+					stand_in.submit(&owned).await;
+					return;
+				}
+				let txid = owned.compute_txid();
+				let started = Instant::now();
+				// Await the RPC. Dropping it on a timeout would release the
+				// permit while sendrawtransaction can still reach Core.
+				match self.api_client.broadcast_transaction(&owned).await {
 					Ok(id) => {
 						debug_assert_eq!(id, txid);
 						log_trace!(self.logger, "Successfully broadcast transaction {}", txid);
@@ -645,24 +654,20 @@ impl BitcoindChainSource {
 						log_trace!(
 							self.logger,
 							"Failed broadcast transaction bytes: {}",
-							log_bytes!(tx.encode())
+							log_bytes!(owned.encode())
 						);
 					},
-				},
-				Err(e) => {
+				}
+				if started.elapsed() >= Duration::from_secs(TX_BROADCAST_TIMEOUT_SECS) {
 					log_error!(
 						self.logger,
-						"Failed to broadcast transaction due to timeout {}: {}",
+						"Broadcast of {} outlived the {}s bound and was not cancelled",
 						txid,
-						e
+						TX_BROADCAST_TIMEOUT_SECS
 					);
-					log_trace!(
-						self.logger,
-						"Failed broadcast transaction bytes: {}",
-						log_bytes!(tx.encode())
-					);
-				},
-			}
+				}
+			})
+			.await;
 		}
 	}
 }

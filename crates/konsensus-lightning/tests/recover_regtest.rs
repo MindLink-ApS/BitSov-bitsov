@@ -1073,6 +1073,33 @@ async fn verify_lightning(
         ldk_node::payment::PaymentStatus::Succeeded
     );
     assert!(recovered.node().list_channels().iter().any(|c| c.is_usable));
+    // The payer sees Succeeded once the hub relays the preimage upstream. The
+    // received sats become spendable on this side only after the hub revokes
+    // the commitment that still holds the HTLC, so wait for outbound room.
+    let can_send = || {
+        recovered.node().list_channels().iter().any(|c| {
+            c.is_usable
+                && c.counterparty_node_id == h.node_id()
+                && c.next_outbound_htlc_limit_msat >= 1000
+        })
+    };
+    println!(
+        "outbound limit when the payer saw success: {:?} msat",
+        recovered
+            .node()
+            .list_channels()
+            .iter()
+            .map(|c| c.next_outbound_htlc_limit_msat)
+            .collect::<Vec<_>>()
+    );
+    for _ in 0..100 {
+        if can_send() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drain_events(h);
+    }
+    assert!(can_send(), "fresh LSPS2 channel has no outbound room for 1 sat");
     println!("fresh LSPS2 channel funded; sending 1-sat test");
     recovered
         .send_recovery_self_test(&h.node_id().to_string(), [42; 32])

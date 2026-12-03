@@ -2642,3 +2642,70 @@ async fn own_pricing_refuses_when_chain_aware_prices_lose_the_tip() {
     assert!(body.get("prices").is_none(), "{body}");
     assert_eq!(chain.reads(), 2, "the route's check, then the engine's");
 }
+
+async fn post_json(state: Arc<AppState>, method: &str, uri: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", auth_header(&state))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = build_router(state).oneshot(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let bytes = axum::body::to_bytes(resp.into_body(), 65_536).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// A live channel open must use the same chain-tip refusal as pricing when the
+/// wallet still reports money_ready. The open is not accepted.
+#[tokio::test]
+async fn channel_open_without_a_chain_tip_is_the_chain_refusal() {
+    for chain in [TipDownChain::down(), TipDownChain::zero()] {
+        let base = test_state();
+        let state = Arc::new(AppState { chain: Arc::new(chain), ..(*base).clone() });
+        for body in [
+            serde_json::json!({
+                "peer_pubkey": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+                "peer_addr": "127.0.0.1:9735",
+                "amount_sats": 200_000
+            }),
+            serde_json::json!({
+                "peer_pubkey": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+                "peer_addr": "127.0.0.1:9735",
+                "amount_sats": 200_000,
+                "push_sats": 100_000
+            }),
+        ] {
+            let (status, body) = post_json(Arc::clone(&state), "POST", "/api/v1/payments/open-channel", body).await;
+            assert_chain_not_ready(status, &body);
+            assert!(body.get("status").is_none(), "{body}");
+        }
+    }
+}
+
+/// An on-chain send must refuse before dispatch when the chain tip is unusable,
+/// including a request that would otherwise be recorded as outcome-uncertain.
+#[tokio::test]
+async fn send_onchain_without_a_chain_tip_is_the_chain_refusal() {
+    for chain in [TipDownChain::down(), TipDownChain::zero()] {
+        let base = test_state();
+        let state = Arc::new(AppState { chain: Arc::new(chain), ..(*base).clone() });
+        for body in [
+            serde_json::json!({
+                "address": "bcrt1qstubfundingaddress0000000000000000000000",
+                "amount_sats": 10_000
+            }),
+            serde_json::json!({
+                "request_id": "2abe1acf-5844-4824-ae48-575db0ec7561",
+                "address": "bcrt1qstubfundingaddress0000000000000000000000",
+                "amount_sats": 10_000,
+                "fee_rate_sat_per_vb": 5.0
+            }),
+        ] {
+            let (status, body) = post_json(Arc::clone(&state), "POST", "/api/v1/payments/send-onchain", body).await;
+            assert_chain_not_ready(status, &body);
+            assert_ne!(body["status"], "outcome_uncertain", "{body}");
+        }
+    }
+}

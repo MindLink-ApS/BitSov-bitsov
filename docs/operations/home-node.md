@@ -185,6 +185,11 @@ for restart semantics. `NoNewPrivileges`, `ProtectSystem=strict`,
 `ReadWritePaths=/var/lib/bitsov`, and `PrivateTmp` confine the service's writes;
 none supplies or stores the seed password.
 
+Stop the node only with `systemctl stop` (SIGTERM) or Ctrl-C (SIGINT), never
+`kill -9` or a power cut, and keep `TimeoutStopSec` at 30 seconds or more (the
+units use 45). Put a home box on a UPS. A hard kill right after a payment can
+force-close a channel; see [stop the node cleanly](clean-stop.md).
+
 ## Enroll your first owner device
 
 For an already initialized box with an encrypted seed, use **option A: console
