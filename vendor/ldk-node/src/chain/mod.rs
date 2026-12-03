@@ -116,23 +116,29 @@ type FundingVerifier = Arc<dyn Fn(Txid) -> std::pin::Pin<Box<dyn std::future::Fu
 
 /// Hold the local-spend permit from before the blocking broadcast until that
 /// call returns. A release during the call waits, then keeps the reservation.
-pub(super) async fn submit_while_reserved(
+/// If this future is dropped mid-call (the broadcast worker was stopped), the
+/// submission ends once the call itself has let go of the hold it was given.
+/// A call that runs on a detached blocking thread must keep the hold until
+/// that thread finishes, so a release keeps waiting (and refusing) until then.
+pub(super) async fn submit_while_reserved<F: Future<Output = ()>>(
 	submission: &dyn crate::tx_broadcaster::SpendSubmission,
 	logger: &Logger,
 	tx: &Transaction,
-	call: impl Future<Output = ()>,
+	call: impl FnOnce(crate::tx_broadcaster::SubmissionHold) -> F,
 ) {
 	let txid = tx.compute_txid();
-	if !submission.submission_allowed(txid) || !submission.begin_submission(txid) {
+	let guard =
+		if submission.submission_allowed(txid) { submission.begin_submission(txid) } else { None };
+	let Some(guard) = guard else {
 		log_info!(
 			logger,
 			"Stopped broadcast of {} because its reservation no longer allows it",
 			txid
 		);
 		return;
-	}
-	call.await;
-	if !submission.finish_submission(txid) {
+	};
+	call(guard.hold()).await;
+	if !guard.finish() {
 		log_info!(
 			logger,
 			"Broadcast of {} overlapped a release; the reservation stays",

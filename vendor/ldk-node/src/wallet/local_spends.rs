@@ -288,6 +288,15 @@ impl LocalSpends {
 		reserved_age(spend, at) < ABSENCE_WINDOW_SECS.saturating_sub(REBROADCAST_QUIET_SECS)
 	}
 
+	/// A plain on-chain send whose reservation is kept but was never marked
+	/// broadcast-ready, for example after a failed rollback. Nothing may
+	/// submit it: a release of it keeps its retries stopped.
+	pub(super) fn never_broadcast_ready(&self, txid: Txid) -> bool {
+		self.spends
+			.get(&txid)
+			.is_some_and(|spend| spend.kind == SpendKind::Onchain && !spend.broadcast_ready)
+	}
+
 	fn persist(&self, txid: Txid) -> Result<(), Error> {
 		let spend = &self.spends[&txid];
 		let mut bytes = vec![
@@ -361,10 +370,15 @@ impl LocalSpends {
 		Ok(())
 	}
 
-	pub(super) fn finalized(&mut self, tx: &Transaction) -> Result<(), Error> {
+	/// Pushes each txid whose reservation this removed onto `removed`, also
+	/// those removed before an error.
+	pub(super) fn finalized(
+		&mut self, tx: &Transaction, removed: &mut Vec<Txid>,
+	) -> Result<(), Error> {
 		let txid = tx.compute_txid();
 		if self.spends.contains_key(&txid) {
 			self.abandon(txid)?;
+			removed.push(txid);
 		}
 		// A replacement past ANTI_REORG_DELAY spends the shared claim/input.
 		// Its abandoned variants must not strand their additional fee inputs.
@@ -383,6 +397,7 @@ impl LocalSpends {
 			.collect();
 		for id in superseded {
 			self.abandon(id)?;
+			removed.push(id);
 		}
 		Ok(())
 	}

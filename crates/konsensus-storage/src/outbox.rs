@@ -23,6 +23,8 @@ pub struct OutboxOperation {
     pub accounting_pending: bool,
     /// Terminal recovery payload has been compacted to a permanent replay tombstone.
     pub recovery_compacted: bool,
+    /// Deadline of a `held` operation (unix ms); `None` for every other send.
+    pub held_until: Option<i64>,
 }
 impl OutboxOperation {
     pub fn prepared(
@@ -52,6 +54,7 @@ impl OutboxOperation {
             recovery: Vec::new(),
             accounting_pending: true,
             recovery_compacted: false,
+            held_until: None,
         }
     }
 }
@@ -81,6 +84,11 @@ macro_rules! outbox_from_row {
                     recovery: row.try_get("recovery")?,
                     accounting_pending: row.try_get("accounting_pending")?,
                     recovery_compacted: row.try_get("recovery_compacted")?,
+                    // Rows read from a schema before migration 043 have no deadline.
+                    held_until: match row.try_get("held_until") {
+                        Err(sqlx::Error::ColumnNotFound(_)) => None,
+                        other => other?,
+                    },
                 })
             }
         }

@@ -71,38 +71,106 @@ impl ChainVisibility {
 pub(crate) async fn reconcile_local_spends(
     node: &Arc<ldk_node::Node>,
     chain: &ChainVisibility,
-    resume_after: &mut Option<ldk_node::bitcoin::Txid>,
+    cursor: &mut ReconcileCursor,
 ) {
-    reconcile_local_spends_with(node, |id| chain.tx_visible(id), resume_after).await;
+    reconcile_local_spends_with(node, |id| chain.tx_visible(id), cursor).await;
+}
+
+/// Where the next reconciliation pass starts.
+#[derive(Debug, Default)]
+pub(crate) struct ReconcileCursor {
+    /// The last reservation a pass reached; the next pass starts after it.
+    after: Option<ldk_node::bitcoin::Txid>,
+    /// A row whose release failed, or had not returned when the pass budget
+    /// ended. The next pass tries it first, once. If it fails again it waits
+    /// for its turn, so a row that keeps failing cannot starve the others.
+    retry: Option<ldk_node::bitcoin::Txid>,
 }
 
 async fn reconcile_local_spends_with<F, Fut>(
     node: &Arc<ldk_node::Node>,
-    mut visible: F,
-    resume_after: &mut Option<ldk_node::bitcoin::Txid>,
+    visible: F,
+    cursor: &mut ReconcileCursor,
 ) where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Result<bool, String>>,
+{
+    let release_node = Arc::clone(node);
+    let release = move |txid, visible| {
+        release_node
+            .reconcile_local_spend(txid, visible)
+            .map_err(|error| error.to_string())
+    };
+    reconcile_rows_with(node, visible, release, cursor).await;
+}
+
+/// `release` reconciles one row after its lookup. It runs on a blocking
+/// thread with the gate held.
+async fn reconcile_rows_with<F, Fut, R>(
+    node: &Arc<ldk_node::Node>,
+    mut visible: F,
+    release: R,
+    cursor: &mut ReconcileCursor,
+) where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<bool, String>>,
+    R: Fn(ldk_node::bitcoin::Txid, bool) -> Result<(), String> + Clone + Send + 'static,
 {
     // One total budget, including gate acquisition, bounds startup/recovery.
     // Yield the gate between rows so an owner release or urgent bump can run.
     let mut reservations = node.local_spend_reservations();
     reservations.sort_by_key(|r| r.txid);
-    if let Some(last) = resume_after {
-        let next = reservations.partition_point(|r| r.txid <= *last);
+    if let Some(last) = cursor.after {
+        let next = reservations.partition_point(|r| r.txid <= last);
         reservations.rotate_left(next);
+    }
+    let retry = cursor.retry.take();
+    if let Some(i) = retry.and_then(|retry| reservations.iter().position(|r| r.txid == retry)) {
+        let row = reservations.remove(i);
+        reservations.insert(0, row);
     }
     let pass = async {
         for reservation in reservations {
-            let _guard = node.onchain_operation_lock().lock_owned().await;
+            let guard = node.onchain_operation_lock().lock_owned().await;
             let txid = reservation.txid;
+            let retried = retry == Some(txid);
             // Advance before querying: one hung source lookup cannot starve
             // every later reservation across all subsequent bounded passes.
-            *resume_after = Some(txid);
+            // A retried row is out of turn and does not move the cursor.
+            if !retried {
+                cursor.after = Some(txid);
+            }
             match visible(txid.to_string()).await {
                 Ok(visible) => {
-                    if let Err(error) = node.reconcile_local_spend(txid, visible) {
-                        tracing::warn!(%txid, %error, "local spend reconciliation persistence failed");
+                    // Until the release returns, count it as failed: if the
+                    // budget ends first, the next pass starts with this row.
+                    let earlier = if retried {
+                        cursor.retry
+                    } else {
+                        cursor.retry.replace(txid)
+                    };
+                    // A release can wait for a broadcast in flight. Run it off
+                    // the async workers, like the owner release. The gate moves
+                    // with it, so it stays held until the call returns even if
+                    // the pass budget ends first.
+                    let release = release.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
+                        release(txid, visible)
+                    })
+                    .await;
+                    match outcome {
+                        Ok(Ok(())) => cursor.retry = earlier,
+                        Ok(Err(error)) => tracing::warn!(
+                            %txid,
+                            %error,
+                            "local spend reconciliation persistence failed"
+                        ),
+                        Err(error) => tracing::warn!(
+                            %txid,
+                            %error,
+                            "local spend reconciliation task failed; reservation retained"
+                        ),
                     }
                 }
                 Err(_) => {
@@ -472,7 +540,7 @@ mod tests {
     async fn reconciliation_without_chain_source_keeps_reservations() {
         let (_dir, node) = restarted_reservations();
         let chain = ChainVisibility { node: node.clone(), bitcoind: None, electrum: None };
-        let mut cursor = None;
+        let mut cursor = ReconcileCursor::default();
         reconcile_local_spends(&node, &chain, &mut cursor).await;
         assert_eq!(node.local_spend_reservations().len(), 3);
         assert!(node.local_spend_reservations().iter().all(|row| row.last_seen_at.is_none()));
@@ -484,7 +552,7 @@ mod tests {
         let provider = crate::ldk::LdkProvider::from_node(node.clone());
         use konsensus_core::traits::lightning::LightningProvider;
         assert_eq!(provider.local_spend_diagnostics().unreadable_rows, 1);
-        let mut cursor = None;
+        let mut cursor = ReconcileCursor::default();
         reconcile_local_spends_with(
             &node,
             |_| std::future::ready(Err("lookup failed".into())),
@@ -499,7 +567,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn reconciliation_has_total_budget_releases_gate_and_resumes_after_hung_row() {
         let (_dir, node) = restarted_reservations();
-        let mut cursor = None;
+        let mut cursor = ReconcileCursor::default();
         let started = tokio::time::Instant::now();
         reconcile_local_spends_with(
             &node,
@@ -510,7 +578,7 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_secs(10));
         assert!(node.onchain_operation_lock().try_lock().is_ok());
         assert_eq!(node.local_spend_reservations().len(), 3);
-        let hung = cursor.unwrap();
+        let hung = cursor.after.unwrap();
         let mut first_lookup = None;
         reconcile_local_spends_with(
             &node,
@@ -523,5 +591,52 @@ mod tests {
         .await;
         assert_ne!(first_lookup.unwrap(), hung.to_string());
         assert!(node.local_spend_reservations().is_empty());
+    }
+
+    /// A row whose release fails is tried first in the next pass, not only
+    /// after the cursor has gone round every other reservation.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_release_is_retried_first_in_the_next_pass() {
+        let (_dir, node) = restarted_reservations();
+        let mut rows: Vec<_> = node.local_spend_reservations().iter().map(|r| r.txid).collect();
+        rows.sort();
+        let (failing, hung) = (rows[0], rows[1]);
+        let mut cursor = ReconcileCursor::default();
+        // The first row's release fails; the pass budget then ends on a hung
+        // lookup of the second.
+        reconcile_rows_with(
+            &node,
+            |id| {
+                let hang = id == hung.to_string();
+                async move {
+                    if hang {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(false)
+                }
+            },
+            move |txid, _| {
+                if txid == failing {
+                    Err("release refused".into())
+                } else {
+                    Ok(())
+                }
+            },
+            &mut cursor,
+        )
+        .await;
+        let mut lookups = Vec::new();
+        reconcile_rows_with(
+            &node,
+            |id| {
+                lookups.push(id);
+                std::future::ready(Ok(false))
+            },
+            |_, _| Ok(()),
+            &mut cursor,
+        )
+        .await;
+        assert_eq!(lookups.first(), Some(&failing.to_string()), "the failed row comes first");
+        assert_eq!(lookups.len(), 3, "every row is still reconciled once");
     }
 }

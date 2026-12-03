@@ -397,7 +397,9 @@ pub async fn serve(
             }
         }
     });
-    // Recovery only polls recorded payments and queues their encrypted envelopes.
+    // Recovery polls recorded payments and queues their encrypted envelopes. It
+    // also delivers held messages whose recipient is reachable again; that is the
+    // only recovery path that pays, once, within the sender's caps.
     let operation_state = state.clone();
     let mut operation_shutdown = shutdown_rx.clone();
     tokio::spawn(async move {

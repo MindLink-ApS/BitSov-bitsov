@@ -573,6 +573,19 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         Ok(self.decrypt_list(rows, |row| self.decrypt_outbox_operation(row), |row| row.operation_id.to_string()))
     }
 
+    async fn list_held_operations(&self) -> Result<Vec<crate::OutboxOperation>, StorageError> {
+        let rows = self.inner.list_held_operations().await?;
+        Ok(self.decrypt_list(rows, |row| self.decrypt_outbox_operation(row), |row| row.operation_id.to_string()).items)
+    }
+
+    async fn count_held_operations(&self, recipient: Option<&str>) -> Result<u64, StorageError> {
+        self.inner.count_held_operations(recipient).await
+    }
+
+    async fn has_settled_delivery_to(&self, recipient: &str) -> Result<bool, StorageError> {
+        self.inner.has_settled_delivery_to(recipient).await
+    }
+
     async fn list_failed_prepared_operations(&self) -> Result<Vec<crate::OutboxOperation>, StorageError> {
         Ok(self.list_failed_prepared_operations_with_diagnostics().await?.items)
     }
