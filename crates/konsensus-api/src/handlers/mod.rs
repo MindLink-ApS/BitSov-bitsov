@@ -28,6 +28,7 @@ pub mod payments;
 pub mod peers;
 pub mod pricing;
 pub mod rooms;
+pub(crate) mod self_grant_routes;
 pub mod routing;
 pub mod sessions;
 pub mod sponsor;

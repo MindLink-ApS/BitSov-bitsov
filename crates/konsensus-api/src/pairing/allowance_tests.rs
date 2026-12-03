@@ -851,6 +851,7 @@ fn an_owner_window_keeps_its_per_payment_meaning() {
         let epoch = inner.file.clients[0].epoch;
         let now = now();
         inner.file.grants.push(SpendGrant {
+            self_approval: None,
             owner_approval: None,
             op_id: "owner".into(),
             client_id: f.client.clone(),
@@ -1223,6 +1224,7 @@ fn push_owner_grant(f: &Fixture, terms: GrantTerms, expires_in: i64) -> SpendGra
     let epoch = inner.file.clients.iter().find(|c| c.client_id == f.client).unwrap().epoch;
     let now = now();
     let grant = SpendGrant {
+        self_approval: None,
         owner_approval: None,
         op_id: "owner-window".into(),
         client_id: f.client.clone(),

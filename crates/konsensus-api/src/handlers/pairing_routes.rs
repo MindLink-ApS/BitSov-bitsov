@@ -756,6 +756,7 @@ pub fn routes(pairing_enabled: bool) -> Router<Arc<AppState>> {
         )
         .merge(super::device_routes::routes())
         .merge(super::owner_approval_routes::request_routes())
+        .merge(super::self_grant_routes::routes())
 }
 
 /// Pairing routes needed by a client that has already authenticated its Noise

@@ -5,6 +5,26 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- Owner-present self grant (`owner_present_spend_grant_v1`): on a box run by
+  its own app on the same computer (`--local-owner-device`, device approvals
+  on) with exactly one enrolled owner device key, that key may approve the
+  pairing's own daily spend budget, so the first paid message needs no console
+  and no code. New local-only routes `GET /api/v1/pair/self-grant`
+  (eligibility, room left, recent self grants), `POST
+  /api/v1/pair/self-grant-request`, `GET /api/v1/pair/self-grant/{op_id}` and
+  `POST /api/v1/pair/self-grant/{op_id}/approve`. The device signs the node's
+  own message (`bitsov-owner-present-grant-v1`, its own domain); the token can
+  only ask. The node re-checks everything when the signature arrives: single
+  owner key, no owner key change in the last 3 days (the key enrolled together
+  with a new identity is the starting point, not a change; a store from before
+  this starts in a cooldown), at most 2,500 sats over any 24 hours across self
+  grants, at most 50 sats per payment, one live self grant at a time, at most
+  24 h. Messages keep the 6-sat cap and the grant gets the console's default
+  breakers. A revoked key ends its self grant; a node started without local
+  owner authority does not honour one. Not on the remote listener. The limits
+  are fixed node defaults in this version. Owner approval v1, console grants
+  and allowances are unchanged.
+
 - Fresh Full `init` and `restore` start on the owner's own chain tip: `[chain]
   backend = "bitcoind"` on loopback with the Core RPC port and cookie path of
   the chosen `--network` (signet `38332` and `signet/.cookie`, regtest

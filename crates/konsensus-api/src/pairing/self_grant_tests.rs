@@ -185,7 +185,7 @@ impl Fixture {
 }
 
 fn reason(result: Result<self_grant::SelfGrantView, SelfGrantRefusal>) -> &'static str {
-    result.err().expect("refused").code()
+    result.expect_err("refused").code()
 }
 
 #[test]

@@ -392,7 +392,7 @@ impl PairingService {
         }
         Ok(())
     }
-    fn approval_client<'a>(
+    pub(super) fn approval_client<'a>(
         &self,
         inner: &'a Inner,
         id: &str,
@@ -633,6 +633,7 @@ impl PairingService {
                 let terms = op.request.spend_terms()?;
                 let budget = GrantBudget::from_terms(&terms);
                 let mut grant = SpendGrant {
+                    self_approval: None,
                     op_id: op.op_id.clone(),
                     client_id: op.client_id.clone(),
                     scopes: vec![Scope::Spend],

@@ -519,6 +519,8 @@ async fn the_app_that_set_up_the_box_approves_its_first_daily_amount_itself() {
     assert_eq!(code, 200, "{approved}");
     assert_eq!(approved["status"], "consumed");
 
+    // A token proof is single-use per second: take the next one in a new second.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
     let token_spend = token(&http, &base, &client, &client_key).await;
     let (_, grant) = get(&http, &base, "pair/grant", &token_spend).await;
     assert_eq!(grant["grant"]["budget_msat"], 2_500_000, "{grant}");

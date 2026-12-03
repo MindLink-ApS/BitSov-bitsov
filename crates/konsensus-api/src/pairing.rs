@@ -66,6 +66,7 @@ pub mod console;
 mod call_spend;
 pub mod device;
 pub mod second_device;
+pub mod self_grant;
 #[cfg(test)]
 mod second_device_tests;
 pub mod ticket;
@@ -402,6 +403,9 @@ pub struct SpendGrant {
     /// Exact signed evidence for owner-approval-v1 spend windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_approval: Option<approval::ApprovalReceipt>,
+    /// Exact signed evidence for an owner-present self grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_approval: Option<self_grant::SelfGrantReceipt>,
     /// Why the grant stopped authorizing new spending, once it has. Absent
     /// while live and in files written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -605,6 +609,14 @@ pub struct PairingFile {
     /// Absent in files written before they existed, and while none is set.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allowances: BTreeMap<String, allowance::StandingAllowance>,
+    /// Owner-present self grants of the last two days: the ceiling's ledger
+    /// and the requester's audit list (see [`self_grant`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub self_grants: Vec<self_grant::SelfGrantRecord>,
+    /// The owner device keys last seen and when they last changed, for the
+    /// self-grant cooldown. Absent in files written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_keys: Option<self_grant::OwnerKeyHistory>,
 }
 
 impl PairingFile {
@@ -876,6 +888,8 @@ pub struct PairingService {
     /// Why device authority is off, if it is. Fail closed: off until startup
     /// supplies an owner key derived from a protected seed.
     device_authority_off: Option<&'static str>,
+    /// Limits for owner-present self grants.
+    self_grant_limits: self_grant::SelfGrantLimits,
 }
 
 struct Inner {
@@ -897,6 +911,8 @@ struct Inner {
     second_device: second_device::State,
     owner_tickets: ticket::OwnerTickets,
     owner_approvals: approval::OwnerApprovals,
+    // Owner-present self-grant requests; memory only, dropped on restart.
+    self_grant_pending: self_grant::PendingSelfGrants,
     // Requests cancelled by wrong codes in this run, so their status reads
     // `lost` (their durable records are deleted, so a restart cannot revive them).
     cancelled_ops: std::collections::HashMap<String, String>,
@@ -1137,6 +1153,12 @@ impl PairingService {
             }
         }
 
+        // Start tracking owner key changes. A store from before this holds
+        // keys whose history is unknown: that counts as a change now.
+        let owner_keys_noted =
+            self_grant::note_owner_keys(&mut file, chrono::Utc::now().timestamp())
+                && file_path.exists();
+
         // A crash before rename can leave grant data in the temporary file,
         // even when the authoritative file has no grants to prune. Never
         // promote that uncommitted transaction or retain its expired records.
@@ -1167,6 +1189,7 @@ impl PairingService {
                 second_device: second_device::State::default(),
                 owner_tickets: ticket::OwnerTickets::default(),
                 owner_approvals: approval::OwnerApprovals::default(),
+                self_grant_pending: Default::default(),
                 cancelled_ops: std::collections::HashMap::new(),
                 first_contact: HashMap::new(),
                 call_media_clients: HashMap::new(),
@@ -1187,13 +1210,14 @@ impl PairingService {
             owner_approval_key: None,
             owner_signing_key: None,
             device_authority_off: Some(device::OWNER_KEY_UNAVAILABLE),
+            self_grant_limits: Default::default(),
         };
         // A grant that expired while the node was down, or an unmetered
         // pre-G1 grant, must not survive the restart on disk either.
         // Paid identities of an earlier store are recorded with the
         // allowance before any renewal can replace the grants holding them.
         let consumed_upgraded = service.lock_without_cleanup().file.backfill_consumed_payment_ids();
-        if funding_upgraded || consumed_upgraded {
+        if funding_upgraded || consumed_upgraded || owner_keys_noted {
             service.persist(&mut service.lock_without_cleanup().file)?;
         }
         service.prune_expired_grants()?;
@@ -1226,7 +1250,14 @@ impl PairingService {
     /// Deployment gate shared by scopes, grant views, staging, reservation and dispatch.
     fn permits_spend_grant(&self, grant: &SpendGrant) -> bool {
         if grant.granted_by == allowance::ALLOWANCE_GRANTED_BY {
-            return grant.owner_approval.is_none() && self.allowance_windows_honoured();
+            return grant.owner_approval.is_none()
+                && grant.self_approval.is_none()
+                && self.allowance_windows_honoured();
+        }
+        if let Some(receipt) = &grant.self_approval {
+            return self.local_owner_device
+                && self.device_authority_off.is_none()
+                && receipt.verifies(self, grant);
         }
         if let Some(receipt) = &grant.owner_approval {
             return (self.owner_control_enabled || self.local_owner_device)
@@ -3042,6 +3073,7 @@ impl PairingService {
             .cloned()
             .ok_or(PairingError::UnknownClient)?;
         let mut grant = SpendGrant {
+            self_approval: None,
             op_id: op.op_id.clone(),
             client_id: op.client_id.clone(),
             scopes: op.scopes.clone(),
@@ -4632,6 +4664,7 @@ impl PairingService {
     ) -> Result<(), PairingError> {
         // Do not forget a failed deletion: subsequent accesses and the expiry
         // scheduler must still see it until removal is durable.
+        self_grant::note_owner_keys(file, chrono::Utc::now().timestamp());
         let mut candidate = file.clone();
         candidate.version = PAIRING_FILE_VERSION;
         let tmp = self.file_path.with_extension("json.tmp");
