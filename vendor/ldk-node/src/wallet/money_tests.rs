@@ -2227,6 +2227,73 @@ async fn queued_retry_cannot_start_inside_a_failed_rollback_after_an_owner_relea
 	assert!(!node.tx_broadcaster.submission_allowed(txid));
 }
 
+/// A failed rollback kept a reservation that never became broadcast-ready,
+/// and a retry queued for the earlier, released reservation of the same
+/// txid is still waiting. An owner release of the kept reservation whose
+/// eviction fails again must not let that retry run: the reservation was
+/// never broadcast-ready, so nothing may submit it. A later release whose
+/// eviction sticks frees the inputs without a broadcast either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_release_of_a_retained_unready_reservation_keeps_queued_retries_stopped() {
+	let dir = tempfile::tempdir().unwrap();
+	let store = Arc::new(LocalSpendFaultStore::new());
+	let node = Arc::new(fault_core_node(dir.path(), &store));
+	let stand = Arc::new(CountBroadcast { posts: Mutex::new(Vec::new()) });
+	node.chain_source.set_broadcast_stand_in(
+		Arc::clone(&stand) as Arc<dyn crate::chain::BroadcastStandIn>,
+	);
+	fund(&node.wallet);
+	// No worker runs yet, so the send's broadcast stays queued.
+	let txid = send(&node.wallet);
+	let tx = node.wallet.local_spends.lock().unwrap().transaction(txid).unwrap();
+	node.release_local_spend(txid).unwrap();
+	assert_spend_released(&node, &tx);
+	let recording = Arc::clone(&node);
+	let recording_store = Arc::clone(&store);
+	let recording_tx = tx.clone();
+	let result = tokio::task::spawn_blocking(move || {
+		re_reserve_with_a_failed_rollback_eviction(&recording, &recording_store, &recording_tx)
+	})
+	.await
+	.unwrap();
+	assert!(result.is_err(), "the failed ready write fails the re-reservation");
+	assert!(
+		node.local_spend_reservations().iter().any(|row| row.txid == txid),
+		"the rollback keeps the reservation BDK still counts"
+	);
+	// BDK writes still fail, so the owner release cannot persist its eviction.
+	assert!(node.release_local_spend(txid).is_err(), "the eviction write fails");
+	assert!(
+		node.local_spend_reservations().iter().any(|row| row.txid == txid),
+		"a release whose eviction failed keeps the reservation"
+	);
+	assert!(
+		node.tx_broadcaster.local_spend_cancelled(txid),
+		"a reservation that never became broadcast-ready stays stopped"
+	);
+	use crate::tx_broadcaster::SpendSubmission;
+	assert!(!node.tx_broadcaster.submission_allowed(txid));
+	let (stop, handle) = start_broadcast_worker(&node);
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	stop.send(()).unwrap();
+	handle.await.unwrap();
+	assert!(
+		!stand.posts.lock().unwrap().contains(&txid),
+		"a queued retry ran for a reservation that was never broadcast-ready"
+	);
+	// The store recovers. The next owner release frees the inputs, still
+	// without a broadcast.
+	store.fail_bdk_persistence(false);
+	node.release_local_spend(txid).unwrap();
+	assert_spend_released(&node, &tx);
+	let (stop, handle) = start_broadcast_worker(&node);
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	stop.send(()).unwrap();
+	handle.await.unwrap();
+	assert!(!stand.posts.lock().unwrap().contains(&txid), "a released spend was broadcast");
+	assert_inputs_selected(&node, &tx);
+}
+
 /// Two spends become final in the same pass and the second removal fails.
 /// The first reservation is already gone, so its permit must be dropped too.
 #[test]

@@ -288,6 +288,15 @@ impl LocalSpends {
 		reserved_age(spend, at) < ABSENCE_WINDOW_SECS.saturating_sub(REBROADCAST_QUIET_SECS)
 	}
 
+	/// A plain on-chain send whose reservation is kept but was never marked
+	/// broadcast-ready, for example after a failed rollback. Nothing may
+	/// submit it: a release of it keeps its retries stopped.
+	pub(super) fn never_broadcast_ready(&self, txid: Txid) -> bool {
+		self.spends
+			.get(&txid)
+			.is_some_and(|spend| spend.kind == SpendKind::Onchain && !spend.broadcast_ready)
+	}
+
 	fn persist(&self, txid: Txid) -> Result<(), Error> {
 		let spend = &self.spends[&txid];
 		let mut bytes = vec![

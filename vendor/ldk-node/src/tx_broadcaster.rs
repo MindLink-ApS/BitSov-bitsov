@@ -340,9 +340,9 @@ where
         result
     }
 
-    /// Like [`Self::stop_for_release`], for the rollback of a reservation
-    /// that never reached the broadcaster. The permit stays cancelled on
-    /// every outcome, so no retry can start while the rollback runs.
+    /// Like [`Self::stop_for_release`], for the rollback or release of a
+    /// reservation that was never broadcast-ready. The permit stays
+    /// cancelled on every outcome, so no retry can start for it.
     pub(crate) fn stop_for_rollback(&self, txid: Txid) -> Result<(), ReleaseRefused> {
         let permit = self.local_permits.lock().unwrap().get(&txid).cloned();
         let Some(permit) = permit else { return Ok(()) };
