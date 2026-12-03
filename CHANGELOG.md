@@ -5,6 +5,15 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- Room sends from a budget grant are capped per member, not as one sum. Each
+  member's leg (price plus routing-fee ceiling) may be at most
+  `min(per_call_max_msat, 6_000)` msat and the whole send at most 18,000 msat
+  (at most 3 paid members). It is still one all-or-nothing reservation: if any
+  leg or the total is over, or any other limit refuses a leg, nothing is paid.
+  Before, every leg was summed under 6,000 msat, so a room of 3 or more members
+  at 2,001 msat, or with any routed leg, could not send. One-to-one messages,
+  payments, calls, re-admission, budgets, contact budgets and circuit breakers
+  are unchanged. The owner approved this change on 3 Dec 2026.
 - Fresh Full `init` and `restore` start on the owner's own chain tip: `[chain]
   backend = "bitcoind"` on loopback with the Core RPC port and cookie path of
   the chosen `--network` (signet `38332` and `signet/.cookie`, regtest

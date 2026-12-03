@@ -3612,8 +3612,7 @@ impl PairingService {
             budget.check_call_closing(terms)
         } else if authority.payment {
             Ok(())
-        } else {
-            let max_msat = offer_limit.unwrap_or_else(|| budget.messaging_per_call_max_msat());
+        } else if let Some(max_msat) = offer_limit {
             charges
                 .iter()
                 .try_fold(0u64, |total, charge| {
@@ -3623,10 +3622,17 @@ impl PairingService {
                         .ok_or(BudgetRefusal::PerCall { max_msat })
                 })
                 .map(|_| ())
+        } else {
+            // Messaging, including a room's fan-out (owner GO, 3 Dec 2026):
+            // each member's leg within min(per_call, 6,000 msat), the whole
+            // send within 18,000 msat, reserved below as one call.
+            crate::spend_budget::check_messaging_legs(&charges, budget.messaging_per_call_max_msat())
         };
+        let messaging = !authority.payment && authority.call.is_none();
         let reserved = purpose_limit.and_then(|()| match (hold_ceiling, offer_limit) {
             (Some(ceiling), _) => budget.reserve_call_at(&charges, ceiling, now),
             (None, Some(_)) => budget.reserve_call_at(&charges, offer_msat, now),
+            (None, None) if messaging => budget.reserve_messaging_at(&charges, now),
             (None, None) => budget.reserve_at(&charges, now),
         });
         if let Err(refusal) = reserved {
