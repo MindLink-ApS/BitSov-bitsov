@@ -201,9 +201,11 @@ fn unknown_fields_are_refused() {
     assert_eq!(CatalogueEntry::parse(&value.to_string()), Err(CatalogueError::Malformed));
 }
 
+type FieldChange = fn(&mut EntryFields);
+
 #[test]
 fn field_limits_are_enforced() {
-    let cases: [(fn(&mut EntryFields), CatalogueError); 8] = [
+    let cases: [(FieldChange, CatalogueError); 8] = [
         (|f| f.name = "n".repeat(MAX_NAME + 1), CatalogueError::FieldTooLong("name")),
         (|f| f.summary = "s".repeat(MAX_SUMMARY + 1), CatalogueError::FieldTooLong("summary")),
         (|f| f.name = "  ".into(), CatalogueError::InvalidField("name")),

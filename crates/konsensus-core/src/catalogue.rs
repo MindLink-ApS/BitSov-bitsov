@@ -215,6 +215,25 @@ impl CatalogueEntry {
         Ok(entry)
     }
 
+    /// Check `fields` as [`Self::issue`] would, without signing. For
+    /// validating an owner's configuration before the identity is loaded.
+    pub fn check_fields(network: &str, fields: &EntryFields) -> Result<(), CatalogueError> {
+        let entry = Self {
+            v: VERSION,
+            network: network.to_string(),
+            seller: String::new(),
+            id: fields.id.clone(),
+            name: fields.name.clone(),
+            summary: fields.summary.clone(),
+            source_url: fields.source_url.clone(),
+            licence: fields.licence.clone(),
+            service: fields.service.clone(),
+            price: fields.price,
+            sig: String::new(),
+        };
+        entry.check_shape()
+    }
+
     /// The seller's node id.
     pub fn seller_id(&self) -> Result<NodeId, CatalogueError> {
         NodeId::from_hex(&self.seller).map_err(|_| CatalogueError::InvalidKey)
@@ -299,10 +318,15 @@ impl CatalogueEntry {
     pub fn verify_signature(&self) -> Result<NodeId, CatalogueError> {
         self.check_shape()?;
         self.ensure_size()?;
+        if self.sig.is_empty() {
+            return Err(CatalogueError::Unsigned);
+        }
         let seller = self.seller_id()?;
         let key = decode_fixed::<32>(&self.seller).ok_or(CatalogueError::InvalidKey)?;
         let key = VerifyingKey::from_bytes(&key).map_err(|_| CatalogueError::InvalidKey)?;
-        let _ = (key, &self.sig); // signature not yet checked
+        let sig = decode_fixed::<64>(&self.sig).ok_or(CatalogueError::InvalidSignature)?;
+        key.verify_strict(&self.digest()?, &Signature::from_bytes(&sig))
+            .map_err(|_| CatalogueError::InvalidSignature)?;
         Ok(seller)
     }
 
@@ -336,8 +360,13 @@ impl CatalogueEntry {
 /// True when `licence` is one listed open-source licence, or a choice
 /// (`A OR B`) between listed licences. `AND`, `WITH` (exceptions such as a
 /// Commons Clause), `+`, brackets and unknown identifiers are refused.
-pub fn licence_is_open_source(_licence: &str) -> bool {
-    true // not yet checked
+pub fn licence_is_open_source(licence: &str) -> bool {
+    if licence.is_empty() || licence.len() > MAX_LICENCE {
+        return false;
+    }
+    licence
+        .split(" OR ")
+        .all(|id| OPEN_SOURCE_LICENCES.contains(&id))
 }
 
 fn decode_fixed<const N: usize>(hex_str: &str) -> Option<[u8; N]> {
@@ -567,7 +596,7 @@ impl CatalogueStore {
             .map(|e| ListedEntry { entry: e.clone(), own: true, outside: false })
             .collect();
         let mut sellers: Vec<(&NodeId, &Held)> = inner.contacts.iter().collect();
-        sellers.sort_by(|a, b| b.1.seq.cmp(&a.1.seq));
+        sellers.sort_by_key(|(_, held)| std::cmp::Reverse(held.seq));
         for (seller, held) in sellers {
             let outside = !inner.first_party.contains(seller);
             out.extend(held.entries.iter().map(|e| ListedEntry {
@@ -577,6 +606,17 @@ impl CatalogueStore {
             }));
         }
         out
+    }
+
+    /// The owner turned the catalogue on, on a test network.
+    pub fn enabled(&self) -> bool {
+        self.lock().network.is_some()
+    }
+
+    /// Own entries are sent to settled contacts.
+    pub fn publishing(&self) -> bool {
+        let inner = self.lock();
+        inner.publish && inner.network.is_some()
     }
 
     /// Sellers currently held (own entries not counted).
