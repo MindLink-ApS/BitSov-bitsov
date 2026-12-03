@@ -187,6 +187,87 @@ fn first_contact_expiry_is_observable_but_never_spendable() {
 }
 
 #[test]
+fn owner_chosen_first_contact_life_outlasts_the_window_but_never_the_grant() {
+    use crate::spend_budget::{FirstContactApprovalState as State, FIRST_CONTACT_GRANT_TTL_SECS};
+    let dir = tempfile::tempdir().unwrap();
+    let service = first_contact_service(dir.path());
+    let client = service.snapshot().clients[0].client_id.clone();
+    let grant_expiry = service.snapshot().grants[0].expires_at;
+    let recipient = "aa".repeat(32);
+    let before = chrono::Utc::now().timestamp();
+    // Omitted: the unchanged five-minute window.
+    let issued = service
+        .grant_first_contact_valid_for(&client, "grant", &recipient, 4000, None, None)
+        .unwrap();
+    assert!(issued.expires_at <= chrono::Utc::now().timestamp() + FIRST_CONTACT_GRANT_TTL_SECS);
+    // Shorter than the window is allowed too.
+    let issued = service
+        .grant_first_contact_valid_for(&client, "grant", &recipient, 4000, None, Some(120))
+        .unwrap();
+    assert!((before + 120..=chrono::Utc::now().timestamp() + 120).contains(&issued.expires_at));
+    // Six hours on a ten-minute budget: longer than five minutes, cut at the budget.
+    let issued = service
+        .grant_first_contact_valid_for(&client, "grant", &recipient, 4000, None, Some(6 * 3600))
+        .unwrap();
+    assert!(issued.expires_at > before + FIRST_CONTACT_GRANT_TTL_SECS);
+    assert_eq!(issued.expires_at, grant_expiry);
+    let status = service
+        .first_contact_approval_status(&client, 1, "grant", &recipient)
+        .unwrap();
+    assert_eq!(status.state, State::Approved);
+    assert_eq!(status.approval.unwrap().expires_at, grant_expiry);
+    // Still bound to one recipient and one use.
+    assert!(service.take_first_contact(&client, 1, &"bb".repeat(32)).is_none());
+    assert!(service.take_first_contact(&client, 1, &recipient).is_some());
+    assert!(service.take_first_contact(&client, 1, &recipient).is_none());
+}
+
+#[test]
+fn owner_chosen_first_contact_life_is_bounded_and_lifts_no_other_limit() {
+    use crate::spend_budget::FirstContactApprovalState as State;
+    let dir = tempfile::tempdir().unwrap();
+    let service = first_contact_service(dir.path());
+    let client = service.snapshot().clients[0].client_id.clone();
+    let recipient = "aa".repeat(32);
+    let pending = |service: &PairingService| {
+        service
+            .first_contact_approval_status(&client, 1, "grant", &recipient)
+            .unwrap()
+            .state
+    };
+    for secs in [i64::MIN, -1, 0, 59, 86_401, i64::MAX] {
+        assert!(
+            matches!(
+                service.grant_first_contact_valid_for(&client, "grant", &recipient, 4000, None, Some(secs)),
+                Err(BudgetRefusal::FirstContact(_))
+            ),
+            "{secs}"
+        );
+        assert_eq!(pending(&service), State::Pending, "{secs}: nothing issued");
+    }
+    // A long life does not widen the amount: the messaging cap still holds.
+    assert!(matches!(
+        service.grant_first_contact_valid_for(&client, "grant", &recipient, 7_000, None, Some(3600)),
+        Err(BudgetRefusal::PerCall { .. })
+    ));
+    // Nor another client's or a stale budget.
+    assert!(matches!(
+        service.grant_first_contact_valid_for(&client, "other", &recipient, 4000, None, Some(3600)),
+        Err(BudgetRefusal::NoGrant)
+    ));
+    assert_eq!(pending(&service), State::Pending);
+    // Memory only: a restart drops even a long confirmation.
+    service
+        .grant_first_contact_valid_for(&client, "grant", &recipient, 4000, None, Some(3600))
+        .unwrap();
+    assert_eq!(pending(&service), State::Approved);
+    drop(service);
+    let reopened = PairingService::open(dir.path(), "identity".into(), true).unwrap();
+    assert_eq!(pending(&reopened), State::Pending);
+    assert!(reopened.take_first_contact(&client, 1, &recipient).is_none());
+}
+
+#[test]
 fn simultaneous_first_contact_consumers_get_exactly_one_authorization() {
     let dir = tempfile::tempdir().unwrap();
     let service = std::sync::Arc::new(first_contact_service(dir.path()));

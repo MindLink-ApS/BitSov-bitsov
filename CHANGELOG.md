@@ -5,6 +5,12 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- The owner may approve a first contact ahead of time for a client that sends
+  unattended: `valid_for_secs` on `POST /api/v1/pair/first-contact-grant` and
+  `--valid-for <dur>` on `konsensus approve first-contact` keep the one-time
+  confirmation usable for 60 s to 24 h, never past the budget grant. Omitted,
+  it stays five minutes. It is still owner-only, one recipient, one use, within
+  the budget and memory only.
 - Fresh Full `init` and `restore` start on the owner's own chain tip: `[chain]
   backend = "bitcoind"` on loopback with the Core RPC port and cookie path of
   the chosen `--network` (signet `38332` and `signet/.cookie`, regtest

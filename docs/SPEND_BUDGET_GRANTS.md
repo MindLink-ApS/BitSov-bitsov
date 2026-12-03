@@ -359,6 +359,18 @@ backs that one answer with a short, single-use **first-contact grant**.
    --op <grant-op> --to <recipient> --max-msat <cap>` on the node host. The
    existing CLI output/local receipt flow remains compatible.
 
+   **Approving ahead of time (unattended clients).** A program that sends while
+   nobody is watching (a script or an agent that runs its own node) cannot wait
+   for a five-minute confirmation. The owner may choose a longer life when
+   approving: `valid_for_secs` in the request body, or `--valid-for <dur>`
+   (for example `6h`) on the CLI. It must be 60 to 86,400 seconds and is cut at
+   the budget grant's expiry. Nothing else changes: only the owner channel can
+   issue it, it names one recipient key and one all-in cap, it fits the budget,
+   it is used once, it stays in memory only (a restart drops it), and a new
+   confirmation for the same client replaces it. Omitted, the window stays five
+   minutes. A node without this field refuses the request body (unknown field),
+   so a client can tell the two apart.
+
    **Remote observation (issue #205).** The paired app polls
    `GET /api/v1/pair/first-contact-grant/<grant-op>?recipient=<64-hex-node-id>`
    with its ordinary paired bearer token (`read` scope). `<grant-op>` is the

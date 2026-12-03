@@ -119,6 +119,10 @@ pub enum ControlRequest {
         max_total_msat: u64,
         /// Optional exact per-contact budget, in msat.
         contact_budget_msat: Option<u64>,
+        /// Optional life chosen by the owner, seconds (60..=86400, cut at
+        /// the budget grant's expiry). Omitted: five minutes.
+        #[serde(default)]
+        valid_for_secs: Option<i64>,
     },
     /// Approve the exact frozen sponsor funding intent.
     ApproveGift {
@@ -616,9 +620,9 @@ pub fn handle(ctx: &ControlContext, req: ControlRequest) -> ControlResponse {
             Err(e) => error(e),
         },
         ControlRequest::ApproveFirstContact {
-            client_id, grant_op_id, recipient, max_total_msat, contact_budget_msat,
-        } => match service.grant_first_contact(
-            &client_id, &grant_op_id, &recipient, max_total_msat, contact_budget_msat,
+            client_id, grant_op_id, recipient, max_total_msat, contact_budget_msat, valid_for_secs,
+        } => match service.grant_first_contact_valid_for(
+            &client_id, &grant_op_id, &recipient, max_total_msat, contact_budget_msat, valid_for_secs,
         ) {
             Ok(grant) => ControlResponse::Ok {
                 detail: format!("approved first contact for client {client_id}, grant {grant_op_id}, recipient {}, maximum {} msat; expires at {} (single use)",
@@ -1296,14 +1300,21 @@ fn encode_request(req: &ControlRequest) -> Result<Zeroizing<Vec<u8>>, serde_json
             recipient,
             max_total_msat,
             contact_budget_msat,
-        } => fields!(
-            "approve-first-contact",
-            client_id,
-            grant_op_id,
-            recipient,
-            max_total_msat,
-            contact_budget_msat
-        ),
+            valid_for_secs,
+        } => {
+            fields!(
+                "approve-first-contact",
+                client_id,
+                grant_op_id,
+                recipient,
+                max_total_msat,
+                contact_budget_msat
+            );
+            // Absent unless the owner chose it, so older nodes still parse the default request.
+            if let Some(valid_for_secs) = valid_for_secs {
+                map.serialize_entry("valid_for_secs", valid_for_secs)?;
+            }
+        }
         ControlRequest::ApproveGift {
             intro_id,
             newcomer,
@@ -1520,6 +1531,7 @@ mod wire_tests {
             r#"{"op":"grant","op_id":"test","confirmation":"yes","terms":{"breakers":{"max_payments_per_minute":10,"max_payments_per_hour":60,"max_consecutive_failures":5,"max_msat_per_10_minutes":1000000},"allow_liquidity_fees":false,"budget_msat":1000,"per_call_max_msat":100,"per_recipient_msat":{},"ttl_secs":60}}"#,
             r#"{"op":"grant-front-door","op_id":"test","confirmation":"yes","ttl_secs":60}"#,
             r#"{"op":"approve-first-contact","client_id":"client","grant_op_id":"grant","recipient":"recipient","max_total_msat":100,"contact_budget_msat":null}"#,
+            r#"{"op":"approve-first-contact","client_id":"client","grant_op_id":"grant","recipient":"recipient","max_total_msat":100,"contact_budget_msat":null,"valid_for_secs":3600}"#,
             r#"{"op":"approve-gift","intro_id":"intro","newcomer":"node","payment_hash":"hash","gift_msat":100,"fee_max_msat":1,"code":"123456"}"#,
             r#"{"op":"approve-device-key","op_id":"test","confirmation":"yes","owner_signature":"sig"}"#,
             r#"{"op":"revoke-device-key","key_id":"key"}"#,
