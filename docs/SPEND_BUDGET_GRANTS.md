@@ -10,9 +10,17 @@ store is now version 8. Older nodes refuse to open it rather than ignore
 allowlists, payment deduplication, circuit breakers, device-reset limits or
 envelope identities; existing version 2–7 grants remain readable.
 
-Non-call payments (messages, room fan-out, first contact, re-admission,
-files and porch pages) are limited to `min(per_call_max_msat, 6_000)` msat,
-including routing fees. Call offers and blocks use the stored per-call value,
+Non-call payments (messages, first contact, re-admission, files and porch
+pages) are limited to `min(per_call_max_msat, 6_000)` msat, including routing
+fees. A room send is one reservation with one leg per paid member: each leg
+(that member's principal plus routing-fee ceiling) is limited to
+`min(per_call_max_msat, 6_000)` msat, and the whole send to 18,000 msat (a
+room has at most 4 members, so at most 3 paid legs). The send is still
+all-or-nothing: if any leg is over its cap, the total is over 18,000 msat, or
+any other limit refuses a leg (budget, contact budget, envelope, breaker),
+nothing is reserved and no member is paid. The owner approved this per-leg
+rule on 3 Dec 2026; before it, every leg was summed under the 6,000 msat cap.
+Call offers and blocks use the stored per-call value,
 or a relation envelope's per-act maximum, together with that call's pinned
 per-block ceiling. Answers, ICE candidates and hangups stay within the
 non-call cap. This applies at reservation time to every grant type, including
@@ -220,7 +228,7 @@ Reservation/resolution/reset diagnostics also name pairing and grant operation.
 | Route | Recipient key | Amount reserved |
 |---|---|---|
 | `POST /messages/compose` (peer) | node id | quoted principal (1-sat minimum) + fee ceiling |
-| `POST /messages/compose` (room) | each member's node id | sum of each member's principal + fee ceiling, as **one** call |
+| `POST /messages/compose` (room) | each member's node id | each member's principal + fee ceiling (each at most `min(per_call, 6_000)`, all at most 18,000), as **one** call |
 | `POST /files/:id/send` | node id | file principal (1-sat minimum) + fee ceiling |
 | `POST /payments/pay` | invoice payee pubkey | invoice principal + fee ceiling |
 | `POST /payments/keysend` | `dest_pubkey` | `amount_msat` + fee ceiling |
@@ -439,8 +447,11 @@ the owner already budgeted**, without a prompt.
 - The node first asks for the recipient's signed quote, then reserves exactly
   the quoted admission plus its routing ceiling against the grant before paying anything. The
   reservation must fit the contact's cap and what is left. The message and
-  every re-admission in the same API call share one per-call maximum, including
-  all members of a room fan-out. Separate reservations track their financial
+  every re-admission in the same API call share one per-call maximum of
+  `min(per_call_max_msat, 6_000)`, counted over the whole call, including all
+  members of a room fan-out. So in a room send that already reserved more than
+  that, a member who asks for re-admission is refused with nothing paid to
+  that member. Separate reservations track their financial
   outcomes without granting a separate per-call allowance. Eligibility and
   reservation use the same ledger transaction and the same original grant.
 - The payment is resolved once (settled, released if never dispatched, kept

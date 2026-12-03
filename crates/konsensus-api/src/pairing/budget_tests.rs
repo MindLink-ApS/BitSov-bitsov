@@ -1,4 +1,5 @@
 use super::*;
+use crate::spend_budget::MESSAGING_PER_CALL_MAX_MSAT;
 
 // A call reserves 240 minutes plus a per-block fee ceiling, once. Splitting
 // that hold into journaled payments must never charge the grant a second time.
@@ -830,30 +831,167 @@ fn console_first_contact_and_readmission_share_six_sat_call_cap() {
     assert_eq!(service.grant_view_for(&client).unwrap().used_msat, 6_000);
 }
 
-#[test]
-fn console_fanout_cap_checks_the_whole_call_before_any_reservation() {
-    let dir = tempfile::tempdir().unwrap();
-    let service = first_contact_service(dir.path());
+// Room fan-out (owner GO, 3 Dec 2026): each leg is held to
+// min(per_call, 6,000 msat) and the whole send to 18,000 msat, still as one
+// all-or-nothing reservation. It replaces the earlier rule that summed every
+// leg under the 6,000 msat cap.
+fn room_service(dir: &Path, terms: GrantTerms) -> (PairingService, String) {
+    let service = first_contact_service(dir);
     let client = service.snapshot().clients[0].client_id.clone();
-    let charges = |amount_msat| {
-        vec![
-            Charge {
-                recipient: "aa".repeat(32),
-                amount_msat,
-            },
-            Charge {
-                recipient: "bb".repeat(32),
-                amount_msat,
-            },
-        ]
-    };
+    {
+        let mut inner = service.lock();
+        inner.file.grants[0].budget = Some(GrantBudget::from_terms(&terms));
+        service.persist(&mut inner.file).unwrap();
+    }
+    (service, client)
+}
+
+fn legs(amounts: &[(&str, u64)]) -> Vec<Charge> {
+    amounts
+        .iter()
+        .map(|(member, amount_msat)| Charge {
+            recipient: member.repeat(32),
+            amount_msat: *amount_msat,
+        })
+        .collect()
+}
+
+fn stored_budget(service: &PairingService) -> GrantBudget {
+    service.reload_from_disk().unwrap().grants[0]
+        .budget
+        .clone()
+        .unwrap()
+}
+
+#[test]
+fn room_three_legs_at_2001_reserve_as_one_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, client) =
+        room_service(dir.path(), GrantTerms::new(200_000).per_call(MESSAGING_PER_CALL_MAX_MSAT));
+    let charges = legs(&[("aa", 2_001), ("bb", 2_001), ("cc", 2_001)]);
+    let reservation = service.reserve_spend(&client, 1, charges.clone()).unwrap();
+    assert_eq!(reservation.charges, charges);
+    let stored = stored_budget(&service);
+    assert_eq!(stored.used_msat, 6_003);
+    assert_eq!(stored.pending.len(), 1, "one reservation for the whole send");
+    assert_eq!(stored.pending[&reservation.id].len(), 3);
+    // Settle them (unresolved payments count against the failure breaker).
+    for member in ["aa", "bb", "cc"] {
+        service.try_resolve_spend(&reservation, &member.repeat(32), 2_001).unwrap();
+    }
+    // Three routed legs, each at the 6,000 msat leg cap, fill the room ceiling.
+    let routed = legs(&[("aa", 6_000), ("bb", 6_000), ("cc", 6_000)]);
+    service.reserve_spend(&client, 1, routed).unwrap();
+    assert_eq!(stored_budget(&service).used_msat, 6_003 + 18_000);
+}
+
+#[test]
+fn room_leg_cap_follows_a_lower_owner_per_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, client) = room_service(dir.path(), GrantTerms::new(200_000).per_call(1_999));
+    // 2 x 1,000 is above the old summed cap of 1,999, but each leg fits.
+    service
+        .reserve_spend(&client, 1, legs(&[("aa", 1_000), ("bb", 1_000)]))
+        .unwrap();
     assert!(matches!(
-        service.reserve_spend(&client, 1, charges(3_500)),
+        service.reserve_spend(&client, 1, legs(&[("aa", 1_000), ("bb", 2_000)])),
+        Err(BudgetRefusal::PerCall { max_msat: 1_999 })
+    ));
+    assert_eq!(stored_budget(&service).used_msat, 2_000);
+}
+
+#[test]
+fn room_single_leg_over_six_thousand_is_refused_and_nothing_is_reserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, client) = room_service(dir.path(), GrantTerms::new(200_000));
+    assert!(matches!(
+        service.reserve_spend(&client, 1, legs(&[("aa", 2_001), ("bb", 6_001), ("cc", 2_001)])),
         Err(BudgetRefusal::PerCall { max_msat: 6_000 })
     ));
-    assert_eq!(service.grant_view_for(&client).unwrap().used_msat, 0);
-    service.reserve_spend(&client, 1, charges(3_000)).unwrap();
-    assert_eq!(service.grant_view_for(&client).unwrap().used_msat, 6_000);
+    // A one-to-one send is unchanged: one recipient's share stays under 6,000
+    // even when it arrives as more than one charge.
+    assert!(matches!(
+        service.reserve_spend(&client, 1, legs(&[("aa", 3_000), ("aa", 3_001)])),
+        Err(BudgetRefusal::PerCall { max_msat: 6_000 })
+    ));
+    assert!(matches!(
+        service.reserve_spend(&client, 1, legs(&[("aa", 6_001)])),
+        Err(BudgetRefusal::PerCall { max_msat: 6_000 })
+    ));
+    let stored = stored_budget(&service);
+    assert_eq!(stored.used_msat, 0);
+    assert!(stored.used_by_recipient.is_empty());
+    assert!(stored.pending.is_empty());
+    service.reserve_spend(&client, 1, legs(&[("aa", 6_000)])).unwrap();
+}
+
+#[test]
+fn room_total_over_18000_is_refused_and_nothing_is_reserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, client) = room_service(dir.path(), GrantTerms::new(200_000));
+    // Every leg is under 6,000, but the send is 20,000.
+    assert!(matches!(
+        service.reserve_spend(
+            &client,
+            1,
+            legs(&[("aa", 5_000), ("bb", 5_000), ("cc", 5_000), ("dd", 5_000)])
+        ),
+        Err(BudgetRefusal::PerCall { max_msat: 18_000 })
+    ));
+    let stored = stored_budget(&service);
+    assert_eq!(stored.used_msat, 0);
+    assert!(stored.pending.is_empty());
+}
+
+#[test]
+fn room_one_leg_failing_its_reservation_reserves_no_leg() {
+    let dir = tempfile::tempdir().unwrap();
+    // The third member's contact budget has only 1,000 msat left.
+    let (service, client) = room_service(
+        dir.path(),
+        GrantTerms::new(200_000).recipient(&"cc".repeat(32), 1_000),
+    );
+    let charges = legs(&[("aa", 2_001), ("bb", 2_001), ("cc", 2_001)]);
+    assert!(matches!(
+        service.reserve_spend(&client, 1, charges.clone()),
+        Err(BudgetRefusal::Recipient { .. })
+    ));
+    let stored = stored_budget(&service);
+    assert_eq!(stored.used_msat, 0);
+    assert!(stored.used_by_recipient.is_empty());
+    assert!(stored.pending.is_empty());
+    // A breaker is unchanged by the room rule: three payments against a
+    // limit of two per minute is refused whole as well.
+    let mut terms = GrantTerms::new(200_000);
+    terms.breakers.max_payments_per_minute = 2;
+    let dir = tempfile::tempdir().unwrap();
+    let (service, client) = room_service(dir.path(), terms);
+    assert!(matches!(
+        service.reserve_spend(&client, 1, charges),
+        Err(BudgetRefusal::RateLimitMinute)
+    ));
+    assert_eq!(stored_budget(&service).used_msat, 0);
+    assert!(stored_budget(&service).pending.is_empty());
+}
+
+#[test]
+fn room_send_is_reserved_and_settled_exactly_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, client) = room_service(dir.path(), GrantTerms::new(200_000));
+    let charges = legs(&[("aa", 2_001), ("bb", 2_001), ("cc", 2_001)]);
+    let reservation = service.reserve_spend(&client, 1, charges).unwrap();
+    for member in ["aa", "bb", "cc"] {
+        service
+            .try_resolve_spend(&reservation, &member.repeat(32), 2_001)
+            .unwrap();
+    }
+    let stored = stored_budget(&service);
+    assert_eq!(stored.used_msat, 6_003);
+    assert!(stored.pending.is_empty());
+    // Resolving a leg a second time pays and debits nothing more.
+    let _ = service.try_resolve_spend(&reservation, &"aa".repeat(32), 2_001);
+    assert_eq!(stored_budget(&service).used_msat, 6_003);
+    assert_eq!(stored_budget(&service).used_by_recipient[&"aa".repeat(32)], 2_001);
 }
 
 #[test]

@@ -225,9 +225,11 @@ for older records and is informational; it grants no authority.
 In local mode, `apply_relation_intent` clears the budgets on all other grants
 for that client, including console grants.
 
-Messages, room fan-out, files, first contact, re-admission and other
-non-call payments stay at `min(stored per-call maximum, 6_000)` msat, including
-routing fees, without reducing the total budget. A lower signed per-act limit
+Messages, files, first contact, re-admission and other non-call payments
+stay at `min(stored per-call maximum, 6_000)` msat, including routing fees,
+without reducing the total budget. In a room send that cap applies to each
+member's leg, and the whole send is held to 18,000 msat as one
+all-or-nothing reservation. A lower signed per-act limit
 still applies. A call offer or block is not under that 6 sat ceiling: it is
 bounded by the value the owner signed (on a relation grant, that recipient's
 per-act maximum) and by the call's pinned per-block ceiling. Answers, ICE

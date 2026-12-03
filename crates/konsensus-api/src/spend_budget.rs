@@ -109,8 +109,52 @@ pub struct FirstContactApprovalStatus {
     pub approval: Option<FirstContactGrant>,
 }
 
-/// Ceiling for every non-payment call (including fan-out and routing fees).
+/// Ceiling for every non-payment call, routing fees included. In a room
+/// fan-out it bounds each member's leg; [`ROOM_FANOUT_TOTAL_MAX_MSAT`]
+/// bounds the whole send.
 pub const MESSAGING_PER_CALL_MAX_MSAT: u64 = 6_000;
+
+/// Ceiling for one room send across all its legs: a room has at most
+/// [`MAX_ROOM_MEMBERS`](konsensus_core::payloads::room::MAX_ROOM_MEMBERS)
+/// members, so at most three paid legs of [`MESSAGING_PER_CALL_MAX_MSAT`].
+/// The owner approved this per-leg rule on 3 Dec 2026; before it, the legs
+/// were summed under the 6,000 msat cap.
+pub const ROOM_FANOUT_TOTAL_MAX_MSAT: u64 = 18_000;
+
+const _: () = assert!(
+    ROOM_FANOUT_TOTAL_MAX_MSAT
+        == (konsensus_core::payloads::room::MAX_ROOM_MEMBERS as u64 - 1)
+            * MESSAGING_PER_CALL_MAX_MSAT
+);
+
+/// The messaging cap for a call that is not a payment and not a call: each
+/// recipient's leg (the sum of its charges) at most `per_leg_max_msat`, and
+/// the whole call at most [`ROOM_FANOUT_TOTAL_MAX_MSAT`]. A one-to-one send
+/// has a single leg, so it keeps the plain per-call cap. Refuses before
+/// anything is reserved.
+pub(crate) fn check_messaging_legs(
+    charges: &[Charge],
+    per_leg_max_msat: u64,
+) -> Result<(), BudgetRefusal> {
+    let mut legs: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut total: u64 = 0;
+    for charge in charges {
+        let leg = legs.entry(charge.recipient.as_str()).or_insert(0);
+        *leg = leg
+            .checked_add(charge.amount_msat)
+            .filter(|leg| *leg <= per_leg_max_msat)
+            .ok_or(BudgetRefusal::PerCall {
+                max_msat: per_leg_max_msat,
+            })?;
+        total = total
+            .checked_add(charge.amount_msat)
+            .filter(|total| *total <= ROOM_FANOUT_TOTAL_MAX_MSAT)
+            .ok_or(BudgetRefusal::PerCall {
+                max_msat: ROOM_FANOUT_TOTAL_MAX_MSAT,
+            })?;
+    }
+    Ok(())
+}
 
 /// Longest a spend grant may live: 24 hours. Also the default.
 pub const MAX_SPEND_GRANT_TTL_SECS: i64 = 24 * 3600;
@@ -528,6 +572,20 @@ impl GrantBudget {
         self.reserve_bounded(charges, None, now)
     }
 
+    /// [`Self::reserve_at`] for a messaging call, which may fan out to the
+    /// members of a room: the stored per-payment maximum bounds each
+    /// recipient's leg instead of the sum (the sum is bounded by
+    /// [`check_messaging_legs`] before this). Still one reservation: every
+    /// leg is reserved or none is. Budget, recipient budgets, envelopes and
+    /// breakers apply to the whole call as before.
+    pub(crate) fn reserve_messaging_at(
+        &mut self,
+        charges: &[Charge],
+        now: i64,
+    ) -> Result<(), BudgetRefusal> {
+        self.reserve_bounded_as(charges, None, PerCallBound::EachRecipient, now)
+    }
+
     /// [`Self::reserve_at`] for a call's hold or offer. `per_payment_msat` is
     /// the most any single payment the reservation funds may carry: a hold's
     /// pinned per-block ceiling (block price plus routing fee), or an offer's
@@ -575,6 +633,20 @@ impl GrantBudget {
         &mut self,
         charges: &[Charge],
         per_payment_msat: Option<u64>,
+        now: i64,
+    ) -> Result<(), BudgetRefusal> {
+        let bound = match per_payment_msat {
+            None => PerCallBound::Total,
+            Some(_) => PerCallBound::Unbounded,
+        };
+        self.reserve_bounded_as(charges, per_payment_msat, bound, now)
+    }
+
+    fn reserve_bounded_as(
+        &mut self,
+        charges: &[Charge],
+        per_payment_msat: Option<u64>,
+        bound: PerCallBound,
         now: i64,
     ) -> Result<(), BudgetRefusal> {
         if let Some(largest) = per_payment_msat {
@@ -636,10 +708,7 @@ impl GrantBudget {
         {
             return Err(BudgetRefusal::VelocityLimit);
         }
-        match per_payment_msat {
-            None => self.reserve(charges)?,
-            Some(_) => self.reserve_within(charges, false)?,
-        }
+        self.reserve_within(charges, bound)?;
         if count > 0 {
             self.breaker_state
                 .buckets
@@ -802,11 +871,12 @@ impl GrantBudget {
 
     /// Check a call's charges against every bound and, only if all pass,
     /// reserve them. Either every charge is reserved or none is.
+    #[cfg(test)]
     fn reserve(&mut self, charges: &[Charge]) -> Result<(), BudgetRefusal> {
-        self.reserve_within(charges, true)
+        self.reserve_within(charges, PerCallBound::Total)
     }
 
-    fn reserve_within(&mut self, charges: &[Charge], per_call_bound: bool) -> Result<(), BudgetRefusal> {
+    fn reserve_within(&mut self, charges: &[Charge], bound: PerCallBound) -> Result<(), BudgetRefusal> {
         let mut call_total: u64 = 0;
         let mut per_recipient: BTreeMap<&str, u64> = BTreeMap::new();
         for charge in charges {
@@ -832,7 +902,14 @@ impl GrantBudget {
                     max_msat: self.per_call_max_msat,
                 })?;
         }
-        if per_call_bound && call_total > self.per_call_max_msat {
+        let over = match bound {
+            PerCallBound::Total => call_total > self.per_call_max_msat,
+            PerCallBound::EachRecipient => per_recipient
+                .values()
+                .any(|leg| *leg > self.per_call_max_msat),
+            PerCallBound::Unbounded => false,
+        };
+        if over {
             return Err(BudgetRefusal::PerCall {
                 max_msat: self.per_call_max_msat,
             });
@@ -891,6 +968,17 @@ impl GrantBudget {
             self.used_by_recipient.remove(recipient);
         }
     }
+}
+
+/// What the stored per-payment maximum bounds in one reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PerCallBound {
+    /// The sum of every charge: payments and other single-purpose debits.
+    Total,
+    /// Each recipient's share: a messaging call, possibly a room fan-out.
+    EachRecipient,
+    /// Nothing here: a call's hold or offer is bounded per payment instead.
+    Unbounded,
 }
 
 /// One payment a call intends to make.
@@ -1046,9 +1134,10 @@ pub struct GrantView {
     pub remaining_msat: u64,
     /// The stored per-payment maximum the owner approved, msat.
     pub per_call_max_msat: u64,
-    /// The most one message, file, room send, first-contact admission or
-    /// other non-call payment may carry, msat: the stored maximum held to the
-    /// messaging cap.
+    /// The most one message, file, room member's leg, first-contact
+    /// admission or other non-call payment may carry, msat: the stored
+    /// maximum held to the messaging cap. A whole room send is also held to
+    /// [`ROOM_FANOUT_TOTAL_MAX_MSAT`].
     #[serde(default)]
     pub message_per_payment_max_msat: u64,
     /// The most one call payment (a block, or an offer) may carry, msat: the
@@ -1400,6 +1489,49 @@ mod envelope_tests {
         // An owner console grant is unaffected by envelopes.
         let mut console = GrantBudget::from_terms(&GrantTerms::new(10_000));
         console.reserve_at(&[charge("zz", 1_000)], 0).unwrap();
+    }
+
+    #[test]
+    fn a_room_send_on_relation_envelopes_is_bounded_per_leg_and_reserved_whole() {
+        let mut b = GrantBudget::relations();
+        for member in ["aa", "bb", "cc"] {
+            b.open_envelope(member, 20_000, 6_000, 100);
+        }
+        assert_eq!(b.per_call_max_msat, 6_000);
+        let room = [charge("aa", 2_001), charge("bb", 2_001), charge("cc", 2_001)];
+        // A payment keeps the summed cap; a messaging fan-out is per leg.
+        assert!(matches!(
+            b.reserve_at(&room, 50),
+            Err(BudgetRefusal::PerCall { max_msat: 6_000 })
+        ));
+        check_messaging_legs(&room, b.messaging_per_call_max_msat()).unwrap();
+        b.reserve_messaging_at(&room, 50).unwrap();
+        assert_eq!(b.used_msat, 6_003);
+        // A member without a live envelope refuses the whole send.
+        let used = b.used_msat;
+        assert!(matches!(
+            b.reserve_messaging_at(&[charge("aa", 1_000), charge("dd", 1_000)], 50),
+            Err(BudgetRefusal::Recipient { .. })
+        ));
+        assert_eq!(b.used_msat, used);
+        assert_eq!(b.used_by_recipient.get("aa"), Some(&2_001));
+        // One recipient over its leg cap, or a send over the room ceiling.
+        assert!(matches!(
+            check_messaging_legs(&[charge("aa", 6_001)], 6_000),
+            Err(BudgetRefusal::PerCall { max_msat: 6_000 })
+        ));
+        assert!(matches!(
+            check_messaging_legs(
+                &[charge("aa", 6_000), charge("bb", 6_000), charge("cc", 6_000), charge("dd", 1)],
+                6_000
+            ),
+            Err(BudgetRefusal::PerCall { max_msat: ROOM_FANOUT_TOTAL_MAX_MSAT })
+        ));
+        check_messaging_legs(
+            &[charge("aa", 6_000), charge("bb", 6_000), charge("cc", 6_000)],
+            6_000,
+        )
+        .unwrap();
     }
 
     #[test]

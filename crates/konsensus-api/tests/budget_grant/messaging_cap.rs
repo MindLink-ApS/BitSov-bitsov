@@ -331,10 +331,10 @@ async fn messaging_grants_preserve_tighter_approved_limits() {
 }
 
 #[tokio::test]
-async fn console_room_fanout_is_capped_as_one_call() {
+async fn console_room_fanout_caps_each_leg_under_a_room_ceiling() {
     let mut fx = fixture().await;
     let mut members = Vec::new();
-    for n in 0..2 {
+    for n in 0..3 {
         let identity = konsensus_core::NodeIdentity::from_mnemonic(
             "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
             &format!("room-peer-{n}"),
@@ -388,36 +388,39 @@ async fn console_room_fanout_is_capped_as_one_call() {
     let token = fx
         .grant(None, GrantTerms::new(200_000).per_call(20_000))
         .await;
-    for peer in &members {
-        fx.state
-            .peer_prices
-            .update_kind_price(*peer, 100, 3_500, 850_000)
-            .await;
-    }
+    // Room rule (owner GO, 3 Dec 2026): each leg is held to 6,000 msat and
+    // the send to 18,000 msat, as one all-or-nothing reservation.
+    let price = |fx: &Fx, prices: [u64; 3]| {
+        let state = Arc::clone(&fx.state);
+        let members = members.clone();
+        async move {
+            for (peer, msat) in members.iter().zip(prices) {
+                state.peer_prices.update_kind_price(*peer, 100, msat, 850_000).await;
+            }
+        }
+    };
     let body = json!({"recipient": id, "is_room": true, "kind": 100, "plaintext": "capped", "max_total_msat": 20_000});
+    // One leg over 6,000 msat: no member is paid.
+    price(&fx, [2_001, 6_001, 2_001]).await;
     let (status, result) = fx
-        .call(
-            "POST",
-            "/api/v1/messages/compose",
-            Some(body.clone()),
-            Some(&token),
-        )
+        .call("POST", "/api/v1/messages/compose", Some(body.clone()), Some(&token))
         .await;
     assert_budget_exceeded(status, &result, "per_call");
     assert_eq!(fx.wallet.money(), 0);
     assert_eq!(fx.used(), 0);
-    for peer in &members {
-        fx.state
-            .peer_prices
-            .update_kind_price(*peer, 100, 3_000, 850_000)
-            .await;
-    }
+    // Three legs at 2,001 msat: 6,003 msat in all, above the old summed cap.
+    price(&fx, [2_001, 2_001, 2_001]).await;
     let (status, result) = fx
         .call("POST", "/api/v1/messages/compose", Some(body), Some(&token))
         .await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    assert_eq!(fx.wallet.left(), 6_000);
-    assert_eq!(fx.used(), 6_000);
+    let rows = result["member_outcomes"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{result}");
+    assert!(rows.iter().all(|r| r["status"] == "settled"), "{result}");
+    // Exactly one payment per member.
+    assert_eq!(fx.wallet.money(), 3);
+    assert_eq!(fx.wallet.left(), 6_003);
+    assert_eq!(fx.used(), 6_003);
 }
 
 #[tokio::test]
