@@ -43,6 +43,8 @@ use crate::onboarding::funding_poll;
 
 /// All dependencies needed by the session/control event handler task.
 pub(crate) struct SessionHandlerDeps {
+    /// Catalogue v0: what we publish and what settled contacts sent us.
+    pub catalogue: konsensus_core::catalogue::CatalogueStore,
     pub content_server: Option<Arc<crate::content_server::ContentServer>>,
     pub front_door: konsensus_api::handlers::front_door::FrontDoorStore,
     pub privacy: crate::config::PrivacyConfig,
@@ -233,6 +235,9 @@ fn refuse_unpaid_control(event: &ControlEvent, membrane: &Membrane) -> bool {
             (privileged, PrePaymentReason::LightningInfoBeforePayment)
         }
         GossipReceived { privileged, .. } => (privileged, PrePaymentReason::GossipBeforePayment),
+        CatalogueReceived { privileged, .. } => {
+            (privileged, PrePaymentReason::CatalogueBeforePayment)
+        }
         // Connecting is not a refused frame. Invoice requests and responses
         // have binding/bootstrap exceptions and are counted at their decision.
         _ => return false,
@@ -257,6 +262,7 @@ struct DeliveryControl {
 /// Runs the session/control event handler loop.
 pub(crate) async fn run(deps: SessionHandlerDeps) {
     let SessionHandlerDeps {
+        catalogue,
         content_server,
         front_door,
         privacy,
@@ -411,6 +417,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                             mock_lightning,
                             min_admission_cost_msat,
                         ).await;
+                        send_catalogue(&peer_id, &catalogue, &transport).await;
                     }
 
                     ControlEvent::PrekeyOffer { peer_id, bundle, privileged, connection, received_at } => {
@@ -726,6 +733,13 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                         }
                     }
 
+                    ControlEvent::CatalogueReceived { peer_id, entries, privileged } => {
+                        if !privileged {
+                            continue;
+                        }
+                        handle_catalogue_received(&peer_id, &entries, &catalogue);
+                    }
+
                     ControlEvent::GossipReceived { from_peer, envelope, privileged } => {
                         if !privileged {
                             continue;
@@ -942,6 +956,48 @@ async fn send_lightning_info(
 }
 
 // ── Individual event handlers ─────────────────────────────────────────────
+
+/// Catalogue v0: send our whole signed list to a settled contact that just
+/// connected. Nothing is sent unless the owner turned publishing on.
+pub(crate) async fn send_catalogue(
+    peer_id: &NodeId,
+    catalogue: &konsensus_core::catalogue::CatalogueStore,
+    transport: &Arc<NoiseTransport>,
+) {
+    let entries = catalogue.publishable();
+    if entries.is_empty() {
+        return;
+    }
+    let count = entries.len();
+    if let Err(e) = transport.send_frame(peer_id, &Frame::CatalogueEntries { entries }).await {
+        warn!(peer = %peer_id, error = %e, "failed to send catalogue entries");
+    } else {
+        debug!(peer = %peer_id, count, "catalogue entries sent");
+    }
+}
+
+/// Keep a settled contact's catalogue list. Each entry is checked in the
+/// store: signed by this very contact, open-source licence, our network.
+pub(crate) fn handle_catalogue_received(
+    peer_id: &NodeId,
+    entries: &[String],
+    catalogue: &konsensus_core::catalogue::CatalogueStore,
+) {
+    let update = catalogue.accept_from_contact(peer_id, entries);
+    if update.too_soon {
+        debug!(peer = %peer_id, "catalogue list ignored: sent again too soon");
+    } else if update.refused > 0 {
+        info!(
+            peer = %peer_id,
+            accepted = update.accepted,
+            refused = update.refused,
+            reason = %update.first_refusal.map(|e| e.to_string()).unwrap_or_default(),
+            "catalogue entries refused"
+        );
+    } else {
+        debug!(peer = %peer_id, accepted = update.accepted, "catalogue list kept");
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_peer_connected(

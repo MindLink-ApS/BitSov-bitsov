@@ -149,6 +149,13 @@ pub const MAX_PEER_EXCHANGE_ENTRIES: usize = 64;
 /// an unbounded `String` (validate-before-allocate gap).
 pub const MAX_PEER_LABEL_BYTES: usize = 256;
 
+/// Max entries in one `CatalogueEntries` frame (one seller's whole list).
+pub const MAX_CATALOGUE_ENTRIES: usize = konsensus_core::catalogue::MAX_ENTRIES_PER_SELLER;
+
+/// Max UTF-8 bytes of one entry in a `CatalogueEntries` frame. Longer entries
+/// are refused at decode, before the string is copied.
+pub const MAX_CATALOGUE_ENTRY_BYTES: usize = konsensus_core::catalogue::MAX_ENTRY_BYTES;
+
 /// Max UTF-8 bytes of `StarterRequest.network`.
 ///
 /// Honest values are `signet` and `regtest`. 32 bytes still lets a wrong
@@ -561,6 +568,41 @@ mod bounded {
         }
 
         bounded_json::sequence(deserializer, PeerVisitor)
+    }
+
+    /// Deserialize a catalogue list: at most [`MAX_CATALOGUE_ENTRIES`] strings
+    /// of at most [`MAX_CATALOGUE_ENTRY_BYTES`] bytes each.
+    pub fn catalogue_entries<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct EntriesVisitor;
+
+        impl<'de> Visitor<'de> for EntriesVisitor {
+            type Value = Vec<String>;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, "a list of at most {MAX_CATALOGUE_ENTRIES} catalogue entries")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Vec<String>, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut out: Vec<String> = Vec::new();
+                while let Some(LimitedString::<MAX_CATALOGUE_ENTRY_BYTES>(entry)) = seq.next_element()? {
+                    if out.len() >= MAX_CATALOGUE_ENTRIES {
+                        return Err(de::Error::custom(format!(
+                            "catalogue list exceeds maximum of {MAX_CATALOGUE_ENTRIES} entries"
+                        )));
+                    }
+                    out.push(entry);
+                }
+                Ok(out)
+            }
+        }
+
+        bounded_json::sequence(deserializer, EntriesVisitor)
     }
 
     /// Deserialize an `Option<String>` peer label whose UTF-8 byte length must
@@ -1278,6 +1320,20 @@ pub enum Frame {
     /// Valid gossip kinds: `KIND_WEB_MANIFEST` (510), `KIND_PAGE_RESPONSE` (501).
     /// Other kinds are rejected.
     Gossip(#[serde(deserialize_with = "bounded_envelope::deserialize")] Box<UkmEnvelope>),
+
+    /// The sender's whole catalogue list (`docs/design/CATALOGUE-V0.md`).
+    ///
+    /// Sent only to settled contacts, and acted on only from a privileged
+    /// connection. Each string is one signed entry as JSON; the receiver
+    /// checks every signature, licence and network itself and keeps only
+    /// entries the sender signed. It replaces the sender's previous list; an
+    /// empty list withdraws it. Older nodes do not know this frame and count
+    /// it as one invalid frame, so it is only sent when the owner turns
+    /// publishing on.
+    CatalogueEntries {
+        #[serde(deserialize_with = "bounded::catalogue_entries")]
+        entries: Vec<String>,
+    },
 }
 
 /// Signed offer for one paid exchange. The response snapshot is encrypted to

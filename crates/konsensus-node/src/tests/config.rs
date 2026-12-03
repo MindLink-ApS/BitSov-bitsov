@@ -4356,3 +4356,69 @@ fn the_build_platform_picks_its_own_core_data_dir() {
     };
     assert_eq!(CoreDataDirOs::current(), expected);
 }
+
+const CATALOGUE_BASE: &str = r#"
+[identity]
+mnemonic_file = "/tmp/m.txt"
+[network]
+[lightning]
+backend = "mock"
+[chain]
+backend = "mock"
+[storage]
+backend = "sqlite"
+"#;
+
+const CATALOGUE_ENTRY: &str = r#"
+[[catalogue.entries]]
+id = "voice-notes"
+name = "Voice notes"
+source_url = "https://example.org/voice-notes"
+licence = "MIT"
+service = "messages"
+price = { unit = "message", msat = 2000 }
+"#;
+
+#[test]
+fn catalogue_is_off_by_default_and_parses_when_on() {
+    let off: NodeConfig = toml::from_str(CATALOGUE_BASE).unwrap();
+    assert!(!off.catalogue.enabled && !off.catalogue.publish && off.catalogue.entries.is_empty());
+    let identity = konsensus_core::NodeIdentity::generate().unwrap().1;
+    let settings = off.catalogue.settings(&identity, Some("regtest")).unwrap();
+    assert!(settings.network.is_none() && !settings.publish && settings.own.is_empty());
+
+    let on: NodeConfig = toml::from_str(&format!(
+        "{CATALOGUE_BASE}\n[catalogue]\nenabled = true\npublish = true\n{CATALOGUE_ENTRY}"
+    ))
+    .unwrap();
+    on.catalogue.validate(Some("signet")).unwrap();
+    let settings = on.catalogue.settings(&identity, Some("signet")).unwrap();
+    assert!(settings.publish);
+    assert_eq!(settings.own.len(), 1);
+    assert_eq!(settings.own[0].verify("signet").unwrap(), *identity.node_id());
+}
+
+#[test]
+fn catalogue_config_refuses_what_it_cannot_publish() {
+    let parse = |extra: &str| -> NodeConfig {
+        toml::from_str(&format!("{CATALOGUE_BASE}\n{extra}")).unwrap_or_else(|e| panic!("{extra}: {e}"))
+    };
+    // Publish without enabled.
+    assert!(parse("[catalogue]\npublish = true\n").catalogue.validate(Some("signet")).is_err());
+    // Mainnet, or a backend that states no network.
+    let on = parse(&format!("[catalogue]\nenabled = true\n{CATALOGUE_ENTRY}"));
+    assert!(on.catalogue.validate(Some("bitcoin")).is_err());
+    assert!(on.catalogue.validate(None).is_err());
+    // A closed licence stops the node; it is never skipped.
+    let closed = parse(&format!("[catalogue]\nenabled = true\n{}", CATALOGUE_ENTRY.replace("\"MIT\"", "\"BUSL-1.1\"")));
+    let error = closed.catalogue.validate(Some("signet")).unwrap_err().to_string();
+    assert!(error.contains("open-source"), "{error}");
+    // The same id twice.
+    let twice = parse(&format!("[catalogue]\nenabled = true\n{CATALOGUE_ENTRY}{CATALOGUE_ENTRY}"));
+    assert!(twice.catalogue.validate(Some("signet")).is_err());
+    // A first-party id that is not a node id.
+    let bad_id = parse("[catalogue]\nenabled = true\nfirst_party_nodes = [\"nope\"]\n");
+    assert!(bad_id.catalogue.validate(Some("signet")).is_err());
+    // Unknown keys are refused.
+    assert!(toml::from_str::<NodeConfig>(&format!("{CATALOGUE_BASE}\n[catalogue]\nenable = true\n")).is_err());
+}

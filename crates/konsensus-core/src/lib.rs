@@ -8,6 +8,7 @@
 pub mod logging;
 pub mod offline_safety;
 pub mod calendar;
+pub mod catalogue;
 pub mod card_cache;
 pub mod contracts;
 pub mod envelope;
