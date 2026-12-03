@@ -104,10 +104,13 @@ impl Beats {
 /// sees it: this is what C charges on its hop towards `node`, and what `node`'s
 /// invoices carry in their route hints.
 ///
-/// `None` until `node` has received C's current policy. C moves a new private
-/// channel off LDK's stock fee when the channel becomes ready, so its first
-/// channel_update can still carry the stock fee; the update with the new fee
-/// follows. Callers poll this, so a policy that never reaches the peer still
+/// `None` until the policy `node` holds equals C's current channel config.
+/// New channels start on C's configured fee, so on a fresh channel this only
+/// waits for C's first channel_update to arrive. A mismatch also occurs after
+/// C changes the config (for example a hub tariff applied on ChannelReady)
+/// until the new update reaches `node`. This helper does not check that the
+/// stock fee is never sent; `peer_never_sees_the_stock_fee_on_a_new_private_channel`
+/// does. Callers poll this, so a policy that never reaches the peer still
 /// fails their wait.
 fn hop_policy(node: &ldk_node::Node, c: &ldk_node::Node) -> Option<(u64, u64)> {
     let c_id = c.node_id();

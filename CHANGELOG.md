@@ -5,6 +5,14 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- `GET /api/v1/peers`, `GET /api/v1/peers/:node_id` and the add and update
+  responses carry an optional `ln_pubkey`: the contact's Lightning node key
+  (compressed, lowercase hex), present only when the contact's identity key
+  signed it. It is absent when no verified key is held (none announced since
+  the contact last connected, or its latest announcement was unsigned or
+  invalid). A client can match it against its own channel list to tell a
+  contact on a direct channel from a routed one. Additive; existing fields are
+  unchanged.
 - Fresh Full `init` and `restore` start on the owner's own chain tip: `[chain]
   backend = "bitcoind"` on loopback with the Core RPC port and cookie path of
   the chosen `--network` (signet `38332` and `signet/.cookie`, regtest
