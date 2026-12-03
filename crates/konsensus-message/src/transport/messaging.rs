@@ -860,6 +860,16 @@ pub(super) fn spawn_reader_task(
                         warn!(peer = %peer_id, error = %e, "failed to send GossipReceived control event");
                     }
                 }
+                Frame::CatalogueEntries { entries } => {
+                    debug!(peer = %peer_id, count = entries.len(), "received catalogue entries");
+                    // Plain `privileged`: only a settled contact's list is kept.
+                    if let Err(e) = control_tx
+                        .send(ControlEvent::CatalogueReceived { peer_id, entries, privileged })
+                        .await
+                    {
+                        warn!(peer = %peer_id, error = %e, "failed to send CatalogueReceived control event");
+                    }
+                }
                 Frame::CallMedia { call_id, seq, data } => {
                     // Reject strangers and excess traffic before it can
                     // compete with other peers in the shared media channel.

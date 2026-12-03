@@ -7,7 +7,7 @@ use serde::Serialize;
 
 const BUCKET_MS: u64 = 3_600_000;
 const CAPACITY: usize = 24;
-const REASONS: [PrePaymentReason; 9] = [
+const REASONS: [PrePaymentReason; 10] = [
     PrePaymentReason::SessionBeforePayment,
     PrePaymentReason::DeliveryBeforePayment,
     PrePaymentReason::PriceBeforePayment,
@@ -17,6 +17,7 @@ const REASONS: [PrePaymentReason; 9] = [
     PrePaymentReason::InvoiceErrorBeforePayment,
     PrePaymentReason::AdmissionRequired,
     PrePaymentReason::StarterBeforeInvite,
+    PrePaymentReason::CatalogueBeforePayment,
 ];
 
 /// Fixed vocabulary: no peer, address, request identifier or attacker text.
@@ -41,6 +42,8 @@ pub enum PrePaymentReason {
     AdmissionRequired,
     /// Starter control traffic requires an invite-privileged session.
     StarterBeforeInvite,
+    /// Catalogue lists are kept only from settled contacts.
+    CatalogueBeforePayment,
 }
 
 #[derive(Clone, Copy, Default)]

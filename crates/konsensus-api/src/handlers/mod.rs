@@ -3,6 +3,7 @@
 pub mod auth_routes;
 pub mod browse;
 pub mod calendar;
+pub mod catalogue;
 pub mod calls;
 pub mod chain;
 pub mod content;

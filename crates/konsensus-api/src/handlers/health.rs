@@ -476,6 +476,9 @@ async fn status(
             if super::messages::operations::held::network_allows(&state) {
                 capabilities.push(super::messages::operations::held::CAPABILITY);
             }
+            if state.catalogue.enabled() {
+                capabilities.push(super::catalogue::CAPABILITY);
+            }
             if state.call_reply_free {
                 capabilities.push(konsensus_core::payloads::call::FREE_REPLY_CAPABILITY);
             }
