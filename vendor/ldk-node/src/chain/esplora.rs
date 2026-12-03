@@ -111,12 +111,11 @@ impl EsploraChainSource {
 		self.submission.as_ref().map(|gate| gate.submission_allowed(txid)).unwrap_or(true)
 	}
 
-	fn begin_submission(&self, txid: Txid) -> bool {
-		self.submission.as_ref().map(|gate| gate.begin_submission(txid)).unwrap_or(true)
-	}
-
-	fn finish_submission(&self, txid: Txid) -> bool {
-		self.submission.as_ref().map(|gate| gate.finish_submission(txid)).unwrap_or(true)
+	fn begin_submission(&self, txid: Txid) -> Option<crate::tx_broadcaster::SubmissionGuard> {
+		match self.submission.as_ref() {
+			Some(gate) => gate.begin_submission(txid),
+			None => Some(crate::tx_broadcaster::SubmissionGuard::untracked()),
+		}
 	}
 
     pub(super) fn set_transport(&mut self, transport: Arc<dyn esplora_client::r#async::HttpTransport>) {
@@ -424,11 +423,12 @@ impl EsploraChainSource {
                 tokio::time::sleep(delay).await;
             }
             // Marks the POST in flight only if the permit still allows it.
-            if !self.begin_submission(txid) {
+            // Dropping this future (worker stopped) ends the submission too.
+            let Some(guard) = self.begin_submission(txid) else {
                 return Ok(None);
-            }
-            // Do not drop the POST when the bound elapses. finish_submission
-            // runs only after broadcast returns, so a release cannot treat the
+            };
+            // Do not drop the POST when the bound elapses. The guard finishes
+            // only after broadcast returns, so a release cannot treat the
             // inputs as free while this call can still reach the server.
             let (result, past_bound) = {
                 let mut call = std::pin::pin!(self.esplora_client.broadcast(tx));
@@ -454,7 +454,7 @@ impl EsploraChainSource {
                 );
             }
             // A release or the quiet window during the POST makes the outcome ambiguous.
-            if !self.finish_submission(txid) {
+            if !guard.finish() {
                 return Ok(None);
             }
             if matches!(&result, Err(esplora_client::Error::HttpResponse { status: 429, .. })) {

@@ -361,10 +361,15 @@ impl LocalSpends {
 		Ok(())
 	}
 
-	pub(super) fn finalized(&mut self, tx: &Transaction) -> Result<(), Error> {
+	/// Pushes each txid whose reservation this removed onto `removed`, also
+	/// those removed before an error.
+	pub(super) fn finalized(
+		&mut self, tx: &Transaction, removed: &mut Vec<Txid>,
+	) -> Result<(), Error> {
 		let txid = tx.compute_txid();
 		if self.spends.contains_key(&txid) {
 			self.abandon(txid)?;
+			removed.push(txid);
 		}
 		// A replacement past ANTI_REORG_DELAY spends the shared claim/input.
 		// Its abandoned variants must not strand their additional fee inputs.
@@ -383,6 +388,7 @@ impl LocalSpends {
 			.collect();
 		for id in superseded {
 			self.abandon(id)?;
+			removed.push(id);
 		}
 		Ok(())
 	}

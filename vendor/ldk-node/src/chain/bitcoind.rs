@@ -634,7 +634,8 @@ impl BitcoindChainSource {
 		for tx in &package {
 			let stand_in = stand_in.clone();
 			let owned = tx.clone();
-			super::submit_while_reserved(submission, &self.logger, tx, async move {
+			// The RPC future is cancelled with this one, so it needs no hold.
+			super::submit_while_reserved(submission, &self.logger, tx, |_hold| async move {
 				if let Some(stand_in) = stand_in {
 					stand_in.submit(&owned).await;
 					return;
