@@ -1,4 +1,6 @@
-//! Durable single-recipient compose operations. Recovery never dispatches money.
+//! Durable single-recipient compose operations. Recovery never dispatches money,
+//! except a held message (deliver when reachable) whose recipient is back: that
+//! is paid once, at the re-quoted price and within the sender's caps.
 use super::compose::{ComposeRequest, ComposeResponse};
 use crate::{
     error::ApiError,
@@ -24,8 +26,21 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod held;
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Recovery {
+    /// Caps consented to by a `deliver_when_reachable` compose (`held`).
+    #[serde(default)]
+    held: Option<held::HeldTerms>,
+    /// Routing-fee ceiling authorized for the admission now in flight.
+    #[serde(default)]
+    admission_fee_ceiling_msat: u64,
+    /// Every settled re-admission, all-in, summed per payment: its principal
+    /// plus its actual fee, or the fee ceiling authorized for it when the
+    /// backend does not report the fee.
+    #[serde(default)]
+    readmission_spent_msat: u64,
     /// Original offer binding, retained with caller provenance for closing.
     #[serde(default)]
     call_offer: Option<String>,
@@ -273,6 +288,7 @@ impl Operation {
         op.admission_payment_hash = Some(hash);
         data.admission_pending = true;
         data.admission_expected_msat = amount;
+        data.admission_fee_ceiling_msat = debit.fee_limit(&self.state, amount);
         data.admission_is_readmission = readmission;
         data.admission_reservation = debit.reservation();
         encode(&mut op, &data)?;
@@ -308,6 +324,7 @@ impl Operation {
             if data.admission_is_readmission {
                 let prior = if op.readmission_msat == 0 { Some(0) } else { data.readmission_fee_paid_msat };
                 data.readmission_fee_paid_msat = prior.and_then(|a| crate::handlers::payments::fee_paid_msat(&self.state.lightning_backend, details).and_then(|b| a.checked_add(b)));
+                record_readmission_spend(&mut data, &self.state.lightning_backend, details);
                 op.readmission_msat = op
                     .readmission_msat
                     .saturating_add(details.amount_msat as i64);
@@ -568,6 +585,9 @@ async fn materialize(
         ));
     }
     op.version += 1;
+    if let Ok(data) = recovery(op) {
+        held::restore_plaintext(state, op, &data, &env.id).await;
+    }
     Ok(())
 }
 
@@ -603,6 +623,7 @@ fn response(backend: &str, op: &OutboxOperation, delivered: bool) -> Result<Comp
         delivered,
         amount_msat: (op.settled_msat as u64).saturating_add(data.admission_msat),
         readmission_msat: (op.readmission_msat > 0).then_some(op.readmission_msat as u64),
+        held_until: op.held_until,
     })
 }
 fn contextual(error: ApiError, op: &OutboxOperation) -> ApiError {
@@ -824,6 +845,16 @@ async fn compose_locked(
     policy: super::compose::ComposePolicy,
 ) -> Result<Json<ComposeResponse>, ApiError> {
     let digest = request_digest(&peer, &req)?;
+    // Sender-held delivery applies only to a new operation for an offline
+    // contact; a connected contact is paid now, as without the opt-in.
+    // A row whose hold was recorded but never sealed is only ever finished
+    // as a hold, whatever this retry asks or the contact's link.
+    let existing = state.storage.get_outbox_operation(&id).await.map_err(storage)?;
+    if existing.as_ref().is_some_and(|op| held::unsealed(op, &digest))
+        || (existing.is_none() && req.deliver_when_reachable && !state.transport.is_connected(&peer).await)
+    {
+        return held::compose(auth, state, req, references, peer, id, digest, existing).await;
+    }
     let mut op = OutboxOperation::prepared(id.clone(), peer.to_hex(), req.kind, digest.clone());
     encode(
         &mut op,
@@ -858,6 +889,18 @@ async fn compose_locked(
         if op.request_hash != digest {
             return Err(mismatch(&op));
         }
+        // A held message is never paid or re-sealed from a POST. One that an
+        // earlier attempt left `prepared` or `released` goes back on hold if
+        // its message is proven unpaid, or to payment recovery if not.
+        if matches!(op.state.as_str(), "prepared" | "released") {
+            held::rehold_if_unpaid(&state, &mut op).await?;
+        }
+        if op.state == "held" {
+            return Ok(Json(response(&state.lightning_backend, &op, false)?));
+        }
+        if op.state == "expired_unpaid" {
+            return Err(contextual(ApiError::OperationConflict("operation_expired_unpaid"), &op));
+        }
         recover_budget(&state, &mut op).await?;
         // Pre-fix rows may have terminalized incomplete settlement as failed_paid.
         // Reopen those only; genuine terminal rejects stay failed_paid.
@@ -884,6 +927,8 @@ async fn compose_locked(
         }
         match op.state.as_str() {
             "acked" => return Ok(Json(response(&state.lightning_backend, &op, true)?)),
+            // Recovery above may have put a held message back on hold.
+            "held" => return Ok(Json(response(&state.lightning_backend, &op, false)?)),
             "paid" | "sent" | "rejected_retryable" => {
                 let delivered = resend(&state, &op, Some(req.plaintext.as_bytes())).await?;
                 return wait_response(&state, &id, req.wait_ack_ms, delivered).await;
@@ -1187,8 +1232,8 @@ pub(super) async fn abandon_operation(
     if op.state == "abandoned" {
         crate::calls::release_abandoned(state.storage.as_ref(), &id).await.map_err(storage)?;
     }
-    if matches!(op.state.as_str(), "prepared" | "released")
-        && proven_unpaid(&state, &op, &data).await
+    if (op.state == "held" && held::unpaid(&op, &data))
+        || (matches!(op.state.as_str(), "prepared" | "released") && proven_unpaid(&state, &op, &data).await)
     {
         recover_budget(&state, &mut op).await?;
         data = recovery(&op)?;
@@ -1258,7 +1303,8 @@ pub(super) async fn record_undispatched_admission(
     queue_message_resolution(&mut data, 0, Some(0));
     data.admission_pending = false;
     data.execution_id = None;
-    op.state = "prepared".into();
+    // A held message goes back on hold, never to an unswept `prepared`.
+    op.state = held::undispatched_state(&op, &data).into();
     encode(&mut op, &data)?;
     save(state, &mut op).await?;
     drain_resolutions(state, &mut op).await
@@ -1398,7 +1444,7 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
                 }
                 queue_message_resolution(&mut data, 0, Some(0));
                 data.execution_id = None;
-                op.state = "prepared".into();
+                op.state = held::undispatched_state(op, &data).into();
                 encode(op, &data)?;
                 save(state, op).await?;
                 drain_resolutions(state, op).await?;
@@ -1434,6 +1480,7 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
                     if principal > 0 {
                         let prior = if op.readmission_msat == 0 { Some(0) } else { data.readmission_fee_paid_msat };
                         data.readmission_fee_paid_msat = prior.and_then(|a| crate::handlers::payments::fee_paid_msat(&state.lightning_backend, &details).and_then(|b| a.checked_add(b)));
+                        record_readmission_spend(&mut data, &state.lightning_backend, &details);
                     }
                     op.readmission_msat = op.readmission_msat.saturating_add(principal as i64);
                 } else {
@@ -1456,7 +1503,7 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
                 // liability. A new POST must pass today's caps and grant checks.
                 data.reservation = None;
                 data.execution_id = None;
-                op.state = "prepared".into();
+                op.state = held::undispatched_state(op, &data).into();
                 encode(op, &data)?;
                 save(state, op).await?;
                 drain_resolutions(state, op).await?;
@@ -1479,7 +1526,7 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
         queue_message_resolution(&mut data, 0, Some(0));
         data.reservation = None;
         data.execution_id = None;
-        op.state = "prepared".into();
+        op.state = held::undispatched_state(op, &data).into();
         encode(op, &data)?;
         save(state, op).await?;
         drain_resolutions(state, op).await?;
@@ -1550,6 +1597,11 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
             data.settlement = Some(details.clone());
             queue_message_resolution(&mut data, 0, Some(0));
             op.state = "released".into();
+            // A held message whose payment definitively failed is unpaid: it
+            // goes back on hold and is re-quoted, never left `released`.
+            if held::origin(op, &data) && held::message_unpaid(op, &data) {
+                held::rehold(op, &mut data);
+            }
             encode(op, &data)?;
             save(state, op).await?;
             drain_resolutions(state, op).await?;
@@ -1597,6 +1649,15 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
     }
     Ok(())
 }
+/// Add one settled re-admission to the per-payment spend: its actual fee when
+/// the backend reports it, else the ceiling authorized for that payment.
+fn record_readmission_spend(data: &mut Recovery, backend: &str, details: &PaymentDetails) {
+    let fee = crate::handlers::payments::fee_paid_msat(backend, details).unwrap_or(data.admission_fee_ceiling_msat);
+    data.readmission_spent_msat = data.readmission_spent_msat
+        .saturating_add(details.amount_msat)
+        .saturating_add(fee);
+}
+
 fn settlement_preimage(details: &PaymentDetails) -> Option<[u8; 32]> {
     details
         .preimage
@@ -1735,6 +1796,13 @@ pub async fn reconcile_operations(state: &Arc<AppState>) -> Result<(), ApiError>
             // A call signal's reservation follows its operation here too, and
             // before any resend (review N1).
             crate::calls::settle_operation(state, &op, true).await;
+            // A paid held message whose cache entry a stop lost gets it back,
+            // whether or not it is due for a resend.
+            if matches!(op.state.as_str(), "paid" | "sent" | "rejected_retryable") {
+                if let (Ok(data), Some(Ok(id))) = (recovery(&op), op.message_id.as_deref().map(MessageId::from_hex)) {
+                    held::restore_plaintext(state, &op, &data, &id).await;
+                }
+            }
             if op.state == "paid" || handover_deferred(&op) {
                 recover_paid(state, &mut op).await?;
             }
@@ -1746,6 +1814,9 @@ pub async fn reconcile_operations(state: &Arc<AppState>) -> Result<(), ApiError>
         }
     }
     prune_paces(state, &ids);
+    if let Err(error) = held::sweep(state).await {
+        tracing::warn!(%error, "held operation sweep deferred");
+    }
     if let Err(error) = crate::calls::prune_free_reply_receipts(state).await {
         tracing::warn!(%error, "free call reply receipt cleanup deferred");
     }
@@ -1843,6 +1914,11 @@ async fn release_failed_prepared(state: &AppState) -> Result<(), ApiError> {
             if op.state != "prepared" || op.last_error.is_none() {
                 return Ok(());
             }
+            // A held message left `prepared` by an earlier build: back on hold
+            // when proven unpaid, else to payment recovery.
+            if held::rehold_if_unpaid(state, &mut op).await? {
+                return Ok(());
+            }
             let data = recovery(&op)?;
             if !proven_unpaid(state, &op, &data).await {
                 return Ok(());
@@ -1938,7 +2014,7 @@ async fn compact_terminal_operations(
             if op.accounting_pending
                 || op.recovery_compacted
                 || op.updated_at >= cutoff
-                || !matches!(op.state.as_str(), "acked" | "failed_paid" | "released" | "abandoned")
+                || !matches!(op.state.as_str(), "acked" | "failed_paid" | "released" | "abandoned" | "expired_unpaid")
             {
                 return Ok(());
             }

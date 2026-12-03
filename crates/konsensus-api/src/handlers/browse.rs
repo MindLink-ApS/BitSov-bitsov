@@ -242,6 +242,7 @@ async fn fetch(
             kind: KIND_PAGE_REQUEST,
             plaintext,
             references: vec![],
+            deliver_when_reachable: false,
         },
     )
     .await?;
