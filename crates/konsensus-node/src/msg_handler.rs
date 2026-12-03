@@ -1071,6 +1071,7 @@ pub(crate) async fn run(deps: MsgHandlerDeps) {
                             &plaintext_cipher,
                             &storage_for_recv,
                             &content_server_for_recv,
+                            &peer_registry_for_recv,
                             &front_door_for_recv,
                             &chain_for_recv,
                             &pricing_for_recv,
@@ -1352,6 +1353,7 @@ async fn decrypt_and_process(
     plaintext_cipher: &PlaintextCacheCipher,
     storage: &Arc<dyn konsensus_storage::Storage>,
     content_server: &Option<Arc<ContentServer>>,
+    peer_registry: &tokio::sync::RwLock<konsensus_message::PeerRegistry>,
     front_door: &konsensus_api::handlers::front_door::FrontDoorStore,
     chain: &Arc<dyn ChainProvider>,
     pricing: &Arc<dyn konsensus_core::traits::pricing::PricingEngine>,
@@ -1522,6 +1524,7 @@ async fn decrypt_and_process(
             sender,
             envelope,
             content_server,
+            peer_registry,
             front_door,
             pricing,
             identity,
@@ -1835,6 +1838,7 @@ async fn process_page_request(
     sender: &konsensus_core::types::NodeId,
     envelope: &konsensus_core::UkmEnvelope,
     content_server: &Option<Arc<ContentServer>>,
+    peer_registry: &tokio::sync::RwLock<konsensus_message::PeerRegistry>,
     front_door: &konsensus_api::handlers::front_door::FrontDoorStore,
     pricing: &Arc<dyn konsensus_core::traits::pricing::PricingEngine>,
     identity: &Arc<NodeIdentity>,
@@ -1861,6 +1865,15 @@ async fn process_page_request(
         priced_card_response(
             &page_req.request_id, front_door, identity, pricing.as_ref(), gate, chain, now,
         ).await
+    } else if page_req.path == konsensus_core::payloads::content::SURF_BUNDLE_PATH {
+        // Mesh surf v0: the whole bundle, to contacts only. A paid read from
+        // anyone else gets `Forbidden` and no pages (the quote refused it
+        // before payment; only a client that skipped the quote gets here).
+        let is_contact = peer_registry.read().await.contains(sender);
+        match content_server {
+            Some(cs) => cs.surf_response(page_req.request_id.clone(), is_contact),
+            None => crate::content_server::not_found(page_req.request_id.clone()),
+        }
     } else if let Some(cs) = content_server {
         cs.handle_request(&page_req)
     } else {

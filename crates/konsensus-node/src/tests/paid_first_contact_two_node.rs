@@ -585,6 +585,11 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
     let content_server = Arc::new(
         crate::content_server::ContentServer::new(crate::content_server::ContentServerConfig {
             content_dir: data_dir.join("pages"),
+            // Mesh surf on, from `data_dir/surf` (surf_two_node).
+            surf: Some(crate::content_server::SurfServeConfig {
+                dir: data_dir.join("surf"),
+                title: "Carol".into(),
+            }),
             ..Default::default()
         })
         .unwrap(),
@@ -2322,6 +2327,9 @@ async fn p2_replacement_after_classification_readmits_once_and_delivers() {
 
 #[path = "browse_two_node.rs"]
 mod browse_two_node;
+
+#[path = "surf_two_node.rs"]
+mod surf_two_node;
 
 /// #162: a settled chat promotes this connection, but buys no discovery act.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
