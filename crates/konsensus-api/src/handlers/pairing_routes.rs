@@ -566,12 +566,17 @@ pub struct FirstContactGrantBody {
     /// re-admission after a reconnect is paid from the budget without asking.
     #[serde(default)]
     pub contact_budget_msat: Option<u64>,
+    /// How long the confirmation stays usable, seconds, chosen by the owner
+    /// (60..=86400, cut at the budget grant's expiry). Omitted: five minutes.
+    /// For a client that sends unattended, the owner approves ahead of time.
+    #[serde(default)]
+    pub valid_for_secs: Option<i64>,
 }
 
 /// `POST /api/v1/pair/first-contact-grant` — owner-authenticated approval for
 /// a specific paired client and live budget, to contact this recipient for this
 /// amount. Needs a live budget grant and fits inside it; single use; expires
-/// after five minutes; memory only. The send then debits the budget grant once.
+/// after five minutes, or after the owner's `valid_for_secs`; memory only. The send then debits the budget grant once.
 /// A first contact without one is refused (`budget_exceeded`, reason
 /// `first_contact`). See `docs/SPEND_BUDGET_GRANTS.md`.
 async fn first_contact_grant(
@@ -582,12 +587,13 @@ async fn first_contact_grant(
     // ScopedAuth<Spend> rejects every paired token. Only the independent
     // owner's credential can issue this approval; spend delegation cannot mint it.
     let grant = service(&state)?
-        .grant_first_contact(
+        .grant_first_contact_valid_for(
             &body.client_id,
             &body.grant_op_id,
             &body.recipient,
             body.max_total_msat,
             body.contact_budget_msat,
+            body.valid_for_secs,
         )
         .map_err(ApiError::BudgetExceeded)?;
     state.audit_log.record(
@@ -599,6 +605,7 @@ async fn first_contact_grant(
             "recipient": grant.recipient,
             "max_total_msat": grant.max_total_msat,
             "contact_budget_msat": body.contact_budget_msat,
+            "valid_for_secs": body.valid_for_secs,
             "expires_at": grant.expires_at,
         })),
     );

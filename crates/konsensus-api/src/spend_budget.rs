@@ -61,6 +61,14 @@ pub const FIRST_CONTACT_CAPABILITY: &str = "first_contact_grant_v1";
 pub const FIRST_CONTACT_APPROVAL_WINDOW_SECS: i64 = 5 * 60;
 pub const FIRST_CONTACT_GRANT_TTL_SECS: i64 = FIRST_CONTACT_APPROVAL_WINDOW_SECS;
 
+/// Shortest and longest life the owner may choose instead of
+/// [`FIRST_CONTACT_GRANT_TTL_SECS`], for a client that sends while nobody is
+/// watching (an unattended program or agent). The owner names the recipient
+/// and the cap ahead of time; the confirmation is still single use, memory
+/// only, for one recipient, and never outlives its budget grant.
+pub const FIRST_CONTACT_MIN_VALIDITY_SECS: i64 = 60;
+pub const FIRST_CONTACT_MAX_VALIDITY_SECS: i64 = MAX_SPEND_GRANT_TTL_SECS;
+
 /// Largest first contact (admission + first message) a grant may cover:
 /// F1's aggregate safety ceiling for first contact, 100 sats.
 pub const FIRST_CONTACT_MAX_MSAT: u64 = 100_000;
@@ -71,7 +79,8 @@ pub const FIRST_CONTACT_MAX_MSAT: u64 = 100_000;
 /// First contact is never paid from a budget on its own: every new contact
 /// needs one of these, issued only while the client holds a live budget grant
 /// and only within that budget. It is single-use, expires after
-/// [`FIRST_CONTACT_GRANT_TTL_SECS`] (or with the budget grant, if sooner),
+/// [`FIRST_CONTACT_GRANT_TTL_SECS`], or after the life the owner chose (see
+/// [`FIRST_CONTACT_MAX_VALIDITY_SECS`]), or with the budget grant if sooner;
 /// lives in memory only and is never persisted, so a restart drops it.
 /// Paying it still debits the budget grant, once, for what actually settled.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

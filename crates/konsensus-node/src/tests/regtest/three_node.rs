@@ -325,6 +325,7 @@ async fn approve_contact(
             recipient: to.state.identity.node_id().to_hex(),
             max_total_msat: quote["total_msat"].as_u64().expect(QUOTE),
             contact_budget_msat,
+            valid_for_secs: None,
         },
         APPROVAL,
     )

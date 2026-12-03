@@ -60,6 +60,7 @@ async fn remote_owner_approval_is_readable_only_by_its_client_and_consumed_once(
     let result = control::handle(&s.fx.control(), ControlRequest::ApproveFirstContact {
         client_id: s.fx.client_id.clone(), grant_op_id: op.clone(),
         recipient: s.peer.to_hex(), max_total_msat: 4000, contact_budget_msat: None,
+        valid_for_secs: None,
     });
     assert!(matches!(result, ControlResponse::Ok { .. }), "{result:?}");
     for _ in 0..2 {
@@ -236,6 +237,44 @@ async fn confirmed_first_contact_pays_both_legs_and_debits_the_budget_once() {
     assert_budget_exceeded(status, &body, "total");
     let (status, _) = s.confirm(&token, &other, 5_000).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+/// An owner who will be away approves a contact ahead of time: the owner
+/// credential sets how long the confirmation lasts. A paired client still
+/// cannot mint one, the life is bounded, and the send pays exactly once.
+#[tokio::test(start_paused = true)]
+async fn owner_can_approve_a_contact_ahead_of_time_for_an_unattended_client() {
+    let s = stranger(2000).await;
+    let token = s.fx.grant(None, GrantTerms::new(9_000)).await;
+    let op_id = s.fx.service.grant_view_for(&s.fx.client_id).unwrap().op_id;
+    let body = |valid_for_secs: i64| json!({
+        "client_id": s.fx.client_id, "grant_op_id": op_id, "recipient": s.peer.to_hex(),
+        "max_total_msat": 4000, "valid_for_secs": valid_for_secs,
+    });
+    let (status, _) = s.fx.call("POST", "/api/v1/pair/first-contact-grant", Some(body(3600)), Some(&token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a paired client cannot approve itself, however long");
+    let owner = konsensus_api::auth::create_token(
+        &s.fx.state.identity.node_id().to_hex(),
+        &s.fx.state.jwt_secret,
+        Scope::all(),
+    )
+    .unwrap();
+    for out_of_range in [59, 86_401] {
+        let (status, refused) = s.fx.call("POST", "/api/v1/pair/first-contact-grant", Some(body(out_of_range)), Some(&owner)).await;
+        assert_budget_exceeded(status, &refused, "first_contact");
+    }
+    assert!(s.fx.service.take_first_contact(&s.fx.client_id, 1, &s.peer.to_hex()).is_none(), "a refusal issues nothing");
+    let before = chrono::Utc::now().timestamp();
+    let (status, grant) = s.fx.call("POST", "/api/v1/pair/first-contact-grant", Some(body(3600)), Some(&owner)).await;
+    assert_eq!(status, StatusCode::OK, "{grant}");
+    let expires_at = grant["expires_at"].as_i64().unwrap();
+    assert!(expires_at >= before + 3600 && expires_at <= chrono::Utc::now().timestamp() + 3600, "{grant}");
+
+    let (status, body) = s.send(&token, Some(4000)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(s.spent().await, 4000);
+    assert_eq!(s.fx.used(), 4000, "one debit, resolved once");
+    assert!(s.fx.service.take_first_contact(&s.fx.client_id, 1, &s.peer.to_hex()).is_none(), "still single use");
 }
 
 #[tokio::test(start_paused = true)]

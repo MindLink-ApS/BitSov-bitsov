@@ -3745,17 +3745,77 @@ impl PairingService {
         max_total_msat: u64,
         contact_budget_msat: Option<u64>,
     ) -> Result<crate::spend_budget::FirstContactGrant, BudgetRefusal> {
-        if !self.owner_control_enabled {
-            return Err(BudgetRefusal::NoGrant);
-        }
-        self.grant_first_contact_locked(
-            &mut self.lock(),
+        self.grant_first_contact_valid_for(
             client_id,
             grant_op_id,
             recipient,
             max_total_msat,
             contact_budget_msat,
+            None,
         )
+    }
+
+    /// [`Self::grant_first_contact`] with a life the owner chose. `None` keeps
+    /// the five-minute window. `Some(secs)` must be within
+    /// [`FIRST_CONTACT_MIN_VALIDITY_SECS`]`..=`[`FIRST_CONTACT_MAX_VALIDITY_SECS`]
+    /// and is still cut at the budget grant's expiry. This lets an owner
+    /// approve a contact ahead of time for a client that will send while the
+    /// owner is away. Every other bound is unchanged: owner channel only, one
+    /// recipient, one use, within the budget, memory only.
+    ///
+    /// [`FIRST_CONTACT_MIN_VALIDITY_SECS`]: crate::spend_budget::FIRST_CONTACT_MIN_VALIDITY_SECS
+    /// [`FIRST_CONTACT_MAX_VALIDITY_SECS`]: crate::spend_budget::FIRST_CONTACT_MAX_VALIDITY_SECS
+    pub fn grant_first_contact_valid_for(
+        &self,
+        client_id: &str,
+        grant_op_id: &str,
+        recipient: &str,
+        max_total_msat: u64,
+        contact_budget_msat: Option<u64>,
+        valid_for_secs: Option<i64>,
+    ) -> Result<crate::spend_budget::FirstContactGrant, BudgetRefusal> {
+        use crate::spend_budget::{FIRST_CONTACT_MAX_VALIDITY_SECS, FIRST_CONTACT_MIN_VALIDITY_SECS};
+        if !self.owner_control_enabled {
+            return Err(BudgetRefusal::NoGrant);
+        }
+        if valid_for_secs.is_some_and(|secs| {
+            !(FIRST_CONTACT_MIN_VALIDITY_SECS..=FIRST_CONTACT_MAX_VALIDITY_SECS).contains(&secs)
+        }) {
+            return Err(BudgetRefusal::FirstContact(format!(
+                "a first-contact confirmation may last {FIRST_CONTACT_MIN_VALIDITY_SECS}..={FIRST_CONTACT_MAX_VALIDITY_SECS} seconds"
+            )));
+        }
+        let mut inner = self.lock();
+        let mut issued = self.grant_first_contact_locked(
+            &mut inner,
+            client_id,
+            grant_op_id,
+            recipient,
+            max_total_msat,
+            contact_budget_msat,
+        )?;
+        if let Some(secs) = valid_for_secs {
+            // Same lock as the issue above: nothing can consume or replace it between.
+            let inner = &mut *inner;
+            let pending = inner
+                .first_contact
+                .get_mut(client_id)
+                .ok_or(BudgetRefusal::NoGrant)?;
+            let budget_expiry = inner
+                .file
+                .grants
+                .iter()
+                .find(|g| g.op_id == pending.budget_op_id && g.client_id == client_id)
+                .map(|g| g.expires_at)
+                .ok_or(BudgetRefusal::NoGrant)?;
+            let expires_at = chrono::Utc::now()
+                .timestamp()
+                .saturating_add(secs)
+                .min(budget_expiry);
+            pending.grant.expires_at = expires_at;
+            issued.expires_at = expires_at;
+        }
+        Ok(issued)
     }
 
     #[allow(clippy::too_many_arguments)]
