@@ -564,3 +564,81 @@ fn messages_under_a_self_grant_keep_the_six_sat_cap() {
     assert_eq!(grant["message_per_payment_max_msat"], 6_000);
     assert_eq!(grant["call_per_payment_max_msat"], 50_000);
 }
+
+#[test]
+fn the_record_cap_never_forgets_a_grant_still_inside_the_ceiling_window() {
+    let f = Fixture::new();
+    let end_live = |f: &Fixture| {
+        let mut inner = f.svc.lock();
+        for grant in &mut inner.file.grants {
+            grant.ended = Some(GrantEnd::Expired);
+        }
+    };
+    // One near-full grant, then many tiny ones the same day.
+    let big = f
+        .request(SelfGrantTerms {
+            budget_msat: 2_499_000,
+            per_call_max_msat: 50_000,
+            window_secs: 60,
+        })
+        .unwrap();
+    f.approve(&big).unwrap();
+    end_live(&f);
+    let mut refused = None;
+    for i in 0..300 {
+        let tiny = SelfGrantTerms {
+            budget_msat: 1,
+            per_call_max_msat: 1,
+            window_secs: 60,
+        };
+        match f.request(tiny).and_then(|view| f.approve(&view)) {
+            Ok(_) => end_live(&f),
+            Err(e) => {
+                refused = Some((i, e.code()));
+                break;
+            }
+        }
+    }
+    // Tiny grants stop at the record cap; they never push the big one out.
+    let (_, code) = refused.expect("the cap refuses before evicting");
+    assert_eq!(code, "approval_rate_limited");
+    let inner = f.svc.lock();
+    assert!(inner
+        .file
+        .self_grants
+        .iter()
+        .any(|r| r.op_id == big.operation.op_id));
+    drop(inner);
+    let status = f
+        .svc
+        .self_grant_status(&f.app.client_id, f.app.epoch)
+        .unwrap();
+    assert!(status.used_msat >= 2_499_000, "{status:?}");
+    // No second near-full budget the same day.
+    assert!(f.request(Fixture::terms(2_000, 50)).is_err());
+}
+
+#[test]
+fn a_store_holding_self_grants_is_refused_by_a_node_from_before_them() {
+    let f = Fixture::new();
+    let view = f.request(Fixture::terms(100, 50)).unwrap();
+    f.approve(&view).unwrap();
+    let path = f._dir.path().join("pairing/clients.json");
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    // A node that does not know self grants reads at most version 8 and
+    // refuses anything newer, so it can neither honour the grant as a console
+    // grant nor drop the receipt by writing the store back.
+    const LAST_WITHOUT_SELF_GRANTS: u64 = 8;
+    assert!(
+        raw["version"].as_u64().unwrap() > LAST_WITHOUT_SELF_GRANTS,
+        "{}",
+        raw["version"]
+    );
+    assert_eq!(raw["version"], serde_json::json!(PAIRING_FILE_VERSION));
+    // The same refusal, seen from this node: a store one version ahead.
+    raw["version"] = serde_json::json!(PAIRING_FILE_VERSION + 1);
+    std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let refused = PairingService::open(f._dir.path(), NODE.into(), true);
+    assert!(matches!(refused, Err(PairingError::Io(ref m)) if m.contains("newer node")));
+}

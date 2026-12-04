@@ -437,10 +437,13 @@ pub const CALL_CONTINUITY_CAPABILITY: &str = "call_continuity_v1";
 pub(crate) const CALL_CONTINUITY_MAX_SECS: i64 = 240 * 60 + 60;
 
 impl SpendGrant {
-    /// Existing signed provenance distinguishes messaging authority from
-    /// explicit console payment approvals; no stored schema change is needed.
+    /// Signed device provenance distinguishes messaging authority from
+    /// explicit console payment approvals: an owner approval, an owner-present
+    /// self grant or a relation envelope never pays an invoice or a keysend.
     fn is_messaging(&self) -> bool {
-        self.owner_approval.is_some() || self.budget.as_ref().is_some_and(|b| b.recipients_only)
+        self.owner_approval.is_some()
+            || self.self_approval.is_some()
+            || self.budget.as_ref().is_some_and(|b| b.recipients_only)
     }
 
     /// Whether this grant can authorise anything at `now`: metered, unexpired,
@@ -735,7 +738,10 @@ impl PairingFile {
 /// 7: durable device-reset quota, reset generation and observed rolling refusals.
 /// 8: per-approval relation envelope identities. Older envelopes remain unknown;
 /// migration on write is forward-only so old nodes cannot drop the binding.
-pub const PAIRING_FILE_VERSION: u32 = 8;
+/// 9: owner-present self grants (signed receipt, ledger, owner key history). An
+/// older node must refuse the store: it would read a self grant as a console
+/// grant and drop the receipt when writing back.
+pub const PAIRING_FILE_VERSION: u32 = 9;
 
 /// A pending pairing request. Held in memory; the challenge itself lives in the
 /// protected file under `data_dir`, which is the actual control.

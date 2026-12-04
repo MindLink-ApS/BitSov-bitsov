@@ -34,8 +34,11 @@ pub const COOLDOWN_SECS: i64 = 3 * 86_400;
 pub const CEILING_WINDOW_SECS: i64 = 86_400;
 /// How long a request can be approved.
 const TTL: i64 = 300;
-/// Ledger records are kept this long (the window plus a margin), at most this many.
+/// Ledger records are kept this long (the window plus a margin).
 const LEDGER_KEEP_SECS: i64 = 2 * CEILING_WINDOW_SECS;
+/// Most self grants inside one ceiling window. At this many the node refuses
+/// new ones until older ones leave the window: a record that still counts
+/// toward the ceiling is never dropped to make room.
 const LEDGER_MAX: usize = 256;
 const DOMAIN: &str = "bitsov-owner-present-grant-v1";
 
@@ -490,6 +493,15 @@ impl PairingService {
         now: i64,
     ) -> Result<(), SelfGrantRefusal> {
         terms.grant_terms()?;
+        let in_window = inner
+            .file
+            .self_grants
+            .iter()
+            .filter(|r| r.granted_at > now - CEILING_WINDOW_SECS)
+            .count();
+        if in_window >= LEDGER_MAX {
+            return Err(PairingError::TooManyPending.into());
+        }
         let limits = self.self_grant_limits;
         let used = Self::self_grant_used(inner, now);
         if terms.per_call_max_msat > limits.per_payment_max_msat
@@ -676,9 +688,18 @@ impl PairingService {
             .file
             .self_grants
             .retain(|r| r.granted_at > now - LEDGER_KEEP_SECS);
+        // Only records past the ceiling window may go; the cap above keeps the
+        // window itself bounded.
+        while inner.file.self_grants.len() >= LEDGER_MAX
+            && inner
+                .file
+                .self_grants
+                .first()
+                .is_some_and(|r| r.granted_at <= now - CEILING_WINDOW_SECS)
+        {
+            inner.file.self_grants.remove(0);
+        }
         inner.file.self_grants.push(record);
-        let excess = inner.file.self_grants.len().saturating_sub(LEDGER_MAX);
-        inner.file.self_grants.drain(..excess);
         if let Err(e) = self.persist(&mut inner.file) {
             inner.file = before;
             return Err(e.into());
