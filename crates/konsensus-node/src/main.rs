@@ -290,11 +290,12 @@ async fn main() -> Result<()> {
             allow,
             per_call,
             days,
+            payee,
         } => {
             if second_device {
                 owner_cmd::check_second_device_ticket(&config).await?;
             }
-            let allowance = allow.map(|daily| ticket_cmd::AllowanceArgs { daily_sats: daily, per_call_sats: per_call, days });
+            let allowance = allow.map(|daily| ticket_cmd::AllowanceArgs { daily_sats: daily, per_call_sats: per_call, days, payees: payee });
             ticket_cmd::cmd_pair_ticket_with_allowance(&config, qr, ttl, legacy, second_device, allowance)?;
         }
         Command::Peer { command } => match command {

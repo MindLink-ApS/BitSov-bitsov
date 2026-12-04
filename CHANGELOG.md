@@ -5,6 +5,19 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- `konsensus pair-ticket --allow` takes `--payee <key>` (repeatable, at most
+  32). The owner's list is bound to the ticket and copied onto the pairing's
+  standing allowance; every window the allowance opens carries it, and a
+  request can narrow it but never widen or drop it (`payee_not_allowed`).
+  While the list is set, the allowance's windows refuse `/payments/pay` and
+  `/payments/keysend` with `direct_payment_not_allowed`: they fund messages
+  and calls only. The allowance view carries the list. Allowances without `--payee` are unchanged. A node from before this change
+  refuses to load a pairing file that holds such a list.
+- `GET /api/v1/messages/operations/:id` answers a paired client only for
+  operations it started; another pairing's, the owner's, or one with no
+  recorded starter answers `404`, like an unknown ID. The owner's key still
+  reads every operation. No migration: the starter is already kept with each
+  operation, also after compaction.
 - Fresh Full `init` and `restore` start on the owner's own chain tip: `[chain]
   backend = "bitcoind"` on loopback with the Core RPC port and cookie path of
   the chosen `--network` (signet `38332` and `signet/.cookie`, regtest

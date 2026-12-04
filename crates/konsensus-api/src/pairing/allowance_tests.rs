@@ -431,6 +431,7 @@ fn no_schedule_of_renewals_exceeds_the_cap_in_any_24_hours() {
         per_call_max_msat: PER_CALL,
         until: start + 60 * 86_400,
         breakers: Default::default(),
+        payee_allowlist: None,
     };
     let mut book = StandingAllowance::new(cap_terms, SET_BY_CLI, None, 1, "identity", start);
     let mut spends: Vec<(i64, u64)> = Vec::new();
@@ -1902,4 +1903,128 @@ fn a_store_from_before_the_paid_identity_record_still_refuses_replays() {
         assert_eq!(ln_payment(&f, "pending", 50_000), Err(BudgetRefusal::DuplicatePayment), "{continuity}");
         assert_eq!(live_window(&f).budget.unwrap().used_msat, used, "no second debit");
     }
+}
+
+// ── An owner payee list on the allowance ────────────────────────────────
+// `pair-ticket --allow … --payee <key>`: every window carries the owner's
+// list, a request may narrow it but never widen or drop it, and the windows
+// fund messages and calls only, never an invoice payment or keysend.
+
+const LISTED: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+const OTHER_LISTED: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+const UNLISTED: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+fn payee_terms() -> AllowanceTerms {
+    terms().with_payees([LISTED, OTHER_LISTED], now()).unwrap()
+}
+
+fn set(keys: &[&str]) -> std::collections::BTreeSet<String> {
+    keys.iter().map(|k| k.to_string()).collect()
+}
+
+fn with_payees(terms: GrantTerms, keys: &[&str]) -> GrantTerms {
+    GrantTerms { payee_allowlist: Some(set(keys)), ..terms }
+}
+
+fn window_payees(f: &Fixture) -> Option<std::collections::BTreeSet<String>> {
+    allowance_grants(f).into_iter().find(|g| g.is_live(now())).unwrap().budget.unwrap().payee_allowlist
+}
+
+fn message(f: &Fixture, to: &str) -> Result<Reservation, BudgetRefusal> {
+    f.svc.reserve_spend(&f.client, 1, vec![Charge { recipient: to.into(), amount_msat: 1_000 }])
+}
+
+#[test]
+fn a_request_without_payees_gets_the_owner_list() {
+    let f = fixture(true, true, Some(payee_terms()));
+    assert_eq!(ask(&f, proposal(1_000_000, PER_CALL)).unwrap().1, Outcome::Window);
+    assert_eq!(window_payees(&f), Some(set(&[LISTED, OTHER_LISTED])));
+    assert!(message(&f, LISTED).is_ok());
+    assert_eq!(
+        message(&f, UNLISTED).map(|_| ()),
+        Err(BudgetRefusal::PayeeNotAllowed { recipient: UNLISTED.into() }),
+        "the list holds although the request named none"
+    );
+}
+
+#[test]
+fn a_request_may_narrow_the_owner_list_but_never_widen_it() {
+    let f = fixture(true, true, Some(payee_terms()));
+    // Narrower: a window, with the narrower list.
+    assert_eq!(ask(&f, with_payees(proposal(1_000_000, PER_CALL), &[LISTED])).unwrap().1, Outcome::Window);
+    assert_eq!(window_payees(&f), Some(set(&[LISTED])));
+    assert!(message(&f, OTHER_LISTED).is_err());
+    // Another payee, alone or beside a listed one: the owner path, no window.
+    for asked in [&[UNLISTED][..], &[LISTED, UNLISTED][..]] {
+        let before = allowance_grants(&f).len();
+        assert_eq!(ask(&f, with_payees(proposal(1_000_000, PER_CALL), asked)).unwrap().1, Outcome::Owner, "{asked:?}");
+        assert_eq!(allowance_grants(&f).len(), before);
+    }
+}
+
+#[test]
+fn a_payee_restricted_allowance_never_funds_an_invoice_payment_or_keysend() {
+    let f = fixture(true, true, Some(payee_terms()));
+    ask(&f, proposal(1_000_000, PER_CALL)).unwrap();
+    for to in [LISTED, UNLISTED] {
+        let refused = f.svc.reserve_payment(&f.client, 1, vec![Charge { recipient: to.into(), amount_msat: 1_000 }], vec![format!("request:{to}")]);
+        assert_eq!(refused, Err(BudgetRefusal::DirectPaymentNotAllowed), "{to}");
+    }
+    assert_eq!(window_used(&f), 0, "nothing was reserved");
+    // Messages and calls to a listed payee still run.
+    assert!(message(&f, LISTED).is_ok());
+    // Without a list, an allowance pays as before (the owner's own app).
+    let plain = fixture(true, true, Some(terms()));
+    ask(&plain, proposal(1_000_000, PER_CALL)).unwrap();
+    assert!(plain.svc.reserve_payment(&plain.client, 1, vec![Charge { recipient: UNLISTED.into(), amount_msat: 1_000 }], vec!["request:plain".into()]).is_ok());
+}
+
+#[test]
+fn an_owner_window_beside_a_payee_restricted_allowance_keeps_its_own_terms() {
+    // The owner's own console grant is the owner's decision: it may pay.
+    let f = fixture(true, true, Some(payee_terms()));
+    push_owner_grant(&f, GrantTerms::new(5_000_000).per_call(PER_CALL), 3_600);
+    assert!(f.svc.reserve_payment(&f.client, 1, vec![Charge { recipient: UNLISTED.into(), amount_msat: 1_000 }], vec!["request:owner".into()]).is_ok());
+}
+
+#[test]
+fn the_payee_list_survives_a_restart_and_a_renewal() {
+    let f = fixture(true, true, Some(payee_terms()));
+    ask(&f, proposal(500_000, 400_000)).unwrap();
+    let f = reopen(f, true, true);
+    assert_eq!(f.svc.allowance_view(&f.client).unwrap().payee_allowlist, Some(set(&[LISTED, OTHER_LISTED])));
+    ask(&f, proposal(500_000, 400_000)).unwrap();
+    assert_eq!(window_payees(&f), Some(set(&[LISTED, OTHER_LISTED])));
+    assert_eq!(message(&f, UNLISTED).map(|_| ()), Err(BudgetRefusal::PayeeNotAllowed { recipient: UNLISTED.into() }));
+}
+
+#[test]
+fn allowance_payees_are_checked_and_stored_canonical() {
+    let t0 = now();
+    let upper = LISTED.to_ascii_uppercase();
+    let terms = terms().with_payees([upper.as_str()], t0).unwrap();
+    assert_eq!(terms.payee_allowlist, Some(set(&[LISTED])));
+    assert!(AllowanceTerms::owner_defaults(t0).with_payees(Vec::<String>::new(), t0).is_err(), "an empty list");
+    assert!(AllowanceTerms::owner_defaults(t0).with_payees(["not-a-key"], t0).is_err());
+    let too_many: Vec<String> = (0..=MAX_ALLOWANCE_PAYEES).map(|i| format!("{i:064x}")).collect();
+    assert!(AllowanceTerms::owner_defaults(t0).with_payees(&too_many, t0).is_err());
+    assert!(AllowanceTerms::owner_defaults(t0).with_payees(&too_many[..MAX_ALLOWANCE_PAYEES], t0).is_ok());
+    // A stored list that is not canonical is refused when read back.
+    let mut stored = terms.clone();
+    stored.payee_allowlist = Some(set(&[upper.as_str()]));
+    assert!(stored.validate(t0).is_err());
+    // Without a list, the stored terms have no new key: older files read the same.
+    let plain = serde_json::to_value(AllowanceTerms::owner_defaults(t0)).unwrap();
+    assert!(plain.get("payee_allowlist").is_none());
+    let back: AllowanceTerms = serde_json::from_value(serde_json::to_value(&terms).unwrap()).unwrap();
+    assert_eq!(back, terms);
+}
+
+#[test]
+fn ticket_terms_carry_the_payee_list_and_fit_the_ticket_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let many: Vec<String> = (0..MAX_ALLOWANCE_PAYEES).map(|i| format!("02{i:064x}")).collect();
+    let terms = terms().with_payees(&many, now()).unwrap();
+    write_ticket_allowance(dir.path(), "code", &terms).unwrap();
+    assert_eq!(read_ticket_allowance(dir.path(), "code", now()), Some(terms));
 }
