@@ -428,6 +428,7 @@ async fn start_app(
             calls: None,
             readiness_gated: false,
             owner_approval_key: None,
+            local_owner_device: false,
             chain: None,
         }),
     )
@@ -1369,6 +1370,7 @@ async fn owned_tip_fails_closed(
             calls: None,
             readiness_gated: false,
             owner_approval_key: None,
+            local_owner_device: false,
             chain: Some(owned.clone()),
         }),
     )

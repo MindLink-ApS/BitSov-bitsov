@@ -111,6 +111,9 @@ pub struct Options {
     /// gate. Lets a scenario watch what it does while its chain sync has lapsed.
     pub readiness_gated: bool,
     pub owner_approval_key: Option<ed25519_dalek::VerifyingKey>,
+    /// Started with explicit local owner authority (`--local-owner-device`):
+    /// the box's own app on the same computer.
+    pub local_owner_device: bool,
     /// This node's own chain source, built the production way (an owned Core
     /// under the fail-closed tip bound). `None`: the shared Esplora at `chain_url`.
     pub chain: Option<Arc<dyn konsensus_core::traits::chain::ChainProvider>>,
@@ -138,6 +141,7 @@ fn read_only_client(
     dir: &std::path::Path,
     node: &NodeIdentity,
     owner_approval_key: Option<ed25519_dalek::VerifyingKey>,
+    local_owner_device: bool,
 ) -> (Arc<konsensus_api::pairing::PairingService>, String, String) {
     use ed25519_dalek::Signer;
     use konsensus_api::pairing::{self, PairingService};
@@ -149,6 +153,11 @@ fn read_only_client(
     .unwrap()
     .with_owner_console(Box::new(NoTerminal))
     .without_stdout_code();
+    let service = if local_owner_device {
+        service.with_local_owner_device()
+    } else {
+        service
+    };
     let service = Arc::new(match owner_approval_key {
         Some(key) => service.with_owner_approval_key(key),
         None => service,
@@ -270,6 +279,7 @@ impl App {
                 &dir.join("pairing"),
                 identity,
                 options.as_ref().and_then(|o| o.owner_approval_key),
+                options.as_ref().is_some_and(|o| o.local_owner_device),
             )
         } else {
             paired_client(
@@ -576,8 +586,26 @@ impl App {
     pub async fn get(&self, uri: &str, owner: bool) -> (StatusCode, Value) {
         self.request("GET", uri, None, owner).await
     }
+    /// The app's own token on the local API, as the box's own app on the same
+    /// computer reaches its node.
+    pub async fn get_local(&self, uri: &str) -> (StatusCode, Value) {
+        self.request_on(true, "GET", uri, None, false).await
+    }
+    pub async fn post_local(&self, uri: &str, body: Value) -> (StatusCode, Value) {
+        self.request_on(true, "POST", uri, Some(body), false).await
+    }
     async fn request(
         &self,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+        owner: bool,
+    ) -> (StatusCode, Value) {
+        self.request_on(false, method, uri, body, owner).await
+    }
+    async fn request_on(
+        &self,
+        local: bool,
         method: &str,
         uri: &str,
         body: Option<Value>,
@@ -593,7 +621,7 @@ impl App {
         } else {
             self.token.clone()
         };
-        let router = if owner {
+        let router = if owner || local {
             &self.router
         } else {
             self.remote_router.as_ref().unwrap_or(&self.router)

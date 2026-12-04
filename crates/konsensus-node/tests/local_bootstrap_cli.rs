@@ -407,3 +407,147 @@ async fn legacy_create_restore_encrypt_with_password_and_keep_plaintext_without(
         }
     }
 }
+
+async fn get(http: &reqwest::Client, base: &str, route: &str, token: &str) -> (u16, Value) {
+    let response = http
+        .get(format!("{base}/api/v1/{route}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap_or(Value::Null))
+}
+
+async fn post_status(
+    http: &reqwest::Client,
+    base: &str,
+    route: &str,
+    token: &str,
+    body: Value,
+) -> (u16, Value) {
+    let response = http
+        .post(format!("{base}/api/v1/{route}"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap_or(Value::Null))
+}
+
+/// The box's own app sets the box up (identity, recovery words, this device as
+/// owner) and then approves its first daily amount itself, with the device key
+/// enrolled at setup. No console, no code, nothing typed at the node.
+#[tokio::test]
+async fn the_app_that_set_up_the_box_approves_its_first_daily_amount_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, base) = configure(dir.path());
+    let log = tempfile::tempfile().unwrap();
+    let http = reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .unwrap();
+    let mut node = start(&config, &log, true, true);
+    ready(&mut node, &http, &base, &log, true).await;
+    let (client, client_key, bst) = pair(&http, &base).await;
+    let p = post(&http, &base, "identity/create-pending", &bst, json!({})).await;
+    let phrase = p["mnemonic"].as_str().unwrap().to_string();
+    let words: Vec<_> = phrase.split_whitespace().collect();
+    let backup: Vec<_> = p["backup_check"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| words[i.as_u64().unwrap() as usize])
+        .collect();
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    // Stands in for this device's biometric key.
+    let device_key =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let public = hex::encode(device_key.public_key().as_ref());
+    let fp = pairing::identity_fingerprint(p["node_id"].as_str().unwrap());
+    let proof = hex::encode(
+        device_key
+            .sign(&rng, device::registration_message(&fp, &client, &public).as_bytes())
+            .unwrap()
+            .as_ref(),
+    );
+    let result = post(&http, &base, "identity/finalize", &bst, json!({"ceremony_id": p["ceremony_id"], "backup_words": backup, "device": {"public_key": public, "name": "This Mac", "proof": proof}})).await;
+    let key_id = result["device_key_id"].as_str().unwrap().to_string();
+    terminal(&mut node, &log).await;
+    drop(node);
+
+    let mut node = start(&config, &log, true, true);
+    ready(&mut node, &http, &base, &log, false).await;
+    let token_now = token(&http, &base, &client, &client_key).await;
+    let (_, status) = get(&http, &base, "status", &token_now).await;
+    assert!(
+        status["api_capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "owner_present_spend_grant_v1"),
+        "{status}"
+    );
+    let (code, offer) = get(&http, &base, "pair/self-grant", &token_now).await;
+    assert_eq!(code, 200, "{offer}");
+    assert_eq!(offer["available"], true, "{offer}");
+    assert_eq!(offer["owner_device_count"], 1);
+    assert_eq!(offer["ceiling_msat"], 2_500_000);
+    assert_eq!(offer["per_payment_max_msat"], 50_000);
+    let (_, before) = get(&http, &base, "pair/grant", &token_now).await;
+    assert!(before["grant"].is_null(), "{before}");
+
+    let terms = json!({"budget_msat": 2_500_000, "per_call_max_msat": 50_000, "window_secs": 86_400});
+    let (code, view) = post_status(&http, &base, "pair/self-grant-request", &token_now, terms.clone()).await;
+    assert_eq!(code, 200, "{view}");
+    assert_eq!(view["key_id"], key_id.as_str());
+    let message = view["approval_message"].as_str().unwrap();
+    assert!(message.starts_with("bitsov-owner-present-grant-v1\n"));
+    let op = view["op_id"].as_str().unwrap();
+    // Asking granted nothing.
+    let (_, still) = get(&http, &base, "pair/grant", &token_now).await;
+    assert!(still["grant"].is_null());
+    // The token alone cannot approve.
+    let (code, refused) = post_status(&http, &base, &format!("pair/self-grant/{op}/approve"), &token_now, json!({"approver_key_id": key_id, "signature": "00"})).await;
+    assert_eq!(code, 403, "{refused}");
+    assert_eq!(refused["reason"], "approval_signature");
+    let signature = hex::encode(device_key.sign(&rng, message.as_bytes()).unwrap().as_ref());
+    let (code, approved) = post_status(&http, &base, &format!("pair/self-grant/{op}/approve"), &token_now, json!({"approver_key_id": key_id, "signature": signature})).await;
+    assert_eq!(code, 200, "{approved}");
+    assert_eq!(approved["status"], "consumed");
+
+    // A token proof is single-use per second: take the next one in a new second.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let token_spend = token(&http, &base, &client, &client_key).await;
+    let (_, grant) = get(&http, &base, "pair/grant", &token_spend).await;
+    assert_eq!(grant["grant"]["budget_msat"], 2_500_000, "{grant}");
+    assert_eq!(grant["grant"]["per_call_max_msat"], 50_000);
+    assert_eq!(grant["grant"]["message_per_payment_max_msat"], 6_000);
+    // One live self grant at a time.
+    let (code, again) = post_status(&http, &base, "pair/self-grant-request", &token_spend, terms).await;
+    assert_eq!(code, 409, "{again}");
+    assert_eq!(again["reason"], "approval_self_grant_live");
+    drop(node);
+
+    // Started without local owner authority, the node neither offers self
+    // grants nor honours the one written before.
+    let mut node = start(&config, &log, false, true);
+    ready(&mut node, &http, &base, &log, false).await;
+    let plain = token(&http, &base, &client, &client_key).await;
+    let (code, off) = get(&http, &base, "pair/self-grant", &plain).await;
+    assert_eq!(code, 200);
+    assert_eq!(off["available"], false);
+    assert_eq!(off["reason"], "owner_present_unavailable");
+    let (_, gone) = get(&http, &base, "pair/grant", &plain).await;
+    assert!(gone["grant"].is_null(), "{gone}");
+    drop(node);
+
+    let output = logs(&log) + &std::fs::read_to_string(dir.path().join("node.log")).unwrap_or_default();
+    assert!(!output.contains(PASSWORD));
+    assert!(!output.contains(&phrase));
+    assert!(!output.contains(&signature));
+    assert!(!output.contains(" CODE "), "no approval code is printed");
+}

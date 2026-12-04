@@ -452,9 +452,11 @@ impl PairingService {
         })
     }
 
-    /// Called only by the bootstrap commit, after rebind (which clears keys).
-    /// Repeat the client/epoch checks under the persistence lock.
-    pub(crate) fn install_first_run_device_key(
+    /// Called only by the bootstrap commit, after rebind (which clears keys),
+    /// and by in-process tests that stand in for it. Repeat the client/epoch
+    /// checks under the persistence lock: it installs nothing on a box that
+    /// already has a device key, more than one pairing or no identity.
+    pub fn install_first_run_device_key(
         &self,
         record: DeviceKey,
     ) -> Result<(), PairingError> {
@@ -1224,8 +1226,11 @@ impl PairingService {
 
     pub(super) fn end_relation_grants(inner: &mut Inner, client_id: &str) {
         for grant in &mut inner.file.grants {
+            // A self grant was signed by this client's own owner key: it ends
+            // with the key, like the relation envelopes.
             if grant.client_id == client_id
-                && grant.budget.as_ref().is_some_and(|b| b.recipients_only)
+                && (grant.budget.as_ref().is_some_and(|b| b.recipients_only)
+                    || grant.self_approval.is_some())
             {
                 grant.budget = None;
                 grant.ended = Some(GrantEnd::Revoked);
@@ -1436,6 +1441,7 @@ impl PairingService {
                 let mut op = [0u8; 12];
                 rand::rng().fill_bytes(&mut op);
                 let mut grant = SpendGrant {
+                    self_approval: None,
                     owner_approval: None,
                     op_id: format!("rel-{}", hex::encode(op)),
                     client_id: client_id.to_string(),

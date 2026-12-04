@@ -187,6 +187,7 @@ fn owner_window_covers_each_term_up_to_its_exact_bound() {
     const CREATED_AT: i64 = 1_700_000_000;
     const TTL: i64 = 600;
     let window = |expires_at: i64| SpendGrant {
+        self_approval: None,
         owner_approval: None,
         op_id: "grant".into(),
         client_id: "client".into(),

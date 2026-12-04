@@ -163,7 +163,20 @@ impl Pair {
         approval_keys: [Option<ed25519_dalek::VerifyingKey>; 2],
         fee_policy: konsensus_core::traits::lightning::RoutingFeePolicy,
     ) -> Self {
-        Self::start_ordered(caller_calls, callee_calls, approval_keys, fee_policy, false).await
+        Self::start_ordered(caller_calls, callee_calls, approval_keys, fee_policy, false, false)
+            .await
+    }
+
+    /// [`Pair::start`] with the caller's node run by its own app on the same
+    /// computer (`--local-owner-device`).
+    pub async fn start_local_owner(
+        caller_calls: app::CallOptions,
+        callee_calls: app::CallOptions,
+        approval_keys: [Option<ed25519_dalek::VerifyingKey>; 2],
+        fee_policy: konsensus_core::traits::lightning::RoutingFeePolicy,
+    ) -> Self {
+        Self::start_ordered(caller_calls, callee_calls, approval_keys, fee_policy, false, true)
+            .await
     }
 
     async fn start_ordered(
@@ -172,6 +185,7 @@ impl Pair {
         approval_keys: [Option<ed25519_dalek::VerifyingKey>; 2],
         fee_policy: konsensus_core::traits::lightning::RoutingFeePolicy,
         caller_higher: bool,
+        local_owner: bool,
     ) -> Self {
         let chain = infra::Chain::start().await;
         let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
@@ -216,6 +230,7 @@ impl Pair {
                     calls: Some(calls),
                     readiness_gated: false,
                     owner_approval_key: approval_keys[if index == first { 0 } else { 1 }],
+                    local_owner_device: local_owner && index == first,
                     chain: None,
                 }),
             )
@@ -319,6 +334,7 @@ async fn lane(max_minutes: u16, caller_higher: bool) -> Lane {
         [None; 2],
         three_node::direct_channel_fee_policy(),
         caller_higher,
+        false,
     )
     .await;
     let aid = *caller.state.identity.node_id();
@@ -891,6 +907,7 @@ async fn paid_signals_count_briefly_while_callee_is_not_ready() {
             }),
             readiness_gated,
             owner_approval_key: None,
+            local_owner_device: false,
             chain: None,
         })
     };
