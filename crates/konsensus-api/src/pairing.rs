@@ -3524,6 +3524,19 @@ impl PairingService {
         if authority.payment && inner.file.grants[idx].is_messaging() {
             return Err(BudgetRefusal::MessagingGrant);
         }
+        // An allowance the owner restricted to named payees funds messages
+        // and calls only: no invoice payment or keysend from its windows. A
+        // window whose allowance is no longer on file is refused as well.
+        if authority.payment
+            && inner.file.grants[idx].granted_by == allowance::ALLOWANCE_GRANTED_BY
+            && inner
+                .file
+                .allowances
+                .get(client_id)
+                .is_none_or(allowance::StandingAllowance::refuses_direct_payments)
+        {
+            return Err(BudgetRefusal::DirectPaymentNotAllowed);
+        }
         if authority.liquidity
             && !inner.file.grants[idx]
                 .budget

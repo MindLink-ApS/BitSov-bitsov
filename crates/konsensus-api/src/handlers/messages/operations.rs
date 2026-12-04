@@ -151,6 +151,16 @@ async fn save(state: &AppState, op: &mut OutboxOperation) -> Result<(), ApiError
     op.version += 1;
     Ok(())
 }
+/// Whether the paired client `client_id` started `op`, under any epoch of
+/// its pairing (a key rotation keeps its operations readable). Unreadable
+/// or absent provenance is never a match.
+fn started_by(op: &OutboxOperation, client_id: &str) -> bool {
+    recovery(op)
+        .ok()
+        .and_then(|data| data.caller)
+        .and_then(|caller| caller.rsplit_once(':').map(|(id, _)| id == client_id))
+        .unwrap_or(false)
+}
 fn caller(auth: &MeteredSpend) -> Option<String> {
     auth.user
         .pairing
@@ -1256,7 +1266,7 @@ pub(super) async fn abandon_operation(
 }
 
 pub(super) async fn get_operation(
-    _auth: crate::auth::scoped::ScopedAuth<crate::auth::scoped::Read>,
+    auth: crate::auth::scoped::ScopedAuth<crate::auth::scoped::Read>,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<ComposeResponse>, ApiError> {
@@ -1265,12 +1275,21 @@ pub(super) async fn get_operation(
     } else {
         operation_id(Some(&id))?
     };
+    let not_found = || ApiError::NotFound("operation not found".into());
     let op = state
         .storage
         .get_outbox_operation(&id)
         .await
         .map_err(storage)?
-        .ok_or_else(|| ApiError::NotFound("operation not found".into()))?;
+        .ok_or_else(not_found)?;
+    // A paired client reads only operations it started. Another pairing's,
+    // the owner's, or one whose starter is not recorded reads exactly like
+    // one that does not exist. The owner's own key reads every operation.
+    if let Some(binding) = &auth.pairing {
+        if !started_by(&op, &binding.client_id) {
+            return Err(not_found());
+        }
+    }
     Ok(Json(response(
         &state.lightning_backend,
         &op,

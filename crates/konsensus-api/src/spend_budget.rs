@@ -959,6 +959,10 @@ pub enum BudgetRefusal {
     /// Messaging authority cannot authorize an explicit payment.
     #[error("Messaging grants cannot fund payments. Approve a payment separately.")]
     MessagingGrant,
+    /// A window opened by an allowance the owner restricted to named payees
+    /// funds messages and calls only, never an invoice payment or keysend.
+    #[error("This allowance pays named contacts for messages and calls only; an invoice payment or keysend needs the owner. Nothing was dispatched.")]
+    DirectPaymentNotAllowed,
     /// No live, metered grant for this client (expired, revoked, rotated).
     #[error("no live spend grant for this client — ask the owner for a new budget")]
     NoGrant,
@@ -1009,6 +1013,7 @@ impl BudgetRefusal {
             BudgetRefusal::DuplicatePayment => "duplicate_payment",
             BudgetRefusal::PayeeNotAllowed { .. } => "payee_not_allowed",
             BudgetRefusal::MessagingGrant => "messaging_grant",
+            BudgetRefusal::DirectPaymentNotAllowed => "direct_payment_not_allowed",
             BudgetRefusal::NoGrant => "no_grant",
             BudgetRefusal::PerCall { .. } => "per_call",
             BudgetRefusal::Total { .. } => "total",

@@ -3118,6 +3118,8 @@ mod messaging_cap;
 mod call_reservations;
 #[path = "budget_grant/standing_allowance.rs"]
 mod standing_allowance;
+#[path = "budget_grant/allowance_payees.rs"]
+mod allowance_payees;
 /// A `request_id` belongs to the caller that used it. Two paired apps, or an
 /// app and the owner, reusing the same string with identical parameters are
 /// two operations: each dispatches and is debited once, and neither can read

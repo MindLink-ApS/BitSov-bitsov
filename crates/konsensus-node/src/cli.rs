@@ -77,6 +77,13 @@ pub enum Command {
         /// With --allow: how many days the allowance lasts (30 if not given).
         #[arg(long, requires = "allow", value_parser = clap::value_parser!(u32).range(1..=365))]
         days: Option<u32>,
+        /// With --allow: the only payee (node ID or Lightning pubkey) the
+        /// allowance may pay. Repeatable, at most 32. The node applies the
+        /// list to every window and the app cannot widen or drop it. With a
+        /// list, the allowance funds messages and calls only: invoice
+        /// payments and keysend are refused.
+        #[arg(long, requires = "allow")]
+        payee: Vec<String>,
     },
     /// Reject a v2 enrollment and remove its provisional pairing.
     PairCancel {
@@ -1104,6 +1111,17 @@ mod second_device_console_tests {
             panic!("ticket");
         };
         assert_eq!((ttl.as_secs(), allow, per_call, days), (3600, Some(1000), Some(300), Some(7)));
+        // An owner payee list on the allowance: repeatable, and only with --allow.
+        let Command::PairTicket { payee, .. } = Cli::try_parse_from([
+            "konsensus", "pair-ticket", "--allow", "1000", "--payee", "aa", "--payee", "bb",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("ticket");
+        };
+        assert_eq!(payee, ["aa", "bb"]);
+        assert!(Cli::try_parse_from(["konsensus", "pair-ticket", "--payee", "aa"]).is_err(), "--payee needs --allow");
         let Command::PairTicket { allow, .. } = Cli::try_parse_from(["konsensus", "pair-ticket"]).unwrap().command else {
             panic!("ticket");
         };

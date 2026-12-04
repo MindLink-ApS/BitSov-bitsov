@@ -41,13 +41,14 @@
 //! Lowering the cap applies from the moment it is written: spending already
 //! recorded stays counted against the new, lower cap, and is never undone.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::spend_budget::{
-    BreakerLimits, BreakerState, DeviceBreakerReset, GrantBudget, GrantTerms, MAX_GRANT_BUDGET_MSAT,
-    MAX_SPEND_GRANT_TTL_SECS, MIN_SPEND_GRANT_TTL_SECS,
+    canonical_recipient, BreakerLimits, BreakerState, DeviceBreakerReset, GrantBudget, GrantTerms,
+    MAX_GRANT_BUDGET_MSAT, MAX_SPEND_GRANT_TTL_SECS, MIN_SPEND_GRANT_TTL_SECS,
 };
 
 /// Advertised on `/api/v1/status` while `[pairing] standing_allowance_v1` is on.
@@ -88,6 +89,11 @@ pub const MAX_LEDGER_WINDOWS: usize = 512;
 /// `op_id` of the entry that merges ended windows (never a grant's id).
 const AGGREGATE_WINDOW: &str = "earlier-windows";
 
+/// Most payees an owner may name on one allowance. The terms travel in a
+/// ticket file of at most 4 KiB, so the list stays short; an allowance meant
+/// for a few contacts never needs more.
+pub const MAX_ALLOWANCE_PAYEES: usize = 32;
+
 /// File, next to the pairing link, that binds owner terms to one ticket.
 const TICKET_ALLOWANCE_FILE: &str = "remote-access-allowance";
 
@@ -105,6 +111,16 @@ pub struct AllowanceTerms {
     /// Breakers for every window the allowance opens.
     #[serde(default)]
     pub breakers: BreakerLimits,
+    /// The only payees the allowance's windows may pay, set by the owner
+    /// (`pair-ticket --allow … --payee <key>`). Every window the allowance
+    /// opens carries this list, whatever the request asked for: a request
+    /// may name fewer payees, never others, and omitting the list does not
+    /// lift it. While it is set, the windows fund messages and calls only:
+    /// an explicit invoice payment or keysend is refused
+    /// (`direct_payment_not_allowed`), since its amount is not bounded by
+    /// the message and call caps. Absent: no payee restriction, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payee_allowlist: Option<BTreeSet<String>>,
 }
 
 impl AllowanceTerms {
@@ -125,9 +141,30 @@ impl AllowanceTerms {
             per_call_max_msat,
             until: now.saturating_add(i64::from(days) * 86_400),
             breakers: BreakerLimits::default(),
+            payee_allowlist: None,
         };
         terms.validate(now)?;
         Ok(terms)
+    }
+
+    /// The same terms, restricted to `payees` (node ids or Lightning
+    /// pubkeys, stored canonical). An empty list is refused: an allowance
+    /// that may pay no one is no allowance.
+    pub fn with_payees<I, S>(mut self, payees: I, now: i64) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let payees = payees
+            .into_iter()
+            .map(|key| {
+                canonical_recipient(key.as_ref())
+                    .ok_or_else(|| format!("payee {:?} is not a node id or Lightning pubkey", key.as_ref()))
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        self.payee_allowlist = Some(payees);
+        self.validate(now)?;
+        Ok(self)
     }
 
     /// The owner-approved defaults: 2,500 sats a day, 700 sats a call, 30 days.
@@ -151,6 +188,14 @@ impl AllowanceTerms {
         }
         if !self.breakers.valid() {
             return Err("all circuit breaker limits must be greater than zero".into());
+        }
+        if let Some(payees) = &self.payee_allowlist {
+            if payees.is_empty() || payees.len() > MAX_ALLOWANCE_PAYEES {
+                return Err(format!("an allowance names between 1 and {MAX_ALLOWANCE_PAYEES} payees"));
+            }
+            if payees.iter().any(|key| canonical_recipient(key).as_ref() != Some(key)) {
+                return Err("every payee must be a node id or Lightning pubkey in lowercase hex".into());
+            }
         }
         Ok(())
     }
@@ -395,6 +440,11 @@ impl StandingAllowance {
         if terms.budget_msat > self.terms.daily_msat {
             return Err(NoWindow::OutsideTerms("budget above the daily cap"));
         }
+        if let (Some(allowed), Some(asked)) = (&self.terms.payee_allowlist, &terms.payee_allowlist) {
+            if !asked.is_subset(allowed) {
+                return Err(NoWindow::OutsideTerms("payee outside the allowance"));
+            }
+        }
         let ttl = terms.ttl_secs.min(self.terms.until - effective);
         if !(MIN_SPEND_GRANT_TTL_SECS..=MAX_SPEND_GRANT_TTL_SECS).contains(&ttl) {
             return Err(NoWindow::Ended);
@@ -454,6 +504,14 @@ impl StandingAllowance {
     pub(crate) fn window_budget(&self, terms: &GrantTerms, previous: Option<&GrantBudget>) -> GrantBudget {
         let mut terms = terms.clone();
         terms.breakers = self.terms.breakers.clone();
+        // The owner's payee list always applies: a request may narrow it,
+        // never widen or drop it.
+        if let Some(allowed) = &self.terms.payee_allowlist {
+            terms.payee_allowlist = Some(match &terms.payee_allowlist {
+                Some(asked) => asked.intersection(allowed).cloned().collect(),
+                None => allowed.clone(),
+            });
+        }
         let mut budget = GrantBudget::from_terms(&terms);
         match previous {
             Some(previous) => CarriedBreakers::from_budget(previous).apply_to(&mut budget),
@@ -464,6 +522,12 @@ impl StandingAllowance {
             }
         }
         budget
+    }
+
+    /// Whether this allowance's windows refuse an explicit invoice payment
+    /// or keysend: true while the owner restricted it to named payees.
+    pub fn refuses_direct_payments(&self) -> bool {
+        self.terms.payee_allowlist.is_some()
     }
 
     /// Record a window that just opened.
@@ -488,6 +552,10 @@ pub struct AllowanceView {
     pub set_by: String,
     pub set_at: i64,
     pub remaining_msat: u64,
+    /// The owner's payee list, when set; such an allowance funds messages
+    /// and calls only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payee_allowlist: Option<BTreeSet<String>>,
 }
 
 impl AllowanceView {
@@ -499,6 +567,7 @@ impl AllowanceView {
             set_by: allowance.set_by.clone(),
             set_at: allowance.set_at,
             remaining_msat: allowance.remaining_msat(now),
+            payee_allowlist: allowance.terms.payee_allowlist.clone(),
         }
     }
 }
