@@ -32,7 +32,8 @@ upgrading and roll forward.
 On a box started with `[pairing] unattended_device_approvals = true`, the first
 start after the upgrade begins a 3-day pause of device approvals: the store did
 not record when its owner devices last changed. Use the console during that
-time. See [password input](operations/password-input.md#unattended-box-device-approvals-from-a-stored-password).
+time, or end that pause after checking the list with
+`konsensus device confirm-owners`. See [password input](operations/password-input.md#unattended-box-device-approvals-from-a-stored-password).
 
 ## rc25 → rc26
 

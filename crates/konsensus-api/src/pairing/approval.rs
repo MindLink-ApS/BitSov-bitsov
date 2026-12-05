@@ -16,6 +16,9 @@ pub const CAPABILITY: &str = "owner_device_approval_v1";
 pub const BREAKER_RESET_CAPABILITY: &str = "owner_device_approval_breaker_reset_v1";
 /// Additive feature detection for `weekly_budget` requests.
 pub const WEEKLY_BUDGET_CAPABILITY: &str = "owner_device_approval_weekly_budget_v1";
+/// Additive feature detection: on a box with exactly one owner device, that
+/// device may approve its own `weekly_budget` (operations say `self_approval`).
+pub const WEEKLY_BUDGET_SELF_CAPABILITY: &str = "owner_device_approval_weekly_budget_self_v1";
 const RESET_PER_DAY: usize = 3;
 const RESET_WINDOW: i64 = 86_400;
 const TTL: i64 = 300;
@@ -293,6 +296,11 @@ pub struct ApprovalOperation {
     pub nonce: String,
     /// Absolute approval deadline, included in the signed bytes.
     pub expires_at: i64,
+    /// Set by the node on a `weekly_budget` request from the pairing that
+    /// holds the box's only owner device key: that key approves it itself.
+    /// Signed as a final `self_approval:true` line; absent otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_approval: bool,
 }
 impl ApprovalOperation {
     /// UTF-8 protocol bytes, without a trailing newline.
@@ -354,6 +362,7 @@ impl ApprovalOperation {
             _ => String::new(),
         };
         format!("bitsov-owner-approval-v1\nnode:{}\nkind:{}\nclient:{}\nclient_pubkey:{}\nepoch:{}\ngrant_op:{}\nrecipient:{}\nmax_total_msat:{}\nbudget_msat:{}\nper_call_max_msat:{}\nwindow_secs:{}\nop_id:{}\nnonce:{}\nexpires_at:{}", self.node, self.request.kind(), self.client_id, self.client_pubkey, self.epoch, self.grant_op.as_deref().unwrap_or("-"), recipient, max, budget, per_call, window, self.op_id, self.nonce, self.expires_at) + &self.breaker_reset.as_ref().map_or_else(String::new, BreakerResetTerms::message) + &weekly
+            + if self.self_approval { "\nself_approval:true" } else { "" }
     }
 }
 /// A status read conveys no authority.
@@ -390,7 +399,11 @@ impl Pending {
             } else {
                 "expired"
             },
-            owner_action: "Approve these exact terms on a different enrolled owner device",
+            owner_action: if self.operation.self_approval {
+                "Approve these exact terms on this device, the box's only owner device"
+            } else {
+                "Approve these exact terms on a different enrolled owner device"
+            },
         }
     }
 }
@@ -464,7 +477,9 @@ impl ApprovalReceipt {
             }
             device::verify_p256(&public, op.message().as_bytes(), &self.signature)
         };
-        valid().is_ok() && op.client_id != key.client_id
+        // A self approval is signed by the requester's own key; every other
+        // approval by another pairing's key. The signed bytes say which.
+        valid().is_ok() && (op.client_id == key.client_id) == op.self_approval
     }
 
     /// The weekly budget `allowance` on `client` is exactly what this receipt
@@ -475,11 +490,20 @@ impl ApprovalReceipt {
         inner: &Inner,
         client: &super::PairedClient,
         allowance: &super::allowance::StandingAllowance,
+        now: i64,
     ) -> bool {
         let op = &self.operation;
         let Ok(terms) = op.request.weekly_terms() else {
             return false;
         };
+        // A budget its own device approved holds only while that device is
+        // still the box's only owner device and no key change is cooling down.
+        if op.self_approval
+            && (service.single_owner_key(inner).as_deref() != Some(self.approver.key_id.as_str())
+                || super::owner_keys::cooldown_until(&inner.file, now).is_some())
+        {
+            return false;
+        }
         self.chain_verifies(service)
             && service
                 .intent_key(inner, &self.approver.client_id, self.approver.epoch, &self.approver.key_id)
@@ -594,6 +618,31 @@ impl PairingService {
         }
         Ok(())
     }
+    /// The key id of the box's only owner device, if it has exactly one
+    /// whose owner approval verifies at its pairing's current epoch.
+    pub(super) fn single_owner_key(&self, inner: &Inner) -> Option<String> {
+        let keys: std::collections::BTreeSet<&str> = inner
+            .file
+            .device_keys
+            .iter()
+            .filter(|k| self.intent_key(inner, &k.client_id, k.epoch, &k.key_id).is_ok())
+            .map(|k| k.key_id.as_str())
+            .collect();
+        match keys.into_iter().collect::<Vec<_>>().as_slice() {
+            [only] => Some((*only).to_string()),
+            _ => None,
+        }
+    }
+    /// Whether `client` at `epoch` holds the box's only owner device key.
+    fn holds_single_owner_key(&self, inner: &Inner, client: &str, epoch: u64) -> bool {
+        self.single_owner_key(inner).is_some_and(|only| {
+            inner
+                .file
+                .device_keys
+                .iter()
+                .any(|k| k.key_id == only && k.client_id == client && k.epoch == epoch)
+        })
+    }
     fn approval_client<'a>(
         &self,
         inner: &'a Inner,
@@ -671,7 +720,10 @@ impl PairingService {
         rate(&mut inner.owner_approvals.requests, client_id)?;
         let mut nonce = [0u8; 16];
         rand::rng().fill_bytes(&mut nonce);
+        let self_approval = matches!(request, ApprovalRequest::WeeklyBudget { .. })
+            && self.holds_single_owner_key(&inner, client_id, epoch);
         let op = ApprovalOperation {
+            self_approval,
             op_id: uuid::Uuid::new_v4().to_string(),
             node: inner.identity_fingerprint.clone(),
             client_id: client_id.into(),
@@ -778,8 +830,23 @@ impl PairingService {
         if !pending.live(now) {
             return Err(PairingError::Expired.into());
         }
-        if pending.consumed || pending.operation.client_id == client_id {
+        let by_requester = pending.operation.client_id == client_id;
+        if pending.consumed || by_requester != pending.operation.self_approval {
             return Err(PairingError::BadProof.into());
+        }
+        if pending.operation.self_approval {
+            // Checked again now: still the box's only owner device, its own
+            // key, and no owner key change in the last three days on any start.
+            if !matches!(pending.operation.request, ApprovalRequest::WeeklyBudget { .. })
+                || self.single_owner_key(&inner).as_deref() != Some(key_id)
+            {
+                return Err(PairingError::BadProof.into());
+            }
+            if let Some(until) =
+                super::owner_keys::cooldown_until(&inner.file, chrono::Utc::now().timestamp())
+            {
+                return Err(PairingError::OwnerKeyCooldown { until }.into());
+            }
         }
         let op = &pending.operation;
         let requester = self.approval_client(&inner, &op.client_id, op.epoch)?;

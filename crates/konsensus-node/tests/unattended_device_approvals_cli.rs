@@ -210,7 +210,18 @@ fn the_owner_setting_notice_is_on_stdout_when_logging_is_off_or_error() {
 fn a_password_file_start_follows_the_owner_setting_and_says_which_mode_it_is_in() {
     let node = initialized_node();
 
-    // Default: nothing in the config, approvals off, the setting named as the way on.
+    // A fresh init writes the setting on: the owner devices approve.
+    let written = std::fs::read_to_string(&node.config).unwrap();
+    assert!(written.contains("unattended_device_approvals = true"), "{written}");
+    let log = start_log(&node);
+    assert!(log.contains("device approvals (Touch ID) enabled"), "{log}");
+    assert!(log.contains("owner_setting"), "{log}");
+
+    // Without the line (an existing config): approvals off, the setting named
+    // as the way on.
+    let mut value: toml::Table = written.parse().unwrap();
+    value["pairing"].as_table_mut().unwrap().remove("unattended_device_approvals");
+    std::fs::write(&node.config, toml::to_string(&value).unwrap()).unwrap();
     let log = start_log(&node);
     assert!(log.contains("device approvals (Touch ID) are OFF"), "{log}");
     assert!(log.contains("seed_password_not_typed"), "{log}");
@@ -260,6 +271,7 @@ fn descriptor_from_a_pipe(cmd: &mut Command) -> std::os::unix::net::UnixStream {
 #[test]
 fn a_descriptor_start_follows_the_setting_and_refuses_a_too_open_redirected_file() {
     let node = initialized_node();
+    set_setting(&node.config, false);
     let log = start_log_with(&node, descriptor_from_a_pipe);
     assert!(log.contains("seed_password_not_typed"), "{log}");
     assert!(

@@ -862,7 +862,7 @@ impl super::PairingService {
             Some(receipt) => {
                 self.device_allowances_honoured()
                     && self.owner_root_ready(inner, now).is_ok()
-                    && receipt.verifies_weekly(self, inner, client, allowance)
+                    && receipt.verifies_weekly(self, inner, client, allowance, now)
             }
         }
     }

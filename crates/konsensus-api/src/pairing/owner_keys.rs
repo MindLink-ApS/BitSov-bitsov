@@ -14,7 +14,10 @@
 //! the owner has had three days to see it in the device list, and the owner's
 //! own devices stop approving too, which the owner notices. The key enrolled
 //! together with a brand-new identity at setup is the starting point, not a
-//! change. A store from before this existed starts with a cooldown.
+//! change. A store from before this existed starts with a cooldown; the owner
+//! can end that one at the console (`konsensus device confirm-owners`) after
+//! reviewing the listed keys. A cooldown from a later key change has no such
+//! shortcut.
 //!
 //! The history is shared with the owner-present self grant, which applies the
 //! same cooldown.
@@ -41,6 +44,10 @@ pub struct OwnerKeyHistory {
     pub keys: BTreeSet<String>,
     /// Unix seconds of the last change, if any since the identity was made.
     pub changed_at: Option<i64>,
+    /// The cooldown running comes from an upgrade (the store had keys but no
+    /// history), not from a key change; only that one can be confirmed away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upgraded: bool,
 }
 
 fn current_keys(file: &super::PairingFile) -> BTreeSet<String> {
@@ -63,6 +70,7 @@ pub(super) fn note_owner_keys(file: &mut super::PairingFile, now: i64) -> bool {
         None => {
             let changed_at = (!current.is_empty()).then_some(now);
             file.owner_keys = Some(OwnerKeyHistory {
+                upgraded: changed_at.is_some(),
                 keys: current,
                 changed_at,
             });
@@ -74,13 +82,49 @@ pub(super) fn note_owner_keys(file: &mut super::PairingFile, now: i64) -> bool {
             } else {
                 Some(now)
             };
+            // Any change to the set makes the running pause a change pause.
             file.owner_keys = Some(OwnerKeyHistory {
                 keys: current,
                 changed_at,
+                upgraded: false,
             });
             true
         }
         Some(_) => false,
+    }
+}
+
+/// Digest of the current owner key set: the console confirms exactly the
+/// list it showed.
+pub(super) fn key_set_digest(file: &super::PairingFile) -> String {
+    let joined = current_keys(file).into_iter().collect::<Vec<_>>().join(",");
+    blake3::hash(joined.as_bytes()).to_hex()[..16].to_string()
+}
+
+/// End the upgrade cooldown for the key set with `digest`. Refuses if the set
+/// changed since it was shown, or if the running cooldown (or none) is not
+/// the upgrade one.
+pub(super) fn confirm_upgrade(
+    file: &mut super::PairingFile,
+    digest: &str,
+    now: i64,
+) -> Result<(), &'static str> {
+    if key_set_digest(file) != digest {
+        return Err("the owner devices changed since they were listed; list them again");
+    }
+    let current = current_keys(file);
+    let running = cooldown_until(file, now).is_some();
+    match &mut file.owner_keys {
+        Some(history) if history.upgraded && history.keys == current => {
+            history.changed_at = None;
+            history.upgraded = false;
+            Ok(())
+        }
+        _ if running => Err(
+            "this pause comes from an owner device added or removed; it ends on its own and \
+             cannot be confirmed away",
+        ),
+        _ => Err("there is no upgrade pause to end"),
     }
 }
 
@@ -101,4 +145,82 @@ pub(super) fn cooldown_until(file: &super::PairingFile, now: i64) -> Option<i64>
     }?;
     let until = changed_at.saturating_add(COOLDOWN_SECS);
     (now < until).then_some(until)
+}
+
+/// One owner device key as the console lists it for confirmation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewedOwnerKey {
+    pub key_id: String,
+    pub name: String,
+    pub client_id: String,
+    pub enrolled_by: String,
+    pub registered_at: i64,
+}
+
+/// What `konsensus device confirm-owners` shows, and its outcome.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OwnerDeviceReview {
+    /// Every enrolled owner device key on the box.
+    pub keys: Vec<ReviewedOwnerKey>,
+    /// Binds a confirmation to exactly this list.
+    pub confirmation: String,
+    /// When the running cooldown ends, if one is running.
+    pub cooldown_until: Option<i64>,
+    /// The running cooldown is the upgrade one, which a confirmation ends.
+    pub upgrade_pause: bool,
+    /// Whether this call ended it.
+    pub confirmed: bool,
+}
+
+impl super::PairingService {
+    /// Owner console only: list the owner device keys, and with the list's
+    /// `confirmation`, record them as reviewed, ending the cooldown that an
+    /// upgrade started. A cooldown from a later key change is refused.
+    pub fn console_confirm_owner_devices(
+        &self,
+        confirmation: Option<&str>,
+    ) -> Result<OwnerDeviceReview, super::PairingError> {
+        if !self.owner_control_enabled {
+            return Err(super::PairingError::OwnerChannelUnavailable);
+        }
+        let now = chrono::Utc::now().timestamp();
+        let mut inner = self.lock();
+        let review = |file: &super::PairingFile, confirmed: bool| OwnerDeviceReview {
+            keys: file
+                .device_keys
+                .iter()
+                .map(|k| ReviewedOwnerKey {
+                    key_id: k.key_id.clone(),
+                    name: k.name.clone(),
+                    client_id: k.client_id.clone(),
+                    enrolled_by: k.enrolled_by.clone(),
+                    registered_at: k.registered_at,
+                })
+                .collect(),
+            confirmation: key_set_digest(file),
+            cooldown_until: cooldown_until(file, now),
+            upgrade_pause: file.owner_keys.as_ref().is_some_and(|h| {
+                h.upgraded && h.keys == current_keys(file) && cooldown_until(file, now).is_some()
+            }),
+            confirmed,
+        };
+        let Some(digest) = confirmation else {
+            return Ok(review(&inner.file, false));
+        };
+        let before = inner.file.clone();
+        confirm_upgrade(&mut inner.file, digest, now)
+            .map_err(|why| super::PairingError::NotGrantable(why.into()))?;
+        if let Err(e) = self.persist(&mut inner.file) {
+            inner.file = before;
+            return Err(e);
+        }
+        let outcome = review(&inner.file, true);
+        let keys: Vec<&str> = outcome.keys.iter().map(|k| k.key_id.as_str()).collect();
+        self.enrollment_event(
+            "pair.owner_devices_confirmed",
+            "console",
+            serde_json::json!({"keys": keys, "owner_device_count": keys.len()}),
+        );
+        Ok(outcome)
+    }
 }

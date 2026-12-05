@@ -172,6 +172,18 @@ approving too, which the owner notices. The key enrolled together with a new
 identity at setup (`local_first_run` or `remote_first_run`) is the starting
 point, not a change. A pairing store from before this rule holds keys whose
 history is unknown, so the first start after the upgrade begins a cooldown.
+The owner can end that one, and only that one, at the box:
+
+```sh
+konsensus device confirm-owners --config /path/to/konsensus.toml
+```
+
+It lists every owner device key on the box (id, name, pairing, provenance,
+enrollment time). Typing `confirm` records exactly that list as reviewed and
+ends the upgrade pause; the confirmation is bound to the list shown, so a key
+added in between makes it fail. A pause caused by an owner device added or
+removed is refused and runs out on its own. The command needs `--owner-control`
+and writes the audit event `pair.owner_devices_confirmed` with the key ids.
 `GET /api/v1/pair/device-keys` reports `owner_device_root` and
 `owner_key_cooldown_until`. The console (`konsensus grant`) keeps working
 during a cooldown.
@@ -180,7 +192,11 @@ during a cooldown.
 still enroll a device and approve after the pause, and any program running as
 the node's OS user acts as the node. Keep the file owner-only and out of
 backups, and do not use this setting on a machine someone else runs for you.
-Off is the default; leave it off if the terminal is enough.
+
+**Default.** `konsensus init` writes `unattended_device_approvals = true` into a
+fresh config (not for `tier = "cloud"`). A config without the line, which is
+every config written before this change, keeps it off; set it explicitly to
+`false` to turn it off on a fresh box.
 
 What it needs, on every start:
 

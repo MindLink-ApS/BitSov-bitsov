@@ -3258,8 +3258,31 @@ mod owner_key_startup_tests {
         let path =
             mnemonic_crypto::write_mnemonic(&dir.path().join("mnemonic.txt"), PHRASE, password)
                 .unwrap();
-        let config = NodeConfig::default_for_tier(crate::config::NodeTier::Light, path, dir.path());
+        let mut config =
+            NodeConfig::default_for_tier(crate::config::NodeTier::Light, path, dir.path());
+        // An existing config, written before fresh ones turned the setting on.
+        config.pairing.unattended_device_approvals = false;
         (dir, config)
+    }
+
+    /// A fresh config turns owner device approvals on for a box that restarts
+    /// by itself; a hosted tier never does, and a config without the line
+    /// (every existing one) keeps them off.
+    #[test]
+    fn a_fresh_config_turns_unattended_device_approvals_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mnemonic.enc");
+        for tier in [crate::config::NodeTier::Light, crate::config::NodeTier::Full] {
+            let fresh = NodeConfig::default_for_tier(tier, path.clone(), dir.path());
+            assert!(fresh.pairing.unattended_device_approvals, "{tier:?}");
+            assert!(toml::to_string(&fresh)
+                .unwrap()
+                .contains("unattended_device_approvals = true"));
+        }
+        let cloud = NodeConfig::default_for_tier(crate::config::NodeTier::Cloud, path, dir.path());
+        assert!(!cloud.pairing.unattended_device_approvals);
+        let parsed: crate::config::PairingConfig = toml::from_str("").unwrap();
+        assert!(!parsed.unattended_device_approvals);
     }
 
     fn node_id() -> String {

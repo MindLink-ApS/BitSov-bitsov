@@ -410,6 +410,36 @@ its epoch. It ends when:
 - a new weekly approval replaces it. The rolling daily ledger carries over, and
   the weekly total starts again from the new approval.
 
+### One owner device approves its own weekly budget
+
+`owner_device_approval_weekly_budget_self_v1` advertises this. When the box
+has **exactly one** owner device key whose owner approval verifies, and the
+`weekly_budget` request comes from the pairing that holds it, the node marks
+the operation `self_approval: true` (in the request response and in
+`GET /pair/approval/{op_id}`), its `owner_action` says to approve on this
+device, and its message ends with one more line after `daily_msat`:
+
+```text
+self_approval:true
+```
+
+That device approves it on the same route,
+`POST /pair/approval/{op_id}/approve` with
+`{"approver_key_id":"<its own key id>","signature":"<hex DER over approval_message>"}`,
+using its own token and authenticated Noise session. At approval the node
+checks again that the key is the box's only owner device and belongs to the
+requester at its epoch, and that no owner key was added or removed in the last
+3 days on **any** start (HTTP 409 `approval_key_cooldown`). The limits are
+those of every weekly budget. With two or more owner devices nothing is marked
+and a different device must approve; a self-marked operation can only be
+approved by its requester, and other kinds are never self-approved (HTTP 403).
+A self-approved budget opens windows only while its device is still the only
+owner device and no key-change pause is running.
+
+To decide whether to offer it, read `owner_device_count` (1) and
+`owner_key_cooldown_until` (null) in `GET /pair/device-keys`, then trust the
+node's `self_approval` on the operation.
+
 `GET /pair/grant` adds an `allowance` object whenever the pairing has one:
 `daily_msat`, `per_call_max_msat`, `until`, `set_by`, `set_at`,
 `remaining_msat` (daily), and for a weekly budget `weekly_msat` and

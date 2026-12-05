@@ -148,6 +148,7 @@ impl Fixture {
         self.svc.lock().file.owner_keys = Some(OwnerKeyHistory {
             keys: keys.iter().map(|k| k.to_string()).collect(),
             changed_at,
+            upgraded: false,
         });
     }
 
@@ -662,4 +663,241 @@ fn a_weekly_budget_waits_out_the_cooldown() {
     let op = f.ask(weekly(10_000_000)).unwrap();
     assert!(cooldown(f.approve(&op)).is_some());
     assert!(f.allowance().is_none());
+}
+
+// ---- Confirming the owner devices after an upgrade --------------------------
+
+/// Reopen `f`'s store as written before the key history existed.
+fn upgraded(f: Fixture, device_root: bool) -> Fixture {
+    f.persist();
+    let path = f.svc.file_path.clone();
+    let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    raw.as_object_mut().unwrap().remove("owner_keys");
+    raw["version"] = 8.into();
+    std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let Fixture { dir, svc, owner, requester, key, key_id } = f;
+    drop(svc);
+    Fixture { svc: open(dir.path(), device_root), dir, owner, requester, key, key_id }
+}
+
+#[test]
+fn confirming_the_listed_owner_devices_ends_the_upgrade_pause() {
+    let mut f = upgraded(Fixture::new(true, "console"), true);
+    let audit = f.dir.path().join("audit.jsonl");
+    f.svc = f.svc.with_enrollment_audit(std::sync::Arc::new(
+        crate::audit::AuditLog::open(&audit).unwrap(),
+    ));
+    let review = f.svc.console_confirm_owner_devices(None).unwrap();
+    assert!(review.upgrade_pause && !review.confirmed);
+    assert!(review.cooldown_until.is_some());
+    assert_eq!(review.keys.len(), 1);
+    assert_eq!(review.keys[0].key_id, f.key_id);
+    // Listing changes nothing.
+    let op = f.ask(Fixture::spend()).unwrap();
+    assert!(cooldown(f.approve(&op)).is_some());
+    let done = f.svc.console_confirm_owner_devices(Some(&review.confirmation)).unwrap();
+    assert!(done.confirmed && !done.upgrade_pause);
+    assert_eq!(done.cooldown_until, None);
+    let op = f.ask(Fixture::spend()).unwrap();
+    f.approve(&op).unwrap();
+    assert!(f.granted());
+    // Durable, and audited without secrets.
+    let Fixture { dir, svc, .. } = f;
+    drop(svc);
+    assert_eq!(open(dir.path(), true).owner_key_cooldown_until(), None);
+    let log = std::fs::read_to_string(&audit).unwrap();
+    assert!(log.contains("pair.owner_devices_confirmed"), "{log}");
+}
+
+/// A pause from an owner device added or removed after the upgrade cannot be
+/// confirmed away: that is the case the pause exists for.
+#[test]
+fn a_key_change_pause_cannot_be_confirmed_away() {
+    // Enrolled at the console on a store that tracks history: a change.
+    let f = Fixture::new(true, "console");
+    f.persist();
+    let review = f.svc.console_confirm_owner_devices(None).unwrap();
+    assert!(!review.upgrade_pause);
+    assert!(review.cooldown_until.is_some());
+    assert!(matches!(
+        f.svc.console_confirm_owner_devices(Some(&review.confirmation)),
+        Err(PairingError::NotGrantable(_))
+    ));
+    assert!(f.svc.owner_key_cooldown_until().is_some());
+    // An upgrade pause followed by a key change is a key-change pause.
+    let f = upgraded(Fixture::new(true, "console"), true);
+    f.svc.lock().file.device_keys[0].key_id = "replaced".into();
+    f.persist();
+    let review = f.svc.console_confirm_owner_devices(None).unwrap();
+    assert!(!review.upgrade_pause);
+    assert!(f.svc.console_confirm_owner_devices(Some(&review.confirmation)).is_err());
+}
+
+#[test]
+fn a_confirmation_binds_the_list_it_showed() {
+    let f = upgraded(Fixture::new(true, "console"), true);
+    let review = f.svc.console_confirm_owner_devices(None).unwrap();
+    assert!(matches!(
+        f.svc.console_confirm_owner_devices(Some("0000000000000000")),
+        Err(PairingError::NotGrantable(_))
+    ));
+    assert!(f.svc.owner_key_cooldown_until().is_some());
+    assert!(f.svc.console_confirm_owner_devices(Some(&review.confirmation)).is_ok());
+}
+
+#[test]
+fn only_the_owner_console_confirms() {
+    let f = upgraded(Fixture::new(true, "console"), true);
+    let Fixture { dir, svc, .. } = f;
+    drop(svc);
+    let svc = PairingService::open(dir.path(), NODE.into(), false)
+        .unwrap()
+        .with_owner_approval_key(root().verifying_key())
+        .with_owner_device_root();
+    assert!(matches!(
+        svc.console_confirm_owner_devices(None),
+        Err(PairingError::OwnerChannelUnavailable)
+    ));
+}
+
+// ---- One owner device approves its own weekly budget ------------------------
+
+impl Fixture {
+    /// Enroll another owner device key on `client`.
+    fn add_owner_key(&self, client: &PairedClient) -> (EcdsaKeyPair, String) {
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let public = hex::encode(key.public_key().as_ref());
+        let key_id = device::key_id_for(key.public_key().as_ref());
+        self.svc.lock().file.device_keys.push(DeviceKey {
+            key_id: key_id.clone(),
+            client_id: client.client_id.clone(),
+            public_key: public.clone(),
+            name: "second".into(),
+            registered_at: now(),
+            epoch: client.epoch,
+            client_pubkey: client.client_pubkey.clone(),
+            owner_approval: hex::encode(
+                root()
+                    .sign(
+                        device::owner_approval_message(NODE, &client.client_pubkey, client.epoch, &public)
+                            .as_bytes(),
+                    )
+                    .to_bytes(),
+            ),
+            enrolled_by: "console".into(),
+        });
+        (key, key_id)
+    }
+
+    /// The owner pairing asks for itself.
+    fn ask_self(&self, request: ApprovalRequest) -> ApprovalView {
+        self.svc
+            .request_owner_approval(&self.owner.client_id, self.owner.epoch, request)
+            .unwrap()
+    }
+
+    fn owner_window(&self, budget_msat: u64) -> bool {
+        let terms = GrantTerms::new(budget_msat).per_call(10_000).for_secs(3_600);
+        self.svc
+            .create_budget_elevation_request(&self.owner.client_id, vec![Scope::Spend], Some(terms))
+            .is_ok_and(|op| {
+                self.svc
+                    .lock()
+                    .file
+                    .grants
+                    .iter()
+                    .any(|g| g.op_id == op.op_id && g.granted_by == ALLOWANCE_GRANTED_BY)
+            })
+    }
+}
+
+#[test]
+fn the_only_owner_device_approves_its_own_weekly_budget() {
+    for device_root in [false, true] {
+        let f = Fixture::new(device_root, "local_first_run");
+        let op = f.ask_self(weekly(10_000_000));
+        assert!(op.operation.self_approval);
+        assert!(op.approval_message.ends_with("\ndaily_msat:2500000\nself_approval:true"));
+        f.approve(&op).unwrap();
+        let allowance = f.svc.lock().file.allowances.get(&f.owner.client_id).cloned().unwrap();
+        assert_eq!(allowance.weekly_msat, Some(10_000_000));
+        assert_eq!(allowance.terms.daily_msat, 2_500_000);
+        assert_eq!(allowance.terms.per_call_max_msat, 700_000);
+        assert!(f.owner_window(1_000_000), "device_root={device_root}");
+    }
+}
+
+/// With two owner devices, approval still needs the other one.
+#[test]
+fn with_two_owner_devices_a_device_cannot_approve_its_own_weekly_budget() {
+    let f = Fixture::new(false, "local_first_run");
+    let (other, other_id) = f.add_owner_key(&f.requester);
+    f.set_history(&[&f.key_id.clone(), &other_id], Some(now() - COOLDOWN_SECS - 1));
+    let op = f.ask_self(weekly(10_000_000));
+    assert!(!op.operation.self_approval);
+    assert!(!op.approval_message.contains("self_approval"));
+    assert!(matches!(f.approve(&op), Err(ApprovalError::Pairing(PairingError::BadProof))));
+    // The other owner device approves it as before.
+    let signature = hex::encode(
+        other
+            .sign(&ring::rand::SystemRandom::new(), op.approval_message.as_bytes())
+            .unwrap()
+            .as_ref(),
+    );
+    f.svc
+        .approve_owner_request(&f.requester.client_id, f.requester.epoch, &op.operation.op_id, &other_id, &signature)
+        .unwrap();
+    assert!(f.owner_window(1_000_000));
+}
+
+/// The self approval keeps the self grant's key-change cooldown on every
+/// start, not only on boxes whose root is their owner devices.
+#[test]
+fn a_self_approval_waits_out_a_key_change_on_any_start() {
+    let f = Fixture::new(false, "console");
+    let op = f.ask_self(weekly(10_000_000));
+    assert!(op.operation.self_approval);
+    assert!(cooldown(f.approve(&op)).is_some());
+    assert!(f.svc.lock().file.allowances.is_empty());
+}
+
+/// A self-approved budget holds only while its device is the only one.
+#[test]
+fn a_self_approved_budget_stops_when_another_owner_device_is_enrolled() {
+    let f = Fixture::new(false, "local_first_run");
+    let op = f.ask_self(weekly(10_000_000));
+    f.approve(&op).unwrap();
+    assert!(f.owner_window(1_000_000));
+    let (_, other_id) = f.add_owner_key(&f.requester);
+    // Even past the cooldown, a second owner device ends it.
+    f.set_history(&[&f.key_id.clone(), &other_id], Some(now() - COOLDOWN_SECS - 1));
+    assert!(!f.owner_window(1_000_000));
+}
+
+/// Only a weekly budget is ever self-approved; a self-marked signature does
+/// not carry over to another kind, and v1 kinds keep the different-device rule.
+#[test]
+fn other_kinds_are_never_self_approved() {
+    let f = Fixture::new(false, "local_first_run");
+    let op = f.ask_self(Fixture::spend());
+    assert!(!op.operation.self_approval);
+    assert!(matches!(f.approve(&op), Err(ApprovalError::Pairing(PairingError::BadProof))));
+    // A self op signed without the marker line does not verify.
+    let op = f.ask_self(weekly(10_000_000));
+    let mut unmarked = op.operation.clone();
+    unmarked.self_approval = false;
+    let signature = hex::encode(
+        f.key
+            .sign(&ring::rand::SystemRandom::new(), unmarked.message().as_bytes())
+            .unwrap()
+            .as_ref(),
+    );
+    assert!(f
+        .svc
+        .approve_owner_request(&f.owner.client_id, f.owner.epoch, &op.operation.op_id, &f.key_id, &signature)
+        .is_err());
+    assert!(f.svc.lock().file.allowances.is_empty());
 }
