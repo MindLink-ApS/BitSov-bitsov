@@ -5,6 +5,11 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- Add `[calls] max_renewed_call_minutes` (1 to 240, default 120): the most
+  minutes one call may last once its hold is renewed. `POST
+  /api/v1/calls/renew` refuses a renewal past it with `call_total_cap` and
+  reserves nothing; renewing up to exactly the cap is allowed. The first
+  hold is unchanged.
 - Add `POST /api/v1/calls/renew` (capability `call_hold_renew_v1`): a paired
   app renews its live outgoing call's hold by more minutes, at the hold's
   pinned per-minute price, once at most two of its minutes are unpaid. The

@@ -222,3 +222,71 @@ async fn a_hold_past_its_paid_boundary_is_not_renewed_before_maintenance_ends_it
     assert_eq!(hold(&fx).max_call_minutes, MINUTES);
     finish_at_cap(&fx).await;
 }
+
+/// Make the call's next unpaid minute `seq`, with paid time still left, as if
+/// every earlier minute had been paid.
+async fn at_minute(fx: &Fx, seq: u32) {
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    let mut entry = fx.state.storage.call_get(&fx.peer, CALL).await.unwrap().unwrap();
+    entry.next_block_seq = seq;
+    entry.paid_until_ms = Some(now + 30_000);
+    entry.deadline_ms = now + 40_000;
+    fx.state.storage.call_put(&fx.peer, CALL, &entry).await.unwrap();
+}
+
+/// `[calls] max_renewed_call_minutes` (default 120): a call is renewed up to
+/// exactly that many minutes in all; a renewal past it is refused with
+/// `call_total_cap` and nothing is reserved.
+#[tokio::test]
+async fn renewals_stop_at_the_owners_total_call_cap() {
+    let mut fx = call_ready(fixture().await).await;
+    fx.state = Arc::new(AppState { max_call_minutes: 60, ..(*fx.state).clone() });
+    let token = fx.grant(None, roomy()).await;
+    assert_eq!(send(&fx, &token, 400, BLOCK, 0).await.0, StatusCode::OK);
+    answer(&fx).await;
+    pay(&fx, &token, 0).await;
+    at_minute(&fx, 58).await;
+    let (status, body) = renew(&fx, &token, 60, 60, u64::MAX).await;
+    assert_eq!(status, StatusCode::OK, "up to exactly 120: {body}");
+    assert_eq!(body["max_call_minutes"], 120);
+    at_minute(&fx, 118).await;
+    let used = fx.used();
+    for add in [1, 2, 60] {
+        let (status, body) = renew(&fx, &token, 120, add, u64::MAX).await;
+        assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("call_total_cap")), "120+{add}: {body}");
+        assert!(body["error"].as_str().unwrap().contains("120"), "{body}");
+    }
+    assert_eq!(fx.used(), used, "nothing reserved past the cap");
+    assert_eq!(hold(&fx).max_call_minutes, 120);
+}
+
+/// An owner who sets a lower `[calls] max_renewed_call_minutes` gets that cap.
+#[tokio::test]
+async fn a_lower_configured_total_call_cap_binds_renewals() {
+    let mut fx = fixture().await;
+    let fingerprint = fx.service.bound_fingerprint();
+    fx.service = Arc::new(
+        PairingService::open(fx.tmp.path(), fingerprint, true).unwrap()
+            .with_owner_console(Box::new(fx.console.clone()))
+            .without_stdout_code()
+            .with_max_renewed_call_minutes(6),
+    );
+    fx.state = Arc::new(AppState { pairing: Some(Arc::clone(&fx.service)), ..(*fx.state).clone() });
+    let mut fx = call_ready(fx).await;
+    fx.state = Arc::new(AppState { max_call_minutes: MINUTES, ..(*fx.state).clone() });
+    let token = fx.grant(None, roomy()).await;
+    assert_eq!(send(&fx, &token, 400, BLOCK, 0).await.0, StatusCode::OK);
+    answer(&fx).await;
+    pay(&fx, &token, 0).await;
+    pay(&fx, &token, 1).await;
+    let (status, body) = renew(&fx, &token, MINUTES, MINUTES, u64::MAX).await;
+    assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("call_total_cap")), "4+4 past 6: {body}");
+    let (status, body) = renew(&fx, &token, MINUTES, 2, u64::MAX).await;
+    assert_eq!(status, StatusCode::OK, "up to exactly 6: {body}");
+    assert_eq!(body["max_call_minutes"], 6);
+    at_minute(&fx, 4).await;
+    let used = fx.used();
+    let (status, body) = renew(&fx, &token, 6, 1, u64::MAX).await;
+    assert_eq!(body["reason"], "call_total_cap", "{status} {body}");
+    assert_eq!(fx.used(), used);
+}
