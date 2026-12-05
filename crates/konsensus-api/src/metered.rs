@@ -139,6 +139,34 @@ impl MeteredSpend {
         Ok(())
     }
 
+    /// `call_hold_renew_v1`: renew this caller's hold for its call
+    /// (`PairingService::renew_call_spend`). Only a paired client spending
+    /// from its live grant may: the owner's own session keeps no hold, and a
+    /// minute-block-only caller has no new spending authority.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn renew_call(&self, state: &AppState, peer: &str, call_id: &str, from_minutes: u16, add_minutes: u16,
+        max_hold_msat: u64, capacity: u64) -> Result<crate::spend_budget::CallSpendStatus, ApiError> {
+        use crate::pairing::CallRenewRefusal;
+        self.refuse_call_block_only()?;
+        let Meter::Grant { client_id, epoch } = &self.meter else {
+            return Err(ApiError::BadRequest("only a paired app's call keeps a hold to renew; nothing was reserved".into())
+                .with_reason("call_renew_need_grant"));
+        };
+        let service = state.pairing.as_ref().ok_or(ApiError::BudgetExceeded(BudgetRefusal::NoGrant))?;
+        service.renew_call_spend(client_id, *epoch, peer, call_id, from_minutes, add_minutes, max_hold_msat, capacity)
+            .map_err(|refusal| match refusal {
+                CallRenewRefusal::Budget(refusal) => ApiError::BudgetExceeded(refusal),
+                CallRenewRefusal::Closed => ApiError::Conflict("call reservation is closed; start a new call".into())
+                    .with_reason("call_reservation_closed"),
+                CallRenewRefusal::Stale { max_call_minutes } => ApiError::Conflict(format!(
+                    "this call's hold now covers {max_call_minutes} minutes, not the minutes named; nothing was reserved"))
+                    .with_reason("call_hold_changed"),
+                CallRenewRefusal::AboveConsent { reserved_msat, max_hold_msat } => ApiError::NotDispatched(format!(
+                    "the renewed hold of {reserved_msat} msat exceeds caller consent of {max_hold_msat} msat; nothing was reserved"))
+                    .with_reason("call_hold_above_consent"),
+            })
+    }
+
     /// Reserve a new call's hold and debit its offer in one ledger
     /// transaction: a refusal of either keeps neither (see
     /// `PairingService::reserve_call_with_offer`).
