@@ -901,3 +901,46 @@ fn other_kinds_are_never_self_approved() {
         .is_err());
     assert!(f.svc.lock().file.allowances.is_empty());
 }
+
+/// Re-keying the approving device's pairing (an epoch bump) retires its key
+/// at the epoch it approved with, so the weekly budget and its open window
+/// end with it, as on revocation.
+#[test]
+fn re_keying_the_approving_pairing_ends_the_weekly_budget() {
+    // The console refuses a plain epoch bump of an owner pairing (it needs the
+    // reviewed device revocation); the store can still move to a new epoch
+    // by other paths, and either way the budget must not survive it.
+    for rotate in [false, true] {
+        let f = Fixture::new(false, "console");
+        let op = f.ask(weekly(10_000_000)).unwrap();
+        f.approve(&op).unwrap();
+        assert!(f.window(1_000_000));
+        if rotate {
+            assert!(f.svc.bump_epoch(&f.owner.client_id).is_err());
+            let options = console::RevokeOptions {
+                root: f.key_id.clone(),
+                cascade: false,
+                with_pairing: true,
+                keep: vec![],
+                allow_zero_owner: true,
+            };
+            let plan = f.svc.console_revoke_devices(&options, None).unwrap();
+            f.svc
+                .console_revoke_devices(&options, Some(&plan.confirmation))
+                .unwrap();
+        } else {
+            f.svc
+                .lock()
+                .file
+                .clients
+                .iter_mut()
+                .find(|c| c.client_id == f.owner.client_id)
+                .unwrap()
+                .epoch += 1;
+            f.persist();
+        }
+        assert!(f.allowance().is_none(), "rotate={rotate}");
+        assert!(!f.granted(), "rotate={rotate}");
+        assert!(!f.window(1_000_000), "rotate={rotate}");
+    }
+}

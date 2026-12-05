@@ -403,8 +403,8 @@ verifies against the stored terms, and its approving key is still enrolled at
 its epoch. It ends when:
 
 - its days are over;
-- the approving key is revoked, or its pairing revoked or rotated (the open
-  window ends with it);
+- the approving key is revoked, or its pairing is revoked, rotated or moved to
+  a new epoch (the open window ends with it);
 - the owner runs `konsensus grant-revoke --client-id <id>` (or `--all`);
 - the requesting pairing is revoked or its epoch changes;
 - a new weekly approval replaces it. The rolling daily ledger carries over, and

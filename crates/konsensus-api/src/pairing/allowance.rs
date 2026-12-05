@@ -675,11 +675,13 @@ pub fn read_ticket_allowance(pairing_dir: &Path, code: &str, now: i64) -> Option
 
 impl super::PairingFile {
     /// A weekly budget ends with the owner device that approved it: once that
-    /// key is no longer enrolled (revoked, its pairing revoked or rotated),
-    /// the budget is removed, and its open windows authorize nothing more
-    /// (see `settle_allowance_windows`). Returns whether anything was removed.
+    /// key is no longer enrolled at the epoch it approved with (revoked, or
+    /// its pairing revoked, rotated or moved to a new epoch), the budget is
+    /// removed, and its open windows authorize nothing more (see
+    /// `settle_allowance_windows`). Returns whether anything was removed.
     pub(super) fn end_orphan_device_allowances(&mut self) -> bool {
         let keys = &self.device_keys;
+        let clients = &self.clients;
         let before = self.allowances.len();
         self.allowances.retain(|_, allowance| {
             allowance.owner_approval.as_ref().is_none_or(|receipt| {
@@ -689,6 +691,10 @@ impl super::PairingFile {
                         && k.client_id == approver.client_id
                         && k.epoch == approver.epoch
                         && k.public_key == approver.public_key
+                }) && clients.iter().any(|c| {
+                    c.client_id == approver.client_id
+                        && c.epoch == approver.epoch
+                        && c.client_pubkey == approver.client_pubkey
                 })
             })
         });
