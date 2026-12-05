@@ -171,6 +171,20 @@ POST /api/v1/calls/renew
   `max_call_minutes`; the renewed call may cover at most 240 minutes in all
   (the protocol's four-hour limit). Otherwise HTTP 400,
   `reason: "call_minutes_out_of_range"`.
+- The owner caps how long a renewed call may last in all:
+
+  ```toml
+  [calls]
+  max_renewed_call_minutes = 120
+  ```
+
+  1 through 240, **120 by default**; restart to apply. A renewal that would
+  take the call past it is refused with HTTP 409, `reason: "call_total_cap"`,
+  and nothing is reserved; the call then ends when its hold is used up
+  (`duration_cap`). Renewing up to exactly the cap is allowed. The first hold
+  (`max_call_minutes`) is not affected.
+  An older binary refuses a config that names this key: remove it before
+  starting one.
 - The node renews only once at most **two** of the hold's minutes are unpaid
   (the next block included); earlier it answers HTTP 409,
   `reason: "call_renew_not_due"`, so a renewal never runs ahead of the call.
