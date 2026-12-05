@@ -51,6 +51,8 @@ pub(super) fn map_err(e: PairingError) -> ApiError {
             "the intent's issued_at is too far from the node's clock; sign it again".into(),
         ),
         PairingError::OwnerApprovalUnavailable => ApiError::Conflict(e.to_string()),
+        PairingError::OwnerKeyCooldown { .. } => ApiError::Conflict(e.to_string())
+            .with_reason(crate::pairing::owner_keys::KEY_COOLDOWN),
         PairingError::Io(_) => ApiError::Internal(e.to_string()),
         _ => ApiError::Forbidden(e.to_string()),
     }
@@ -283,6 +285,11 @@ pub(crate) async fn list_device_keys(
         "owner_device_count": svc.owner_device_count(),
         // "enabled", or the reason code device approvals are off node-wide.
         "device_approvals": svc.device_authority_off().unwrap_or("enabled"),
+        // The owner devices are the approval root (the unlock input came from
+        // a file or descriptor), and when device approvals resume after an
+        // owner key change, if they are paused for that.
+        "owner_device_root": svc.owner_device_root(),
+        "owner_key_cooldown_until": svc.owner_key_cooldown_until(),
         "device_keys": keys,
     })))
 }

@@ -362,7 +362,7 @@ fn t10_restart_sweeps_zero_scope_pairing() {
     f.provisional(2);
     let durable: PairingFile =
         serde_json::from_slice(&std::fs::read(f.svc.dir().join("clients.json")).unwrap()).unwrap();
-    assert_eq!(durable.version, 8);
+    assert_eq!(durable.version, super::PAIRING_FILE_VERSION);
     let stored = durable
         .clients
         .iter()

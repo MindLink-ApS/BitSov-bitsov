@@ -802,6 +802,10 @@ async fn status_advertises_capability_and_console_cannot_approve_device_operatio
         .as_array()
         .unwrap()
         .contains(&json!("owner_device_approval_breaker_reset_v1")));
+    assert!(body["api_capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("owner_device_approval_weekly_budget_v1")));
     let op = f.request(false).await;
     let response=test_router(f.state.clone()).oneshot(Request::builder().method("POST")
         .uri(format!("/api/v1/pair/approval/{}/approve",op["op_id"].as_str().unwrap()))

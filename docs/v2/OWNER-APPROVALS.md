@@ -166,8 +166,12 @@ The node must be running with `--owner-control` or `--local-owner-device`
 indicates protocol support, not that device authority is currently enabled.
 Consult the existing `device_approvals` readiness signal before offering approval.
 An unattended box has them off unless its owner chose
-[`[pairing] unattended_device_approvals`](../operations/password-input.md#unattended-box-device-approvals-from-a-stored-password);
-that choice changes nothing below.
+[`[pairing] unattended_device_approvals`](../operations/password-input.md#unattended-box-device-approvals-from-a-stored-password).
+There the enrolled owner devices are the approval root, and every owner device
+added or removed after setup pauses every approval below, relation envelopes
+and weekly budget windows for 3 days: approval returns HTTP 409 with reason
+`approval_key_cooldown` and the end time. Check `owner_key_cooldown_until` in
+`GET /pair/device-keys` before offering approval. Nothing else below changes.
 
 ## Request and discover
 
@@ -351,6 +355,95 @@ Pairing storage advances to **v7** for reset history/generation and rolling
 refusal evidence. Existing v2–v6 files load with empty reset history and
 migrate on write; older binaries refuse v7 instead of dropping this state.
 Back up before upgrading; do not downgrade a v7 pairing store.
+
+## Weekly budget (v1 sub-flag)
+
+`owner_device_approval_weekly_budget_v1` advertises the `weekly_budget` kind:
+one approval for a standing messaging budget of up to seven days, instead of a
+spend window of at most 24 hours.
+
+```http
+POST /pair/approval-request
+{"kind":"weekly_budget","terms":{"weekly_msat":10000000}}
+```
+
+| Term | Default | Bounds |
+|---|---|---|
+| `weekly_msat` | required | at least `daily_msat`, at most `daily_msat` × `days` |
+| `daily_msat` | `weekly_msat`, at most 2,500,000 | 1 – 2,500,000 msat over any rolling 24 hours |
+| `per_call_max_msat` | 700,000, at most `daily_msat` | 1 – `daily_msat`; messages keep the 6-sat cap |
+| `days` | 7 | 1 – 7 |
+
+The node normalizes every default into the operation before anyone signs, so
+the displayed and signed numbers are the enforced ones. The message uses the
+base fields with `recipient:-`, `max_total_msat` and `budget_msat` set to the
+weekly total, `per_call_max_msat`, and `window_secs` = `days` × 86,400, then
+appends one line (still no trailing newline):
+
+```text
+daily_msat:{daily cap}
+```
+
+A **different** enrolled owner device approves it exactly as a spend grant.
+The node then writes a standing allowance on the requesting pairing:
+`set_by: device:<key>`, the daily cap, the per-call cap, `until` = approval time
+plus `window_secs`, the default breakers, `weekly_msat`, and the signed receipt.
+From then on the app asks for a window as before
+(`POST /pair/elevation-request` with a budget proposal) and the node opens one
+itself when it fits: at most 24 hours, inside the per-call cap, the rolling
+daily cap and what is left of the weekly total (refusals fall through to the
+owner path unchanged). Windows carry the receipt, are checked against it on
+every use, and pay messages and calls only, never an invoice or a keysend.
+Breaker history carries from window to window as for every allowance.
+
+This works without `[pairing] standing_allowance_v1`, which still governs only
+console allowances from `pair-ticket --allow`. A weekly budget is honoured only
+while device approvals are on (owner-run or local-owner mode), its receipt
+verifies against the stored terms, and its approving key is still enrolled at
+its epoch. It ends when:
+
+- its days are over;
+- the approving key is revoked, or its pairing is revoked, rotated or moved to
+  a new epoch (the open window ends with it);
+- the owner runs `konsensus grant-revoke --client-id <id>` (or `--all`);
+- the requesting pairing is revoked or its epoch changes;
+- a new weekly approval replaces it. The rolling daily ledger carries over, and
+  the weekly total starts again from the new approval.
+
+### One owner device approves its own weekly budget
+
+`owner_device_approval_weekly_budget_self_v1` advertises this. When the box
+has **exactly one** owner device key whose owner approval verifies, and the
+`weekly_budget` request comes from the pairing that holds it, the node marks
+the operation `self_approval: true` (in the request response and in
+`GET /pair/approval/{op_id}`), its `owner_action` says to approve on this
+device, and its message ends with one more line after `daily_msat`:
+
+```text
+self_approval:true
+```
+
+That device approves it on the same route,
+`POST /pair/approval/{op_id}/approve` with
+`{"approver_key_id":"<its own key id>","signature":"<hex DER over approval_message>"}`,
+using its own token and authenticated Noise session. At approval the node
+checks again that the key is the box's only owner device and belongs to the
+requester at its epoch, and that no owner key was added or removed in the last
+3 days on **any** start (HTTP 409 `approval_key_cooldown`). The limits are
+those of every weekly budget. With two or more owner devices nothing is marked
+and a different device must approve; a self-marked operation can only be
+approved by its requester, and other kinds are never self-approved (HTTP 403).
+A self-approved budget opens windows only while its device is still the only
+owner device and no key-change pause is running.
+
+To decide whether to offer it, read `owner_device_count` (1) and
+`owner_key_cooldown_until` (null) in `GET /pair/device-keys`, then trust the
+node's `self_approval` on the operation.
+
+`GET /pair/grant` adds an `allowance` object whenever the pairing has one:
+`daily_msat`, `per_call_max_msat`, `until`, `set_by`, `set_at`,
+`remaining_msat` (daily), and for a weekly budget `weekly_msat` and
+`weekly_remaining_msat`. Pairing storage is **v9**.
 
 ## Boundaries and fallback
 

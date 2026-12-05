@@ -61,10 +61,13 @@ use crate::auth::{self, Scope, TokenError};
 pub mod allowance;
 #[cfg(test)]
 mod allowance_tests;
+#[cfg(test)]
+mod owner_root_tests;
 pub mod approval;
 pub mod console;
 mod call_spend;
 pub mod device;
+pub mod owner_keys;
 pub mod second_device;
 #[cfg(test)]
 mod second_device_tests;
@@ -287,6 +290,16 @@ pub enum PairingError {
     /// No supported owner approval delivery channel is available.
     #[error("owner_approval_unavailable: start with --owner-control and provide an owner terminal or a writable owner-only pairing directory (identity replacement requires an owner terminal)")]
     OwnerApprovalUnavailable,
+    /// An owner device key was added or removed recently on a box whose
+    /// approval root is its owner devices; device approvals resume at `until`.
+    #[error(
+        "an owner device was added or removed recently, so device approvals on this box are \
+         paused until {until} (Unix time). Approve at the node's terminal until then"
+    )]
+    OwnerKeyCooldown {
+        /// Unix seconds the cooldown ends.
+        until: i64,
+    },
     /// Durable state could not be read or written.
     #[error("pairing store error: {0}")]
     Io(String),
@@ -331,6 +344,7 @@ impl From<PairingError> for PairingRefusal {
             PairingError::NotApproved => "pairing_refused:NotApproved",
             PairingError::BindingMismatch => "pairing_refused:BindingMismatch",
             PairingError::OwnerApprovalUnavailable => "pairing_refused:OwnerApprovalUnavailable",
+            PairingError::OwnerKeyCooldown { .. } => owner_keys::KEY_COOLDOWN,
         };
         Self::new(error, reason)
     }
@@ -605,6 +619,11 @@ pub struct PairingFile {
     /// Absent in files written before they existed, and while none is set.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allowances: BTreeMap<String, allowance::StandingAllowance>,
+    /// The owner device keys last seen and when they last changed, for the
+    /// key-change cooldown (see [`owner_keys`]). Absent in files written
+    /// before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_keys: Option<owner_keys::OwnerKeyHistory>,
 }
 
 impl PairingFile {
@@ -723,7 +742,10 @@ impl PairingFile {
 /// 7: durable device-reset quota, reset generation and observed rolling refusals.
 /// 8: per-approval relation envelope identities. Older envelopes remain unknown;
 /// migration on write is forward-only so old nodes cannot drop the binding.
-pub const PAIRING_FILE_VERSION: u32 = 8;
+/// 9: owner device key history (key-change cooldown) and weekly budgets an
+/// owner device approved. An older node must refuse the store: it would drop
+/// the history and could not read a device-approved budget.
+pub const PAIRING_FILE_VERSION: u32 = 9;
 
 /// A pending pairing request. Held in memory; the challenge itself lives in the
 /// protected file under `data_dir`, which is the actual control.
@@ -876,6 +898,10 @@ pub struct PairingService {
     /// Why device authority is off, if it is. Fail closed: off until startup
     /// supplies an owner key derived from a protected seed.
     device_authority_off: Option<&'static str>,
+    /// The unlock input came from a file or descriptor, not from the owner:
+    /// the enrolled owner devices are the approval root, and every owner key
+    /// change pauses device approvals (see [`owner_keys`]).
+    owner_device_root: bool,
 }
 
 struct Inner {
@@ -1187,13 +1213,20 @@ impl PairingService {
             owner_approval_key: None,
             owner_signing_key: None,
             device_authority_off: Some(device::OWNER_KEY_UNAVAILABLE),
+            owner_device_root: false,
         };
         // A grant that expired while the node was down, or an unmetered
         // pre-G1 grant, must not survive the restart on disk either.
         // Paid identities of an earlier store are recorded with the
         // allowance before any renewal can replace the grants holding them.
         let consumed_upgraded = service.lock_without_cleanup().file.backfill_consumed_payment_ids();
-        if funding_upgraded || consumed_upgraded {
+        // Start tracking owner key changes. A store from before this holds
+        // keys whose history is unknown: that counts as a change now.
+        let owner_keys_noted = owner_keys::note_owner_keys(
+            &mut service.lock_without_cleanup().file,
+            chrono::Utc::now().timestamp(),
+        ) && service.file_path.exists();
+        if funding_upgraded || consumed_upgraded || owner_keys_noted {
             service.persist(&mut service.lock_without_cleanup().file)?;
         }
         service.prune_expired_grants()?;
@@ -1226,7 +1259,13 @@ impl PairingService {
     /// Deployment gate shared by scopes, grant views, staging, reservation and dispatch.
     fn permits_spend_grant(&self, grant: &SpendGrant) -> bool {
         if grant.granted_by == allowance::ALLOWANCE_GRANTED_BY {
-            return grant.owner_approval.is_none() && self.allowance_windows_honoured();
+            return match &grant.owner_approval {
+                None => self.allowance_windows_honoured(),
+                // A weekly budget's window: its receipt, checked on every use.
+                Some(receipt) => {
+                    self.device_allowances_honoured() && receipt.verifies_weekly_window(self, grant)
+                }
+            };
         }
         if let Some(receipt) = &grant.owner_approval {
             return (self.owner_control_enabled || self.local_owner_device)
@@ -1535,6 +1574,42 @@ impl PairingService {
     /// `None` when device approvals are on, else the reason code.
     pub fn device_authority_off(&self) -> Option<&'static str> {
         self.device_authority_off
+    }
+
+    /// The unlock input of this start came from a file or descriptor: the
+    /// enrolled owner devices are the approval root, and each owner key change
+    /// pauses device approvals for [`owner_keys::COOLDOWN_SECS`].
+    pub fn with_owner_device_root(mut self) -> Self {
+        self.owner_device_root = true;
+        self
+    }
+
+    /// Whether the enrolled owner devices are this start's approval root.
+    pub fn owner_device_root(&self) -> bool {
+        self.owner_device_root
+    }
+
+    /// When device approvals resume after an owner key change, if they are
+    /// paused for that on this start.
+    pub fn owner_key_cooldown_until(&self) -> Option<i64> {
+        let inner = self.lock();
+        self.owner_key_cooldown(&inner, chrono::Utc::now().timestamp())
+    }
+
+    fn owner_key_cooldown(&self, inner: &Inner, now: i64) -> Option<i64> {
+        if !self.owner_device_root {
+            return None;
+        }
+        owner_keys::cooldown_until(&inner.file, now)
+    }
+
+    /// Refuse a device approval while an owner key change is cooling down on
+    /// an owner-device-root start. Other starts are unchanged.
+    fn owner_root_ready(&self, inner: &Inner, now: i64) -> Result<(), PairingError> {
+        match self.owner_key_cooldown(inner, now) {
+            Some(until) => Err(PairingError::OwnerKeyCooldown { until }),
+            None => Ok(()),
+        }
     }
 
     /// Record the absolute config path this node was started with, so the
@@ -4630,6 +4705,10 @@ impl PairingService {
         file: &mut PairingFile,
         mut clock: impl FnMut() -> i64,
     ) -> Result<(), PairingError> {
+        // Owner key changes are recorded with the write that makes them, and
+        // a weekly budget ends with the owner device that approved it.
+        owner_keys::note_owner_keys(file, clock());
+        file.end_orphan_device_allowances();
         // Do not forget a failed deletion: subsequent accesses and the expiry
         // scheduler must still see it until removal is durable.
         let mut candidate = file.clone();
@@ -5121,6 +5200,10 @@ mod refusal_reason_tests {
             (
                 PairingError::OwnerApprovalUnavailable,
                 "pairing_refused:OwnerApprovalUnavailable",
+            ),
+            (
+                PairingError::OwnerKeyCooldown { until: 1 },
+                "approval_key_cooldown",
             ),
         ] {
             assert_eq!(PairingRefusal::from(error).reason, expected);

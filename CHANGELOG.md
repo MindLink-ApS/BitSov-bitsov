@@ -5,6 +5,32 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- On a box that reads its password from a file or descriptor with `[pairing]
+  unattended_device_approvals = true`, the enrolled owner devices are now the
+  approval root, not the password: every owner device added or removed after
+  setup pauses device approvals (owner approval v1, relation envelopes, weekly
+  budget windows) for 3 days, with HTTP 409 `approval_key_cooldown`. The key
+  enrolled with a new identity at setup is exempt; an upgraded store starts
+  with a pause. `GET /api/v1/pair/device-keys` adds `owner_device_root` and
+  `owner_key_cooldown_until`. Typed, local-owner and remote-unlock starts are
+  unchanged.
+- Add the `weekly_budget` owner device approval
+  (`owner_device_approval_weekly_budget_v1`): approved once by a different
+  owner device, a messaging budget of up to 7 days (default 7) with a weekly
+  total, a rolling daily cap of at most 2,500 sats and a per-call cap, inside
+  which the node opens the app's 24-hour windows by itself. Revocable by
+  `grant-revoke`, by revoking the approving key or the pairing. Pairing storage
+  moves to v9.
+- On a box with exactly one owner device, that device may approve its own
+  weekly budget (`owner_device_approval_weekly_budget_self_v1`, operation field
+  `self_approval`, signed `self_approval:true` line), with the same limits and a
+  3-day key-change cooldown on every start.
+- `konsensus device confirm-owners` lists the owner devices and, on `confirm`,
+  ends the device-approval pause that the upgrade started (never a pause from a
+  key change). Audited as `pair.owner_devices_confirmed`.
+- `konsensus init` writes `[pairing] unattended_device_approvals = true` into a
+  fresh config (not for the cloud tier). Existing configs without the line keep
+  it off.
 - Fresh Full `init` and `restore` start on the owner's own chain tip: `[chain]
   backend = "bitcoind"` on loopback with the Core RPC port and cookie path of
   the chosen `--network` (signet `38332` and `signet/.cookie`, regtest

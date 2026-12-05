@@ -1383,6 +1383,9 @@ impl PairingService {
                 "key_changed",
             ));
         }
+        // On a box whose approval root is its owner devices, a recent owner
+        // key change pauses relation envelopes too.
+        self.owner_root_ready(&inner, now)?;
         // A device intent must not reset a console grant's breakers, including
         // unresolved failure slots. The owner must revoke that grant first.
         if inner.file.grants.iter().any(|g| {
