@@ -137,6 +137,17 @@ pub(crate) fn call_max_minutes(state: &AppState, peer: &NodeId, id: &str) -> u16
         .map_or(state.max_call_minutes, |s| s.max_call_minutes)
 }
 
+/// End of a caller's paid time once every minute its hold allows is paid:
+/// the call's duration-cap boundary. `None` while minutes remain.
+fn duration_cap_until(entry: &CallEntry, minutes: u32) -> Option<u64> {
+    let until = entry.paid_until_ms.filter(|_| entry.next_block_seq >= minutes)?;
+    Some(until.saturating_sub(u64::from(entry.next_block_seq - minutes) * rules::CALL_BLOCK_MS))
+}
+
+fn duration_cap_reached(entry: &CallEntry, minutes: u32, now: u64) -> bool {
+    duration_cap_until(entry, minutes).is_some_and(|until| now >= until)
+}
+
 async fn expire_call_caps(state: &AppState, now: u64, slots: &std::sync::Arc<tokio::sync::Semaphore>)
     -> Result<Vec<ClosingNotification>, konsensus_storage::StorageError> {
     let _guard = lock().lock().await;
@@ -144,8 +155,7 @@ async fn expire_call_caps(state: &AppState, now: u64, slots: &std::sync::Arc<tok
     for (peer, id, mut entry) in state.storage.call_live().await? {
         if entry.side != rules::Side::Caller || entry.phase != rules::Phase::Live { continue; }
         let minutes = u32::from(call_max_minutes(state, &peer, &id));
-        let Some(until) = entry.paid_until_ms.filter(|_| entry.next_block_seq >= minutes) else { continue };
-        let until = until.saturating_sub(u64::from(entry.next_block_seq - minutes) * rules::CALL_BLOCK_MS);
+        let Some(until) = duration_cap_until(&entry, minutes) else { continue };
         if now < until { continue; }
         entry.phase = rules::Phase::Ended;
         entry.end_reason = Some(rules::HangupReason::DurationCap);
@@ -494,6 +504,11 @@ pub(crate) async fn renew_call_hold<T>(state: &AppState, peer: &NodeId, call_id:
     };
     // The same renewal asked again (its answer was lost) is answered by the ledger as it is.
     let minutes = call_max_minutes(state, peer, call_id);
+    // A call at its cap whose paid time has run out is over, though it shows
+    // live until maintenance records `duration_cap` (`expire_call_caps`).
+    if duration_cap_reached(&entry, u32::from(minutes), now_ms()) {
+        return Err(ApiError::BadRequest("call duration cap reached; nothing was reserved".into()).with_reason("call_duration_cap"));
+    }
     if minutes != renewed_minutes && u32::from(minutes).saturating_sub(entry.next_block_seq) > CALL_RENEW_WITHIN_MINUTES {
         return Err(ApiError::Conflict("this call's hold still covers more than two unpaid minutes; nothing was reserved".into())
             .with_reason("call_renew_not_due"));

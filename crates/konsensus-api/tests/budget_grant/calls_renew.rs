@@ -197,3 +197,28 @@ async fn only_a_live_outgoing_call_is_renewed() {
     assert_eq!(body["reason"], "call_not_live", "{status} {body}");
     assert_eq!(fx.used(), used);
 }
+
+/// A hold whose minutes are all paid and whose paid time has run out is past
+/// its duration cap, even while the call still shows live in the ten seconds
+/// before maintenance ends it: it is not renewed, nothing more is reserved,
+/// and maintenance still ends it `duration_cap`.
+#[tokio::test]
+async fn a_hold_past_its_paid_boundary_is_not_renewed_before_maintenance_ends_it() {
+    let (fx, token) = live_call(roomy()).await;
+    for seq in 1..u32::from(MINUTES) {
+        pay(&fx, &token, seq).await;
+    }
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    let mut entry = fx.state.storage.call_get(&fx.peer, CALL).await.unwrap().unwrap();
+    entry.paid_until_ms = Some(now - 1_000);
+    fx.state.storage.call_put(&fx.peer, CALL, &entry).await.unwrap();
+    assert_eq!(fx.state.storage.call_get(&fx.peer, CALL).await.unwrap().unwrap().phase,
+        konsensus_core::payloads::call::Phase::Live, "still inside the unpaid grace");
+    let used = fx.used();
+    let (status, body) = renew(&fx, &token, MINUTES, MINUTES, u64::MAX).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reason"], "call_duration_cap", "{body}");
+    assert_eq!(fx.used(), used, "nothing reserved");
+    assert_eq!(hold(&fx).max_call_minutes, MINUTES);
+    finish_at_cap(&fx).await;
+}

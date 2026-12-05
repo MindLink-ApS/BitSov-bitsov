@@ -174,7 +174,9 @@ POST /api/v1/calls/renew
 - The node renews only once at most **two** of the hold's minutes are unpaid
   (the next block included); earlier it answers HTTP 409,
   `reason: "call_renew_not_due"`, so a renewal never runs ahead of the call.
-  Only a live outgoing call is renewed (`call_not_live`).
+  Only a live outgoing call is renewed (`call_not_live`), and not once every
+  minute of its hold is paid and its paid time has run out, even in the
+  seconds before maintenance ends it (`call_duration_cap`).
 - The extra amount is `add_minutes × (pinned block price + pinned routing-fee
   ceiling)`, at the hold's own pinned prices. It is a new reservation and
   meets every check a new hold does: a **live** grant of this pairing (a grant
