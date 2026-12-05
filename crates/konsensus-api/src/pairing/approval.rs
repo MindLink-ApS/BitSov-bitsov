@@ -14,6 +14,8 @@ use std::time::Instant;
 pub const CAPABILITY: &str = "owner_device_approval_v1";
 /// Additive feature detection: the base v1 flag alone does not promise resets.
 pub const BREAKER_RESET_CAPABILITY: &str = "owner_device_approval_breaker_reset_v1";
+/// Additive feature detection for `weekly_budget` requests.
+pub const WEEKLY_BUDGET_CAPABILITY: &str = "owner_device_approval_weekly_budget_v1";
 const RESET_PER_DAY: usize = 3;
 const RESET_WINDOW: i64 = 86_400;
 const TTL: i64 = 300;
@@ -53,6 +55,23 @@ pub enum ApprovalRequest {
         /// Optional persistent recipient cap, as on the console path.
         budget_msat: Option<u64>,
     },
+    /// A standing weekly messaging budget: the node opens the requester's
+    /// spend windows itself inside it, under a daily cap and the breakers.
+    WeeklyBudget {
+        /// Most all windows together may spend over the budget's life, msat.
+        weekly_msat: u64,
+        /// Most they may spend in any rolling 24 hours, msat. Defaults to the
+        /// weekly total, at most 2,500 sats.
+        #[serde(default)]
+        daily_msat: Option<u64>,
+        /// Most one call may reserve in all, msat. Defaults to 700 sats, at
+        /// most the daily cap. Messages keep the messaging cap.
+        #[serde(default)]
+        per_call_max_msat: Option<u64>,
+        /// Days it lasts from approval, 1–7. Defaults to 7.
+        #[serde(default)]
+        days: Option<u32>,
+    },
 }
 impl ApprovalRequest {
     /// Stable audit/protocol kind.
@@ -61,7 +80,52 @@ impl ApprovalRequest {
             Self::BreakerReset {} => "breaker_reset",
             Self::SpendGrant { .. } => "spend_grant",
             Self::FirstContact { .. } => "first_contact",
+            Self::WeeklyBudget { .. } => "weekly_budget",
         }
+    }
+    /// Normalized weekly terms: (weekly, daily, per call, window seconds).
+    fn weekly_terms(&self) -> Result<WeeklyTerms, PairingError> {
+        use super::allowance::{DEFAULT_PER_CALL_SATS, WEEKLY_MAX_DAILY_MSAT, WEEKLY_MAX_DAYS};
+        let Self::WeeklyBudget {
+            weekly_msat,
+            daily_msat,
+            per_call_max_msat,
+            days,
+        } = self
+        else {
+            return Err(PairingError::BadProof);
+        };
+        let days = days.unwrap_or(WEEKLY_MAX_DAYS);
+        if !(1..=WEEKLY_MAX_DAYS).contains(&days) {
+            return Err(PairingError::Malformed(format!(
+                "a weekly budget lasts 1 to {WEEKLY_MAX_DAYS} days"
+            )));
+        }
+        let daily = daily_msat.unwrap_or_else(|| (*weekly_msat).min(WEEKLY_MAX_DAILY_MSAT));
+        if daily == 0 || daily > WEEKLY_MAX_DAILY_MSAT {
+            return Err(PairingError::Malformed(format!(
+                "the daily cap must be 1 to {WEEKLY_MAX_DAILY_MSAT} msat"
+            )));
+        }
+        if *weekly_msat < daily || *weekly_msat > daily.saturating_mul(u64::from(days)) {
+            return Err(PairingError::Malformed(
+                "the weekly total must be at least the daily cap and at most the daily cap \
+                 times the days"
+                    .into(),
+            ));
+        }
+        let per_call = per_call_max_msat.unwrap_or((DEFAULT_PER_CALL_SATS * 1_000).min(daily));
+        if per_call == 0 || per_call > daily {
+            return Err(PairingError::Malformed(
+                "the per-call cap must be 1 msat to the daily cap".into(),
+            ));
+        }
+        Ok(WeeklyTerms {
+            weekly_msat: *weekly_msat,
+            daily_msat: daily,
+            per_call_max_msat: per_call,
+            window_secs: i64::from(days) * 86_400,
+        })
     }
     fn spend_terms(&self) -> Result<GrantTerms, PairingError> {
         let Self::SpendGrant {
@@ -84,7 +148,7 @@ impl ApprovalRequest {
     }
     fn normalize(mut self) -> Result<Self, PairingError> {
         let recipient = match &mut self {
-            Self::BreakerReset {} => None,
+            Self::BreakerReset {} | Self::WeeklyBudget { .. } => None,
             Self::SpendGrant { recipient, .. } => recipient.as_mut(),
             Self::FirstContact { recipient, .. } => Some(recipient),
         };
@@ -96,6 +160,21 @@ impl ApprovalRequest {
         match &self {
             Self::SpendGrant { .. } => {
                 self.spend_terms()?;
+            }
+            Self::WeeklyBudget { .. } => {
+                // Present and sign every number the node will enforce.
+                let terms = self.weekly_terms()?;
+                if let Self::WeeklyBudget {
+                    daily_msat,
+                    per_call_max_msat,
+                    days,
+                    ..
+                } = &mut self
+                {
+                    *daily_msat = Some(terms.daily_msat);
+                    *per_call_max_msat = Some(terms.per_call_max_msat);
+                    *days = Some((terms.window_secs / 86_400) as u32);
+                }
             }
             Self::FirstContact { max_total_msat, .. }
                 if *max_total_msat == 0
@@ -120,6 +199,15 @@ impl ApprovalRequest {
         }
         Ok(self)
     }
+}
+
+/// A weekly budget's numbers, as the node enforces them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WeeklyTerms {
+    weekly_msat: u64,
+    daily_msat: u64,
+    per_call_max_msat: u64,
+    window_secs: i64,
 }
 
 /// Node-derived reset terms, signed with the base approval bindings.
@@ -244,8 +332,28 @@ impl ApprovalOperation {
                 "-".into(),
                 "-".into(),
             ),
+            ApprovalRequest::WeeklyBudget {
+                weekly_msat,
+                per_call_max_msat,
+                days,
+                ..
+            } => (
+                "-",
+                *weekly_msat,
+                weekly_msat.to_string(),
+                per_call_max_msat.map_or_else(|| "-".into(), |n| n.to_string()),
+                days.map_or_else(|| "-".into(), |d| (i64::from(d) * 86_400).to_string()),
+            ),
         };
-        format!("bitsov-owner-approval-v1\nnode:{}\nkind:{}\nclient:{}\nclient_pubkey:{}\nepoch:{}\ngrant_op:{}\nrecipient:{}\nmax_total_msat:{}\nbudget_msat:{}\nper_call_max_msat:{}\nwindow_secs:{}\nop_id:{}\nnonce:{}\nexpires_at:{}", self.node, self.request.kind(), self.client_id, self.client_pubkey, self.epoch, self.grant_op.as_deref().unwrap_or("-"), recipient, max, budget, per_call, window, self.op_id, self.nonce, self.expires_at) + &self.breaker_reset.as_ref().map_or_else(String::new, BreakerResetTerms::message)
+        // A weekly budget appends its daily cap, after the base fields.
+        let weekly = match &self.request {
+            ApprovalRequest::WeeklyBudget { daily_msat, .. } => format!(
+                "\ndaily_msat:{}",
+                daily_msat.map_or_else(|| "-".into(), |n| n.to_string())
+            ),
+            _ => String::new(),
+        };
+        format!("bitsov-owner-approval-v1\nnode:{}\nkind:{}\nclient:{}\nclient_pubkey:{}\nepoch:{}\ngrant_op:{}\nrecipient:{}\nmax_total_msat:{}\nbudget_msat:{}\nper_call_max_msat:{}\nwindow_secs:{}\nop_id:{}\nnonce:{}\nexpires_at:{}", self.node, self.request.kind(), self.client_id, self.client_pubkey, self.epoch, self.grant_op.as_deref().unwrap_or("-"), recipient, max, budget, per_call, window, self.op_id, self.nonce, self.expires_at) + &self.breaker_reset.as_ref().map_or_else(String::new, BreakerResetTerms::message) + &weekly
     }
 }
 /// A status read conveys no authority.
@@ -323,6 +431,100 @@ pub struct ApprovalReceipt {
     signature: String,
 }
 impl ApprovalReceipt {
+    /// The enrolled owner device key that approved.
+    pub(super) fn approver(&self) -> &DeviceKey {
+        &self.approver
+    }
+
+    /// The owner key signed the approver's enrollment, the approver signed the
+    /// operation's exact bytes, and the bindings between them hold.
+    fn chain_verifies(&self, service: &PairingService) -> bool {
+        let op = &self.operation;
+        let key = &self.approver;
+        let Some(root) = service.owner_approval_key.as_ref() else {
+            return false;
+        };
+        let valid = || -> Result<(), PairingError> {
+            device::verify_owner_approval(
+                root,
+                &device::owner_approval_message(
+                    &op.node,
+                    &key.client_pubkey,
+                    key.epoch,
+                    &key.public_key,
+                ),
+                &key.owner_approval,
+            )?;
+            let public = device::parse_public_key(&key.public_key)?;
+            if device::key_id_for(&public) != key.key_id
+                || super::client_id_from_pubkey(&key.client_pubkey) != key.client_id
+                || super::client_id_from_pubkey(&op.client_pubkey) != op.client_id
+            {
+                return Err(PairingError::BindingMismatch);
+            }
+            device::verify_p256(&public, op.message().as_bytes(), &self.signature)
+        };
+        valid().is_ok() && op.client_id != key.client_id
+    }
+
+    /// The weekly budget `allowance` on `client` is exactly what this receipt
+    /// approved, and its approving key is still enrolled at its epoch.
+    pub(super) fn verifies_weekly(
+        &self,
+        service: &PairingService,
+        inner: &Inner,
+        client: &super::PairedClient,
+        allowance: &super::allowance::StandingAllowance,
+    ) -> bool {
+        let op = &self.operation;
+        let Ok(terms) = op.request.weekly_terms() else {
+            return false;
+        };
+        self.chain_verifies(service)
+            && service
+                .intent_key(inner, &self.approver.client_id, self.approver.epoch, &self.approver.key_id)
+                .is_ok_and(|key| key == self.approver)
+            && op.client_id == client.client_id
+            && op.epoch == client.epoch
+            && op.client_pubkey == client.client_pubkey
+            && op.node == inner.identity_fingerprint
+            && allowance.set_by == format!("device:{}", self.approver.key_id)
+            && allowance.epoch == op.epoch
+            && allowance.identity_fingerprint == op.node
+            && allowance.weekly_msat == Some(terms.weekly_msat)
+            && allowance.terms.daily_msat == terms.daily_msat
+            && allowance.terms.per_call_max_msat == terms.per_call_max_msat
+            && allowance.terms.breakers == crate::spend_budget::BreakerLimits::default()
+            && allowance.set_at < op.expires_at
+            && allowance.set_at >= op.expires_at - TTL
+            && allowance.set_at.checked_add(terms.window_secs) == Some(allowance.terms.until)
+    }
+
+    /// `grant` is a window a weekly budget approved by this receipt could
+    /// have opened: same pairing, inside its numbers and its life.
+    pub(super) fn verifies_weekly_window(&self, service: &PairingService, grant: &SpendGrant) -> bool {
+        let op = &self.operation;
+        let Ok(terms) = op.request.weekly_terms() else {
+            return false;
+        };
+        let Some(budget) = &grant.budget else {
+            return false;
+        };
+        self.chain_verifies(service)
+            && grant.client_id == op.client_id
+            && grant.epoch == op.epoch
+            && grant.identity_fingerprint == op.node
+            && grant.granted_by == super::allowance::ALLOWANCE_GRANTED_BY
+            && grant.scopes == [Scope::Spend]
+            && grant.granted_at >= op.expires_at - TTL
+            && grant.expires_at <= op.expires_at.saturating_add(terms.window_secs)
+            && budget.budget_msat <= terms.daily_msat
+            && budget.per_call_max_msat <= terms.per_call_max_msat
+            && budget.breakers == crate::spend_budget::BreakerLimits::default()
+            && !budget.allow_liquidity_fees
+            && !budget.recipients_only
+    }
+
     pub(super) fn verifies(&self, service: &PairingService, grant: &SpendGrant) -> bool {
         let op = &self.operation;
         let key = &self.approver;
@@ -563,6 +765,9 @@ impl PairingService {
         let approver = self.intent_key(&inner, client_id, epoch, key_id)?;
         // Count attempts, including bad signatures, so an enrolled key cannot flood verification.
         rate(&mut inner.owner_approvals.approvals, key_id)?;
+        // On a box whose approval root is its owner devices, a recent owner
+        // key change pauses every device approval.
+        self.owner_root_ready(&inner, chrono::Utc::now().timestamp())?;
         let pending = inner
             .owner_approvals
             .pending
@@ -652,6 +857,46 @@ impl PairingService {
                 let before = inner.file.clone();
                 inner.file.replace_grants(&mut grant, self.call_continuity);
                 inner.file.grants.push(grant);
+                if let Err(e) = self.persist(&mut inner.file) {
+                    inner.file = before;
+                    return Err(e.into());
+                }
+            }
+            ApprovalRequest::WeeklyBudget { .. } => {
+                let terms = op.request.weekly_terms()?;
+                let allowance_terms = super::allowance::AllowanceTerms {
+                    daily_msat: terms.daily_msat,
+                    per_call_max_msat: terms.per_call_max_msat,
+                    until: now.saturating_add(terms.window_secs),
+                    breakers: Default::default(),
+                };
+                allowance_terms
+                    .validate(now)
+                    .map_err(PairingError::Malformed)?;
+                let mut next = super::allowance::StandingAllowance::new(
+                    allowance_terms,
+                    &format!("device:{key_id}"),
+                    None,
+                    op.epoch,
+                    &op.node,
+                    now,
+                );
+                next.weekly_msat = Some(terms.weekly_msat);
+                next.owner_approval = Some(ApprovalReceipt {
+                    operation: op.clone(),
+                    approver,
+                    signature: signature.into(),
+                });
+                let before = inner.file.clone();
+                // New terms keep the ledger: what was spent in the last day
+                // still counts against the daily cap. The weekly total starts
+                // from this approval.
+                match inner.file.allowances.get_mut(&op.client_id) {
+                    Some(existing) => existing.replace_terms(next),
+                    None => {
+                        inner.file.allowances.insert(op.client_id.clone(), next);
+                    }
+                }
                 if let Err(e) = self.persist(&mut inner.file) {
                     inner.file = before;
                     return Err(e.into());

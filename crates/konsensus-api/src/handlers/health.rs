@@ -445,6 +445,7 @@ async fn status(
             let mut capabilities = vec![
                 crate::pairing::approval::CAPABILITY,
                 crate::pairing::approval::BREAKER_RESET_CAPABILITY,
+                crate::pairing::approval::WEEKLY_BUDGET_CAPABILITY,
                 "storage_list_diagnostics_v1",
                 "offline_readiness_v1",
                 "message_operations_v1",

@@ -4,7 +4,10 @@
 
 A paired client's `spend` now comes only from a **budget grant**: an absolute
 expiry (at most 24 h), a total budget, optional per-recipient budgets and a
-per-call maximum. The 30-day unmetered grant is gone. A pre-G1 grant without a
+per-call maximum. A standing allowance, set at the console or as a weekly budget
+approved by an owner device (up to 7 days, with a weekly total, see
+[owner approvals](v2/OWNER-APPROVALS.md#weekly-budget-v1-sub-flag)), opens such
+windows by itself; every window is still at most 24 h. The 30-day unmetered grant is gone. A pre-G1 grant without a
 budget is dropped when the pairing store is opened and is never honoured. The
 store is now version 8. Older nodes refuse to open it rather than ignore
 allowlists, payment deduplication, circuit breakers, device-reset limits or

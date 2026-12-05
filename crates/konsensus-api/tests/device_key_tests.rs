@@ -425,7 +425,7 @@ fn relation_envelope_identity_legacy_migration_keeps_unknown_ids_null() {
     .unwrap();
     assert!(accepted["envelope_id"].is_string());
     let file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(file["version"], 8);
+    assert_eq!(file["version"], konsensus_api::pairing::PAIRING_FILE_VERSION);
     drop(service);
     let (restarted, _) = owner_run(tmp.path());
     let view = serde_json::to_value(restarted.grant_view_for(&client.client_id).unwrap()).unwrap();

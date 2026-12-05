@@ -22,6 +22,18 @@ A running node does not print its release on start. Builds that include #540
 version, `2`. On rc22 and earlier, check the
 binary with `--version`.
 
+## Unreleased: pairing storage v9
+
+The first start writes the pairing store as **v9**: it adds the owner device key
+history and weekly budgets approved by an owner device. Older binaries refuse a
+v9 store instead of dropping them; back up `pairing/clients.json` before
+upgrading and roll forward.
+
+On a box started with `[pairing] unattended_device_approvals = true`, the first
+start after the upgrade begins a 3-day pause of device approvals: the store did
+not record when its owner devices last changed. Use the console during that
+time. See [password input](operations/password-input.md#unattended-box-device-approvals-from-a-stored-password).
+
 ## rc25 → rc26
 
 rc26 adds no migration and changes no storage format, so from rc25 the upgrade

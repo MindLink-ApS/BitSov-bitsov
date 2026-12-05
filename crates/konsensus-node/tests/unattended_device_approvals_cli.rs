@@ -184,7 +184,11 @@ fn the_owner_setting_notice_is_on_stdout_when_logging_is_off_or_error() {
             "RUST_LOG={filter}: {stdout}"
         );
         assert!(
-            stdout.contains("whoever gets this disk and the password can approve as the owner"),
+            stdout.contains("the owner devices enrolled on this box are the approval root"),
+            "RUST_LOG={filter}: {stdout}"
+        );
+        assert!(
+            stdout.contains("pauses device approvals for 3 days"),
             "RUST_LOG={filter}: {stdout}"
         );
         assert!(
@@ -227,7 +231,7 @@ fn a_password_file_start_follows_the_owner_setting_and_says_which_mode_it_is_in(
     assert!(log.contains("device approvals (Touch ID) enabled"), "{log}");
     assert!(log.contains("owner_setting"), "{log}");
     assert!(
-        log.contains("whoever gets this disk and the password can approve as the owner"),
+        log.contains("the owner devices enrolled on this box are the approval root"),
         "{log}"
     );
     assert!(!log.contains("seed_password_not_typed"), "{log}");

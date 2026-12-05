@@ -544,8 +544,15 @@ async fn own_grant(
         .pairing
         .as_ref()
         .ok_or_else(|| ApiError::Forbidden("only a paired client holds a budget grant".into()))?;
-    let grant = service(&state)?.grant_view_for(&binding.client_id);
-    Ok(Json(serde_json::json!({ "grant": grant })))
+    let service = service(&state)?;
+    let grant = service.grant_view_for(&binding.client_id);
+    let mut body = serde_json::json!({ "grant": grant });
+    // The standing allowance (a weekly budget, for instance) the node opens
+    // this pairing's windows from, when there is one: terms and room only.
+    if let Some(allowance) = service.allowance_view(&binding.client_id) {
+        body["allowance"] = serde_json::json!(allowance);
+    }
+    Ok(Json(body))
 }
 
 /// `POST /api/v1/pair/first-contact-grant` body.

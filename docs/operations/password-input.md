@@ -156,10 +156,31 @@ only owner authority. The owner can choose otherwise, once per box:
 unattended_device_approvals = true
 ```
 
-**The trade.** Whoever gets the disk and the password file can then approve as
-the owner, and so can any program running as the node's OS user. Keep the file
-owner-only and out of backups, and do not use this setting on a machine someone
-else runs for you. Off is the default; leave it off if the terminal is enough.
+**The owner devices are the approval root, not the password.** With this setting
+on, the owner devices enrolled on the box (each a Secure Enclave or Keystore key
+that needs the owner's biometric for every signature) approve spending from
+another paired app (owner approval v1), relation envelopes and weekly budgets.
+The node keeps only the public half of the owner key; the password is never
+the approval itself.
+
+What the password can still do is enroll a *new* owner device at the console.
+So on these starts **every owner device added or removed after setup pauses all
+device approvals for 3 days** (`approval_key_cooldown`, HTTP 409, with the end
+time). A device enrolled by someone holding the password cannot approve before
+the owner can see it in the device list, and the owner's own devices stop
+approving too, which the owner notices. The key enrolled together with a new
+identity at setup (`local_first_run` or `remote_first_run`) is the starting
+point, not a change. A pairing store from before this rule holds keys whose
+history is unknown, so the first start after the upgrade begins a cooldown.
+`GET /api/v1/pair/device-keys` reports `owner_device_root` and
+`owner_key_cooldown_until`. The console (`konsensus grant`) keeps working
+during a cooldown.
+
+**The trade that remains.** Whoever gets the disk and the password file can
+still enroll a device and approve after the pause, and any program running as
+the node's OS user acts as the node. Keep the file owner-only and out of
+backups, and do not use this setting on a machine someone else runs for you.
+Off is the default; leave it off if the terminal is enough.
 
 What it needs, on every start:
 
@@ -202,6 +223,8 @@ What it does not change:
   does not imply and cannot reach. No key or password is written anywhere new.
 - What a device approval can authorize, every spending limit, and the budget and
   rate checks stay as they are. A device still needs an owner-signed registration.
+- Starts with a typed password, `--local-owner-device` or `--remote-unlock` have
+  no key-change cooldown; it applies only where this setting turned approvals on.
 - `konsensus device approve` still prompts for the typed password; it never reads the
   file. `--owner-control`, `--local-owner-device`, `--remote-unlock` and `--home` remain
   flags, and remote unlock without `--local-owner-device` stays off.
