@@ -698,41 +698,61 @@ async fn call_cleanup_expires_an_unfetched_invite_and_shuts_down() {
 }
 
 mod price_reannounce {
-    use super::super::{reannounce_due, PRICE_REANNOUNCE_AFTER};
+    use super::super::{record_price_send, reannounce_due, SentPriceTable, PRICE_REANNOUNCE_AFTER};
     use std::time::{Duration, Instant};
+
+    fn sent(at: Instant, block_height: u64, valid_blocks: u32) -> Option<SentPriceTable> {
+        Some(SentPriceTable { at, block_height, valid_blocks })
+    }
 
     #[test]
     fn first_tick_announces() {
-        assert!(reannounce_due(false, None, 100, 144));
+        assert!(reannounce_due(false, None, 100));
     }
 
     #[test]
     fn changed_prices_always_announce() {
-        assert!(reannounce_due(true, Some((Instant::now(), 100)), 100, 144));
+        assert!(reannounce_due(true, sent(Instant::now(), 100, 144), 100));
     }
 
     #[test]
     fn unchanged_and_recent_is_skipped() {
-        assert!(!reannounce_due(false, Some((Instant::now(), 100)), 101, 144));
+        assert!(!reannounce_due(false, sent(Instant::now(), 100, 144), 101));
     }
 
     #[test]
     fn unchanged_table_is_resent_before_the_one_hour_receiver_limit() {
         assert!(PRICE_REANNOUNCE_AFTER < Duration::from_secs(3600));
         let Some(old) = Instant::now().checked_sub(PRICE_REANNOUNCE_AFTER) else { return };
-        assert!(reannounce_due(false, Some((old, 100)), 100, 144));
+        assert!(reannounce_due(false, sent(old, 100, 144), 100));
     }
 
     #[test]
     fn unchanged_table_is_resent_at_half_its_block_validity() {
         // Field case: table sent at 333738 with 144 valid blocks, still unchanged at 333837.
-        assert!(!reannounce_due(false, Some((Instant::now(), 333_738)), 333_809, 144));
-        assert!(reannounce_due(false, Some((Instant::now(), 333_738)), 333_810, 144));
-        assert!(reannounce_due(false, Some((Instant::now(), 333_738)), 333_837, 144));
+        assert!(!reannounce_due(false, sent(Instant::now(), 333_738, 144), 333_809));
+        assert!(reannounce_due(false, sent(Instant::now(), 333_738, 144), 333_810));
+        assert!(reannounce_due(false, sent(Instant::now(), 333_738, 144), 333_837));
     }
 
     #[test]
     fn zero_validity_relies_on_the_wall_clock_only() {
-        assert!(!reannounce_due(false, Some((Instant::now(), 100)), 10_000, 0));
+        assert!(!reannounce_due(false, sent(Instant::now(), 100, 0), 10_000));
+    }
+
+    #[test]
+    fn block_check_uses_the_sent_tables_validity_not_the_current_one() {
+        // Sent with 20 valid blocks (receiver drops it after 20); the current
+        // table near an epoch boundary carries far more. Half of the sent
+        // table's validity (10) decides, not half of the current one.
+        let last = record_price_send(1, 1_000, 20);
+        assert!(reannounce_due(false, last, 1_010));
+    }
+
+    #[test]
+    fn a_round_where_every_send_failed_is_not_recorded() {
+        assert!(record_price_send(0, 1_000, 144).is_none());
+        let last = record_price_send(2, 1_000, 144).unwrap();
+        assert_eq!((last.block_height, last.valid_blocks), (1_000, 144));
     }
 }

@@ -377,7 +377,7 @@ pub(crate) async fn run_price_refresh(
 ) {
     let refresh_interval = std::time::Duration::from_secs(600); // 10 minutes
     let mut last_prices: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-    let mut last_sent: Option<(std::time::Instant, u64)> = None;
+    let mut last_sent: Option<SentPriceTable> = None;
     loop {
         tokio::select! {
             _ = tokio::time::sleep(refresh_interval) => {
@@ -405,7 +405,7 @@ pub(crate) async fn run_price_refresh(
                 // Re-announce when prices changed, and also before an
                 // unchanged table ages into stale at the receiver.
                 let changed = meta.prices != last_prices;
-                if !reannounce_due(changed, last_sent, meta.block_height, meta.valid_blocks) {
+                if !reannounce_due(changed, last_sent, meta.block_height) {
                     debug!("price table unchanged and fresh, skipping re-announcement");
                     continue;
                 }
@@ -429,6 +429,7 @@ pub(crate) async fn run_price_refresh(
                     "re-announcing price table to connected peers"
                 );
 
+                let mut delivered = 0usize;
                 for peer_id in &peers {
                     let peer_discount = routing
                         .get_peer_weight(peer_id)
@@ -443,10 +444,16 @@ pub(crate) async fn run_price_refresh(
                     };
                     if let Err(e) = crate::delivery_prices::send_price_frame(&transport, storage.as_ref(), peer_id, &frame, pricing.as_ref(), config.payment_gate_runtime_config().min_admission_cost_msat).await {
                         warn!(peer = %peer_id, error = %e, "failed to send updated price table");
+                    } else {
+                        delivered += 1;
                     }
                 }
-                last_prices = meta.prices;
-                last_sent = Some((std::time::Instant::now(), meta.block_height));
+                // Only a table that reached at least one peer counts as sent;
+                // otherwise the next tick retries instead of waiting half an hour.
+                if let Some(sent) = record_price_send(delivered, meta.block_height, meta.valid_blocks) {
+                    last_prices = meta.prices;
+                    last_sent = Some(sent);
+                }
             }
             _ = shutdown_rx.changed() => {
                 debug!("price refresh task shutting down");
@@ -461,18 +468,29 @@ pub(crate) async fn run_price_refresh(
 /// therefore re-sent after half of each limit, so a quiet peer never ages out.
 pub(crate) const PRICE_REANNOUNCE_AFTER: std::time::Duration = std::time::Duration::from_secs(1800);
 
+/// The price table the refresh task last delivered to at least one peer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SentPriceTable {
+    pub(crate) at: std::time::Instant,
+    pub(crate) block_height: u64,
+    /// Block validity of the table that was sent, not of the current one.
+    pub(crate) valid_blocks: u32,
+}
+
+/// The new "last sent" record after a send round, or `None` when no peer
+/// received the table (the caller then keeps its previous record).
+pub(crate) fn record_price_send(delivered: usize, block_height: u64, valid_blocks: u32) -> Option<SentPriceTable> {
+    (delivered > 0).then(|| SentPriceTable { at: std::time::Instant::now(), block_height, valid_blocks })
+}
+
 /// Whether the price refresh tick should (re-)announce the table now.
-pub(crate) fn reannounce_due(
-    changed: bool,
-    last_sent: Option<(std::time::Instant, u64)>,
-    block_height: u64,
-    valid_blocks: u32,
-) -> bool {
-    let Some((sent_at, sent_height)) = last_sent else { return true };
-    if changed || sent_at.elapsed() >= PRICE_REANNOUNCE_AFTER {
+pub(crate) fn reannounce_due(changed: bool, last_sent: Option<SentPriceTable>, block_height: u64) -> bool {
+    let Some(sent) = last_sent else { return true };
+    if changed || sent.at.elapsed() >= PRICE_REANNOUNCE_AFTER {
         return true;
     }
-    valid_blocks > 0 && block_height >= sent_height.saturating_add(u64::from(valid_blocks / 2))
+    sent.valid_blocks > 0
+        && block_height >= sent.block_height.saturating_add(u64::from(sent.valid_blocks / 2))
 }
 
 /// Spawns the `peer_ln_pubkeys` cleanup task — removes entries for peers
