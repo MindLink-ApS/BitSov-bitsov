@@ -53,6 +53,8 @@ pub(super) fn map_err(e: PairingError) -> ApiError {
         PairingError::OwnerApprovalUnavailable => ApiError::Conflict(e.to_string()),
         PairingError::OwnerKeyCooldown { .. } => ApiError::Conflict(e.to_string())
             .with_reason(crate::pairing::owner_keys::KEY_COOLDOWN),
+        PairingError::NodeDailyTotal { .. } => ApiError::Conflict(e.to_string())
+            .with_reason(crate::pairing::node_total::REASON),
         PairingError::Io(_) => ApiError::Internal(e.to_string()),
         _ => ApiError::Forbidden(e.to_string()),
     }

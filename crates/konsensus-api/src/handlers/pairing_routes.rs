@@ -61,6 +61,9 @@ pub(crate) fn map_err(e: PairingError) -> ApiError {
             ApiError::NotFound(e.to_string())
         }
         PairingError::Io(_) => ApiError::Internal(e.to_string()),
+        PairingError::NodeDailyTotal { .. } => {
+            ApiError::Conflict(e.to_string()).with_reason(crate::pairing::node_total::REASON)
+        }
         _ => ApiError::Forbidden(e.to_string()),
     }
 }
@@ -463,6 +466,11 @@ pub struct ElevationRequestResponse {
     /// What the owner must actually run. Stated here so the app can show it
     /// instead of inventing a path of its own.
     pub owner_action: String,
+    /// Why the pairing's standing allowance did not open the window, when
+    /// the node-wide daily total refused it:
+    /// `{"reason":"node_daily_total","remaining_msat":N}`. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowance_refusal: Option<serde_json::Value>,
 }
 
 /// `POST /api/v1/pair/elevation-request` — ask; never obtain.
@@ -482,13 +490,20 @@ async fn elevation_request(
         )
     })?;
     let svc = service(&state)?;
-    let op = svc
-        .create_budget_elevation_request(
+    let (op, refused) = svc
+        .create_budget_elevation_request_with_refusal(
             &binding.client_id,
             body.scopes,
             body.budget.map(BudgetProposal::into_terms),
         )
         .map_err(map_err)?;
+    let allowance_refusal = match refused {
+        Some(crate::pairing::allowance::NoWindow::NodeDailyTotal { remaining_msat }) => Some(serde_json::json!({
+            "reason": crate::pairing::node_total::REASON,
+            "remaining_msat": remaining_msat,
+        })),
+        _ => None,
+    };
     // A window the node opened inside an owner-set standing allowance (a
     // console allowance or a weekly budget an owner device approved) needs
     // nothing from the owner.
@@ -509,6 +524,7 @@ async fn elevation_request(
         op_id: op.op_id,
         expires_at: op.expires_at,
         owner_action,
+        allowance_refusal,
     }))
 }
 
