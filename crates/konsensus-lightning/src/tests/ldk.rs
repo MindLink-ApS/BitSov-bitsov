@@ -1142,6 +1142,7 @@ fn invoice_and_keysend_ldk_call_arguments_include_exact_fee_ceiling() {
             dest,
             ceiling,
             &hints,
+            Vec::new(),
             |amount, recipient, route, route_hints| {
                 assert_eq!(amount, 1000);
                 assert_eq!(recipient, dest);
@@ -1193,7 +1194,7 @@ fn keysend_reuses_private_last_hops_from_the_payees_paid_invoice() {
 
     let id = PaymentId([5; 32]);
     let seen = std::cell::RefCell::new(Vec::new());
-    let ok: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, |_, _, route, h| {
+    let ok: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, Vec::new(), |_, _, route, h| {
         assert_eq!(route.unwrap().max_total_routing_fee_msat, Some(5000));
         seen.borrow_mut().push(h);
         Ok(id)
@@ -1201,20 +1202,20 @@ fn keysend_reuses_private_last_hops_from_the_payees_paid_invoice() {
     assert_eq!(ok, Ok(id));
     assert_eq!(seen.borrow()[0], vec![hint.clone()], "payee's own hints reach the router");
     // Hints are filed under the signer only.
-    let _: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, other, 5000, &hints, |_, _, _, h| {
+    let _: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, other, 5000, &hints, Vec::new(), |_, _, _, h| {
         assert!(h.is_empty());
         Ok(PaymentId([6; 32]))
     });
     // A successful hinted keysend keeps them; an async failure forgets them.
     hints.settled(&id.0, false);
     assert_eq!(hints.for_payee(&payee), vec![hint.clone()]);
-    let _: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, |_, _, _, _| Ok(PaymentId([9; 32])));
+    let _: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, Vec::new(), |_, _, _, _| Ok(PaymentId([9; 32])));
     hints.settled(&[9; 32], true);
     assert!(hints.for_payee(&payee).is_empty());
     // The payment's terminal event can be consumed before dispatch returns:
     // the outcome still forgets the hints and leaves nothing pending.
     super::learn_invoice_route_hints(&hints, &invoice);
-    let early: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, |_, _, _, _| {
+    let early: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, Vec::new(), |_, _, _, _| {
         hints.settled(&[10; 32], true);
         Ok(PaymentId([10; 32]))
     });
@@ -1225,9 +1226,55 @@ fn keysend_reuses_private_last_hops_from_the_payees_paid_invoice() {
     // refreshes the route.
     super::learn_invoice_route_hints(&hints, &invoice);
     let refused: Result<PaymentId, &str> =
-        dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, |_, _, _, _| Err("no route"));
+        dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, Vec::new(), |_, _, _, _| Err("no route"));
     assert!(refused.is_err());
     assert!(hints.for_payee(&payee).is_empty());
+}
+
+/// Mesh multi-hop: hints built from contacts' shared channels reach the
+/// router after the payee's own invoice hints, never widen the fee limit, and
+/// a refused send does not drop them (contacts refresh them, not invoices).
+#[test]
+fn keysend_adds_contact_built_multi_hop_hints_after_invoice_hints() {
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use konsensus_core::traits::lightning::RouteHop;
+    use ldk_node::lightning::ln::channelmanager::PaymentId;
+    let secp = Secp256k1::new();
+    let k = |b: u8| SecretKey::from_slice(&[b; 32]).unwrap().public_key(&secp);
+    // us(1) – c(2) – d(3) – payee(4), all private.
+    let (us, c, d, payee) = (k(1), k(2), k(3), k(4));
+    let share = |src: bitcoin::secp256k1::PublicKey, scid: u64| RouteHop {
+        src: src.to_string(),
+        scid,
+        fee_base_msat: 10,
+        fee_ppm: 1_000,
+        cltv_expiry_delta: 72,
+        htlc_minimum_msat: Some(1),
+        htlc_maximum_msat: None,
+    };
+    let contacts = crate::contact_hops::ContactHops::default();
+    contacts.learn(&format!("id-{}", d), d, &[share(c, 23)]);
+    contacts.learn(&format!("id-{}", payee), payee, &[share(d, 34)]);
+    let built = contacts.hints_to(&payee, &us, &[c]);
+    assert_eq!(built.len(), 1);
+    let hints = crate::peer_route_hints::PeerRouteHints::default();
+    let seen = std::cell::RefCell::new(Vec::new());
+    let ok: Result<_, ()> =
+        dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, built.clone(), |_, _, route, h| {
+            assert_eq!(route.unwrap().max_total_routing_fee_msat, Some(5000));
+            seen.borrow_mut().push(h);
+            Ok(PaymentId([3; 32]))
+        });
+    assert!(ok.is_ok());
+    let got = seen.borrow()[0].clone();
+    assert_eq!(got, built);
+    let scids: Vec<u64> = got[0].0.iter().map(|h| h.short_channel_id).collect();
+    assert_eq!(scids, vec![23, 34], "c forwards to d, d forwards to the payee");
+    // A refusal before dispatch leaves the contact store alone.
+    let refused: Result<PaymentId, &str> =
+        dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, built.clone(), |_, _, _, _| Err("no route"));
+    assert!(refused.is_err());
+    assert_eq!(contacts.hints_to(&payee, &us, &[c]), built);
 }
 
 #[test]

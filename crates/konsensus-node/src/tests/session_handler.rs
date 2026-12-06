@@ -3076,6 +3076,7 @@ fn demo_pre_payment_frames_count_without_retaining_strangers() {
                     ln_pubkey: "private-ln-key".into(),
                     ln_addr: Some("192.0.2.123:9735".into()),
                     identity_sig: vec![],
+                    route_hops: Vec::new(),
                     privileged,
                 },
                 ControlEvent::PeerExchangeRequested {
@@ -3937,6 +3938,330 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
     source.shutdown();
     stranger.shutdown();
     target.shutdown();
+}
+
+/// Shares a fixed key and a settable list of inbound route hops.
+struct HopsWallet {
+    key: String,
+    hops: std::sync::Mutex<Vec<RouteHop>>,
+    learned: std::sync::Mutex<Vec<(String, String, Vec<RouteHop>)>>,
+}
+#[async_trait::async_trait]
+impl LightningProvider for HopsWallet {
+    async fn create_invoice(&self, _: u64, _: &str, _: u32) -> Result<konsensus_core::traits::lightning::Invoice, LightningError> {
+        panic!("no invoice")
+    }
+    async fn pay_invoice(&self, _: &str) -> Result<konsensus_core::traits::lightning::PaymentDetails, LightningError> {
+        panic!("no payment")
+    }
+    async fn get_payment_status(&self, _: &str) -> Result<konsensus_core::traits::lightning::PaymentDetails, LightningError> {
+        panic!("no payment state")
+    }
+    async fn get_balance_msat(&self) -> Result<u64, LightningError> {
+        Ok(0)
+    }
+    async fn is_available(&self) -> bool {
+        true
+    }
+    async fn get_node_pubkey(&self) -> Option<String> {
+        Some(self.key.clone())
+    }
+    async fn inbound_route_hops(&self) -> Vec<RouteHop> {
+        self.hops.lock().unwrap().clone()
+    }
+    async fn learn_contact_route_hops(&self, contact_id: &str, contact: &str, hops: &[RouteHop]) {
+        self.learned
+            .lock()
+            .unwrap()
+            .push((contact_id.to_string(), contact.to_string(), hops.to_vec()));
+    }
+}
+
+/// Mesh multi-hop: contact A signs contact B's Lightning key with A's own
+/// identity. The binding verifies (A signed it), so the hops must be filed
+/// under A's identity, never as B's: A can then only add or clear its own
+/// entry. A hop list for a key that is not bound to the sender is refused.
+#[tokio::test]
+async fn contact_hops_are_filed_under_the_senders_identity_and_bound_key() {
+    let (a, a_id) = signing_peer();
+    let (_, b_id) = signing_peer();
+    let b_ln = valid_ln_pubkey();
+    let pubkeys = empty_peer_ln_keys();
+    let wallet = Arc::new(HopsWallet {
+        key: "03".repeat(33),
+        hops: Default::default(),
+        learned: Default::default(),
+    });
+    let lightning: Arc<dyn LightningProvider> = wallet.clone();
+    let hop = RouteHop {
+        src: "03".repeat(33),
+        scid: 9,
+        fee_base_msat: 1,
+        fee_ppm: 1,
+        cltv_expiry_delta: 40,
+        htlc_minimum_msat: None,
+        htlc_maximum_msat: None,
+    };
+    // B binds its own key.
+    pubkeys.lock().await.insert(b_id, PeerLightningKey::Verified(b_ln.clone()));
+    // A signs B's key with A's identity: accepted as A's own binding.
+    let sig = lightning_binding::sign(&a, &b_ln).unwrap();
+    let verified = handle_lightning_info_received(&a_id, &b_ln, &sig, &pubkeys).await.unwrap();
+    assert!(learn_contact_route_hops(&a_id, &verified, &[], &pubkeys, &lightning).await);
+    assert!(learn_contact_route_hops(&a_id, &verified, std::slice::from_ref(&hop), &pubkeys, &lightning).await);
+    let learned = wallet.learned.lock().unwrap().clone();
+    assert_eq!(learned.len(), 2);
+    for (id, key, _) in &learned {
+        assert_eq!(id, &a_id.to_hex(), "filed under the sender, never as B");
+        assert_eq!(key, &b_ln);
+    }
+    // A key not bound to the sender: refused, nothing filed.
+    assert!(!learn_contact_route_hops(&a_id, &"02".repeat(33), std::slice::from_ref(&hop), &pubkeys, &lightning).await);
+    pubkeys.lock().await.insert(a_id, PeerLightningKey::Unsigned);
+    assert!(!learn_contact_route_hops(&a_id, &b_ln, &[hop], &pubkeys, &lightning).await);
+    assert_eq!(wallet.learned.lock().unwrap().len(), 2);
+}
+
+/// Mesh multi-hop: a change in the private channels into us is re-shared,
+/// signed, with settled (privileged) contacts only, and an unchanged list is
+/// not re-sent.
+#[tokio::test]
+async fn changed_route_hops_are_shared_once_with_privileged_contacts_only() {
+    use konsensus_message::{ReachabilityMode, TransportConfig};
+    let (_, a) = NodeIdentity::generate().unwrap();
+    let (_, b) = NodeIdentity::generate().unwrap();
+    let (_, c) = NodeIdentity::generate().unwrap();
+    let (a, b, c) = (Arc::new(a), Arc::new(b), Arc::new(c));
+    let build = |id: Arc<NodeIdentity>, whitelist| {
+        Arc::new(NoiseTransport::new(
+            id,
+            TransportConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                admission_mode: ReachabilityMode::PriceOpen,
+                whitelist,
+                ..Default::default()
+            },
+        ))
+    };
+    let contact = build(a.clone(), vec![*b.node_id()]);
+    let stranger = build(c, vec![*b.node_id()]);
+    let us = build(b.clone(), vec![*a.node_id()]);
+    us.start_listener().await.unwrap();
+    let addr = us.listen_addr().unwrap().to_string();
+    contact.connect(b.node_id(), &addr).await.unwrap();
+    stranger.connect(b.node_id(), &addr).await.unwrap();
+    for t in [&contact, &stranger] {
+        assert!(matches!(t.recv_control().await, Some(ControlEvent::PeerConnected { .. })));
+    }
+    let key = valid_ln_pubkey();
+    let wallet = Arc::new(HopsWallet {
+        key: key.clone(),
+        hops: Default::default(),
+        learned: Default::default(),
+    });
+    let lightning: Arc<dyn LightningProvider> = wallet.clone();
+    let hop = RouteHop {
+        src: "03".repeat(33),
+        scid: 7,
+        fee_base_msat: 10,
+        fee_ppm: 1_000,
+        cltv_expiry_delta: 72,
+        htlc_minimum_msat: Some(1),
+        htlc_maximum_msat: None,
+    };
+    let shared = tokio::sync::Mutex::new(Vec::new());
+    // Nothing into us yet: nothing to share.
+    refresh_route_hops(&shared, b.as_ref(), &us, &lightning, &None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(100), contact.recv_control()).await.is_err());
+    *wallet.hops.lock().unwrap() = vec![hop.clone()];
+    refresh_route_hops(&shared, b.as_ref(), &us, &lightning, &None).await;
+    match tokio::time::timeout(Duration::from_secs(2), contact.recv_control()).await.unwrap().unwrap() {
+        ControlEvent::LightningInfoReceived { ln_pubkey, identity_sig, route_hops, .. } => {
+            assert_eq!(route_hops, vec![hop.clone()]);
+            lightning_binding::verify(b.node_id(), &ln_pubkey, &identity_sig).unwrap();
+        }
+        other => panic!("expected LightningInfoReceived, got {other:?}"),
+    }
+    // Unchanged: not re-sent.
+    refresh_route_hops(&shared, b.as_ref(), &us, &lightning, &None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(100), contact.recv_control()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), stranger.recv_control()).await.is_err(),
+        "an unpaid stranger never receives our channels"
+    );
+    // Channels gone: the empty list is shared so contacts forget them.
+    wallet.hops.lock().unwrap().clear();
+    refresh_route_hops(&shared, b.as_ref(), &us, &lightning, &None).await;
+    match tokio::time::timeout(Duration::from_secs(2), contact.recv_control()).await.unwrap().unwrap() {
+        ControlEvent::LightningInfoReceived { route_hops, .. } => assert!(route_hops.is_empty()),
+        other => panic!("expected LightningInfoReceived, got {other:?}"),
+    }
+    contact.shutdown();
+    stranger.shutdown();
+    us.shutdown();
+}
+
+/// A publisher whose first contact never drains its socket: every write to it
+/// stays pending. The other contacts record what they receive.
+struct StalledPublisher {
+    stalled: NodeId,
+    healthy: Vec<NodeId>,
+    got: tokio::sync::mpsc::UnboundedSender<(NodeId, Vec<RouteHop>)>,
+}
+#[async_trait::async_trait]
+impl HopPublisher for StalledPublisher {
+    async fn settled_contacts(&self) -> Vec<NodeId> {
+        std::iter::once(self.stalled).chain(self.healthy.iter().copied()).collect()
+    }
+    async fn publish(
+        &self,
+        peer: &NodeId,
+        frame: &Frame,
+        _deadline: Duration,
+    ) -> Result<(), konsensus_core::traits::transport::TransportError> {
+        if *peer == self.stalled {
+            std::future::pending::<()>().await;
+        }
+        if let Frame::LightningInfo { route_hops, .. } = frame {
+            let _ = self.got.send((*peer, route_hops.clone()));
+        }
+        Ok(())
+    }
+}
+
+/// One backpressured contact must not stall the share to the others, nor
+/// the next share (a withdrawal): each contact's send is bounded and they go
+/// out concurrently.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_contact_does_not_delay_route_hop_shares_to_others() {
+    let (_, b) = NodeIdentity::generate().unwrap();
+    let healthy = vec![NodeId::from_bytes([2; 32]), NodeId::from_bytes([3; 32])];
+    let (got_tx, mut got) = tokio::sync::mpsc::unbounded_channel();
+    let publisher = Arc::new(StalledPublisher {
+        stalled: NodeId::from_bytes([1; 32]),
+        healthy: healthy.clone(),
+        got: got_tx,
+    });
+    let wallet = Arc::new(HopsWallet {
+        key: valid_ln_pubkey(),
+        hops: Default::default(),
+        learned: Default::default(),
+    });
+    let lightning: Arc<dyn LightningProvider> = wallet.clone();
+    let hop = RouteHop {
+        src: "03".repeat(33),
+        scid: 7,
+        fee_base_msat: 10,
+        fee_ppm: 1_000,
+        cltv_expiry_delta: 72,
+        htlc_minimum_msat: Some(1),
+        htlc_maximum_msat: None,
+    };
+    let shared = tokio::sync::Mutex::new(Vec::new());
+    let bound = ROUTE_HOP_SEND_DEADLINE * 2;
+    // A new hop, then its withdrawal: both reach every healthy contact, and
+    // each share returns within the per-contact deadline.
+    for hops in [vec![hop.clone()], Vec::new()] {
+        *wallet.hops.lock().unwrap() = hops.clone();
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            bound,
+            refresh_route_hops(&shared, &b, &publisher, &lightning, &None),
+        )
+        .await
+        .expect("a stalled contact blocked the share");
+        assert!(started.elapsed() <= ROUTE_HOP_SEND_DEADLINE + Duration::from_millis(10));
+        let mut reached = Vec::new();
+        while let Ok((peer, sent)) = got.try_recv() {
+            assert_eq!(sent, hops);
+            reached.push(peer);
+        }
+        reached.sort_by_key(|p| p.to_hex());
+        assert_eq!(reached, healthy, "every healthy contact got the share");
+    }
+}
+
+/// Mesh multi-hop outage window: when a router next to us goes down, its
+/// channel into us stops being usable and the watcher withdraws that hop from
+/// settled contacts within one short check, far inside the 15 s self-heal tick,
+/// so contacts stop dispatching payments into a dead hop.
+#[tokio::test]
+async fn downed_router_hop_is_withdrawn_from_contacts_within_one_watch_period() {
+    use konsensus_message::{ReachabilityMode, TransportConfig};
+    let (_, a) = NodeIdentity::generate().unwrap();
+    let (_, b) = NodeIdentity::generate().unwrap();
+    let (a, b) = (Arc::new(a), Arc::new(b));
+    let build = |id: Arc<NodeIdentity>, whitelist| {
+        Arc::new(NoiseTransport::new(
+            id,
+            TransportConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                admission_mode: ReachabilityMode::PriceOpen,
+                whitelist,
+                ..Default::default()
+            },
+        ))
+    };
+    let contact = build(a.clone(), vec![*b.node_id()]);
+    let us = build(b.clone(), vec![*a.node_id()]);
+    us.start_listener().await.unwrap();
+    let addr = us.listen_addr().unwrap().to_string();
+    contact.connect(b.node_id(), &addr).await.unwrap();
+    assert!(matches!(contact.recv_control().await, Some(ControlEvent::PeerConnected { .. })));
+    let hop = |src: &str, scid| RouteHop {
+        src: src.repeat(33),
+        scid,
+        fee_base_msat: 10,
+        fee_ppm: 1_000,
+        cltv_expiry_delta: 72,
+        htlc_minimum_msat: Some(1),
+        htlc_maximum_msat: None,
+    };
+    let (router, other) = (hop("02", 7), hop("03", 8));
+    let wallet = Arc::new(HopsWallet {
+        key: valid_ln_pubkey(),
+        hops: std::sync::Mutex::new(vec![router.clone(), other.clone()]),
+        learned: Default::default(),
+    });
+    let lightning: Arc<dyn LightningProvider> = wallet.clone();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let period = Duration::from_millis(100);
+    let watcher = tokio::spawn(watch_route_hops(
+        Default::default(),
+        b.clone(),
+        us.clone(),
+        lightning,
+        None,
+        period,
+        shutdown_rx,
+    ));
+    match tokio::time::timeout(Duration::from_secs(2), contact.recv_control()).await.unwrap().unwrap() {
+        ControlEvent::LightningInfoReceived { route_hops, .. } => {
+            assert_eq!(route_hops, vec![router.clone(), other.clone()]);
+        }
+        other => panic!("expected LightningInfoReceived, got {other:?}"),
+    }
+    // The router disconnects: its channel is no longer usable.
+    let dropped_at = std::time::Instant::now();
+    wallet.hops.lock().unwrap().retain(|h| h.scid != router.scid);
+    match tokio::time::timeout(Duration::from_secs(2), contact.recv_control()).await.unwrap().unwrap() {
+        ControlEvent::LightningInfoReceived { route_hops, .. } => {
+            assert_eq!(route_hops, vec![other.clone()], "only the downed router's hop is withdrawn");
+        }
+        other => panic!("expected LightningInfoReceived, got {other:?}"),
+    }
+    assert!(
+        dropped_at.elapsed() < SESSION_SELF_HEAL_INTERVAL,
+        "withdrawn in {:?}, not after the self-heal tick",
+        dropped_at.elapsed()
+    );
+    // Unchanged list: nothing more is sent.
+    assert!(tokio::time::timeout(period * 4, contact.recv_control()).await.is_err());
+    // Shutdown ends the watcher.
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), watcher).await.unwrap().unwrap();
+    contact.shutdown();
+    us.shutdown();
 }
 
 struct NoInvoiceWallet;

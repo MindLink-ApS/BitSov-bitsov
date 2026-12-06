@@ -21,9 +21,61 @@ struct State {
     readiness: LightningReadiness,
 }
 
+/// Route hops settled contacts shared while no backend existed, latest list
+/// per contact identity. Contacts send their list once on connect and again
+/// only when it changes, so without this a contact that connected during an
+/// outage would stay unroutable after recovery. Bounded like the backend's own
+/// store; replayed once into the backend when it comes up.
+#[derive(Default)]
+struct PendingHops {
+    /// Contact identity → (its signed Lightning key, hops, update sequence).
+    by_contact: std::collections::HashMap<String, (String, Vec<RouteHop>, u64)>,
+    seq: u64,
+}
+
+impl PendingHops {
+    fn remember(&mut self, contact_id: &str, contact_ln_pubkey: &str, hops: &[RouteHop]) {
+        if hops.is_empty() {
+            self.by_contact.remove(contact_id);
+            return;
+        }
+        self.seq += 1;
+        if !self.by_contact.contains_key(contact_id)
+            && self.by_contact.len() >= crate::contact_hops::MAX_CONTACTS
+        {
+            if let Some(oldest) = self
+                .by_contact
+                .iter()
+                .min_by_key(|(_, (_, _, seq))| *seq)
+                .map(|(id, _)| id.clone())
+            {
+                self.by_contact.remove(&oldest);
+            }
+        }
+        let mut kept = hops.to_vec();
+        kept.truncate(crate::contact_hops::MAX_HOPS_PER_CONTACT);
+        self.by_contact.insert(
+            contact_id.to_owned(),
+            (contact_ln_pubkey.to_owned(), kept, self.seq),
+        );
+    }
+
+    /// Everything remembered, oldest share first, leaving the cache empty.
+    fn take(&mut self) -> Vec<(String, String, Vec<RouteHop>)> {
+        let mut all: Vec<_> = self.by_contact.drain().collect();
+        all.sort_by_key(|(_, (_, _, seq))| *seq);
+        all.into_iter()
+            .map(|(id, (ln, hops, _))| (id, ln, hops))
+            .collect()
+    }
+}
+
 pub struct RecoveringLightning {
     offline_safety: konsensus_core::offline_safety::SharedOfflineSafety,
     state: Arc<RwLock<State>>,
+    /// Held across "attach backend + replay" so a concurrent share is neither
+    /// lost nor overtaken by an older cached one.
+    pending_hops: Arc<Mutex<PendingHops>>,
     stop: watch::Sender<bool>,
     worker: Mutex<Option<JoinHandle<Result<(), LightningError>>>>,
     policy: RoutingFeePolicy,
@@ -98,6 +150,8 @@ impl RecoveringLightning {
         }
         let (stop, mut stop_rx) = watch::channel(false);
         let shared = state.clone();
+        let pending_hops: Arc<Mutex<PendingHops>> = Default::default();
+        let replay = pending_hops.clone();
         let worker = tokio::spawn(async move {
             let mut factory = Some(factory);
             let mut delay = Duration::from_secs(5);
@@ -132,17 +186,28 @@ impl RecoveringLightning {
                         _ = stop_rx.changed() => break,
                         result = (factory.as_mut().expect("factory exists until startup succeeds"))() => result,
                     };
-                    let mut s = shared.write().unwrap();
-                    match result {
+                    let error = match result {
                         Ok(backend) => {
-                            s.backend = Some(backend);
-                            transition(&mut s, "synchronizing", false);
+                            let mut pending = replay.lock().await;
+                            {
+                                let mut s = shared.write().unwrap();
+                                s.backend = Some(backend.clone());
+                                transition(&mut s, "synchronizing", false);
+                            }
+                            for (id, ln, hops) in pending.take() {
+                                backend.learn_contact_route_hops(&id, &ln, &hops).await;
+                            }
+                            continue;
                         }
-                        Err(LightningError::ChainSourceUnavailable { .. }) => {
+                        Err(e) => e,
+                    };
+                    let mut s = shared.write().unwrap();
+                    match error {
+                        LightningError::ChainSourceUnavailable { .. } => {
                             transition(&mut s, "offline", false);
                             delay = (delay * 2).min(Duration::from_secs(60));
                         }
-                        Err(_) => {
+                        _ => {
                             // Never expose arbitrary backend text (URLs/credentials).
                             transition(&mut s, "failed", false);
                             break;
@@ -173,6 +238,7 @@ impl RecoveringLightning {
         Ok(Self {
             offline_safety,
             state,
+            pending_hops,
             stop,
             worker: Mutex::new(Some(worker)),
             policy,
@@ -527,6 +593,34 @@ impl LightningProvider for RecoveringLightning {
             None => None,
         }
     }
+    async fn inbound_route_hops(&self) -> Vec<RouteHop> {
+        let backend = self.state.read().unwrap().backend.clone();
+        match backend {
+            Some(p) => p.inbound_route_hops().await,
+            None => Vec::new(),
+        }
+    }
+    async fn learn_contact_route_hops(
+        &self,
+        contact_id: &str,
+        contact_ln_pubkey: &str,
+        hops: &[RouteHop],
+    ) {
+        // Once a backend is attached under this lock, the cache has been
+        // replayed into it, so forwarding directly cannot be overtaken.
+        let backend = {
+            let mut pending = self.pending_hops.lock().await;
+            let backend = self.state.read().unwrap().backend.clone();
+            if backend.is_none() {
+                pending.remember(contact_id, contact_ln_pubkey, hops);
+            }
+            backend
+        };
+        if let Some(p) = backend {
+            p.learn_contact_route_hops(contact_id, contact_ln_pubkey, hops)
+                .await;
+        }
+    }
     async fn get_funding_address(&self) -> Option<String> {
         match self.backend() {
             Ok(p) => p.get_funding_address().await,
@@ -639,3 +733,7 @@ impl LightningProvider for RecoveringLightning {
         p.close_channel(channel_id, force).await
     }
 }
+
+#[cfg(test)]
+#[path = "tests/recovering.rs"]
+mod tests;

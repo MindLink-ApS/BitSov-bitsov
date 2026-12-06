@@ -26,6 +26,7 @@ pub mod lnbits;
 pub mod lnd;
 pub mod lsps2_service;
 pub mod mock;
+pub mod contact_hops;
 mod peer_route_hints;
 pub mod scb_export;
 pub mod scb_restore;

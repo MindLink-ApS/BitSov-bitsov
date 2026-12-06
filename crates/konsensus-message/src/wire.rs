@@ -196,6 +196,10 @@ pub const MAX_STARTER_TXID_BYTES: usize = 128;
 /// handler still requires the compressed form.
 pub const MAX_LN_PUBKEY_BYTES: usize = 130;
 
+/// Max entries in `LightningInfo.route_hops` (one per private channel into
+/// the sender).
+pub const MAX_ROUTE_HOPS: usize = 16;
+
 /// Max UTF-8 bytes of `LightningInfo.ln_addr`.
 ///
 /// A 253-byte DNS hostname plus ':' and a five-digit port needs 259 bytes.
@@ -523,6 +527,65 @@ mod bounded {
         }
 
         bounded_json::sequence(deserializer, CapVisitor)
+    }
+
+    /// Deserialize `LightningInfo.route_hops`: at most [`MAX_ROUTE_HOPS`]
+    /// entries, each key string capped before it is materialised.
+    pub fn route_hops<'de, D>(
+        deserializer: D,
+    ) -> Result<Vec<konsensus_core::traits::lightning::RouteHop>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct BoundedHop {
+            #[serde(deserialize_with = "limited_string::<_, MAX_LN_PUBKEY_BYTES>")]
+            src: String,
+            scid: u64,
+            fee_base_msat: u32,
+            fee_ppm: u32,
+            cltv_expiry_delta: u16,
+            #[serde(default)]
+            htlc_minimum_msat: Option<u64>,
+            #[serde(default)]
+            htlc_maximum_msat: Option<u64>,
+        }
+
+        struct HopVisitor;
+
+        impl<'de> Visitor<'de> for HopVisitor {
+            type Value = Vec<konsensus_core::traits::lightning::RouteHop>;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, "a list of at most {MAX_ROUTE_HOPS} route hops")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut out = Vec::new();
+                while let Some(hop) = seq.next_element::<BoundedHop>()? {
+                    if out.len() >= MAX_ROUTE_HOPS {
+                        return Err(de::Error::custom(format!(
+                            "route hop list exceeds maximum of {MAX_ROUTE_HOPS} entries"
+                        )));
+                    }
+                    out.push(konsensus_core::traits::lightning::RouteHop {
+                        src: hop.src,
+                        scid: hop.scid,
+                        fee_base_msat: hop.fee_base_msat,
+                        fee_ppm: hop.fee_ppm,
+                        cltv_expiry_delta: hop.cltv_expiry_delta,
+                        htlc_minimum_msat: hop.htlc_minimum_msat,
+                        htlc_maximum_msat: hop.htlc_maximum_msat,
+                    });
+                }
+                Ok(out)
+            }
+        }
+
+        bounded_json::sequence(deserializer, HopVisitor)
     }
 
     /// Deserialize a `Vec<PeerExchangeEntry>` capped at
@@ -1092,6 +1155,17 @@ pub enum Frame {
             skip_serializing_if = "Vec::is_empty"
         )]
         identity_sig: Vec<u8>,
+        /// Private channels into the sender, exactly as its invoices describe
+        /// them, so a settled contact can route over several unannounced
+        /// channels. Sent only on privileged connections and again whenever
+        /// the list changes. Absent from older peers; an empty list clears
+        /// what the receiver learned before.
+        #[serde(
+            default,
+            deserialize_with = "bounded::route_hops",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        route_hops: Vec<konsensus_core::traits::lightning::RouteHop>,
     },
 
     /// Price table announcement — a node's current pricing for all kind categories.
@@ -2540,6 +2614,7 @@ mod tests {
             ln_pubkey: test_pubkey.clone(),
             ln_addr: Some("127.0.0.1:9735".into()),
             identity_sig: vec![7u8; 64],
+            route_hops: Vec::new(),
         };
         let bytes = frame.to_bytes().unwrap();
         let decoded = Frame::from_bytes(&bytes).unwrap();
@@ -2548,13 +2623,30 @@ mod tests {
                 ln_pubkey,
                 ln_addr,
                 identity_sig,
+                route_hops,
             } => {
+                assert!(route_hops.is_empty());
                 assert_eq!(ln_pubkey, test_pubkey);
                 assert_eq!(ln_addr.as_deref(), Some("127.0.0.1:9735"));
                 assert_eq!(identity_sig, vec![7u8; 64]);
             }
             _ => panic!("expected LightningInfo frame"),
         }
+    }
+
+    /// The frame decoder ignores unknown keys, so a peer built before
+    /// `route_hops` existed decodes a frame that carries them and simply
+    /// drops the hops (the same decoder, minus the field).
+    #[test]
+    fn frame_lightning_info_unknown_keys_are_ignored() {
+        let newer = format!(
+            r#"{{"LightningInfo":{{"ln_pubkey":"{}","ln_addr":null,"some_future_field":[{{"a":1}}]}}}}"#,
+            "02".repeat(33)
+        );
+        assert!(matches!(
+            Frame::from_bytes(newer.as_bytes()).unwrap(),
+            Frame::LightningInfo { .. }
+        ));
     }
 
     /// A `LightningInfo` from a peer that predates signed bindings carries no
@@ -2576,6 +2668,7 @@ mod tests {
             ln_pubkey: "02".repeat(33),
             ln_addr: None,
             identity_sig: vec![],
+            route_hops: Vec::new(),
         };
         let json = String::from_utf8(unsigned.to_bytes().unwrap()).unwrap();
         assert!(!json.contains("identity_sig"));
