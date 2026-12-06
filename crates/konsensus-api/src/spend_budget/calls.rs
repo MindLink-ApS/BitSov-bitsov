@@ -23,6 +23,9 @@ impl CallPayment {
 
 /// Minimum closing reserve; also the legacy owner notification cap.
 pub(crate) const CALL_CLOSING_MSAT: u64 = 1_000;
+/// The most minutes one call's hold may cover, renewals included: the
+/// protocol's four-hour call limit.
+pub const CALL_MAX_MINUTES: u16 = 240;
 // Missing on pre-cap holds: preserve their original four-hour reservation.
 fn legacy_max_call_minutes() -> u16 { 240 }
 
@@ -65,7 +68,7 @@ impl CallSpendTerms {
     }
 
     pub fn new(peer: &str, call_id: &str, price: u64, fee: u64, max_call_minutes: u16) -> Result<Self, BudgetRefusal> {
-        if !(1..=240).contains(&max_call_minutes) {
+        if !(1..=CALL_MAX_MINUTES).contains(&max_call_minutes) {
             return Err(BudgetRefusal::Unpriced("call duration must be between 1 and 240 minutes".into()));
         }
         let reserved_msat = price
@@ -451,6 +454,43 @@ impl GrantBudget {
             successor.call_reservations.insert(id, call);
         }
         moved
+    }
+
+    /// Extend open call `id`'s hold by `add_minutes` more minutes at its
+    /// pinned per-block ceiling. The extra amount is a new reservation for
+    /// the call's peer and meets every bound one does here: the owner's
+    /// per-payment limit, a relation envelope, the circuit breakers (it
+    /// counts as one more payment and its amount counts toward the 10-minute
+    /// velocity limit), the budget left and the peer's recipient budget.
+    /// Either all of it is held and the call's minute limit and total grow
+    /// together, or nothing changes. The closing reserve is unchanged.
+    pub(crate) fn renew_call(&mut self, id: &str, add_minutes: u16, now: i64) -> Result<(), BudgetRefusal> {
+        let call = self.call_reservations.get(id)
+            .ok_or_else(|| BudgetRefusal::Unpriced("call has no spend reservation".into()))?;
+        if call.closed {
+            return Err(BudgetRefusal::Unpriced("call reservation is closed".into()));
+        }
+        let minutes = call.terms.max_call_minutes.checked_add(add_minutes)
+            .filter(|minutes| add_minutes > 0 && *minutes <= CALL_MAX_MINUTES)
+            .ok_or_else(|| BudgetRefusal::Unpriced("call duration must be between 1 and 240 minutes".into()))?;
+        let ceiling = call.terms.per_block_msat.saturating_add(call.terms.per_block_fee_msat);
+        let amount = ceiling.checked_mul(u64::from(add_minutes))
+            .ok_or_else(|| BudgetRefusal::Unpriced("call reservation overflow".into()))?;
+        let reserved = call.terms.reserved_msat.checked_add(amount)
+            .ok_or_else(|| BudgetRefusal::Unpriced("call reservation overflow".into()))?;
+        let peer = call.terms.peer.clone();
+        self.check_call_hold(&call.terms)?;
+        // Never recreate a missing parent (see `resolve_call_draw`).
+        if self.pending.get(id).and_then(|r| r.get(&peer)).is_none() {
+            return Err(BudgetRefusal::Unpriced("call reservation is not available".into()));
+        }
+        self.reserve_call_at(&[Charge { recipient: peer.clone(), amount_msat: amount }], ceiling, now)?;
+        let held = self.pending.get_mut(id).and_then(|r| r.get_mut(&peer)).expect("checked above");
+        *held = held.saturating_add(amount);
+        let call = self.call_reservations.get_mut(id).expect("located call");
+        call.terms.max_call_minutes = minutes;
+        call.terms.reserved_msat = reserved;
+        Ok(())
     }
 
     pub(crate) fn close_call(&mut self, id: &str) {
