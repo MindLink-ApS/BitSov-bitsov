@@ -22,7 +22,7 @@ resolver = "2"
 version = "0.3.0-rc26"
 edition = "2021"
 license = "MIT"
-rust-version = "1.89"
+rust-version = "1.94"
 
 [workspace.dependencies]
 # Async runtime
@@ -35,12 +35,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # Error handling
-# All workspace crates use thiserror 2.x. Thiserror 1.x remains as a transitive
-# dependency pulled in by: sqlx 0.8.0 (pinned; ldk-node 0.7.0 requires rusqlite
-# 0.31 → libsqlite3-sys ^0.28, incompatible with sqlx 0.8.1+ which needs ^0.30),
-# tungstenite 0.24.0 (axum 0.7 requires ^0.24), and displaydoc 0.2.5 (icu crates,
-# latest available). These are third-party constraints we cannot resolve until
-# ldk-node upgrades rusqlite or axum 0.8 migration is undertaken.
+# All workspace crates use thiserror 2.x. Thiserror 1.x may remain as a
+# transitive dependency through third-party crates (for example tungstenite
+# 0.24.0, which axum 0.7 requires, and displaydoc 0.2.5 in the icu crates).
 thiserror = "2"
 anyhow = "1"
 
@@ -49,13 +46,15 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Database
-# Pinned to 0.8.0: sqlx 0.8.1+ requires libsqlite3-sys >=0.30 which conflicts with
-# ldk-node 0.7.0's rusqlite 0.31 (needs libsqlite3-sys 0.28). PostgreSQL, including
-# TLS, is compiled and selectable; see .cargo/audit.toml for per-advisory triage.
-# Keep runtime-tokio-rustls for Postgres TLS connections. The future-compat
-# warning in sqlx-postgres 0.8.0 (never type fallback) only becomes a hard error in
-# Rust 2024 edition. Upgrade when ldk-node updates to rusqlite 0.32+.
-sqlx = { version = "=0.8.0", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "postgres", "migrate", "chrono", "uuid"] }
+# sqlx 0.9 and the vendored ldk-node's rusqlite 0.41 share one bundled
+# libsqlite3-sys (links = "sqlite3"), so bump them together. libsqlite3-sys
+# >= 0.39 (SQLite 3.54) is required for RUSTSEC-2026-0459. Postgres, including
+# TLS (rustls with ring and webpki roots, as before), stays compiled and
+# selectable. Of the SQLite APIs sqlx 0.9 made optional, unlock-notify stays on
+# as it always was in 0.8 (sqlx uses it to wait on shared-cache locks, which its
+# in-memory databases use); extension loading and serialize/deserialize are not
+# used and stay off.
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "sqlite-bundled", "sqlite-unlock-notify", "postgres", "migrate", "chrono", "uuid"] }
 
 # HTTP / API
 axum = { version = "0.7", features = ["ws", "json"] }

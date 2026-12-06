@@ -224,3 +224,17 @@ async fn released_database_file_header_is_unchanged() {
         .unwrap();
     assert_eq!((page_size, mode.as_str(), user_version), (4096, "wal", 0));
 }
+
+#[tokio::test]
+async fn bundled_sqlite_carries_the_rustsec_2026_0459_fix() {
+    // RUSTSEC-2026-0459 is fixed in SQLite 3.54.0 (libsqlite3-sys 0.39). Fail if
+    // the build ever links an older bundled SQLite again.
+    let db = SqliteStorage::in_memory().await.unwrap();
+    let (text,): (String,) = sqlx::query_as("SELECT sqlite_version()")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let parts: Vec<i64> = text.split('.').map(|p| p.parse().unwrap()).collect();
+    let number = parts[0] * 1_000_000 + parts[1] * 1_000 + parts.get(2).copied().unwrap_or(0);
+    assert!(number >= 3_054_000, "bundled SQLite {text} predates the 3.54.0 fix");
+}

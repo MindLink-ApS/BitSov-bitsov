@@ -1452,7 +1452,7 @@ async fn durable_detach_postgres_replays_exhaustion_and_restart() {
     let url = std::env::var("BITSOV_TEST_POSTGRES_URL").unwrap();
     let admin = sqlx::PgPool::connect(&url).await.unwrap();
     let name = format!("detach_retry_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&admin).await.unwrap();
     let db_url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
     for (restart, call_id) in [(false, CALL), (true, OTHER_CALL)] {
         let (logs, _trace) = capture_logs();
@@ -1498,7 +1498,7 @@ async fn durable_detach_postgres_replays_exhaustion_and_restart() {
         assert_eq!(store.call_get(&peer(), call_id).await.unwrap().unwrap(), ended);
         control.close().await;
     }
-    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)")).execute(&admin).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)"))).execute(&admin).await.unwrap();
     admin.close().await;
 }
 

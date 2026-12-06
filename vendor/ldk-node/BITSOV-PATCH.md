@@ -1046,3 +1046,20 @@ removal failure part-way through a finality pass.
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_
     cargo test --offline --locked -p konsensus-lightning -p konsensus-api
+
+## rusqlite 0.41 / bundled SQLite 3.54 (RUSTSEC-2026-0459, #59)
+
+The manifest requires rusqlite 0.41 (was 0.31), so the bundled
+libsqlite3-sys moves from 0.28 (SQLite 3.45.0) to 0.39 (SQLite 3.54.1), which
+fixes RUSTSEC-2026-0459. The workspace sqlx 0.9 shares the same libsqlite3-sys.
+`Cargo.toml.orig` remains the 0.7.0 archive manifest.
+
+The only source change is in `io/sqlite_store`: rusqlite 0.41 removed
+`DatabaseName`, so the two `user_version` pragma writes name the schema as
+`Some("main")`, the string `DatabaseName::Main` used to produce. The table
+layout, `user_version` 2 and every query are unchanged. The node workspace
+test `konsensus-lightning/tests/ldk_store_released_db.rs` opens a store file
+written by the rusqlite 0.31 build and reads back every record.
+
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib sqlite_store
+    cargo test --offline --locked -p konsensus-lightning --test ldk_store_released_db

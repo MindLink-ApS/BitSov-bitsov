@@ -185,7 +185,7 @@ async fn calendar_readmission_queue_error_reports_all_settled_principal() {
             })
             .await
             .unwrap();
-            sqlx::raw_sql(&format!("CREATE TRIGGER fail_prepare BEFORE {fault} ON pending_deliveries WHEN NEW.recipient_id = '{}' BEGIN SELECT RAISE(ABORT, 'review queue failure'); END", peer.to_hex())).execute(db.pool()).await.unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE TRIGGER fail_prepare BEFORE {fault} ON pending_deliveries WHEN NEW.recipient_id = '{}' BEGIN SELECT RAISE(ABORT, 'review queue failure'); END", peer.to_hex()))).execute(db.pool()).await.unwrap();
             let (method, uri, body) = match action {
                 "update" | "update_fanout" => (
                     "PUT",

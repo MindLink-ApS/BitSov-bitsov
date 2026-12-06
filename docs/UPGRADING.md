@@ -1532,7 +1532,7 @@ handling. No storage migration or configuration change is required.
    backup/recovery procedure. Do not re-run `init`, copy/export the seed, or
    delete state to resolve an upgrade refusal. Upgrade one host at a time.
 2. Verify the replacement artifact's signed checksums and provenance under
-   [release policy](ops/RELEASE_POLICY.md). Source builds require Rust 1.89+
+   [release policy](ops/RELEASE_POLICY.md). Source builds require Rust 1.94+
    and the release lockfile. These preparation notes do not publish a release.
 3. Remove stale `KONSENSUS_SQLITE_MIGRATIONS_DIR`, or ensure it contains every
    embedded SQLite migration **001–028**. rc7 ends at **019**; rc9 applies
@@ -1657,7 +1657,7 @@ must not reopen or show the phrase again. See the
    **before the first LDK start on rc8**; it must never replace newer live state.
 2. Verify the replacement artifact's signed checksums and release provenance as
    required by [release policy](ops/RELEASE_POLICY.md). These notes alone are not
-   a release artifact or permission to publish. For source builds use Rust 1.89+
+   a release artifact or permission to publish. For source builds use Rust 1.94+
    and the release lockfile.
 3. Review the config inventory below. **In rc8, Esplora was the default unless the
    owner explicitly configured `[chain] backend = "bitcoind"` or `"electrum"`.**
@@ -1684,17 +1684,19 @@ must not reopen or show the phrase again. See the
    below, then verify ordinary reads and intended paid flows. Once LDK has
    started on rc8, preserve current state and roll forward only.
 
-## MSRV (Rust 1.89+)
+<a id="msrv-rust-189"></a>
 
-Workspace `rust-version` is **1.89** (raised from 1.88 to match the
-lockfile). The locked `uuid` 1.28.0 declares `rust-version = "1.89.0"`, the
-highest requirement in the resolved dependency metadata. Dependencies are not
-downgraded to support an older compiler. Build with Rust 1.89 or newer; CI
-continues to use stable, and release builds use `scripts/release-toolchain`.
+## MSRV (Rust 1.94+)
 
-Verified on 2026-10-22 with the rustup-installed Rust 1.89.0 toolchain on
-`aarch64-apple-darwin`: `cargo +1.89.0 check --workspace --locked` passed
-without changing `Cargo.lock`.
+Workspace `rust-version` is **1.94** (raised from 1.89 with the sqlx 0.9 /
+rusqlite 0.41 SQLite upgrade). The locked sqlx 0.9.1 crates declare
+`rust-version = "1.94.0"`, the highest requirement among the crates the node
+compiles. Dependencies are not downgraded to support an older compiler. Build
+with Rust 1.94 or newer; CI uses the exact version in `rust-toolchain.toml`,
+and release builds use `scripts/release-toolchain`.
+
+The previous floor, 1.89, was set by the locked `uuid` 1.28.0 and verified on
+2026-10-22 with `cargo +1.89.0 check --workspace --locked`.
 
 ## Missing `NODE_INITIALIZED` after upgrade (pre-#76/#77 nodes)
 

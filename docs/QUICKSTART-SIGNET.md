@@ -36,7 +36,7 @@ Rust, installed through rustup, is the only build dependency. The checkout
 pins the exact compiler in `rust-toolchain.toml` (**1.99.1** today, with
 clippy and rustfmt); rustup installs it on first use inside the checkout, and
 CI builds on the same version. See [the toolchain pin](ci/RUST-TOOLCHAIN.md)
-for how that relates to the minimum supported version (`rust-version` 1.89 in
+for how that relates to the minimum supported version (`rust-version` 1.94 in
 `Cargo.toml`) and to the release-binary toolchain (**1.91.1** in
 `scripts/release-toolchain`; use `cargo +1.91.1` only to reproduce a release
 build). This guide was run on stable 1.97.0 before the pin landed.

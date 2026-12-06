@@ -815,7 +815,9 @@ impl RelayBindingStore for SqliteRelayStore {
             "DELETE FROM relay_held WHERE recipient = ? AND message_id IN ({placeholders}) \
              RETURNING bytes"
         );
-        let mut q = sqlx::query_as::<_, (i64,)>(&sql).bind(recipient.as_bytes().as_slice());
+        // Only the fixed `?` placeholder list is interpolated; every value is bound.
+        let mut q = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql))
+            .bind(recipient.as_bytes().as_slice());
         for mid in message_ids {
             q = q.bind(mid.as_bytes().as_slice());
         }

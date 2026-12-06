@@ -107,9 +107,9 @@ fn ident(name: &str) -> String {
 
 async fn sqlite_table(pool: &sqlx::SqlitePool, table: &str) -> (TableCatalog, Vec<(String, bool)>) {
     let table = ident(table);
-    let info: Vec<(String, String, i64, i64)> = sqlx::query_as(&format!(
+    let info: Vec<(String, String, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT name, type, \"notnull\", pk FROM pragma_table_info('{table}')"
-    ))
+    )))
     .fetch_all(pool)
     .await
     .unwrap_or_else(|e| panic!("pragma_table_info {table}: {e}"));
@@ -132,9 +132,9 @@ async fn sqlite_table(pool: &sqlx::SqlitePool, table: &str) -> (TableCatalog, Ve
     pk_cols.sort_by_key(|(ord, _)| *ord);
     let primary_key: Vec<String> = pk_cols.into_iter().map(|(_, name)| name).collect();
 
-    let indexes: Vec<(String, i64, String, i64)> = sqlx::query_as(&format!(
+    let indexes: Vec<(String, i64, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT name, \"unique\", origin, partial FROM pragma_index_list('{table}')"
-    ))
+    )))
     .fetch_all(pool)
     .await
     .unwrap_or_else(|e| panic!("pragma_index_list {table}: {e}"));
@@ -145,9 +145,9 @@ async fn sqlite_table(pool: &sqlx::SqlitePool, table: &str) -> (TableCatalog, Ve
             continue;
         }
         let index = ident(&index);
-        let mut cols: Vec<(i64, String)> = sqlx::query_as(&format!(
+        let mut cols: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT seqno, name FROM pragma_index_info('{index}')"
-        ))
+        )))
         .fetch_all(pool)
         .await
         .unwrap_or_else(|e| panic!("pragma_index_info {index}: {e}"));

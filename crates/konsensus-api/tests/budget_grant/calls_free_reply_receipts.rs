@@ -19,7 +19,7 @@ async fn raw(fx: &Fx) -> SqliteStorage {
 }
 
 async fn exec(db: &SqliteStorage, sql: &str) {
-    sqlx::raw_sql(sql).execute(db.pool()).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(db.pool()).await.unwrap();
 }
 
 /// Whether this database stores free-reply receipts on call rows.

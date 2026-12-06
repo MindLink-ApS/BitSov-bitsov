@@ -4391,7 +4391,7 @@ mod migration_recovery_tests {
         let url = std::env::var("BITSOV_TEST_POSTGRES_URL").unwrap();
         let admin = PgPool::connect(&url).await.unwrap();
         let name = format!("call_notice_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&admin).await.unwrap();
         let db_url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
         let peer = NodeId::from_bytes([8; 32]);
         let call_id = "0123456789abcdef0123456789abcdef";
@@ -4442,7 +4442,7 @@ mod migration_recovery_tests {
         db.call_sweep(stalled.deadline_ms, 1).await.unwrap();
         assert!(db.call_get(&peer, call_id).await.unwrap().is_none());
         db.pool.close().await;
-        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)")).execute(&admin).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)"))).execute(&admin).await.unwrap();
         admin.close().await;
     }
 
@@ -4456,7 +4456,7 @@ mod migration_recovery_tests {
         let url = std::env::var("BITSOV_TEST_POSTGRES_URL").unwrap();
         let admin = PgPool::connect(&url).await.unwrap();
         let name = format!("call_receipts_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&admin).await.unwrap();
         let db_url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
         let call_id = "0123456789abcdef0123456789abcdef";
         let old_peer = NodeId::from_bytes([1; 32]);
@@ -4532,7 +4532,7 @@ mod migration_recovery_tests {
         assert_eq!(db.call_with_free_reply_receipts(None, 10).await.unwrap().rows.len(), 2);
         assert_eq!(db.call_get(&peers[1], call_id).await.unwrap(), Some(held(&peers[1], "op1")));
         db.pool.close().await;
-        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)")).execute(&admin).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)"))).execute(&admin).await.unwrap();
         admin.close().await;
     }
 
@@ -4546,7 +4546,7 @@ mod migration_recovery_tests {
         let url = std::env::var("BITSOV_TEST_POSTGRES_URL").unwrap();
         let admin = PgPool::connect(&url).await.unwrap();
         let name = format!("webreq_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&admin).await.unwrap();
         let db_url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
         let row = |b: u8, expires_at_ms: u64| OutstandingWebRequest {
             request_id: konsensus_core::types::MessageId::from_bytes([b; 32]),
@@ -4568,7 +4568,7 @@ mod migration_recovery_tests {
         assert_eq!(db.take_outstanding_web_request(&[1; 32]).await.unwrap(), Some(row(1, 10_000)));
         assert_eq!(db.take_outstanding_web_request(&[1; 32]).await.unwrap(), None);
         db.pool.close().await;
-        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)")).execute(&admin).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)"))).execute(&admin).await.unwrap();
     }
 
     /// Calendar admission and the hold sweep serialize on the hold row: while
@@ -4582,7 +4582,7 @@ mod migration_recovery_tests {
         let url = std::env::var("BITSOV_TEST_POSTGRES_URL").unwrap();
         let admin = PgPool::connect(&url).await.unwrap();
         let name = format!("caladmit_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&admin).await.unwrap();
         let db_url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
         let db = std::sync::Arc::new(PostgresStorage::connect(&db_url).await.unwrap());
         let sender = NodeId::from_bytes([7u8; 32]);
@@ -4770,7 +4770,7 @@ mod migration_recovery_tests {
         assert!(db.is_paid_envelope_accepted(&later).await.unwrap());
 
         db.pool.close().await;
-        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)")).execute(&admin).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)"))).execute(&admin).await.unwrap();
     }
 
     // This test creates and removes its own databases on a disposable server.
@@ -4781,7 +4781,7 @@ mod migration_recovery_tests {
         let admin = PgPool::connect(&url).await.unwrap();
         for partial in [0, 1, 2] {
             let name = format!("migration_{}", uuid::Uuid::new_v4().simple());
-            sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&admin).await.unwrap();
             let base = url.rsplit_once('/').unwrap().0;
             let db = PostgresStorage {
                 pool: PgPool::connect(&format!("{base}/{name}")).await.unwrap(),
@@ -4800,7 +4800,7 @@ mod migration_recovery_tests {
                 sqlx::raw_sql("DROP TRIGGER interrupt_upgrade ON _konsensus_migrations; DROP FUNCTION interrupt_upgrade()").execute(&db.pool).await.unwrap();
                 if columns != 0 {
                     db.pool.close().await;
-                    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)")).execute(&admin).await.unwrap();
+                    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)"))).execute(&admin).await.unwrap();
                     panic!("interrupted migration committed {columns} columns without its version record");
                 }
             } else {
@@ -4902,7 +4902,7 @@ mod migration_recovery_tests {
                 assert_eq!(db.accept_paid_envelope(&changed).await.unwrap(), crate::PaidAcceptance::PaymentReused);
             }
             db.pool.close().await;
-            sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)")).execute(&admin).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)"))).execute(&admin).await.unwrap();
             result.unwrap();
         }
         admin.close().await;
@@ -4944,7 +4944,7 @@ mod schema_parity_tests {
     }
 
     async fn create_database(admin: &sqlx::PgPool, url: &str, name: &str) -> String {
-        sqlx::query(&format!("CREATE DATABASE {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(admin)
             .await
             .unwrap();
@@ -4952,7 +4952,7 @@ mod schema_parity_tests {
     }
 
     async fn drop_database(admin: &sqlx::PgPool, name: &str) {
-        sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")))
             .execute(admin)
             .await
             .ok();

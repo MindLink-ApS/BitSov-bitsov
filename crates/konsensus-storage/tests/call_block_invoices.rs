@@ -48,11 +48,11 @@ async fn postgres_block_invoice_bindings_are_capped_per_peer_call_and_sequence()
     let url = std::env::var("BITSOV_TEST_POSTGRES_URL").unwrap();
     let admin = sqlx::PgPool::connect(&url).await.unwrap();
     let name = format!("block_cap_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&admin).await.unwrap();
     let db_url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
     let db = konsensus_storage::PostgresStorage::connect(&db_url).await.unwrap();
     assert_binding_cap(std::sync::Arc::new(db)).await;
-    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)")).execute(&admin).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)"))).execute(&admin).await.unwrap();
     admin.close().await;
 }
 
@@ -149,7 +149,7 @@ async fn postgres_block_commit_and_hold_release_are_one_transaction() {
     let url = std::env::var("BITSOV_TEST_POSTGRES_URL").unwrap();
     let admin = sqlx::PgPool::connect(&url).await.unwrap();
     let name = format!("block_atomic_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&admin).await.unwrap();
     let db_url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
     let db = konsensus_storage::PostgresStorage::connect(&db_url).await.unwrap();
     let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
@@ -166,6 +166,6 @@ async fn postgres_block_commit_and_hold_release_are_one_transaction() {
         }),
     ).await;
     pool.close().await;
-    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)")).execute(&admin).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)"))).execute(&admin).await.unwrap();
     admin.close().await;
 }

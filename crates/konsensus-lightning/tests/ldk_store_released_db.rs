@@ -89,3 +89,14 @@ fn ldk_store_written_by_previous_release_reads_back_every_record() {
     // Opening must not bump the schema version or damage the file.
     assert_eq!(user_version_and_integrity(&db), (2, "ok".to_string()));
 }
+
+#[test]
+fn bundled_sqlite_carries_the_rustsec_2026_0459_fix() {
+    // RUSTSEC-2026-0459 is fixed in SQLite 3.54.0 (libsqlite3-sys 0.39). The LDK
+    // store links the same bundled SQLite; fail if an older one returns.
+    assert!(
+        rusqlite::version_number() >= 3_054_000,
+        "bundled SQLite {} predates the 3.54.0 fix",
+        rusqlite::version()
+    );
+}
