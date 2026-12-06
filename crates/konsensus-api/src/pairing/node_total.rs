@@ -63,7 +63,8 @@ pub const MAX_COUNTING_ENTRIES: usize = 2_048;
 const AGGREGATE: &str = "earlier-spending";
 
 /// Prefix for entries carried over from an allowance ledger that already
-/// merged them, on the first write after an upgrade.
+/// merged them, on the first write after an upgrade. Kept whether or not they
+/// count then; one that does not is merged at once, at its own end.
 const CARRIED: &str = "carried";
 
 /// One window or grant, as the node-wide total counts it.
@@ -210,7 +211,9 @@ impl super::PairingFile {
     /// the grants, at `now`:
     ///
     /// - a store from before the total existed starts from every allowance
-    ///   window that still counts, merged ones included;
+    ///   window, merged ones included, whether or not it counts at `now`: a
+    ///   clock that is ahead at the upgrade and then corrected must find the
+    ///   merged spending counting here as it does in its allowance;
     /// - every allowance window is recorded, and follows its allowance's
     ///   ledger (which already settles renewals, ends and late settlements);
     /// - any other entry follows its grant: ended at the grant's end with
@@ -229,7 +232,7 @@ impl super::PairingFile {
         let total = daily_total.get_or_insert_with(Default::default);
         if first_run {
             for (client_id, allowance) in allowances.iter() {
-                for window in allowance.windows.iter().filter(|w| w.counts(now)) {
+                for window in &allowance.windows {
                     if window.op_id == super::allowance::AGGREGATE_WINDOW {
                         total.entries.push(TotalEntry {
                             op_id: format!("{CARRIED}:{client_id}"),

@@ -298,6 +298,32 @@ fn an_upgraded_store_starts_from_the_allowance_ledgers() {
     assert_eq!(f.window(&b, 1_000_000), full(700_000), "durable after the first write");
 }
 
+/// An upgrade that runs while the clock is ahead imports the allowance
+/// ledger's merged spending too, even though it does not count then: once
+/// the clock is corrected, the shared total counts it again together with
+/// the allowance's own cap.
+#[test]
+fn an_upgrade_with_the_clock_ahead_still_counts_merged_spending_after_a_rollback() {
+    let t = now();
+    let mut book = StandingAllowance::new(AllowanceTerms::owner_defaults(t - 7_200), SET_BY_CLI, None, 1, "identity", t - 7_200);
+    book.windows.push(AllowanceWindow {
+        op_id: AGGREGATE_WINDOW.into(),
+        opened_at: t - 7_200,
+        committed_msat: 2_000_000,
+        ended_at: Some(t - 60),
+        weekly: false,
+    });
+    let mut file = PairingFile { daily_total: None, ..PairingFile::default() };
+    file.allowances.insert("c".into(), book);
+    // The first write after the upgrade, with the clock three days ahead.
+    file.settle_node_total(t + 3 * 86_400);
+    assert!(file.daily_total.is_some());
+    // The clock is corrected.
+    let back = t + 60;
+    assert_eq!(file.allowances["c"].remaining_msat(back), 500_000);
+    assert_eq!(file.node_total_room(back), 500_000);
+}
+
 /// On an owner-run node the request still reaches the owner, who may write a
 /// console grant outside the total; the app is told why no window opened.
 #[test]
