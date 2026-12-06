@@ -774,9 +774,11 @@ impl PairingService {
         self.approval_mode()?;
         let inner = self.lock();
         self.intent_key(&inner, client_id, epoch, key_id)?;
+        // Another pairing's requests, plus this pairing's own self-approval
+        // requests (the box's only owner device approves those itself).
         Ok(Self::pending_approval_views(&inner)
             .into_iter()
-            .filter(|v| v.operation.client_id != client_id)
+            .filter(|v| v.operation.client_id != client_id || v.operation.self_approval)
             .collect())
     }
     fn pending_approval_views(inner: &Inner) -> Vec<ApprovalView> {

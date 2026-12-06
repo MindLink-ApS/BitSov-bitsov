@@ -531,6 +531,7 @@ fn the_weekly_total_binds_when_the_daily_cap_has_room() {
             opened_at: set_at,
             committed_msat: 2_400_000,
             ended_at: Some(set_at + 60),
+            weekly: true,
         });
     let day_three = set_at + 3 * 86_400;
     assert_eq!(
@@ -943,4 +944,59 @@ fn re_keying_the_approving_pairing_ends_the_weekly_budget() {
         assert!(!f.granted(), "rotate={rotate}");
         assert!(!f.window(1_000_000), "rotate={rotate}");
     }
+}
+
+/// Every window opened under a weekly approval counts against its total,
+/// whatever the clock says: a clock set back after the approval must not
+/// open windows the total forgets.
+#[test]
+fn windows_opened_after_a_clock_set_back_still_count_against_the_week() {
+    let f = Fixture::new(false, "console");
+    let op = f
+        .ask(ApprovalRequest::WeeklyBudget {
+            weekly_msat: 3_000_000,
+            daily_msat: Some(2_500_000),
+            per_call_max_msat: Some(10_000),
+            days: None,
+        })
+        .unwrap();
+    f.approve(&op).unwrap();
+    let set_at = f.allowance().unwrap().set_at;
+    // Ten minutes back: the one-hour window is still live in real time.
+    assert!(f.open_window_at(1_000_000, set_at - 600).is_ok());
+    let book = f.allowance().unwrap();
+    assert_eq!(book.weekly_room(&Default::default()), Some(2_000_000), "{:?}", book.windows);
+    // And it stays counted once the daily ledger has forgotten it.
+    let mut aged = book.clone();
+    for w in &mut aged.windows {
+        w.ended_at = Some(set_at);
+    }
+    aged.forget_old_windows(set_at + 5 * 86_400);
+    assert_eq!(aged.weekly_room(&Default::default()), Some(2_000_000));
+}
+
+/// A request the sole owner device may approve itself shows up in its own
+/// pending discovery, and approving it from there works.
+#[test]
+fn a_self_approval_request_is_discoverable_by_its_device() {
+    let f = Fixture::new(false, "local_first_run");
+    let op = f.ask_self(weekly(10_000_000));
+    assert!(op.operation.self_approval);
+    let pending = f
+        .svc
+        .owner_pending_approvals(&f.owner.client_id, f.owner.epoch, &f.key_id)
+        .unwrap();
+    let found = pending
+        .iter()
+        .find(|v| v.operation.op_id == op.operation.op_id)
+        .expect("listed for its own device");
+    f.approve(found).unwrap();
+    // A cross-device request from the same pairing stays hidden from it.
+    let spend = f.ask_self(Fixture::spend());
+    assert!(f
+        .svc
+        .owner_pending_approvals(&f.owner.client_id, f.owner.epoch, &f.key_id)
+        .unwrap()
+        .iter()
+        .all(|v| v.operation.op_id != spend.operation.op_id));
 }

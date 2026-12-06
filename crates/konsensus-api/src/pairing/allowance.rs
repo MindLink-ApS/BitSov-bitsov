@@ -185,6 +185,10 @@ pub struct AllowanceWindow {
     /// while it still can.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<i64>,
+    /// Opened under the current weekly approval, so it counts against the
+    /// weekly total. Bound at opening, never by the clock; new terms clear it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub weekly: bool,
 }
 
 impl AllowanceWindow {
@@ -342,7 +346,12 @@ impl StandingAllowance {
         let consumed = std::mem::take(&mut self.consumed_payment_ids);
         let observed = self.observed_at;
         *self = next;
-        self.windows = windows;
+        // Windows of earlier terms keep counting against the daily cap; they
+        // never count against the new approval's weekly total.
+        self.windows = windows
+            .into_iter()
+            .map(|w| AllowanceWindow { weekly: false, ..w })
+            .collect();
         self.carried_breakers = carried;
         self.call_offers_msat = offers;
         self.payment_ids_in_flight = in_flight;
@@ -374,10 +383,11 @@ impl StandingAllowance {
         self.terms.daily_msat.saturating_sub(self.committed_msat(now))
     }
 
-    /// Whether `window` was opened under the current terms, and so counts
-    /// against a weekly budget.
+    /// Whether `window` was opened under the current weekly approval, and so
+    /// counts against its total. Recorded when it opened, so a clock moved
+    /// backward or forward cannot take a window out of the week.
     fn in_week(&self, window: &AllowanceWindow) -> bool {
-        window.op_id != AGGREGATE_WINDOW && window.opened_at >= self.set_at
+        self.weekly_msat.is_some() && window.weekly
     }
 
     /// Room left in the weekly budget if the windows named in `counted`
@@ -409,23 +419,18 @@ impl StandingAllowance {
     pub fn forget_old_windows(&mut self, now: i64) {
         // A weekly budget counts every window opened under it, so those stay
         // on their own until new terms replace it.
-        let weekly = self.weekly_msat.is_some();
-        let set_at = self.set_at;
         let (old, mut kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.windows)
             .into_iter()
-            .partition(|w| {
-                w.ended_at.is_some()
-                    && !w.counts(now)
-                    && !(weekly && w.op_id != AGGREGATE_WINDOW && w.opened_at >= set_at)
-            });
+            .partition(|w| w.ended_at.is_some() && !w.counts(now) && !w.weekly);
         if let Some(first) = old.first() {
             let merged = old.iter().skip(1).fold(first.clone(), |acc, w| AllowanceWindow {
                 op_id: AGGREGATE_WINDOW.to_string(),
                 opened_at: acc.opened_at.min(w.opened_at),
                 committed_msat: acc.committed_msat.saturating_add(w.committed_msat),
                 ended_at: acc.ended_at.max(w.ended_at),
+                weekly: false,
             });
-            kept.insert(0, merged);
+            kept.insert(0, AllowanceWindow { weekly: false, ..merged });
         }
         self.windows = kept;
     }
@@ -531,6 +536,7 @@ impl StandingAllowance {
             opened_at: now,
             committed_msat: budget_msat,
             ended_at: None,
+            weekly: self.weekly_msat.is_some(),
         });
     }
 }

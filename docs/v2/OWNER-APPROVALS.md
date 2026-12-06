@@ -392,7 +392,9 @@ From then on the app asks for a window as before
 (`POST /pair/elevation-request` with a budget proposal) and the node opens one
 itself when it fits: at most 24 hours, inside the per-call cap, the rolling
 daily cap and what is left of the weekly total (refusals fall through to the
-owner path unchanged). Windows carry the receipt, are checked against it on
+owner path unchanged). Each window is marked as opened under this approval
+when it opens, so the weekly total counts it whatever the clock does later.
+Windows carry the receipt, are checked against it on
 every use, and pay messages and calls only, never an invoice or a keysend.
 Breaker history carries from window to window as for every allowance.
 
@@ -423,7 +425,9 @@ device, and its message ends with one more line after `daily_msat`:
 self_approval:true
 ```
 
-That device approves it on the same route,
+The device finds it in its own `GET /pair/approvals/pending?approver_key_id=<key>`
+(discovery lists other pairings' requests plus this pairing's self-approval
+requests) and approves it on the same route,
 `POST /pair/approval/{op_id}/approve` with
 `{"approver_key_id":"<its own key id>","signature":"<hex DER over approval_message>"}`,
 using its own token and authenticated Noise session. At approval the node
