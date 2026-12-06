@@ -4054,6 +4054,10 @@ mod schema_parity_tests;
 mod migration_matrix_tests;
 
 #[cfg(test)]
+#[path = "tests/released_db_compat.rs"]
+mod released_db_compat_tests;
+
+#[cfg(test)]
 #[path = "tests/outbox_held.rs"]
 mod outbox_held_tests;
 

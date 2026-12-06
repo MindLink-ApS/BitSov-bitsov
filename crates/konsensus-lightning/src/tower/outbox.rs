@@ -513,4 +513,64 @@ pub(crate) mod tests {
             .fully_acked(&c.channel_id.to_string(), &candidate_key(&c).unwrap())
             .unwrap());
     }
+
+    /// An outbox file written by the previous release (bundled SQLite 3.45.0;
+    /// see tests/fixtures/sqlite_3_45_0/README.md) opens with every queued,
+    /// sent and acked row intact, and the sealed blobs still decrypt.
+    #[test]
+    fn tower_outbox_opens_file_written_by_previous_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.sqlite");
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/sqlite_3_45_0/tower_outbox.sqlite"
+            ),
+            &path,
+        )
+        .unwrap();
+        let out = Outbox::open(&path).unwrap();
+        let (c2, c3) = (candidate(2), candidate(3));
+        let channel = c2.channel_id.to_string();
+        let (k2, k3) = (candidate_key(&c2).unwrap(), candidate_key(&c3).unwrap());
+        assert!(out.contains(&channel, &k2).unwrap());
+        assert!(out.contains(&channel, &k3).unwrap());
+        assert_eq!(out.pending_count(&channel).unwrap(), 2);
+        // Tower a acked k2 and still has k3 queued; tower b has k2 sent.
+        let a = out.deliveries("a", 10).unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!((a[0].breach_txid.as_str(), &a[0].state), (k3.as_str(), &DeliveryState::Queued));
+        let b = out.deliveries("b", 10).unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!((b[0].breach_txid.as_str(), &b[0].state), (k2.as_str(), &DeliveryState::Sent));
+        assert!(out.deliveries("peer", 10).unwrap().is_empty());
+        assert_eq!(
+            a[0].blob
+                .decrypt(Txid::from_byte_array([3; 32]))
+                .unwrap(),
+            c3.ladder
+        );
+        assert_eq!(
+            b[0].blob
+                .decrypt(Txid::from_byte_array([2; 32]))
+                .unwrap(),
+            c2.ladder
+        );
+        assert!(!out.fully_acked(&channel, &k2).unwrap());
+        // The upgraded build can finish the work the old one started.
+        out.ack(&channel, &k2, "b").unwrap();
+        assert!(out.fully_acked(&channel, &k2).unwrap());
+        assert_eq!(out.pending_count(&channel).unwrap(), 1);
+        drop(out);
+        let out = Outbox::open(&path).unwrap();
+        assert!(out.fully_acked(&channel, &k2).unwrap());
+        assert_eq!(out.pending_count(&channel).unwrap(), 1);
+        let ok: String = out
+            .db
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
+    }
 }
