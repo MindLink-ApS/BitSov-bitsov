@@ -24,6 +24,10 @@
 *.db-*
 *.sqlite
 *.sqlite-*
+# Except checked-in fixtures written by an earlier SQLite build (upgrade tests).
+!crates/konsensus-storage/src/tests/fixtures/sqlite_3_45_0/*.sqlite
+!crates/konsensus-storage/src/tests/fixtures/sqlite_3_45_0/*.sqlite-wal
+!crates/konsensus-lightning/tests/fixtures/sqlite_3_45_0/*.sqlite
 
 # Node data directories (keep them outside the checkout; see README)
 node-data/
