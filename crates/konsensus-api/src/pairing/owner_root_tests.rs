@@ -1421,3 +1421,134 @@ fn a_key_change_stops_an_open_weekly_window_on_a_device_root_start() {
     f.set_history(&[&key], None);
     assert!(f.granted());
 }
+
+/// Record that the allowance window `op_id` has actually spent `msat`.
+fn spend_on(f: &Fixture, op_id: &str, msat: u64) {
+    let mut inner = f.svc.lock();
+    let grant = inner.file.grants.iter_mut().find(|g| g.op_id == op_id).unwrap();
+    grant.budget.as_mut().unwrap().used_msat = msat;
+    f.svc.persist(&mut inner.file).unwrap();
+}
+
+/// What every allowance window opened in the last day can spend at most: a
+/// window that still has its meter, the larger of its budget and what it
+/// used; one that was replaced, what it had spent when it was (`spent`).
+fn spendable(f: &Fixture, spent: &std::collections::BTreeMap<String, u64>) -> u64 {
+    let inner = f.svc.lock();
+    let at = now();
+    let metered: std::collections::BTreeMap<&str, u64> = inner
+        .file
+        .grants
+        .iter()
+        .filter(|g| g.granted_by == ALLOWANCE_GRANTED_BY && g.granted_at > at - 86_400)
+        .filter_map(|g| g.budget.as_ref().map(|b| (g.op_id.as_str(), b.budget_msat.max(b.used_msat))))
+        .collect();
+    let replaced: u64 = spent
+        .iter()
+        .filter(|(op, _)| !metered.contains_key(op.as_str()))
+        .map(|(_, msat)| *msat)
+        .sum();
+    metered.values().sum::<u64>() + replaced
+}
+
+fn ai_client(f: &Fixture) -> String {
+    f.svc
+        .create_ticket_remote_pairing_with_allowance(
+            "ai client",
+            &hex::encode(ed25519_dalek::SigningKey::from_bytes(&[41; 32]).verifying_key().to_bytes()),
+            &[42; 32],
+            "ai-ticket",
+            Some(&allowance::AllowanceTerms::from_sats(2_500, 2_500, 7, now()).unwrap()),
+        )
+        .unwrap()
+        .client_id
+}
+
+fn weekly_and_ai() -> (Fixture, String) {
+    let mut f = Fixture::new(false, "console");
+    f.persist();
+    f.svc = open(f.dir.path(), false).with_standing_allowance(true);
+    let op = f.ask(weekly(10_000_000)).unwrap();
+    f.approve(&op).unwrap();
+    let ai = ai_client(&f);
+    (f, ai)
+}
+
+/// The regtest sequence: a weekly-budget window draws 1,000 sats; the AI is
+/// refused 2,000 (1,500 left), opens 1,500 (0 left), then opens 1 more. The
+/// last window replaces the AI's own 1,500 window, which spent nothing: its
+/// unspent reservation is freed, and nothing over the total can be spent.
+#[test]
+fn a_replaced_ai_window_frees_only_what_it_did_not_spend() {
+    let (f, ai) = weekly_and_ai();
+    let mut spent = std::collections::BTreeMap::new();
+    let weekly_window = f.open_window_at(1_000_000, now()).expect("weekly window");
+    spend_on(&f, &weekly_window, 1_000_000);
+    assert_eq!(f.svc.lock().file.node_total_room(now()), 1_500_000);
+    assert_eq!(
+        window_for(&f.svc, &ai, 2_000_000, 2_500_000),
+        Err(NoWindow::NodeDailyTotal { remaining_msat: 1_500_000 })
+    );
+    let first = window_for(&f.svc, &ai, 1_500_000, 2_500_000).expect("what is left");
+    assert_eq!(f.svc.lock().file.node_total_room(now()), 0);
+    assert!(spendable(&f, &spent) <= DAY_TOTAL);
+    // The third draw: it replaces `first`, which spent nothing.
+    spent.insert(first.clone(), 0);
+    let third = window_for(&f.svc, &ai, 1_000, 2_500_000).expect("replaces the AI's own window");
+    let s = spendable(&f, &spent);
+    assert_eq!(s, 1_000_000 + 1_000, "weekly spent + new window; the replaced one keeps 0");
+    assert!(s <= DAY_TOTAL);
+    {
+        let inner = f.svc.lock();
+        assert!(
+            inner.file.grants.iter().filter(|g| g.op_id == first).all(|g| g.budget.is_none() && !g.is_live(now())),
+            "the replaced window can spend nothing more"
+        );
+        assert!(inner.file.grants.iter().any(|g| g.op_id == third && g.is_live(now())));
+        assert_eq!(inner.file.node_total_room(now()), DAY_TOTAL - 1_001_000);
+    }
+    // And the AI cannot now reach past the total with a bigger renewal.
+    assert_eq!(
+        window_for(&f.svc, &ai, 1_600_000, 2_500_000),
+        Err(NoWindow::NodeDailyTotal { remaining_msat: 1_500_000 })
+    );
+}
+
+/// Replacing a window that already spent part of its budget keeps that
+/// spending in the total; only the unspent rest is freed.
+#[test]
+fn a_replaced_window_keeps_what_it_spent_in_the_total() {
+    let (f, ai) = weekly_and_ai();
+    let mut spent = std::collections::BTreeMap::new();
+    let weekly_window = f.open_window_at(1_000_000, now()).unwrap();
+    spend_on(&f, &weekly_window, 1_000_000);
+    let first = window_for(&f.svc, &ai, 1_500_000, 2_500_000).unwrap();
+    spend_on(&f, &first, 600_000);
+    spent.insert(first.clone(), 600_000);
+    assert_eq!(
+        window_for(&f.svc, &ai, 1_500_000, 2_500_000),
+        Err(NoWindow::NodeDailyTotal { remaining_msat: 900_000 }),
+        "1,000 weekly + 600 spent by the replaced window stay counted"
+    );
+    let second = window_for(&f.svc, &ai, 900_000, 2_500_000).expect("exactly what is left");
+    spend_on(&f, &second, 900_000);
+    spent.insert(second.clone(), 900_000);
+    assert_eq!(spendable(&f, &spent), DAY_TOTAL);
+    assert_eq!(f.svc.lock().file.node_total_room(now()), 0);
+    // A third renewal: `second` spent everything, so nothing frees up.
+    assert_eq!(
+        window_for(&f.svc, &ai, 1_000, 2_500_000),
+        Err(NoWindow::NodeDailyTotal { remaining_msat: 0 })
+    );
+    // Durable: after a restart the same holds.
+    let Fixture { dir, svc, .. } = f;
+    drop(svc);
+    let svc = open(dir.path(), false).with_standing_allowance(true);
+    assert_eq!(svc.lock().file.node_total_room(now()), 0);
+    assert_eq!(
+        window_for(&svc, &ai, 1_000, 2_500_000),
+        Err(NoWindow::NodeDailyTotal { remaining_msat: 0 })
+    );
+}
+
+const DAY_TOTAL: u64 = node_total::NODE_DAILY_TOTAL_MSAT;
