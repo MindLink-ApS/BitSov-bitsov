@@ -98,7 +98,7 @@ async fn undecodable_row_case(corruption: &str, column: &str, stored: &str) {
         store.call_put(&peer(n), CALL, &row(&peer(n), &format!("gone-{n}"))).await.unwrap();
     }
     let corrupt = peer(5).to_hex();
-    sqlx::query(&format!("UPDATE call_state SET {corruption} WHERE peer = ?")).bind(&corrupt)
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE call_state SET {corruption} WHERE peer = ?"))).bind(&corrupt)
         .execute(db.pool()).await.unwrap();
 
     // One sweep visits exactly the first 256 rows in key order: the corrupt
@@ -123,7 +123,7 @@ async fn undecodable_row_case(corruption: &str, column: &str, stored: &str) {
     }
 
     // The corrupt row is held: never rewritten, never swept or evicted.
-    let raw: Option<String> = sqlx::query_scalar(&format!("SELECT CAST({column} AS TEXT) FROM call_state WHERE peer = ?")).bind(&corrupt)
+    let raw: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT CAST({column} AS TEXT) FROM call_state WHERE peer = ?"))).bind(&corrupt)
         .fetch_one(db.pool()).await.unwrap();
     assert_eq!(raw.as_deref(), Some(stored));
     let receipts: Option<String> = sqlx::query_scalar("SELECT free_reply_receipts FROM call_state WHERE peer = ?").bind(&corrupt)
@@ -339,7 +339,7 @@ async fn postgres_sweep_clears_stored_empty_receipt_lists_and_keeps_recoverable_
     let url = std::env::var("BITSOV_TEST_POSTGRES_URL").unwrap();
     let admin = sqlx::PgPool::connect(&url).await.unwrap();
     let name = format!("receipt_sweep_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&admin).await.unwrap();
     let db_url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
     {
         let db = Arc::new(konsensus_storage::PostgresStorage::connect(&db_url).await.unwrap());
@@ -393,6 +393,6 @@ async fn postgres_sweep_clears_stored_empty_receipt_lists_and_keeps_recoverable_
         assert_eq!(page.scanned, 1, "a row holding an empty receipt list stays listed by every sweep");
         db.pool().close().await;
     }
-    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)")).execute(&admin).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)"))).execute(&admin).await.unwrap();
     admin.close().await;
 }

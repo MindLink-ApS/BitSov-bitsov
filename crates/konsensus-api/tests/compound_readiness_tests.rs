@@ -99,7 +99,7 @@ async fn status_refresh_commits_no_storage_writes_or_grants() {
     for (index, table) in tables.iter().enumerate() {
         let name = table.replace('"', "\"\"");
         for action in ["INSERT", "UPDATE", "DELETE"] {
-            sqlx::query(&format!("CREATE TRIGGER readiness_{index}_{action} AFTER {action} ON \"{name}\" BEGIN INSERT INTO readiness_write_guard VALUES ('write'); END"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER readiness_{index}_{action} AFTER {action} ON \"{name}\" BEGIN INSERT INTO readiness_write_guard VALUES ('write'); END")))
                 .execute(storage.pool()).await.unwrap();
         }
     }

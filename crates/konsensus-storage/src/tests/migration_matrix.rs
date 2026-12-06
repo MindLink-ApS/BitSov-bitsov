@@ -191,7 +191,7 @@ async fn each_failed_migration_preserves_previous_schema_rows_and_ledger() {
                 let version: i64 = name_str.split('_').next().unwrap().parse().unwrap();
                 if version == migration.version {
                     // Fail after real DDL and a data write, never before them.
-                    let sql = format!("{}\nCREATE TABLE rollback_probe (id INTEGER);\nUPDATE peers SET display_name = 'changed';\nINSERT INTO absent_failure_target VALUES (1);", migration.sql);
+                    let sql = format!("{}\nCREATE TABLE rollback_probe (id INTEGER);\nUPDATE peers SET display_name = 'changed';\nINSERT INTO absent_failure_target VALUES (1);", migration.sql.as_str());
                     std::fs::write(external.join(name), sql).unwrap();
                 } else {
                     std::fs::copy(entry.path(), external.join(name)).unwrap();

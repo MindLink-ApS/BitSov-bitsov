@@ -886,7 +886,7 @@ mod tests {
         let url = std::env::var("BITSOV_TEST_POSTGRES_URL").unwrap();
         let admin = sqlx::PgPool::connect(&url).await.unwrap();
         let name = format!("record_binding_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE DATABASE {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -923,7 +923,7 @@ mod tests {
             .unwrap());
         assert!(store.get_peer(&peer.node_id).await.is_err());
         store.inner().pool().close().await;
-        sqlx::query(&format!("DROP DATABASE {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -1724,8 +1724,8 @@ mod tests {
             br#"{"label":"concurrent"}"#,
         ))))
         .unwrap();
-        sqlx::query(&format!(
-            "CREATE TRIGGER hold_upgrade BEFORE UPDATE ON peers              WHEN NEW.metadata_json != '{replacement}' BEGIN              UPDATE peers SET metadata_json = '{replacement}' WHERE node_id = OLD.node_id;              SELECT RAISE(IGNORE); END"))
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER hold_upgrade BEFORE UPDATE ON peers              WHEN NEW.metadata_json != '{replacement}' BEGIN              UPDATE peers SET metadata_json = '{replacement}' WHERE node_id = OLD.node_id;              SELECT RAISE(IGNORE); END")))
         .execute(store.inner().pool())
         .await
         .unwrap();

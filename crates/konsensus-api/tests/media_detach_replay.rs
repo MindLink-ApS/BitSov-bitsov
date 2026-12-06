@@ -384,7 +384,7 @@ async fn postgres_replay_fences_replacement_and_is_idempotent() {
     let url = std::env::var("BITSOV_TEST_POSTGRES_URL").unwrap();
     let admin = sqlx::PgPool::connect(&url).await.unwrap();
     let name = format!("media_detach_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -409,7 +409,7 @@ async fn postgres_replay_fences_replacement_and_is_idempotent() {
         paid()
     );
     replay_contract(upgraded).await;
-    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)")))
         .execute(&admin)
         .await
         .unwrap();
@@ -1089,7 +1089,7 @@ async fn postgres_startup_replay_continues_after_individual_errors() {
     let url = std::env::var("BITSOV_TEST_POSTGRES_URL").unwrap();
     let admin = sqlx::PgPool::connect(&url).await.unwrap();
     let name = format!("media_recovery_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -1143,7 +1143,7 @@ async fn postgres_startup_replay_continues_after_individual_errors() {
         .await
         .unwrap();
     assert!(calls::replay_media_detaches(&db, *NOW, true).await.is_err());
-    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)")))
         .execute(&admin)
         .await
         .unwrap();

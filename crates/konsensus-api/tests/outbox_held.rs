@@ -1256,7 +1256,7 @@ async fn no_transition_strands_a_held_origin_row() {
         let op = id();
         let (_, held) = fx.compose(&op, "table", true, 50_000).await;
         assert_eq!(held["state"], "held", "{name}");
-        sqlx::query(&sql.replace("?1", "?")).bind(&op).execute(fx.db.pool()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql.replace("?1", "?"))).bind(&op).execute(fx.db.pool()).await.unwrap();
         sqlx::query("UPDATE outbox_operations SET version = version + 1 WHERE operation_id = ?").bind(&op).execute(fx.db.pool()).await.unwrap();
         fx.connect();
         fx.price(2_000).await;
@@ -1365,7 +1365,7 @@ async fn a_failed_write_after_sealing_leaves_a_row_a_retry_completes() {
     assert!(fx.sent().is_empty());
     fx.transport.connected.lock().unwrap().clear();
     for trigger in ["refuse_held_insert", "refuse_held_update"] {
-        sqlx::query(&format!("DROP TRIGGER {trigger}")).execute(fx.db.pool()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger}"))).execute(fx.db.pool()).await.unwrap();
     }
     let (status, held) = fx.compose(&op, "written first", true, 50_000).await;
     assert_eq!(status, StatusCode::OK, "{held}");
@@ -1397,7 +1397,7 @@ async fn unsealed_hold(fx: &Fixture, op: &str, text: &str, max_total: u64) -> Ou
     let (status, body) = fx.compose(op, text, true, max_total).await;
     assert!(!status.is_success(), "the hold could not be recorded: {status} {body}");
     for trigger in ["refuse_held_insert", "refuse_held_update"] {
-        sqlx::query(&format!("DROP TRIGGER {trigger}")).execute(fx.db.pool()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger}"))).execute(fx.db.pool()).await.unwrap();
     }
     let row = fx.row(op).await.expect("the row is written before the ratchet step");
     assert_eq!(row.state, "prepared", "{row:?}");

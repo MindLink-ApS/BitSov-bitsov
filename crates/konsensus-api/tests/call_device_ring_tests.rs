@@ -439,7 +439,7 @@ async fn failed_expiry_cleanup_retries_without_losing_other_refusals() {
             .unwrap();
         envs.push(env);
     }
-    sqlx::query(&format!("CREATE TRIGGER fail_one_withdraw BEFORE DELETE ON messages WHEN OLD.id = '{}' BEGIN SELECT RAISE(FAIL, 'temporary failure'); END", envs[0].id.to_hex())).execute(db.pool()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER fail_one_withdraw BEFORE DELETE ON messages WHEN OLD.id = '{}' BEGIN SELECT RAISE(FAIL, 'temporary failure'); END", envs[0].id.to_hex()))).execute(db.pool()).await.unwrap();
     let first = devices.sweep(&db, 16_000).await.unwrap();
     assert_eq!(
         first.len(),

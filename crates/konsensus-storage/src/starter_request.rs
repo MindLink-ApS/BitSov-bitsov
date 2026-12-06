@@ -105,19 +105,20 @@ macro_rules! backend {
  ($module:ident,$db:ty,$postgres:expr) => {
  pub(crate) mod $module {
  use super::*;
- fn sql(query: &str) -> String {
-    if !$postgres { return query.into(); }
+ /// Only SQL literals reach this; the Postgres form only renumbers `?` placeholders.
+ fn sql(query: &'static str) -> sqlx::AssertSqlSafe<String> {
+    if !$postgres { return sqlx::AssertSqlSafe(query.into()); }
     let mut n=0;
-    query.chars().map(|c| if c=='?' { n+=1; format!("${n}") } else { c.to_string() }).collect()
+    sqlx::AssertSqlSafe(query.chars().map(|c| if c=='?' { n+=1; format!("${n}") } else { c.to_string() }).collect())
  }
  pub async fn get(pool:&sqlx::Pool<$db>,id:&str) -> Result<Option<StarterRequest>,StorageError> {
-    Ok(sqlx::query_as(&sql("SELECT * FROM starter_requests WHERE request_id=?")).bind(id).fetch_optional(pool).await?)
+    Ok(sqlx::query_as(sql("SELECT * FROM starter_requests WHERE request_id=?")).bind(id).fetch_optional(pool).await?)
  }
  pub async fn current(pool:&sqlx::Pool<$db>) -> Result<Option<StarterRequest>,StorageError> {
     Ok(sqlx::query_as("SELECT * FROM starter_requests ORDER BY CASE WHEN state='refused' THEN 1 ELSE 0 END, created_at DESC, request_id DESC LIMIT 1").fetch_optional(pool).await?)
  }
  async fn insert(tx:&mut sqlx::Transaction<'_,$db>, r:&StarterRequest) -> Result<(),StorageError> {
-    sqlx::query(&sql("INSERT INTO starter_requests (request_id,hub_node_id,hub_ln_pubkey,network,state,detail,reason,retry_allowed,retry_after_unix,original_request_id,capacity_sats,push_sats,channel_id,user_channel_id,funding_txid,verified_at,created_at,updated_at,last_sent_at,send_attempts) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"))
+    sqlx::query(sql("INSERT INTO starter_requests (request_id,hub_node_id,hub_ln_pubkey,network,state,detail,reason,retry_allowed,retry_after_unix,original_request_id,capacity_sats,push_sats,channel_id,user_channel_id,funding_txid,verified_at,created_at,updated_at,last_sent_at,send_attempts) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"))
         .bind(&r.request_id)
         .bind(&r.hub_node_id)
         .bind(&r.hub_ln_pubkey)
@@ -144,7 +145,7 @@ macro_rules! backend {
  pub async fn create(pool:&sqlx::Pool<$db>,r:&StarterRequest) -> Result<(StarterRequest,bool),StorageError> {
     let mut tx=pool.begin().await?;
     sqlx::query("UPDATE starter_hub_counters SET id=id WHERE id=1").execute(&mut *tx).await?;
-    if let Some(row)=sqlx::query_as::<_,StarterRequest>(&sql("SELECT * FROM starter_requests WHERE request_id=? OR state<>'refused' ORDER BY CASE WHEN request_id=? THEN 0 ELSE 1 END LIMIT 1")).bind(&r.request_id).bind(&r.request_id).fetch_optional(&mut *tx).await? {
+    if let Some(row)=sqlx::query_as::<_,StarterRequest>(sql("SELECT * FROM starter_requests WHERE request_id=? OR state<>'refused' ORDER BY CASE WHEN request_id=? THEN 0 ELSE 1 END LIMIT 1")).bind(&r.request_id).bind(&r.request_id).fetch_optional(&mut *tx).await? {
         tx.commit().await?; return Ok((row,false));
     }
     insert(&mut tx,r).await?;
@@ -162,21 +163,21 @@ macro_rules! backend {
     adopted.reason=None;adopted.retry_allowed=false;adopted.retry_after_unix=None;
     adopted.send_attempts=0;adopted.last_sent_at=None;
     let root=r.root_id();
-    if let Some(existing)=sqlx::query_as::<_,StarterRequest>(&sql("SELECT * FROM starter_requests WHERE request_id=?")).bind(&r.request_id).fetch_optional(&mut *tx).await? {
+    if let Some(existing)=sqlx::query_as::<_,StarterRequest>(sql("SELECT * FROM starter_requests WHERE request_id=?")).bind(&r.request_id).fetch_optional(&mut *tx).await? {
         if existing.hub_node_id!=r.hub_node_id || existing.hub_ln_pubkey!=r.hub_ln_pubkey || existing.network!=r.network || existing.root_id()!=root {tx.commit().await?;return Ok(existing);}
         // Reusing a known UUID never detaches it from its local root.
         adopted.original_request_id=existing.original_request_id;
         // Authenticated adoption is the sole exception to refusal terminality:
         // the hub proves this exact UUID now identifies a live grant.
-        sqlx::query(&sql("DELETE FROM starter_requests WHERE request_id=? AND state='refused'")).bind(&r.request_id).execute(&mut *tx).await?;
+        sqlx::query(sql("DELETE FROM starter_requests WHERE request_id=? AND state='refused'")).bind(&r.request_id).execute(&mut *tx).await?;
     } else if adopted.original_request_id.is_some() {
         // A hub-nominated UUID consumes the same bounded budget as a retry.
         // Count under the same lock as retry(), including previously adopted IDs.
-        let count:i64=sqlx::query_scalar(&sql("SELECT COUNT(*) FROM starter_requests WHERE original_request_id=?")).bind(root).fetch_one(&mut *tx).await?;
+        let count:i64=sqlx::query_scalar(sql("SELECT COUNT(*) FROM starter_requests WHERE original_request_id=?")).bind(root).fetch_one(&mut *tx).await?;
         if count>=3 {
-            let mut latest:StarterRequest=sqlx::query_as(&sql("SELECT * FROM starter_requests WHERE request_id=? OR original_request_id=? ORDER BY created_at DESC,request_id DESC LIMIT 1")).bind(root).bind(root).fetch_one(&mut *tx).await?;
+            let mut latest:StarterRequest=sqlx::query_as(sql("SELECT * FROM starter_requests WHERE request_id=? OR original_request_id=? ORDER BY created_at DESC,request_id DESC LIMIT 1")).bind(root).bind(root).fetch_one(&mut *tx).await?;
             latest.detail=Some("auto_retry_exhausted".into());
-            sqlx::query(&sql("UPDATE starter_requests SET detail='auto_retry_exhausted' WHERE request_id=?")).bind(&latest.request_id).execute(&mut *tx).await?;
+            sqlx::query(sql("UPDATE starter_requests SET detail='auto_retry_exhausted' WHERE request_id=?")).bind(&latest.request_id).execute(&mut *tx).await?;
             tx.commit().await?;return Ok(latest);
         }
     }
@@ -184,11 +185,11 @@ macro_rules! backend {
     tx.commit().await?;Ok(adopted)
  }
  pub async fn rearm(pool:&sqlx::Pool<$db>,id:&str)->Result<(),StorageError>{
-    sqlx::query(&sql("UPDATE starter_requests SET send_attempts=0,last_sent_at=NULL WHERE request_id=? AND state IN ('requested','opening') AND send_attempts>=8")).bind(id).execute(pool).await?;
+    sqlx::query(sql("UPDATE starter_requests SET send_attempts=0,last_sent_at=NULL WHERE request_id=? AND state IN ('requested','opening') AND send_attempts>=8")).bind(id).execute(pool).await?;
     Ok(())
  }
  pub async fn save(pool:&sqlx::Pool<$db>,r:&StarterRequest) -> Result<(),StorageError> {
-    sqlx::query(&sql("UPDATE starter_requests SET original_request_id=?,state=?,detail=?,reason=?,retry_allowed=?,retry_after_unix=?,capacity_sats=?,push_sats=?,channel_id=?,user_channel_id=?,funding_txid=?,verified_at=?,updated_at=?,last_sent_at=?,send_attempts=? WHERE request_id=? AND state NOT IN ('ready','refused')"))
+    sqlx::query(sql("UPDATE starter_requests SET original_request_id=?,state=?,detail=?,reason=?,retry_allowed=?,retry_after_unix=?,capacity_sats=?,push_sats=?,channel_id=?,user_channel_id=?,funding_txid=?,verified_at=?,updated_at=?,last_sent_at=?,send_attempts=? WHERE request_id=? AND state NOT IN ('ready','refused')"))
         .bind(&r.original_request_id)
         .bind(&r.state)
         .bind(&r.detail)
@@ -210,25 +211,25 @@ macro_rules! backend {
  pub async fn retry(pool:&sqlx::Pool<$db>,id:&str,now:i64) -> Result<StarterRequest,StorageError> {
     let mut tx=pool.begin().await?;
     sqlx::query("UPDATE starter_hub_counters SET id=id WHERE id=1").execute(&mut *tx).await?;
-    let parent:StarterRequest=sqlx::query_as(&sql("SELECT * FROM starter_requests WHERE request_id=?")).bind(id).fetch_one(&mut *tx).await?;
+    let parent:StarterRequest=sqlx::query_as(sql("SELECT * FROM starter_requests WHERE request_id=?")).bind(id).fetch_one(&mut *tx).await?;
     // Any existing live request wins, regardless of configured hub.
     if let Some(live)=sqlx::query_as::<_,StarterRequest>("SELECT * FROM starter_requests WHERE state<>'refused' LIMIT 1").fetch_optional(&mut *tx).await? {
         tx.commit().await?; return Ok(live);
     }
     let root=parent.root_id();
-    let count:i64=sqlx::query_scalar(&sql("SELECT COUNT(*) FROM starter_requests WHERE original_request_id=?")).bind(root).fetch_one(&mut *tx).await?;
-    let latest:StarterRequest=sqlx::query_as(&sql("SELECT * FROM starter_requests WHERE request_id=? OR original_request_id=? ORDER BY created_at DESC,request_id DESC LIMIT 1")).bind(root).bind(root).fetch_one(&mut *tx).await?;
+    let count:i64=sqlx::query_scalar(sql("SELECT COUNT(*) FROM starter_requests WHERE original_request_id=?")).bind(root).fetch_one(&mut *tx).await?;
+    let latest:StarterRequest=sqlx::query_as(sql("SELECT * FROM starter_requests WHERE request_id=? OR original_request_id=? ORDER BY created_at DESC,request_id DESC LIMIT 1")).bind(root).bind(root).fetch_one(&mut *tx).await?;
     if latest.request_id!=id || !parent.retry_allowed {tx.commit().await?;return Ok(latest);}
     let mut latest=latest;
     if count>=3 {
         latest.detail=Some("auto_retry_exhausted".into());
-        sqlx::query(&sql("UPDATE starter_requests SET detail='auto_retry_exhausted' WHERE request_id=?")).bind(id).execute(&mut *tx).await?;
+        sqlx::query(sql("UPDATE starter_requests SET detail='auto_retry_exhausted' WHERE request_id=?")).bind(id).execute(&mut *tx).await?;
         tx.commit().await?;return Ok(latest);
     }
     let due=parent.retry_after_unix.unwrap_or(i64::MAX).max(parent.updated_at.saturating_add(600 * (1 << count)));
     if due>now {
         latest.retry_after_unix=Some(due);
-        sqlx::query(&sql("UPDATE starter_requests SET retry_after_unix=? WHERE request_id=?")).bind(due).bind(id).execute(&mut *tx).await?;
+        sqlx::query(sql("UPDATE starter_requests SET retry_after_unix=? WHERE request_id=?")).bind(due).bind(id).execute(&mut *tx).await?;
         tx.commit().await?;return Ok(latest);
     }
     let mut child=StarterRequest::new(uuid::Uuid::new_v4().to_string(),parent.hub_node_id.clone(),parent.hub_ln_pubkey.clone(),parent.network.clone(),now.max(parent.created_at+1));

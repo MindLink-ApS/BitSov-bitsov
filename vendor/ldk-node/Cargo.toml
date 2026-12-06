@@ -187,7 +187,7 @@ features = [
 default-features = false
 
 [dependencies.rusqlite]
-version = "0.31.0"
+version = "0.41.0"
 features = ["bundled"]
 
 [dependencies.rustls]

@@ -316,7 +316,7 @@ async fn postgres_starter_migration_caps_and_identity_races() {
     let url = std::env::var("BITSOV_TEST_POSTGRES_URL").unwrap();
     let admin = sqlx::PgPool::connect(&url).await.unwrap();
     let name = format!("starter_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -460,7 +460,7 @@ async fn postgres_starter_migration_caps_and_identity_races() {
     );
     drop(a);
     drop(b);
-    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)")))
         .execute(&admin)
         .await
         .unwrap();
@@ -661,7 +661,7 @@ async fn indexed_starter_pages_skip_terminal_history_without_losing_work() {
         ("SELECT * FROM starter_grants WHERE updated_at>=10 AND (updated_at,request_id)>(10,'request-2') ORDER BY updated_at,request_id LIMIT 128", "starter_grants_recent"),
         ("SELECT id FROM invites_issued WHERE invitee_pubkey=x'01' AND state='pending' ORDER BY created_at DESC LIMIT 1", "starter_invites_requester"),
     ] {
-        let plan: Vec<(i64,i64,i64,String)> = sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}")).fetch_all(db.pool()).await.unwrap();
+        let plan: Vec<(i64,i64,i64,String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}"))).fetch_all(db.pool()).await.unwrap();
         assert!(plan.iter().any(|r|r.3.contains(index)), "{plan:?}");
         assert!(!plan.iter().any(|r|r.3.contains("USE TEMP B-TREE")), "{plan:?}");
     }

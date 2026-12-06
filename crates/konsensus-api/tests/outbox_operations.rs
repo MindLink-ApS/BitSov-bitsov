@@ -397,7 +397,7 @@ async fn storage_crash_boundaries_recover_paid_ciphertext_without_repaying() {
         ("sent transition", "BEFORE UPDATE ON outbox_operations WHEN NEW.state = 'sent'"),
     ] {
         let mut f = Fixture::new().await;
-        sqlx::raw_sql(&format!("CREATE TRIGGER crash {trigger} BEGIN SELECT RAISE(ABORT, 'crash boundary'); END")).execute(f.db.pool()).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE TRIGGER crash {trigger} BEGIN SELECT RAISE(ABORT, 'crash boundary'); END"))).execute(f.db.pool()).await.unwrap();
         let (_, body) = f.post().await;
         assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 1, "{boundary}: {body}");
         let original_id = f.op().await.message_id;

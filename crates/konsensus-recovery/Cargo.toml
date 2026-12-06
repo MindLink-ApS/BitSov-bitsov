@@ -15,7 +15,7 @@ async-trait.workspace = true
 [dev-dependencies]
 lightning = { path = "../../vendor/lightning", features = ["std", "_test_utils"] }
 tempfile = "3"
-rusqlite = "0.31"
+rusqlite = "0.41"
 rand.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

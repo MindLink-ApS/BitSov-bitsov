@@ -30,7 +30,7 @@ async fn acceptance_rolls_back_both_keys_if_message_insert_fails() {
     for failure in ["ABORT", "ROLLBACK"] {
         let db = SqliteStorage::in_memory().await.unwrap();
         let env = envelope();
-        sqlx::query(&format!("CREATE TRIGGER fail_message BEFORE INSERT ON messages BEGIN SELECT RAISE({failure}, 'injected storage failure'); END"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER fail_message BEFORE INSERT ON messages BEGIN SELECT RAISE({failure}, 'injected storage failure'); END")))
             .execute(db.pool()).await.unwrap();
         assert!(db.accept_paid_envelope(&env).await.is_err());
         assert!(!db.has_nonce(&env.nonce).await.unwrap());

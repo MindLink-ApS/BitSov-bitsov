@@ -5,6 +5,15 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- Upgrade the bundled SQLite from 3.45.0 to 3.54.1 (RUSTSEC-2026-0459): sqlx
+  0.8.0 to 0.9.1 and rusqlite 0.31 to 0.41, including the vendored ldk-node
+  SQLite store, now share libsqlite3-sys 0.39. On-disk schemas and migrations
+  are unchanged; tests open node, LDK and tower-outbox databases written by the
+  previous build (including one with an unflushed WAL) and read every row back.
+  sqlx 0.9 also moves Postgres TLS to rustls 0.23 and webpki-roots 1, which
+  retires the rustls 0.21 / rustls-webpki 0.101.7 / webpki-roots 0.25.4
+  advisories and their waivers. Source builds now need Rust 1.94 or newer
+  (#59).
 - Fresh Full `init` and `restore` start on the owner's own chain tip: `[chain]
   backend = "bitcoind"` on loopback with the Core RPC port and cookie path of
   the chosen `--network` (signet `38332` and `signet/.cookie`, regtest

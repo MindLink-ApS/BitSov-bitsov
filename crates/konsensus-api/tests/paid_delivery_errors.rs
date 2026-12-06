@@ -159,7 +159,7 @@ async fn file_and_calendar_queue_failures_report_settlement_and_preserve_reconci
                     ),
                 }
             };
-            sqlx::query(&format!("CREATE TRIGGER fail_prepare BEFORE {failure} ON pending_deliveries WHEN NEW.recipient_id = '{}' BEGIN SELECT RAISE(ABORT, 'injected queue failure'); END", peer.to_hex())).execute(db.pool()).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER fail_prepare BEFORE {failure} ON pending_deliveries WHEN NEW.recipient_id = '{}' BEGIN SELECT RAISE(ABORT, 'injected queue failure'); END", peer.to_hex()))).execute(db.pool()).await.unwrap();
             let response = app.oneshot(req(method, &uri, body)).await.unwrap();
             let status = response.status();
             let json: serde_json::Value = serde_json::from_slice(

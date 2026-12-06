@@ -334,7 +334,7 @@ impl EmbeddedMigrations {
                     *version,
                     Cow::Borrowed(*description),
                     MigrationType::Simple,
-                    Cow::Borrowed(*sql),
+                    sqlx::SqlSafeStr::into_sql_str(*sql),
                     sql.starts_with("-- no-transaction"),
                 )
             })
@@ -4054,6 +4054,10 @@ mod schema_parity_tests;
 mod migration_matrix_tests;
 
 #[cfg(test)]
+#[path = "tests/released_db_compat.rs"]
+mod released_db_compat_tests;
+
+#[cfg(test)]
 #[path = "tests/outbox_held.rs"]
 mod outbox_held_tests;
 
@@ -4212,7 +4216,7 @@ fn outstanding_from_row(
 }
 
 /// Insert or replace one call row, on the pool or inside a transaction.
-fn call_upsert<'q>(peer: &konsensus_core::NodeId, call_id: &'q str, entry: &konsensus_core::payloads::call::CallEntry) -> Result<sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>, StorageError> {
+fn call_upsert<'q>(peer: &konsensus_core::NodeId, call_id: &'q str, entry: &konsensus_core::payloads::call::CallEntry) -> Result<sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>, StorageError> {
     let ms = |v: u64| i64::try_from(v).map_err(|_| StorageError::Conversion("call deadline overflow".into()));
     Ok(sqlx::query("INSERT INTO call_state (peer, call_id, side, phase, deadline_ms, replay_until_ms, pending_operation_id, pending_kind, pending_request_hash, paid_until_ms, next_block_seq, end_reason, unpaid_notice_used, free_reply_receipts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
             ON CONFLICT(peer, call_id) DO UPDATE SET side = excluded.side, phase = excluded.phase, deadline_ms = excluded.deadline_ms, replay_until_ms = excluded.replay_until_ms, pending_operation_id = excluded.pending_operation_id, pending_kind = excluded.pending_kind, pending_request_hash = excluded.pending_request_hash, paid_until_ms = excluded.paid_until_ms, next_block_seq = excluded.next_block_seq, end_reason = excluded.end_reason, unpaid_notice_used = excluded.unpaid_notice_used, free_reply_receipts = excluded.free_reply_receipts")
