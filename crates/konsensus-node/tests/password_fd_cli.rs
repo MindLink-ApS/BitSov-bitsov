@@ -123,6 +123,15 @@ fn init_encrypts_and_start_decrypts_from_a_single_handoff_without_logging_it() {
         config["network"]["listen_addr"] = "127.0.0.1:0".into();
         let api_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         config["api"]["listen_addr"] = api_port.local_addr().unwrap().to_string().into();
+        // This test is about the descriptor handoff and the local owner flag:
+        // keep the owner's unattended setting (on in a fresh config) out of it.
+        // Whether a socket pair qualifies for that setting differs by platform.
+        config
+            .entry("pairing")
+            .or_insert_with(|| toml::Value::Table(Default::default()))
+            .as_table_mut()
+            .unwrap()
+            .insert("unattended_device_approvals".into(), false.into());
         std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
 
         let mut wrong = bin();

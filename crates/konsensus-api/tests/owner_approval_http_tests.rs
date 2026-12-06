@@ -1025,3 +1025,39 @@ async fn breaker_reset_is_bounded_audited_and_requires_an_independent_owner_tunn
         ));
     }
 }
+
+/// A window the node opened inside a weekly budget needs nothing from the
+/// owner, so the elevation response must not tell the app to run a console
+/// command, with or without the console allowance switch.
+#[tokio::test]
+async fn a_window_opened_by_a_weekly_budget_names_no_owner_command() {
+    for home in [false, true] {
+        let f = Fixture::new(home);
+        let (status, op) = f
+            .call(
+                false,
+                true,
+                "POST",
+                "/api/v1/pair/approval-request",
+                json!({"kind":"weekly_budget","terms":{"weekly_msat":10000000}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{op}");
+        let signature = f.sign(op["approval_message"].as_str().unwrap());
+        let (status, body) = f.approve(&op, signature, true, true).await;
+        assert_eq!(status, StatusCode::OK, "home={home}: {body}");
+        let (status, elevation) = f
+            .call(
+                false,
+                true,
+                "POST",
+                "/api/v1/pair/elevation-request",
+                json!({"scopes":["spend"],"budget":{"budget_msat":1000000,"per_call_max_msat":10000,"ttl_secs":3600}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "home={home}: {elevation}");
+        let action = elevation["owner_action"].as_str().unwrap();
+        assert!(action.starts_with("none"), "home={home}: {action}");
+        assert!(!action.contains("konsensus"), "home={home}: {action}");
+    }
+}

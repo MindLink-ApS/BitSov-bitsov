@@ -489,10 +489,10 @@ async fn elevation_request(
             body.budget.map(BudgetProposal::into_terms),
         )
         .map_err(map_err)?;
-    // A window the node opened inside the owner's standing allowance needs
+    // A window the node opened inside an owner-set standing allowance (a
+    // console allowance or a weekly budget an owner device approved) needs
     // nothing from the owner.
-    let opened_by_allowance = svc.standing_allowance_enabled()
-        && matches!(svc.elevation_status(&binding.client_id, &op.op_id), Ok(ElevationStatus::Granted))
+    let opened_by_allowance = matches!(svc.elevation_status(&binding.client_id, &op.op_id), Ok(ElevationStatus::Granted))
         && svc.snapshot().pending_elevations.iter().all(|e| e.op_id != op.op_id);
     let owner_action = if opened_by_allowance {
         "none: opened within the owner's standing allowance".to_string()
