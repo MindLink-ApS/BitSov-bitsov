@@ -372,7 +372,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
     let mut lightning_was_ready = lightning.money_ready().await;
     // Inbound route hops last shared with settled contacts; a change is
     // re-sent so contacts can route to and through us over private channels.
-    let shared_route_hops: Arc<tokio::sync::Mutex<Vec<RouteHop>>> = Default::default();
+    let shared_route_hops: Arc<tokio::sync::Mutex<RouteHopShare>> = Default::default();
     // Its own task: a slow send to one contact never stalls the dispatcher.
     let route_hop_watch = tokio::spawn(watch_route_hops(
         Arc::clone(&shared_route_hops),
@@ -882,7 +882,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
 /// channel stops being usable at once, so contacts stop routing over it within
 /// one `period` rather than paying into a dead hop.
 pub(crate) async fn watch_route_hops<P: HopPublisher + ?Sized>(
-    shared: Arc<tokio::sync::Mutex<Vec<RouteHop>>>,
+    shared: Arc<tokio::sync::Mutex<RouteHopShare>>,
     identity: Arc<NodeIdentity>,
     transport: Arc<P>,
     lightning: Arc<dyn LightningProvider>,
@@ -982,20 +982,33 @@ impl HopPublisher for NoiseTransport {
     }
 }
 
+/// The inbound route hops last shared with settled contacts, and the
+/// contacts that share has not reached yet.
+#[derive(Default)]
+pub(crate) struct RouteHopShare {
+    last: Vec<RouteHop>,
+    /// Contacts whose send of `last` failed or timed out while they stayed
+    /// connected. Retried on every check until delivered; a contact that
+    /// reconnects gets our hops in its connect-time share instead.
+    pending: std::collections::HashSet<NodeId>,
+}
+
 /// Re-send our Lightning info to every settled (privileged) contact when the
 /// private channels into us changed since the last share, so contacts can
-/// build multi-hop routes to and through us. No onboarding side effects: the
-/// first share on connect already recorded them.
+/// build multi-hop routes to and through us, and retry the contacts a share
+/// did not reach. No onboarding side effects: the first share on connect
+/// already recorded them.
 pub(crate) async fn refresh_route_hops<P: HopPublisher + ?Sized>(
-    shared: &tokio::sync::Mutex<Vec<RouteHop>>,
+    shared: &tokio::sync::Mutex<RouteHopShare>,
     identity: &NodeIdentity,
     transport: &Arc<P>,
     lightning: &Arc<dyn LightningProvider>,
     lightning_addr: &Option<String>,
 ) {
     let hops = lightning.inbound_route_hops().await;
-    let mut last = shared.lock().await;
-    if *last == hops {
+    let mut state = shared.lock().await;
+    let changed = state.last != hops;
+    if !changed && state.pending.is_empty() {
         return;
     }
     let Some(ln_pubkey) = lightning.get_node_pubkey().await else {
@@ -1008,25 +1021,55 @@ pub(crate) async fn refresh_route_hops<P: HopPublisher + ?Sized>(
         identity_sig,
         route_hops: hops.clone(),
     };
-    let peers = transport.settled_contacts().await;
+    let contacts = transport.settled_contacts().await;
+    // A change goes to every contact; otherwise only to contacts still
+    // connected that missed the current list.
+    let peers: Vec<NodeId> = if changed {
+        contacts
+    } else {
+        contacts
+            .into_iter()
+            .filter(|peer| state.pending.contains(peer))
+            .collect()
+    };
     // All contacts at once, each bounded: a backpressured contact is skipped
     // after the deadline and never delays the others or the next share.
     let frame = &frame;
     let sends = peers.iter().map(|peer| async move {
-        match tokio::time::timeout(
+        let delivered = match tokio::time::timeout(
             ROUTE_HOP_SEND_DEADLINE,
             transport.publish(peer, frame, ROUTE_HOP_SEND_DEADLINE),
         )
         .await
         {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => warn!(peer = %peer, error = %e, "failed to share route hops"),
-            Err(_) => warn!(peer = %peer, "route hop share timed out; contact skipped"),
-        }
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                warn!(peer = %peer, error = %e, "failed to share route hops; retrying next check");
+                false
+            }
+            Err(_) => {
+                warn!(peer = %peer, "route hop share timed out; contact skipped, retrying next check");
+                false
+            }
+        };
+        (*peer, delivered)
     });
-    futures::future::join_all(sends).await;
-    info!(hops = hops.len(), contacts = peers.len(), "shared private route hops with settled contacts");
-    *last = hops;
+    let results = futures::future::join_all(sends).await;
+    let missed: std::collections::HashSet<NodeId> = results
+        .iter()
+        .filter(|(_, delivered)| !delivered)
+        .map(|(peer, _)| *peer)
+        .collect();
+    info!(
+        hops = hops.len(),
+        contacts = peers.len(),
+        missed = missed.len(),
+        "shared private route hops with settled contacts"
+    );
+    // Contacts no longer listed were dropped from pending: a reconnect shares
+    // the current list on connect.
+    state.pending = missed;
+    state.last = hops;
 }
 
 #[allow(clippy::too_many_arguments)]

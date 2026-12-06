@@ -4069,7 +4069,7 @@ async fn changed_route_hops_are_shared_once_with_privileged_contacts_only() {
         htlc_minimum_msat: Some(1),
         htlc_maximum_msat: None,
     };
-    let shared = tokio::sync::Mutex::new(Vec::new());
+    let shared = Default::default();
     // Nothing into us yet: nothing to share.
     refresh_route_hops(&shared, b.as_ref(), &us, &lightning, &None).await;
     assert!(tokio::time::timeout(Duration::from_millis(100), contact.recv_control()).await.is_err());
@@ -4157,7 +4157,7 @@ async fn a_stalled_contact_does_not_delay_route_hop_shares_to_others() {
         htlc_minimum_msat: Some(1),
         htlc_maximum_msat: None,
     };
-    let shared = tokio::sync::Mutex::new(Vec::new());
+    let shared = Default::default();
     let bound = ROUTE_HOP_SEND_DEADLINE * 2;
     // A new hop, then its withdrawal: both reach every healthy contact, and
     // each share returns within the per-contact deadline.
@@ -4179,6 +4179,89 @@ async fn a_stalled_contact_does_not_delay_route_hop_shares_to_others() {
         reached.sort_by_key(|p| p.to_hex());
         assert_eq!(reached, healthy, "every healthy contact got the share");
     }
+}
+
+/// A publisher whose sends to `failing` contacts fail while they stay
+/// listed as settled; every send is recorded per contact.
+struct FlakyPublisher {
+    contacts: Vec<NodeId>,
+    failing: std::sync::Mutex<std::collections::HashSet<NodeId>>,
+    got: tokio::sync::mpsc::UnboundedSender<(NodeId, Vec<RouteHop>)>,
+}
+#[async_trait::async_trait]
+impl HopPublisher for FlakyPublisher {
+    async fn settled_contacts(&self) -> Vec<NodeId> {
+        self.contacts.clone()
+    }
+    async fn publish(
+        &self,
+        peer: &NodeId,
+        frame: &Frame,
+        _deadline: Duration,
+    ) -> Result<(), konsensus_core::traits::transport::TransportError> {
+        if self.failing.lock().unwrap().contains(peer) {
+            return Err(konsensus_core::traits::transport::TransportError::ConnectionFailed(
+                "send timed out".into(),
+            ));
+        }
+        if let Frame::LightningInfo { route_hops, .. } = frame {
+            let _ = self.got.send((*peer, route_hops.clone()));
+        }
+        Ok(())
+    }
+}
+
+/// A share that failed to reach one contact (its connection kept) is retried
+/// on the next check even though our channels did not change, and only to
+/// that contact; once delivered it is not sent again.
+#[tokio::test]
+async fn a_failed_route_hop_share_is_retried_without_a_topology_change() {
+    let (_, b) = NodeIdentity::generate().unwrap();
+    let (flaky, healthy) = (NodeId::from_bytes([1; 32]), NodeId::from_bytes([2; 32]));
+    let (got_tx, mut got) = tokio::sync::mpsc::unbounded_channel();
+    let publisher = Arc::new(FlakyPublisher {
+        contacts: vec![flaky, healthy],
+        failing: std::sync::Mutex::new([flaky].into_iter().collect()),
+        got: got_tx,
+    });
+    let hop = RouteHop {
+        src: "03".repeat(33),
+        scid: 7,
+        fee_base_msat: 10,
+        fee_ppm: 1_000,
+        cltv_expiry_delta: 72,
+        htlc_minimum_msat: Some(1),
+        htlc_maximum_msat: None,
+    };
+    let wallet = Arc::new(HopsWallet {
+        key: valid_ln_pubkey(),
+        hops: std::sync::Mutex::new(vec![hop.clone()]),
+        learned: Default::default(),
+    });
+    let lightning: Arc<dyn LightningProvider> = wallet.clone();
+    let shared = Default::default();
+    let drain = |got: &mut tokio::sync::mpsc::UnboundedReceiver<(NodeId, Vec<RouteHop>)>| {
+        let mut sent = Vec::new();
+        while let Ok(one) = got.try_recv() {
+            sent.push(one);
+        }
+        sent
+    };
+    refresh_route_hops(&shared, &b, &publisher, &lightning, &None).await;
+    assert_eq!(drain(&mut got), vec![(healthy, vec![hop.clone()])]);
+    // Still failing: retried, still nothing for the healthy contact.
+    refresh_route_hops(&shared, &b, &publisher, &lightning, &None).await;
+    assert!(drain(&mut got).is_empty());
+    // The contact recovers; our channels are unchanged.
+    publisher.failing.lock().unwrap().clear();
+    refresh_route_hops(&shared, &b, &publisher, &lightning, &None).await;
+    assert_eq!(
+        drain(&mut got),
+        vec![(flaky, vec![hop.clone()])],
+        "the missed share reaches the recovered contact, and only it"
+    );
+    refresh_route_hops(&shared, &b, &publisher, &lightning, &None).await;
+    assert!(drain(&mut got).is_empty(), "a delivered share is not re-sent");
 }
 
 /// Mesh multi-hop outage window: when a router next to us goes down, its

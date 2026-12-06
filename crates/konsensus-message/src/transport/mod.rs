@@ -1150,9 +1150,8 @@ impl MessageTransport for NoiseTransport {
         drop(wl);
         let conn = self.peers.read().await.get(peer).map(Arc::clone);
         if let Some(conn) = conn {
-            let mut conn = conn.lock().await;
-            if !conn.privileged {
-                conn.privileged = true;
+            let mut state = conn.lock().await;
+            if conn.mark_privileged(&mut state) {
                 info!(peer = %peer, "whitelisted a live connection: privileged without a reconnect");
             }
         }
@@ -1211,7 +1210,7 @@ mod tests {
          zoo zoo zoo zoo zoo zoo zoo zoo \
          zoo zoo zoo zoo zoo zoo zoo vote";
 
-    const TEST_MNEMONIC_C: &str =
+    pub(super) const TEST_MNEMONIC_C: &str =
         "letter advice cage absurd amount doctor acoustic avoid letter advice \
          cage absurd amount doctor acoustic avoid letter advice cage absurd \
          amount doctor acoustic bless";

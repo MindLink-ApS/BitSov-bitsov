@@ -17,12 +17,33 @@ pub(super) struct Connection {
     socket: socket2::Socket,
     closed: AtomicBool,
     pub(super) admission_paid: AtomicBool,
+    /// Mirror of `PeerConnection::privileged`, readable without the writer
+    /// lock so listing privileged peers never waits on a stuck send. It only
+    /// ever goes from false to true; set through [`Self::mark_privileged`].
+    privileged: AtomicBool,
     /// Only E2EE repair after a verified paid deferral on this connection.
     session_repair: std::sync::Mutex<Option<Instant>>,
     pub(super) connected_at: Instant,
 }
 
 impl Connection {
+    /// Whether this connection is privileged, without taking the writer lock.
+    pub(super) fn is_privileged(&self) -> bool {
+        self.privileged.load(Ordering::Acquire)
+    }
+
+    /// Privilege this connection. The caller holds its lock (`state`), so
+    /// the flag the reader stamps flips before the lock-free mirror does.
+    /// Returns whether it was newly privileged.
+    pub(super) fn mark_privileged(&self, state: &mut PeerConnection) -> bool {
+        if state.privileged {
+            return false;
+        }
+        state.privileged = true;
+        self.privileged.store(true, Ordering::Release);
+        true
+    }
+
     pub(super) fn session_repair_active(&self) -> bool {
         self.session_repair.lock().unwrap_or_else(|e| e.into_inner())
             .is_some_and(|until| Instant::now() < until)
@@ -45,9 +66,11 @@ impl Connection {
             .map_err(|e| TransportError::Other(e.to_string()))?;
         let (replies, mut rx) = mpsc::channel::<Vec<u8>>(REPLY_CAPACITY);
         let connected_at = state.connected_at;
+        let privileged = AtomicBool::new(state.privileged);
         let conn = Arc::new(Self {
             outbound,
             admission_paid: AtomicBool::new(false),
+            privileged,
             session_repair: std::sync::Mutex::new(None),
             connected_at,
             state: Mutex::new(state),

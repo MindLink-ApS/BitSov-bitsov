@@ -1,5 +1,5 @@
 //! Regression coverage for raw introduction dials (no supervisor keepalive).
-use super::tests::{make_identity, TEST_MNEMONIC_A, TEST_MNEMONIC_B};
+use super::tests::{make_identity, TEST_MNEMONIC_A, TEST_MNEMONIC_B, TEST_MNEMONIC_C};
 use super::*;
 
 async fn pair() -> (NoiseTransport, NoiseTransport, NodeId, NodeId) {
@@ -260,4 +260,50 @@ async fn cancelled_disconnect_closes_untracked_generation() {
     drop(writer);
     a.shutdown();
     b.shutdown();
+}
+
+/// Listing settled contacts must not wait on any connection's writer: one
+/// contact whose send is stuck holding its writer must not keep a healthy
+/// contact out of the list (route hop shares and other per-contact work
+/// start from it).
+#[tokio::test]
+async fn privileged_listing_does_not_wait_on_a_busy_writer() {
+    let us = make_identity(TEST_MNEMONIC_A);
+    let config = TransportConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        admission_mode: ReachabilityMode::PriceOpen,
+        ..Default::default()
+    };
+    let us = NoiseTransport::new(us, config.clone());
+    us.start_listener().await.unwrap();
+    let addr = us.listen_addr().unwrap().to_string();
+    let uid = *us.identity.node_id();
+    let busy = NoiseTransport::new(make_identity(TEST_MNEMONIC_B), config.clone());
+    let healthy = NoiseTransport::new(make_identity(TEST_MNEMONIC_C), config);
+    busy.connect(&uid, &addr).await.unwrap();
+    healthy.connect(&uid, &addr).await.unwrap();
+    let (bid, hid) = (*busy.identity.node_id(), *healthy.identity.node_id());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(us.is_connected(&bid).await && us.is_connected(&hid).await) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both contacts connect");
+    assert!(us.promote_to_privileged(&bid).await);
+    assert!(us.promote_to_privileged(&hid).await);
+    // A send to `busy` is stuck and holds its writer.
+    let conn = Arc::clone(us.peers.read().await.get(&bid).unwrap());
+    let writer = conn.lock().await;
+    let mut listed = tokio::time::timeout(Duration::from_secs(1), us.connected_privileged_peers())
+        .await
+        .expect("listing waited on a busy writer");
+    listed.sort_by_key(|id| id.to_hex());
+    let mut want = vec![bid, hid];
+    want.sort_by_key(|id| id.to_hex());
+    assert_eq!(listed, want);
+    drop(writer);
+    us.shutdown();
+    busy.shutdown();
+    healthy.shutdown();
 }

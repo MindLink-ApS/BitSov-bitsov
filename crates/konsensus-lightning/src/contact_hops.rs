@@ -39,6 +39,12 @@ pub const MAX_HOPS_PER_CONTACT: usize = 16;
 pub(crate) const MAX_HINT_HOPS: usize = crate::peer_route_hints::MAX_HOPS_PER_HINT;
 /// Hints handed to the router per payment.
 pub(crate) const MAX_HINTS: usize = crate::peer_route_hints::MAX_HINTS_PER_PAYEE;
+/// Unfinished paths kept per search depth: one per node, cheapest first.
+const MAX_FRONTIER: usize = 64;
+/// Shared channels a single route search may examine in total. Settled
+/// identities can all claim the same Lightning keys, so the graph is not
+/// trusted to be small; payment dispatch waits on this search.
+const MAX_SEARCH_EDGES: usize = 8_192;
 
 /// What one contact identity shared: channels into the Lightning key it signed.
 struct Entry {
@@ -75,9 +81,28 @@ impl Inner {
     }
 }
 
+/// Work one route search did, for bounding it in tests.
+#[derive(Default, Debug)]
+struct SearchStats {
+    /// Edges examined.
+    edges: usize,
+    /// Largest set of unfinished paths held at once.
+    peak_frontier: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct ContactHops {
     inner: Mutex<Inner>,
+}
+
+/// Fee a hop charges on a 1,000 sat payment, in msat: the yardstick for
+/// keeping the cheapest path into each node.
+fn hop_cost(hop: &RouteHintHop) -> u64 {
+    u64::from(hop.fees.base_msat).saturating_add(u64::from(hop.fees.proportional_millionths))
+}
+
+fn cost(path: &[RouteHintHop]) -> u64 {
+    path.iter().fold(0, |sum, hop| sum.saturating_add(hop_cost(hop)))
 }
 
 /// Convert a shared hop into a router hint hop. `None` for a malformed key or
@@ -149,28 +174,52 @@ impl ContactHops {
 
     /// Hints that reach `payee` from one of our channel peers over contacts'
     /// shared channels, shortest first. Paths never pass through `us` or
-    /// visit a node twice, and use at most [`MAX_HINT_HOPS`] channels.
+    /// visit a node twice, and use at most [`MAX_HINT_HOPS`] channels. The
+    /// search is bounded in memory and work whatever contacts shared.
     pub(crate) fn hints_to(
         &self,
         payee: &PublicKey,
         us: &PublicKey,
         first_hop_peers: &[PublicKey],
     ) -> Vec<RouteHint> {
+        self.search(payee, us, first_hop_peers).0
+    }
+
+    fn search(
+        &self,
+        payee: &PublicKey,
+        us: &PublicKey,
+        first_hop_peers: &[PublicKey],
+    ) -> (Vec<RouteHint>, SearchStats) {
+        let mut stats = SearchStats::default();
         if payee == us || first_hop_peers.is_empty() {
-            return Vec::new();
+            return (Vec::new(), stats);
         }
         let inner = self.lock();
         let inbound = inner.inbound();
         let mut found: Vec<Vec<RouteHintHop>> = Vec::new();
+        let done = |found: Vec<Vec<RouteHintHop>>, stats| {
+            (found.into_iter().map(RouteHint).collect(), stats)
+        };
         // Breadth-first from the payee backwards, so shorter hints come first.
+        // Each depth keeps one path per node (the cheapest) and at most
+        // MAX_FRONTIER of them, and the whole search examines at most
+        // MAX_SEARCH_EDGES shared channels: parallel channels or many
+        // identities claiming the same keys cannot multiply the paths held.
         let mut frontier: Vec<(PublicKey, Vec<RouteHintHop>)> = vec![(*payee, Vec::new())];
-        for _ in 0..MAX_HINT_HOPS {
-            let mut next = Vec::new();
+        for depth in 0..MAX_HINT_HOPS {
+            let last_depth = depth + 1 == MAX_HINT_HOPS;
+            let mut next: HashMap<PublicKey, (u64, Vec<RouteHintHop>)> = HashMap::new();
             for (node, path) in &frontier {
                 let Some(into) = inbound.get(node) else {
                     continue;
                 };
+                let path_cost = cost(path);
                 for &hop in into {
+                    if stats.edges >= MAX_SEARCH_EDGES {
+                        return done(found, stats);
+                    }
+                    stats.edges += 1;
                     let src = hop.src_node_id;
                     if &src == us
                         || &src == payee
@@ -178,24 +227,39 @@ impl ContactHops {
                     {
                         continue;
                     }
-                    let mut longer = Vec::with_capacity(path.len() + 1);
-                    longer.push(hop.clone());
-                    longer.extend(path.iter().cloned());
+                    let extend = || {
+                        let mut longer = Vec::with_capacity(path.len() + 1);
+                        longer.push(hop.clone());
+                        longer.extend(path.iter().cloned());
+                        longer
+                    };
                     if first_hop_peers.contains(&src) {
-                        found.push(longer.clone());
+                        found.push(extend());
                         if found.len() >= MAX_HINTS {
-                            return found.into_iter().map(RouteHint).collect();
+                            return done(found, stats);
                         }
                     }
-                    next.push((src, longer));
+                    // Paths at the last depth can only end as hints.
+                    if last_depth {
+                        continue;
+                    }
+                    let total = path_cost.saturating_add(hop_cost(hop));
+                    if next.get(&src).is_some_and(|(kept, _)| *kept <= total) {
+                        continue;
+                    }
+                    next.insert(src, (total, extend()));
                 }
             }
             if next.is_empty() {
                 break;
             }
-            frontier = next;
+            let mut next: Vec<(PublicKey, (u64, Vec<RouteHintHop>))> = next.into_iter().collect();
+            next.sort_by_key(|(node, (total, _))| (*total, node.serialize()));
+            next.truncate(MAX_FRONTIER);
+            stats.peak_frontier = stats.peak_frontier.max(next.len());
+            frontier = next.into_iter().map(|(node, (_, path))| (node, path)).collect();
         }
-        found.into_iter().map(RouteHint).collect()
+        done(found, stats)
     }
 
     #[cfg(test)]
@@ -434,5 +498,69 @@ mod tests {
         assert_eq!(merged[0], learned[0]);
         assert_eq!(merged.len(), 2);
         assert_eq!(merge_hints(built.clone(), built.clone()), built);
+    }
+
+    /// `per_layer` identities claim each key of a three-layer chain from the
+    /// payee that never reaches our channel peers, each sharing the cap of
+    /// parallel channels.
+    fn layered_flood(per_layer: usize) -> ContactHops {
+        let layers = [key(2), key(3), key(4), key(5)];
+        let store = ContactHops::default();
+        let mut scid = 1_000u64;
+        let mut ident = 0;
+        for w in layers.windows(2) {
+            let (into, from) = (w[0], w[1]);
+            for _ in 0..per_layer {
+                let hops: Vec<RouteHop> = (0..MAX_HOPS_PER_CONTACT)
+                    .map(|_| {
+                        scid += 1;
+                        shared(from, scid)
+                    })
+                    .collect();
+                ident += 1;
+                store.learn(&format!("id-flood-{ident}"), into, &hops);
+            }
+        }
+        assert_eq!(store.contacts(), 3 * per_layer);
+        store
+    }
+
+    /// Settled identities may all claim the same Lightning keys, each with
+    /// its own parallel channels. Twelve such identities used to grow
+    /// 64^3 = 262,144 unfinished paths (48 identities: gigabytes) during
+    /// payment dispatch; the search must stay small and still end empty.
+    #[test]
+    fn parallel_claims_on_shared_keys_cannot_blow_up_the_search() {
+        for per_layer in [4, 16] {
+            let store = layered_flood(per_layer);
+            let started = std::time::Instant::now();
+            let (hints, stats) = store.search(&key(2), &key(1), &[key(9)]);
+            assert!(hints.is_empty());
+            assert!(
+                stats.peak_frontier <= MAX_FRONTIER,
+                "frontier grew to {}",
+                stats.peak_frontier
+            );
+            assert!(stats.edges <= MAX_SEARCH_EDGES, "examined {} edges", stats.edges);
+            assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        }
+    }
+
+    /// The same flood beside an honest line: the honest hint is still found.
+    #[test]
+    fn a_flood_on_shared_keys_does_not_hide_an_honest_route() {
+        let (store, k) = line();
+        let mut scid = 1_000u64;
+        for i in 0..8 {
+            let hops: Vec<RouteHop> = (0..MAX_HOPS_PER_CONTACT)
+                .map(|_| {
+                    scid += 1;
+                    shared(key(40 + (i % 2) as u8), scid)
+                })
+                .collect();
+            store.learn(&format!("id-flood-{i}"), k[3], &hops);
+        }
+        let hints = store.hints_to(&k[3], &k[0], &[k[1]]);
+        assert!(hints.iter().any(|h| scids(h) == vec![3, 4]));
     }
 }
