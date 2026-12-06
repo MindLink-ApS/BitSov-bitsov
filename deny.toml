@@ -17,12 +17,10 @@
 # crusade here; we are blocking known CVEs.
 #
 # GREEN-BUT-HONEST: trivially-fixable advisories are REMEDIATED, not silenced
-# (rand 0.8.5 → 0.8.6 closed RUSTSEC-2026-0097 in this PR). The handful that are
-# gated by the documented `sqlx = "=0.8.0"` / ldk-node 0.7 rusqlite pin
-# are listed in `[advisories].ignore` below WITH a
-# per-entry `reason` (crate, path, why-deferred, tracking ref) and mirrored as the
-# explicit known-debt set in docs/security/supply-chain-audit-scope.md.
-# The exception policy remains explicit and reviewable in the diff.
+# (rand 0.8.5 → 0.8.6 closed RUSTSEC-2026-0097 in this PR). Anything that cannot
+# be fixed yet goes in `[advisories].ignore` below WITH a per-entry `reason`
+# (crate, path, why-deferred, tracking ref). The exception policy remains
+# explicit and reviewable in the diff.
 #
 # Schema target: cargo-deny >= 0.14 (the `vulnerability` / `severity-threshold`
 # fields were REMOVED upstream and now emit errors, so they are intentionally
@@ -54,78 +52,20 @@ unmaintained = "workspace"
 # A transient yank should not red-wall the whole pipeline; warn loudly instead.
 # Real vulnerabilities (the thing we care about) gate regardless of this knob.
 yanked = "warn"
-# Warn (don't silently pass) if an ignore entry below stops matching anything.
-# When the underlying pin (ldk-node 0.7 → rusqlite 0.31 → libsqlite3-sys 0.28,
-# which forces sqlx =0.8.0 and rustls 0.21 → rustls-webpki 0.101.7) is finally
-# bumped, these ignores stop matching and this warning fires so the suppressions
-# do not rot silently.
+# Warn (don't silently pass) if an ignore entry below stops matching anything,
+# so a suppression whose crate has left the graph does not rot silently.
 unused-ignored-advisory = "warn"
-# Ignore list = the EXPLICIT, REVIEWED known-debt set.
+# Ignore list = the EXPLICIT, REVIEWED known-debt set. Each entry carries a
+# `reason` per cargo-deny schema; no bare IDs. Every id also needs a date in
+# .cargo/waiver-deadlines.toml. cargo-deny has no expiry of its own, so
+# scripts/check-waiver-deadlines.py enforces it in CI.
 #
-# The sqlx/webpki entries below are (a) present in the locked graph, (b) NOT
-# remediable by a safe lockfile bump today, and (c) gated by a single documented
-# root constraint: the `sqlx = "=0.8.0"` pin in the root Cargo.toml, forced by
-# `ldk-node 0.7.0` → `rusqlite 0.31` → `libsqlite3-sys 0.28` (sqlx 0.8.1+ needs
-# libsqlite3-sys >=0.30). Bumping any of them requires an `ldk-node` upgrade, an
-# architectural change tracked for the third-party audit / dependency-bump
-# follow-up (see docs/security/supply-chain-audit-scope.md), NOT a CI-gate task.
-#
-# Anything trivially fixable was BUMPED instead of ignored (rand 0.8.5 → 0.8.6
-# closed RUSTSEC-2026-0097 in this same PR). We ignore ONLY the unfixable-now set.
-# Each entry carries a `reason` per cargo-deny schema; no bare IDs. Every id also
-# needs a date in .cargo/waiver-deadlines.toml. cargo-deny has no expiry of its own,
-# so scripts/check-waiver-deadlines.py enforces it in CI.
+# The sqlx 0.9 / rusqlite 0.41 upgrade (#59) removed the sqlx 0.8.0, rustls 0.21
+# and rustls-webpki 0.101.7 island that the earlier entries here covered.
 ignore = [
-    # RUSTSEC-2024-0363 — sqlx 0.8.0: protocol-level SQL smuggling via a length-
-    # prefix overflow on values > 4 GiB. Reaches konsensus-storage. Deferred: the
-    # `=0.8.0` pin is forced by ldk-node 0.7's rusqlite/libsqlite3-sys 0.28
-    # constraint (root Cargo.toml); 0.8.1 is the fix but is currently unbuildable.
-    # Exploit path is the Postgres/MySQL binary protocol. Note this is NOT "we are
-    # SQLite so it cannot apply": the `postgres` feature is enabled, sqlx-postgres
-    # links into konsensus-node, and StorageConfig::Postgres is a supported backend
-    # (2026-09-14 triage, #59). What makes it unreachable is that inputs >4 GiB
-    # cannot occur — wire frames cap at 16 MiB, the REST API at 2 MiB. Recheck if
-    # either cap changes. Clear when ldk-node bumps rusqlite to >=0.32.
-    # Tracking: docs/security/supply-chain-audit-scope.md (known-debt table).
-    { id = "RUSTSEC-2024-0363", reason = "sqlx =0.8.0 pinned by ldk-node 0.7 rusqlite/libsqlite3-sys 0.28. NOT \"SQLite so unaffected\": sqlx-postgres ships in the binary and StorageConfig::Postgres is a supported backend. Unreachable because the exploit needs a bound parameter >4 GiB and inputs cap at 16 MiB (wire) / 2 MiB (API) — recheck if those caps change. Fix 0.8.1 needs libsqlite3-sys >=0.30. Tracked in supply-chain-audit-scope.md." },
-
-    # Legacy rustls 0.21.12 via sqlx-core 0.8.0; full per-advisory triage:
-    # .cargo/audit.toml (2026-10-15, #59). Postgres TLS is reachable; SQLite
-    # deployment defaults and input size caps do not waive TLS vulnerabilities.
-    # These exceptions do not cover rustls 0.23, already patched to 0.23.46.
-    # RUSTSEC-2026-0346 / GHSA-c8m5-c952-6cm4 — session-value Debug secrets.
-    { id = "RUSTSEC-2026-0346", reason = "rustls 0.21.12 via sqlx-core 0.8.0, pinned by the ldk-node/sqlx SQLite dependency conflict (#59). SQLx uses the built-in session cache; no custom ClientSessionStore or session-value Debug logging path was found. Vulnerable Debug impls remain compiled. Recheck TLS/session/logging changes; remove on the sqlx/ldk-node island upgrade. Full triage: .cargo/audit.toml; alias GHSA-c8m5-c952-6cm4." },
-    # RUSTSEC-2026-0349 / GHSA-w44r-93j7-qv28 — pre-auth key-share hints.
-    { id = "RUSTSEC-2026-0349", reason = "rustls 0.21.12 via sqlx-core 0.8.0, pinned by the ldk-node/sqlx SQLite dependency conflict (#59). SQLx creates a fresh ClientConfig/cache per handshake; safe defaults offer only classical groups. Vulnerable hint writes remain; no PQ protection is claimed. Recheck shared config/cache, key-exchange policy or any new rustls 0.21 consumer; remove on the sqlx/ldk-node island upgrade. Full triage: .cargo/audit.toml; alias GHSA-w44r-93j7-qv28." },
-
-    # RUSTSEC-2026-0382 / CVE-2026-111943 — distrusted intermediates accepted.
-    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.101.7 via sqlx-core 0.8.0 -> rustls 0.21.12, pinned by the sqlx/ldk-node SQLite conflict (#59). Accepts distrusted emSign intermediates when trust anchors permit the path. Runtime use is SQLx Postgres TLS only; the default SQLite node opens no TLS through it. RESIDUAL RISK: a Postgres-over-TLS deployment could accept a chain through a distrusted intermediate, enabling server impersonation. The 0.103.x copy is already patched to 0.103.16 in this branch and is not waived. Recheck TLS/trust-store changes or any new rustls 0.21 consumer; remove on the sqlx/ldk-node island upgrade (#59). Full triage: .cargo/audit.toml; alias CVE-2026-111943." },
-
-    # RUSTSEC-2026-0381 / CVE-2026-111943 — distrusted emSign root bundle.
-    { id = "RUSTSEC-2026-0381", reason = "webpki-roots 0.25.4 via sqlx-core 0.8.0 / rustls 0.21 Postgres TLS, pinned by the sqlx/ldk-node SQLite conflict (#59). The runtime Electrum copy is remediated via vendor/electrum-client (webpki-roots >=1.0.10), and the 1.0.x line is patched to 1.0.10. The default SQLite node opens no TLS through the legacy stack; Postgres TLS is already selectable. RESIDUAL RISK: the legacy root bundle can allow chains through distrusted emSign intermediates with publicly known private keys, enabling server impersonation in Postgres-over-TLS deployments. This accepts only the remaining legacy copies, not a downgrade of 1.0.x or a new Electrum copy. Recheck TLS/trust-store changes, or new 0.25.4 consumers; remove on the sqlx/ldk-node island upgrade (#59). Full triage: .cargo/audit.toml; alias CVE-2026-111943." },
-
-    # RUSTSEC-2026-0098 — rustls-webpki 0.101.7: URI-name constraints incorrectly
-    # accepted. The 0.101.7 copy rides rustls 0.21 via sqlx-core 0.8.0 (same sqlx
-    # pin above). Reachable only AFTER signature
-    # verification and requires a misissued certificate to exploit; this library
-    # exposes no URI-name assertion API to us. A patched webpki 0.103.13 is already
-    # in the tree on the rustls 0.23 path; the old 0.101 cannot move until rustls
-    # 0.21 leaves the graph (sqlx bump). Clear with the sqlx/ldk-node bump.
-    # Tracking: docs/security/supply-chain-audit-scope.md (known-debt table).
-    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.101.7 via rustls 0.21 ← sqlx-core 0.8.0 (pinned); reachable only post-sig-verify with a misissued cert, no URI-name API used. Fix needs rustls 0.21 out of graph. Tracked in supply-chain-audit-scope.md." },
-
-    # RUSTSEC-2026-0099 — rustls-webpki 0.101.7: DNS-name constraint accepted for a
-    # wildcard cert. Same crate/path/pin as -0098. Reachable only after signature
-    # verification and requires misissuance. Clear with the sqlx/ldk-node bump.
-    # Tracking: docs/security/supply-chain-audit-scope.md (known-debt table).
-    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.101.7 via rustls 0.21 ← sqlx-core 0.8.0 (pinned); reachable only post-sig-verify with a misissued wildcard cert. Same root pin as RUSTSEC-2026-0098. Tracked in supply-chain-audit-scope.md." },
-
-    # RUSTSEC-2026-0104 — rustls-webpki 0.101.7: reachable panic parsing a CRL with
-    # an empty BIT STRING in onlySomeReasons. Same crate/path/pin as -0098/-0099.
-    # "Applications that do not use CRLs are not affected" — BitSov does not parse
-    # certificate revocation lists. Clear with the sqlx/ldk-node bump.
-    # Tracking: docs/security/supply-chain-audit-scope.md (known-debt table).
-    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.101.7 via rustls 0.21 ← sqlx-core 0.8.0 (pinned); CRL-parsing panic and BitSov does not parse CRLs. Same root pin as RUSTSEC-2026-0098. Tracked in supply-chain-audit-scope.md." },
+    # RUSTSEC-2026-0620 — curve25519-dalek 4.1.3 AVX-512 backend. Mirrors the
+    # cargo-audit waiver; full triage and recheck triggers in .cargo/audit.toml.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 via x25519-dalek 2.0.1 and ed25519-dalek 2.2.0. The bug is only in the AVX-512 backend, which 4.1.3 selects only with a nightly compiler on an avx512ifma/avx512vl CPU; every build uses an exact stable toolchain and scripts/check-dalek-backend.sh enforces that no backend cfg or AVX-512 target feature is set. Remove on the upgrade to curve25519-dalek >=5.1.0. Full triage: .cargo/audit.toml." },
 ]
 
 # ── Bans: permissive (do NOT false-positive the existing tree) ─────────────────
