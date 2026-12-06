@@ -3,6 +3,8 @@
     "api_capabilities": [
       "owner_device_approval_v1",
       "owner_device_approval_breaker_reset_v1",
+      "owner_device_approval_weekly_budget_v1",
+      "owner_device_approval_weekly_budget_self_v1",
       "storage_list_diagnostics_v1",
       "offline_readiness_v1",
       "message_operations_v1",

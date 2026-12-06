@@ -795,6 +795,7 @@ pub async fn cmd_device(command: crate::cli::DeviceCommand) -> Result<()> {
             )
         }
         DeviceCommand::Reject { op_id, config } => cmd_pair_cancel(&config, &op_id).await,
+        DeviceCommand::ConfirmOwners { config } => cmd_device_confirm_owners(&config).await,
         DeviceCommand::Revoke {
             key_id,
             approved_by,
@@ -2541,6 +2542,60 @@ pub async fn cmd_pair_cancel(config: &Path, op_id: &str) -> Result<()> {
         )
         .await?,
     )
+}
+
+/// List the owner devices; on `confirm`, end the pause an upgrade started.
+pub async fn cmd_device_confirm_owners(config: &Path) -> Result<()> {
+    let response = send(config, ControlRequest::ConfirmOwnerDevices { confirmation: None }).await?;
+    let ControlResponse::OwnerDevices { review } = response else {
+        return report(response);
+    };
+    if review.keys.is_empty() {
+        println!("No owner devices are enrolled on this box; nothing to confirm.");
+        return Ok(());
+    }
+    for key in &review.keys {
+        safe_println!(
+            "OWNER DEVICE {} {:?} client={} enrolled_by={} registered_at={}",
+            key.key_id,
+            key.name,
+            key.client_id,
+            key.enrolled_by,
+            key.registered_at
+        );
+    }
+    if !review.upgrade_pause {
+        match review.cooldown_until {
+            Some(until) => println!(
+                "Device approvals are paused until {until} (Unix time) because an owner device \
+                 was added or removed. That pause cannot be confirmed away."
+            ),
+            None => println!("Device approvals are not paused; nothing to confirm."),
+        }
+        return Ok(());
+    }
+    println!(
+        "These are all the owner devices on this box. If you know every one of them, type \
+         confirm to end the upgrade pause, or press Enter to cancel:"
+    );
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    if line.trim() != "confirm" {
+        println!("not confirmed");
+        return Ok(());
+    }
+    match send(
+        config,
+        ControlRequest::ConfirmOwnerDevices { confirmation: Some(review.confirmation) },
+    )
+    .await?
+    {
+        ControlResponse::OwnerDevices { review } if review.confirmed => {
+            println!("Confirmed {} owner device(s); device approvals are on.", review.keys.len());
+            Ok(())
+        }
+        other => report(other),
+    }
 }
 
 pub async fn cmd_pair_reset_sas(config: &Path) -> Result<()> {
