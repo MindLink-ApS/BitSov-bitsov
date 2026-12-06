@@ -1596,6 +1596,14 @@ impl PairingService {
         self.owner_key_cooldown(&inner, chrono::Utc::now().timestamp())
     }
 
+    /// When a weekly budget the box's only owner device approves for itself
+    /// may be approved, and keeps working, again after an owner key change,
+    /// if that is paused. Applies on every start, unlike
+    /// [`Self::owner_key_cooldown_until`].
+    pub fn self_approval_cooldown_until(&self) -> Option<i64> {
+        owner_keys::cooldown_until(&self.lock().file, chrono::Utc::now().timestamp())
+    }
+
     fn owner_key_cooldown(&self, inner: &Inner, now: i64) -> Option<i64> {
         if !self.owner_device_root {
             return None;
@@ -4709,6 +4717,7 @@ impl PairingService {
         // a weekly budget ends with the owner device that approved it.
         owner_keys::note_owner_keys(file, clock());
         file.end_orphan_device_allowances();
+        self.end_unbacked_self_approved_windows(file, clock());
         // Do not forget a failed deletion: subsequent accesses and the expiry
         // scheduler must still see it until removal is durable.
         let mut candidate = file.clone();

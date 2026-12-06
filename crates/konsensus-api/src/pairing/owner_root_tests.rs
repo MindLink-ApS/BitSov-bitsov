@@ -331,6 +331,8 @@ fn an_upgraded_store_starts_in_a_cooldown() {
 fn other_starts_have_no_cooldown() {
     let f = Fixture::new(false, "console");
     assert_eq!(f.svc.owner_key_cooldown_until(), None);
+    // Self-approved weekly budgets still wait it out there.
+    assert!(f.svc.self_approval_cooldown_until().is_some());
     let op = f.ask(Fixture::spend()).unwrap();
     f.approve(&op).unwrap();
     assert!(f.granted());
@@ -876,6 +878,57 @@ fn a_self_approved_budget_stops_when_another_owner_device_is_enrolled() {
     // Even past the cooldown, a second owner device ends it.
     f.set_history(&[&f.key_id.clone(), &other_id], Some(now() - COOLDOWN_SECS - 1));
     assert!(!f.owner_window(1_000_000));
+}
+
+/// The window a self-approved budget already opened stops paying with the
+/// write that enrolls a second owner device, not when it expires.
+#[test]
+fn a_second_owner_device_ends_the_open_self_approved_window() {
+    let f = Fixture::new(false, "local_first_run");
+    let op = f.ask_self(weekly(10_000_000));
+    f.approve(&op).unwrap();
+    assert!(f.owner_window(1_000_000));
+    assert!(f.svc.grant_view_for(&f.owner.client_id).is_some());
+    let (_, other_id) = f.add_owner_key(&f.requester);
+    // Past any cooldown: only the second device decides here.
+    f.set_history(&[&f.key_id.clone(), &other_id], Some(now() - COOLDOWN_SECS - 1));
+    f.persist();
+    assert!(f.svc.grant_view_for(&f.owner.client_id).is_none());
+    let inner = f.svc.lock();
+    assert!(inner.file.grants.iter().filter(|g| g.client_id == f.owner.client_id).all(|g| g.budget.is_none()));
+    // The allowance records the window as ended, still counted.
+    let book = inner.file.allowances.get(&f.owner.client_id).unwrap();
+    assert!(!book.windows.is_empty() && book.windows.iter().all(|w| w.ended_at.is_some()));
+}
+
+/// An owner key change ends the open self-approved window too, on a start
+/// whose root is not the owner devices.
+#[test]
+fn an_owner_key_change_ends_the_open_self_approved_window() {
+    let f = Fixture::new(false, "local_first_run");
+    let op = f.ask_self(weekly(10_000_000));
+    f.approve(&op).unwrap();
+    assert!(f.owner_window(1_000_000));
+    // A key was removed: the write records the change and the cooldown.
+    f.set_history(&[&f.key_id.clone(), "a-removed-key"], None);
+    f.persist();
+    assert!(f.svc.self_approval_cooldown_until().is_some());
+    assert_eq!(f.svc.owner_key_cooldown_until(), None);
+    assert!(f.svc.grant_view_for(&f.owner.client_id).is_none());
+}
+
+/// A window another owner device approved is not touched by either.
+#[test]
+fn a_second_owner_device_leaves_a_cross_device_window_open() {
+    let f = Fixture::new(false, "local_first_run");
+    let op = f.ask(weekly(10_000_000)).unwrap();
+    assert!(!op.operation.self_approval);
+    f.approve(&op).unwrap();
+    assert!(f.window(1_000_000));
+    let (_, other_id) = f.add_owner_key(&f.owner);
+    f.set_history(&[&f.key_id.clone(), &other_id], Some(now() - COOLDOWN_SECS - 1));
+    f.persist();
+    assert!(f.granted());
 }
 
 /// Only a weekly budget is ever self-approved; a self-marked signature does

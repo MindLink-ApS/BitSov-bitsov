@@ -25,6 +25,9 @@ also live on the corresponding GitHub pre-release pages.
   weekly budget (`owner_device_approval_weekly_budget_self_v1`, operation field
   `self_approval`, signed `self_approval:true` line), with the same limits and a
   3-day key-change cooldown on every start.
+  Enrolling a second owner device, or a key-change pause, also ends the window
+  such a budget already opened. `GET /api/v1/pair/device-keys` adds
+  `self_approval_cooldown_until`, which reports that pause on every start.
 - `konsensus device confirm-owners` lists the owner devices and, on `confirm`,
   ends the device-approval pause that the upgrade started (never a pause from a
   key change). Audited as `pair.owner_devices_confirmed`.

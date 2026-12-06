@@ -438,11 +438,16 @@ those of every weekly budget. With two or more owner devices nothing is marked
 and a different device must approve; a self-marked operation can only be
 approved by its requester, and other kinds are never self-approved (HTTP 403).
 A self-approved budget opens windows only while its device is still the only
-owner device and no key-change pause is running.
+owner device and no key-change pause is running, and the window it already
+opened stops paying with the store write that enrolls a second owner device
+or starts such a pause.
 
 To decide whether to offer it, read `owner_device_count` (1) and
-`owner_key_cooldown_until` (null) in `GET /pair/device-keys`, then trust the
-node's `self_approval` on the operation.
+`self_approval_cooldown_until` (null) in `GET /pair/device-keys`, then trust
+the node's `self_approval` on the operation. `owner_key_cooldown_until` is
+null on starts whose root is not the owner devices (password typed, local
+owner authority), while a self approval still waits out the pause there;
+`self_approval_cooldown_until` reports it on every start.
 
 `GET /pair/grant` adds an `allowance` object whenever the pairing has one:
 `daily_msat`, `per_call_max_msat`, `until`, `set_by`, `set_at`,

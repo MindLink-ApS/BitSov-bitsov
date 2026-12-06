@@ -1061,3 +1061,38 @@ async fn a_window_opened_by_a_weekly_budget_names_no_owner_command() {
         assert!(!action.contains("konsensus"), "home={home}: {action}");
     }
 }
+
+/// Starts whose root is not the owner devices report no owner-key cooldown,
+/// yet a weekly budget the only owner device approves for itself waits one
+/// out there too. The device-keys response says until when, during the
+/// pause, and the self approval meets exactly that pause.
+#[tokio::test]
+async fn device_keys_report_the_self_approval_cooldown_on_every_start() {
+    for home in [false, true] {
+        let f = Fixture::new(home);
+        let (status, keys) = f
+            .call(true, true, "GET", "/api/v1/pair/device-keys", json!(null))
+            .await;
+        assert_eq!(status, StatusCode::OK, "home={home}: {keys}");
+        assert!(keys["owner_key_cooldown_until"].is_null(), "home={home}: {keys}");
+        let until = keys["self_approval_cooldown_until"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("home={home}: {keys}"));
+        assert!(until > chrono::Utc::now().timestamp(), "home={home}: {keys}");
+        let (status, op) = f
+            .call(
+                true,
+                true,
+                "POST",
+                "/api/v1/pair/approval-request",
+                json!({"kind":"weekly_budget","terms":{"weekly_msat":10000000}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "home={home}: {op}");
+        let signature = f.sign(op["approval_message"].as_str().unwrap());
+        let (status, body) = f.approve(&op, signature, true, true).await;
+        assert_ne!(status, StatusCode::OK, "home={home}: {body}");
+        assert!(body.to_string().contains(&until.to_string()), "home={home}: {body}");
+        assert!(f.svc.allowance_view(&f.owner.client_id).is_none(), "home={home}");
+    }
+}
