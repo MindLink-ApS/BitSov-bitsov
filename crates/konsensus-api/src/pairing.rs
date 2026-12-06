@@ -67,6 +67,9 @@ pub mod approval;
 pub mod console;
 mod call_spend;
 pub mod device;
+pub mod node_total;
+#[cfg(test)]
+mod node_total_tests;
 pub mod owner_keys;
 pub mod second_device;
 #[cfg(test)]
@@ -300,6 +303,17 @@ pub enum PairingError {
         /// Unix seconds the cooldown ends.
         until: i64,
     },
+    /// The node-wide daily total (2,500 sats over any rolling 24 hours,
+    /// shared by every allowance window and device-approved grant) has no
+    /// room for this window, and there is no owner console to ask instead.
+    #[error(
+        "node_daily_total: the node's shared daily total has {remaining_msat} msat left, less \
+         than this window needs. It frees up as earlier spending passes 24 hours"
+    )]
+    NodeDailyTotal {
+        /// Room left under the total, msat.
+        remaining_msat: u64,
+    },
     /// Durable state could not be read or written.
     #[error("pairing store error: {0}")]
     Io(String),
@@ -345,6 +359,7 @@ impl From<PairingError> for PairingRefusal {
             PairingError::BindingMismatch => "pairing_refused:BindingMismatch",
             PairingError::OwnerApprovalUnavailable => "pairing_refused:OwnerApprovalUnavailable",
             PairingError::OwnerKeyCooldown { .. } => owner_keys::KEY_COOLDOWN,
+            PairingError::NodeDailyTotal { .. } => node_total::REASON,
         };
         Self::new(error, reason)
     }
@@ -624,6 +639,12 @@ pub struct PairingFile {
     /// before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_keys: Option<owner_keys::OwnerKeyHistory>,
+    /// The node-wide daily total every allowance window, and every other
+    /// grant that draws from it, counts against (see [`node_total`]).
+    /// Absent in files written before it existed; the first write starts it
+    /// from the allowance ledgers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_total: Option<node_total::NodeDailyTotal>,
 }
 
 impl PairingFile {
@@ -745,7 +766,9 @@ impl PairingFile {
 /// 9: owner device key history (key-change cooldown) and weekly budgets an
 /// owner device approved. An older node must refuse the store: it would drop
 /// the history and could not read a device-approved budget.
-pub const PAIRING_FILE_VERSION: u32 = 9;
+/// 10: the node-wide daily total. An older node must refuse the store: it
+/// would drop the ledger, and with it what was spent in the last day.
+pub const PAIRING_FILE_VERSION: u32 = 10;
 
 /// A pending pairing request. Held in memory; the challenge itself lives in the
 /// protected file under `data_dir`, which is the actual control.
@@ -2862,6 +2885,20 @@ impl PairingService {
         scopes: Vec<Scope>,
         proposed_terms: Option<GrantTerms>,
     ) -> Result<PendingElevation, PairingError> {
+        self.create_budget_elevation_request_with_refusal(client_id, scopes, proposed_terms)
+            .map(|(op, _)| op)
+    }
+
+    /// [`Self::create_budget_elevation_request`], also saying why the
+    /// client's standing allowance did not open the window, when it has one
+    /// and it did not. Without an owner console to ask instead, a request
+    /// the node-wide daily total refused fails with that reason.
+    pub fn create_budget_elevation_request_with_refusal(
+        &self,
+        client_id: &str,
+        scopes: Vec<Scope>,
+        proposed_terms: Option<GrantTerms>,
+    ) -> Result<(PendingElevation, Option<allowance::NoWindow>), PairingError> {
         let proposed_terms = proposed_terms
             .map(GrantTerms::normalized)
             .transpose()
@@ -2900,12 +2937,17 @@ impl PairingService {
             .ok_or(PairingError::UnknownClient)?;
         // Inside an owner-set standing allowance the node opens the window
         // itself; anything outside it takes the owner path below, unchanged.
+        let mut refused = None;
         if let Some(terms) = proposed_terms.as_ref() {
-            if let Ok(op) = self.open_allowance_window(&mut inner, &client, &scopes, terms, now)? {
-                return Ok(op);
+            match self.open_allowance_window(&mut inner, &client, &scopes, terms, now)? {
+                Ok(op) => return Ok((op, None)),
+                Err(why) => refused = Some(why),
             }
         }
         if !self.owner_control_enabled {
+            if let Some(allowance::NoWindow::NodeDailyTotal { remaining_msat }) = refused {
+                return Err(PairingError::NodeDailyTotal { remaining_msat });
+            }
             return Err(PairingError::OwnerApprovalUnavailable);
         }
         // Hold the same lock through check and insertion so concurrent requests
@@ -2946,7 +2988,7 @@ impl PairingService {
             inner.owner_confirmations.remove(&op.op_id);
             return Err(error);
         }
-        Ok(op)
+        Ok((op, refused))
     }
 
     /// Read this client's elevation status. Other clients and unknown IDs receive

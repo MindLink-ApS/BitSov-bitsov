@@ -1000,3 +1000,101 @@ fn a_self_approval_request_is_discoverable_by_its_device() {
         .iter()
         .all(|v| v.operation.op_id != spend.operation.op_id));
 }
+
+// ── The node-wide daily total ────────────────────────────────────────────
+
+/// An allowance window for `client_id` of `budget_msat`, per call at most
+/// `per_call`, straight against its allowance.
+fn window_for(svc: &PairingService, client_id: &str, budget_msat: u64, per_call: u64) -> Result<String, NoWindow> {
+    let mut inner = svc.lock();
+    let client = inner.file.clients.iter().find(|c| c.client_id == client_id).unwrap().clone();
+    let terms = GrantTerms::new(budget_msat).per_call(budget_msat.min(per_call)).for_secs(3_600);
+    svc.open_allowance_window(&mut inner, &client, &[Scope::Spend], &terms, now())
+        .unwrap()
+        .map(|op| op.op_id)
+}
+
+/// One shared 2,500 sats a day: the weekly budget's windows on one pairing
+/// and an AI client's allowance on another draw from the same total.
+#[test]
+fn a_weekly_budget_and_an_ai_allowance_share_the_node_total() {
+    let mut f = Fixture::new(false, "console");
+    f.persist();
+    f.svc = open(f.dir.path(), false).with_standing_allowance(true);
+    let op = f.ask(weekly(10_000_000)).unwrap();
+    f.approve(&op).unwrap();
+    let ai = f
+        .svc
+        .create_ticket_remote_pairing_with_allowance(
+            "ai client",
+            &hex::encode(ed25519_dalek::SigningKey::from_bytes(&[41; 32]).verifying_key().to_bytes()),
+            &[42; 32],
+            "ai-ticket",
+            Some(&allowance::AllowanceTerms::from_sats(1_000, 50, 7, now()).unwrap()),
+        )
+        .unwrap()
+        .client_id;
+    f.open_window_at(2_000_000, now()).expect("the weekly budget opens a window");
+    assert_eq!(
+        window_for(&f.svc, &ai, 1_000_000, 50_000),
+        Err(NoWindow::NodeDailyTotal { remaining_msat: 500_000 }),
+        "the AI's own cap has room, the node's total does not"
+    );
+    window_for(&f.svc, &ai, 500_000, 50_000).expect("what is left of the total");
+    // The weekly budget's next window gets back only what its own earlier
+    // window did not use; the AI's 500 stays counted.
+    assert_eq!(
+        f.open_window_at(2_100_000, now()),
+        Err(NoWindow::NodeDailyTotal { remaining_msat: 2_000_000 })
+    );
+    assert!(f.open_window_at(2_000_000, now()).is_ok());
+}
+
+/// Push a grant that drew `msat` from the total through the hook, as the
+/// owner-present self grant does.
+fn draw_through_the_hook(f: &Fixture, msat: u64) {
+    let mut inner = f.svc.lock();
+    let at = now();
+    inner.file.draw_node_total("self-grant", &f.owner.client_id, msat, at).unwrap();
+    inner.file.grants.push(SpendGrant {
+        owner_approval: None,
+        op_id: "self-grant".into(),
+        client_id: f.owner.client_id.clone(),
+        scopes: vec![Scope::Spend],
+        granted_at: at,
+        expires_at: at + 3_600,
+        identity_fingerprint: NODE.into(),
+        epoch: f.owner.epoch,
+        granted_by: format!("device:{}", f.key_id),
+        budget: Some(GrantBudget::from_terms(&GrantTerms::new(msat))),
+        ended: None,
+    });
+    f.svc.persist(&mut inner.file).unwrap();
+}
+
+/// With no owner console to fall back on, the request is refused with the
+/// total's own reason instead of "no owner approval".
+#[test]
+fn without_an_owner_console_the_total_refuses_with_its_own_reason() {
+    let f = Fixture::new(false, "console");
+    let op = f.ask(weekly(10_000_000)).unwrap();
+    f.approve(&op).unwrap();
+    draw_through_the_hook(&f, 2_000_000);
+    let terms = GrantTerms::new(1_000_000).per_call(10_000).for_secs(3_600);
+    let (_, refused) = f
+        .svc
+        .create_budget_elevation_request_with_refusal(&f.requester.client_id, vec![Scope::Spend], Some(terms.clone()))
+        .unwrap();
+    assert_eq!(refused, Some(NoWindow::NodeDailyTotal { remaining_msat: 500_000 }));
+    let Fixture { dir, svc, requester, .. } = f;
+    drop(svc);
+    let svc = PairingService::open(dir.path(), NODE.into(), false)
+        .unwrap()
+        .with_owner_approval_key(root().verifying_key())
+        .with_local_owner_device();
+    assert!(matches!(
+        svc.create_budget_elevation_request(&requester.client_id, vec![Scope::Spend], Some(terms)),
+        Err(PairingError::NodeDailyTotal { remaining_msat: 500_000 })
+    ));
+    assert!(svc.allowance_view(&requester.client_id).is_some_and(|v| v.node_daily_remaining_msat == 500_000));
+}
