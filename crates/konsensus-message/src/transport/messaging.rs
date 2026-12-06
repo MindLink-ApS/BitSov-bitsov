@@ -343,8 +343,7 @@ impl NoiseTransport {
             Arc::clone(peers.get(peer)?)
         };
         let mut state = conn.lock().await;
-        if !state.privileged {
-            state.privileged = true;
+        if conn.mark_privileged(&mut state) {
             info!(peer = %peer, "promoted connection to privileged after settled payment (M1b)");
         }
         Some(conn.connected_at)
@@ -376,13 +375,13 @@ impl NoiseTransport {
             let peers = self.peers.read().await;
             peers.iter().map(|(id, c)| (*id, Arc::clone(c))).collect()
         };
-        let mut privileged = Vec::with_capacity(conns.len());
-        for (id, conn) in conns {
-            if conn.lock().await.privileged {
-                privileged.push(id);
-            }
-        }
-        privileged
+        // The lock-free flag: a contact whose send is stuck holding its
+        // writer must not keep the others out of this list.
+        conns
+            .into_iter()
+            .filter(|(_, conn)| conn.is_privileged())
+            .map(|(id, _)| id)
+            .collect()
     }
 
     /// Permit only E2EE repair on this exact live connection until its deadline. Callers must
@@ -421,7 +420,7 @@ impl NoiseTransport {
         for (id, conn) in conns {
             if conn.admission_paid.load(std::sync::atomic::Ordering::Acquire)
                 || conn.session_repair_active()
-                || conn.lock().await.privileged {
+                || conn.is_privileged() {
                 eligible.push(id);
             }
         }
