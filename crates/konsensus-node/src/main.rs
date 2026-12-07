@@ -1996,7 +1996,16 @@ async fn start_node_services<'a>(
     let device_refusals = konsensus_api::calls::recover_devices(node.storage().as_ref()).await
         .context("incoming call device recovery failed")?;
 
+    // Catalogue v0: off unless `[catalogue] enabled`; own entries are signed now.
+    let catalogue = konsensus_core::catalogue::CatalogueStore::default();
+    catalogue.configure(
+        config
+            .catalogue
+            .settings(node.identity(), config.lightning.bitcoin_network().as_deref())?,
+    );
+
     let api_state = Arc::new(konsensus_api::AppState {
+        catalogue: catalogue.clone(),
         starter: config.starter_settings(),
         identity: Arc::clone(node.identity()),
         pairing: Some(Arc::clone(&pairing_service)),
@@ -2350,6 +2359,7 @@ async fn start_node_services<'a>(
 
     // Session/control event handler — E2EE negotiation, pricing, invoices, peer exchange, gossip
     let session_handle = tokio::spawn(session_handler::run(session_handler::SessionHandlerDeps {
+        catalogue: catalogue.clone(),
         content_server: content_server.clone(),
         front_door: api_state.front_door.clone(),
         min_admission_cost_msat: node.gate().min_admission_cost_msat(),

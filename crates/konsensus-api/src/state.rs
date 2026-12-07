@@ -274,6 +274,10 @@ pub struct AppState {
     /// Front-door card store (owner-published signed card).
     pub front_door: crate::handlers::front_door::FrontDoorStore,
 
+    /// Catalogue v0: own and contacts' signed open-source entries. Off (keeps
+    /// nothing, publishes nothing) unless `[catalogue] enabled`.
+    pub catalogue: konsensus_core::catalogue::CatalogueStore,
+
     /// K1 slice 2: the owner's sponsoring policy (`[sponsor]`). Off by default.
     pub sponsor: crate::handlers::sponsor::SponsorPolicy,
 

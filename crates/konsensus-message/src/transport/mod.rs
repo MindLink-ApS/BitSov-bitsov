@@ -340,6 +340,17 @@ pub enum ControlEvent {
         privileged: bool,
     },
 
+    /// A peer sent its whole catalogue list (`Frame::CatalogueEntries`).
+    /// Unverified strings; the session handler checks each entry.
+    CatalogueReceived {
+        peer_id: NodeId,
+        entries: Vec<String>,
+        /// Privileged tag stamped from `conn.privileged` by the reader.
+        /// `false` => the session handler drops the list: an unpaid stranger
+        /// cannot place entries in this node's catalogue.
+        privileged: bool,
+    },
+
     /// Peer shared their Lightning node pubkey (for keysend payments).
     ///
     /// Sent after federation handshake when the peer advertises

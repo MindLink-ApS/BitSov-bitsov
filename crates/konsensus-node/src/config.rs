@@ -410,6 +410,13 @@ pub struct NodeConfig {
     /// default. `#[serde(default)]` is mandatory (`deny_unknown_fields`).
     #[serde(default)]
     pub calls: CallsConfig,
+
+    /// Catalogue v0 (`[catalogue]`, `docs/design/CATALOGUE-V0.md`): signed
+    /// entries for open-source software that runs on a node, shared only with
+    /// settled contacts. OFF by default. `#[serde(default)]` is mandatory
+    /// (`deny_unknown_fields`).
+    #[serde(default)]
+    pub catalogue: CatalogueConfig,
 }
 
 /// Identity configuration — where the mnemonic is stored.
@@ -1390,6 +1397,92 @@ pub struct RelayConfig {
 /// request/response only: no TURN, no relay, no auth, no per-caller state). It
 /// tells a caller the public address its request came from, which is all an
 /// app needs to connect directly across a router. Off unless `stun_listen` is set.
+/// `[catalogue]`: catalogue v0. Everything is off by default.
+///
+/// `enabled` keeps and lists entries that settled contacts send. `publish`
+/// also sends this node's own `[[catalogue.entries]]` to every settled
+/// contact when it connects. Only test networks are accepted; an entry with a
+/// licence that is not open source, or any other invalid field, stops the
+/// node at start rather than being skipped.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogueConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub publish: bool,
+    /// Node ids (hex) run by the same operator as this node. Their entries
+    /// are listed, but never counted as an outside seller.
+    #[serde(default)]
+    pub first_party_nodes: Vec<String>,
+    /// This node's own entries, signed with the node key at start.
+    #[serde(default)]
+    pub entries: Vec<konsensus_core::catalogue::EntryFields>,
+}
+
+impl CatalogueConfig {
+    pub(crate) fn validate(&self, network: Option<&str>) -> anyhow::Result<()> {
+        if !self.enabled {
+            anyhow::ensure!(!self.publish, "catalogue.publish needs catalogue.enabled = true");
+            return Ok(());
+        }
+        let network = network.unwrap_or("");
+        anyhow::ensure!(
+            konsensus_core::catalogue::NETWORKS.contains(&network),
+            "catalogue is only available on testnet, signet or regtest (this node: {network:?})"
+        );
+        anyhow::ensure!(
+            self.entries.len() <= konsensus_core::catalogue::MAX_ENTRIES_PER_SELLER,
+            "catalogue.entries: at most {} entries",
+            konsensus_core::catalogue::MAX_ENTRIES_PER_SELLER
+        );
+        for (i, fields) in self.entries.iter().enumerate() {
+            konsensus_core::catalogue::CatalogueEntry::check_fields(network, fields)
+                .map_err(|e| anyhow::anyhow!("catalogue.entries[{i}] ({:?}): {e}", fields.id))?;
+            if self.entries[..i].iter().any(|f| f.id == fields.id) {
+                anyhow::bail!("catalogue.entries[{i}]: id {:?} is used twice", fields.id);
+            }
+        }
+        for id in &self.first_party_nodes {
+            konsensus_core::NodeId::from_hex(id)
+                .map_err(|_| anyhow::anyhow!("catalogue.first_party_nodes: {id:?} is not a node id"))?;
+        }
+        Ok(())
+    }
+
+    /// Sign the owner's entries and build the store settings.
+    pub(crate) fn settings(
+        &self,
+        identity: &konsensus_core::NodeIdentity,
+        network: Option<&str>,
+    ) -> anyhow::Result<konsensus_core::catalogue::CatalogueSettings> {
+        use konsensus_core::catalogue::{CatalogueEntry, CatalogueSettings};
+        if !self.enabled {
+            return Ok(CatalogueSettings::default());
+        }
+        self.validate(network)?;
+        let network = network.unwrap_or_default();
+        let own = self
+            .entries
+            .iter()
+            .map(|f| CatalogueEntry::issue(identity, network, f.clone()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| anyhow::anyhow!("catalogue entry could not be signed: {e}"))?;
+        let first_party = self
+            .first_party_nodes
+            .iter()
+            .filter_map(|id| konsensus_core::NodeId::from_hex(id).ok())
+            .collect();
+        Ok(CatalogueSettings {
+            network: Some(network.to_string()),
+            publish: self.publish,
+            own,
+            own_id: Some(*identity.node_id()),
+            first_party,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallsConfig {
@@ -2045,6 +2138,7 @@ impl NodeConfig {
             );
         }
         anyhow::ensure!((1..=240).contains(&self.calls.max_call_minutes), "calls.max_call_minutes must be between 1 and 240");
+        self.catalogue.validate(self.lightning.bitcoin_network().as_deref())?;
         self.lightning.validate_address_lengths()?;
         self.validate_starter_hub(false)?;
         self.tower.validate()?;
@@ -2609,6 +2703,8 @@ impl NodeConfig {
             relay: RelayConfig::default(),
             // No STUN responder unless the owner sets `[calls] stun_listen`.
             calls: CallsConfig::default(),
+            // Catalogue v0 stays off unless the owner turns it on.
+            catalogue: CatalogueConfig::default(),
         }
     }
 }

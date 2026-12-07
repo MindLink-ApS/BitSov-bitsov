@@ -319,6 +319,7 @@ impl App {
             wallet.clone()
         };
         let state = Arc::new(konsensus_api::AppState {
+            catalogue: Default::default(),
             starter: Default::default(),
             identity: Arc::clone(identity),
             storage,
@@ -422,6 +423,7 @@ impl App {
         let (auto_channel_tx, _auto_channel_rx) = tokio::sync::mpsc::channel(64);
         let session = tokio::spawn(crate::session_handler::run(
             crate::session_handler::SessionHandlerDeps {
+                catalogue: Default::default(),
                 call_hangup_invoice: false,
                 content_server: None,
                 front_door: state.front_door.clone(),

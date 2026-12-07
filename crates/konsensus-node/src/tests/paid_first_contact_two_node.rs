@@ -498,6 +498,7 @@ struct Node {
     router: axum::Router,
     auth: String,
     front_door: konsensus_api::handlers::front_door::FrontDoorStore,
+    catalogue: konsensus_core::catalogue::CatalogueStore,
     delivered: mpsc::UnboundedReceiver<String>,
     shutdown: watch::Sender<bool>,
     data_dir: PathBuf,
@@ -582,6 +583,8 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
     let pause = Arc::new(PauseAfterMark::default());
     // Porch: the published card and `data_dir/pages` (browse_two_node).
     let front_door = konsensus_api::handlers::front_door::FrontDoorStore::default();
+    // Catalogue v0: off until a test configures it (catalogue_two_node).
+    let catalogue = konsensus_core::catalogue::CatalogueStore::default();
     let content_server = Arc::new(
         crate::content_server::ContentServer::new(crate::content_server::ContentServerConfig {
             content_dir: data_dir.join("pages"),
@@ -599,6 +602,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
     ));
 
     let state = Arc::new(konsensus_api::AppState {
+        catalogue: catalogue.clone(),
         call_hangup_invoice: false,
         starter: Default::default(),
         identity: Arc::clone(&identity),
@@ -690,6 +694,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
     let (auto_channel_tx, auto_rx) = mpsc::channel(64);
     std::mem::forget((pending_rx, auto_rx));
     tokio::spawn(run_session_handler(SessionHandlerDeps {
+        catalogue: catalogue.clone(),
         call_hangup_invoice: false,
         content_server: Some(content_server.clone()),
         front_door: front_door.clone(),
@@ -762,6 +767,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         router,
         auth: format!("Bearer {token}"),
         front_door,
+        catalogue,
         delivered,
         shutdown,
         data_dir,
@@ -2322,6 +2328,9 @@ async fn p2_replacement_after_classification_readmits_once_and_delivers() {
 
 #[path = "browse_two_node.rs"]
 mod browse_two_node;
+
+#[path = "catalogue_two_node.rs"]
+mod catalogue_two_node;
 
 /// #162: a settled chat promotes this connection, but buys no discovery act.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -2595,6 +2595,7 @@ async fn stranger_quote_over_noise_creates_no_application_state() {
     let (pending, _pending_rx) = mpsc::channel(8);
     let (auto, _auto_rx) = mpsc::channel(8);
     let worker = tokio::spawn(run(SessionHandlerDeps {
+        catalogue: Default::default(),
         call_hangup_invoice: false,
         content_server: None,
         front_door: Default::default(),
@@ -4791,6 +4792,7 @@ async fn starter_full_or_closed_queue_disconnects_noise_peer_with_counted_reason
             starter_rx.close();
         }
         let worker = tokio::spawn(run(SessionHandlerDeps {
+            catalogue: Default::default(),
             call_hangup_invoice: false,
             content_server: None,
             front_door: Default::default(),

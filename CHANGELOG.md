@@ -5,6 +5,14 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- Catalogue v0, off by default (`[catalogue]`, `docs/design/CATALOGUE-V0.md`):
+  signed entries for open-source software that runs on a node (name, source
+  address, licence, node service, price). A node with `publish = true` sends
+  its own entries to settled contacts when they connect; a node with
+  `enabled = true` keeps entries that settled contacts signed themselves,
+  refuses closed licences, unsigned or wrongly signed entries and oversize
+  lists, and lists them at `GET /api/v1/catalogue` (capability
+  `catalogue_v0`). Test networks only; no buy step, nothing is paid.
 - Fresh Full `init` and `restore` start on the owner's own chain tip: `[chain]
   backend = "bitcoind"` on loopback with the Core RPC port and cookie path of
   the chosen `--network` (signet `38332` and `signet/.cookie`, regtest

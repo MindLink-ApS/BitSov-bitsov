@@ -1572,6 +1572,7 @@ pub fn test_state() -> Arc<AppState> {
     )));
 
     Arc::new(AppState {
+        catalogue: Default::default(),
         starter: Default::default(),
         identity: Arc::clone(&identity),
         storage: Arc::new(MemStorage::new()),
@@ -1644,6 +1645,7 @@ pub fn test_state_with_storage_and_cipher(storage: Arc<dyn Storage>) -> Arc<AppS
     )));
 
     Arc::new(AppState {
+        catalogue: Default::default(),
         starter: Default::default(),
         identity: Arc::clone(&identity),
         storage,
@@ -1704,6 +1706,7 @@ pub fn test_state_with_storage(storage: Arc<dyn Storage>) -> Arc<AppState> {
     )));
 
     Arc::new(AppState {
+        catalogue: Default::default(),
         starter: Default::default(),
         identity: Arc::clone(&identity),
         storage,
@@ -1774,6 +1777,7 @@ pub fn test_state_with_content_dir(dir: std::path::PathBuf) -> Arc<AppState> {
     )));
 
     Arc::new(AppState {
+        catalogue: Default::default(),
         starter: Default::default(),
         identity: Arc::clone(&identity),
         storage: Arc::new(MemStorage::new()),
@@ -1834,6 +1838,7 @@ pub fn test_state_with_data_dir(dir: std::path::PathBuf) -> Arc<AppState> {
     )));
 
     Arc::new(AppState {
+        catalogue: Default::default(),
         starter: Default::default(),
         identity: Arc::clone(&identity),
         storage: Arc::new(MemStorage::new()),
@@ -2174,6 +2179,7 @@ pub fn test_state_with_gossip() -> Arc<AppState> {
     )));
 
     Arc::new(AppState {
+        catalogue: Default::default(),
         starter: Default::default(),
         identity: Arc::clone(&identity),
         storage: Arc::new(MemStorage::new()),
@@ -2440,6 +2446,7 @@ pub fn test_state_with_lightning_and_storage(
     )));
 
     Arc::new(AppState {
+        catalogue: Default::default(),
         starter: Default::default(),
         identity: Arc::clone(&identity),
         storage,
