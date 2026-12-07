@@ -5,6 +5,10 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- Release binaries are built with Rust 1.99.1 (`scripts/release-toolchain`),
+  the same version as the development and CI pin in `rust-toolchain.toml`;
+  it was 1.91.1. Release tags made before this change keep building with
+  1.91.1, since the recipe reads the pin from the tag.
 - Fresh Full `init` and `restore` start on the owner's own chain tip: `[chain]
   backend = "bitcoind"` on loopback with the Core RPC port and cookie path of
   the chosen `--network` (signet `38332` and `signet/.cookie`, regtest

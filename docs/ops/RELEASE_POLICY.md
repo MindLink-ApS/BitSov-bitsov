@@ -135,7 +135,7 @@ script never publishes a release.
 ## Reproducibility inputs
 
 CI and the signer use `scripts/release-build.sh` and the exact Rust version in
-`scripts/release-toolchain` (initially `1.91.1`), not moving `stable`. Install that
+`scripts/release-toolchain` (`1.99.1`, the same version as the development pin), not moving `stable`. Install that
 version and its host target with rustup before signing. The pin must be present
 in the release tag. Older tags lacking this recipe must not be retroactively
 signed through a weaker path; prepare a new reviewed release tag.
@@ -199,7 +199,7 @@ The exact pins live in `scripts/release-macos-toolchain.sh`:
 | Xcode build | 27A9275 |
 | macOS SDK | 27.0 |
 | Apple clang version line | `Apple clang version 21.0.0 (clang-2100.3.34.2)` |
-| Rust | `scripts/release-toolchain` (1.91.1) |
+| Rust | `scripts/release-toolchain` (1.99.1) |
 
 Inventory checked 2026-10-21: the macOS 14, 15 and 26 images listed in the
 [runner label inventory](https://github.com/actions/runner-images#available-images)

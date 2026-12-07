@@ -286,14 +286,14 @@ cat > "$WORK/bin/rustup" <<'STUB'
 #!/usr/bin/env bash
 source "$TEST_ROOT/bin/common"
 case "$*" in
-  'run 1.91.1 rustc -vV')
+  'run 1.99.1 rustc -vV')
     if [ "$TEST_CASE" = unsupported-host ]; then
-      printf 'rustc 1.91.1\nhost: riscv64gc-unknown-linux-gnu\n'
+      printf 'rustc 1.99.1\nhost: riscv64gc-unknown-linux-gnu\n'
     else
-      printf 'rustc 1.91.1\nhost: %s\n' "$TEST_HOST"
+      printf 'rustc 1.99.1\nhost: %s\n' "$TEST_HOST"
     fi
     ;;
-  "run 1.91.1 cargo build --locked --release -p konsensus-node --target $TEST_HOST")
+  "run 1.99.1 cargo build --locked --release -p konsensus-node --target $TEST_HOST")
     [ "$(git rev-parse HEAD)" = "$COMMIT" ] || bad_call wrong-commit
     [ "$(cat tagged-content)" = tagged ] || bad_call dirty-source
     [ "$SOURCE_DATE_EPOCH" = "$(git show -s --format=%ct HEAD)" ] || bad_call epoch
@@ -407,7 +407,7 @@ run_case() (
   git commit -q --allow-empty -m base
   OTHER_COMMIT=$(git rev-parse HEAD)
   mkdir scripts
-  printf '1.91.1\n' > scripts/release-toolchain
+  printf '1.99.1\n' > scripts/release-toolchain
   cp "$HERE/release-build.sh" scripts/release-build.sh
   if [ -f "$HERE/release-macos-toolchain.sh" ]; then
     cp "$HERE/release-macos-toolchain.sh" scripts/
