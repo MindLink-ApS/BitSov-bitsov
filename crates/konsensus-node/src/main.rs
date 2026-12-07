@@ -1276,6 +1276,9 @@ struct StartAuthority {
 struct OwnerDeviceAuthority {
     verifying_key: ed25519_dalek::VerifyingKey,
     signing_key: Option<konsensus_core::OwnerApprovalKey>,
+    /// Seals the pairing store's owner device record and device-approved
+    /// budgets. Never logged.
+    state_seal: konsensus_api::pairing::state_seal::StateSealKey,
 }
 
 impl std::fmt::Debug for OwnerDeviceAuthority {
@@ -1397,6 +1400,7 @@ fn owner_approval_key(
     konsensus_core::OwnerApprovalKey::from_mnemonic(&mnemonic, &config.identity.passphrase, &secret)
         .map(|key| OwnerDeviceAuthority {
             verifying_key: key.verifying_key(),
+            state_seal: key.state_seal_key(),
             signing_key: local_owner_device.then_some(key),
         })
         .map_err(|_| OWNER_KEY_UNAVAILABLE)
@@ -1862,10 +1866,11 @@ async fn start_node_services<'a>(
     let identity_fingerprint =
         konsensus_api::pairing::identity_fingerprint(&node.node_id().to_hex());
     let pairing_service = Arc::new({
-        let service = konsensus_api::pairing::PairingService::open(
+        let service = konsensus_api::pairing::PairingService::open_sealed(
             &data_dir,
             identity_fingerprint.clone(),
             owner_control,
+            device_authority.as_ref().ok().map(|a| a.state_seal.clone()),
         )
         .map_err(|e| anyhow::anyhow!("failed to open pairing state: {e}"))?
         // The owner command the app and console show names this exact config.

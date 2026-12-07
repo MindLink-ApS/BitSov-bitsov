@@ -13,14 +13,19 @@ also live on the corresponding GitHub pre-release pages.
   enrolled with a new identity at setup is exempt; an upgraded store starts
   with a pause. `GET /api/v1/pair/device-keys` adds `owner_device_root` and
   `owner_key_cooldown_until`. Typed, local-owner and remote-unlock starts are
-  unchanged.
+  unchanged. The pause counts the node's running time (the wall clock moved
+  either way does not end it), and its record carries a seal keyed from the
+  owner key: a record edited on disk pauses in full again.
 - Add the `weekly_budget` owner device approval
   (`owner_device_approval_weekly_budget_v1`): approved once by a different
   owner device, a messaging budget of up to 7 days (default 7) with a weekly
   total, a rolling daily cap of at most 2,500 sats and a per-call cap, inside
   which the node opens the app's 24-hour windows by itself. Revocable by
   `grant-revoke`, by revoking the approving key or the pairing. Pairing storage
-  moves to v9.
+  moves to v9. The spend gate checks the live approval, the window's ledger
+  entry and the weekly total at every use of a window, not only when it opens;
+  a ledger or window grants edited on disk fail their seal and the budget is
+  removed.
 - On a box with exactly one owner device, that device may approve its own
   weekly budget (`owner_device_approval_weekly_budget_self_v1`, operation field
   `self_approval`, signed `self_approval:true` line), with the same limits and a

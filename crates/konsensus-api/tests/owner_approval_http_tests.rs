@@ -42,7 +42,7 @@ impl Fixture {
         let fp = pairing::identity_fingerprint(&base.identity.node_id().to_hex());
         let root = konsensus_core::OwnerApprovalKey::from_mnemonic(MNEMONIC, "", &[9; 32]).unwrap();
         let console = OwnerConsole::default();
-        let svc = PairingService::open(dir.path(), fp.clone(), true)
+        let svc = PairingService::open_sealed(dir.path(), fp.clone(), true, Some(root.state_seal_key()))
             .unwrap()
             .with_owner_approval_key(root.verifying_key())
             .with_owner_console(Box::new(console.clone()))
@@ -135,7 +135,7 @@ impl Fixture {
             .unwrap();
         }
         drop(svc);
-        let mut svc = PairingService::open(dir.path(), fp, !home)
+        let mut svc = PairingService::open_sealed(dir.path(), fp, !home, Some(root.state_seal_key()))
             .unwrap()
             .with_owner_approval_key(root.verifying_key())
             .without_stdout_code();
@@ -551,7 +551,7 @@ async fn restart_drops_pending_and_retains_signed_spend_receipt() {
     );
     let pending = f.request(false).await;
     let root = konsensus_core::OwnerApprovalKey::from_mnemonic(MNEMONIC, "", &[9; 32]).unwrap();
-    let reopened = PairingService::open(f.dir.path(), f.svc.bound_fingerprint(), false)
+    let reopened = PairingService::open_sealed(f.dir.path(), f.svc.bound_fingerprint(), false, Some(root.state_seal_key()))
         .unwrap()
         .with_local_owner_device()
         .with_owner_approval_key(root.verifying_key());
@@ -1000,7 +1000,7 @@ async fn breaker_reset_is_bounded_audited_and_requires_an_independent_owner_tunn
         assert!(!audit.contains(first["nonce"].as_str().unwrap()));
         // The reset allowance and current pause survive a real reopen.
         let root = konsensus_core::OwnerApprovalKey::from_mnemonic(MNEMONIC, "", &[9; 32]).unwrap();
-        let reopened = PairingService::open(f.dir.path(), f.svc.bound_fingerprint(), !home)
+        let reopened = PairingService::open_sealed(f.dir.path(), f.svc.bound_fingerprint(), !home, Some(root.state_seal_key()))
             .unwrap()
             .with_local_owner_device()
             .with_owner_approval_key(root.verifying_key());

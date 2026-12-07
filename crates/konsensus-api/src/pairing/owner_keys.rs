@@ -19,15 +19,29 @@
 //! reviewing the listed keys. A cooldown from a later key change has no such
 //! shortcut.
 //!
+//! The pause counts the node's own running time, never the wall clock: what
+//! is left is written down and counted down by the monotonic clock while the
+//! node runs, so setting the clock forward or back changes nothing, and time
+//! the node is stopped does not count. The record carries a seal keyed from
+//! the owner key ([`super::state_seal`]): a record edited on disk (a pause
+//! taken out, the key set rewritten, a key relabelled as the setup key) fails
+//! it, and the start that finds it so begins a full change pause. Whoever
+//! holds the disk and the password can recompute any seal, as they can open
+//! the wallet itself; the seal stops edits by anyone without the password.
+//!
 //! The history is shared with the owner-present self grant, which applies the
 //! same cooldown.
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 /// No device approval on an owner-device-root start within this long of any
-/// owner device key change.
+/// owner device key change, counted in node running time.
 pub const COOLDOWN_SECS: i64 = 3 * 86_400;
+
+/// How often a running pause writes down what is left of it, at most.
+pub(super) const CHECKPOINT_SECS: u64 = 600;
 
 /// Stable reason code for a refusal during the cooldown.
 pub const KEY_COOLDOWN: &str = "approval_key_cooldown";
@@ -36,18 +50,95 @@ pub const KEY_COOLDOWN: &str = "approval_key_cooldown";
 /// own computer or over the box tunnel. Either is the starting point.
 const SETUP_ENROLLMENTS: [&str; 2] = ["local_first_run", "remote_first_run"];
 
-/// The set of owner device keys the node last saw, and when it last changed.
-/// `None` in the pairing file means "written before this was tracked".
+/// Domain of the history seal.
+const SEAL_DOMAIN: &str = "owner-key-history";
+
+/// The set of owner device keys the node last saw, and the pause their last
+/// change started. `None` in the pairing file means "written before this was
+/// tracked".
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OwnerKeyHistory {
     /// Key ids of the enrolled owner device keys.
     pub keys: BTreeSet<String>,
     /// Unix seconds of the last change, if any since the identity was made.
+    /// Shown to the owner; the pause never reads it.
     pub changed_at: Option<i64>,
+    /// Node running time, in seconds, the pause still has to run. `None`
+    /// when no pause is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_left_secs: Option<i64>,
     /// The cooldown running comes from an upgrade (the store had keys but no
     /// history), not from a key change; only that one can be confirmed away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub upgraded: bool,
+    /// Seal over the fields above (see [`super::state_seal`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal: Option<String>,
+    /// Monotonic instant `pause_left_secs` was last counted from. Never
+    /// written: a start counts from when it read the record.
+    #[serde(skip)]
+    pub(super) counted_from: Option<Instant>,
+}
+
+impl OwnerKeyHistory {
+    /// A full pause for `keys`, starting now.
+    fn paused(keys: BTreeSet<String>, now: i64, upgraded: bool) -> Self {
+        Self {
+            keys,
+            changed_at: Some(now),
+            pause_left_secs: Some(COOLDOWN_SECS),
+            upgraded,
+            seal: None,
+            counted_from: Some(Instant::now()),
+        }
+    }
+
+    /// Running time this run has counted against the pause.
+    fn counted_secs(&self) -> i64 {
+        self.counted_from
+            .map_or(0, |t| i64::try_from(t.elapsed().as_secs()).unwrap_or(i64::MAX))
+    }
+
+    /// What the pause still has to run, if it is running.
+    pub(super) fn pause_left(&self) -> Option<i64> {
+        let left = self.pause_left_secs?.saturating_sub(self.counted_secs());
+        (left > 0).then_some(left)
+    }
+
+    /// Write what this run counted into `pause_left_secs`, and count on from
+    /// now.
+    pub(super) fn fold_counted(&mut self) {
+        self.pause_left_secs = self.pause_left();
+        self.counted_from = Some(Instant::now());
+    }
+
+    /// Whether a checkpoint is due: a running pause that has counted at least
+    /// [`CHECKPOINT_SECS`] since it was last written, or one that has ended.
+    pub(super) fn checkpoint_due(&self) -> bool {
+        self.pause_left_secs.is_some()
+            && (self.pause_left().is_none()
+                || self
+                    .counted_from
+                    .is_none_or(|t| t.elapsed().as_secs() >= CHECKPOINT_SECS))
+    }
+
+    fn sealed_fields(&self) -> Self {
+        Self {
+            seal: None,
+            counted_from: None,
+            ..self.clone()
+        }
+    }
+
+    /// Seal the record with `key`.
+    pub(super) fn seal_with(&mut self, key: &[u8; 32]) {
+        self.seal = Some(super::state_seal::seal(key, SEAL_DOMAIN, &self.sealed_fields()));
+    }
+
+    /// Whether the record carries the seal `key` makes for it.
+    pub(super) fn seal_holds(&self, key: &[u8; 32]) -> bool {
+        super::state_seal::holds(key, SEAL_DOMAIN, &self.sealed_fields(), self.seal.as_deref())
+    }
 }
 
 fn current_keys(file: &super::PairingFile) -> BTreeSet<String> {
@@ -63,35 +154,62 @@ fn is_setup_enrollment(before: &BTreeSet<String>, file: &super::PairingFile) -> 
 }
 
 /// Record a change in the owner key set at `now`. Returns whether the history
-/// changed (and so needs writing).
-pub(super) fn note_owner_keys(file: &mut super::PairingFile, now: i64) -> bool {
+/// changed (and so needs writing). `setup_allowed` is true only for a write
+/// the node makes itself: a store read from disk whose keys differ from its
+/// history was changed outside the node, and that is always a change.
+pub(super) fn note_owner_keys(
+    file: &mut super::PairingFile,
+    now: i64,
+    setup_allowed: bool,
+) -> bool {
     let current = current_keys(file);
     match &file.owner_keys {
         None => {
-            let changed_at = (!current.is_empty()).then_some(now);
-            file.owner_keys = Some(OwnerKeyHistory {
-                upgraded: changed_at.is_some(),
-                keys: current,
-                changed_at,
+            file.owner_keys = Some(if current.is_empty() {
+                OwnerKeyHistory::default()
+            } else {
+                OwnerKeyHistory::paused(current, now, true)
             });
             true
         }
         Some(history) if history.keys != current => {
-            let changed_at = if is_setup_enrollment(&history.keys, file) {
-                history.changed_at
-            } else {
-                Some(now)
-            };
             // Any change to the set makes the running pause a change pause.
-            file.owner_keys = Some(OwnerKeyHistory {
-                keys: current,
-                changed_at,
-                upgraded: false,
-            });
+            let next = if setup_allowed && is_setup_enrollment(&history.keys, file) {
+                OwnerKeyHistory {
+                    keys: current,
+                    upgraded: false,
+                    seal: None,
+                    ..history.clone()
+                }
+            } else {
+                OwnerKeyHistory::paused(current, now, false)
+            };
+            file.owner_keys = Some(next);
             true
         }
         Some(_) => false,
     }
+}
+
+/// Check the history read from disk against `key`. A record without the
+/// seal, or with one that does not hold, is not one this node wrote as it is:
+/// device approvals pause in full from `now`, as for a key change (unless no
+/// owner key is enrolled, when there is nothing to pause). Returns whether
+/// the record was replaced.
+pub(super) fn verify_history(file: &mut super::PairingFile, key: &[u8; 32], now: i64) -> bool {
+    let Some(history) = &file.owner_keys else {
+        return false;
+    };
+    if history.seal_holds(key) {
+        return false;
+    }
+    let current = current_keys(file);
+    file.owner_keys = Some(if current.is_empty() {
+        OwnerKeyHistory::default()
+    } else {
+        OwnerKeyHistory::paused(current, now, false)
+    });
+    true
 }
 
 /// Digest of the current owner key set: the console confirms exactly the
@@ -117,6 +235,7 @@ pub(super) fn confirm_upgrade(
     match &mut file.owner_keys {
         Some(history) if history.upgraded && history.keys == current => {
             history.changed_at = None;
+            history.pause_left_secs = None;
             history.upgraded = false;
             Ok(())
         }
@@ -128,23 +247,24 @@ pub(super) fn confirm_upgrade(
     }
 }
 
-/// When the cooldown ends, if it is running at `now`. Reads the file as it is:
-/// a key set that differs from the recorded one (not yet written) counts as a
-/// change at `now`, and an untracked history as one too.
+/// When the cooldown ends, if it is running, stated against the wall clock
+/// `now` for display only: what is left of the pause alone decides whether
+/// it runs. Reads the file as it is: a key set that differs from the recorded
+/// one (not yet written) counts as a change now, and an untracked history as
+/// one too.
 pub(super) fn cooldown_until(file: &super::PairingFile, now: i64) -> Option<i64> {
-    let changed_at = match &file.owner_keys {
-        None => Some(now),
+    let left = match &file.owner_keys {
+        None => Some(COOLDOWN_SECS),
         Some(history) if history.keys != current_keys(file) => {
             if is_setup_enrollment(&history.keys, file) {
-                history.changed_at
+                history.pause_left()
             } else {
-                Some(now)
+                Some(COOLDOWN_SECS)
             }
         }
-        Some(history) => history.changed_at,
+        Some(history) => history.pause_left(),
     }?;
-    let until = changed_at.saturating_add(COOLDOWN_SECS);
-    (now < until).then_some(until)
+    Some(now.saturating_add(left))
 }
 
 /// One owner device key as the console lists it for confirmation.
@@ -222,5 +342,20 @@ impl super::PairingService {
             serde_json::json!({"keys": keys, "owner_device_count": keys.len()}),
         );
         Ok(outcome)
+    }
+
+    /// Write down what is left of a running owner-key pause, at most every
+    /// [`CHECKPOINT_SECS`] of running time, so a restart loses little of
+    /// what this run counted. Only a start that can seal the record writes
+    /// it; elsewhere the pause counts in memory alone.
+    pub fn checkpoint_owner_key_pause(&self) -> Result<(), super::PairingError> {
+        if self.state_seal.is_none() {
+            return Ok(());
+        }
+        let mut inner = self.lock_without_cleanup();
+        if inner.file.owner_keys.as_ref().is_some_and(OwnerKeyHistory::checkpoint_due) {
+            self.persist(&mut inner.file)?;
+        }
+        Ok(())
     }
 }

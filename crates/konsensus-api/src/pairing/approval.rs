@@ -703,7 +703,7 @@ impl PairingService {
                 && g.epoch == epoch
                 && g.identity_fingerprint == inner.identity_fingerprint
                 && g.is_live(now)
-                && self.permits_spend_grant(g)
+                && self.permits_spend_grant(inner, g)
         })
     }
     /// Creates a proposal only: never writes a grant or first-contact authority.
@@ -1437,7 +1437,7 @@ mod tests {
                 .unwrap()
                 .as_ref(),
         );
-        assert!(!f.svc.permits_spend_grant(&grant));
+        assert!(!f.svc.permits_spend_grant(&f.svc.lock(), &grant));
     }
     #[test]
     fn signed_spend_receipt_rejects_larger_budget_and_lifetime() {
@@ -1445,12 +1445,12 @@ mod tests {
         let op = f.request();
         f.approve(&op).unwrap();
         let mut grant = f.svc.lock().file.grants.last().unwrap().clone();
-        assert!(f.svc.permits_spend_grant(&grant));
+        assert!(f.svc.permits_spend_grant(&f.svc.lock(), &grant));
         grant.budget.as_mut().unwrap().budget_msat += 1;
-        assert!(!f.svc.permits_spend_grant(&grant));
+        assert!(!f.svc.permits_spend_grant(&f.svc.lock(), &grant));
         grant.budget.as_mut().unwrap().budget_msat -= 1;
         grant.expires_at += 1;
-        assert!(!f.svc.permits_spend_grant(&grant));
+        assert!(!f.svc.permits_spend_grant(&f.svc.lock(), &grant));
     }
     impl Fixture {
         fn paused(&self) {
@@ -1532,9 +1532,10 @@ mod tests {
         expected.reset_breakers();
         expected.device_breaker_resets = after.device_breaker_resets.clone();
         assert_eq!(after, expected);
-        assert!(f
-            .svc
-            .permits_spend_grant(f.svc.lock().file.grants.last().unwrap()));
+        {
+            let inner = f.svc.lock();
+            assert!(f.svc.permits_spend_grant(&inner, inner.file.grants.last().unwrap()));
+        }
         assert!(f.approve(&op).is_err());
     }
 
