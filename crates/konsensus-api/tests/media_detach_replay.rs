@@ -934,6 +934,58 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ReplayLog {
         self.clone()
     }
 }
+impl ReplayLog {
+    fn count(&self, needle: &str) -> usize {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .matches(needle)
+            .count()
+    }
+}
+
+/// Never records anything; it only answers "sometimes" for every callsite.
+struct InterestFallback;
+impl tracing::Subscriber for InterestFallback {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        false
+    }
+    fn max_level_hint(&self) -> Option<tracing::metadata::LevelFilter> {
+        None
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Captures this thread's log output until the guard drops. The test runtime
+/// is current-thread, so every replay warning is emitted on this thread.
+///
+/// With only one live dispatcher, tracing computes a callsite's interest from
+/// whichever thread hits it first. A parallel test hitting the replay warning
+/// without a subscriber would then cache `Interest::never` for every thread
+/// and the capture would see nothing. A second, permanent registrar keeps the
+/// interest at "sometimes", so each event asks the current thread's
+/// subscriber.
+fn capture_replay_logs() -> (ReplayLog, tracing::subscriber::DefaultGuard) {
+    static FALLBACK: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    FALLBACK.get_or_init(|| tracing::Dispatch::new(InterestFallback));
+    let logs = ReplayLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .finish();
+    (logs, tracing::subscriber::set_default(subscriber))
+}
 
 #[tokio::test]
 async fn startup_replay_continues_after_individual_state_errors() {
@@ -948,22 +1000,9 @@ async fn startup_replay_continues_after_individual_state_errors() {
         .unwrap();
     sqlx::query("CREATE TRIGGER replay_write_failure BEFORE UPDATE ON call_state WHEN OLD.call_id = 'bad-write' BEGIN SELECT RAISE(ABORT, 'write unavailable'); END")
         .execute(db.pool()).await.unwrap();
-    use tracing::instrument::WithSubscriber;
-    let logs = ReplayLog::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(logs.clone())
-        .with_ansi(false)
-        .finish();
-    calls::replay_media_detaches(&db, *NOW, true)
-        .with_subscriber(subscriber)
-        .await
-        .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&logs.0.lock().unwrap())
-            .matches("call media detach replay failed")
-            .count(),
-        2
-    );
+    let (logs, _capture) = capture_replay_logs();
+    calls::replay_media_detaches(&db, *NOW, true).await.unwrap();
+    assert_eq!(logs.count("call media detach replay failed"), 2);
     assert_eq!(
         db.call_get(&peer(), CALL).await.unwrap().unwrap().phase,
         Phase::Ended
@@ -999,22 +1038,9 @@ async fn startup_replay_skips_a_full_page_of_undecodable_heads() {
         .unwrap();
     db.call_put(&peer(), CALL, &paid()).await.unwrap();
     db.call_media_publish(&peer(), CALL).await.unwrap();
-    use tracing::instrument::WithSubscriber;
-    let logs = ReplayLog::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(logs.clone())
-        .with_ansi(false)
-        .finish();
-    calls::replay_media_detaches(&db, *NOW, true)
-        .with_subscriber(subscriber)
-        .await
-        .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&logs.0.lock().unwrap())
-            .matches("call media pending row unavailable")
-            .count(),
-        256
-    );
+    let (logs, _capture) = capture_replay_logs();
+    calls::replay_media_detaches(&db, *NOW, true).await.unwrap();
+    assert_eq!(logs.count("call media pending row unavailable"), 256);
     assert_eq!(
         db.call_get(&peer(), CALL).await.unwrap().unwrap().phase,
         Phase::Ended

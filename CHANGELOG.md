@@ -39,6 +39,15 @@ also live on the corresponding GitHub pre-release pages.
 - `konsensus init` writes `[pairing] unattended_device_approvals = true` into a
   fresh config (not for the cloud tier). Existing configs without the line keep
   it off.
+- Add `POST /api/v1/calls/renew` (capability `call_hold_renew_v1`): a paired
+  app renews its live outgoing call's hold by more minutes, at the hold's
+  pinned per-minute price, once at most two of its minutes are unpaid. The
+  renewal is a new reservation under every grant check (live grant, budget,
+  recipient budget, breakers including the 10-minute velocity limit,
+  per-payment limit, allowance and liquidity) and the caller's consent
+  (`max_hold_msat`); a call covers at most 240 minutes in all. A refused
+  renewal changes nothing, and the call ends at its paid boundary with
+  `duration_cap` as before. No migration and no wire change.
 - Fresh Full `init` and `restore` start on the owner's own chain tip: `[chain]
   backend = "bitcoind"` on loopback with the Core RPC port and cookie path of
   the chosen `--network` (signet `38332` and `signet/.cookie`, regtest

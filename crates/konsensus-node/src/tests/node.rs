@@ -355,12 +355,15 @@ async fn from_config_invalid_peer_node_id_fails() {
 
 #[tokio::test]
 async fn from_config_deterministic_identity() {
-    let dir = tempfile::tempdir().unwrap();
-    let config1 = test_config(dir.path());
-    let config2 = test_config(dir.path());
+    // Identity comes from the seed alone. Separate data directories keep the
+    // second start independent of when the first node's state lease is released.
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let config1 = test_config(dir1.path());
+    let config2 = test_config(dir2.path());
     let node1 = KonsensusNode::from_config(config1, None).await.unwrap();
     let first_id = node1.node_id().to_hex();
-    drop(node1); // A retained directory may have only one live state owner.
+    drop(node1);
     let node2 = KonsensusNode::from_config(config2, None).await.unwrap();
     assert_eq!(
         first_id,
@@ -371,14 +374,17 @@ async fn from_config_deterministic_identity() {
 
 #[tokio::test]
 async fn from_config_different_passphrase_different_identity() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config1 = test_config(dir.path());
-    let mut config2 = test_config(dir.path());
+    // Same seed, different passphrase. Separate data directories keep the second
+    // start independent of when the first node's state lease is released.
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut config1 = test_config(dir1.path());
+    let mut config2 = test_config(dir2.path());
     config1.identity.passphrase = "alpha".to_string();
     config2.identity.passphrase = "beta".to_string();
     let node1 = KonsensusNode::from_config(config1, None).await.unwrap();
     let first_id = node1.node_id().to_hex();
-    drop(node1); // A retained directory may have only one live state owner.
+    drop(node1);
     let node2 = KonsensusNode::from_config(config2, None).await.unwrap();
     assert_ne!(
         first_id,
@@ -733,12 +739,18 @@ async fn disk_guard_refuses_new_work_but_preserves_reads_closes_and_shutdown() {
 async fn newer_generation_refused_before_database_creation() {
     let dir = tempfile::tempdir().unwrap();
     let config = test_config(dir.path());
-    crate::safety::ensure_generation(dir.path(), u64::MAX).unwrap();
+    // Write the marker directly: taking and dropping the lease here would make the
+    // start below depend on when the lock release becomes visible.
+    std::fs::write(
+        dir.path().join("STATE_GENERATION"),
+        format!("bitsov-state-v1:{}\n", u64::MAX),
+    )
+    .unwrap();
     let err = KonsensusNode::from_config(config, None)
         .await
         .err()
         .expect("must refuse");
-    assert!(err.to_string().contains("state_generation_newer"));
+    assert!(err.to_string().contains("state_generation_newer"), "{err:#}");
     assert!(!dir.path().join("konsensus.db").exists());
 }
 

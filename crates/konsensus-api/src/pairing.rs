@@ -66,6 +66,7 @@ mod owner_root_tests;
 pub mod approval;
 pub mod console;
 mod call_spend;
+pub(crate) use call_spend::CallRenewRefusal;
 pub mod device;
 pub mod owner_keys;
 pub mod state_seal;
