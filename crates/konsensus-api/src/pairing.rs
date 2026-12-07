@@ -4662,6 +4662,15 @@ impl PairingService {
         if fault == Some(PersistFault::BeforeWrite) {
             return Err(PairingError::Io("injected write failure (test)".into()));
         }
+        #[cfg(test)]
+        if fault == Some(PersistFault::ExpireBeforeWrite) {
+            let now = clock();
+            for grant in candidate.grants.iter_mut() {
+                let length = grant.expires_at - grant.granted_at;
+                grant.expires_at = now - 1;
+                grant.granted_at = grant.expires_at - length;
+            }
+        }
         loop {
             let now = clock();
             candidate.retain_live_grants(now, self.call_continuity);
@@ -4707,6 +4716,9 @@ pub(crate) enum PersistFault {
     BeforeWrite,
     /// After the new store is in place: it is on disk, the caller sees an error.
     AfterRename,
+    /// Every grant's window closes just before the write, as when the clock
+    /// passes the expiry while the store is being written.
+    ExpireBeforeWrite,
 }
 
 #[cfg(test)]

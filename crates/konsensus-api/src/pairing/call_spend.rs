@@ -343,10 +343,12 @@ impl PairingService {
             inner.file = before;
             return Err(CallRenewRefusal::Budget(BudgetRefusal::Ledger(error.to_string())));
         }
-        // Persistence may have pruned this grant at the expiry boundary.
-        let now = chrono::Utc::now().timestamp();
+        // The renewal is durable. Report the hold as written: with continuity
+        // on, a grant whose window closed during the write is kept, still
+        // funding this call, and the renewed minutes stand. Only a grant the
+        // write pruned (continuity off) leaves nothing to report.
         let status = inner.file.grants.iter()
-            .filter(|g| g.op_id == op_id && g.is_live(now))
+            .filter(|g| g.op_id == op_id)
             .filter_map(|g| g.budget.as_ref())
             .find_map(|b| b.call_reservations.get(&id))
             .map(|call| call.status())
