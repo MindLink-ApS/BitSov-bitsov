@@ -847,7 +847,7 @@ async fn hangup_during_dispatch_journal_save_does_not_charge_a_block() {
     let gate = Arc::new(common::PeerWriteGate::default());
     *store.call_block_dispatch_gate.lock().unwrap() = Some(gate.clone());
     let mutable = Arc::get_mut(&mut state).unwrap();
-    mutable.transport = transport;
+    mutable.transport = transport.clone();
     mutable.storage = store.clone();
     let target = konsensus_crypto::SessionManager::new(Arc::new(identity));
     state.session_manager.initiate_session(&peer, &target.prekey_bundle().await).await.unwrap();
@@ -858,8 +858,7 @@ async fn hangup_during_dispatch_journal_save_does_not_charge_a_block() {
         .header("authorization", common::auth_header(&state)).header("content-type", "application/json")
         .body(Body::from(serde_json::json!({"operation_id":uuid::Uuid::new_v4().to_string(),"recipient":peer.to_hex(),"kind":404,"plaintext":format!(r#"{{"call_id":"{ID}","seq":0}}"#),"wait_ack_ms":0}).to_string())).unwrap();
     let response = tokio::spawn(common::test_router(state.clone()).oneshot(request));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    state.peer_prices.update_kind_price(peer, 404, 23_000, 850_000).await;
+    answer_block_price_query(&state, &transport, peer).await;
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await.unwrap();
     let hangup = format!(r#"{{"v":1,"call_id":"{ID}","reason":"hangup"}}"#);
     calls::admit_incoming(store.as_ref(), state.identity.node_id(), &peer, 403, Some(&hangup)).await.unwrap();
