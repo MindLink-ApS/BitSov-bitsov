@@ -843,6 +843,11 @@ pub enum ApprovalCommand {
         /// Exact per-contact budget; must fit the grant and any existing cap.
         #[arg(long)]
         contact_budget_msat: Option<u64>,
+        /// Keep this approval usable for longer than five minutes, e.g. `6h`,
+        /// so a client that sends unattended can use it later. 1m to 24h, and
+        /// never past the budget grant. Still one recipient, one use.
+        #[arg(long, value_parser = crate::ticket_cmd::parse_ttl)]
+        valid_for: Option<std::time::Duration>,
         /// Config location selects the adjacent owner control socket.
         #[arg(short, long, default_value = "konsensus.toml", value_parser = ApprovalValueParser(clap::builder::PathBufValueParser::new().try_map(approval_config)))]
         config: PathBuf,

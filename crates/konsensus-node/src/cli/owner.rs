@@ -2263,11 +2263,14 @@ pub async fn cmd_approve(command: crate::cli::ApprovalCommand) -> Result<()> {
             to,
             max_msat,
             contact_budget_msat,
+            valid_for,
             config,
         } => {
+            let valid_for_secs = valid_for.map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
             let summary = format!(
-                "Approve first contact: client {client:?}, grant {op:?}, recipient {to:?}, maximum {max_msat} msat, contact budget {}.",
-                contact_budget_msat.map(|n| format!("{n} msat")).unwrap_or_else(|| "unchanged".into())
+                "Approve first contact: client {client:?}, grant {op:?}, recipient {to:?}, maximum {max_msat} msat, contact budget {}, usable for {}.",
+                contact_budget_msat.map(|n| format!("{n} msat")).unwrap_or_else(|| "unchanged".into()),
+                valid_for_secs.map(|s| format!("{s} s (never past the budget grant)")).unwrap_or_else(|| "5 minutes".into())
             );
             (
                 config,
@@ -2277,6 +2280,7 @@ pub async fn cmd_approve(command: crate::cli::ApprovalCommand) -> Result<()> {
                     recipient: to,
                     max_total_msat: max_msat,
                     contact_budget_msat,
+                    valid_for_secs,
                 },
                 summary,
             )
