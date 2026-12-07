@@ -292,6 +292,9 @@ pub(crate) async fn list_device_keys(
         // owner key change, if they are paused for that.
         "owner_device_root": svc.owner_device_root(),
         "owner_key_cooldown_until": svc.owner_key_cooldown_until(),
+        // When the only owner device may approve, and keep using, a weekly
+        // budget for itself again after an owner key change, on any start.
+        "self_approval_cooldown_until": svc.self_approval_cooldown_until(),
         "device_keys": keys,
     })))
 }

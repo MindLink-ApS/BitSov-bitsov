@@ -621,16 +621,47 @@ impl PairingService {
     /// The key id of the box's only owner device, if it has exactly one
     /// whose owner approval verifies at its pairing's current epoch.
     pub(super) fn single_owner_key(&self, inner: &Inner) -> Option<String> {
-        let keys: std::collections::BTreeSet<&str> = inner
-            .file
+        self.single_owner_key_in(&inner.file, &inner.identity_fingerprint)
+    }
+    /// [`Self::single_owner_key`] against `file` and the node `identity`.
+    fn single_owner_key_in(&self, file: &super::PairingFile, identity: &str) -> Option<String> {
+        let keys: std::collections::BTreeSet<&str> = file
             .device_keys
             .iter()
-            .filter(|k| self.intent_key(inner, &k.client_id, k.epoch, &k.key_id).is_ok())
+            .filter(|k| self.intent_key_in(file, identity, &k.client_id, k.epoch, &k.key_id).is_ok())
             .map(|k| k.key_id.as_str())
             .collect();
         match keys.into_iter().collect::<Vec<_>>().as_slice() {
             [only] => Some((*only).to_string()),
             _ => None,
+        }
+    }
+    /// End every open window of a weekly budget its own device approved once
+    /// that device is no longer the box's only owner device, or while an
+    /// owner key change cools down: the budget stops opening windows then
+    /// (see [`ApprovalReceipt::verifies_weekly`]), and the window it already
+    /// opened stops paying with the same store write.
+    pub(super) fn end_unbacked_self_approved_windows(&self, file: &mut super::PairingFile, now: i64) {
+        // A start that cannot check owner devices leaves them as they are.
+        if self.owner_approval_key.is_none() || self.device_authority_off.is_some() {
+            return;
+        }
+        let cooling = super::owner_keys::cooldown_until(file, now).is_some();
+        let ended: Vec<String> = file
+            .grants
+            .iter()
+            .filter(|g| g.granted_by == super::allowance::ALLOWANCE_GRANTED_BY && g.budget.is_some())
+            .filter_map(|g| {
+                let receipt = g.owner_approval.as_ref()?;
+                let unbacked = receipt.operation.self_approval
+                    && (cooling
+                        || self.single_owner_key_in(file, &receipt.operation.node).as_deref()
+                            != Some(receipt.approver.key_id.as_str()));
+                unbacked.then(|| g.op_id.clone())
+            })
+            .collect();
+        for grant in file.grants.iter_mut().filter(|g| ended.contains(&g.op_id)) {
+            grant.budget = None;
         }
     }
     /// Whether `client` at `epoch` holds the box's only owner device key.
@@ -672,7 +703,7 @@ impl PairingService {
                 && g.epoch == epoch
                 && g.identity_fingerprint == inner.identity_fingerprint
                 && g.is_live(now)
-                && self.permits_spend_grant(g)
+                && self.permits_spend_grant(inner, g)
         })
     }
     /// Creates a proposal only: never writes a grant or first-contact authority.
@@ -1406,7 +1437,7 @@ mod tests {
                 .unwrap()
                 .as_ref(),
         );
-        assert!(!f.svc.permits_spend_grant(&grant));
+        assert!(!f.svc.permits_spend_grant(&f.svc.lock(), &grant));
     }
     #[test]
     fn signed_spend_receipt_rejects_larger_budget_and_lifetime() {
@@ -1414,12 +1445,12 @@ mod tests {
         let op = f.request();
         f.approve(&op).unwrap();
         let mut grant = f.svc.lock().file.grants.last().unwrap().clone();
-        assert!(f.svc.permits_spend_grant(&grant));
+        assert!(f.svc.permits_spend_grant(&f.svc.lock(), &grant));
         grant.budget.as_mut().unwrap().budget_msat += 1;
-        assert!(!f.svc.permits_spend_grant(&grant));
+        assert!(!f.svc.permits_spend_grant(&f.svc.lock(), &grant));
         grant.budget.as_mut().unwrap().budget_msat -= 1;
         grant.expires_at += 1;
-        assert!(!f.svc.permits_spend_grant(&grant));
+        assert!(!f.svc.permits_spend_grant(&f.svc.lock(), &grant));
     }
     impl Fixture {
         fn paused(&self) {
@@ -1501,9 +1532,10 @@ mod tests {
         expected.reset_breakers();
         expected.device_breaker_resets = after.device_breaker_resets.clone();
         assert_eq!(after, expected);
-        assert!(f
-            .svc
-            .permits_spend_grant(f.svc.lock().file.grants.last().unwrap()));
+        {
+            let inner = f.svc.lock();
+            assert!(f.svc.permits_spend_grant(&inner, inner.file.grants.last().unwrap()));
+        }
         assert!(f.approve(&op).is_err());
     }
 

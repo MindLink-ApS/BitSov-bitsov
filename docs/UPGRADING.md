@@ -33,7 +33,12 @@ On a box started with `[pairing] unattended_device_approvals = true`, the first
 start after the upgrade begins a 3-day pause of device approvals: the store did
 not record when its owner devices last changed. Use the console during that
 time, or end that pause after checking the list with
-`konsensus device confirm-owners`. See [password input](operations/password-input.md#unattended-box-device-approvals-from-a-stored-password).
+`konsensus device confirm-owners`. The pause counts the node's running time,
+not the clock. The owner device record and device-approved weekly budgets are
+sealed with a key derived from the owner key; a start without device approvals
+cannot seal them, so if such a start changes them, the next start with device
+approvals pauses in full or removes the weekly budget (the owner approves a new
+one). See [password input](operations/password-input.md#unattended-box-device-approvals-from-a-stored-password).
 
 ## rc25 → rc26
 

@@ -34,7 +34,7 @@ struct Fixture {
 /// Open the store in `dir` the way a start does: owner console on, the owner
 /// verifier loaded, and, with `device_root`, the owner devices as the root.
 fn open(dir: &std::path::Path, device_root: bool) -> PairingService {
-    let svc = PairingService::open(dir, NODE.into(), true)
+    let svc = PairingService::open_sealed(dir, NODE.into(), true, Some(root().state_seal_key()))
         .unwrap()
         .with_owner_approval_key(root().verifying_key());
     if device_root {
@@ -144,11 +144,15 @@ impl Fixture {
         )
     }
 
-    fn set_history(&self, keys: &[&str], changed_at: Option<i64>) {
+    /// Set the history in memory, with `pause_left` seconds of the pause
+    /// still to run (none: no pause running), counted from now.
+    fn set_history(&self, keys: &[&str], pause_left: Option<i64>) {
         self.svc.lock().file.owner_keys = Some(OwnerKeyHistory {
             keys: keys.iter().map(|k| k.to_string()).collect(),
-            changed_at,
-            upgraded: false,
+            changed_at: pause_left.map(|_| now()),
+            pause_left_secs: pause_left,
+            counted_from: Some(std::time::Instant::now()),
+            ..Default::default()
         });
     }
 
@@ -266,10 +270,10 @@ fn the_setup_key_approves_at_once() {
 fn approvals_resume_exactly_when_the_cooldown_ends() {
     let f = Fixture::new(true, "console");
     let key = f.key_id.clone();
-    f.set_history(&[&key], Some(now() - COOLDOWN_SECS + 60));
+    f.set_history(&[&key], Some(60));
     let op = f.ask(Fixture::spend()).unwrap();
     assert!(cooldown(f.approve(&op)).is_some());
-    f.set_history(&[&key], Some(now() - COOLDOWN_SECS - 1));
+    f.set_history(&[&key], None);
     let op = f.ask(Fixture::spend()).unwrap();
     f.approve(&op).unwrap();
     assert!(f.granted());
@@ -291,14 +295,120 @@ fn removing_an_owner_key_starts_the_cooldown() {
     assert!(history.changed_at.is_some_and(|at| (at - now()).abs() <= 5));
 }
 
-/// A clock set back cannot end a cooldown early.
+/// The pause counts the node's running time: a clock moved forward past
+/// its end, or back before it began, neither ends nor shortens it.
 #[test]
-fn a_change_dated_in_the_future_keeps_the_cooldown() {
+fn a_clock_moved_forward_or_back_does_not_end_the_cooldown() {
     let f = Fixture::new(true, "console");
-    let key = f.key_id.clone();
-    f.set_history(&[&key], Some(now() + 3_600));
+    f.persist();
+    let inner = f.svc.lock();
+    let left = |at: i64| owner_keys::cooldown_until(&inner.file, at).map(|until| until - at);
+    let here = left(now()).expect("a change pause is running");
+    assert!(here > COOLDOWN_SECS - 60, "{here}");
+    for moved in [COOLDOWN_SECS + 86_400, 30 * 86_400, -COOLDOWN_SECS, -30 * 86_400] {
+        let there = left(now() + moved).expect("still running after the clock moved");
+        assert!((there - here).abs() <= 5, "moved {moved}: {there} vs {here}");
+    }
+}
+
+/// What is left of the pause is counted down by running time, and a restart
+/// picks up from what was written, not from a fresh pause.
+#[test]
+fn the_cooldown_counts_running_time_across_a_restart() {
+    let f = Fixture::new(true, "console");
+    f.persist();
+    {
+        let mut inner = f.svc.lock();
+        let history = inner.file.owner_keys.as_mut().unwrap();
+        history.pause_left_secs = Some(100);
+        history.counted_from = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(40));
+    }
+    f.persist();
+    let written = f.svc.lock().file.owner_keys.clone().unwrap();
+    assert!(written.pause_left_secs.is_some_and(|left| (55..=60).contains(&left)), "{written:?}");
+    let Fixture { dir, svc, owner, requester, key, key_id } = f;
+    drop(svc);
+    let f = Fixture { svc: open(dir.path(), true), dir, owner, requester, key, key_id };
+    let until = f.svc.owner_key_cooldown_until().expect("still running");
+    assert!((until - now() - 60).abs() <= 5, "{until}");
+    // Once the rest has run, approvals resume.
+    f.svc.lock().file.owner_keys.as_mut().unwrap().counted_from =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(61));
     let op = f.ask(Fixture::spend()).unwrap();
-    assert!(cooldown(f.approve(&op)).is_some_and(|until| until > now() + COOLDOWN_SECS));
+    f.approve(&op).unwrap();
+    assert!(f.granted());
+}
+
+/// An edit to the store on disk.
+type StoreEdit = fn(&mut serde_json::Value);
+
+/// Reopen `f`'s store after `edit` changed it on disk, as someone holding the
+/// disk could while the node is stopped.
+fn edited(f: Fixture, device_root: bool, edit: impl FnOnce(&mut serde_json::Value)) -> Fixture {
+    f.persist();
+    let path = f.svc.file_path.clone();
+    let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    edit(&mut raw);
+    std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let Fixture { dir, svc, owner, requester, key, key_id } = f;
+    drop(svc);
+    Fixture { svc: open(dir.path(), device_root), dir, owner, requester, key, key_id }
+}
+
+/// Taking the pause out of the store on disk does not end it: the record no
+/// longer carries the node's seal, and the start pauses in full again.
+#[test]
+fn a_pause_edited_out_of_the_store_runs_in_full_again() {
+    let edits: [(&str, StoreEdit); 3] = [
+        ("cleared", |raw| {
+            let h = &mut raw["owner_keys"];
+            h["changed_at"] = serde_json::Value::Null;
+            h.as_object_mut().unwrap().remove("pause_left_secs");
+        }),
+        ("almost over", |raw| raw["owner_keys"]["pause_left_secs"] = 1.into()),
+        ("seal dropped", |raw| {
+            raw["owner_keys"].as_object_mut().unwrap().remove("seal");
+            raw["owner_keys"].as_object_mut().unwrap().remove("pause_left_secs");
+        }),
+    ];
+    for (name, edit) in edits {
+        let f = edited(Fixture::new(true, "console"), true, edit);
+        let op = f.ask(Fixture::spend()).unwrap();
+        let until = cooldown(f.approve(&op)).unwrap_or_else(|| panic!("{name}: approved"));
+        assert!((until - now() - COOLDOWN_SECS).abs() <= 5, "{name}: {until}");
+        assert!(!f.granted(), "{name}");
+        // Not an upgrade pause: the console cannot confirm it away.
+        let review = f.svc.console_confirm_owner_devices(None).unwrap();
+        assert!(!review.upgrade_pause, "{name}");
+    }
+}
+
+/// Relabelling a console-enrolled key as the setup key, with the history
+/// rewritten to "no key before", does not make it the starting point.
+#[test]
+fn a_key_relabelled_as_the_setup_key_on_disk_still_waits() {
+    let f = edited(Fixture::new(true, "console"), true, |raw| {
+        raw["device_keys"][0]["enrolled_by"] = "local_first_run".into();
+        raw["owner_keys"] = serde_json::json!({"keys": [], "changed_at": null});
+    });
+    let op = f.ask(Fixture::spend()).unwrap();
+    assert!(cooldown(f.approve(&op)).is_some());
+    assert!(!f.granted());
+}
+
+/// The seal alone is not enough to read the record: a start without the
+/// seal key cannot check it, so on an owner-device-root start it pauses.
+#[test]
+fn a_device_root_start_without_the_seal_key_pauses() {
+    let f = Fixture::new(true, "local_first_run");
+    f.persist();
+    let Fixture { dir, svc, .. } = f;
+    drop(svc);
+    let svc = PairingService::open(dir.path(), NODE.into(), true)
+        .unwrap()
+        .with_owner_approval_key(root().verifying_key())
+        .with_owner_device_root();
+    assert!(svc.owner_key_cooldown_until().is_some());
 }
 
 /// A store written before the history existed holds keys whose history is
@@ -331,6 +441,8 @@ fn an_upgraded_store_starts_in_a_cooldown() {
 fn other_starts_have_no_cooldown() {
     let f = Fixture::new(false, "console");
     assert_eq!(f.svc.owner_key_cooldown_until(), None);
+    // Self-approved weekly budgets still wait it out there.
+    assert!(f.svc.self_approval_cooldown_until().is_some());
     let op = f.ask(Fixture::spend()).unwrap();
     f.approve(&op).unwrap();
     assert!(f.granted());
@@ -366,7 +478,7 @@ fn a_relation_intent_waits_out_the_cooldown() {
     );
     // Without the cooldown the same intent opens the envelope.
     let key = f.key_id.clone();
-    f.set_history(&[&key], Some(now() - COOLDOWN_SECS - 1));
+    f.set_history(&[&key], None);
     f.svc
         .apply_relation_intent(&f.owner.client_id, f.owner.epoch, &intent, &signature)
         .unwrap();
@@ -375,7 +487,7 @@ fn a_relation_intent_waits_out_the_cooldown() {
 #[test]
 fn the_history_marks_setup_and_later_changes() {
     let mut file = PairingFile::default();
-    assert!(owner_keys::note_owner_keys(&mut file, 100));
+    assert!(owner_keys::note_owner_keys(&mut file, 100, true));
     assert_eq!(file.owner_keys.clone().unwrap().changed_at, None);
     let key = |id: &str, by: &str| DeviceKey {
         key_id: id.into(),
@@ -388,21 +500,29 @@ fn the_history_marks_setup_and_later_changes() {
         owner_approval: String::new(),
         enrolled_by: by.into(),
     };
+    let mut before_setup = file.clone();
     file.device_keys.push(key("a", "remote_first_run"));
-    assert!(owner_keys::note_owner_keys(&mut file, 200));
+    assert!(owner_keys::note_owner_keys(&mut file, 200, true));
     assert_eq!(file.owner_keys.clone().unwrap().changed_at, None, "setup");
-    assert!(!owner_keys::note_owner_keys(&mut file, 300), "no change");
+    assert_eq!(owner_keys::cooldown_until(&file, 200), None, "setup");
+    assert!(!owner_keys::note_owner_keys(&mut file, 300, true), "no change");
     file.device_keys.push(key("b", "console"));
-    assert!(owner_keys::note_owner_keys(&mut file, 400));
-    assert_eq!(file.owner_keys.clone().unwrap().changed_at, Some(400));
-    assert_eq!(owner_keys::cooldown_until(&file, 500), Some(400 + COOLDOWN_SECS));
-    assert_eq!(owner_keys::cooldown_until(&file, 400 + COOLDOWN_SECS), None);
+    assert!(owner_keys::note_owner_keys(&mut file, 400, true));
+    let history = file.owner_keys.clone().unwrap();
+    assert_eq!(history.changed_at, Some(400));
+    assert_eq!(history.pause_left_secs, Some(COOLDOWN_SECS));
+    assert_eq!(owner_keys::cooldown_until(&file, 500), Some(500 + COOLDOWN_SECS));
     // A first key from the console is not the setup key.
     let mut file = PairingFile::default();
-    owner_keys::note_owner_keys(&mut file, 100);
+    owner_keys::note_owner_keys(&mut file, 100, true);
     file.device_keys.push(key("a", "console"));
-    owner_keys::note_owner_keys(&mut file, 200);
+    owner_keys::note_owner_keys(&mut file, 200, true);
     assert_eq!(file.owner_keys.unwrap().changed_at, Some(200));
+    // Read from disk, even a setup-labelled key that the history does not
+    // know is a change: only the node's own write marks the setup key.
+    before_setup.device_keys.push(key("a", "local_first_run"));
+    assert!(owner_keys::note_owner_keys(&mut before_setup, 200, false));
+    assert_eq!(before_setup.owner_keys.unwrap().pause_left_secs, Some(COOLDOWN_SECS));
 }
 
 // ---- Weekly budget ----------------------------------------------------------
@@ -653,7 +773,7 @@ fn a_key_change_pauses_the_weekly_budget_on_a_device_root_start() {
     let key = f.key_id.clone();
     f.set_history(&[&key, "added-later"], None);
     assert!(!f.window(1_000_000));
-    f.set_history(&[&key], Some(now() - COOLDOWN_SECS - 1));
+    f.set_history(&[&key], None);
     assert!(f.window(1_000_000));
 }
 
@@ -836,7 +956,7 @@ fn the_only_owner_device_approves_its_own_weekly_budget() {
 fn with_two_owner_devices_a_device_cannot_approve_its_own_weekly_budget() {
     let f = Fixture::new(false, "local_first_run");
     let (other, other_id) = f.add_owner_key(&f.requester);
-    f.set_history(&[&f.key_id.clone(), &other_id], Some(now() - COOLDOWN_SECS - 1));
+    f.set_history(&[&f.key_id.clone(), &other_id], None);
     let op = f.ask_self(weekly(10_000_000));
     assert!(!op.operation.self_approval);
     assert!(!op.approval_message.contains("self_approval"));
@@ -874,8 +994,59 @@ fn a_self_approved_budget_stops_when_another_owner_device_is_enrolled() {
     assert!(f.owner_window(1_000_000));
     let (_, other_id) = f.add_owner_key(&f.requester);
     // Even past the cooldown, a second owner device ends it.
-    f.set_history(&[&f.key_id.clone(), &other_id], Some(now() - COOLDOWN_SECS - 1));
+    f.set_history(&[&f.key_id.clone(), &other_id], None);
     assert!(!f.owner_window(1_000_000));
+}
+
+/// The window a self-approved budget already opened stops paying with the
+/// write that enrolls a second owner device, not when it expires.
+#[test]
+fn a_second_owner_device_ends_the_open_self_approved_window() {
+    let f = Fixture::new(false, "local_first_run");
+    let op = f.ask_self(weekly(10_000_000));
+    f.approve(&op).unwrap();
+    assert!(f.owner_window(1_000_000));
+    assert!(f.svc.grant_view_for(&f.owner.client_id).is_some());
+    let (_, other_id) = f.add_owner_key(&f.requester);
+    // Past any cooldown: only the second device decides here.
+    f.set_history(&[&f.key_id.clone(), &other_id], None);
+    f.persist();
+    assert!(f.svc.grant_view_for(&f.owner.client_id).is_none());
+    let inner = f.svc.lock();
+    assert!(inner.file.grants.iter().filter(|g| g.client_id == f.owner.client_id).all(|g| g.budget.is_none()));
+    // The allowance records the window as ended, still counted.
+    let book = inner.file.allowances.get(&f.owner.client_id).unwrap();
+    assert!(!book.windows.is_empty() && book.windows.iter().all(|w| w.ended_at.is_some()));
+}
+
+/// An owner key change ends the open self-approved window too, on a start
+/// whose root is not the owner devices.
+#[test]
+fn an_owner_key_change_ends_the_open_self_approved_window() {
+    let f = Fixture::new(false, "local_first_run");
+    let op = f.ask_self(weekly(10_000_000));
+    f.approve(&op).unwrap();
+    assert!(f.owner_window(1_000_000));
+    // A key was removed: the write records the change and the cooldown.
+    f.set_history(&[&f.key_id.clone(), "a-removed-key"], None);
+    f.persist();
+    assert!(f.svc.self_approval_cooldown_until().is_some());
+    assert_eq!(f.svc.owner_key_cooldown_until(), None);
+    assert!(f.svc.grant_view_for(&f.owner.client_id).is_none());
+}
+
+/// A window another owner device approved is not touched by either.
+#[test]
+fn a_second_owner_device_leaves_a_cross_device_window_open() {
+    let f = Fixture::new(false, "local_first_run");
+    let op = f.ask(weekly(10_000_000)).unwrap();
+    assert!(!op.operation.self_approval);
+    f.approve(&op).unwrap();
+    assert!(f.window(1_000_000));
+    let (_, other_id) = f.add_owner_key(&f.owner);
+    f.set_history(&[&f.key_id.clone(), &other_id], None);
+    f.persist();
+    assert!(f.granted());
 }
 
 /// Only a weekly budget is ever self-approved; a self-marked signature does
@@ -1097,4 +1268,156 @@ fn without_an_owner_console_the_total_refuses_with_its_own_reason() {
         Err(PairingError::NodeDailyTotal { remaining_msat: 500_000 })
     ));
     assert!(svc.allowance_view(&requester.client_id).is_some_and(|v| v.node_daily_remaining_msat == 500_000));
+}
+
+// ---- The weekly total at every use of a window ------------------------------
+
+impl Fixture {
+    /// A weekly budget another owner device approved, with one window open.
+    fn weekly_with_window(device_root: bool, weekly_msat: u64) -> Self {
+        let f = Fixture::new(device_root, "local_first_run");
+        let op = f.ask(weekly(weekly_msat)).unwrap();
+        f.approve(&op).unwrap();
+        assert!(f.window(1_000_000));
+        f
+    }
+
+    fn window_grant(&self) -> SpendGrant {
+        self.svc
+            .lock()
+            .file
+            .grants
+            .iter()
+            .find(|g| g.client_id == self.requester.client_id && g.granted_by == ALLOWANCE_GRANTED_BY)
+            .cloned()
+            .unwrap()
+    }
+
+    fn admits(&self, grant: &SpendGrant) -> bool {
+        let inner = self.svc.lock();
+        self.svc.permits_spend_grant(&inner, grant)
+    }
+}
+
+/// A copy of a window grant carries the same valid receipt; the gate admits
+/// only the grant the ledger stands behind, once.
+#[test]
+fn a_copied_window_grant_is_refused() {
+    let f = Fixture::weekly_with_window(false, 10_000_000);
+    let grant = f.window_grant();
+    assert!(f.admits(&grant));
+    // Under its own id: no window of the ledger stands behind it.
+    let mut copy = grant.clone();
+    copy.op_id = "0123456789abcdef01234567".into();
+    f.svc.lock().file.grants.push(copy.clone());
+    assert!(!f.admits(&copy));
+    assert!(f.admits(&grant));
+    // Under the same id: neither is admitted.
+    f.svc.lock().file.grants.retain(|g| g.op_id != copy.op_id);
+    f.svc.lock().file.grants.push(grant.clone());
+    assert!(!f.admits(&grant));
+}
+
+/// The gate adds up every window opened under the approval: a ledger that
+/// counts more than the weekly total refuses spend from any of them.
+#[test]
+fn the_gate_refuses_a_window_once_the_week_adds_up_past_its_total() {
+    let f = Fixture::weekly_with_window(false, 3_000_000);
+    let grant = f.window_grant();
+    assert!(f.admits(&grant));
+    f.svc
+        .lock()
+        .file
+        .allowances
+        .get_mut(&f.requester.client_id)
+        .unwrap()
+        .windows
+        .push(allowance::AllowanceWindow {
+            op_id: "an-earlier-window".into(),
+            opened_at: now() - 60,
+            committed_msat: 2_500_000,
+            ended_at: Some(now() - 30),
+            weekly: true,
+        });
+    assert!(!f.admits(&grant));
+    assert!(!f.granted());
+}
+
+/// A window whose ledger entry counts less than its grant's budget is not
+/// one the node opened: refused.
+#[test]
+fn the_gate_refuses_a_window_its_ledger_counts_below_its_budget() {
+    let f = Fixture::weekly_with_window(false, 10_000_000);
+    let grant = f.window_grant();
+    for w in &mut f.svc.lock().file.allowances.get_mut(&f.requester.client_id).unwrap().windows {
+        w.committed_msat = 0;
+    }
+    assert!(!f.admits(&grant));
+}
+
+/// A ledger reset or edited on disk (windows zeroed, taken out of the week,
+/// or removed) does not carry the node's seal: the start drops the budget,
+/// so nothing opens or pays on top of what was already spent.
+#[test]
+fn a_weekly_ledger_edited_on_disk_drops_the_budget() {
+    let edits: [(&str, StoreEdit); 4] = [
+        ("zeroed", |raw| {
+            for (_, a) in raw["allowances"].as_object_mut().unwrap() {
+                for w in a["windows"].as_array_mut().unwrap() {
+                    w["committed_msat"] = 0.into();
+                }
+            }
+        }),
+        ("out of the week", |raw| {
+            for (_, a) in raw["allowances"].as_object_mut().unwrap() {
+                for w in a["windows"].as_array_mut().unwrap() {
+                    w.as_object_mut().unwrap().remove("weekly");
+                }
+            }
+        }),
+        ("removed", |raw| {
+            for (_, a) in raw["allowances"].as_object_mut().unwrap() {
+                a["windows"] = serde_json::json!([]);
+            }
+        }),
+        ("grant copied", |raw| {
+            let grants = raw["grants"].as_array_mut().unwrap();
+            let mut copy = grants[0].clone();
+            copy["op_id"] = "0123456789abcdef01234567".into();
+            grants.push(copy);
+        }),
+    ];
+    for (name, edit) in edits {
+        let f = Fixture::weekly_with_window(false, 1_500_000);
+        let f = edited(f, false, edit);
+        assert!(f.allowance().is_none(), "{name}");
+        assert!(!f.granted(), "{name}");
+        assert!(!f.window(1_000_000), "{name}");
+        let inner = f.svc.lock();
+        assert!(
+            inner.file.grants.iter().all(|g| !f.svc.permits_spend_grant(&inner, g)),
+            "{name}"
+        );
+    }
+    // Unedited, the same store reopens with its budget and its window.
+    let f = Fixture::weekly_with_window(false, 1_500_000);
+    let f = edited(f, false, |_| {});
+    assert!(f.allowance().is_some());
+    assert!(f.granted());
+}
+
+/// On an owner-device-root start, a key change stops a window a weekly
+/// budget already opened, not only new ones.
+#[test]
+fn a_key_change_stops_an_open_weekly_window_on_a_device_root_start() {
+    let f = Fixture::weekly_with_window(true, 10_000_000);
+    assert!(f.granted());
+    let key = f.key_id.clone();
+    f.set_history(&[&key, "added-later"], None);
+    assert!(!f.granted());
+    let grant = f.window_grant();
+    assert!(!f.admits(&grant));
+    // When the pause is over the window pays again, until it expires.
+    f.set_history(&[&key], None);
+    assert!(f.granted());
 }

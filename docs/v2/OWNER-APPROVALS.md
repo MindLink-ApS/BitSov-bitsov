@@ -169,8 +169,9 @@ An unattended box has them off unless its owner chose
 [`[pairing] unattended_device_approvals`](../operations/password-input.md#unattended-box-device-approvals-from-a-stored-password).
 There the enrolled owner devices are the approval root, and every owner device
 added or removed after setup pauses every approval below, relation envelopes
-and weekly budget windows for 3 days: approval returns HTTP 409 with reason
-`approval_key_cooldown` and the end time. Check `owner_key_cooldown_until` in
+and weekly budget windows (a window already open included) for 3 days of the
+node's running time: approval returns HTTP 409 with reason
+`approval_key_cooldown` and the end time, stated against the node's clock. Check `owner_key_cooldown_until` in
 `GET /pair/device-keys` before offering approval. Nothing else below changes.
 
 ## Request and discover
@@ -394,8 +395,17 @@ itself when it fits: at most 24 hours, inside the per-call cap, the rolling
 daily cap and what is left of the weekly total (refusals fall through to the
 owner path unchanged). Each window is marked as opened under this approval
 when it opens, so the weekly total counts it whatever the clock does later.
-Windows carry the receipt, are checked against it on
-every use, and pay messages and calls only, never an invoice or a keysend.
+Windows carry the receipt and pay messages and calls only, never an invoice or
+a keysend. Every use of a window (grant view, staging, reservation, dispatch)
+checks again that its receipt verifies, that the budget on the pairing is still
+the one that receipt approved and is honoured now, that the ledger records
+exactly this window under the approval with at least its budget, that every
+window opened under the approval together stays within `weekly_msat`, and that
+no other grant carries its id. Anything else refuses the spend. The budget's
+record, its windows and their grants carry a seal keyed from the owner key
+(see [password input](../operations/password-input.md#unattended-box-device-approvals-from-a-stored-password)):
+a start that finds them edited on disk, or changed by a start without device
+approvals, removes the budget, and the owner approves a new one.
 Breaker history carries from window to window as for every allowance.
 
 This works without `[pairing] standing_allowance_v1`, which still governs only
@@ -438,11 +448,16 @@ those of every weekly budget. With two or more owner devices nothing is marked
 and a different device must approve; a self-marked operation can only be
 approved by its requester, and other kinds are never self-approved (HTTP 403).
 A self-approved budget opens windows only while its device is still the only
-owner device and no key-change pause is running.
+owner device and no key-change pause is running, and the window it already
+opened stops paying with the store write that enrolls a second owner device
+or starts such a pause.
 
 To decide whether to offer it, read `owner_device_count` (1) and
-`owner_key_cooldown_until` (null) in `GET /pair/device-keys`, then trust the
-node's `self_approval` on the operation.
+`self_approval_cooldown_until` (null) in `GET /pair/device-keys`, then trust
+the node's `self_approval` on the operation. `owner_key_cooldown_until` is
+null on starts whose root is not the owner devices (password typed, local
+owner authority), while a self approval still waits out the pause there;
+`self_approval_cooldown_until` reports it on every start.
 
 `GET /pair/grant` adds an `allowance` object whenever the pairing has one:
 `daily_msat`, `per_call_max_msat`, `until`, `set_by`, `set_at`,

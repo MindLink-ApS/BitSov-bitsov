@@ -1169,6 +1169,9 @@ pub async fn sweep_expired_grants(
         if let Err(e) = service.sweep_provisional_pairings() {
             tracing::warn!(error=%e,"provisional pairing sweep failed");
         }
+        if let Err(e) = service.checkpoint_owner_key_pause() {
+            tracing::warn!(error = %e, "could not write down the owner device pause");
+        }
         let delay = match service.prune_expired_grants() {
             Ok(n) => {
                 if n > 0 {

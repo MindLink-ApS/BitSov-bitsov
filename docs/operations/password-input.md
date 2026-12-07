@@ -188,15 +188,33 @@ and writes the audit event `pair.owner_devices_confirmed` with the key ids.
 `owner_key_cooldown_until`. The console (`konsensus grant`) keeps working
 during a cooldown.
 
+**How the pause is kept.** The 3 days are the node's own running time, never
+the wall clock: the node writes down what is left (at least every 10 minutes
+while a pause runs) and counts it down with the monotonic clock, so moving the
+system clock forward or back neither ends nor shortens a pause, and time the
+node is stopped does not count. The record of the owner devices and the pause
+carries a seal keyed from the owner key, which the node derives at each start
+that unlocks device approvals. If the record on disk lacks this node's seal or
+the seal does not match (the pause edited out, the key list rewritten, a key
+relabelled as the setup key), the start pauses device approvals in full again,
+and `confirm-owners` cannot end that pause. Deleting the record altogether
+reads as a store from before this rule: the upgrade pause, which only the
+console can end after listing every owner device. A start without device
+approvals cannot seal; if it changes the owner devices, the next start with
+them pauses in full.
+
 **The trade that remains.** Whoever gets the disk and the password file can
-still enroll a device and approve after the pause, and any program running as
-the node's OS user acts as the node. Keep the file owner-only and out of
-backups, and do not use this setting on a machine someone else runs for you.
+still enroll a device and approve after the pause, can recompute the seals,
+and can open the wallet itself; any program running as the node's OS user acts
+as the node. The seals stop edits by anyone without the password. Keep the
+file owner-only and out of backups, and do not use this setting on a machine
+someone else runs for you.
 
 **Default.** `konsensus init` writes `unattended_device_approvals = true` into a
-fresh config (not for `tier = "cloud"`). A config without the line, which is
-every config written before this change, keeps it off; set it explicitly to
-`false` to turn it off on a fresh box.
+fresh config (not for `tier = "cloud"`), so on a new box the owner devices are
+the approval root from the start, with the pause above as their check. A
+config without the line, which is every config written before this change,
+keeps it off; set it explicitly to `false` to turn it off on a fresh box.
 
 What it needs, on every start:
 
