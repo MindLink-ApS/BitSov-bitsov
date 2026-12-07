@@ -242,11 +242,11 @@ async fn an_unrelated_price_response_is_not_a_call_quote() {
     let mut state = common::test_state_with_lightning(wallet);
     let peer = NodeId::from_bytes([82; 32]);
     let transport = Arc::new(common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone()));
-    Arc::get_mut(&mut state).unwrap().transport = transport;
+    Arc::get_mut(&mut state).unwrap().transport = transport.clone();
     state.peer_prices.update_kind_price(peer, 400, 10_000, 850_000).await;
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let update = async {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        call_price_queries_sent(&transport, 1).await;
         state.peer_prices.update_kind_price(peer, 0, 2_000, 850_000).await;
     };
     let (price, ()) = tokio::join!(calls::peer_call_price(&state, &peer), update);
@@ -254,7 +254,7 @@ async fn an_unrelated_price_response_is_not_a_call_quote() {
     assert!(format!("{err:?}").contains("call_price_unknown"), "{err:?}");
     // A real kind-400 answer after the query does count.
     let answer = async {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        call_price_queries_sent(&transport, 2).await;
         state.peer_prices.update_kind_price(peer, 400, 12_000, 850_000).await;
     };
     tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
@@ -271,7 +271,7 @@ async fn price_queries_to_one_peer_are_rate_limited() {
     let transport = Arc::new(common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone()));
     Arc::get_mut(&mut state).unwrap().transport = Arc::clone(&transport) as _;
     let answer = async {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        call_price_queries_sent(&transport, 1).await;
         state.peer_prices.update_kind_price(peer, 400, 10_000, 850_000).await;
     };
     let (a, b, c, ()) = tokio::join!(calls::peer_call_price(&state, &peer), calls::peer_call_price(&state, &peer), calls::peer_call_price(&state, &peer), answer);
@@ -297,7 +297,7 @@ async fn a_price_query_that_was_not_sent_does_not_hold_the_slot() {
     let transport = Arc::new(common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone()));
     Arc::get_mut(&mut state).unwrap().transport = Arc::clone(&transport) as _;
     let answer = async {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        call_price_queries_sent(&transport, 1).await;
         state.peer_prices.update_kind_price(peer, 400, 10_000, 850_000).await;
     };
     let (price, ()) = tokio::join!(calls::peer_call_price(&state, &peer), answer);
@@ -437,6 +437,24 @@ async fn unknown_call_signals_never_evict_burned_ids() {
     assert!(store.call_get(&peer, &id(1)).await.unwrap().is_some());
 }
 
+/// Wait until `n` call price queries (kind 400) were sent. An answer only
+/// counts once its query is out, so tests answer after this, not after a delay.
+async fn call_price_queries_sent(transport: &common::ConnectedStubTransport, n: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let sent = transport.raw_frames.lock().unwrap().iter()
+                .filter(|f| matches!(konsensus_message::wire::Frame::from_bytes(f), Ok(konsensus_message::wire::Frame::PriceQuery { kind: 400 })))
+                .count();
+            if sent >= n {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the call price query is sent");
+}
+
 /// This node's own id in these tests: never one of the peers.
 fn own() -> konsensus_core::types::NodeId {
     konsensus_core::types::NodeId::from_bytes([0xee; 32])
@@ -468,7 +486,7 @@ async fn a_call_quote_without_a_chain_tip_is_not_ready() {
     let chain = Arc::new(common::TipDownChain::after(1));
     let state = Arc::new(konsensus_api::state::AppState { chain: chain.clone(), ..(*state).clone() });
     let answer = async {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        call_price_queries_sent(&transport, 1).await;
         state.peer_prices.update_kind_price(peer, 400, 10_000, 850_000).await;
     };
     let (price, ()) = tokio::join!(calls::peer_call_price(&state, &peer), answer);
@@ -489,7 +507,7 @@ async fn the_call_price_route_refuses_when_the_second_tip_read_fails() {
     let chain = Arc::new(common::TipDownChain::after(2));
     {
         let state = Arc::get_mut(&mut state).unwrap();
-        state.transport = transport;
+        state.transport = transport.clone();
         state.chain = chain.clone();
     }
     let request = Request::builder()
@@ -498,7 +516,7 @@ async fn the_call_price_route_refuses_when_the_second_tip_read_fails() {
         .body(Body::empty())
         .unwrap();
     let answer = async {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        call_price_queries_sent(&transport, 1).await;
         state.peer_prices.update_kind_price(peer, 400, 10_000, 850_000).await;
     };
     let (response, ()) = tokio::join!(common::test_router(state.clone()).oneshot(request), answer);

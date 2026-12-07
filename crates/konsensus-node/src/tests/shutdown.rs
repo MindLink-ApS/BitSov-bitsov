@@ -4,6 +4,7 @@ use super::*;
 
 #[test]
 fn stopped_ldk_does_not_report_drop_fallback() {
+    crate::log_capture::preserve_scoped_interest();
     let dir = tempfile::tempdir().unwrap();
     let log = tempfile::tempfile().unwrap();
     let subscriber = tracing_subscriber::fmt()

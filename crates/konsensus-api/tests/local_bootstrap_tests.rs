@@ -1,3 +1,6 @@
+#[path = "common/scoped_trace.rs"]
+mod scoped_trace;
+
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -831,6 +834,7 @@ async fn pending_finalize_never_log_phrase_words() {
     let (state, token, _) = setup(dir.path());
     let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured = CapturedLog(bytes.clone());
+    scoped_trace::preserve_scoped_interest();
     let subscriber = tracing_subscriber::fmt()
         .without_time()
         .with_target(false)
@@ -1732,6 +1736,7 @@ async fn sas_finalize_waits_for_box_approval() {
 async fn sas_remote_round_trip_binds_device_and_never_returns_claim_material() {
     let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
     let writer = CapturedLog(logs.clone());
+    scoped_trace::preserve_scoped_interest();
     let subscriber = tracing_subscriber::fmt()
         .without_time()
         .with_ansi(false)

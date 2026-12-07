@@ -328,6 +328,7 @@ mod tests {
 
     /// Run `f` with a plain-text subscriber on this thread; return what it logged.
     async fn logged<F: std::future::Future<Output = T>, T>(f: F) -> (T, String) {
+        crate::log_capture::preserve_scoped_interest();
         let log = tempfile::tempfile().unwrap();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)

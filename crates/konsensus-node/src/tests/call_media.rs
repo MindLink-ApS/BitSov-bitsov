@@ -18,9 +18,7 @@ use konsensus_message::{CallMediaEvent, Frame};
 use super::{CallMediaAdmission, CallMediaRouter, MediaCap, MediaDrop, MediaLink, RateCap, MAX_BYTES_PER_SECOND, MAX_FRAMES_PER_SECOND,
     MEDIA_BURST_BYTES, MEDIA_BURST_FRAMES};
 
-#[path = "log_capture.rs"]
-mod log_capture;
-use log_capture::{capture_logs, LogBuf};
+use crate::log_capture::{capture_logs, LogBuf};
 
 const CALL: &str = "0123456789abcdef0123456789abcdef";
 const OTHER_CALL: &str = "fedcba9876543210fedcba9876543210";

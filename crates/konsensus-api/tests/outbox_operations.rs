@@ -1706,9 +1706,30 @@ async fn a_capped_refusal_never_releases_the_uncapped_same_request_reservation()
         let (app_a, req_a) = (common::test_router(f.state.clone()), request(Some(1)));
         let a = tokio::spawn(async move { app_a.oneshot(req_a).await.unwrap() });
         tokio::time::timeout(std::time::Duration::from_secs(5), f.wallet.ready_started.notified()).await.unwrap();
-        let (app_b, req_b) = (common::test_router(f.state.clone()), request(None));
+        // B's body tells when the handler has read all of it. From there the
+        // handler runs to the operation lock A holds without another await, so
+        // on this single-threaded runtime the signal is seen only once B waits.
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel::<()>();
+        let req_b = {
+            let (parts, body) = request(None).into_parts();
+            let mut chunk = Some(axum::body::to_bytes(body, 65536).await.unwrap());
+            let mut read = Some(read_tx);
+            let stream = futures::stream::poll_fn(move |_| {
+                std::task::Poll::Ready(match chunk.take() {
+                    Some(bytes) => Some(Ok::<_, std::io::Error>(bytes)),
+                    None => {
+                        if let Some(read) = read.take() {
+                            let _ = read.send(());
+                        }
+                        None
+                    }
+                })
+            });
+            Request::from_parts(parts, Body::from_stream(stream))
+        };
+        let app_b = common::test_router(f.state.clone());
         let b = tokio::spawn(async move { app_b.oneshot(req_b).await.unwrap() });
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), read_rx).await.unwrap().unwrap();
         f.wallet.ready_continue.notify_one();
         let (ra, rb) = tokio::time::timeout(std::time::Duration::from_secs(10), async { (a.await.unwrap(), b.await.unwrap()) }).await.unwrap();
         assert_ne!(ra.status(), StatusCode::OK, "the capped request is refused");

@@ -1383,6 +1383,22 @@ async fn a_failed_write_after_sealing_leaves_a_row_a_retry_completes() {
     assert_eq!(fx.payments().await, 1, "exactly one payment");
 }
 
+/// Waits until no statement is still running on any pooled connection.
+/// SQLx can deliver a write's error before its worker finishes stepping the
+/// failed statement; with the refusing trigger dropped meanwhile, a late step
+/// writes the refused row (seen as `held` instead of `prepared`). Each worker
+/// runs its commands in order, so a no-op completed on every connection the
+/// pool can hold proves the failed write is over.
+async fn pool_idle(fx: &Fixture) {
+    let pool = fx.db.pool();
+    let mut connections = Vec::new();
+    for _ in 0..pool.options().get_max_connections() {
+        let mut connection = pool.acquire().await.unwrap();
+        sqlx::query("SELECT 1").execute(&mut *connection).await.unwrap();
+        connections.push(connection);
+    }
+}
+
 /// Leaves `op` as a hold whose row was written but whose message was never
 /// sealed: every write of a `held` row fails once, then works again.
 async fn unsealed_hold(fx: &Fixture, op: &str, text: &str, max_total: u64) -> OutboxOperation {
@@ -1396,6 +1412,7 @@ async fn unsealed_hold(fx: &Fixture, op: &str, text: &str, max_total: u64) -> Ou
     }
     let (status, body) = fx.compose(op, text, true, max_total).await;
     assert!(!status.is_success(), "the hold could not be recorded: {status} {body}");
+    pool_idle(fx).await;
     for trigger in ["refuse_held_insert", "refuse_held_update"] {
         sqlx::query(&format!("DROP TRIGGER {trigger}")).execute(fx.db.pool()).await.unwrap();
     }
