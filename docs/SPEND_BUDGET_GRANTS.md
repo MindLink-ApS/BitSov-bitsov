@@ -546,6 +546,23 @@ compared against the latest such time: a clock moving backward cannot reopen
 an allowance the node has already seen end. New terms for a pairing keep the record, so a lower cap applies
 from then on and counts what was already spent.
 
+**Payees the owner names.** `pair-ticket --allow … --payee <key>` (repeatable,
+at most 32 node IDs or Lightning pubkeys) restricts the allowance to those
+payees. Every window it opens carries the owner's list: a request may name
+fewer of them, and the window then carries the narrower list, but a request
+naming any other payee takes the owner path, and a request that names no
+list still gets the owner's. A charge to anyone else is refused with
+`reason: payee_not_allowed`. While the list is set, the allowance funds
+messages and calls only: `/payments/pay` and `/payments/keysend` from its
+windows are refused with `reason: direct_payment_not_allowed` (HTTP 409,
+`code: budget_exceeded`), before anything is reserved or dispatched, because
+an invoice or keysend amount is not bounded by the message and call caps. A
+window the owner wrote at the console keeps its own terms. An allowance
+without `--payee` is unchanged. A node from before this change cannot read
+a pairing file that holds such a list and refuses to start its pairing
+service (with the message that names the file), so revoke the pairing
+before moving such a node back to an older version.
+
 **Only an owner channel writes an allowance.** No request body can set or
 raise one, and the first app to pair gets nothing for arriving first. An
 allowance written with `pair-ticket` is honoured only on a node started with

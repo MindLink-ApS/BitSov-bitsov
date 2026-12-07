@@ -82,11 +82,13 @@ pub fn set_locked(dir: &Path, locked: bool) -> Result<()> {
 }
 
 /// Owner terms for a standing allowance on the pairing a ticket creates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllowanceArgs {
     pub daily_sats: u64,
     pub per_call_sats: Option<u64>,
     pub days: Option<u32>,
+    /// `--payee`: the only payees the allowance may pay (empty: no list).
+    pub payees: Vec<String>,
 }
 
 impl AllowanceArgs {
@@ -94,13 +96,17 @@ impl AllowanceArgs {
         let per_call = self
             .per_call_sats
             .unwrap_or_else(|| allowance::DEFAULT_PER_CALL_SATS.min(self.daily_sats));
-        allowance::AllowanceTerms::from_sats(
+        let terms = allowance::AllowanceTerms::from_sats(
             self.daily_sats,
             per_call,
             self.days.unwrap_or(allowance::DEFAULT_DAYS),
             now,
         )
-        .map_err(anyhow::Error::msg)
+        .map_err(anyhow::Error::msg)?;
+        if self.payees.is_empty() {
+            return Ok(terms);
+        }
+        terms.with_payees(&self.payees, now).map_err(anyhow::Error::msg)
     }
 }
 
@@ -416,6 +422,15 @@ pub fn cmd_pair_ticket_with_allowance(
             terms.per_call_max_msat / 1000,
             chrono::DateTime::from_timestamp(terms.until, 0).map(|t| t.to_rfc3339()).unwrap_or_default()
         );
+        if let Some(payees) = &terms.payee_allowlist {
+            println!(
+                "It pays only these {} payee(s), for messages and calls only (no invoice payments or keysend):",
+                payees.len()
+            );
+            for payee in payees {
+                println!("  {payee}");
+            }
+        }
     }
     if second_device {
         println!("Open Add a device on your other device now, so it can approve");
@@ -505,7 +520,7 @@ mod allowance_publish_tests {
     }
 
     fn ticket(path: &Path, allow: bool) -> Result<()> {
-        let args = allow.then_some(AllowanceArgs { daily_sats: 2_500, per_call_sats: None, days: None });
+        let args = allow.then_some(AllowanceArgs { daily_sats: 2_500, per_call_sats: None, days: None, payees: Vec::new() });
         cmd_pair_ticket_with_allowance(path, false, Duration::from_secs(600), false, false, args)
     }
 
@@ -539,6 +554,35 @@ mod allowance_publish_tests {
                 let code = konsensus_api::remote_access::PairLink::from_uri(uri.trim()).unwrap().code;
                 assert!(allowance::read_ticket_allowance(&dir.path().join("pairing"), &code, chrono::Utc::now().timestamp()).is_some());
             }
+        }
+    }
+
+    fn read_terms(dir: &Path) -> allowance::AllowanceTerms {
+        let uri = String::from_utf8(published(dir).0.unwrap()).unwrap();
+        let code = konsensus_api::remote_access::PairLink::from_uri(uri.trim()).unwrap().code;
+        allowance::read_ticket_allowance(&dir.join("pairing"), &code, chrono::Utc::now().timestamp()).unwrap()
+    }
+
+    /// `--payee` puts the owner's list into the terms bound to the ticket,
+    /// canonical; a bad key publishes nothing.
+    #[test]
+    fn payees_are_bound_to_the_ticket_and_a_bad_one_publishes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = node(dir.path());
+        let listed = "DD".repeat(32);
+        let args = AllowanceArgs { daily_sats: 1_000, per_call_sats: Some(450), days: Some(7), payees: vec![listed.clone()] };
+        cmd_pair_ticket_with_allowance(&path, false, Duration::from_secs(600), false, false, Some(args)).unwrap();
+        let terms = read_terms(dir.path());
+        assert_eq!(terms.payee_allowlist, Some([listed.to_ascii_lowercase()].into()));
+        assert_eq!((terms.daily_msat, terms.per_call_max_msat), (1_000_000, 450_000));
+        // Without --payee the terms carry no list, as before.
+        ticket(&path, true).unwrap();
+        assert_eq!(read_terms(dir.path()).payee_allowlist, None);
+        let before = published(dir.path());
+        for bad in [vec!["not-a-key".to_string()], (0..33).map(|i| format!("{i:064x}")).collect()] {
+            let args = AllowanceArgs { daily_sats: 1_000, per_call_sats: None, days: None, payees: bad };
+            assert!(cmd_pair_ticket_with_allowance(&path, false, Duration::from_secs(600), false, false, Some(args)).is_err());
+            assert_eq!(published(dir.path()), before, "nothing was published");
         }
     }
 

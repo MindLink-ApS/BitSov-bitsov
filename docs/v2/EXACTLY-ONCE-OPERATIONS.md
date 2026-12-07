@@ -4,7 +4,7 @@ Single-recipient `POST /api/v1/messages/compose` accepts `operation_id`, a clien
 
 If omitted, the node generates an ID and returns it. `deny_unknown_fields` remains enabled: unsupported fields fail during JSON extraction before spending. The API advertises `message_operations_v1`. Room requests remain compatible without an operation ID; explicit room IDs are refused before spending until per-member operations are implemented.
 
-Responses add `operation_id`, `state`, `accepted`, `payment_hash`, and `retry_allowed`. `delivered` retains its transport-write meaning; only `accepted: true` / `state: acked` is a recipient acceptance receipt. `wait_ack_ms` defaults to 5000, is capped at 30000, and accepts 0 for immediate transport results. GET `/api/v1/messages/operations/{operation_id}` requires read scope and returns the durable receipt without spending.
+Responses add `operation_id`, `state`, `accepted`, `payment_hash`, and `retry_allowed`. `delivered` retains its transport-write meaning; only `accepted: true` / `state: acked` is a recipient acceptance receipt. `wait_ack_ms` defaults to 5000, is capped at 30000, and accepts 0 for immediate transport results. GET `/api/v1/messages/operations/{operation_id}` requires read scope and returns the durable receipt without spending. A paired client reads only operations it started itself (under any epoch of its pairing); an operation another pairing or the owner started, or one whose starter is not recorded (such as a `legacy:` status ID), answers `404` exactly like an unknown ID. The owner's own key reads every operation.
 
 | State | Same POST |
 | --- | --- |
