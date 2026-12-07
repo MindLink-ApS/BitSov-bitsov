@@ -473,6 +473,13 @@ async fn status(
             if state.starter.config.enabled {
                 capabilities.push("starter_channel_request_v1");
             }
+            if state
+                .pairing
+                .as_ref()
+                .is_some_and(|p| p.self_grant_offered())
+            {
+                capabilities.push(crate::pairing::self_grant::CAPABILITY);
+            }
             if super::messages::operations::held::network_allows(&state) {
                 capabilities.push(super::messages::operations::held::CAPABILITY);
             }

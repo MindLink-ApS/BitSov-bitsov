@@ -523,3 +523,91 @@ async fn direct_channel_is_judged_by_the_payment_not_the_cap() {
     assert_ne!(status, StatusCode::OK, "{result}");
     assert_eq!((fx.wallet.left(), fx.used()), (2_000, 2_000));
 }
+
+/// The box's own app approved today's amount itself (owner-present self
+/// grant): its key was enrolled with the identity, the node runs with local
+/// owner authority. Returns a token that carries the grant.
+async fn self_granted(mut fx: Fx) -> (Fx, String) {
+    use konsensus_api::pairing::self_grant::SelfGrantTerms;
+    let root = konsensus_core::OwnerApprovalKey::from_mnemonic(
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        "", &[9; 32],
+    ).unwrap();
+    let fingerprint = pairing::identity_fingerprint(&fx.state.identity.node_id().to_hex());
+    fx.service = Arc::new(
+        PairingService::open(fx.tmp.path(), fingerprint.clone(), true)
+            .unwrap()
+            .with_owner_approval_key(root.verifying_key())
+            .with_owner_console(Box::new(fx.console.clone()))
+            .without_stdout_code()
+            .with_local_owner_device(),
+    );
+    fx.state = Arc::new(AppState {
+        pairing: Some(fx.service.clone()),
+        ..(*fx.state).clone()
+    });
+    let client = fx.service.snapshot().clients[0].clone();
+    assert_eq!(client.client_id, fx.client_id);
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let public = hex::encode(key.public_key().as_ref());
+    let key_id = device::key_id_for(key.public_key().as_ref());
+    fx.service
+        .install_first_run_device_key(device::DeviceKey {
+            key_id: key_id.clone(),
+            client_id: client.client_id.clone(),
+            public_key: public.clone(),
+            name: "This computer".into(),
+            registered_at: chrono::Utc::now().timestamp(),
+            epoch: client.epoch,
+            client_pubkey: client.client_pubkey.clone(),
+            owner_approval: hex::encode(
+                root.sign(
+                    device::owner_approval_message(&fingerprint, &client.client_pubkey, client.epoch, &public)
+                        .as_bytes(),
+                )
+                .to_bytes(),
+            ),
+            enrolled_by: "local_first_run".into(),
+        })
+        .unwrap();
+    let view = fx
+        .service
+        .request_self_grant(
+            &client.client_id,
+            client.epoch,
+            SelfGrantTerms { budget_msat: 200_000, per_call_max_msat: 50_000, window_secs: 86_400 },
+        )
+        .unwrap();
+    fx.service
+        .approve_self_grant(
+            &client.client_id,
+            client.epoch,
+            &view.operation.op_id,
+            &key_id,
+            &device_sign(&key, &view.approval_message),
+        )
+        .unwrap();
+    let token = fx.token().await;
+    (fx, token)
+}
+
+#[tokio::test]
+async fn self_grants_are_messaging_authority_and_cannot_pay_invoices_or_keysend() {
+    let (fx, token) = self_granted(fixture().await).await;
+    assert!(fx.service.grant_view_for(&fx.client_id).is_some());
+    let (status, body) = fx.keysend(&token, PEER_LN, 1_000).await;
+    assert_budget_exceeded(status, &body, "messaging_grant");
+    let (status, body) = fx
+        .call(
+            "POST",
+            "/api/v1/payments/pay",
+            Some(json!({"request_id": uuid::Uuid::new_v4().to_string(), "bolt11": create_test_bolt11(1_000)})),
+            Some(&token),
+        )
+        .await;
+    assert_budget_exceeded(status, &body, "messaging_grant");
+    assert_eq!(fx.wallet.money(), 0);
+    assert_eq!(fx.used(), 0);
+}

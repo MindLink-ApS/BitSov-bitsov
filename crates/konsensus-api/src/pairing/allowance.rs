@@ -838,6 +838,7 @@ impl super::PairingService {
         rand::rng().fill_bytes(&mut op_bytes);
         let op_id = hex::encode(op_bytes);
         let grant = super::SpendGrant {
+            self_approval: None,
             op_id: op_id.clone(),
             client_id: client.client_id.clone(),
             scopes: vec![crate::auth::Scope::Spend],
