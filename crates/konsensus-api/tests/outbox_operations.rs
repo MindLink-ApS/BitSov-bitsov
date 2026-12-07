@@ -1517,7 +1517,8 @@ fn answer_call_prices(f: &Fixture) -> tokio::task::JoinHandle<()> {
 }
 
 async fn until_dispatched(f: &Fixture) {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // Ends on the recorded payment hash; the bound only guards against a hang.
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while f.db.get_outbox_operation(&f.id).await.unwrap().is_none_or(|op| op.payment_hash.is_none()) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -1607,13 +1608,16 @@ async fn a_retry_that_finds_the_offer_paid_commits_before_resending() {
     f.wallet.mode.store(0, Ordering::SeqCst);
     let (app, req) = (common::test_router(f.state.clone()), call_request(&f, &f.id, &call, "v=0", 3000));
     let retry = tokio::spawn(async move { app.oneshot(req).await });
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // Wait for the resend itself, or for the retry to end without one. The
+    // bound only guards against a hang; it is not part of the timing.
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while f.op().await.state != "sent" {
+            assert!(!retry.is_finished(), "the retry ended before resending: {:?}", f.op().await);
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
     .await
-    .unwrap();
+    .expect("the retry resends the paid offer");
     assert_eq!(f.db.call_get(&f.peer, &call).await.unwrap().unwrap().phase, Phase::Ringing, "committed before the resend");
     let answer = format!(r#"{{"v":1,"call_id":"{call}","sdp":"v=0"}}"#);
     konsensus_api::calls::admit_incoming(f.db.as_ref(), &own(), &f.peer, 401, Some(&answer)).await.unwrap();
