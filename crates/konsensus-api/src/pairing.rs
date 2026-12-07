@@ -1190,6 +1190,7 @@ impl PairingService {
                 ..PairingFile::default()
             }
         };
+        let version_on_disk = file_path.exists().then_some(file.version);
 
         // Check the seals before anything changes the store. A pause or a
         // ledger edited on disk fails closed here.
@@ -1210,6 +1211,26 @@ impl PairingService {
                      was removed and the owner can approve a new one"
                 );
             }
+            if let Some(version) = version_on_disk {
+                if file.verify_node_total(key, version, chrono::Utc::now().timestamp()) {
+                    seals_failed = true;
+                    // As with an edited weekly ledger, every budget an owner
+                    // device approved goes; the owner approves a new one.
+                    file.allowances.retain(|_, a| a.owner_approval.is_none());
+                    tracing::warn!(
+                        "the node-wide daily total in the pairing store does not carry this \
+                         node's seal; budgets owner devices approved were removed, the total \
+                         counts as spent for the next day, and until then only windows the \
+                         owner approves open"
+                    );
+                }
+            }
+        }
+        // A store from before the node-wide total starts it now, so a window
+        // already open is in the ledger the spend gate reads.
+        let total_started = file.daily_total.is_none() && !file.allowances.is_empty();
+        if total_started {
+            file.settle_node_total(chrono::Utc::now().timestamp());
         }
         // This run counts what is left of a pause from now.
         if let Some(history) = file.owner_keys.as_mut() {
@@ -1296,7 +1317,7 @@ impl PairingService {
             chrono::Utc::now().timestamp(),
             false,
         ) && service.file_path.exists();
-        if funding_upgraded || consumed_upgraded || owner_keys_noted || seals_failed {
+        if funding_upgraded || consumed_upgraded || owner_keys_noted || seals_failed || total_started {
             service.persist(&mut service.lock_without_cleanup().file)?;
         }
         service.prune_expired_grants()?;
@@ -1329,12 +1350,15 @@ impl PairingService {
     /// Deployment gate shared by scopes, grant views, staging, reservation and dispatch.
     fn permits_spend_grant(&self, inner: &Inner, grant: &SpendGrant) -> bool {
         if grant.granted_by == allowance::ALLOWANCE_GRANTED_BY {
-            return match &grant.owner_approval {
+            let admitted = match &grant.owner_approval {
                 None => self.allowance_windows_honoured(),
                 // A weekly budget's window: its receipt, its budget and its
                 // ledger, checked on every use.
                 Some(receipt) => self.weekly_window_admitted(inner, grant, receipt),
             };
+            // Every allowance window draws from the node-wide daily total,
+            // checked on every use as well as when the window opens.
+            return admitted && inner.file.node_total_admits(grant, chrono::Utc::now().timestamp());
         }
         if let Some(receipt) = &grant.owner_approval {
             return (self.owner_control_enabled || self.local_owner_device)

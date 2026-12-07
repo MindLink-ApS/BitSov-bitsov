@@ -15,7 +15,11 @@ also live on the corresponding GitHub pre-release pages.
   console, is refused with HTTP 409 `node_daily_total`. Durable across
   restarts, revocations and re-pairing, and safe against a clock set back.
   `GET /api/v1/pair/grant` adds `node_daily_msat` and
-  `node_daily_remaining_msat`. Pairing storage moves to v10.
+  `node_daily_remaining_msat`. Pairing storage moves to v10. The total is
+  checked at every use of a window as well as when it opens, and on a start
+  with the owner key its ledger is sealed: a ledger edited on disk removes
+  device-approved budgets and counts the total as spent for a day; spend the
+  owner approves still works.
 - On a box that reads its password from a file or descriptor with `[pairing]
   unattended_device_approvals = true`, the enrolled owner devices are now the
   approval root, not the password: every owner device added or removed after

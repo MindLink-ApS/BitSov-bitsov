@@ -743,7 +743,8 @@ impl super::PairingFile {
         serde_json::json!({"client_id": client_id, "allowance": record, "grants": grants})
     }
 
-    /// Seal every device-approved budget and the owner key history with `key`.
+    /// Seal every device-approved budget, the owner key history and the
+    /// node-wide daily total with `key`.
     pub(super) fn seal_state(&mut self, key: &[u8; 32]) {
         let seals: Vec<(String, String)> = self
             .allowances
@@ -762,6 +763,7 @@ impl super::PairingFile {
         if let Some(history) = self.owner_keys.as_mut() {
             history.seal_with(key);
         }
+        self.seal_node_total(key);
     }
 
     /// Drop every device-approved budget whose seal does not hold for `key`:

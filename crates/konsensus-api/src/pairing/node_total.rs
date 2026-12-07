@@ -62,6 +62,16 @@ pub const MAX_COUNTING_ENTRIES: usize = 2_048;
 /// `op_id` of the entry that merges ended entries.
 const AGGREGATE: &str = "earlier-spending";
 
+/// `op_id` of the entry a start adds when the ledger on disk does not carry
+/// this node's seal: the whole total, counted as spent at that start.
+const UNSEALED: &str = "unsealed-ledger";
+
+/// Domain of the ledger's seal.
+const SEAL_DOMAIN: &str = "node-daily-total";
+
+/// First store version that always holds the ledger once written.
+const LEDGER_VERSION: u32 = 10;
+
 /// Prefix for entries carried over from an allowance ledger that already
 /// merged them, on the first write after an upgrade. Kept whether or not they
 /// count then; one that does not is merged at once, at its own end.
@@ -102,6 +112,10 @@ impl TotalEntry {
 pub struct NodeDailyTotal {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<TotalEntry>,
+    /// Seal over the entries (see [`super::state_seal`]), written by a start
+    /// that holds the sealing key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal: Option<String>,
 }
 
 impl NodeDailyTotal {
@@ -160,6 +174,72 @@ pub enum TotalRefusal {
 }
 
 impl super::PairingFile {
+    /// The spend gate's check on an allowance window, at every use: the
+    /// ledger holds exactly one entry for it, on its pairing, counting at
+    /// least its budget while it can still open spending, and everything that
+    /// counts at `now` adds up to no more than the total. The ledger is the
+    /// one every write settles (see [`Self::settle_node_total`]); between
+    /// writes it can only count more than the settled one, never less.
+    pub(super) fn node_total_admits(&self, grant: &super::SpendGrant, now: i64) -> bool {
+        let (Some(total), Some(budget)) = (self.daily_total.as_ref(), grant.budget.as_ref()) else {
+            return false;
+        };
+        let mut rows = total.entries.iter().filter(|e| e.op_id == grant.op_id);
+        let (Some(row), None) = (rows.next(), rows.next()) else {
+            return false;
+        };
+        if row.client_id != grant.client_id || (row.ended_at.is_none() && row.committed_msat < budget.budget_msat) {
+            return false;
+        }
+        total
+            .entries
+            .iter()
+            .filter(|e| e.counts(now))
+            .try_fold(0u64, |sum, e| sum.checked_add(e.committed_msat))
+            .is_some_and(|sum| sum <= NODE_DAILY_TOTAL_MSAT)
+    }
+
+    /// Seal the ledger with `key`.
+    pub(super) fn seal_node_total(&mut self, key: &[u8; 32]) {
+        if let Some(total) = self.daily_total.as_mut() {
+            total.seal = None;
+            total.seal = Some(super::state_seal::seal(key, SEAL_DOMAIN, &*total));
+        }
+    }
+
+    /// Check the ledger read from disk (written as `version`) against `key`.
+    /// A ledger whose seal does not hold, or one missing from a store that
+    /// always holds it once written, was changed outside the node: the whole
+    /// total is counted as spent from `now`, so no allowance window opens
+    /// or pays until that has passed. What the ledger held is kept. Grants
+    /// the owner confirms stay outside the total. Returns whether it failed.
+    pub(super) fn verify_node_total(&mut self, key: &[u8; 32], version: u32, now: i64) -> bool {
+        let failed = match self.daily_total.as_ref() {
+            Some(total) => {
+                let unsealed = NodeDailyTotal { seal: None, ..total.clone() };
+                !super::state_seal::holds(key, SEAL_DOMAIN, &unsealed, total.seal.as_deref())
+            }
+            // A store from before the ledger starts it from the allowances.
+            // One the owner key history was written to is not from before.
+            None => version >= LEDGER_VERSION || self.owner_keys.is_some(),
+        };
+        if failed {
+            if self.daily_total.is_none() {
+                self.settle_node_total(now);
+            }
+            let total = self.daily_total.get_or_insert_with(Default::default);
+            total.seal = None;
+            total.entries.push(TotalEntry {
+                op_id: UNSEALED.to_string(),
+                client_id: String::new(),
+                opened_at: now,
+                committed_msat: NODE_DAILY_TOTAL_MSAT,
+                ended_at: Some(now),
+            });
+        }
+        failed
+    }
+
     /// The node-wide ledger, brought up to date at `now` (see
     /// [`Self::settle_node_total`]) on a copy, for reads.
     pub fn node_total_at(&self, now: i64) -> NodeDailyTotal {
@@ -270,7 +350,9 @@ impl super::PairingFile {
         for entry in total
             .entries
             .iter_mut()
-            .filter(|e| !recorded.contains(&e.op_id) && e.op_id != AGGREGATE && !e.op_id.starts_with(CARRIED))
+            .filter(|e| {
+                !recorded.contains(&e.op_id) && e.op_id != AGGREGATE && e.op_id != UNSEALED && !e.op_id.starts_with(CARRIED)
+            })
         {
             let grant = grants.iter().find(|g| g.op_id == entry.op_id && g.client_id == entry.client_id);
             match grant.and_then(|g| g.budget.as_ref().map(|b| (g, b))) {

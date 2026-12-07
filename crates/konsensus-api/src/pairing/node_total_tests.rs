@@ -201,6 +201,7 @@ fn a_clock_that_jumps_forward_and_back_forgets_nothing() {
                 TotalEntry { op_id: "a".into(), client_id: "x".into(), opened_at: t - 600, committed_msat: 1_500_000, ended_at: Some(t - 60) },
                 TotalEntry { op_id: "b".into(), client_id: "y".into(), opened_at: t - 300, committed_msat: 900_000, ended_at: Some(t) },
             ],
+            seal: None,
         }),
         ..PairingFile::default()
     };

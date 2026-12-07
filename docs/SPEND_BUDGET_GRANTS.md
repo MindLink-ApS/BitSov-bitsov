@@ -599,6 +599,23 @@ back finds them counting again. A store from before the total starts from every
 allowance window, earlier merged windows included, even those that do not count
 at that moment, so a clock corrected after the upgrade finds them counting.
 
+The total is checked at every use of a window, in the same spend gate as a
+weekly budget's ledger, not only when the window opens: the ledger must hold
+exactly one entry for the window, on its pairing, counting at least its budget
+while it can spend, and everything that counts must add up to no more than
+2,500 sats. Otherwise the window pays nothing more, whichever pairing it is on.
+
+On a start that holds the owner key, the ledger carries the node's seal, as the
+owner key history and device-approved budgets do (see
+[OWNER-APPROVALS](v2/OWNER-APPROVALS.md)). A ledger edited on disk, emptied,
+removed from a v10 store or stripped of its seal fails closed at the next such
+start: every budget an owner device approved (self-approved ones included) is
+removed, the whole total counts as spent from that start for the next day, and
+until then no allowance window opens or pays. Spend the owner approves, at the
+console or from an owner device, is outside the total and still works. A start
+without the owner key writes the ledger without a new seal, so the next start
+with the key treats a ledger it changed as edited.
+
 When the total has no room:
 
 - on a node with an owner console, the request takes the owner path as
