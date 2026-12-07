@@ -1240,7 +1240,7 @@ impl LdkProvider {
     fn contact_route_hints(
         &self,
         dest: &bitcoin::secp256k1::PublicKey,
-    ) -> Vec<ldk_node::lightning::routing::router::RouteHint> {
+    ) -> crate::contact_hops::ContactHints {
         let first_hop_peers: Vec<_> = self
             .node
             .list_channels()
@@ -1249,7 +1249,7 @@ impl LdkProvider {
             .map(|c| c.counterparty_node_id)
             .collect();
         self.contact_hops
-            .hints_to(dest, &self.node.node_id(), &first_hop_peers)
+            .build(dest, &self.node.node_id(), &first_hop_peers)
     }
 
     fn remember_invoice_expiry(&self, hash: &str, expires_at: u64) -> Result<(), LightningError> {
@@ -1408,8 +1408,12 @@ impl LdkProvider {
             while let Some(event) = rx.recv().await {
                 Self::log_event(&event);
                 if let Some((hash, failed)) = outgoing_terminal_hash(&event) {
-                    if let Some(payee) = route_hints.settled(&hash, failed) {
-                        contact_hops.send_failed(&payee);
+                    // Only the contact hops a failed send carried are blamed;
+                    // a send that carried none leaves the contact store alone.
+                    if let Some(f) = route_hints.settled(&hash, failed) {
+                        if !f.contact.is_empty() {
+                            contact_hops.send_failed(&f.payee, &f.contact, f.payee_signed);
+                        }
                     }
                 }
                 if let Some(hash) = outgoing_update_hash(&event) {
@@ -3621,16 +3625,21 @@ fn dispatch_invoice_with_fee_limit<T>(
 /// Keysend with any private last hops the payee's own invoices advertised.
 /// Hints never widen the fee limit. A hinted send is tracked so a failure
 /// forgets the hints; a refusal before dispatch forgets them at once, so the
-/// caller's invoice fallback fetches fresh ones. A failed or refused send that
-/// carried contact-built hints also tells the contact store, which moves the
-/// owner of every contested key on the way behind the other claimants.
+/// caller's invoice fallback fetches fresh ones.
+///
+/// Contact-built hints (#687) only follow the payee's own: next to invoice
+/// hints, third-party hints are never added and owner-built ones only when
+/// they end in a channel the payee signed. A failed or refused send that
+/// carried contact hints keeps the payee's own hints (it cannot tell whose
+/// hop failed), withholds contact hints from later sends of that generation,
+/// and tells the contact store which contact hops it carried.
 fn dispatch_keysend_with_fee_limit<E>(
     amount: u64,
     dest: bitcoin::secp256k1::PublicKey,
     max_fee_msat: u64,
     hints: &crate::peer_route_hints::PeerRouteHints,
     contacts: &crate::contact_hops::ContactHops,
-    contact_hints: Vec<ldk_node::lightning::routing::router::RouteHint>,
+    contact_hints: crate::contact_hops::ContactHints,
     send: impl FnOnce(
         u64,
         bitcoin::secp256k1::PublicKey,
@@ -3638,29 +3647,37 @@ fn dispatch_keysend_with_fee_limit<E>(
         Vec<ldk_node::lightning::routing::router::RouteHint>,
     ) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E>,
 ) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E> {
-    let (learned, generation) = hints.snapshot(&dest).unwrap_or_default();
+    let (learned, generation, withheld) = hints.send_snapshot(&dest).unwrap_or_default();
+    let contact_hints = if withheld {
+        Vec::new()
+    } else {
+        crate::contact_hops::admissible(&learned, contact_hints)
+    };
     // Generation 0 is never a learned one, so a send with contact hints only
     // is tracked for its outcome without touching learned hints.
-    let contact_hinted = !contact_hints.is_empty();
-    let hinted = !learned.is_empty() || contact_hinted;
+    let hinted = !learned.is_empty() || !contact_hints.is_empty();
     // Held until the send is registered, so an outcome consumed before then
     // is kept for `track`; outcomes of other payments are not.
     let _dispatching = hinted.then(|| hints.begin_dispatch());
-    // Contact-built hops (#687) are added after the payee's own learned hints.
-    let route_hints = crate::contact_hops::merge_hints(learned, contact_hints);
+    // Contact-built hops are added after the payee's own learned hints.
+    let route_hints = crate::contact_hops::merge_hints(learned, contact_hints.clone());
     let result = send(amount, dest, Some(routing_fee_parameters(max_fee_msat)), route_hints);
     if hinted {
         // A terminal event consumed before this point is reconciled by
-        // `track`; failures forget only the generation this send used.
+        // `track_carrying`; failures touch only the generation this send used.
         let failed = match &result {
-            Ok(id) => hints.track(id.0, dest, generation).is_some(),
+            Ok(id) => hints.track_carrying(id.0, dest, generation, contact_hints),
             Err(_) => {
-                hints.forget(&dest, generation);
-                true
+                hints.failed(&dest, generation, !contact_hints.is_empty());
+                Some(crate::peer_route_hints::FailedSend {
+                    payee: dest,
+                    contact: contact_hints,
+                    payee_signed: generation != 0,
+                })
             }
         };
-        if failed && contact_hinted {
-            contacts.send_failed(&dest);
+        if let Some(f) = failed.filter(|f| !f.contact.is_empty()) {
+            contacts.send_failed(&f.payee, &f.contact, f.payee_signed);
         }
     }
     result

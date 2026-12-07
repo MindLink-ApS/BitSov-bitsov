@@ -91,7 +91,8 @@ async fn recover(lightning: &RecoveringLightning) {
 
 /// Contacts send their hops once on connect and again only on change. Hops
 /// that arrive while the backend is offline must reach it once it is back,
-/// latest list per contact, and a cleared list must stay cleared.
+/// latest list per contact, and a cleared list must stay cleared (but stay a
+/// claim on the contact's key, so it is replayed empty).
 #[tokio::test(start_paused = true)]
 async fn hops_shared_while_offline_reach_the_backend_after_recovery() {
     let learned: Learned = Default::default();
@@ -111,8 +112,9 @@ async fn hops_shared_while_offline_reach_the_backend_after_recovery() {
         vec![
             ("id-a".to_string(), a.clone(), vec![hop(1)]),
             ("id-b".to_string(), b.clone(), vec![hop(3)]),
+            ("id-c".to_string(), c.clone(), vec![]),
         ],
-        "latest offline share per contact is replayed once; cleared ones are not"
+        "latest offline share per contact is replayed once; cleared ones stay cleared"
     );
     // After recovery, shares go straight to the backend; nothing is replayed twice.
     lightning.learn_contact_route_hops("id-a", &a, &[hop(5)]).await;
@@ -120,8 +122,8 @@ async fn hops_shared_while_offline_reach_the_backend_after_recovery() {
         tokio::task::yield_now().await;
     }
     let got = learned.lock().unwrap().clone();
-    assert_eq!(got.len(), 3);
-    assert_eq!(got[2], ("id-a".to_string(), a, vec![hop(5)]));
+    assert_eq!(got.len(), 4);
+    assert_eq!(got[3], ("id-a".to_string(), a, vec![hop(5)]));
     lightning.shutdown().await.unwrap();
 }
 
@@ -141,5 +143,30 @@ async fn offline_hop_cache_is_bounded() {
     let got = learned.lock().unwrap().clone();
     assert_eq!(got.len(), crate::contact_hops::MAX_CONTACTS);
     assert!(got.iter().all(|(id, _, _)| id != "id-0"), "oldest dropped");
+    lightning.shutdown().await.unwrap();
+}
+
+/// Claims keep their order across an outage: a contact that claimed its key
+/// first with an empty list, then shared hops, is replayed before another
+/// identity that claimed the same key in between, so the backend still sees
+/// it as the key's owner.
+#[tokio::test(start_paused = true)]
+async fn offline_replay_keeps_claim_order() {
+    let learned: Learned = Default::default();
+    let lightning = offline_then_recovering(learned.clone()).await;
+    let b = "02".repeat(33);
+    lightning.learn_contact_route_hops("id-b", &b, &[]).await;
+    lightning.learn_contact_route_hops("id-x", &b, &[hop(1)]).await;
+    lightning.learn_contact_route_hops("id-b", &b, &[hop(2)]).await;
+    recover(&lightning).await;
+    let got = learned.lock().unwrap().clone();
+    assert_eq!(
+        got,
+        vec![
+            ("id-b".to_string(), b.clone(), vec![hop(2)]),
+            ("id-x".to_string(), b, vec![hop(1)]),
+        ],
+        "the older claim is replayed first"
+    );
     lightning.shutdown().await.unwrap();
 }

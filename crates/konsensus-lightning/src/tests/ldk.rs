@@ -1143,7 +1143,7 @@ fn invoice_and_keysend_ldk_call_arguments_include_exact_fee_ceiling() {
             ceiling,
             &hints,
             &Default::default(),
-            Vec::new(),
+            Default::default(),
             |amount, recipient, route, route_hints| {
                 assert_eq!(amount, 1000);
                 assert_eq!(recipient, dest);
@@ -1195,7 +1195,7 @@ fn keysend_reuses_private_last_hops_from_the_payees_paid_invoice() {
 
     let id = PaymentId([5; 32]);
     let seen = std::cell::RefCell::new(Vec::new());
-    let ok: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, &Default::default(), Vec::new(), |_, _, route, h| {
+    let ok: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, &Default::default(), Default::default(), |_, _, route, h| {
         assert_eq!(route.unwrap().max_total_routing_fee_msat, Some(5000));
         seen.borrow_mut().push(h);
         Ok(id)
@@ -1203,20 +1203,20 @@ fn keysend_reuses_private_last_hops_from_the_payees_paid_invoice() {
     assert_eq!(ok, Ok(id));
     assert_eq!(seen.borrow()[0], vec![hint.clone()], "payee's own hints reach the router");
     // Hints are filed under the signer only.
-    let _: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, other, 5000, &hints, &Default::default(), Vec::new(), |_, _, _, h| {
+    let _: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, other, 5000, &hints, &Default::default(), Default::default(), |_, _, _, h| {
         assert!(h.is_empty());
         Ok(PaymentId([6; 32]))
     });
     // A successful hinted keysend keeps them; an async failure forgets them.
     hints.settled(&id.0, false);
     assert_eq!(hints.for_payee(&payee), vec![hint.clone()]);
-    let _: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, &Default::default(), Vec::new(), |_, _, _, _| Ok(PaymentId([9; 32])));
+    let _: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, &Default::default(), Default::default(), |_, _, _, _| Ok(PaymentId([9; 32])));
     hints.settled(&[9; 32], true);
     assert!(hints.for_payee(&payee).is_empty());
     // The payment's terminal event can be consumed before dispatch returns:
     // the outcome still forgets the hints and leaves nothing pending.
     super::learn_invoice_route_hints(&hints, &invoice);
-    let early: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, &Default::default(), Vec::new(), |_, _, _, _| {
+    let early: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, &Default::default(), Default::default(), |_, _, _, _| {
         hints.settled(&[10; 32], true);
         Ok(PaymentId([10; 32]))
     });
@@ -1227,7 +1227,7 @@ fn keysend_reuses_private_last_hops_from_the_payees_paid_invoice() {
     // refreshes the route.
     super::learn_invoice_route_hints(&hints, &invoice);
     let refused: Result<PaymentId, &str> =
-        dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, &Default::default(), Vec::new(), |_, _, _, _| Err("no route"));
+        dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, &Default::default(), Default::default(), |_, _, _, _| Err("no route"));
     assert!(refused.is_err());
     assert!(hints.for_payee(&payee).is_empty());
 }
@@ -1261,7 +1261,7 @@ fn keysend_adds_contact_built_multi_hop_hints_after_invoice_hints() {
     let hints = crate::peer_route_hints::PeerRouteHints::default();
     let seen = std::cell::RefCell::new(Vec::new());
     let ok: Result<_, ()> =
-        dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, &contacts, built.clone(), |_, _, route, h| {
+        dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, &contacts, contacts.build(&payee, &us, &[c]), |_, _, route, h| {
             assert_eq!(route.unwrap().max_total_routing_fee_msat, Some(5000));
             seen.borrow_mut().push(h);
             Ok(PaymentId([3; 32]))
@@ -1273,7 +1273,7 @@ fn keysend_adds_contact_built_multi_hop_hints_after_invoice_hints() {
     assert_eq!(scids, vec![23, 34], "c forwards to d, d forwards to the payee");
     // A refusal before dispatch leaves the contact store alone.
     let refused: Result<PaymentId, &str> =
-        dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, &contacts, built.clone(), |_, _, _, _| Err("no route"));
+        dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, &contacts, contacts.build(&payee, &us, &[c]), |_, _, _, _| Err("no route"));
     assert!(refused.is_err());
     assert_eq!(contacts.hints_to(&payee, &us, &[c]), built);
 }
@@ -1313,8 +1313,8 @@ fn failed_contact_hinted_keysend_demotes_a_first_claimant() {
 
     // Refused before dispatch.
     let contacts = setup();
-    let built = contacts.hints_to(&payee, &us, &[c]);
-    assert_eq!(scids(&built), vec![vec![99]]);
+    let built = contacts.build(&payee, &us, &[c]);
+    assert_eq!(scids(&built.hints), vec![vec![99]]);
     let refused: Result<PaymentId, &str> =
         dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, &contacts, built, |_, _, _, _| Err("no route"));
     assert!(refused.is_err());
@@ -1322,23 +1322,104 @@ fn failed_contact_hinted_keysend_demotes_a_first_claimant() {
 
     // Dispatched, then failed.
     let contacts = setup();
-    let built = contacts.hints_to(&payee, &us, &[c]);
+    let built = contacts.build(&payee, &us, &[c]);
     let sent: Result<_, ()> =
         dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, &contacts, built, |_, _, _, _| Ok(PaymentId([5; 32])));
     assert!(sent.is_ok());
     assert_eq!(hints.pending_len(), 1, "contact-hinted sends are tracked");
     assert_eq!(scids(&contacts.hints_to(&payee, &us, &[c])), vec![vec![99]]);
-    let failed = hints.settled(&[5; 32], true);
-    assert_eq!(failed, Some(payee));
-    contacts.send_failed(&payee);
+    let failed = hints.settled(&[5; 32], true).expect("a tracked failure");
+    assert_eq!(failed.payee, payee);
+    assert_eq!(scids(&failed.contact), vec![vec![99]], "the carried contact hops");
+    assert!(!failed.payee_signed);
+    contacts.send_failed(&failed.payee, &failed.contact, failed.payee_signed);
     assert_eq!(scids(&contacts.hints_to(&payee, &us, &[c])), vec![vec![23, 34]]);
     // A success reports nothing to demote.
     let ok: Result<_, ()> = dispatch_keysend_with_fee_limit(
-        1000, payee, 5000, &hints, &contacts, contacts.hints_to(&payee, &us, &[c]),
+        1000, payee, 5000, &hints, &contacts, contacts.build(&payee, &us, &[c]),
         |_, _, _, _| Ok(PaymentId([6; 32])),
     );
     assert!(ok.is_ok());
     assert_eq!(hints.settled(&[6; 32], false), None);
+}
+
+/// Attack: a failure drops the payee's own hints. The payee signed an
+/// invoice hint `d → payee`; a third party claimed the payee's key and shares
+/// a cheap hop from our channel peer. The keysend carries the invoice hint
+/// first and the payee's own contact route after it, never the third party's
+/// hop. When that send fails, the payee-signed hints are kept and the payee
+/// is not demoted; the next send carries the payee's hints alone, and only if
+/// those fail by themselves are they forgotten. A failure that carried no
+/// contact hints reports nothing to the contact store.
+#[test]
+fn attack_failed_mixed_keysend_keeps_the_payees_signed_hints() {
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use konsensus_core::traits::lightning::RouteHop;
+    use ldk_node::lightning::ln::channelmanager::PaymentId;
+    use ldk_node::lightning::routing::router::RouteHint;
+    let secp = Secp256k1::new();
+    let k = |b: u8| SecretKey::from_slice(&[b; 32]).unwrap().public_key(&secp);
+    let (us, c, d, payee) = (k(1), k(2), k(3), k(4));
+    let share = |src: bitcoin::secp256k1::PublicKey, scid: u64, fee: u32| RouteHop {
+        src: src.to_string(),
+        scid,
+        fee_base_msat: fee,
+        fee_ppm: fee,
+        cltv_expiry_delta: 72,
+        htlc_minimum_msat: Some(1),
+        htlc_maximum_msat: None,
+    };
+    let scids = |hints: &[RouteHint]| -> Vec<Vec<u64>> {
+        hints.iter().map(|h| h.0.iter().map(|x| x.short_channel_id).collect()).collect()
+    };
+    let contacts = crate::contact_hops::ContactHops::default();
+    contacts.learn("id-d", d, &[share(c, 23, 10)]);
+    contacts.learn("id-payee", payee, &[share(d, 34, 10)]);
+    contacts.learn("id-other", payee, &[share(c, 99, 0)]);
+    let hints = crate::peer_route_hints::PeerRouteHints::default();
+    let invoice = vec![RouteHint(vec![crate::contact_hops::to_hint_hop(&payee, &share(d, 34, 10)).unwrap()])];
+    hints.learn(payee, &invoice);
+
+    let seen = std::cell::RefCell::new(Vec::new());
+    let send = |id: u8| {
+        let r: Result<_, ()> = dispatch_keysend_with_fee_limit(
+            1000, payee, 5000, &hints, &contacts, contacts.build(&payee, &us, &[c]),
+            |_, _, _, h| {
+                seen.borrow_mut().push(h);
+                Ok(PaymentId([id; 32]))
+            },
+        );
+        assert!(r.is_ok());
+        seen.borrow().last().cloned().unwrap()
+    };
+    let first = send(7);
+    assert_eq!(scids(&first), vec![vec![34], vec![23, 34]], "invoice first, never the third party's hop");
+    let failed = hints.settled(&[7; 32], true).expect("a tracked failure");
+    assert_eq!(scids(&failed.contact), vec![vec![23, 34]]);
+    assert!(failed.payee_signed);
+    contacts.send_failed(&failed.payee, &failed.contact, failed.payee_signed);
+    assert_eq!(hints.for_payee(&payee), invoice, "the payee's signed hints survive");
+    assert_eq!(contacts.owner(&payee).as_deref(), Some("id-payee"), "the payee is not demoted");
+
+    // The next send carries the payee's own hints alone.
+    let second = send(8);
+    assert_eq!(scids(&second), vec![vec![34]]);
+    let failed = hints.settled(&[8; 32], true).expect("a tracked failure");
+    assert!(failed.contact.is_empty(), "nothing for the contact store");
+    assert!(hints.for_payee(&payee).is_empty(), "failing alone, they are forgotten");
+    assert_eq!(contacts.owner(&payee).as_deref(), Some("id-payee"));
+
+    // A fresh invoice is a new generation: contact hints join again.
+    hints.learn(payee, &invoice);
+    assert_eq!(scids(&send(9)), vec![vec![34], vec![23, 34]]);
+    // A refusal before dispatch behaves the same as a later failure.
+    let refused: Result<PaymentId, &str> = dispatch_keysend_with_fee_limit(
+        1000, payee, 5000, &hints, &contacts, contacts.build(&payee, &us, &[c]),
+        |_, _, _, _| Err("no route"),
+    );
+    assert!(refused.is_err());
+    assert_eq!(hints.for_payee(&payee), invoice);
+    assert_eq!(contacts.owner(&payee).as_deref(), Some("id-payee"));
 }
 
 #[test]

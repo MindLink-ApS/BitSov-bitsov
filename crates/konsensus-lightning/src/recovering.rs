@@ -24,29 +24,33 @@ struct State {
 /// Route hops settled contacts shared while no backend existed, latest list
 /// per contact identity. Contacts send their list once on connect and again
 /// only when it changes, so without this a contact that connected during an
-/// outage would stay unroutable after recovery. Bounded like the backend's own
-/// store; replayed once into the backend when it comes up.
+/// outage would stay unroutable after recovery. An empty list is kept too: it
+/// is still that contact's claim on its Lightning key. Bounded like the
+/// backend's own store; replayed once into the backend when it comes up, in
+/// the order the claims started, so the backend sees the same claim ages.
 #[derive(Default)]
 struct PendingHops {
-    /// Contact identity → (its signed Lightning key, hops, update sequence).
-    by_contact: std::collections::HashMap<String, (String, Vec<RouteHop>, u64)>,
+    /// Contact identity → (its signed Lightning key, hops, update sequence,
+    /// sequence its claim on that key started).
+    by_contact: std::collections::HashMap<String, (String, Vec<RouteHop>, u64, u64)>,
     seq: u64,
 }
 
 impl PendingHops {
     fn remember(&mut self, contact_id: &str, contact_ln_pubkey: &str, hops: &[RouteHop]) {
-        if hops.is_empty() {
-            self.by_contact.remove(contact_id);
-            return;
-        }
         self.seq += 1;
+        let since = self
+            .by_contact
+            .get(contact_id)
+            .filter(|(ln, _, _, _)| ln == contact_ln_pubkey)
+            .map_or(self.seq, |(_, _, _, since)| *since);
         if !self.by_contact.contains_key(contact_id)
             && self.by_contact.len() >= crate::contact_hops::MAX_CONTACTS
         {
             if let Some(oldest) = self
                 .by_contact
                 .iter()
-                .min_by_key(|(_, (_, _, seq))| *seq)
+                .min_by_key(|(_, (_, _, seq, _))| *seq)
                 .map(|(id, _)| id.clone())
             {
                 self.by_contact.remove(&oldest);
@@ -56,16 +60,16 @@ impl PendingHops {
         kept.truncate(crate::contact_hops::MAX_HOPS_PER_CONTACT);
         self.by_contact.insert(
             contact_id.to_owned(),
-            (contact_ln_pubkey.to_owned(), kept, self.seq),
+            (contact_ln_pubkey.to_owned(), kept, self.seq, since),
         );
     }
 
-    /// Everything remembered, oldest share first, leaving the cache empty.
+    /// Everything remembered, oldest claim first, leaving the cache empty.
     fn take(&mut self) -> Vec<(String, String, Vec<RouteHop>)> {
         let mut all: Vec<_> = self.by_contact.drain().collect();
-        all.sort_by_key(|(_, (_, _, seq))| *seq);
+        all.sort_by_key(|(_, (_, _, _, since))| *since);
         all.into_iter()
-            .map(|(id, (ln, hops, _))| (id, ln, hops))
+            .map(|(id, (ln, hops, _, _))| (id, ln, hops))
             .collect()
     }
 }
