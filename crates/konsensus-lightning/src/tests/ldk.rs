@@ -1211,6 +1211,16 @@ fn keysend_reuses_private_last_hops_from_the_payees_paid_invoice() {
     let _: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, |_, _, _, _| Ok(PaymentId([9; 32])));
     hints.settled(&[9; 32], true);
     assert!(hints.for_payee(&payee).is_empty());
+    // The payment's terminal event can be consumed before dispatch returns:
+    // the outcome still forgets the hints and leaves nothing pending.
+    super::learn_invoice_route_hints(&hints, &invoice);
+    let early: Result<_, ()> = dispatch_keysend_with_fee_limit(1000, payee, 5000, &hints, |_, _, _, _| {
+        hints.settled(&[10; 32], true);
+        Ok(PaymentId([10; 32]))
+    });
+    assert!(early.is_ok());
+    assert!(hints.for_payee(&payee).is_empty());
+    assert_eq!(hints.pending_len(), 0);
     // A refusal before dispatch also forgets them, so the invoice fallback
     // refreshes the route.
     super::learn_invoice_route_hints(&hints, &invoice);
