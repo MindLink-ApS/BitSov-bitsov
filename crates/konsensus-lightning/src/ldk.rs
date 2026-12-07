@@ -3653,14 +3653,17 @@ fn dispatch_keysend_with_fee_limit<E>(
     } else {
         crate::contact_hops::admissible(&learned, contact_hints)
     };
+    // Contact-built hops are added after the payee's own learned hints. Only
+    // the ones that made it past the cap and are not an invoice hint already
+    // are carried as contact hops, and only those are tracked and blamed.
+    let had_learned = !learned.is_empty();
+    let (route_hints, contact_hints) = crate::contact_hops::merge_carrying(learned, contact_hints);
     // Generation 0 is never a learned one, so a send with contact hints only
     // is tracked for its outcome without touching learned hints.
-    let hinted = !learned.is_empty() || !contact_hints.is_empty();
+    let hinted = had_learned || !contact_hints.is_empty();
     // Held until the send is registered, so an outcome consumed before then
     // is kept for `track`; outcomes of other payments are not.
     let _dispatching = hinted.then(|| hints.begin_dispatch());
-    // Contact-built hops are added after the payee's own learned hints.
-    let route_hints = crate::contact_hops::merge_hints(learned, contact_hints.clone());
     let result = send(amount, dest, Some(routing_fee_parameters(max_fee_msat)), route_hints);
     if hinted {
         // A terminal event consumed before this point is reconciled by

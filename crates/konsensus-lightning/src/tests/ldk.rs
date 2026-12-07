@@ -1422,6 +1422,82 @@ fn attack_failed_mixed_keysend_keeps_the_payees_signed_hints() {
     assert_eq!(contacts.owner(&payee).as_deref(), Some("id-payee"));
 }
 
+/// A keysend reports to the contact store only the contact hints it really
+/// dispatched. A contact hint cut by the hint cap, or identical to one of the
+/// payee's invoice hints, never left as a contact hop: its failure must not
+/// withhold the payee's hints or blame a contact.
+#[test]
+fn failed_keysend_reports_only_contact_hints_it_dispatched() {
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use konsensus_core::traits::lightning::RouteHop;
+    use ldk_node::lightning::ln::channelmanager::PaymentId;
+    use ldk_node::lightning::routing::router::RouteHint;
+    let secp = Secp256k1::new();
+    let k = |b: u8| SecretKey::from_slice(&[b; 32]).unwrap().public_key(&secp);
+    let (us, c, d, payee) = (k(1), k(2), k(3), k(4));
+    let share = |src: bitcoin::secp256k1::PublicKey, scid: u64| RouteHop {
+        src: src.to_string(),
+        scid,
+        fee_base_msat: 10,
+        fee_ppm: 10,
+        cltv_expiry_delta: 72,
+        htlc_minimum_msat: Some(1),
+        htlc_maximum_msat: None,
+    };
+    let signed = |src, scid| {
+        RouteHint(vec![crate::contact_hops::to_hint_hop(&payee, &share(src, scid)).unwrap()])
+    };
+    let contacts = crate::contact_hops::ContactHops::default();
+    contacts.learn("id-d", d, &[share(c, 23)]);
+    contacts.learn("id-payee", payee, &[share(d, 34)]);
+    let send = |hints: &crate::peer_route_hints::PeerRouteHints,
+                peers: &[bitcoin::secp256k1::PublicKey],
+                id: u8| {
+        let built = contacts.build(&payee, &us, peers);
+        assert!(!built.hints.is_empty(), "a contact hint is on offer");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let r: Result<_, ()> =
+            dispatch_keysend_with_fee_limit(1000, payee, 5000, hints, &contacts, built, |_, _, _, h| {
+                seen.borrow_mut().push(h);
+                Ok(PaymentId([id; 32]))
+            });
+        assert!(r.is_ok());
+        seen.into_inner().pop().unwrap()
+    };
+
+    // Cap: the payee's invoice fills every hint slot, so the admissible
+    // contact hint `c → d → payee` is cut by the merge.
+    let full: Vec<RouteHint> = std::iter::once(signed(d, 34))
+        .chain((1..crate::contact_hops::MAX_HINTS).map(|i| signed(k(50 + i as u8), 200 + i as u64)))
+        .collect();
+    let hints = crate::peer_route_hints::PeerRouteHints::default();
+    hints.learn(payee, &full);
+    assert_eq!(send(&hints, &[c], 11), full, "only the invoice hints were dispatched");
+    let failed = hints.settled(&[11; 32], true).expect("a tracked failure");
+    assert!(failed.contact.is_empty(), "no contact hint left with the send");
+    assert!(hints.for_payee(&payee).is_empty(), "invoice hints failing alone are forgotten");
+
+    // Duplicate: from our channel peer d the contact hint `d → payee` is the
+    // invoice hint itself.
+    let hints = crate::peer_route_hints::PeerRouteHints::default();
+    hints.learn(payee, &[signed(d, 34)]);
+    assert_eq!(send(&hints, &[d], 12), vec![signed(d, 34)]);
+    let failed = hints.settled(&[12; 32], true).expect("a tracked failure");
+    assert!(failed.contact.is_empty(), "the duplicate is the payee's own hint");
+    assert!(hints.for_payee(&payee).is_empty());
+
+    // A refusal before dispatch reports the same.
+    let hints = crate::peer_route_hints::PeerRouteHints::default();
+    hints.learn(payee, &full);
+    let refused: Result<PaymentId, &str> = dispatch_keysend_with_fee_limit(
+        1000, payee, 5000, &hints, &contacts, contacts.build(&payee, &us, &[c]),
+        |_, _, _, _| Err("no route"),
+    );
+    assert!(refused.is_err());
+    assert!(hints.for_payee(&payee).is_empty());
+    assert_eq!(contacts.owner(&payee).as_deref(), Some("id-payee"));
+}
+
 #[test]
 fn dispatch_error_classification_retains_ambiguous_liabilities() {
     use ldk_node::NodeError;

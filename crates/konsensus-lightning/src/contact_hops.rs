@@ -40,6 +40,12 @@
 //!
 //! Shared CLTV deltas above [`MAX_HOP_CLTV_EXPIRY_DELTA`] are dropped, so a
 //! contact cannot make us lock an HTLC for longer than our own settings would.
+//!
+//! The route search runs during payment dispatch under the store lock, and
+//! every settled identity may claim the same keys with its own parallel
+//! channels, so its memory and work are capped: one path per node and kind
+//! (owner-built or fallback) per depth, `MAX_FRONTIER` paths per depth and
+//! `MAX_SEARCH_EDGES` channels examined per search, owner-built ones first.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -65,6 +71,16 @@ pub(crate) const MAX_HINTS: usize = crate::peer_route_hints::MAX_HINTS_PER_PAYEE
 /// plus the 144-block final delta a hinted route needs at most 576 blocks,
 /// inside LDK's 1008-block default total that every send keeps.
 pub const MAX_HOP_CLTV_EXPIRY_DELTA: u16 = 144;
+/// Unfinished paths kept per search depth: at most one owner-built and one
+/// fallback path per node, the cheapest, owner-built ones first.
+const MAX_FRONTIER: usize = 64;
+/// Shared channels one route search may examine in total. Settled identities
+/// can all claim the same Lightning keys, so the graph is not trusted to be
+/// small; payment dispatch waits on this search under the store lock.
+const MAX_SEARCH_EDGES: usize = 8_192;
+// Owner-built work (one owner per key, at most MAX_HOPS_PER_CONTACT channels
+// into it) always fits in its half of the budget.
+const _: () = assert!(MAX_HINT_HOPS * MAX_FRONTIER * MAX_HOPS_PER_CONTACT <= MAX_SEARCH_EDGES / 2);
 
 /// What one contact identity shared: its claim on the Lightning key it
 /// signed, and the channels into that key (possibly none).
@@ -104,6 +120,7 @@ impl Inner {
         entries.sort_by_key(|e| (e.since, e.seq));
         let mut into: HashMap<PublicKey, Vec<(bool, &RouteHintHop)>> = HashMap::new();
         let mut owned: HashSet<PublicKey> = HashSet::new();
+        let mut seen: HashSet<(PublicKey, PublicKey, u64)> = HashSet::new();
         for entry in entries {
             // Sorted by claim age, so the first identity seen per key owns
             // it, even when it currently shares no hops.
@@ -113,15 +130,32 @@ impl Inner {
             }
             let list = into.entry(entry.ln).or_default();
             for hop in &entry.hops {
-                if !list.iter().any(|(_, h)| {
-                    h.src_node_id == hop.src_node_id && h.short_channel_id == hop.short_channel_id
-                }) {
+                if seen.insert((entry.ln, hop.src_node_id, hop.short_channel_id)) {
                     list.push((owner, hop));
                 }
             }
         }
         into
     }
+}
+
+/// Work one route search did, for bounding it in tests.
+#[derive(Default, Debug)]
+struct SearchStats {
+    /// Shared channels examined.
+    edges: usize,
+    /// Largest set of unfinished paths held at once.
+    peak_frontier: usize,
+}
+
+/// Fee a hop charges on a 1,000 sat payment, in msat: the yardstick for
+/// keeping the cheapest path into each node.
+fn hop_cost(hop: &RouteHintHop) -> u64 {
+    u64::from(hop.fees.base_msat).saturating_add(u64::from(hop.fees.proportional_millionths))
+}
+
+fn cost(path: &[RouteHintHop]) -> u64 {
+    path.iter().fold(0, |sum, hop| sum.saturating_add(hop_cost(hop)))
 }
 
 /// Hints built from contacts' shared channels for one payee.
@@ -277,15 +311,26 @@ impl ContactHops {
     /// visit a node twice, and use at most [`MAX_HINT_HOPS`] channels. Hints
     /// made only of hops shared by the owners of the keys they lead into are
     /// returned when there are any; hints with a third-party hop only when
-    /// there are none, marked as such.
+    /// there are none, marked as such. The search is bounded in memory and
+    /// work whatever contacts shared.
     pub(crate) fn build(
         &self,
         payee: &PublicKey,
         us: &PublicKey,
         first_hop_peers: &[PublicKey],
     ) -> ContactHints {
+        self.search(payee, us, first_hop_peers).0
+    }
+
+    fn search(
+        &self,
+        payee: &PublicKey,
+        us: &PublicKey,
+        first_hop_peers: &[PublicKey],
+    ) -> (ContactHints, SearchStats) {
+        let mut stats = SearchStats::default();
         if payee == us || first_hop_peers.is_empty() {
-            return ContactHints::default();
+            return (ContactHints::default(), stats);
         }
         let inner = self.lock();
         let inbound = inner.inbound();
@@ -293,57 +338,119 @@ impl ContactHops {
         let mut third_party: Vec<Vec<RouteHintHop>> = Vec::new();
         // Breadth-first from the payee backwards, so shorter hints come first.
         // Each path carries whether every hop in it came from a key's owner.
+        // Each depth keeps one owner-built and one fallback path per node (the
+        // cheapest), at most MAX_FRONTIER of them with owner-built ones first,
+        // and paths at the last depth only end as hints. Owner-built
+        // extensions are examined before fallback ones, each against half of
+        // MAX_SEARCH_EDGES: an owner shares at most MAX_HOPS_PER_CONTACT
+        // channels into its key, so owner-built work stays far below its half,
+        // and however many identities claim the same keys, their channels can
+        // only use up the fallback half. Memory and work are bounded whatever
+        // contacts shared, and a flood never hides the owners' routes.
+        const BUDGET: usize = MAX_SEARCH_EDGES / 2;
+        let (mut owner_edges, mut fallback_edges) = (0usize, 0usize);
         let mut frontier: Vec<(PublicKey, Vec<RouteHintHop>, bool)> =
             vec![(*payee, Vec::new(), true)];
-        for _ in 0..MAX_HINT_HOPS {
-            let mut next = Vec::new();
-            for (node, path, owned) in &frontier {
-                let Some(into) = inbound.get(node) else {
-                    continue;
-                };
-                for &(by_owner, hop) in into {
-                    let src = hop.src_node_id;
-                    if &src == us
-                        || &src == payee
-                        || path.iter().any(|h| h.src_node_id == src)
-                    {
+        for depth in 0..MAX_HINT_HOPS {
+            let last_depth = depth + 1 == MAX_HINT_HOPS;
+            let mut next: HashMap<(PublicKey, bool), (u64, Vec<RouteHintHop>)> = HashMap::new();
+            'pass: for fallback in [false, true] {
+                for (node, path, owned) in &frontier {
+                    let Some(into) = inbound.get(node) else {
                         continue;
-                    }
-                    let mut longer = Vec::with_capacity(path.len() + 1);
-                    longer.push(hop.clone());
-                    longer.extend(path.iter().cloned());
-                    let owned = *owned && by_owner;
-                    if first_hop_peers.contains(&src) {
-                        if owned {
-                            found.push(longer.clone());
-                            if found.len() >= MAX_HINTS {
-                                return ContactHints {
-                                    hints: found.into_iter().map(RouteHint).collect(),
-                                    third_party: false,
-                                };
-                            }
-                        } else if third_party.len() < MAX_HINTS {
-                            third_party.push(longer.clone());
+                    };
+                    // The owner's channels lead each list.
+                    let split = into.iter().take_while(|(by_owner, _)| *by_owner).count();
+                    let edges = match (fallback, *owned) {
+                        (false, true) => &into[..split],
+                        (false, false) => continue,
+                        (true, true) => &into[split..],
+                        (true, false) => &into[..],
+                    };
+                    let path_cost = cost(path);
+                    for &(_, hop) in edges {
+                        let spent = if fallback {
+                            &mut fallback_edges
+                        } else {
+                            &mut owner_edges
+                        };
+                        if *spent >= BUDGET {
+                            break 'pass;
                         }
+                        *spent += 1;
+                        stats.edges += 1;
+                        let src = hop.src_node_id;
+                        if &src == us
+                            || &src == payee
+                            || path.iter().any(|h| h.src_node_id == src)
+                        {
+                            continue;
+                        }
+                        let extend = || {
+                            let mut longer = Vec::with_capacity(path.len() + 1);
+                            longer.push(hop.clone());
+                            longer.extend(path.iter().cloned());
+                            longer
+                        };
+                        let owned = !fallback;
+                        if first_hop_peers.contains(&src) {
+                            if owned {
+                                found.push(extend());
+                                if found.len() >= MAX_HINTS {
+                                    return (
+                                        ContactHints {
+                                            hints: found.into_iter().map(RouteHint).collect(),
+                                            third_party: false,
+                                        },
+                                        stats,
+                                    );
+                                }
+                            } else if third_party.len() < MAX_HINTS {
+                                third_party.push(extend());
+                            }
+                        }
+                        if last_depth {
+                            continue;
+                        }
+                        let total = path_cost.saturating_add(hop_cost(hop));
+                        if next
+                            .get(&(src, owned))
+                            .is_some_and(|(kept, _)| *kept <= total)
+                        {
+                            continue;
+                        }
+                        next.insert((src, owned), (total, extend()));
                     }
-                    next.push((src, longer, owned));
                 }
             }
             if next.is_empty() {
                 break;
             }
-            frontier = next;
+            let mut next: Vec<_> = next.into_iter().collect();
+            next.sort_by_key(|((node, owned), (total, _))| (!*owned, *total, node.serialize()));
+            next.truncate(MAX_FRONTIER);
+            stats.peak_frontier = stats.peak_frontier.max(next.len());
+            frontier = next
+                .into_iter()
+                .map(|((node, owned), (_, path))| (node, path, owned))
+                .collect();
         }
         if found.is_empty() {
-            return ContactHints {
-                third_party: !third_party.is_empty(),
-                hints: third_party.into_iter().map(RouteHint).collect(),
-            };
+            return (
+                ContactHints {
+                    third_party: !third_party.is_empty(),
+                    hints: third_party.into_iter().map(RouteHint).collect(),
+                },
+                stats,
+            );
         }
-        ContactHints {
-            hints: found.into_iter().map(RouteHint).collect(),
-            third_party: false,
-        }
+        (
+            ContactHints {
+                hints: found.into_iter().map(RouteHint).collect(),
+                third_party: false,
+            },
+            stats,
+        )
     }
 
     /// The hints of [`Self::build`] alone.
@@ -408,17 +515,30 @@ pub(crate) fn admissible(learned: &[RouteHint], built: ContactHints) -> Vec<Rout
 
 /// Invoice-learned hints first (they come from the payee's own signature),
 /// then contact-built ones not already present, capped at [`MAX_HINTS`].
-pub(crate) fn merge_hints(mut learned: Vec<RouteHint>, built: Vec<RouteHint>) -> Vec<RouteHint> {
+#[cfg(test)]
+pub(crate) fn merge_hints(learned: Vec<RouteHint>, built: Vec<RouteHint>) -> Vec<RouteHint> {
+    merge_carrying(learned, built).0
+}
+
+/// [`merge_hints`], also returning the contact-built hints that made it in:
+/// the only ones a send carries as contact hops. A built hint cut by the cap
+/// or identical to an invoice hint is not among them.
+pub(crate) fn merge_carrying(
+    mut learned: Vec<RouteHint>,
+    built: Vec<RouteHint>,
+) -> (Vec<RouteHint>, Vec<RouteHint>) {
+    learned.truncate(MAX_HINTS);
+    let mut carried = Vec::new();
     for hint in built {
         if learned.len() >= MAX_HINTS {
             break;
         }
         if !learned.contains(&hint) {
-            learned.push(hint);
+            learned.push(hint.clone());
+            carried.push(hint);
         }
     }
-    learned.truncate(MAX_HINTS);
-    learned
+    (learned, carried)
 }
 
 #[cfg(test)]
@@ -881,5 +1001,109 @@ mod tests {
         assert!(built.hints.len() <= MAX_HINTS);
         assert!(built.hints.iter().all(|h| h.0.len() <= MAX_HINT_HOPS));
         assert_eq!(store.claims(), 40);
+    }
+
+    /// `per_layer` identities claim each key of a three-layer chain from the
+    /// payee that never reaches our channel peers, each sharing the cap of
+    /// parallel channels.
+    fn layered_flood(per_layer: usize) -> ContactHops {
+        let layers = [key(2), key(3), key(4), key(5)];
+        let store = ContactHops::default();
+        let mut scid = 1_000u64;
+        let mut ident = 0;
+        for w in layers.windows(2) {
+            let (into, from) = (w[0], w[1]);
+            for _ in 0..per_layer {
+                let hops: Vec<RouteHop> = (0..MAX_HOPS_PER_CONTACT)
+                    .map(|_| {
+                        scid += 1;
+                        shared(from, scid)
+                    })
+                    .collect();
+                ident += 1;
+                store.learn(&format!("id-flood-{ident}"), into, &hops);
+            }
+        }
+        assert_eq!(store.contacts(), 3 * per_layer);
+        store
+    }
+
+    /// Settled identities may all claim the same Lightning keys, each with
+    /// its own parallel channels. Twelve such identities used to grow
+    /// 64^3 = 262,144 unfinished paths (48 identities: gigabytes) during
+    /// payment dispatch, under the store lock; the search must stay small
+    /// and still end empty when our channel peer is unreachable.
+    #[test]
+    fn parallel_claims_on_shared_keys_cannot_blow_up_the_search() {
+        for per_layer in [4, 16] {
+            let store = layered_flood(per_layer);
+            let started = std::time::Instant::now();
+            let (built, stats) = store.search(&key(2), &key(1), &[key(9)]);
+            assert!(built.hints.is_empty());
+            assert!(
+                stats.peak_frontier <= MAX_FRONTIER,
+                "frontier grew to {}",
+                stats.peak_frontier
+            );
+            assert!(stats.edges <= MAX_SEARCH_EDGES, "examined {} edges", stats.edges);
+            assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        }
+    }
+
+    /// The same flood beside an honest line, by third parties claiming the
+    /// payee's and a middle node's keys: the owners' hint is still found and
+    /// still the only one offered.
+    #[test]
+    fn a_flood_on_shared_keys_does_not_hide_an_honest_route() {
+        let (store, k) = line();
+        let mut scid = 1_000u64;
+        for i in 0..8 {
+            let into = if i % 2 == 0 { k[3] } else { k[2] };
+            let hops: Vec<RouteHop> = (0..MAX_HOPS_PER_CONTACT)
+                .map(|_| {
+                    scid += 1;
+                    shared(key(40 + (i % 2) as u8), scid)
+                })
+                .collect();
+            store.learn(&format!("id-flood-{i}"), into, &hops);
+        }
+        let (built, stats) = store.search(&k[3], &k[0], &[k[1]]);
+        assert!(!built.third_party);
+        assert_eq!(all_scids(&built.hints), vec![vec![3, 4]]);
+        assert!(stats.peak_frontier <= MAX_FRONTIER);
+        assert!(stats.edges <= MAX_SEARCH_EDGES);
+    }
+
+    /// Every other identity the store holds claims the payee's key with the
+    /// cap of channels from distinct nodes, a dense fallback layer that
+    /// exhausts the search budget. The owners' route is examined first and is
+    /// still found; the work stays within the budget.
+    #[test]
+    fn a_dense_fallback_flood_cannot_crowd_out_the_owners_route() {
+        let (store, k) = line();
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let node = |i: u32| {
+            let mut b = [9u8; 32];
+            b[..4].copy_from_slice(&(i + 1).to_be_bytes());
+            PublicKey::from_secret_key(&secp, &bitcoin::secp256k1::SecretKey::from_slice(&b).unwrap())
+        };
+        let mut n = 0u32;
+        for i in 0..(MAX_CONTACTS - 4) {
+            // Half on the payee, half on the middle node D.
+            let into = if i % 2 == 0 { k[3] } else { k[2] };
+            let hops: Vec<RouteHop> = (0..MAX_HOPS_PER_CONTACT)
+                .map(|_| {
+                    n += 1;
+                    shared(node(n), 10_000 + u64::from(n))
+                })
+                .collect();
+            store.learn(&format!("id-dense-{i}"), into, &hops);
+        }
+        assert_eq!(store.claims(), MAX_CONTACTS);
+        let (built, stats) = store.search(&k[3], &k[0], &[k[1]]);
+        assert!(!built.third_party);
+        assert_eq!(all_scids(&built.hints), vec![vec![3, 4]]);
+        assert!(stats.peak_frontier <= MAX_FRONTIER, "frontier grew to {}", stats.peak_frontier);
+        assert!(stats.edges <= MAX_SEARCH_EDGES, "examined {} edges", stats.edges);
     }
 }
