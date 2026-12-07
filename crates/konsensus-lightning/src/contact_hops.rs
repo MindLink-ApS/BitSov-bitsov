@@ -20,6 +20,19 @@
 //! about its hops can make our routes through it fail, never move a payment's
 //! destination, amount or fee limit. The store is in memory and bounded; contacts send
 //! their list again after a restart and whenever it changes.
+//!
+//! When several identities sign the same Lightning key, the one that has
+//! claimed it longest is its owner; the others are third parties. Hints made
+//! only of hops shared by the owners of the keys they lead into are used, and
+//! third-party hops are withheld whenever such a hint exists, so a contact
+//! that signs a payee's key cannot put a short bogus hop in front of the
+//! payee's own. A failed or refused send to a payee moves the owner of every
+//! contested key on the way to it behind the other claimants, so a third
+//! party that claimed first costs at most one failed send before the next
+//! claimant's hops are used. Keys only one identity claims are unaffected.
+//!
+//! Shared CLTV deltas above [`MAX_HOP_CLTV_EXPIRY_DELTA`] are dropped, so a
+//! contact cannot make us lock an HTLC for longer than our own settings would.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -39,12 +52,22 @@ pub const MAX_HOPS_PER_CONTACT: usize = 16;
 pub(crate) const MAX_HINT_HOPS: usize = crate::peer_route_hints::MAX_HOPS_PER_HINT;
 /// Hints handed to the router per payment.
 pub(crate) const MAX_HINTS: usize = crate::peer_route_hints::MAX_HINTS_PER_PAYEE;
+/// Largest CLTV delta accepted for one shared hop (one day of blocks). Our
+/// own channels forward at LDK's default of 72 and at most 144 (the LSPS2
+/// service), so 144 covers every BitSov node. With [`MAX_HINT_HOPS`] such hops
+/// plus the 144-block final delta a hinted route needs at most 576 blocks,
+/// inside LDK's 1008-block default total that every send keeps.
+pub const MAX_HOP_CLTV_EXPIRY_DELTA: u16 = 144;
 
 /// What one contact identity shared: channels into the Lightning key it signed.
 struct Entry {
     ln: PublicKey,
     hops: Vec<RouteHintHop>,
     seq: u64,
+    /// When this identity's claim on `ln` started (or when it was last moved
+    /// behind the other claimants). The lowest value among the identities
+    /// claiming one key is that key's owner.
+    since: u64,
 }
 
 #[derive(Default)]
@@ -56,18 +79,23 @@ struct Inner {
 
 impl Inner {
     /// Channels into each Lightning key, across every identity that shared
-    /// hops into it (oldest share first, duplicates dropped).
-    fn inbound(&self) -> HashMap<PublicKey, Vec<&RouteHintHop>> {
+    /// hops into it, each marked `true` when shared by the key's owner. The
+    /// owner's hops come first and win over another identity's version of the
+    /// same channel; the rest follow by claim age (duplicates dropped).
+    fn inbound(&self) -> HashMap<PublicKey, Vec<(bool, &RouteHintHop)>> {
         let mut entries: Vec<&Entry> = self.entries.values().collect();
-        entries.sort_by_key(|e| e.seq);
-        let mut into: HashMap<PublicKey, Vec<&RouteHintHop>> = HashMap::new();
+        entries.sort_by_key(|e| (e.since, e.seq));
+        let mut into: HashMap<PublicKey, Vec<(bool, &RouteHintHop)>> = HashMap::new();
+        let mut owned: HashSet<PublicKey> = HashSet::new();
         for entry in entries {
+            // Sorted by claim age, so the first identity seen per key owns it.
+            let owner = owned.insert(entry.ln);
             let list = into.entry(entry.ln).or_default();
             for hop in &entry.hops {
-                if !list.iter().any(|h| {
+                if !list.iter().any(|(_, h)| {
                     h.src_node_id == hop.src_node_id && h.short_channel_id == hop.short_channel_id
                 }) {
-                    list.push(hop);
+                    list.push((owner, hop));
                 }
             }
         }
@@ -80,11 +108,12 @@ pub(crate) struct ContactHops {
     inner: Mutex<Inner>,
 }
 
-/// Convert a shared hop into a router hint hop. `None` for a malformed key or
-/// a hop that claims to start at the contact itself.
+/// Convert a shared hop into a router hint hop. `None` for a malformed key,
+/// a hop that claims to start at the contact itself, or a CLTV delta above
+/// [`MAX_HOP_CLTV_EXPIRY_DELTA`].
 pub(crate) fn to_hint_hop(contact: &PublicKey, hop: &RouteHop) -> Option<RouteHintHop> {
     let src: PublicKey = hop.src.parse().ok()?;
-    if &src == contact || hop.scid == 0 {
+    if &src == contact || hop.scid == 0 || hop.cltv_expiry_delta > MAX_HOP_CLTV_EXPIRY_DELTA {
         return None;
     }
     Some(RouteHintHop {
@@ -127,6 +156,13 @@ impl ContactHops {
         }
         inner.seq += 1;
         let seq = inner.seq;
+        // A re-share of the same key keeps the claim's age; a new or moved
+        // claim starts now, behind every identity already claiming that key.
+        let since = inner
+            .entries
+            .get(contact_id)
+            .filter(|e| e.ln == contact)
+            .map_or(seq, |e| e.since);
         if !inner.entries.contains_key(contact_id) && inner.entries.len() >= MAX_CONTACTS {
             if let Some(oldest) = inner
                 .entries
@@ -143,13 +179,61 @@ impl ContactHops {
                 ln: contact,
                 hops: kept,
                 seq,
+                since,
             },
         );
     }
 
+    /// A send to `payee` failed or was refused. Every key on the way to it
+    /// (the payee and the nodes up to [`MAX_HINT_HOPS`] channels back) that
+    /// several identities claim gets its owner moved behind the other
+    /// claimants, so the next send uses another claimant's hops. Keys only one
+    /// identity claims are left as they are.
+    pub(crate) fn send_failed(&self, payee: &PublicKey) {
+        let mut inner = self.lock();
+        let mut keys: Vec<PublicKey> = vec![*payee];
+        {
+            let inbound = inner.inbound();
+            let mut frontier = vec![*payee];
+            for _ in 1..MAX_HINT_HOPS {
+                let mut next = Vec::new();
+                for node in &frontier {
+                    for (_, hop) in inbound.get(node).into_iter().flatten() {
+                        if !keys.contains(&hop.src_node_id) {
+                            keys.push(hop.src_node_id);
+                            next.push(hop.src_node_id);
+                        }
+                    }
+                }
+                frontier = next;
+            }
+        }
+        for key in keys {
+            let mut claims: Vec<(u64, u64, &String)> = inner
+                .entries
+                .iter()
+                .filter(|(_, e)| e.ln == key)
+                .map(|(id, e)| (e.since, e.seq, id))
+                .collect();
+            if claims.len() < 2 {
+                continue;
+            }
+            claims.sort();
+            let owner = claims[0].2.clone();
+            inner.seq += 1;
+            let seq = inner.seq;
+            if let Some(entry) = inner.entries.get_mut(&owner) {
+                entry.since = seq;
+            }
+        }
+    }
+
     /// Hints that reach `payee` from one of our channel peers over contacts'
     /// shared channels, shortest first. Paths never pass through `us` or
-    /// visit a node twice, and use at most [`MAX_HINT_HOPS`] channels.
+    /// visit a node twice, and use at most [`MAX_HINT_HOPS`] channels. Hints
+    /// made only of hops shared by the owners of the keys they lead into are
+    /// returned when there are any; hints with a third-party hop only when
+    /// there are none.
     pub(crate) fn hints_to(
         &self,
         payee: &PublicKey,
@@ -162,15 +246,18 @@ impl ContactHops {
         let inner = self.lock();
         let inbound = inner.inbound();
         let mut found: Vec<Vec<RouteHintHop>> = Vec::new();
+        let mut third_party: Vec<Vec<RouteHintHop>> = Vec::new();
         // Breadth-first from the payee backwards, so shorter hints come first.
-        let mut frontier: Vec<(PublicKey, Vec<RouteHintHop>)> = vec![(*payee, Vec::new())];
+        // Each path carries whether every hop in it came from a key's owner.
+        let mut frontier: Vec<(PublicKey, Vec<RouteHintHop>, bool)> =
+            vec![(*payee, Vec::new(), true)];
         for _ in 0..MAX_HINT_HOPS {
             let mut next = Vec::new();
-            for (node, path) in &frontier {
+            for (node, path, owned) in &frontier {
                 let Some(into) = inbound.get(node) else {
                     continue;
                 };
-                for &hop in into {
+                for &(by_owner, hop) in into {
                     let src = hop.src_node_id;
                     if &src == us
                         || &src == payee
@@ -181,19 +268,27 @@ impl ContactHops {
                     let mut longer = Vec::with_capacity(path.len() + 1);
                     longer.push(hop.clone());
                     longer.extend(path.iter().cloned());
+                    let owned = *owned && by_owner;
                     if first_hop_peers.contains(&src) {
-                        found.push(longer.clone());
-                        if found.len() >= MAX_HINTS {
-                            return found.into_iter().map(RouteHint).collect();
+                        if owned {
+                            found.push(longer.clone());
+                            if found.len() >= MAX_HINTS {
+                                return found.into_iter().map(RouteHint).collect();
+                            }
+                        } else if third_party.len() < MAX_HINTS {
+                            third_party.push(longer.clone());
                         }
                     }
-                    next.push((src, longer));
+                    next.push((src, longer, owned));
                 }
             }
             if next.is_empty() {
                 break;
             }
             frontier = next;
+        }
+        if found.is_empty() {
+            found = third_party;
         }
         found.into_iter().map(RouteHint).collect()
     }
@@ -410,6 +505,109 @@ mod tests {
         // B's own empty share clears B's routes.
         store.learn(&id(b), b, &[]);
         assert!(store.hints_to(&b, &k[0], &[k[1]]).is_empty());
+    }
+
+    /// A bogus one-hop hint from one of our channel peers straight into B,
+    /// shared cheaply by another identity that signed B's key.
+    fn injected(from: PublicKey) -> RouteHop {
+        RouteHop {
+            fee_base_msat: 0,
+            fee_ppm: 0,
+            ..shared(from, 99)
+        }
+    }
+
+    /// Another settled identity signs B's Lightning key after B and shares a
+    /// cheap one-hop channel from our channel peer into B. It must not reach
+    /// the router while B's own route exists, however short and cheap it is.
+    #[test]
+    fn a_third_party_hop_into_the_payee_cannot_outrank_the_payees_own() {
+        let (store, k) = line();
+        let b = k[3];
+        store.learn("id-attacker", b, &[injected(k[1])]);
+        let hints = store.hints_to(&b, &k[0], &[k[1]]);
+        let got: Vec<Vec<u64>> = hints.iter().map(scids).collect();
+        assert_eq!(got, vec![vec![3, 4]], "only B's own route is offered");
+        // Re-sharing does not make the attacker's claim older.
+        store.learn("id-attacker", b, &[injected(k[1])]);
+        assert_eq!(store.hints_to(&b, &k[0], &[k[1]]), hints);
+        // B refreshing its own share keeps B the owner.
+        store.learn(&id(b), b, &[shared(k[2], 4)]);
+        assert_eq!(store.hints_to(&b, &k[0], &[k[1]]), hints);
+    }
+
+    /// The same, when the other identity claimed B's key before B did: its
+    /// bogus hop is used once, and the failed send moves it behind B for good.
+    #[test]
+    fn a_failed_send_moves_a_third_party_that_claimed_first_behind_the_payee() {
+        let k = [key(1), key(2), key(3), key(4)];
+        let b = k[3];
+        let store = ContactHops::default();
+        store.learn("id-attacker", b, &[injected(k[1])]);
+        store.learn(&id(k[1]), k[1], &[shared(k[0], 2)]);
+        store.learn(&id(k[2]), k[2], &[shared(k[1], 3)]);
+        store.learn(&id(b), b, &[shared(k[2], 4)]);
+        let first: Vec<Vec<u64>> = store.hints_to(&b, &k[0], &[k[1]]).iter().map(scids).collect();
+        assert_eq!(first, vec![vec![99]]);
+        store.send_failed(&b);
+        let own = vec![vec![3, 4]];
+        let after: Vec<Vec<u64>> = store.hints_to(&b, &k[0], &[k[1]]).iter().map(scids).collect();
+        assert_eq!(after, own, "the failed claimant's hop is withheld");
+        // Clearing and re-sharing starts a new claim behind B.
+        store.learn("id-attacker", b, &[]);
+        store.learn("id-attacker", b, &[injected(k[1])]);
+        let again: Vec<Vec<u64>> = store.hints_to(&b, &k[0], &[k[1]]).iter().map(scids).collect();
+        assert_eq!(again, own);
+    }
+
+    /// An injected hop into a node in the middle of the route is withheld the
+    /// same way, and a failed send reaches contested keys behind the payee.
+    #[test]
+    fn a_third_party_hop_into_a_middle_node_is_withheld() {
+        let (store, k) = line();
+        let (d, b) = (k[2], k[3]);
+        // Another identity signs D's key and shares a cheaper channel into D.
+        store.learn("id-attacker", d, &[RouteHop { fee_base_msat: 0, ..shared(k[1], 77) }]);
+        let got: Vec<Vec<u64>> = store.hints_to(&b, &k[0], &[k[1]]).iter().map(scids).collect();
+        assert_eq!(got, vec![vec![3, 4]]);
+        // A failed send to B moves D's owner behind the other claimant.
+        store.send_failed(&b);
+        let got: Vec<Vec<u64>> = store.hints_to(&b, &k[0], &[k[1]]).iter().map(scids).collect();
+        assert_eq!(got, vec![vec![77, 4]]);
+    }
+
+    /// Failed sends never reorder keys that only one identity claims.
+    #[test]
+    fn a_failed_send_leaves_uncontested_routes_alone() {
+        let (store, k) = line();
+        let before = store.hints_to(&k[4], &k[0], &[k[1]]);
+        for _ in 0..3 {
+            store.send_failed(&k[4]);
+        }
+        assert_eq!(store.hints_to(&k[4], &k[0], &[k[1]]), before);
+        assert_eq!(before.len(), 1);
+    }
+
+    /// A contact's CLTV delta is capped: anything above one day of blocks is
+    /// dropped instead of reaching the router.
+    #[test]
+    fn a_shared_hop_above_the_cltv_cap_is_dropped() {
+        let c = key(2);
+        let with = |delta: u16| RouteHop {
+            cltv_expiry_delta: delta,
+            ..shared(key(3), 5)
+        };
+        assert!(to_hint_hop(&c, &with(MAX_HOP_CLTV_EXPIRY_DELTA)).is_some());
+        assert!(to_hint_hop(&c, &with(MAX_HOP_CLTV_EXPIRY_DELTA + 1)).is_none());
+        assert!(to_hint_hop(&c, &with(u16::MAX)).is_none());
+        let store = ContactHops::default();
+        store.learn(&id(c), c, &[with(u16::MAX)]);
+        assert_eq!(store.contacts(), 0, "nothing usable, nothing kept");
+        store.learn(&id(c), c, &[with(u16::MAX), RouteHop { scid: 6, ..with(144) }]);
+        let hints = store.hints_to(&c, &key(1), &[key(3)]);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].0[0].short_channel_id, 6);
+        assert_eq!(hints[0].0[0].cltv_expiry_delta, 144);
     }
 
     /// One identity holds one entry: a contact that moves to a new Lightning

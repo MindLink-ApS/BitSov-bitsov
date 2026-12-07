@@ -556,7 +556,7 @@ pub struct LdkProvider {
     route_hints: Arc<crate::peer_route_hints::PeerRouteHints>,
     /// Private channels into settled contacts, as they shared them, used to
     /// build multi-hop hints to payees behind several unannounced channels.
-    contact_hops: crate::contact_hops::ContactHops,
+    contact_hops: Arc<crate::contact_hops::ContactHops>,
 }
 
 impl std::fmt::Debug for LdkProvider {
@@ -1095,6 +1095,7 @@ impl LdkProvider {
         let (inbound_tx, _) = broadcast::channel(INBOUND_BROADCAST_CAPACITY);
         let (outgoing_tx, _) = broadcast::channel(OUTGOING_BROADCAST_CAPACITY);
         let route_hints: Arc<crate::peer_route_hints::PeerRouteHints> = Default::default();
+        let contact_hops: Arc<crate::contact_hops::ContactHops> = Default::default();
         Self::spawn_event_drainer(
             Arc::clone(&node),
             Arc::clone(&drainer_shutdown),
@@ -1103,6 +1104,7 @@ impl LdkProvider {
             outgoing_tx.clone(),
             config.lsps2_service.clone(),
             Arc::clone(&route_hints),
+            Arc::clone(&contact_hops),
         );
         Self::spawn_scb_timer(Arc::clone(&drainer_shutdown), scb_producer);
 
@@ -1175,7 +1177,7 @@ impl LdkProvider {
             invoice_expiries,
             network_watch: Some(network_watch),
             route_hints,
-            contact_hops: Default::default(),
+            contact_hops,
         };
         // Reconcile durable reservations against the selected chain source on
         // startup, then retry periodically. Source failure never unlocks coins.
@@ -1334,6 +1336,7 @@ impl LdkProvider {
     /// AFTER the event has been accepted into the channel, so a crash
     /// between accept and handled-mark would re-deliver the event on
     /// next start.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_event_drainer(
         node: Arc<LdkNode>,
         shutdown: Arc<AtomicBool>,
@@ -1342,6 +1345,7 @@ impl LdkProvider {
         outgoing_tx: broadcast::Sender<String>,
         lsps2_service: crate::lsps2_service::Lsps2ServiceConfig,
         route_hints: Arc<crate::peer_route_hints::PeerRouteHints>,
+        contact_hops: Arc<crate::contact_hops::ContactHops>,
     ) {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<ldk_node::Event>(64);
 
@@ -1404,7 +1408,9 @@ impl LdkProvider {
             while let Some(event) = rx.recv().await {
                 Self::log_event(&event);
                 if let Some((hash, failed)) = outgoing_terminal_hash(&event) {
-                    route_hints.settled(&hash, failed);
+                    if let Some(payee) = route_hints.settled(&hash, failed) {
+                        contact_hops.send_failed(&payee);
+                    }
                 }
                 if let Some(hash) = outgoing_update_hash(&event) {
                     // Err only means no settlement poll is waiting right now.
@@ -2208,6 +2214,7 @@ impl LightningProvider for LdkProvider {
             pubkey,
             max_fee_msat,
             &self.route_hints,
+            &self.contact_hops,
             self.contact_route_hints(&pubkey),
             |amount, dest, route, hints| {
                 self.node
@@ -2267,6 +2274,7 @@ impl LightningProvider for LdkProvider {
             pubkey,
             self.routing_fee_policy.ceiling(amount_msat, None),
             &self.route_hints,
+            &self.contact_hops,
             self.contact_route_hints(&pubkey),
             |amount, dest, route, hints| {
                 self.node
@@ -3613,12 +3621,15 @@ fn dispatch_invoice_with_fee_limit<T>(
 /// Keysend with any private last hops the payee's own invoices advertised.
 /// Hints never widen the fee limit. A hinted send is tracked so a failure
 /// forgets the hints; a refusal before dispatch forgets them at once, so the
-/// caller's invoice fallback fetches fresh ones.
+/// caller's invoice fallback fetches fresh ones. A failed or refused send that
+/// carried contact-built hints also tells the contact store, which moves the
+/// owner of every contested key on the way behind the other claimants.
 fn dispatch_keysend_with_fee_limit<E>(
     amount: u64,
     dest: bitcoin::secp256k1::PublicKey,
     max_fee_msat: u64,
     hints: &crate::peer_route_hints::PeerRouteHints,
+    contacts: &crate::contact_hops::ContactHops,
     contact_hints: Vec<ldk_node::lightning::routing::router::RouteHint>,
     send: impl FnOnce(
         u64,
@@ -3628,7 +3639,10 @@ fn dispatch_keysend_with_fee_limit<E>(
     ) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E>,
 ) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E> {
     let (learned, generation) = hints.snapshot(&dest).unwrap_or_default();
-    let hinted = !learned.is_empty();
+    // Generation 0 is never a learned one, so a send with contact hints only
+    // is tracked for its outcome without touching learned hints.
+    let contact_hinted = !contact_hints.is_empty();
+    let hinted = !learned.is_empty() || contact_hinted;
     // Held until the send is registered, so an outcome consumed before then
     // is kept for `track`; outcomes of other payments are not.
     let _dispatching = hinted.then(|| hints.begin_dispatch());
@@ -3638,9 +3652,15 @@ fn dispatch_keysend_with_fee_limit<E>(
     if hinted {
         // A terminal event consumed before this point is reconciled by
         // `track`; failures forget only the generation this send used.
-        match &result {
-            Ok(id) => hints.track(id.0, dest, generation),
-            Err(_) => hints.forget(&dest, generation),
+        let failed = match &result {
+            Ok(id) => hints.track(id.0, dest, generation).is_some(),
+            Err(_) => {
+                hints.forget(&dest, generation);
+                true
+            }
+        };
+        if failed && contact_hinted {
+            contacts.send_failed(&dest);
         }
     }
     result

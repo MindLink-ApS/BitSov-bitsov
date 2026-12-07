@@ -132,8 +132,14 @@ impl PeerRouteHints {
     }
 
     /// Remember a dispatched hinted keysend until it settles or fails. An
-    /// outcome that already arrived is applied now instead.
-    pub(crate) fn track(&self, payment_hash: [u8; 32], payee: PublicKey, generation: u64) {
+    /// outcome that already arrived is applied now instead; the payee is
+    /// returned when that outcome was a failure.
+    pub(crate) fn track(
+        &self,
+        payment_hash: [u8; 32],
+        payee: PublicKey,
+        generation: u64,
+    ) -> Option<PublicKey> {
         let mut inner = self.lock();
         let early = inner
             .early
@@ -147,17 +153,19 @@ impl PeerRouteHints {
                 Self::forget_locked(&mut inner, &payee, generation);
             }
             Self::mark_done(&mut inner, payment_hash);
-            return;
+            return failed.then_some(payee);
         }
         if inner.pending.len() < MAX_PENDING || inner.pending.contains_key(&payment_hash) {
             inner.pending.insert(payment_hash, (payee, generation));
         }
+        None
     }
 
     /// Terminal outcome of an outgoing payment. A failed hinted keysend drops
     /// its payee's hints of the generation it used; a successful one keeps
     /// them. An outcome for a send not registered yet is kept for `track`.
-    pub(crate) fn settled(&self, payment_hash: &[u8; 32], failed: bool) {
+    /// Returns the payee of a tracked send that failed.
+    pub(crate) fn settled(&self, payment_hash: &[u8; 32], failed: bool) -> Option<PublicKey> {
         let mut inner = self.lock();
         match inner.pending.remove(payment_hash) {
             Some((payee, generation)) => {
@@ -165,6 +173,7 @@ impl PeerRouteHints {
                     Self::forget_locked(&mut inner, &payee, generation);
                 }
                 Self::mark_done(&mut inner, *payment_hash);
+                failed.then_some(payee)
             }
             None => {
                 // With no hinted send dispatching this is some other
@@ -174,12 +183,13 @@ impl PeerRouteHints {
                     || inner.done.contains(payment_hash)
                     || inner.early.iter().any(|(h, _)| h == payment_hash)
                 {
-                    return;
+                    return None;
                 }
                 if inner.early.len() >= MAX_EARLY_OUTCOMES {
                     inner.early.pop_front();
                 }
                 inner.early.push_back((*payment_hash, failed));
+                None
             }
         }
     }
