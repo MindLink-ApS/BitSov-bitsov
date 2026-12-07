@@ -975,10 +975,10 @@ async fn room_fanout_is_one_debited_call_and_refused_members_are_released() {
     }
     let body = json!({"recipient": id, "is_room": true, "kind": 100, "plaintext": "room"});
 
-    // The whole fan-out is one call: 2 × 1000 exceeds a 1999 per-call max,
+    // The whole fan-out is one call: a 1,000 leg exceeds a 999 per-call max,
     // so no member is paid.
     let token = fx
-        .grant(None, GrantTerms::new(10_000).per_call(1_999))
+        .grant(None, GrantTerms::new(10_000).per_call(999))
         .await;
     let (status, err) = fx
         .call(
@@ -1006,6 +1006,77 @@ async fn room_fanout_is_one_debited_call_and_refused_members_are_released() {
         .any(|r| r["recipient"] == other && r["status"] == "refused"));
     assert_eq!(fx.wallet.money(), 1);
     assert_eq!(fx.used(), 1_000, "only the settled member stays debited");
+}
+
+/// A room with the sender and three other members: one reachable peer and two
+/// members without a session. Returns the compose body and the member keys.
+async fn three_leg_room(fx: &Fx) -> (Value, String, String) {
+    let owner = auth_header(&fx.state);
+    let owner = owner.trim_start_matches("Bearer ");
+    let (_, room) = fx
+        .call("POST", "/api/v1/rooms", Some(json!({"name": "legs"})), Some(owner))
+        .await;
+    let id = room["id"].as_str().unwrap().to_string();
+    let (bb, cc) = ("bb".repeat(32), "cc".repeat(32));
+    for member in [fx.peer.to_hex(), bb.clone(), cc.clone()] {
+        let (status, _) = fx
+            .call(
+                "POST",
+                &format!("/api/v1/rooms/{id}/members"),
+                Some(json!({"node_id": member})),
+                Some(owner),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    (
+        json!({"recipient": id, "is_room": true, "kind": 100, "plaintext": "room"}),
+        bb,
+        cc,
+    )
+}
+
+#[tokio::test]
+async fn room_legs_are_capped_each_not_summed_and_paid_exactly_once() {
+    let fx = fixture().await;
+    let (body, bb, cc) = three_leg_room(&fx).await;
+    // 3 x 1,000 is above a 1,000 per-call max as a sum; each leg fits it.
+    let token = fx
+        .grant(None, GrantTerms::new(10_000).per_call(1_000))
+        .await;
+    let (status, receipt) = fx
+        .call("POST", "/api/v1/messages/compose", Some(body), Some(&token))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let rows = receipt["member_outcomes"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{receipt}");
+    for member in [&bb, &cc] {
+        assert!(rows
+            .iter()
+            .any(|r| r["recipient"] == *member && r["status"] == "refused"));
+    }
+    // Exactly one payment, for the one reachable member, and only its leg
+    // stays debited.
+    assert_eq!(fx.wallet.money(), 1);
+    assert_eq!(fx.wallet.fee_limits.lock().unwrap().len(), 1);
+    assert_eq!(fx.used(), 1_000);
+}
+
+#[tokio::test]
+async fn room_with_one_leg_over_its_contact_budget_pays_no_member() {
+    let fx = fixture().await;
+    let (body, _, cc) = three_leg_room(&fx).await;
+    let token = fx
+        .grant(None, GrantTerms::new(10_000).recipient(&cc, 500))
+        .await;
+    let (status, err) = fx
+        .call("POST", "/api/v1/messages/compose", Some(body), Some(&token))
+        .await;
+    assert_budget_exceeded(status, &err, "recipient");
+    assert_eq!(fx.wallet.money(), 0, "no leg is paid");
+    assert!(fx.wallet.fee_limits.lock().unwrap().is_empty());
+    assert!(fx.state.invoice_requests.lock().await.is_empty());
+    assert_eq!(fx.used(), 0);
 }
 
 #[tokio::test]

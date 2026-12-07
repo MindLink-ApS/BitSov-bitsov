@@ -100,6 +100,14 @@ was shown.
 
 The app shows the cost before Send: the sum of each member's quoted price.
 
+A paired app pays a room send from its budget grant as one reservation with
+one leg per member. Each leg, including its routing-fee ceiling, may be at
+most `min(per_call_max_msat, 6_000)` msat, and the whole send at most
+18,000 msat. If any leg or the total is over, or any other grant limit
+refuses a leg, nothing is reserved and no member is paid (409
+`budget_exceeded`, `reason` `per_call` or the limit that refused). See
+[spend budget grants](../SPEND_BUDGET_GRANTS.md).
+
 ## Receiving
 
 A room binding is inside the ciphertext, so the node cannot tell a room
