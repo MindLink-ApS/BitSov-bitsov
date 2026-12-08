@@ -5,6 +5,8 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- Route paid messages over private channel hops shared by settled contacts whose Lightning keys prove their identities, with bounded search and per-contact retries.
+
 - On a box that reads its password from a file or descriptor with `[pairing]
   unattended_device_approvals = true`, the enrolled owner devices are now the
   approval root, not the password: every owner device added or removed after

@@ -322,3 +322,25 @@ The run also exposed a funding-result bug: the production opener returns
 now shares close's existing ID parser, with a round-trip regression test. This
 fix enables the production push API to report its actual funding outcome; it
 does not change channel selection or reserve policy.
+
+
+## Proven contact route hops
+
+`LightningInfo.route_hops` optionally carries up to 16 private channels into
+its sender's own Lightning key. Settled contacts accept them only when both
+its identity binding and `ln_key_sig` verify (`AppState::proven_ln_key`). An
+unproven announcement clears that identity's earlier hops; empty shares do
+not create store entries. Hops never describe channels into third parties.
+Only usable private channels are shared, checked about once per second.
+Each contact receives the current share on promotion or reconnect; failed
+shares retry without requiring another channel change. Unpaid strangers
+receive no shares. The store is bounded and in memory, with no migration.
+
+Routing starts at one of our usable channel peers and adds at most three
+hinted channels, with no loops, CLTV delta at most 144, a frontier of 64 and
+an 8,192-edge search budget. Amount and HTLC bounds are applied before path
+pruning. When an invoice describes the same directed channel, its entire
+policy takes precedence, including fees, CLTV and HTLC bounds. Only contact
+shares actually carried by a dispatched payment are tracked; a failed send
+withdraws those generations until their contacts share again. Invoice hints
+and shares refreshed during an in-flight payment survive the failure.

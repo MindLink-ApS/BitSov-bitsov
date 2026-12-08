@@ -94,7 +94,11 @@ pub(crate) struct SessionHandlerDeps {
 /// Per-peer session negotiation cooldown to prevent DoS via rapid
 /// PrekeyOffer/SessionInit flooding. A whitelisted peer could otherwise
 /// force expensive X3DH computations + storage churn with no rate limit.
-pub(crate) const SESSION_NEGOTIATION_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const SESSION_NEGOTIATION_COOLDOWN: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
+#[path = "route_hop_share.rs"]
+mod route_hop_share;
 
 /// Periodic self-heal cadence for connected peers that have Noise transport
 /// but no bidirectional E2EE sending chain yet.
@@ -367,6 +371,13 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
     // Periodic E2EE self-heal. Transport supervision can reconnect peers after
     // restart/flap without a fresh application message; this loop makes the
     // session membrane repair itself without operator intervention.
+    let _route_hop_watch = route_hop_share::spawn(
+        identity.clone(),
+        transport.clone(),
+        lightning.clone(),
+        lightning_addr.clone(),
+        shutdown_rx.clone(),
+    );
     let mut lightning_was_ready = lightning.money_ready().await;
     let mut session_self_heal_interval = tokio::time::interval(SESSION_SELF_HEAL_INTERVAL);
     session_self_heal_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -944,9 +955,25 @@ async fn send_lightning_info(
             ln_addr: lightning_addr.clone(),
             identity_sig,
             ln_key_sig,
-            route_hops: Vec::new(),
+            route_hops: lightning.inbound_route_hops().await,
         };
-        if let Err(e) = transport.send_frame(peer_id, &ln_frame).await {
+        let Some((_, generation)) = transport
+            .privileged_connections()
+            .await
+            .into_iter()
+            .find(|(peer, _)| peer == peer_id)
+        else {
+            return;
+        };
+        if let Err(e) = transport
+            .share_lightning_info_within(
+                peer_id,
+                generation,
+                &ln_frame,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+        {
             warn!(peer = %peer_id, error = %e, "failed to send Lightning info");
         } else {
             if let Err(e) = funding_poll::emit_progress_step(
