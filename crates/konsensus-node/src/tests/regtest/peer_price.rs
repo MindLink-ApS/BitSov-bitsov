@@ -50,8 +50,35 @@ async fn real_ldk_peer_price_unknown_pays_the_peer_price() {
     let mut harry = app::App::start_priced(dir_h.path(), &chain, h.clone(), H_CHAT_MSAT).await;
     // The stateless quote gate deliberately quarantines the first second.
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    contacts(&mut alice, &mut harry).await;
+    // A first-contacts H and lists H as a contact. (No reply from H: that is
+    // the other direction, priced by A.)
     let h_id = *harry.state.identity.node_id();
+    {
+        use konsensus_core::traits::transport::MessageTransport;
+        let h_hex = h_id.to_hex();
+        let h_addr = harry.transport.listen_addr().unwrap().to_string();
+        alice.transport.connect(&h_id, &h_addr).await.unwrap();
+        wait("Noise connected", || harry.transport.is_connected(alice.state.identity.node_id())).await;
+        let (status, quote) = alice
+            .post("/api/v1/messages/first-contact/quote", json!({"recipient": h_hex}), false)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{quote}");
+        let grant = alice.service.grant_view_for(&alice.client).unwrap();
+        let (status, body) = alice
+            .post(
+                "/api/v1/pair/first-contact-grant",
+                json!({"client_id": alice.client, "grant_op_id": grant.op_id, "recipient": h_hex,
+                       "max_total_msat": quote["total_msat"], "contact_budget_msat": 200_000}),
+                true,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        alice.compose(&mut harry, "hello").await;
+        let (status, body) = alice
+            .post("/api/v1/peers", json!({"node_id": h_hex, "addr": h_addr, "auto_connect": false}), true)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
     wait("A holds H's verified Lightning key", || async {
         matches!(
             alice.state.peer_ln_pubkeys.lock().await.get(&h_id),
