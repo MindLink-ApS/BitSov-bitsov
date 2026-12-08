@@ -921,13 +921,12 @@ impl super::PairingFile {
         })
     }
 
-    /// A window opened from an allowance that no longer has it on record.
-    pub(super) fn has_orphan_allowance_window(&self) -> bool {
-        self.grants.iter().any(|g| {
-            g.granted_by == ALLOWANCE_GRANTED_BY
-                && g.budget.is_some()
-                && !Self::has_open_window(&self.allowances, g)
-        })
+    /// Whether `grant` is a window opened from an allowance that no longer
+    /// has it on record.
+    pub(super) fn is_orphan_allowance_window(&self, grant: &super::SpendGrant) -> bool {
+        grant.granted_by == ALLOWANCE_GRANTED_BY
+            && grant.budget.is_some()
+            && !Self::has_open_window(&self.allowances, grant)
     }
 
     /// Bring every allowance's ledger up to date with its grants: an open

@@ -667,8 +667,20 @@ impl PairingFile {
     /// With `continuity`, an expired grant still funding an admitted call is
     /// not dead yet.
     fn has_dead_grant(&self, now: i64, continuity: bool) -> bool {
-        self.has_orphan_allowance_window()
-            || self.grants.iter().any(|g| !g.is_kept(now, continuity))
+        self.has_dead_grant_except(now, continuity, |_| false)
+    }
+
+    /// [`Self::has_dead_grant`], passing over the grants `kept` picks.
+    fn has_dead_grant_except(
+        &self,
+        now: i64,
+        continuity: bool,
+        kept: impl Fn(&SpendGrant) -> bool,
+    ) -> bool {
+        self.grants
+            .iter()
+            .filter(|g| !kept(g))
+            .any(|g| self.is_orphan_allowance_window(g) || !g.is_kept(now, continuity))
             || self.front_door_grants.iter().any(|g| !g.is_live(now))
     }
 
@@ -4706,10 +4718,26 @@ impl PairingService {
     fn prune_expired_locked(&self, file: &mut PairingFile) -> Result<usize, PairingError> {
         let now = chrono::Utc::now().timestamp();
         let before = file.grants.len() + file.front_door_grants.len();
-        if file.has_dead_grant(now, self.call_continuity) {
+        let kept = |g: &SpendGrant| self.kept_for_sealed_start(file, g, now);
+        if file.has_dead_grant_except(now, self.call_continuity, kept) {
             self.persist(file)?;
         }
-        Ok(before - file.grants.len() - file.front_door_grants.len())
+        Ok(before.saturating_sub(file.grants.len() + file.front_door_grants.len()))
+    }
+
+    /// On a start that cannot seal: an ended window grant `file` holds
+    /// exactly as this start read it, with its budget record as read, which
+    /// every write puts back for the next start that can seal to check (see
+    /// `keep_device_budgets_as_read`).
+    /// It authorises nothing here, and no cleanup of this start can remove
+    /// it, so cleanup neither counts it as work nor schedules a wake for it:
+    /// otherwise each pass would rewrite the store and wake again at once.
+    fn kept_for_sealed_start(&self, file: &PairingFile, grant: &SpendGrant, now: i64) -> bool {
+        self.state_seal.is_none()
+            && !grant.is_live(now)
+            && self.budgets_as_read.get(&grant.client_id).is_some_and(|(record, grants)| {
+                grants.contains(grant) && file.allowances.get(&grant.client_id) == Some(record)
+            })
     }
 
     /// Delay to the next absolute expiry. Recheck wall-clock changes at least
@@ -4723,6 +4751,7 @@ impl PairingService {
             .file
             .grants
             .iter()
+            .filter(|g| !self.kept_for_sealed_start(&inner.file, g, now / 1000))
             .map(|g| if continuing(g) { g.expires_at.saturating_add(CALL_CONTINUITY_MAX_SECS) } else { g.expires_at })
             .chain(inner.file.front_door_grants.iter().map(|g| g.expires_at))
             .map(|at| at.saturating_mul(1000).saturating_sub(now).max(0) as u64)

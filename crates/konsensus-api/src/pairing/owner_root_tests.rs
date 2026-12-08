@@ -1420,3 +1420,66 @@ fn a_start_that_cannot_seal_and_removes_a_live_window_still_fails_closed() {
     assert!(!f.granted());
     assert!(!f.window(1_000_000));
 }
+
+/// A window grant kept on disk for the next sealed start is no work for the
+/// cleanup of a start that cannot seal: reads and the expiry sweep leave the
+/// store alone, the sweep does not wake at once for it, and the next sealed
+/// start still finds the budget intact.
+#[test]
+fn a_start_that_cannot_seal_does_not_rewrite_a_kept_window_again_and_again() {
+    let f = Fixture::weekly_with_window(false, 3_000_000);
+    let client = f.requester.client_id.clone();
+    {
+        // The window ended a minute ago, written by the sealed start that
+        // opened it before it ended.
+        let mut inner = f.svc.lock();
+        for grant in inner
+            .file
+            .grants
+            .iter_mut()
+            .filter(|g| g.client_id == client && g.granted_by == ALLOWANCE_GRANTED_BY)
+        {
+            let length = grant.expires_at - grant.granted_at;
+            grant.expires_at = now() - 60;
+            grant.granted_at = grant.expires_at - length;
+        }
+        let then = now() - 120;
+        f.svc.persist_with_clock(&mut inner.file, || then).unwrap();
+    }
+    let Fixture { dir, svc, owner, requester, key, key_id } = f;
+    drop(svc);
+    let unsealed = PairingService::open(dir.path(), NODE.into(), true)
+        .unwrap()
+        .with_device_authority_disabled(device::SEED_PASSWORD_NOT_TYPED);
+    let store = unsealed.file_path.clone();
+    let kept_on_disk = |store: &std::path::Path| {
+        let file: PairingFile = serde_json::from_slice(&std::fs::read(store).unwrap()).unwrap();
+        file.grants
+            .iter()
+            .any(|g| g.client_id == client && g.granted_by == ALLOWANCE_GRANTED_BY && !g.is_live(now()))
+    };
+    assert!(kept_on_disk(&store), "the ended window is kept on disk for the sealed start");
+    let written = || {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&store).unwrap().ino()
+    };
+    let before = written();
+    for _ in 0..3 {
+        unsealed.prune_expired_grants().unwrap();
+        drop(unsealed.lock());
+        assert!(
+            unsealed.grant_cleanup_delay() > std::time::Duration::ZERO,
+            "the sweep must not wake at once for a kept window"
+        );
+    }
+    assert_eq!(written(), before, "cleanup must not rewrite the store for a kept window");
+    assert!(unsealed.grant_view_for(&client).is_none());
+    // A real write still keeps the window on disk as it was read.
+    unsealed.persist(&mut unsealed.lock().file).unwrap();
+    assert!(kept_on_disk(&store));
+    drop(unsealed);
+    let f = Fixture { svc: open(dir.path(), false), dir, owner, requester, key, key_id };
+    let allowance = f.allowance().expect("the sealed start still verifies the kept budget");
+    assert_eq!(allowance.weekly_msat, Some(3_000_000));
+    assert!(!f.granted(), "the ended window authorises nothing");
+}
