@@ -344,3 +344,18 @@ policy takes precedence, including fees, CLTV and HTLC bounds. Only contact
 shares actually carried by a dispatched payment are tracked; a failed send
 withdraws those generations until their contacts share again. Invoice hints
 and shares refreshed during an in-flight payment survive the failure.
+
+`real_ldk_regtest_three_hop_line` funds and confirms A–B–C–D private channels,
+settles all contact pairs, then checks a no-proof/no-route control with
+nothing paid. Restoring D's proof and hop share allows one measured paid
+chat from A to D. The test checks delivery, acknowledgment, one additional
+settlement at each end, and the actual three-channel debit path. Run with
+local `BITCOIND_EXE` and `ELECTRS_EXE` set:
+
+```sh
+RUSTUP_TOOLCHAIN=1.99.1 CARGO_BUILD_JOBS=4 \
+REGTEST_TEST=regtest_e2e::real_ldk_regtest_three_hop_line \
+bash scripts/regress/regtest_e2e.sh
+```
+
+Success prints `THREE-HOP LINE PASS delivered=1 hops=3`.

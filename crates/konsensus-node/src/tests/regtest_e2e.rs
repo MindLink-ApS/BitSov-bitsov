@@ -2622,3 +2622,381 @@ async fn bitcoind_chain_source_pruned_and_full() {
         ldk.shutdown().await.unwrap();
     }
 }
+
+/// Four production app nodes, with only A--B--C--D private Lightning channels.
+/// Contact setup settles before the measured refusal and single-message send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
+async fn real_ldk_regtest_three_hop_line() {
+    use axum::http::StatusCode;
+    use konsensus_core::{
+        lightning_binding,
+        traits::{lightning::LightningError, transport::MessageTransport},
+    };
+    use konsensus_message::wire::Frame;
+    // A reply on the same ordered control stream proves the previous
+    // LightningInfo finished handling, including clearing/installing its hops.
+    async fn flush_info(from: &app::App, to: &app::App) {
+        let id = format!("hops-{}", uuid::Uuid::new_v4());
+        let (sent, received) = tokio::sync::oneshot::channel();
+        to.state
+            .invoice_requests
+            .lock()
+            .await
+            .insert(id.clone(), sent);
+        from.transport
+            .send_frame(
+                to.state.identity.node_id(),
+                &Frame::InvoiceError {
+                    request_id: id,
+                    reason: "regtest-control-barrier".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(5), received)
+            .await
+            .expect("ordered control barrier")
+            .unwrap()
+            .is_err());
+    }
+    let chain = infra::Chain::start().await;
+    let dirs = [(); 4].map(|_| tempfile::tempdir().unwrap());
+    let mut wallets = Vec::new();
+    let mut addresses = Vec::new();
+    for dir in &dirs {
+        let mut config = infra::lightning_config(dir.path(), &chain.url);
+        config.forward_to_private_channels = true;
+        addresses.push(config.listening_address.clone().unwrap());
+        let wallet = Arc::new(
+            LdkProvider::new(config)
+                .await
+                .unwrap()
+                .with_routing_fee_policy(routed_fee_policy()),
+        );
+        chain.fund(wallet.node()).await;
+        wallets.push(wallet);
+    }
+    let nodes: Vec<_> = wallets.iter().map(|w| w.node()).collect();
+    for i in 0..3 {
+        wallets[i]
+            .open_channel(
+                &nodes[i + 1].node_id().to_string(),
+                &addresses[i + 1],
+                1_000_000,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        chain.confirm_channel(nodes[i], nodes[i + 1], &nodes).await;
+    }
+    // Reverse liquidity for contact-setup replies, settled one private leg at
+    // a time. These fixture transfers precede every measured payment count.
+    for i in 0..3 {
+        let invoice = wallets[i + 1]
+            .create_invoice(100_000_000, "contact fixture liquidity", 600)
+            .await
+            .unwrap();
+        wallets[i].pay_invoice(&invoice.bolt11).await.unwrap();
+        settle(&wallets[i], &invoice.payment_hash).await;
+    }
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|n| n.list_channels().len())
+            .collect::<Vec<_>>(),
+        vec![1, 2, 2, 1]
+    );
+    assert!(nodes.iter().all(|n| n
+        .list_channels()
+        .iter()
+        .all(|c| !c.is_announced && c.is_usable)));
+    let mut apps = Vec::new();
+    for i in 0..4 {
+        apps.push(app::App::start(dirs[i].path(), &chain, wallets[i].clone()).await);
+    }
+    // Explicit owner admission of all contact pairs, before dialing. The
+    // measured path uses only privileged, mutually settled contacts below.
+    for i in 0..4 {
+        for j in 0..4 {
+            if i == j {
+                continue;
+            }
+            let (status, body) = apps[i].post("/api/v1/peers", json!({
+                "node_id": apps[j].state.identity.node_id().to_hex(),
+                "addr": apps[j].transport.listen_addr().unwrap().to_string(), "auto_connect": false,
+            }), true).await;
+            assert_eq!(status, StatusCode::OK, "contact setup: {body}");
+        }
+    }
+    for i in 0..4 {
+        for j in i + 1..4 {
+            apps[i]
+                .transport
+                .connect(
+                    apps[j].state.identity.node_id(),
+                    &apps[j].transport.listen_addr().unwrap().to_string(),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    wait("all four nodes exchange proven Lightning keys", || async {
+        for i in 0..4 {
+            if apps[i].transport.connected_privileged_peers().await.len() != 3 {
+                return false;
+            }
+            for j in 0..4 {
+                if i != j
+                    && apps[i]
+                        .state
+                        .proven_ln_key(apps[j].state.identity.node_id())
+                        .await
+                        != Some(nodes[j].node_id().to_string())
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+    .await;
+    // Settle every directed contact on the real messaging path before taking
+    // the baseline. This also waits for each pair's E2EE session and hop share.
+    for i in 0..4 {
+        for j in i + 1..4 {
+            let (left, right) = apps.split_at_mut(j);
+            left[i]
+                .compose(&mut right[0], "settled contact fixture")
+                .await;
+            right[0]
+                .compose(&mut left[i], "settled contact fixture reply")
+                .await;
+        }
+    }
+    // Allow every initial watcher snapshot to finish before deliberately
+    // withdrawing D's proof; the unchanged list must then stay withheld.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let d_id = *apps[3].state.identity.node_id();
+    let a_id = *apps[0].state.identity.node_id();
+    let d_key = nodes[3].node_id().to_string();
+    let d_hops = wallets[3].inbound_route_hops().await;
+    assert_eq!(d_hops.len(), 1);
+    let binding = lightning_binding::sign(&apps[3].state.identity, &d_key).unwrap();
+    // Valid identity binding, but deliberately missing Lightning-key proof:
+    // the authenticated announcement must withdraw D's previously stored hops.
+    apps[3]
+        .transport
+        .send_frame(
+            &a_id,
+            &Frame::LightningInfo {
+                ln_pubkey: d_key.clone(),
+                ln_addr: None,
+                identity_sig: binding.clone(),
+                ln_key_sig: String::new(),
+                route_hops: d_hops.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    flush_info(&apps[3], &apps[0]).await;
+    wait("D proof withdrawn at A", || async {
+        apps[0].state.proven_ln_key(&d_id).await.is_none()
+    })
+    .await;
+    let paid_before = settled_outgoing(&wallets[0]).await.len();
+    let received_before = wallets[3]
+        .list_payments(500)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.direction == PaymentDirection::Incoming && p.status == PaymentStatus::Settled)
+        .count();
+    let used_before = apps[0].used();
+    match wallets[0]
+        .keysend_with_fee_limit(&d_key, 2001, None, 100)
+        .await
+    {
+        Err(LightningError::PaymentNotDispatched(_)) => {}
+        other => panic!("missing D proof must give no route before dispatch: {other:?}"),
+    }
+    let (status, refusal) = apps[0]
+        .post(
+            "/api/v1/messages/compose",
+            json!({
+                "recipient": d_id.to_hex(), "kind": 0, "plaintext": "withheld D proof control",
+            }),
+            false,
+        )
+        .await;
+    assert!(
+        !status.is_success(),
+        "missing D hop share must refuse: {refusal}"
+    );
+    assert_eq!(settled_outgoing(&wallets[0]).await.len(), paid_before);
+    assert_eq!(apps[0].used(), used_before, "no debit on no-route refusal");
+    assert_eq!(
+        wallets[3]
+            .list_payments(500)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(
+                |p| p.direction == PaymentDirection::Incoming && p.status == PaymentStatus::Settled
+            )
+            .count(),
+        received_before
+    );
+    // D explicitly shares again with its node key's proof for its own identity.
+    let proof = wallets[3]
+        .sign_message(&konsensus_lightning::key_proof::signable_bytes(&d_id, &d_key).unwrap())
+        .await
+        .unwrap();
+    apps[3]
+        .transport
+        .send_frame(
+            &a_id,
+            &Frame::LightningInfo {
+                ln_pubkey: d_key,
+                ln_addr: None,
+                identity_sig: binding,
+                ln_key_sig: proof,
+                route_hops: d_hops,
+            },
+        )
+        .await
+        .unwrap();
+    flush_info(&apps[3], &apps[0]).await;
+    wait("D proven again at A", || async {
+        apps[0].state.proven_ln_key(&d_id).await.is_some()
+    })
+    .await;
+    let outbound = || {
+        (0..3)
+            .map(|i| {
+                nodes[i]
+                    .list_channels()
+                    .iter()
+                    .find(|c| c.counterparty_node_id == nodes[i + 1].node_id())
+                    .unwrap()
+                    .outbound_capacity_msat
+            })
+            .collect::<Vec<_>>()
+    };
+    // Let fixture commitment updates finish before measuring the one payment.
+    let mut previous = outbound();
+    let mut stable = std::time::Instant::now();
+    wait("fixture channel balances stable", || {
+        let current = outbound();
+        if current != previous {
+            previous = current;
+            stable = std::time::Instant::now();
+        }
+        let ready = stable.elapsed() >= Duration::from_secs(1);
+        async move { ready }
+    })
+    .await;
+    let before = outbound();
+    let mut acks = apps[0].state.ws_delivery_broadcast.subscribe();
+    let (left, right) = apps.split_at_mut(3);
+    right[0].received = right[0].state.ws_broadcast.subscribe();
+    let receipt = left[0]
+        .compose(&mut right[0], "three private hops, paid exactly once")
+        .await;
+    let hash = receipt["payment_hash"].as_str().expect("paid chat hash");
+    settle(&wallets[0], hash).await;
+    settle(&wallets[3], hash).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let ack = acks.recv().await.unwrap();
+            if ack.message_id == receipt["message_id"].as_str().unwrap() {
+                assert_eq!(ack.status, "delivered");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("D acknowledges the paid chat");
+    assert_eq!(receipt["amount_msat"], 2001);
+    assert_eq!(
+        settled_outgoing(&wallets[0]).await.len(),
+        paid_before + 1,
+        "one outgoing payment"
+    );
+    assert_eq!(
+        wallets[3]
+            .list_payments(500)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(
+                |p| p.direction == PaymentDirection::Incoming && p.status == PaymentStatus::Settled
+            )
+            .count(),
+        received_before + 1,
+        "one received payment"
+    );
+    let b_fee = hop_fee(
+        hop_policy(nodes[2], nodes[1]).unwrap(),
+        2001 + hop_fee(hop_policy(nodes[3], nodes[2]).unwrap(), 2001),
+    );
+    let c_fee = hop_fee(hop_policy(nodes[3], nodes[2]).unwrap(), 2001);
+    let expected = vec![2001 + b_fee + c_fee, 2001 + c_fee, 2001];
+    wait("three settled channel debits", || async {
+        before
+            .iter()
+            .zip(outbound())
+            .map(|(before, after)| before.saturating_sub(after))
+            .collect::<Vec<_>>()
+            == expected
+    })
+    .await;
+    // Assert the actual payment path by the reconciled debit on every channel,
+    // rather than merely counting a constructed hint. No alternative channels exist.
+    let payment_path: Vec<_> = before
+        .iter()
+        .zip(outbound())
+        .enumerate()
+        .filter(|(_, (before, after))| **before > *after)
+        .map(|(i, _)| nodes[i + 1].node_id())
+        .collect();
+    assert_eq!(
+        payment_path,
+        vec![nodes[1].node_id(), nodes[2].node_id(), nodes[3].node_id()]
+    );
+    assert_eq!(payment_path.len(), 3);
+    assert_eq!(
+        wallets[0].get_payment_status(hash).await.unwrap().fee_msat,
+        Some(b_fee + c_fee)
+    );
+    assert_eq!(apps[0].used() - used_before, 2001 + b_fee + c_fee);
+    let delivered = apps[3]
+        .state
+        .storage
+        .get_messages_for_recipient(&konsensus_core::Recipient::Node(d_id), 50, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        delivered
+            .iter()
+            .filter(|message| hex::encode(message.payment_proof.payment_hash) == hash)
+            .count(),
+        1,
+        "one paid envelope stored at D"
+    );
+    while let Ok(message) = apps[3].received.try_recv() {
+        assert_ne!(
+            hex::encode(message.envelope.payment_proof.payment_hash),
+            hash,
+            "no duplicate delivery of the measured chat"
+        );
+    }
+    for app in apps {
+        app.stop().await;
+    }
+    for wallet in &wallets {
+        wallet.shutdown().await.unwrap();
+    }
+    println!("THREE-HOP LINE PASS delivered=1 hops=3");
+}
