@@ -377,6 +377,7 @@ pub(crate) async fn run_price_refresh(
 ) {
     let refresh_interval = std::time::Duration::from_secs(600); // 10 minutes
     let mut last_prices: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut last_sent: Option<(std::time::Instant, u64)> = None;
     loop {
         tokio::select! {
             _ = tokio::time::sleep(refresh_interval) => {
@@ -401,9 +402,11 @@ pub(crate) async fn run_price_refresh(
                     }
                 }
 
-                // Only re-announce if prices actually changed
-                if meta.prices == last_prices {
-                    debug!("price table unchanged, skipping re-announcement");
+                // Re-announce when prices changed, and also before an
+                // unchanged table ages into stale at the receiver.
+                let changed = meta.prices != last_prices;
+                if !reannounce_due(changed, last_sent, meta.block_height, meta.valid_blocks) {
+                    debug!("price table unchanged and fresh, skipping re-announcement");
                     continue;
                 }
 
@@ -422,7 +425,8 @@ pub(crate) async fn run_price_refresh(
                     categories_changed = meta.prices.iter()
                         .filter(|(k, v)| last_prices.get(*k) != Some(v))
                         .count(),
-                    "price change detected — re-announcing to connected peers"
+                    changed,
+                    "re-announcing price table to connected peers"
                 );
 
                 for peer_id in &peers {
@@ -442,6 +446,7 @@ pub(crate) async fn run_price_refresh(
                     }
                 }
                 last_prices = meta.prices;
+                last_sent = Some((std::time::Instant::now(), meta.block_height));
             }
             _ = shutdown_rx.changed() => {
                 debug!("price refresh task shutting down");
@@ -449,6 +454,25 @@ pub(crate) async fn run_price_refresh(
             }
         }
     }
+}
+
+/// Receivers treat a price table as stale after one hour (compose
+/// `MAX_PRICE_AGE`) or once its block validity runs out. An unchanged table is
+/// therefore re-sent after half of each limit, so a quiet peer never ages out.
+pub(crate) const PRICE_REANNOUNCE_AFTER: std::time::Duration = std::time::Duration::from_secs(1800);
+
+/// Whether the price refresh tick should (re-)announce the table now.
+pub(crate) fn reannounce_due(
+    changed: bool,
+    last_sent: Option<(std::time::Instant, u64)>,
+    block_height: u64,
+    valid_blocks: u32,
+) -> bool {
+    let Some((sent_at, sent_height)) = last_sent else { return true };
+    if changed || sent_at.elapsed() >= PRICE_REANNOUNCE_AFTER {
+        return true;
+    }
+    valid_blocks > 0 && block_height >= sent_height.saturating_add(u64::from(valid_blocks / 2))
 }
 
 /// Spawns the `peer_ln_pubkeys` cleanup task — removes entries for peers

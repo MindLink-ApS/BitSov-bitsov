@@ -696,3 +696,43 @@ async fn call_cleanup_expires_an_unfetched_invite_and_shuts_down() {
     shutdown.send(true).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), worker).await.unwrap().unwrap();
 }
+
+mod price_reannounce {
+    use super::super::{reannounce_due, PRICE_REANNOUNCE_AFTER};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn first_tick_announces() {
+        assert!(reannounce_due(false, None, 100, 144));
+    }
+
+    #[test]
+    fn changed_prices_always_announce() {
+        assert!(reannounce_due(true, Some((Instant::now(), 100)), 100, 144));
+    }
+
+    #[test]
+    fn unchanged_and_recent_is_skipped() {
+        assert!(!reannounce_due(false, Some((Instant::now(), 100)), 101, 144));
+    }
+
+    #[test]
+    fn unchanged_table_is_resent_before_the_one_hour_receiver_limit() {
+        assert!(PRICE_REANNOUNCE_AFTER < Duration::from_secs(3600));
+        let Some(old) = Instant::now().checked_sub(PRICE_REANNOUNCE_AFTER) else { return };
+        assert!(reannounce_due(false, Some((old, 100)), 100, 144));
+    }
+
+    #[test]
+    fn unchanged_table_is_resent_at_half_its_block_validity() {
+        // Field case: table sent at 333738 with 144 valid blocks, still unchanged at 333837.
+        assert!(!reannounce_due(false, Some((Instant::now(), 333_738)), 333_809, 144));
+        assert!(reannounce_due(false, Some((Instant::now(), 333_738)), 333_810, 144));
+        assert!(reannounce_due(false, Some((Instant::now(), 333_738)), 333_837, 144));
+    }
+
+    #[test]
+    fn zero_validity_relies_on_the_wall_clock_only() {
+        assert!(!reannounce_due(false, Some((Instant::now(), 100)), 10_000, 0));
+    }
+}
