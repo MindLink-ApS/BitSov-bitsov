@@ -1452,7 +1452,7 @@ pub(crate) async fn ask_peer_price(
     state: &AppState,
     peer: &NodeId,
     kind: u16,
-    unknown: &dyn Fn() -> ApiError,
+    unknown: &(dyn Fn() -> ApiError + Sync),
 ) -> Result<u64, ApiError> {
     // No query is claimed or sent without a tip to check the answer against.
     crate::error::chain_tip(state).await?;
