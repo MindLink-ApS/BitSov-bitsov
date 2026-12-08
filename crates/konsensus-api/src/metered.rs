@@ -161,6 +161,9 @@ impl MeteredSpend {
                 CallRenewRefusal::Stale { max_call_minutes } => ApiError::Conflict(format!(
                     "this call's hold now covers {max_call_minutes} minutes, not the minutes named; nothing was reserved"))
                     .with_reason("call_hold_changed"),
+                CallRenewRefusal::TotalCap { max_minutes } => ApiError::Conflict(format!(
+                    "this node ends a call at {max_minutes} minutes in all ([calls] max_renewed_call_minutes); nothing was reserved"))
+                    .with_reason("call_total_cap"),
                 CallRenewRefusal::AboveConsent { reserved_msat, max_hold_msat } => ApiError::NotDispatched(format!(
                     "the renewed hold of {reserved_msat} msat exceeds caller consent of {max_hold_msat} msat; nothing was reserved"))
                     .with_reason("call_hold_above_consent"),

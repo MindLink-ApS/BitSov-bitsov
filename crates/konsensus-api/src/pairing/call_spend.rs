@@ -266,7 +266,8 @@ impl PairingService {
     /// the call after its window ended, was revoked or replaced. The caller
     /// names the minutes it last saw (`from_minutes`): a hold already renewed
     /// to `from_minutes + add_minutes` is answered as it is, any other change
-    /// is refused. The renewed total must stay within the caller's consent
+    /// is refused. The renewed call may cover at most the owner's `[calls]
+    /// max_renewed_call_minutes`. The renewed total must stay within the caller's consent
     /// (`max_hold_msat`), the owner's per-call allowance limit and the
     /// outbound liquidity not already promised to holds. One write; a
     /// refusal changes nothing but a breaker refusal observation.
@@ -294,6 +295,10 @@ impl PairingService {
         }
         if call.terms.max_call_minutes != from_minutes {
             return Err(CallRenewRefusal::Stale { max_call_minutes: call.terms.max_call_minutes });
+        }
+        let max_minutes = self.max_renewed_call_minutes;
+        if renewed.is_none_or(|minutes| minutes > max_minutes) {
+            return Err(CallRenewRefusal::TotalCap { max_minutes });
         }
         let ceiling = call.terms.per_block_msat.saturating_add(call.terms.per_block_fee_msat);
         let amount = ceiling.saturating_mul(u64::from(add_minutes));
@@ -338,10 +343,12 @@ impl PairingService {
             inner.file = before;
             return Err(CallRenewRefusal::Budget(BudgetRefusal::Ledger(error.to_string())));
         }
-        // Persistence may have pruned this grant at the expiry boundary.
-        let now = chrono::Utc::now().timestamp();
+        // The renewal is durable. Report the hold as written: with continuity
+        // on, a grant whose window closed during the write is kept, still
+        // funding this call, and the renewed minutes stand. Only a grant the
+        // write pruned (continuity off) leaves nothing to report.
         let status = inner.file.grants.iter()
-            .filter(|g| g.op_id == op_id && g.is_live(now))
+            .filter(|g| g.op_id == op_id)
             .filter_map(|g| g.budget.as_ref())
             .find_map(|b| b.call_reservations.get(&id))
             .map(|call| call.status())
@@ -784,6 +791,9 @@ pub(crate) enum CallRenewRefusal {
     Closed,
     /// The hold's minutes are not the ones the caller saw.
     Stale { max_call_minutes: u16 },
+    /// The renewed call would pass the owner's `[calls]
+    /// max_renewed_call_minutes`.
+    TotalCap { max_minutes: u16 },
     /// The renewed hold would pass what the caller agreed to.
     AboveConsent { reserved_msat: u64, max_hold_msat: u64 },
 }
