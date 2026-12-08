@@ -689,7 +689,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                             }
                         }
                     }
-                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, ln_key_sig, privileged } => {
+                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, ln_key_sig, privileged, .. } => {
                         if !privileged {
                             continue;
                         }
@@ -943,6 +943,7 @@ async fn send_lightning_info(
             ln_addr: lightning_addr.clone(),
             identity_sig,
             ln_key_sig,
+            route_hops: Vec::new(),
         };
         if let Err(e) = transport.send_frame(peer_id, &ln_frame).await {
             warn!(peer = %peer_id, error = %e, "failed to send Lightning info");

@@ -195,6 +195,8 @@ pub const MAX_STARTER_TXID_BYTES: usize = 128;
 /// Compressed keys are 66 hex characters; uncompressed hex is 130. The session
 /// handler still requires the compressed form.
 pub const MAX_LN_PUBKEY_BYTES: usize = 130;
+/// Private inbound channels carried by a LightningInfo announcement.
+pub const MAX_ROUTE_HOPS: usize = 16;
 
 /// Max UTF-8 bytes of `LightningInfo.ln_addr`.
 ///
@@ -529,6 +531,50 @@ mod bounded {
         }
 
         bounded_json::sequence(deserializer, CapVisitor)
+    }
+
+    pub fn route_hops<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<konsensus_core::traits::lightning::RouteHop>, D::Error> {
+        #[derive(Deserialize)]
+        struct Hop {
+            #[serde(deserialize_with = "limited_string::<_, MAX_LN_PUBKEY_BYTES>")]
+            src: String,
+            scid: u64,
+            fee_base_msat: u32,
+            fee_ppm: u32,
+            cltv_expiry_delta: u16,
+            #[serde(default)]
+            htlc_minimum_msat: Option<u64>,
+            #[serde(default)]
+            htlc_maximum_msat: Option<u64>,
+        }
+        struct Hops;
+        impl<'de> Visitor<'de> for Hops {
+            type Value = Vec<konsensus_core::traits::lightning::RouteHop>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, "at most {MAX_ROUTE_HOPS} route hops")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(hop) = seq.next_element::<Hop>()? {
+                    if out.len() == MAX_ROUTE_HOPS {
+                        return Err(de::Error::custom("too many route hops"));
+                    }
+                    out.push(konsensus_core::traits::lightning::RouteHop {
+                        src: hop.src,
+                        scid: hop.scid,
+                        fee_base_msat: hop.fee_base_msat,
+                        fee_ppm: hop.fee_ppm,
+                        cltv_expiry_delta: hop.cltv_expiry_delta,
+                        htlc_minimum_msat: hop.htlc_minimum_msat,
+                        htlc_maximum_msat: hop.htlc_maximum_msat,
+                    });
+                }
+                Ok(out)
+            }
+        }
+        bounded_json::sequence(deserializer, Hops)
     }
 
     /// Deserialize a `Vec<PeerExchangeEntry>` capped at
@@ -1111,6 +1157,13 @@ pub enum Frame {
             skip_serializing_if = "String::is_empty"
         )]
         ln_key_sig: String,
+        /// Channels into the sender's proven key, shared only with settled contacts.
+        #[serde(
+            default,
+            deserialize_with = "bounded::route_hops",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        route_hops: Vec<konsensus_core::traits::lightning::RouteHop>,
     },
 
     /// Price table announcement — a node's current pricing for all kind categories.
@@ -2560,6 +2613,7 @@ mod tests {
             ln_addr: Some("127.0.0.1:9735".into()),
             identity_sig: vec![7u8; 64],
             ln_key_sig: "d".repeat(104),
+            route_hops: Vec::new(),
         };
         let bytes = frame.to_bytes().unwrap();
         let decoded = Frame::from_bytes(&bytes).unwrap();
@@ -2569,7 +2623,9 @@ mod tests {
                 ln_addr,
                 identity_sig,
                 ln_key_sig,
+                route_hops,
             } => {
+                assert!(route_hops.is_empty());
                 assert_eq!(ln_pubkey, test_pubkey);
                 assert_eq!(ln_addr.as_deref(), Some("127.0.0.1:9735"));
                 assert_eq!(identity_sig, vec![7u8; 64]);
@@ -2599,6 +2655,7 @@ mod tests {
             ln_addr: None,
             identity_sig: vec![],
             ln_key_sig: String::new(),
+            route_hops: Vec::new(),
         };
         let json = String::from_utf8(unsigned.to_bytes().unwrap()).unwrap();
         assert!(!json.contains("identity_sig"));
@@ -2627,7 +2684,13 @@ mod tests {
             }
             _ => panic!("expected LightningInfo frame"),
         }
-        let unproven = Frame::LightningInfo { ln_pubkey: key.clone(), ln_addr: None, identity_sig: vec![1; 64], ln_key_sig: String::new() };
+        let unproven = Frame::LightningInfo {
+            ln_pubkey: key.clone(),
+            ln_addr: None,
+            identity_sig: vec![1; 64],
+            ln_key_sig: String::new(),
+            route_hops: Vec::new(),
+        };
         let json = String::from_utf8(unproven.to_bytes().unwrap()).unwrap();
         assert!(!json.contains("ln_key_sig"), "{json}");
         // A field this decoder does not know stands in for ours on an older one.

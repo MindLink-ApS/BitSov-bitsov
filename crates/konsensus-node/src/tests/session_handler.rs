@@ -3193,6 +3193,7 @@ fn demo_pre_payment_frames_count_without_retaining_strangers() {
                     ln_addr: Some("192.0.2.123:9735".into()),
                     identity_sig: vec![],
                     ln_key_sig: String::new(),
+                    route_hops: Vec::new(),
                     privileged,
                 },
                 ControlEvent::PeerExchangeRequested {

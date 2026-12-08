@@ -16,6 +16,7 @@ pub(super) struct Connection {
     replies: mpsc::Sender<Vec<u8>>,
     socket: socket2::Socket,
     closed: AtomicBool,
+    privileged: AtomicBool,
     pub(super) admission_paid: AtomicBool,
     /// Only E2EE repair after a verified paid deferral on this connection.
     session_repair: std::sync::Mutex<Option<Instant>>,
@@ -23,6 +24,16 @@ pub(super) struct Connection {
 }
 
 impl Connection {
+    pub(super) fn is_privileged(&self) -> bool {
+        self.privileged.load(Ordering::Acquire)
+    }
+    pub(super) fn mark_privileged(&self, state: &mut PeerConnection) -> bool {
+        let changed = !state.privileged;
+        state.privileged = true;
+        self.privileged.store(true, Ordering::Release);
+        changed
+    }
+
     pub(super) fn session_repair_active(&self) -> bool {
         self.session_repair.lock().unwrap_or_else(|e| e.into_inner())
             .is_some_and(|until| Instant::now() < until)
@@ -50,6 +61,7 @@ impl Connection {
             admission_paid: AtomicBool::new(false),
             session_repair: std::sync::Mutex::new(None),
             connected_at,
+            privileged: AtomicBool::new(state.privileged),
             state: Mutex::new(state),
             replies,
             socket,

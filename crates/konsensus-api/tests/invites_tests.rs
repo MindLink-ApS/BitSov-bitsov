@@ -913,6 +913,7 @@ async fn issued_invite_promotes_live_handshake_whitelist_without_restart() {
                     ln_addr: None,
                     identity_sig: vec![],
                     ln_key_sig: String::new(),
+                    route_hops: Vec::new(),
                 },
             )
             .await

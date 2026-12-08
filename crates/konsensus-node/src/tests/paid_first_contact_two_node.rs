@@ -1425,6 +1425,7 @@ async fn m8_paid_payee_gets_no_peer_exchange_lightning_or_gossip() {
                 ln_addr: None,
                 identity_sig: vec![],
                 ln_key_sig: String::new(),
+                route_hops: Vec::new(),
             },
         )
         .await

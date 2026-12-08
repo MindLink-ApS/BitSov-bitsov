@@ -1,7 +1,7 @@
 //! Frame send/receive, reader task.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 
@@ -89,6 +89,54 @@ impl NoiseTransport {
         if let Frame::PriceTable { trust_discount, .. } = frame {
             conn.advertised_trust_discount = Some(*trust_discount);
         }
+        Ok(())
+    }
+
+    /// Share only on this privileged connection. Bounded lock/write waits;
+    /// cancellation after encryption closes the connection before nonce reuse.
+    pub async fn share_lightning_info_within(
+        &self,
+        peer: &NodeId,
+        generation: Instant,
+        frame: &Frame,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let conn = self
+            .peers
+            .read()
+            .await
+            .get(peer)
+            .filter(|c| c.connected_at == generation)
+            .cloned()
+            .ok_or_else(|| TransportError::NotConnected(peer.to_hex()))?;
+        let bytes = frame
+            .to_bytes()
+            .map_err(|e| TransportError::WireProtocol(e.to_string()))?;
+        let mut state = tokio::time::timeout_at(deadline, conn.lock())
+            .await
+            .map_err(|_| TransportError::Timeout("peer writer busy".into()))?;
+        if conn.is_closed() || !state.privileged {
+            return Err(TransportError::NotConnected(peer.to_hex()));
+        }
+        tokio::time::timeout_at(deadline, state.writer.writable())
+            .await
+            .map_err(|_| TransportError::Timeout("peer socket busy".into()))?
+            .map_err(|e| TransportError::Other(e.to_string()))?;
+        let mut guard = MediaWriteGuard {
+            conn: &conn,
+            peer,
+            complete: false,
+        };
+        let encrypted = state
+            .noise
+            .encrypt(&bytes)
+            .map_err(|e| TransportError::NoiseError(e.to_string()))?;
+        tokio::time::timeout_at(deadline, write_noise_message(&mut state.writer, &encrypted))
+            .await
+            .map_err(|_| TransportError::Timeout("peer write stalled".into()))?
+            .map_err(|e| TransportError::Other(e.to_string()))?;
+        guard.complete = true;
         Ok(())
     }
 
@@ -291,8 +339,7 @@ impl NoiseTransport {
             Arc::clone(peers.get(peer)?)
         };
         let mut state = conn.lock().await;
-        if !state.privileged {
-            state.privileged = true;
+        if conn.mark_privileged(&mut state) {
             info!(peer = %peer, "promoted connection to privileged after settled payment (M1b)");
         }
         Some(conn.connected_at)
@@ -317,20 +364,23 @@ impl NoiseTransport {
     /// [`promote_to_privileged`]: NoiseTransport::promote_to_privileged
     /// [`connected_session_peers`]: NoiseTransport::connected_session_peers
     pub async fn connected_privileged_peers(&self) -> Vec<NodeId> {
-        // Scoped-clone the Arcs first so the `peers` read guard is not held across
-        // each `conn.lock().await` (same lock-ordering discipline as `send_frame`
-        // and `promote_to_privileged`).
-        let conns: Vec<(NodeId, Arc<Connection>)> = {
-            let peers = self.peers.read().await;
-            peers.iter().map(|(id, c)| (*id, Arc::clone(c))).collect()
-        };
-        let mut privileged = Vec::with_capacity(conns.len());
-        for (id, conn) in conns {
-            if conn.lock().await.privileged {
-                privileged.push(id);
-            }
-        }
-        privileged
+        self.privileged_connections()
+            .await
+            .into_iter()
+            .map(|(peer, _)| peer)
+            .collect()
+    }
+
+    /// Settled peers and their connection generation, without waiting on any
+    /// writer. Reconnects and newly privileged contacts need the current share.
+    pub async fn privileged_connections(&self) -> Vec<(NodeId, Instant)> {
+        self.peers
+            .read()
+            .await
+            .iter()
+            .filter(|(_, c)| c.is_privileged() && !c.is_closed())
+            .map(|(id, c)| (*id, c.connected_at))
+            .collect()
     }
 
     /// Permit only E2EE repair on this exact live connection until its deadline. Callers must
@@ -369,7 +419,8 @@ impl NoiseTransport {
         for (id, conn) in conns {
             if conn.admission_paid.load(std::sync::atomic::Ordering::Acquire)
                 || conn.session_repair_active()
-                || conn.lock().await.privileged {
+                || conn.is_privileged()
+            {
                 eligible.push(id);
             }
         }
@@ -731,6 +782,7 @@ pub(super) fn spawn_reader_task(
                     ln_addr,
                     identity_sig,
                     ln_key_sig,
+                    route_hops,
                 } => {
                     debug!(
                         peer = %peer_id,
@@ -745,6 +797,7 @@ pub(super) fn spawn_reader_task(
                             ln_addr,
                             identity_sig,
                             ln_key_sig,
+                    route_hops,
                             privileged,
                         })
                         .await

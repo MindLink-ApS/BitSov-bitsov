@@ -373,6 +373,7 @@ pub enum ControlEvent {
         /// identity (`konsensus_lightning::key_proof`). Empty from peers that
         /// do not prove their key; the binding above is unaffected by it.
         ln_key_sig: String,
+        route_hops: Vec<konsensus_core::traits::lightning::RouteHop>,
         /// M1b: privileged tag stamped from `conn.privileged` by the reader.
         /// `false` => the session handler DROPS this frame so a stranger cannot
         /// drive the durable onboarding write or queue an auto-channel open
@@ -1151,9 +1152,8 @@ impl MessageTransport for NoiseTransport {
         drop(wl);
         let conn = self.peers.read().await.get(peer).map(Arc::clone);
         if let Some(conn) = conn {
-            let mut conn = conn.lock().await;
-            if !conn.privileged {
-                conn.privileged = true;
+            let mut state = conn.lock().await;
+            if conn.mark_privileged(&mut state) {
                 info!(peer = %peer, "whitelisted a live connection: privileged without a reconnect");
             }
         }
@@ -2814,6 +2814,7 @@ mod tests {
                     ln_addr: None,
                     identity_sig: vec![],
                     ln_key_sig: String::new(),
+                    route_hops: Vec::new(),
                 },
                 false,
             ),
