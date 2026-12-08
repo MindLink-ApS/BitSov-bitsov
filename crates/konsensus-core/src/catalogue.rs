@@ -557,11 +557,14 @@ impl CatalogueEntryV2 {
             Some(1..=MAX_ENTRY_LIFETIME_SECS) => {}
             _ => return Err(CatalogueError::InvalidLifetime),
         }
-        check_v2_text(&self.release_tag, MAX_RELEASE_TAG, "release_tag")?;
+        check_v2_text(&self.name, MAX_NAME, "name", true)?;
+        check_v2_text(&self.summary, MAX_SUMMARY, "summary", false)?;
+        check_v2_text(&self.release_tag, MAX_RELEASE_TAG, "release_tag", true)?;
         check_v2_text(
             &self.publisher_key_fingerprint,
             MAX_PUBLISHER_KEY_FINGERPRINT,
             "publisher_key_fingerprint",
+            true,
         )
     }
 
@@ -586,6 +589,8 @@ fn check_v2_free_price_policy(price: &Price) -> Result<(), CatalogueError> {
 /// invalid UTF-8 are malformed; valid JSON with any other encoding or ordering
 /// is noncanonical. After field/policy checks, strict Ed25519 verifies the v2
 /// domain, then the expected network, issuance time and expiry are checked.
+/// `name`, `summary`, `release_tag` and `publisher_key_fingerprint` refuse
+/// Unicode control and format (Cf) characters. Version-1 text rules are unchanged.
 /// `issued_at` may be at most [`MAX_ENTRY_CLOCK_SKEW_SECS`] (5 minutes) ahead
 /// of `now`, and `now < expires_at` is required. Together with the 30-day
 /// lifetime cap, this bounds the acceptance window to 30 days plus that skew.
@@ -671,9 +676,14 @@ fn check_text(value: &str, max: usize, field: &'static str, required: bool) -> R
     Ok(())
 }
 
-// Keep the stricter release-metadata rules separate from the existing v1 fields.
-fn check_v2_text(value: &str, max: usize, field: &'static str) -> Result<(), CatalogueError> {
-    check_text(value, max, field, true)?;
+// Keep the stricter v2 text rules separate from v1, including optional summaries.
+fn check_v2_text(
+    value: &str,
+    max: usize,
+    field: &'static str,
+    required: bool,
+) -> Result<(), CatalogueError> {
+    check_text(value, max, field, required)?;
     // Unicode 17.0 General_Category=Format (Cf), including bidi and zero-width
     // controls: https://www.unicode.org/Public/17.0.0/ucd/extracted/DerivedGeneralCategory.txt
     if value.chars().any(|c| {
