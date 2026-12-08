@@ -28,8 +28,8 @@ reason = "Bundled libsqlite3-sys 0.28.0 is vulnerable to process-memory disclosu
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0620"
-ignoreUntil = 2026-12-29
-reason = "curve25519-dalek 4.1.3 via x25519-dalek 2.0.1 and ed25519-dalek 2.2.0. The scalar-multiplication bug is in the AVX-512 backend only (x86_64). For 4.0.0-4.1.3 that backend is selected only with a nightly compiler on a CPU with avx512ifma and avx512vl. All builds use an exact stable toolchain and no curve25519_dalek_backend cfg or AVX-512 target feature is set; scripts/check-dalek-backend.sh enforces both in CI. x25519-dalek's x-only path is unaffected; the ed25519 worst case is a valid signature reported as invalid. Not covered: local nightly builds on AVX-512 CPUs. Remove on the upgrade to curve25519-dalek >=5.1.0 with the matching x25519-dalek and ed25519-dalek majors. Expires 2026-12-29. Full scope: .cargo/audit.toml."
+ignoreUntil = 2027-02-03
+reason = "curve25519-dalek 4.1.3 via x25519-dalek 2.0.1 and ed25519-dalek 2.2.0. The scalar-multiplication bug is in the AVX-512 backend only (x86_64). For 4.0.0-4.1.3 that backend is selected only with a nightly compiler on a CPU with avx512ifma and avx512vl. All builds use an exact stable toolchain and no curve25519_dalek_backend cfg or AVX-512 target feature is set; scripts/check-dalek-backend.sh enforces both in CI. x25519-dalek's x-only path is unaffected; the ed25519 worst case is a valid signature reported as invalid. Not covered: local nightly builds on AVX-512 CPUs. Remove on the upgrade to curve25519-dalek >=5.1.0 with the matching x25519-dalek and ed25519-dalek majors. Re-triaged 2026-12-07: curve25519-dalek 4.1.3, x25519-dalek 2.0.1 and ed25519-dalek 2.2.0 unchanged; the only fix is the 5.x major, which touches identity and handshake crypto and needs its own reviewed upgrade; the stable-toolchain and no-AVX-512 guard still runs in CI. Expires 2027-02-03. Full scope: .cargo/audit.toml."
 
 [[IgnoredVulns]]
 id = "GHSA-82j2-j2ch-gfr8"
@@ -122,16 +122,17 @@ id = "GHSA-h2v8-394m-p7vv"
 ignoreUntil = 2027-02-03
 reason = "rustls Brotli certificate decompression; alias RUSTSEC-2026-0348. Only 0.21.12 matches, via pinned sqlx-core 0.8.0. That version has no certificate compression code and no brotli feature, and Cargo.lock has no brotli crate. rustls 0.21 has no fixed release: the fix is 0.23.46, which sqlx 0.8.0 cannot use, and newer sqlx is blocked by the sqlite conflict (#59). The rustls 0.23 copy is already 0.23.46. Remove on the sqlx/ldk-node upgrade (#59). Recheck if a new rustls 0.21 consumer or a brotli crate appears."
 
-# Maintenance-only notices for the chrono date/time stack (triage 2026-11-20).
+# Maintenance-only notices for the chrono date/time stack (triage 2026-11-20,
+# re-triage 2026-12-07).
 # No patched release exists; every version is listed. chrono-tz is already on
 # 0.10.4, whose optional build helper (chrono-tz-build) is no longer compiled.
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0543"
-ignoreUntil = 2026-12-20
-reason = "Maintenance-only notice for chrono 0.4.45; no vulnerability or patched release is identified and every version is listed. chrono is the runtime date/time type across the workspace (API timestamps and auth expiry, storage rows, calendar recurrence) and is also pulled in by sqlx 0.8.0 and ldk-node 0.7, so removing it is a dependency migration, not a lockfile bump. Recheck on any new chrono advisory, a maintained successor release, or a migration of the workspace date/time types. Expires 2026-12-20."
+ignoreUntil = 2027-02-03
+reason = "Maintenance-only notice for chrono 0.4.45; no vulnerability or patched release is identified and every version is listed. chrono is the runtime date/time type across the workspace (API timestamps and auth expiry, storage rows, calendar recurrence) and is also pulled in by sqlx 0.8.0 and ldk-node 0.7, so removing it is a dependency migration, not a lockfile bump. Recheck on any new chrono advisory, a maintained successor release, or a migration of the workspace date/time types. Re-triaged 2026-12-07: still no patched release (0.4.45 is the latest chrono); sqlx 0.8.0 and ldk-node 0.7 still depend on it. Expires 2027-02-03."
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0555"
-ignoreUntil = 2026-12-20
-reason = "Maintenance-only notice for chrono-tz 0.10.4; no vulnerability or patched release is identified and every version is listed. Its only consumer is konsensus-core calendar recurrence, which parses an IANA zone name (falling back to UTC) to keep local wall-clock times across DST. The 0.10 line bundles its zone data, so the unmaintained chrono-tz-build helper is no longer compiled. Recheck on any new chrono-tz advisory, a new consumer, or a stale IANA zone release; remove with the calendar's move off chrono-tz. Expires 2026-12-20."
+ignoreUntil = 2027-02-03
+reason = "Maintenance-only notice for chrono-tz 0.10.4; no vulnerability or patched release is identified and every version is listed. Its only consumer is konsensus-core calendar recurrence, which parses an IANA zone name (falling back to UTC) to keep local wall-clock times across DST. The 0.10 line bundles its zone data, so the unmaintained chrono-tz-build helper is no longer compiled. Recheck on any new chrono-tz advisory, a new consumer, or a stale IANA zone release; remove with the calendar's move off chrono-tz. Re-triaged 2026-12-07: still no patched release (0.10.4 is the latest chrono-tz) and konsensus-core is still the only consumer. Expires 2027-02-03."
