@@ -1,9 +1,11 @@
 //! An automated paired client pays an unlisted stranger under its owner's allowance.
-//! All compose requests use the paired token, including retries and refusals.
+//! Automated compose requests use the paired token, including retries and refusals.
+//! The behavioural control uses an otherwise identical sender's owner token.
 use super::*;
 use axum::http::StatusCode;
 use konsensus_api::control::{self, ControlRequest, ControlResponse};
 use konsensus_core::{NodeId, OwnerApprovalKey};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const TASK_ID: &str = "ai-peer:answer-stranger-task";
@@ -278,11 +280,14 @@ async fn automated_client_pays_stranger_under_owner_allowance() {
     books.reconcile(&pair, &sent).await;
     steps.pass("one-time owner OK: admission + message settled, paid_msat=4002");
 
+    operation_exists(&pair.caller, &first).await;
     let (status, retry) = pair
         .caller
         .post("/api/v1/messages/compose", first, false)
         .await;
     assert_eq!(status, StatusCode::OK, "{retry}");
+    assert_eq!(retry["accepted"], true);
+    assert_eq!(retry["delivered"], true);
     assert_eq!(retry["payment_hash"], hash);
     assert_eq!(
         retry["operation_id"],
@@ -384,6 +389,39 @@ async fn automated_client_pays_stranger_under_owner_allowance() {
 // Keep actual fees in these books: a ceiling is consent, not money spent.
 type RoutedLedger = BTreeMap<String, (u64, PaymentDirection, u64)>;
 type RoutedPayments = BTreeMap<String, (u64, u64)>;
+
+// Settled books deliberately ignore failed route probes. Refusals must also
+// leave these raw records unchanged, proving they never tried to pay.
+async fn failed_payments(wallet: &LdkProvider) -> Vec<String> {
+    let mut records: Vec<_> = wallet
+        .list_payments(100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|payment| payment.status == PaymentStatus::Failed)
+        .map(|payment| serde_json::to_string(&payment).unwrap())
+        .collect();
+    records.sort();
+    records
+}
+
+async fn operation_exists(app: &app::App, request: &Value) {
+    let id = request["operation_id"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while app
+            .state
+            .storage
+            .get_outbox_operation(id)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("compose creates its durable operation before any retry");
+}
 
 async fn routed_ledger(wallet: &LdkProvider) -> RoutedLedger {
     let mut entries = BTreeMap::new();
@@ -571,8 +609,8 @@ async fn approve_routed_first_contact(app: &app::App, recipient: &NodeId) {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-/// C charges on every paid leg in both directions. Losing the first HTTP
-/// response must not cancel the server compose or make its retry pay again.
+/// C charges on every paid leg in both directions. Concurrent duplicates and
+/// a retry after cancelling a compose handler must each pay only once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real Bitcoin Core + electrs; scripts/regress/ai_peer_e2e.sh"]
 async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout() {
@@ -699,6 +737,7 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
         (&mut alice, &hid, &roots[0]),
         (&mut hannah, &aid, &roots[1]),
     ] {
+        let failed_before = [failed_payments(&a).await, failed_payments(&h).await];
         let (status, body) = app
             .post(
                 "/api/v1/messages/compose",
@@ -712,8 +751,14 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
             )
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            [failed_payments(&a).await, failed_payments(&h).await],
+            failed_before,
+            "403 must not create even a Failed payment"
+        );
         app_grant::approve(app, root, BUDGET).await;
     }
+    let failed_before = [failed_payments(&a).await, failed_payments(&h).await];
     let (status, body) = alice
         .post(
             "/api/v1/messages/compose",
@@ -723,6 +768,11 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["reason"], "first_contact");
+    assert_eq!(
+        [failed_payments(&a).await, failed_payments(&h).await],
+        failed_before,
+        "409 must not create even a Failed payment"
+    );
     books
         .reconcile([&a, &h], &c, [&alice, &hannah], [&sent_a, &sent_h])
         .await;
@@ -740,16 +790,15 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
     let alice = Arc::new(alice);
     let server = alice.clone();
     let original_request = first.clone();
-    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let mut compose = tokio::spawn(async move {
-        started_tx.send(()).unwrap();
         server
             .post("/api/v1/messages/compose", original_request, false)
             .await
     });
-    started_rx.await.unwrap();
-    // Timeout the client's wait on a borrowed JoinHandle, NEVER the server
-    // future itself. Like an HTTP disconnect, this leaves compose running.
+    operation_exists(&alice, &first).await;
+    // Timing out a borrowed JoinHandle leaves this handler running. The retry
+    // exercises concurrent duplicates, not cancellation: a real server drops
+    // its handler on disconnect. The reverse-direction case below aborts it.
     assert!(
         tokio::time::timeout(Duration::from_millis(1), &mut compose)
             .await
@@ -760,9 +809,11 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
         .post("/api/v1/messages/compose", first.clone(), false)
         .await;
     assert_eq!(status, StatusCode::OK, "{retry}");
+    assert_eq!(retry["accepted"], true);
+    assert_eq!(retry["delivered"], true);
     let (status, original) = tokio::time::timeout(Duration::from_secs(60), compose)
         .await
-        .expect("server finishes despite client timeout")
+        .expect("original compose finishes alongside its concurrent duplicate")
         .unwrap();
     assert_eq!(status, StatusCode::OK, "{original}");
     assert_eq!(retry["operation_id"], first["operation_id"]);
@@ -788,9 +839,7 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
     books
         .reconcile([&a, &h], &c, [&alice, &hannah], [&sent_a, &sent_h])
         .await;
-    steps.pass(
-        "HTTP-style timeout retry returns same hash; admission + message paid once at C's fee",
-    );
+    steps.pass("concurrent duplicate returns same hash; admission + message paid once at C's fee");
 
     let second = routed_request(
         23,
@@ -836,6 +885,7 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
         "H's own automated client replies through C",
         ROUTED_FIRST_CONTACT_MSAT,
     );
+    let failed_before = [failed_payments(&a).await, failed_payments(&h).await];
     let (status, body) = hannah
         .post("/api/v1/messages/compose", reply.clone(), false)
         .await;
@@ -843,6 +893,11 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
     assert_eq!(
         body["reason"], "first_contact",
         "H is still a stranger to A"
+    );
+    assert_eq!(
+        [failed_payments(&a).await, failed_payments(&h).await],
+        failed_before,
+        "409 must not create even a Failed payment"
     );
     books
         .reconcile([&a, &h], &c, [&alice, &hannah], [&sent_a, &sent_h])
@@ -858,6 +913,29 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
         reply["plaintext"].as_str().unwrap(),
         ROUTED_FIRST_CONTACT_MSAT,
     );
+    let hannah = Arc::new(hannah);
+    // The compose path checks direct-channel eligibility under this lock
+    // after journaling its operation. Hold it so the live handler cannot
+    // finish before abort, even if another runtime worker runs ahead.
+    let dispatch_gate = hannah.state.peer_ln_pubkeys.lock().await;
+    let server = hannah.clone();
+    let original_request = reply.clone();
+    let compose = tokio::spawn(async move {
+        server
+            .post("/api/v1/messages/compose", original_request, false)
+            .await
+    });
+    operation_exists(&hannah, &reply).await;
+    assert!(
+        !compose.is_finished(),
+        "abort a live compose, not a completed response"
+    );
+    compose.abort();
+    assert!(compose.await.unwrap_err().is_cancelled());
+    drop(dispatch_gate);
+    // The operation is durable before retry, and the original handler has
+    // actually been dropped, as it would be on a real HTTP disconnect.
+    operation_exists(&hannah, &reply).await;
     let (status, receipt) = hannah
         .post("/api/v1/messages/compose", reply.clone(), false)
         .await;
@@ -884,14 +962,612 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
     books
         .reconcile([&a, &h], &c, [&alice, &hannah], [&sent_a, &sent_h])
         .await;
-    steps.pass("H's own owner-approved first contact pays admission + reply; A decrypts plaintext");
+    steps.pass("aborted H compose retried with same operation_id: exactly one admission + reply, no extra msat");
     assert_eq!(alice.used(), 3 * (PRICE + fee_h));
     assert_eq!(hannah.used(), 2 * (PRICE + fee_a));
     println!("AI PEER ROUTED PASS A-out=H-in=3 H-out=A-in=2 principal_msat={} C_fee_msat={} contacts=0 pending_debits=0",
         5 * PRICE, 3 * fee_h + 2 * fee_a);
+    let hannah = match Arc::try_unwrap(hannah) {
+        Ok(app) => app,
+        Err(_) => panic!("aborted compose task must release H"),
+    };
     alice.stop().await;
     hannah.stop().await;
     a.shutdown().await.unwrap();
     h.shutdown().await.unwrap();
+    c.stop().unwrap();
+}
+
+/// Preserve all receiver fields except run-specific cryptographic material,
+/// identities, clock times and the membrane sequence offset. Payment
+/// roles come from H's message records, so cross-record hash links survive.
+fn canonical_stranger_records(
+    records: &serde_json::Map<String, Value>,
+    sender: &NodeId,
+    receiver: &NodeId,
+    paid: &RoutedPayments,
+) -> Value {
+    let sender = sender.to_hex();
+    let mut messages: Vec<_> = records["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["sender"] == sender)
+        .cloned()
+        .collect();
+    assert_eq!(messages.len(), 2);
+    let mut roles = BTreeMap::new();
+    for message in &mut messages {
+        let role = match message["plaintext"].as_str().unwrap() {
+            "control: first contact" => "first-contact",
+            "control: follow-up" => "follow-up",
+            other => panic!("unexpected H plaintext: {other}"),
+        };
+        let hash = message["payment_hash"].as_str().unwrap().to_owned();
+        assert!(paid.contains_key(&hash));
+        assert!(roles.insert(hash, role).is_none());
+        let ciphertext = hex::decode(message["ciphertext"].as_str().unwrap()).unwrap();
+        assert!(!ciphertext.is_empty());
+        assert_ne!(
+            ciphertext,
+            message["plaintext"].as_str().unwrap().as_bytes()
+        );
+        message["id"] = json!(format!("message:{role}"));
+        message["sender"] = json!("sender");
+        assert_eq!(message["recipient"], receiver.to_hex());
+        message["recipient"] = json!("receiver");
+        message["timestamp"] = json!(0);
+        message["ciphertext"] = json!(format!("ciphertext:{role}"));
+        message["payment_hash"] = json!(format!("payment:{role}"));
+    }
+    assert_eq!(
+        roles
+            .values()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        ["first-contact", "follow-up"].into_iter().collect()
+    );
+    let admissions: Vec<_> = paid
+        .keys()
+        .filter(|hash| !roles.contains_key(*hash))
+        .collect();
+    assert_eq!(
+        admissions.len(),
+        1,
+        "one admission besides the two message payments"
+    );
+    roles.insert(admissions[0].clone(), "admission");
+    messages.sort_by_key(|message| message["id"].as_str().unwrap().to_owned());
+
+    let mut payments: Vec<_> = records["payments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|payment| roles.contains_key(payment["payment_hash"].as_str().unwrap()))
+        .cloned()
+        .collect();
+    assert_eq!(payments.len(), 3);
+    for payment in &mut payments {
+        let role = roles[payment["payment_hash"].as_str().unwrap()];
+        // Validate the actual proof before replacing either half of the pair.
+        let preimage = hex::decode(payment["preimage"].as_str().unwrap()).unwrap();
+        assert_eq!(preimage.len(), 32);
+        assert_eq!(
+            hex::encode(Sha256::digest(&preimage)),
+            payment["payment_hash"]
+        );
+        payment["preimage"] = json!(format!("preimage:{role}"));
+        payment["payment_hash"] = json!(format!("payment:{role}"));
+        payment["timestamp"] = json!(0);
+    }
+    payments.sort_by_key(|payment| payment["payment_hash"].as_str().unwrap().to_owned());
+
+    let mut membrane = records["membrane"].clone();
+    let mut events: Vec<_> = membrane["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["counterparty"] == sender)
+        .cloned()
+        .collect();
+    assert_eq!(events.len(), 3);
+    let first_seq = events
+        .iter()
+        .map(|event| event["seq"].as_u64().unwrap())
+        .min()
+        .unwrap();
+    for event in &mut events {
+        event["counterparty"] = json!("sender");
+        event["at"] = json!(0);
+        event["seq"] = json!(event["seq"].as_u64().unwrap() - first_seq + 1);
+    }
+    // Keep the API's newest-first order and all gaps, rather than assigning
+    // arbitrary indexes that could conceal a missing or extra decision.
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["seq"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![3, 2, 1]
+    );
+    membrane["events"] = json!(events);
+    json!({
+        "messages": messages,
+        "payments": payments,
+        "membrane": membrane,
+        "peers": records["peers"],
+    })
+}
+
+/// Catch receiver-visible differences caused by paired-client attribution:
+/// both senders use the same app fixture, options, tariff and A-C-H route shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real Bitcoin Core + electrs; scripts/regress/ai_peer_e2e.sh"]
+async fn automated_and_owner_senders_have_identical_stranger_records() {
+    let mut steps = Steps::new();
+    let chain = infra::Chain::start().await;
+    let dirs = [(); 5].map(|_| tempfile::tempdir().unwrap());
+    let (a, _) = routed_lightning(dirs[0].path(), &chain).await;
+    let (a_ctrl, _) = routed_lightning(dirs[1].path(), &chain).await;
+    // PROCESS_SINGLETON (sim_many_nodes.rs): compose's admission ledger, locks
+    // and quote cache are process-wide and keyed only by recipient. Two senders
+    // cannot share one H in-process without reusing the other's signed envelope.
+    let (h_agent, addr_h_agent) = routed_lightning(dirs[2].path(), &chain).await;
+    let (h_human, addr_h_human) = routed_lightning(dirs[3].path(), &chain).await;
+    let (c, addr_c) = infra::router(dirs[4].path(), &chain).await;
+    for node in [a.node(), a_ctrl.node(), h_agent.node(), h_human.node(), &c] {
+        chain.fund(node).await;
+    }
+    for sender in [&a, &a_ctrl] {
+        sender
+            .open_channel(&c.node_id().to_string(), &addr_c, 1_000_000, false, None)
+            .await
+            .unwrap();
+        chain
+            .confirm_channel(
+                sender.node(),
+                &c,
+                &[a.node(), a_ctrl.node(), h_agent.node(), h_human.node()],
+            )
+            .await;
+    }
+    for (receiver, addr) in [(&h_agent, &addr_h_agent), (&h_human, &addr_h_human)] {
+        c.open_channel(
+            receiver.node().node_id(),
+            addr.parse().unwrap(),
+            1_000_000,
+            None,
+            None,
+        )
+        .unwrap();
+        chain
+            .confirm_channel(
+                &c,
+                receiver.node(),
+                &[a.node(), a_ctrl.node(), h_agent.node(), h_human.node()],
+            )
+            .await;
+    }
+    for endpoint in [a.node(), a_ctrl.node(), h_agent.node(), h_human.node()] {
+        let channels = endpoint.list_channels();
+        assert_eq!(channels.len(), 1, "no direct sender-H channels");
+        assert_eq!(channels[0].counterparty_node_id, c.node_id());
+    }
+    assert_eq!(c.list_channels().len(), 4);
+    router_tariff(&c);
+    wait("C's tariff reaches both senders and receivers", || async {
+        [a.node(), a_ctrl.node(), h_agent.node(), h_human.node()]
+            .iter()
+            .all(|node| hop_policy(node, &c).is_some())
+    })
+    .await;
+    let fee = hop_fee(hop_policy(h_agent.node(), &c).unwrap(), PRICE);
+    assert_eq!(fee, hop_fee(hop_policy(h_human.node(), &c).unwrap(), PRICE));
+    assert!(fee > 0, "both senders pay C's positive forwarding fee");
+    assert_fee_fits(fee);
+
+    // Give both Hs the routed scenario's liquidity so incoming app payments
+    // increase outbound capacity above the reserve. Commit setup before snapshots.
+    let liquidity = 50_000_000;
+    let mut setup_h_ledgers = Vec::new();
+    for (sender, receiver) in [(&a, &h_agent), (&a_ctrl, &h_human)] {
+        let setup_fee = hop_fee(hop_policy(receiver.node(), &c).unwrap(), liquidity);
+        let invoice = receiver
+            .create_invoice(liquidity, "AI peer reply liquidity", 600)
+            .await
+            .unwrap();
+        sender
+            .pay_invoice_with_fee_limit(&invoice.bolt11, setup_fee)
+            .await
+            .unwrap();
+        settle(sender, &invoice.payment_hash).await;
+        settle(receiver, &invoice.payment_hash).await;
+        assert_eq!(
+            sender
+                .get_payment_status(&invoice.payment_hash)
+                .await
+                .unwrap()
+                .fee_msat,
+            Some(setup_fee)
+        );
+        wait("control routed liquidity committed", || async {
+            capacity(receiver.node()) > 10_000_000
+                && sender.money_ready().await
+                && receiver.money_ready().await
+        })
+        .await;
+        setup_h_ledgers.push(BTreeMap::from([(
+            invoice.payment_hash,
+            (liquidity, PaymentDirection::Incoming, 0),
+        )]));
+    }
+
+    let root = OwnerApprovalKey::from_seed(&[42; 64], &[9; 32]).unwrap();
+    let mut apps = Vec::new();
+    // Same code and config, including owner approval capability. Only keys,
+    // storage paths and the credential used for compose differ between A/A-ctrl.
+    for (index, wallet) in [a.clone(), a_ctrl.clone(), h_agent.clone(), h_human.clone()]
+        .into_iter()
+        .enumerate()
+    {
+        apps.push(
+            app::App::start_with_options(
+                dirs[index].path(),
+                &chain,
+                wallet,
+                Some(app::Options {
+                    identity: Arc::new(NodeIdentity::generate().unwrap().1),
+                    chain_url: chain.api_url.clone(),
+                    calls: Some(app::CallOptions {
+                        block_msat: 10_000,
+                        max_minutes: 3,
+                        offer_msat: 1_000,
+                        chat_msat: PRICE,
+                    }),
+                    readiness_gated: false,
+                    owner_approval_key: Some(root.verifying_key()),
+                    chain: None,
+                }),
+            )
+            .await,
+        );
+    }
+    let mut hannah_human = apps.pop().unwrap();
+    let mut hannah_agent = apps.pop().unwrap();
+    let mut control = apps.pop().unwrap();
+    let mut alice = apps.pop().unwrap();
+    for (sender, receiver) in [(&mut alice, &hannah_agent), (&mut control, &hannah_human)] {
+        let hid = *receiver.state.identity.node_id();
+        assert_eq!(sender.refresh_token().await, json!(["read", "receive"]));
+        assert!(sender.service.grant_view_for(&sender.client).is_none());
+        assert!(sender.service.device_keys_for(&sender.client).is_empty());
+        assert!(!sender.state.session_manager.has_session(&hid).await);
+        assert!(
+            !receiver
+                .state
+                .session_manager
+                .has_session(sender.state.identity.node_id())
+                .await
+        );
+        three_node::connect(
+            sender,
+            receiver,
+            "unlisted control sender -> H Noise connection",
+        )
+        .await;
+    }
+    for receiver in [&hannah_agent, &hannah_human] {
+        assert!(receiver
+            .transport
+            .connected_privileged_peers()
+            .await
+            .is_empty());
+    }
+    app_grant::approve(&mut alice, &root, BUDGET).await;
+    approve_routed_first_contact(&alice, hannah_agent.state.identity.node_id()).await;
+    // A-ctrl is a human owner: no paired allowance or first-contact grant.
+    assert!(control.service.grant_view_for(&control.client).is_none());
+    let initial_capacity = [
+        capacity(a.node()),
+        capacity(a_ctrl.node()),
+        capacity(h_agent.node()),
+        capacity(h_human.node()),
+        capacity(&c),
+    ];
+    let mut initial_h_payments = Vec::new();
+    for ((receiver, wallet), setup_ledger) in [(&hannah_agent, &h_agent), (&hannah_human, &h_human)]
+        .into_iter()
+        .zip(setup_h_ledgers)
+    {
+        assert_eq!(
+            routed_ledger(wallet).await,
+            setup_ledger,
+            "H has only its setup liquidity payment"
+        );
+        let (status, payments) = receiver.get("/api/v1/payments", true).await;
+        assert_eq!(status, StatusCode::OK, "{payments}");
+        initial_h_payments.push(payments);
+    }
+    let mut paid = Vec::new();
+    steps.pass("A-C-H-agent and owner-path A-ctrl-C-H-human use identical node options and fees");
+
+    for (sender, wallet, receiver, receiver_wallet, owner, label) in [
+        (&alice, &a, &mut hannah_agent, &h_agent, false, "A"),
+        (&control, &a_ctrl, &mut hannah_human, &h_human, true, "A-ctrl"),
+    ] {
+        let hid = *receiver.state.identity.node_id();
+        let sender_id = *sender.state.identity.node_id();
+        let before = routed_ledger(wallet).await;
+        // The same task/step operation ids are local to each sender's node.
+        let first = routed_request(
+            30,
+            &hid,
+            "control: first contact",
+            ROUTED_FIRST_CONTACT_MSAT,
+        );
+        let (status, receipt) = sender
+            .post("/api/v1/messages/compose", first.clone(), owner)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{label}: {receipt}");
+        assert_eq!(receipt["operation_id"], first["operation_id"]);
+        assert_eq!(receipt["amount_msat"], FIRST_CONTACT);
+        assert_eq!(receipt["fee_paid_msat"], 2 * fee);
+        received(
+            receiver,
+            &sender_id,
+            &receipt,
+            first["plaintext"].as_str().unwrap(),
+        )
+        .await;
+        let first_paid = routed_outgoing(wallet, receiver_wallet, &before, 2, fee).await;
+        assert!(first_paid.contains_key(receipt["payment_hash"].as_str().unwrap()));
+        let after_first = [
+            routed_ledger(wallet).await,
+            routed_ledger(receiver_wallet).await,
+        ];
+
+        operation_exists(sender, &first).await;
+        let (status, retry) = sender.post("/api/v1/messages/compose", first, owner).await;
+        assert_eq!(status, StatusCode::OK, "{label}: {retry}");
+        assert_eq!(retry["delivered"], true);
+        assert_eq!(retry["accepted"], true);
+        for field in [
+            "operation_id",
+            "message_id",
+            "payment_hash",
+            "amount_msat",
+            "fee_paid_msat",
+        ] {
+            assert_eq!(retry[field], receipt[field], "{label} retry: {field}");
+        }
+        assert_eq!(
+            [
+                routed_ledger(wallet).await,
+                routed_ledger(receiver_wallet).await
+            ],
+            after_first,
+            "same-operation retry adds no sender or receiver payments"
+        );
+
+        let follow_up = routed_request(
+            31,
+            &hid,
+            "control: follow-up",
+            PRICE + ROUTED_FEE_FLOOR_MSAT,
+        );
+        let (status, receipt) = sender
+            .post("/api/v1/messages/compose", follow_up.clone(), owner)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{label}: {receipt}");
+        assert_eq!(receipt["operation_id"], follow_up["operation_id"]);
+        assert_eq!(receipt["amount_msat"], PRICE);
+        assert_eq!(receipt["fee_paid_msat"], fee);
+        received(
+            receiver,
+            &sender_id,
+            &receipt,
+            follow_up["plaintext"].as_str().unwrap(),
+        )
+        .await;
+        let sent = routed_outgoing(wallet, receiver_wallet, &before, 3, fee).await;
+        assert!(first_paid
+            .iter()
+            .all(|(hash, payment)| sent.get(hash) == Some(payment)));
+        assert!(!first_paid.contains_key(receipt["payment_hash"].as_str().unwrap()));
+        assert!(sent.contains_key(receipt["payment_hash"].as_str().unwrap()));
+        paid.push(sent);
+        for app in [&alice, &control, &*receiver] {
+            let (status, peers) = app.get("/api/v1/peers", true).await;
+            assert_eq!(status, StatusCode::OK, "{peers}");
+            assert_eq!(
+                peers,
+                json!([]),
+                "{label}: contacts stay empty on every node"
+            );
+        }
+        steps.pass(&format!(
+            "{label}: accepted first contact, free retry, accepted follow-up"
+        ));
+    }
+
+    let total = 3 * PRICE;
+    let fees = 3 * fee;
+    let expected = [
+        initial_capacity[0] - total - fees,
+        initial_capacity[1] - total - fees,
+        initial_capacity[2] + total,
+        initial_capacity[3] + total,
+        initial_capacity[4] + 2 * fees,
+    ];
+    let actual = || {
+        [
+            capacity(a.node()),
+            capacity(a_ctrl.node()),
+            capacity(h_agent.node()),
+            capacity(h_human.node()),
+            capacity(&c),
+        ]
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while actual() != expected {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timeout: both control routes' exact principal and fees; \
+             [A, A-ctrl, H-agent, H-human, C] actual={:?} expected={expected:?}",
+            actual()
+        )
+    });
+    assert_eq!(alice.used(), total + fees);
+    assert!(control.service.grant_view_for(&control.client).is_none());
+    for grant in alice.service.reload_from_disk().unwrap().grants {
+        assert!(
+            grant.budget.unwrap().pending.is_empty(),
+            "no stranded debit"
+        );
+    }
+
+    // Inspect H's own authenticated APIs, never sender receipts as a proxy
+    // for the receiver's view. Each H's records must belong to its own sender.
+    let mut views = Vec::new();
+    for (receiver, sender, sent, initial_payments) in [
+        (&hannah_agent, &alice, &paid[0], &initial_h_payments[0]),
+        (&hannah_human, &control, &paid[1], &initial_h_payments[1]),
+    ] {
+        let hid = receiver.state.identity.node_id();
+        let mut records = serde_json::Map::new();
+        for endpoint in ["messages", "payments", "membrane", "peers"] {
+            let uri = format!("/api/v1/{endpoint}");
+            let (status, body) = if endpoint == "membrane" {
+                // H's owner app reads the membrane with H's local paired read token.
+                receiver.get_local_paired(&uri).await
+            } else {
+                receiver.get(&uri, true).await
+            };
+            assert_eq!(status, StatusCode::OK, "H /{endpoint}: {body}");
+            records.insert(endpoint.to_owned(), body);
+        }
+        assert_eq!(records["peers"], json!([]));
+        let messages = records["messages"].as_array().unwrap();
+        assert_eq!(
+            messages.len(),
+            2,
+            "two messages per sender; no duplicate retry delivery"
+        );
+        for message in messages {
+            assert_eq!(message["recipient"], hid.to_hex());
+            assert_eq!(message["sender"], sender.state.identity.node_id().to_hex());
+            assert_eq!(message["kind"], 0);
+            assert_eq!(message["payment_amount_msat"], PRICE);
+            let id = konsensus_core::MessageId::from_hex(message["id"].as_str().unwrap()).unwrap();
+            let envelope = receiver
+                .state
+                .storage
+                .get_message(&id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                receiver
+                    .state
+                    .storage
+                    .is_paid_envelope_accepted(&envelope)
+                    .await
+                    .unwrap(),
+                "every delivered H message has durable accepted:true: {message}"
+            );
+        }
+        let payments = records["payments"].as_array().unwrap();
+        assert_eq!(
+            payments.len(),
+            initial_payments.as_array().unwrap().len() + 3
+        );
+        for payment in initial_payments.as_array().unwrap() {
+            assert!(
+                payments.contains(payment),
+                "H's setup records stay unchanged"
+            );
+        }
+        let hashes: std::collections::BTreeSet<_> = payments
+            .iter()
+            .filter(|payment| !initial_payments.as_array().unwrap().contains(payment))
+            .filter_map(|payment| {
+                payment["payment_hash"]
+                    .as_str()
+                    .filter(|hash| !hash.is_empty())
+            })
+            .collect();
+        assert_eq!(hashes, sent.keys().map(String::as_str).collect());
+        assert_eq!(
+            hashes.len(),
+            3,
+            "one admission plus two messages received by each H"
+        );
+        for payment in payments
+            .iter()
+            .filter(|payment| hashes.contains(payment["payment_hash"].as_str().unwrap()))
+        {
+            assert_eq!(payment["amount_msat"], PRICE);
+            assert_eq!(payment["status"], "settled");
+            assert_eq!(payment["direction"], "incoming");
+        }
+        let events = records["membrane"]["events"].as_array().unwrap();
+        assert_eq!(
+            events.len(),
+            3,
+            "one gate admission per paid leg, no retry event"
+        );
+        for event in events {
+            assert_eq!(
+                event["counterparty"],
+                sender.state.identity.node_id().to_hex()
+            );
+            assert_eq!(event["direction"], "inbound");
+            assert_eq!(event["verdict"], "admitted");
+            assert_eq!(event["code"], "settled");
+            assert_eq!(event["first_contact"], true, "both senders remain unlisted");
+            assert_eq!(event["paid_msat"], PRICE);
+        }
+        assert_eq!(
+            records["membrane"]["totals"],
+            json!({
+                "admitted": 3, "first_contacts": 3, "refused": 0,
+                "outbound_refused": 0, "readmissions": 0,
+            })
+        );
+        views.push(canonical_stranger_records(
+            &records,
+            sender.state.identity.node_id(),
+            hid,
+            sent,
+        ));
+    }
+    let human_view = views.pop().unwrap();
+    let agent_view = views.pop().unwrap();
+    println!(
+        "H-AGENT VIEW {}",
+        serde_json::to_string_pretty(&agent_view).unwrap()
+    );
+    println!(
+        "H-HUMAN VIEW {}",
+        serde_json::to_string_pretty(&human_view).unwrap()
+    );
+    assert_eq!(
+        agent_view, human_view,
+        "H cannot distinguish paired and owner compose records"
+    );
+    steps.pass("H's canonical agent and human records are exactly equal");
+
+    alice.stop().await;
+    control.stop().await;
+    hannah_agent.stop().await;
+    hannah_human.stop().await;
+    a.shutdown().await.unwrap();
+    a_ctrl.shutdown().await.unwrap();
+    h_agent.shutdown().await.unwrap();
+    h_human.shutdown().await.unwrap();
     c.stop().unwrap();
 }

@@ -576,6 +576,28 @@ impl App {
     pub async fn get(&self, uri: &str, owner: bool) -> (StatusCode, Value) {
         self.request("GET", uri, None, owner).await
     }
+    /// Read as this node's paired app over its local API, bypassing the remote router.
+    pub async fn get_local_paired(&self, uri: &str) -> (StatusCode, Value) {
+        let local_addr = SocketAddr::from(([127, 0, 0, 1], 49152));
+        let router = konsensus_api::build_router_for_addr(self.state.clone(), local_addr);
+        Self::request_on(
+            &router,
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("host", local_addr.to_string())
+                .header("authorization", format!("Bearer {}", self.token))
+                // LocalConnection reads the extension directly; MockConnectInfo
+                // only supplies a fallback to axum's ConnectInfo extractor.
+                .extension(axum::extract::ConnectInfo(SocketAddr::from((
+                    [127, 0, 0, 1],
+                    50000,
+                ))))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    }
     async fn request(
         &self,
         method: &str,
@@ -598,19 +620,20 @@ impl App {
         } else {
             self.remote_router.as_ref().unwrap_or(&self.router)
         };
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(uri)
-                    .header("authorization", format!("Bearer {token}"))
-                    .header("content-type", "application/json")
-                    .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        Self::request_on(
+            router,
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+                .unwrap(),
+        )
+        .await
+    }
+    async fn request_on(router: &axum::Router, request: Request<Body>) -> (StatusCode, Value) {
+        let response = router.clone().oneshot(request).await.unwrap();
         let status = response.status();
         // Scope extractors return text/plain; keep their exact refusal body so
         // the TEST5 scenario can assert it. JSON endpoints remain strict.
