@@ -459,6 +459,10 @@ pub enum GrantEnd {
 /// is replaced, never after a revocation.
 pub const CALL_CONTINUITY_CAPABILITY: &str = "call_continuity_v1";
 
+/// Default `[calls] max_renewed_call_minutes`: a call may be renewed to at
+/// most two hours in all.
+pub const DEFAULT_MAX_RENEWED_CALL_MINUTES: u16 = 120;
+
 /// The longest an expired grant keeps funding calls admitted before its
 /// window closed: the longest call, plus a minute of grace.
 pub(crate) const CALL_CONTINUITY_MAX_SECS: i64 = 240 * 60 + 60;
@@ -908,6 +912,9 @@ pub struct PairingService {
     standing_allowance: bool,
     /// `[calls] call_continuity_v1`, off by default.
     call_continuity: bool,
+    /// `[calls] max_renewed_call_minutes`: the most minutes one call's hold
+    /// may cover once renewed (see `renew_call_spend`).
+    max_renewed_call_minutes: u16,
     enrollment_audit: Option<std::sync::Arc<crate::audit::AuditLog>>,
     /// Whether a safe protected-file instruction is written to stdout. The
     /// code/challenge itself is never printed.
@@ -1294,6 +1301,7 @@ impl PairingService {
             second_device_claim_v1: true,
             standing_allowance: false,
             call_continuity: false,
+            max_renewed_call_minutes: DEFAULT_MAX_RENEWED_CALL_MINUTES,
             enrollment_audit: None,
             print_pairing_instruction: true,
             owner_console: Mutex::new(Box::new(OwnerTerminal)),
@@ -1382,6 +1390,18 @@ impl PairingService {
     pub fn with_call_continuity(mut self, enabled: bool) -> Self {
         self.call_continuity = enabled;
         self
+    }
+
+    /// Startup-only `[calls] max_renewed_call_minutes`: the most minutes a
+    /// call's hold may cover through renewals (1 to 240; default 120).
+    pub fn with_max_renewed_call_minutes(mut self, minutes: u16) -> Self {
+        self.max_renewed_call_minutes = minutes.clamp(1, crate::spend_budget::CALL_MAX_MINUTES);
+        self
+    }
+
+    /// The most minutes a renewed call may cover on this node run.
+    pub fn max_renewed_call_minutes(&self) -> u16 {
+        self.max_renewed_call_minutes
     }
 
     /// Whether live-call continuity is on for this node run.
@@ -4880,6 +4900,15 @@ impl PairingService {
         if fault == Some(PersistFault::BeforeWrite) {
             return Err(PairingError::Io("injected write failure (test)".into()));
         }
+        #[cfg(test)]
+        if fault == Some(PersistFault::ExpireBeforeWrite) {
+            let now = clock();
+            for grant in candidate.grants.iter_mut() {
+                let length = grant.expires_at - grant.granted_at;
+                grant.expires_at = now - 1;
+                grant.granted_at = grant.expires_at - length;
+            }
+        }
         loop {
             let now = clock();
             candidate.retain_live_grants(now, self.call_continuity);
@@ -4928,6 +4957,9 @@ pub(crate) enum PersistFault {
     BeforeWrite,
     /// After the new store is in place: it is on disk, the caller sees an error.
     AfterRename,
+    /// Every grant's window closes just before the write, as when the clock
+    /// passes the expiry while the store is being written.
+    ExpireBeforeWrite,
 }
 
 #[cfg(test)]
