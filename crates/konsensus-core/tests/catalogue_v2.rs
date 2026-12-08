@@ -4,7 +4,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use konsensus_core::catalogue::{
     verify_entry_v2_bytes, CatalogueEntry, CatalogueEntryV2, CatalogueError, EntryFields,
     EntryFieldsV2, Price, PriceUnit, Reachability, DOMAIN_V1, DOMAIN_V2, MAX_ENTRY_BYTES,
-    MAX_ENTRY_LIFETIME_SECS,
+    MAX_ENTRY_CLOCK_SKEW_SECS, MAX_ENTRY_LIFETIME_SECS,
 };
 
 const ISSUED_AT: u64 = 1_800_000_000;
@@ -132,6 +132,14 @@ fn vectors() -> Vec<Vector> {
             error: Some(CatalogueError::Expired),
         },
         Vector {
+            name: "not-yet-valid",
+            bytes: signed(&body.replace(
+                &ISSUED_AT.to_string(),
+                &(NOW + MAX_ENTRY_CLOCK_SKEW_SECS + 1).to_string(),
+            )),
+            error: Some(CatalogueError::NotYetValid),
+        },
+        Vector {
             name: "over-30-days",
             bytes: signed(&body.replace(
                 &EXPIRES_AT.to_string(),
@@ -153,12 +161,9 @@ fn vectors() -> Vec<Vector> {
             error: Some(CatalogueError::Malformed),
         },
         Vector {
-            // A v1 entry upgraded with v2 fields/version, retaining its v1 signature.
+            // The identical v2 body signed under only the wrong domain.
             name: "version-1-as-v2",
-            bytes: wire_with_signature(
-                &body,
-                &signature(&body_v1(), b"bitsov-catalogue-entry/v1\0"),
-            ),
+            bytes: sign_body(&body, b"bitsov-catalogue-entry/v1\0"),
             error: Some(CatalogueError::InvalidSignature),
         },
     ]
@@ -250,6 +255,13 @@ fn signatures_are_separated_in_both_directions() {
         verify_entry_v2_bytes(&v1, "signet", NOW),
         Err(CatalogueError::Malformed)
     );
+}
+
+#[test]
+fn v1_domain_vector_signs_the_v2_body() {
+    let bytes = std::fs::read(fixture_dir().join("version-1-as-v2.json")).unwrap();
+    assert_eq!(bytes, sign_body(&body_v2(), DOMAIN_V1));
+    assert!(verify_entry_v2_bytes(&signed(&body_v2()), "signet", NOW).is_ok());
 }
 
 #[test]
@@ -388,6 +400,128 @@ fn lifetime_boundaries_and_u64_arithmetic() {
             "{issued_at}/{expires_at}/{now}"
         );
     }
+}
+
+#[test]
+fn issuance_time_allows_only_five_minutes_of_clock_skew() {
+    assert_eq!(MAX_ENTRY_CLOCK_SKEW_SECS, 5 * 60);
+    for (issued_at, now, accepted) in [
+        (ISSUED_AT, ISSUED_AT, true),
+        (ISSUED_AT + 299, ISSUED_AT, true),
+        (ISSUED_AT + 300, ISSUED_AT, true),
+        (ISSUED_AT + 301, ISSUED_AT, false),
+        (ISSUED_AT + MAX_ENTRY_LIFETIME_SECS, ISSUED_AT, false),
+        (300, 0, true),
+        (301, 0, false),
+        (u64::MAX - 1, u64::MAX - 301, true),
+        (u64::MAX - 1, u64::MAX - 302, false),
+        (u64::MAX - 1, u64::MAX - 2, true),
+        (u64::MAX - 1, 0, false),
+    ] {
+        let body = body_v2()
+            .replace(&ISSUED_AT.to_string(), &issued_at.to_string())
+            .replace(&EXPIRES_AT.to_string(), &(issued_at + 1).to_string());
+        let outcome = verify_entry_v2_bytes(&signed(&body), "signet", now);
+        assert_eq!(
+            outcome.err(),
+            if accepted {
+                None
+            } else {
+                Some(CatalogueError::NotYetValid)
+            },
+            "{issued_at}/{now}"
+        );
+    }
+}
+
+#[test]
+fn release_metadata_refuses_unicode_format_characters() {
+    let entry = CatalogueEntryV2::issue_with_key(&key(), "signet", fields_v2()).unwrap();
+    for character in [
+        '\u{ad}',
+        '\u{600}',
+        '\u{605}',
+        '\u{61c}',
+        '\u{6dd}',
+        '\u{70f}',
+        '\u{890}',
+        '\u{891}',
+        '\u{8e2}',
+        '\u{180e}',
+        '\u{200b}',
+        '\u{200c}',
+        '\u{200d}',
+        '\u{200e}',
+        '\u{200f}',
+        '\u{202a}',
+        '\u{202b}',
+        '\u{202c}',
+        '\u{202d}',
+        '\u{202e}',
+        '\u{2060}',
+        '\u{2064}',
+        '\u{2066}',
+        '\u{2067}',
+        '\u{2068}',
+        '\u{2069}',
+        '\u{206f}',
+        '\u{feff}',
+        '\u{fff9}',
+        '\u{fffb}',
+        '\u{110bd}',
+        '\u{110cd}',
+        '\u{13430}',
+        '\u{1343f}',
+        '\u{1bca0}',
+        '\u{1bca3}',
+        '\u{1d173}',
+        '\u{1d17a}',
+        '\u{e0001}',
+        '\u{e0020}',
+        '\u{e007f}',
+    ] {
+        for field in ["release_tag", "publisher_key_fingerprint"] {
+            for value in [character.to_string(), format!("ab{character}cd")] {
+                let mut fields = fields_v2();
+                let mut entry = entry.clone();
+                if field == "release_tag" {
+                    fields.release_tag = value.clone();
+                    entry.release_tag = value;
+                } else {
+                    fields.publisher_key_fingerprint = value.clone();
+                    entry.publisher_key_fingerprint = value;
+                }
+                let bytes = signed(std::str::from_utf8(&entry.canonical_json().unwrap()).unwrap());
+                assert_eq!(
+                    verify_entry_v2_bytes(&bytes, "signet", NOW),
+                    Err(CatalogueError::InvalidField(field)),
+                    "{field}: {character:?}"
+                );
+                assert_eq!(
+                    CatalogueEntryV2::issue_with_key(&key(), "signet", fields),
+                    Err(CatalogueError::InvalidField(field)),
+                    "{field}: {character:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn visible_unicode_metadata_and_legacy_text_remain_accepted() {
+    let mut fields_v2 = fields_v2();
+    fields_v2.release_tag = "版本-é-مرحبا".into();
+    fields_v2.publisher_key_fingerprint = "公開鍵-é-مفتاح".into();
+    // The existing v1 fields retain their text rules, also when used in v2.
+    fields_v2.base.name = "Voice\u{202e}notes".into();
+    fields_v2.base.summary = "Voice\u{200b}notes".into();
+    let v1 = CatalogueEntry::issue_with_key(&key(), "signet", fields_v2.base.clone()).unwrap();
+    assert!(v1.verify("signet").is_ok());
+    let v2 = CatalogueEntryV2::issue_with_key(&key(), "signet", fields_v2).unwrap();
+    assert_eq!(
+        verify_entry_v2_bytes(v2.to_json().unwrap().as_bytes(), "signet", NOW),
+        Ok(v2)
+    );
 }
 
 #[test]
