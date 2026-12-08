@@ -389,6 +389,10 @@ type BeforeMarkerHookOwned = Arc<dyn Fn(&CommitOutcome) -> Result<(), CommitErro
 pub type EncryptSeedHook = dyn Fn(&str, &Path) -> Result<PathBuf, CommitError> + Send + Sync;
 /// Transient owner signing supplied by the node crate.
 pub type SignOwnerHook = dyn Fn(&str, &str, &str) -> Result<String, CommitError> + Send + Sync;
+/// The store seal key the first start that unlocks the owner key will
+/// derive, from the phrase and node id; supplied by the node crate.
+pub type StateSealHook =
+    dyn Fn(&str, &str) -> Result<pairing::state_seal::StateSealKey, CommitError> + Send + Sync;
 
 /// Local first-run capabilities. Captured passwords must be zeroizing.
 pub struct LocalOwnerHooks {
@@ -396,6 +400,9 @@ pub struct LocalOwnerHooks {
     pub encrypt_seed: Box<EncryptSeedHook>,
     /// Sign the canonical owner approval; discard the derived signing key.
     pub sign_owner_approval: Box<SignOwnerHook>,
+    /// Derive the key that seals the pairing store, so the store this setup
+    /// writes carries the seal the first keyed start checks.
+    pub state_seal_key: Box<StateSealHook>,
     /// Require enrollment of the first owner device.
     pub enroll_device: bool,
 }
@@ -724,6 +731,18 @@ fn commit_first_run_local(
         pairing
             .ok_or_else(|| CommitError::Pairing("pairing unavailable".into()))?
             .install_first_run_device_key(record)
+            .map_err(|e| CommitError::Pairing(e.to_string()))?;
+    }
+
+    // Seal what setup wrote with the key the first start that unlocks the
+    // owner key derives, before the marker: a store that reaches the marker
+    // is sealed, and that start reads none of it as edited. A setup without
+    // an owner password has no owner key to seal with, and no start derives
+    // one from its plaintext seed.
+    if let (Some(service), Some(hooks)) = (pairing, local) {
+        let key = (hooks.state_seal_key)(mnemonic, &node_id)?;
+        service
+            .seal_setup_state(&key)
             .map_err(|e| CommitError::Pairing(e.to_string()))?;
     }
 

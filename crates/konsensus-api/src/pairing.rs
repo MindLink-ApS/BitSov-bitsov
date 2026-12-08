@@ -4826,9 +4826,35 @@ impl PairingService {
         self.persist_with_clock(file, || chrono::Utc::now().timestamp())
     }
 
+    /// Seal the store the setup commit just wrote, before the commit
+    /// publishes its marker. The bootstrap service holds no seal key of its
+    /// own; setup derives this one from the new identity exactly as the
+    /// first start that unlocks the owner key will, so that start finds its
+    /// own seal and reads nothing as edited. This accepts no unsealed store:
+    /// a store that did not come from this setup still fails the check.
+    pub(crate) fn seal_setup_state(
+        &self,
+        key: &state_seal::StateSealKey,
+    ) -> Result<(), PairingError> {
+        let mut inner = self.lock_without_cleanup();
+        if inner.identity_fingerprint.is_empty() {
+            return Err(PairingError::OwnerChannelUnavailable);
+        }
+        self.persist_sealed(&mut inner.file, Some(key), || chrono::Utc::now().timestamp())
+    }
+
     fn persist_with_clock(
         &self,
         file: &mut PairingFile,
+        clock: impl FnMut() -> i64,
+    ) -> Result<(), PairingError> {
+        self.persist_sealed(file, self.state_seal.as_ref(), clock)
+    }
+
+    fn persist_sealed(
+        &self,
+        file: &mut PairingFile,
+        state_seal: Option<&state_seal::StateSealKey>,
         mut clock: impl FnMut() -> i64,
     ) -> Result<(), PairingError> {
         // Owner key changes are recorded with the write that makes them, and
@@ -4836,7 +4862,7 @@ impl PairingService {
         owner_keys::note_owner_keys(file, clock(), true);
         // What this run counted of a pause is written down with the record,
         // by a start that seals it; elsewhere the record stays as it was.
-        if self.state_seal.is_some() {
+        if state_seal.is_some() {
             if let Some(history) = file.owner_keys.as_mut() {
                 history.fold_counted();
             }
@@ -4857,7 +4883,7 @@ impl PairingService {
         loop {
             let now = clock();
             candidate.retain_live_grants(now, self.call_continuity);
-            if let Some(key) = self.state_seal.as_ref() {
+            if let Some(key) = state_seal {
                 candidate.seal_state(key);
             }
             let bytes = serde_json::to_vec_pretty(&candidate)
