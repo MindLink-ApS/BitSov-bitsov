@@ -34,8 +34,8 @@ fn new_since(before: &[PaymentDetails], after: Vec<PaymentDetails>) -> Vec<Payme
 async fn real_ldk_peer_price_unknown_pays_the_peer_price() {
     let chain = infra::Chain::start().await;
     let (dir_a, dir_h) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (a, addr_a) = infra::lightning(dir_a.path(), &chain).await;
-    let (h, addr_h) = infra::lightning(dir_h.path(), &chain).await;
+    let (a, addr_a) = routed_lightning(dir_a.path(), &chain).await;
+    let (h, addr_h) = routed_lightning(dir_h.path(), &chain).await;
     chain.fund(a.node()).await;
     chain.fund(h.node()).await;
     a.open_channel(&h.node().node_id().to_string(), &addr_h, 1_000_000, false, None)
