@@ -3905,9 +3905,10 @@ pub(super) async fn compose_message_with_policy(
         let mut tip = None;
 
         // A member that cannot give its price (no session, offline, or no
-        // answer) keeps this node's own tariff as a placeholder for the room's
-        // budget checks, as before, and is refused before any payment
-        // (`compose_room_member`): one such member never stops the room.
+        // answer) is refused before any payment (`compose_room_member`) and
+        // keeps its outcome row. It is not counted in the room's caps or
+        // debit: a member that is certain to be refused must not block the
+        // members that can be paid.
         let mut prices = Vec::new();
         let mut unpriced = std::collections::HashSet::new();
         for member in members.iter().filter(|m| *m != state.identity.node_id()) {
@@ -3917,6 +3918,9 @@ pub(super) async fn compose_message_with_policy(
                 match quoted_price(&state, member, req.kind, &mut tip, false).await {
                     Ok(price) => Some(price),
                     Err(ApiError::Reasoned { reason: REASON_PEER_PRICE_UNKNOWN, .. }) => None,
+                    // It went offline while being priced: refused on its own
+                    // row like any offline member, never the whole room.
+                    Err(_) if !state.transport.is_connected(member).await => None,
                     Err(e) => return Err(e),
                 }
             } else {
@@ -3940,10 +3944,20 @@ pub(super) async fn compose_message_with_policy(
                 delivered: false, amount_msat: 0, readmission_msat: None, held_until: None,
             }));
         }
-        let debit_prices = prices.iter().map(|(peer, price)|
-            super::caps::all_in(&state, *price, req.max_routing_fee_msat).map(|total| (*peer, total))
-        ).collect::<Result<Vec<_>, _>>()?;
-        let max_routing_fee_msat = debit_prices.iter().zip(&prices)
+        // A member certain to be refused stays in the lists (membership and
+        // per-recipient caps still match the room) at amount 0.
+        let payable_prices: Vec<(NodeId, u64)> = prices
+            .iter()
+            .map(|(member, price)| {
+                let refused = unpriced.contains(member) && super::caps::payable(*price) > 0;
+                (*member, if refused { 0 } else { *price })
+            })
+            .collect();
+        let debit_prices = payable_prices.iter().map(|(peer, price)| match price {
+            0 if unpriced.contains(peer) => Ok((*peer, 0)),
+            _ => super::caps::all_in(&state, *price, req.max_routing_fee_msat).map(|total| (*peer, total)),
+        }).collect::<Result<Vec<_>, _>>()?;
+        let max_routing_fee_msat = debit_prices.iter().zip(&payable_prices)
             .try_fold(0u64, |sum, ((_, total), (_, principal))| sum.checked_add(total - principal))
             .ok_or_else(|| ApiError::PriceCapExceeded("room routing fee total overflow".into()))?;
         super::caps::check_room(&debit_prices, req.max_total_msat, req.max_recipient_msat.as_ref()).map_err(|e| e.with_routing_fee(max_routing_fee_msat))?;

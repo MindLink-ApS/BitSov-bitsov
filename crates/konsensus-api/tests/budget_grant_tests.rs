@@ -972,10 +972,12 @@ async fn room_fanout_is_one_debited_call_and_refused_members_are_released() {
     }
     let body = json!({"recipient": id, "is_room": true, "kind": 100, "plaintext": "room"});
 
-    // The whole fan-out is one call: 2 × 1000 exceeds a 1999 per-call max,
-    // so no member is paid.
+    // The whole fan-out is one call against the grant, checked before any
+    // member is paid. The member without a session is certain to be refused,
+    // so only the reachable member's 1,000 counts: a 999 per-call max
+    // refuses the room and no member is paid.
     let token = fx
-        .grant(None, GrantTerms::new(10_000).per_call(1_999))
+        .grant(None, GrantTerms::new(10_000).per_call(999))
         .await;
     let (status, err) = fx
         .call(
@@ -988,10 +990,11 @@ async fn room_fanout_is_one_debited_call_and_refused_members_are_released() {
     assert_budget_exceeded(status, &err, "per_call");
     assert_eq!(fx.wallet.money(), 0);
 
-    // POSITIVE CONTROL: within budget, the reachable member settles and the
-    // member without a session is refused and released.
+    // POSITIVE CONTROL: a per-call max of exactly the reachable member's
+    // price is enough; it settles, and the member without a session is
+    // refused without being debited.
     let token = fx
-        .grant(None, GrantTerms::new(10_000).per_call(2_000))
+        .grant(None, GrantTerms::new(10_000).per_call(1_000))
         .await;
     let (status, receipt) = fx
         .call("POST", "/api/v1/messages/compose", Some(body), Some(&token))

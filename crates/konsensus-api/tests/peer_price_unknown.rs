@@ -74,6 +74,10 @@ async fn contact() -> (Arc<AppState>, Arc<common::ConnectedStubTransport>, Arc<W
 }
 
 async fn compose(state: &Arc<AppState>, peer: &NodeId) -> (u16, serde_json::Value) {
+    compose_kind(state, peer, 1).await
+}
+
+async fn compose_kind(state: &Arc<AppState>, peer: &NodeId, kind: u16) -> (u16, serde_json::Value) {
     let request = Request::builder()
         .method("POST")
         .uri("/api/v1/messages/compose")
@@ -81,7 +85,7 @@ async fn compose(state: &Arc<AppState>, peer: &NodeId) -> (u16, serde_json::Valu
         .header("content-type", "application/json")
         .body(Body::from(
             serde_json::json!({
-                "recipient": peer.to_hex(), "kind": 1, "plaintext": "priced by the recipient", "wait_ack_ms": 0,
+                "recipient": peer.to_hex(), "kind": kind, "plaintext": "priced by the recipient", "wait_ack_ms": 0,
             })
             .to_string(),
         ))
@@ -252,4 +256,62 @@ async fn a_session_opening_while_a_first_contact_is_priced_pays_nothing() {
     assert_eq!(wallet.inner.money(), 0, "the placeholder was not paid");
     assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 0);
     assert!(stub.sent_envelopes.lock().unwrap().is_empty());
+}
+
+/// A recipient whose long-form tariff differs from its chat tariff, both in
+/// the communication category.
+const LONGFORM_MSAT: u64 = 9_000;
+const CHAT_MSAT: u64 = 2_001;
+struct PerKindTariff;
+
+#[async_trait]
+impl konsensus_core::traits::pricing::PricingEngine for PerKindTariff {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get_price_msat(&self, kind: u16) -> Result<u64, konsensus_core::traits::pricing::PricingError> {
+        Ok(if kind == konsensus_core::kind::KIND_LONGFORM { LONGFORM_MSAT } else { CHAT_MSAT })
+    }
+    async fn get_category_price_msat(
+        &self,
+        _category: konsensus_core::kind::KindCategory,
+    ) -> Result<u64, konsensus_core::traits::pricing::PricingError> {
+        Ok(CHAT_MSAT)
+    }
+}
+
+/// Each send pays exactly its own kind's tariff, whichever kind is asked
+/// first: an answer for one kind never prices a sibling in its category.
+async fn consecutive_kinds_pay_their_own_tariffs(first: (u16, u64), second: (u16, u64)) {
+    let wallet = Arc::new(Wallet::default());
+    let base = common::test_state_with_lightning(wallet.clone());
+    let peer = common::setup_e2ee_session(&base.session_manager).await;
+    let stub = Arc::new(
+        common::ConnectedStubTransport::new(vec![peer], base.invoice_requests.clone()).with_price_answers(
+            common::PriceAnswers { cache: base.peer_prices.clone(), pricing: Arc::new(PerKindTariff), chain: base.chain.clone() },
+        ),
+    );
+    let state = Arc::new(AppState { transport: stub.clone(), ..(*base).clone() });
+    state.peer_ln_pubkeys.lock().await.insert(peer, konsensus_api::state::PeerLightningKey::Verified("02aaaa".repeat(5)));
+    let mut paid = 0;
+    for (kind, tariff) in [first, second] {
+        let (status, body) = compose_kind(&state, &peer, kind).await;
+        assert_eq!(status, 200, "kind {kind}: {body}");
+        assert_eq!(body["amount_msat"], tariff, "kind {kind}: {body}");
+        paid += tariff;
+        assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), paid, "kind {kind} paid its own tariff");
+    }
+    assert_eq!(wallet.inner.money(), 2, "one payment each");
+}
+
+#[tokio::test]
+async fn longform_then_chat_each_pay_their_own_tariff() {
+    use konsensus_core::kind::{KIND_CHAT, KIND_LONGFORM};
+    consecutive_kinds_pay_their_own_tariffs((KIND_LONGFORM, LONGFORM_MSAT), (KIND_CHAT, CHAT_MSAT)).await;
+}
+
+#[tokio::test]
+async fn chat_then_longform_each_pay_their_own_tariff() {
+    use konsensus_core::kind::{KIND_CHAT, KIND_LONGFORM};
+    consecutive_kinds_pay_their_own_tariffs((KIND_CHAT, CHAT_MSAT), (KIND_LONGFORM, LONGFORM_MSAT)).await;
 }
