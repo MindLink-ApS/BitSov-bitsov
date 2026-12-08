@@ -449,7 +449,7 @@ impl App {
                 mock_lightning: false,
                 invoice_requests: state.invoice_requests.clone(),
                 peer_ln_pubkeys: state.peer_ln_pubkeys.clone(),
-                peer_ln_key_proofs: Default::default(),
+                peer_ln_key_proofs: state.peer_ln_key_proofs.clone(),
                 ws_broadcast: state.ws_broadcast.clone(),
                 ws_delivery_tx: state.ws_delivery_broadcast.clone(),
                 pending_tx,
