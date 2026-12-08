@@ -556,6 +556,12 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                         if !privileged {
                             continue;
                         }
+                        // Our first table may have arrived before this peer
+                        // admitted us. Refresh every category, not just `kind`.
+                        send_peer_price_table(
+                            &peer_id, &transport, pricing.as_ref(), chain.as_ref(),
+                            &routing, storage.as_ref(), min_admission_cost_msat,
+                        ).await;
                         handle_price_query(&peer_id, kind, &pricing, &chain, &transport, storage.as_ref(), min_admission_cost_msat).await;
                     }
 
@@ -1056,41 +1062,28 @@ async fn handle_peer_connected(
         warn!(error = %e, "failed to persist onboarding noise_connected step");
     }
 
-    // Send our price table so the peer knows what we charge.
-    // Compute the trust discount we offer this peer based on their synaptic weight
-    // in our routing table — stronger relationships get lower prices.
-    let meta =
-        konsensus_pricing::peer_prices::build_full_price_table(pricing.as_ref(), chain.as_ref())
-            .await;
-    match meta {
-        Ok(meta) => {
-            let peer_discount = routing
-                .get_peer_weight(peer_id)
-                .await
-                .map(konsensus_pricing::compute_trust_discount)
-                .unwrap_or(0.0);
-            let price_frame = Frame::PriceTable {
-                prices: meta.prices,
-                block_height: meta.block_height,
-                valid_blocks: meta.valid_blocks,
-                trust_discount: peer_discount,
-            };
-            if let Err(e) = crate::delivery_prices::send_price_frame(
-                transport,
-                storage.as_ref(),
-                peer_id,
-                &price_frame,
-                pricing.as_ref(),
-                min_admission_cost_msat,
-            )
-            .await
-            {
-                warn!(peer = %peer_id, error = %e, "failed to send price table");
-            }
-        }
-        Err(_) => {
-            warn!(peer = %peer_id, "not_ready: chain unavailable for price table");
-        }
+    send_peer_price_table(
+        peer_id,
+        transport,
+        pricing.as_ref(),
+        chain.as_ref(),
+        routing,
+        storage.as_ref(),
+        min_admission_cost_msat,
+    )
+    .await;
+    // Admission may be asymmetric: the peer's earlier table was correctly
+    // refused while it was unprivileged here. Request its full table again.
+    if let Err(e) = transport
+        .send_frame(
+            peer_id,
+            &Frame::PriceQuery {
+                kind: konsensus_core::kind::KIND_CHAT,
+            },
+        )
+        .await
+    {
+        warn!(peer = %peer_id, error = %e, "failed to request peer prices");
     }
 
     send_lightning_info(
@@ -1108,6 +1101,48 @@ async fn handle_peer_connected(
     // Send our KIND_PROFILE (103) so the peer can display our identity.
     // Mock backends only: a real backend never sends a mock payment proof.
     crate::profile_handler::send_profile_to(identity, transport, peer_id, mock_lightning).await;
+}
+
+async fn send_peer_price_table(
+    peer_id: &NodeId,
+    transport: &NoiseTransport,
+    pricing: &dyn PricingEngine,
+    chain: &dyn ChainProvider,
+    routing: &konsensus_routing::RoutingTable,
+    storage: &dyn konsensus_storage::Storage,
+    min_admission_cost_msat: u64,
+) {
+    let meta = konsensus_pricing::peer_prices::build_full_price_table(pricing, chain).await;
+    match meta {
+        Ok(meta) => {
+            let peer_discount = routing
+                .get_peer_weight(peer_id)
+                .await
+                .map(konsensus_pricing::compute_trust_discount)
+                .unwrap_or(0.0);
+            let price_frame = Frame::PriceTable {
+                prices: meta.prices,
+                block_height: meta.block_height,
+                valid_blocks: meta.valid_blocks,
+                trust_discount: peer_discount,
+            };
+            if let Err(e) = crate::delivery_prices::send_price_frame(
+                transport,
+                storage,
+                peer_id,
+                &price_frame,
+                pricing,
+                min_admission_cost_msat,
+            )
+            .await
+            {
+                warn!(peer = %peer_id, error = %e, "failed to send price table");
+            }
+        }
+        Err(_) => {
+            warn!(peer = %peer_id, "not_ready: chain unavailable for price table");
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
