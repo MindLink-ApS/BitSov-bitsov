@@ -2,8 +2,10 @@
 (version 1)
 (deny default)
 
-;; dyld's libignition opens / as an openat root on recent macOS. This literal
-;; grants no access to descendants (unlike a subpath rule).
+;; dyld's libignition opens / read-only as its openat directory on recent macOS;
+;; metadata-only permission aborts Python before main. Seatbelt checks that open
+;; as file-read-data, which also permits listing / itself. This literal grants
+;; no descendant access: the test separately checks a dummy child directory.
 (allow file-read-data (literal "/"))
 
 ;; Only the resolved interpreter, standard library, script and runtime libraries.
@@ -20,11 +22,24 @@
     (subpath "/System/Library/PrivateFrameworks")
     (subpath "/System/Library/dyld"))
 (deny file-read* file-write* file-map-executable (subpath (param "DATA_DIR")))
+;; A dedicated, dummy-only socket directory: its read probe must succeed before
+;; connect fails, so file permissions cannot mask the network-outbound denial.
+(allow file-read* (subpath (param "UNIX_PROBE_DIR")))
 (allow process-exec (literal (param "PYTHON")))
-;; libSystem/CoreFoundation's OS-version check during Python startup.
+;; libSystem/CoreFoundation's OS-version check and ctypes' os.uname() import
+;; check. uname requires all five named sysctls; no values are reported.
 (allow sysctl-read
-    (sysctl-name "kern.osproductversion"))
-(deny signal process-info* mach-priv-task-port)
+    (sysctl-name "kern.osproductversion")
+    (sysctl-name "kern.ostype")
+    (sysctl-name "kern.osrelease")
+    (sysctl-name "kern.version")
+    (sysctl-name "kern.hostname")
+    (sysctl-name "hw.machine"))
+;; Security.framework needs its own pid metadata to return an OSStatus rather
+;; than trap during initialization. Other processes remain inaccessible.
+(allow process-info-pidinfo (target self))
+(deny process-info* (require-not (target self)))
+(deny signal mach-priv-task-port)
 
 ;; No DNS, Unix sockets, UDP, listening, or other TCP destinations.
 (allow network-outbound (remote tcp (param "API_ENDPOINT")))
