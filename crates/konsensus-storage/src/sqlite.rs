@@ -1347,7 +1347,7 @@ impl Storage for SqliteStorage {
         Ok(count.max(0) as u64)
     }
 
-    async fn relay_paid_not_confirmed_total(&self) -> Result<u64, StorageError> {
+    async fn relay_paid_not_confirmed_count(&self) -> Result<u64, StorageError> {
         if !self
             .relay_client_ready
             .load(std::sync::atomic::Ordering::Acquire)

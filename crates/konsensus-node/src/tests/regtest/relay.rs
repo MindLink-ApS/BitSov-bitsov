@@ -700,7 +700,7 @@ pub(super) async fn run() {
         apps[0]
             .state
             .storage
-            .relay_paid_not_confirmed_total()
+            .relay_paid_not_confirmed_count()
             .await
             .unwrap(),
         1

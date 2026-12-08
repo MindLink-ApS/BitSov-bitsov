@@ -602,8 +602,8 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
     async fn relay_control_refused_over_cap_count(&self) -> Result<u64, StorageError> {
         self.inner.relay_control_refused_over_cap_count().await
     }
-    async fn relay_paid_not_confirmed_total(&self) -> Result<u64, StorageError> {
-        self.inner.relay_paid_not_confirmed_total().await
+    async fn relay_paid_not_confirmed_count(&self) -> Result<u64, StorageError> {
+        self.inner.relay_paid_not_confirmed_count().await
     }
 
     async fn count_held_operations(&self, recipient: Option<&str>) -> Result<u64, StorageError> {

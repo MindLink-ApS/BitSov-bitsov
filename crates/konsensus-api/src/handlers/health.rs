@@ -26,7 +26,7 @@ pub const NODE_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Serialize)]
 pub struct HealthResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub relay_paid_not_confirmed_total: Option<u64>,
+    pub relay_paid_not_confirmed_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_control_refused_over_cap_count: Option<u64>,
     /// Opt-in, read-only discovery. This view never grants authority.
@@ -454,11 +454,11 @@ async fn status(
         } else {
             None
         },
-        relay_paid_not_confirmed_total: if state.session_manager.relay_client.enabled() {
+        relay_paid_not_confirmed_count: if state.session_manager.relay_client.enabled() {
             Some(
                 state
                     .storage
-                    .relay_paid_not_confirmed_total()
+                    .relay_paid_not_confirmed_count()
                     .await
                     .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?,
             )

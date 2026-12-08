@@ -577,7 +577,8 @@ its original TTL passes.
 
 A successful deposit records `deposited` and `deposited_until`. Without the
 recipient's own delivery acknowledgment, expiry records `paid_not_confirmed`
-and increments the durable `relay_paid_not_confirmed_total` status counter.
+and increments the durable `relay_paid_not_confirmed_count` operation count
+(not msat), exposed on owner `/api/v1/status`.
 Neither a transport write nor a relay acknowledgment means delivered. A relay
 that withholds mail can cause this paid loss. A stale-but-valid quota snapshot
 can also permit recipient payment followed by a quota refusal; bounded deposit

@@ -447,7 +447,7 @@ async fn relay_expiry_is_unconfirmed_and_counted_once_without_repayment() {
             .state,
         "paid_not_confirmed"
     );
-    assert_eq!(fx.db.relay_paid_not_confirmed_total().await.unwrap(), 1);
+    assert_eq!(fx.db.relay_paid_not_confirmed_count().await.unwrap(), 1);
     assert_eq!(fx.wallet.list_payments(100).await.unwrap().len(), 3);
 }
 
@@ -507,7 +507,7 @@ async fn relay_unsettled_recipient_never_expires_as_a_paid_delivery() {
             .state,
         "paid_not_confirmed"
     );
-    assert_eq!(fx.db.relay_paid_not_confirmed_total().await.unwrap(), 0);
+    assert_eq!(fx.db.relay_paid_not_confirmed_count().await.unwrap(), 0);
     assert!(fx.transport.deposits.lock().unwrap().is_empty());
 }
 
@@ -799,7 +799,7 @@ async fn relay_unconfirmed_recovery_is_compacted_without_losing_its_count() {
         .unwrap();
     assert_eq!(op.state, "paid_not_confirmed");
     assert!(op.recovery_compacted);
-    assert_eq!(fx.db.relay_paid_not_confirmed_total().await.unwrap(), 1);
+    assert_eq!(fx.db.relay_paid_not_confirmed_count().await.unwrap(), 1);
 }
 
 async fn relay_health(fx: &Fixture) -> serde_json::Value {

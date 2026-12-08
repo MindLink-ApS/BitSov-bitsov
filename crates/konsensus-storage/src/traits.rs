@@ -421,8 +421,8 @@ pub trait Storage: Send + Sync {
         Ok(0)
     }
 
-    /// Cumulative relay payments whose delivery was unconfirmed at expiry.
-    async fn relay_paid_not_confirmed_total(&self) -> Result<u64, StorageError> {
+    /// Cumulative number of operations with relay delivery unconfirmed at expiry.
+    async fn relay_paid_not_confirmed_count(&self) -> Result<u64, StorageError> {
         Ok(0)
     }
 
