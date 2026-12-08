@@ -1182,6 +1182,11 @@ impl super::PairingService {
         // against it whenever they are used, and they pay messages and calls
         // only, never an invoice or a keysend.
         let window_receipt = allowance.owner_approval.clone();
+        // Stamped with the allowance's own clock, never earlier than a time it
+        // has seen (so never before its approval), the time every later check
+        // compares against. The end stays `now + ttl`: a clock set back never
+        // lengthens a window.
+        let granted_at = allowance.effective_now(now);
         let mut op_bytes = [0u8; 12];
         rand::rng().fill_bytes(&mut op_bytes);
         let op_id = hex::encode(op_bytes);
@@ -1189,7 +1194,7 @@ impl super::PairingService {
             op_id: op_id.clone(),
             client_id: client.client_id.clone(),
             scopes: vec![crate::auth::Scope::Spend],
-            granted_at: now,
+            granted_at,
             expires_at: now + ttl,
             identity_fingerprint: inner.identity_fingerprint.clone(),
             epoch: client.epoch,
