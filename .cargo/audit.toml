@@ -62,8 +62,9 @@
 # Every id below needs a date in .cargo/waiver-deadlines.toml. cargo-audit has no
 # expiry of its own, so scripts/check-waiver-deadlines.py enforces it in CI.
 ignore = [
-  # RUSTSEC-2026-0459 (CVE-2026-119375), reviewed 2026-11-09; expires
-  # 2026-12-09 (also enforced by the matching OSV waiver in the daily scan).
+  # RUSTSEC-2026-0459 (CVE-2026-119375), reviewed 2026-11-09, re-reviewed
+  # 2026-12-06; expires 2027-01-08 (also enforced by the matching OSV waiver in
+  # the daily scan).
   # Bundled SQLite in libsqlite3-sys 0.28.0 IS vulnerable: opening a crafted
   # database plus a sibling WAL with a different page size can disclose process
   # memory. This waiver assumes exclusively trusted local DB/WAL provenance for
@@ -83,9 +84,21 @@ ignore = [
   # Recheck DB import/restore, storage path/permission and dependency changes;
   # remove after the coordinated SQLite dependency upgrade or sooner if the
   # trusted-file assumption no longer holds.
+  #
+  # Re-triage 2026-12-06: libsqlite3-sys 0.28.0, rusqlite 0.31.0 and sqlx 0.8.0
+  # are unchanged since 2026-11-09. Every runtime open is still a node-owned
+  # file: the SQLx store at the configured storage path (default konsensus.db
+  # in the 0700 data dir), the LDK sqlite_store and the tower store and outbox
+  # under the 0700 ldk dir, the read-only SCB export of that same LDK file, and
+  # the operator-migrated durable relay DB (opened, never created). No code
+  # path accepts a raw DB/WAL pair from a peer, an API request or a backup;
+  # peer import and whitelist restore take JSON, move-home needs the live
+  # store, and recovery starts a fresh store. konsensus-recovery uses rusqlite
+  # only in tests. The NOT-covered cases above are unchanged. Real fix: the
+  # sqlx/rusqlite upgrade (#59).
   "RUSTSEC-2026-0459",
-  # RUSTSEC-2026-0620, reviewed 2026-11-29; expires 2026-12-29 (also enforced
-  # by the matching OSV waiver in the daily scan). curve25519-dalek 4.1.3 via
+  # RUSTSEC-2026-0620, reviewed 2026-11-29, re-reviewed 2026-12-07; expires
+  # 2027-02-03 (also enforced by the matching OSV waiver in the daily scan). curve25519-dalek 4.1.3 via
   # x25519-dalek 2.0.1 and ed25519-dalek 2.2.0: scalar multiplication on an
   # attacker-chosen point can be wrong, but ONLY in the AVX-512 backend, and
   # only on x86_64. For 4.0.0-4.1.3 that backend is selected only when the
@@ -99,6 +112,14 @@ ignore = [
   # NOT covered: a local build with a nightly compiler on an AVX-512 CPU.
   # Fix: move to curve25519-dalek >=5.1.0, which needs the matching
   # x25519-dalek and ed25519-dalek major releases. Remove on that upgrade.
+  #
+  # Re-triage 2026-12-07: curve25519-dalek 4.1.3, x25519-dalek 2.0.1 and
+  # ed25519-dalek 2.2.0 are unchanged. The only fix is still the 5.x major
+  # (>=5.1.0), which touches identity and handshake crypto, so it needs its own
+  # reviewed upgrade with golden vectors, not a lockfile bump. The guard is
+  # real: rust-toolchain.toml and scripts/release-toolchain are exact stable
+  # versions, and scripts/check-dalek-backend.sh still runs in CI and passes
+  # (stable toolchain, no AVX-512 backend). The NOT-covered case is unchanged.
   "RUSTSEC-2026-0620",
   # In Cargo.lock but NEVER COMPILED (the `mysql` feature is off, and neither rsa
   # nor sqlx-mysql appears in `cargo tree -e normal`). The ignore is still needed

@@ -159,6 +159,12 @@ pub enum ControlRequest {
     CancelSecondDevice { op_id: String },
     /// Clear v1 and v2 SAS failure counters.
     ResetSas,
+    /// List the owner device keys; with the list's `confirmation`, record
+    /// them as reviewed, ending the pause an upgrade started.
+    ConfirmOwnerDevices {
+        #[serde(default)]
+        confirmation: Option<String>,
+    },
     /// Check eligibility before publishing a console second-device QR.
     SecondDeviceTicketReady,
     /// Owner-only reset of breaker history and pause on an exact grant.
@@ -211,6 +217,10 @@ pub enum ControlResponse {
     /// Exact preview of a device revocation.
     RevokePlan {
         plan: crate::pairing::console::RevokePlan,
+    },
+    /// The owner device keys and the confirmation state of the upgrade pause.
+    OwnerDevices {
+        review: crate::pairing::owner_keys::OwnerDeviceReview,
     },
     /// Current pairing state.
     Status {
@@ -670,6 +680,12 @@ pub fn handle(ctx: &ControlContext, req: ControlRequest) -> ControlResponse {
             Ok(()) => ControlResponse::Ok { detail: "rejected v2 operation and revoked its provisional pairing".into() },
             Err(e) => error(e),
         },
+        ControlRequest::ConfirmOwnerDevices { confirmation } => {
+            match service.console_confirm_owner_devices(confirmation.as_deref()) {
+                Ok(review) => ControlResponse::OwnerDevices { review },
+                Err(e) => error(e),
+            }
+        }
         ControlRequest::ResetSas => match service.console_reset_sas() {
             Ok(()) => ControlResponse::Ok { detail: "cleared v1 SAS failures and v2 mismatch window".into() },
             Err(e) => error(e),
@@ -1153,6 +1169,9 @@ pub async fn sweep_expired_grants(
         if let Err(e) = service.sweep_provisional_pairings() {
             tracing::warn!(error=%e,"provisional pairing sweep failed");
         }
+        if let Err(e) = service.checkpoint_owner_key_pause() {
+            tracing::warn!(error = %e, "could not write down the owner device pause");
+        }
         let delay = match service.prune_expired_grants() {
             Ok(n) => {
                 if n > 0 {
@@ -1332,6 +1351,9 @@ fn encode_request(req: &ControlRequest) -> Result<Zeroizing<Vec<u8>>, serde_json
         } => fields!("revoke-devices", options, confirmation),
         ControlRequest::CancelSecondDevice { op_id } => fields!("cancel-second-device", op_id),
         ControlRequest::ResetSas => fields!("reset-sas"),
+        ControlRequest::ConfirmOwnerDevices { confirmation } => {
+            fields!("confirm-owner-devices", confirmation)
+        }
         ControlRequest::SecondDeviceTicketReady => fields!("second-device-ticket-ready"),
         ControlRequest::ResetGrantBreakers {
             client_id,

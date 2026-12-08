@@ -12,13 +12,21 @@
 //! - circuit breakers, which carry over from one window to the next.
 //!
 //! Only an owner channel writes an allowance, never a client request body.
-//! Today that channel is `konsensus pair-ticket --allow` on an owner-run node:
-//! the terms are bound node-side to that one ticket and copied onto the
-//! pairing it creates. The allowance records who set it and a receipt.
+//! There are two such channels:
 //!
-//! The whole feature sits behind `[pairing] standing_allowance_v1`, off by
-//! default. With it off, an allowance is never written, never opens a window,
-//! and a window opened earlier authorizes nothing.
+//! - `konsensus pair-ticket --allow` on an owner-run node: the terms are bound
+//!   node-side to that one ticket and copied onto the pairing it creates. This
+//!   sits behind `[pairing] standing_allowance_v1`, off by default. With it off,
+//!   such an allowance is never written, never opens a window, and a window
+//!   opened earlier authorizes nothing.
+//! - a **weekly budget** a different enrolled owner device approved with its
+//!   biometric key (`weekly_budget` in owner approval v1). It lasts at most
+//!   [`WEEKLY_MAX_DAYS`] days, adds a total over its whole life (`weekly_msat`)
+//!   to the daily cap, and its windows are messaging-only. It is honoured
+//!   only while device approvals are on, its signed receipt verifies and the
+//!   approving key is still enrolled; revoking that key ends it.
+//!
+//! The allowance records who set it and a receipt.
 //!
 //! # The rolling ledger
 //!
@@ -87,6 +95,15 @@ pub const MAX_LEDGER_WINDOWS: usize = 512;
 
 /// `op_id` of the entry that merges ended windows (never a grant's id).
 const AGGREGATE_WINDOW: &str = "earlier-windows";
+
+/// Domain of a device-approved budget's seal.
+const WEEKLY_SEAL_DOMAIN: &str = "device-weekly-budget";
+
+/// Longest weekly budget an owner device may approve, and its default.
+pub const WEEKLY_MAX_DAYS: u32 = 7;
+/// Highest daily cap an owner device may approve inside a weekly budget:
+/// 2,500 sats, the owner's daily ceiling. The console sets its own terms.
+pub const WEEKLY_MAX_DAILY_MSAT: u64 = DEFAULT_DAILY_SATS * 1_000;
 
 /// File, next to the pairing link, that binds owner terms to one ticket.
 const TICKET_ALLOWANCE_FILE: &str = "remote-access-allowance";
@@ -171,6 +188,10 @@ pub struct AllowanceWindow {
     /// while it still can.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<i64>,
+    /// Opened under the current weekly approval, so it counts against the
+    /// weekly total. Bound at opening, never by the clock; new terms clear it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub weekly: bool,
 }
 
 impl AllowanceWindow {
@@ -255,6 +276,18 @@ pub struct StandingAllowance {
     /// call).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub consumed_payment_ids: std::collections::BTreeMap<String, String>,
+    /// Weekly budget: most all windows opened since `set_at` may spend
+    /// together, msat. Absent on allowances without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_msat: Option<u64>,
+    /// Signed evidence of the owner device approval that set a weekly
+    /// budget. Absent on allowances set at the console.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_approval: Option<super::approval::ApprovalReceipt>,
+    /// Seal over a device-approved budget's whole record and the windows it
+    /// opened (see [`super::state_seal`]). Absent on console allowances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal: Option<String>,
 }
 
 /// Why an allowance did not open a window. The request then takes the usual
@@ -274,6 +307,8 @@ pub enum NoWindow {
     OutsideTerms(&'static str),
     /// The rolling 24-hour cap has no room for this budget.
     OverDailyCap { remaining_msat: u64 },
+    /// The weekly budget has no room left for this budget.
+    OverWeeklyCap { remaining_msat: u64 },
     /// A live window the owner wrote governs this pairing; the allowance
     /// does not replace it.
     OwnerWindow,
@@ -302,6 +337,9 @@ impl StandingAllowance {
             call_offers_msat: Default::default(),
             payment_ids_in_flight: Default::default(),
             consumed_payment_ids: Default::default(),
+            weekly_msat: None,
+            owner_approval: None,
+            seal: None,
         }
     }
 
@@ -316,7 +354,12 @@ impl StandingAllowance {
         let consumed = std::mem::take(&mut self.consumed_payment_ids);
         let observed = self.observed_at;
         *self = next;
-        self.windows = windows;
+        // Windows of earlier terms keep counting against the daily cap; they
+        // never count against the new approval's weekly total.
+        self.windows = windows
+            .into_iter()
+            .map(|w| AllowanceWindow { weekly: false, ..w })
+            .collect();
         self.carried_breakers = carried;
         self.call_offers_msat = offers;
         self.payment_ids_in_flight = in_flight;
@@ -348,6 +391,52 @@ impl StandingAllowance {
         self.terms.daily_msat.saturating_sub(self.committed_msat(now))
     }
 
+    /// Whether `window` was opened under the current weekly approval, and so
+    /// counts against its total. Recorded when it opened, so a clock moved
+    /// backward or forward cannot take a window out of the week.
+    fn in_week(&self, window: &AllowanceWindow) -> bool {
+        self.weekly_msat.is_some() && window.weekly
+    }
+
+    /// Room left in the weekly budget if the windows named in `counted`
+    /// counted those amounts instead of what they record; `None` without a
+    /// weekly budget. Every window opened since the budget was set counts,
+    /// ended or not: it is a total, not a rolling cap.
+    pub fn weekly_room(&self, counted: &std::collections::BTreeMap<String, u64>) -> Option<u64> {
+        let weekly = self.weekly_msat?;
+        let committed = self.windows.iter().filter(|w| self.in_week(w)).fold(0u64, |sum, w| {
+            sum.saturating_add(counted.get(&w.op_id).copied().unwrap_or(w.committed_msat))
+        });
+        Some(weekly.saturating_sub(committed))
+    }
+
+    /// Whether the ledger stands behind `grant` as a window of this weekly
+    /// budget: exactly one recorded window of that id, opened under the
+    /// current approval, that still counts at least the grant's budget if it
+    /// is open, and every window opened under the approval together within
+    /// the weekly total. Checked at every use of the window, not only when it
+    /// opens, so a ledger that does not add up refuses spend.
+    pub(super) fn admits_weekly_window(&self, grant: &super::SpendGrant) -> bool {
+        let (Some(weekly), Some(budget)) = (self.weekly_msat, grant.budget.as_ref()) else {
+            return false;
+        };
+        let mut rows = self.windows.iter().filter(|w| w.op_id == grant.op_id);
+        let (Some(row), None) = (rows.next(), rows.next()) else {
+            return false;
+        };
+        if !self.in_week(row)
+            || self.epoch != grant.epoch
+            || (row.ended_at.is_none() && row.committed_msat < budget.budget_msat)
+        {
+            return false;
+        }
+        self.windows
+            .iter()
+            .filter(|w| self.in_week(w))
+            .try_fold(0u64, |sum, w| sum.checked_add(w.committed_msat))
+            .is_some_and(|total| total <= weekly)
+    }
+
     /// Record that the allowance has seen `now`; returns whether that moved
     /// its clock forward. Every evaluation records it, refusals included, so
     /// a clock set back later cannot reopen what an earlier time closed.
@@ -363,17 +452,20 @@ impl StandingAllowance {
     /// and comes back finds that entry counting whenever any of them would,
     /// so no spending is ever dropped on the word of the clock.
     pub fn forget_old_windows(&mut self, now: i64) {
+        // A weekly budget counts every window opened under it, so those stay
+        // on their own until new terms replace it.
         let (old, mut kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.windows)
             .into_iter()
-            .partition(|w| w.ended_at.is_some() && !w.counts(now));
+            .partition(|w| w.ended_at.is_some() && !w.counts(now) && !w.weekly);
         if let Some(first) = old.first() {
             let merged = old.iter().skip(1).fold(first.clone(), |acc, w| AllowanceWindow {
                 op_id: AGGREGATE_WINDOW.to_string(),
                 opened_at: acc.opened_at.min(w.opened_at),
                 committed_msat: acc.committed_msat.saturating_add(w.committed_msat),
                 ended_at: acc.ended_at.max(w.ended_at),
+                weekly: false,
             });
-            kept.insert(0, merged);
+            kept.insert(0, AllowanceWindow { weekly: false, ..merged });
         }
         self.windows = kept;
     }
@@ -402,6 +494,11 @@ impl StandingAllowance {
         let live_windows = self.windows.iter().filter(|w| w.counts(now)).count();
         if live_windows >= MAX_LEDGER_WINDOWS {
             return Err(NoWindow::OutsideTerms("too many windows in the last day"));
+        }
+        if self.weekly_msat.is_some()
+            && self.windows.iter().filter(|w| self.in_week(w)).count() >= MAX_LEDGER_WINDOWS
+        {
+            return Err(NoWindow::OutsideTerms("too many windows this week"));
         }
         Ok(ttl)
     }
@@ -474,6 +571,7 @@ impl StandingAllowance {
             opened_at: now,
             committed_msat: budget_msat,
             ended_at: None,
+            weekly: self.weekly_msat.is_some(),
         });
     }
 }
@@ -488,6 +586,12 @@ pub struct AllowanceView {
     pub set_by: String,
     pub set_at: i64,
     pub remaining_msat: u64,
+    /// The weekly budget, if one is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weekly_msat: Option<u64>,
+    /// Room left in the weekly budget, if one is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weekly_remaining_msat: Option<u64>,
 }
 
 impl AllowanceView {
@@ -499,6 +603,8 @@ impl AllowanceView {
             set_by: allowance.set_by.clone(),
             set_at: allowance.set_at,
             remaining_msat: allowance.remaining_msat(now),
+            weekly_msat: allowance.weekly_msat,
+            weekly_remaining_msat: allowance.weekly_room(&Default::default()),
         }
     }
 }
@@ -609,6 +715,97 @@ pub fn read_ticket_allowance(pairing_dir: &Path, code: &str, now: i64) -> Option
 }
 
 impl super::PairingFile {
+    /// What the seal of the device-approved budget on `client_id` covers:
+    /// its whole record, and every window grant on that pairing that carries
+    /// an owner device receipt, in store order.
+    fn weekly_ledger_sealed(&self, client_id: &str, allowance: &StandingAllowance) -> serde_json::Value {
+        let record = StandingAllowance { seal: None, ..allowance.clone() };
+        let grants: Vec<&super::SpendGrant> = self
+            .grants
+            .iter()
+            .filter(|g| {
+                g.client_id == client_id
+                    && g.granted_by == ALLOWANCE_GRANTED_BY
+                    && g.owner_approval.is_some()
+            })
+            .collect();
+        serde_json::json!({"client_id": client_id, "allowance": record, "grants": grants})
+    }
+
+    /// Seal every device-approved budget and the owner key history with `key`.
+    pub(super) fn seal_state(&mut self, key: &[u8; 32]) {
+        let seals: Vec<(String, String)> = self
+            .allowances
+            .iter()
+            .filter(|(_, a)| a.owner_approval.is_some())
+            .map(|(client, a)| {
+                let sealed = self.weekly_ledger_sealed(client, a);
+                (client.clone(), super::state_seal::seal(key, WEEKLY_SEAL_DOMAIN, &sealed))
+            })
+            .collect();
+        for (client, seal) in seals {
+            if let Some(a) = self.allowances.get_mut(&client) {
+                a.seal = Some(seal);
+            }
+        }
+        if let Some(history) = self.owner_keys.as_mut() {
+            history.seal_with(key);
+        }
+    }
+
+    /// Drop every device-approved budget whose seal does not hold for `key`:
+    /// its ledger or its windows were changed outside the node, so nothing
+    /// it would open or pay can be trusted to stay within what the owner
+    /// device approved. The owner approves a new one. Returns the pairings
+    /// whose budget was dropped.
+    pub(super) fn drop_unsealed_device_allowances(&mut self, key: &[u8; 32]) -> Vec<String> {
+        let broken: Vec<String> = self
+            .allowances
+            .iter()
+            .filter(|(client, a)| {
+                a.owner_approval.is_some()
+                    && !super::state_seal::holds(
+                        key,
+                        WEEKLY_SEAL_DOMAIN,
+                        &self.weekly_ledger_sealed(client, a),
+                        a.seal.as_deref(),
+                    )
+            })
+            .map(|(client, _)| client.clone())
+            .collect();
+        for client in &broken {
+            self.allowances.remove(client);
+        }
+        broken
+    }
+
+    /// A weekly budget ends with the owner device that approved it: once that
+    /// key is no longer enrolled at the epoch it approved with (revoked, or
+    /// its pairing revoked, rotated or moved to a new epoch), the budget is
+    /// removed, and its open windows authorize nothing more (see
+    /// `settle_allowance_windows`). Returns whether anything was removed.
+    pub(super) fn end_orphan_device_allowances(&mut self) -> bool {
+        let keys = &self.device_keys;
+        let clients = &self.clients;
+        let before = self.allowances.len();
+        self.allowances.retain(|_, allowance| {
+            allowance.owner_approval.as_ref().is_none_or(|receipt| {
+                let approver = receipt.approver();
+                keys.iter().any(|k| {
+                    k.key_id == approver.key_id
+                        && k.client_id == approver.client_id
+                        && k.epoch == approver.epoch
+                        && k.public_key == approver.public_key
+                }) && clients.iter().any(|c| {
+                    c.client_id == approver.client_id
+                        && c.epoch == approver.epoch
+                        && c.client_pubkey == approver.client_pubkey
+                })
+            })
+        });
+        self.allowances.len() != before
+    }
+
     /// Record, for every allowance window still holding a budget, the
     /// payment identities it has paid that the allowance does not yet
     /// remember: a store written before that record existed keeps them only
@@ -754,11 +951,67 @@ impl super::PairingService {
         self.standing_allowance && set_by == SET_BY_CLI && self.owner_control_enabled
     }
 
-    /// Whether windows opened from an allowance authorize anything on this
-    /// start. Every allowance writer this start honours is checked again
+    /// Whether windows opened from a console allowance authorize anything on
+    /// this start. Every allowance writer this start honours is checked again
     /// when a window opens; this is the gate for windows already open.
     pub(super) fn allowance_windows_honoured(&self) -> bool {
         self.allowance_set_by_honoured(SET_BY_CLI)
+    }
+
+    /// Whether this start honours `allowance` on `client`: a console one as
+    /// before, a weekly budget only by a receipt that still verifies, from an
+    /// approving key that is still enrolled, outside a key-change cooldown.
+    fn allowance_honoured(
+        &self,
+        inner: &super::Inner,
+        client: &super::PairedClient,
+        allowance: &StandingAllowance,
+        now: i64,
+    ) -> bool {
+        match &allowance.owner_approval {
+            None => allowance.weekly_msat.is_none() && self.allowance_set_by_honoured(&allowance.set_by),
+            Some(receipt) => {
+                self.device_allowances_honoured()
+                    && self.owner_root_ready(inner, now).is_ok()
+                    && receipt.verifies_weekly(self, inner, client, allowance, now)
+            }
+        }
+    }
+
+    /// Whether this start honours budgets that owner devices approved. Only
+    /// a start that checked their seals when it read the store does.
+    pub(super) fn device_allowances_honoured(&self) -> bool {
+        (self.owner_control_enabled || self.local_owner_device)
+            && self.device_authority_off().is_none()
+            && self.state_seal.is_some()
+    }
+
+    /// The spend gate for a window a weekly budget opened, at every use: its
+    /// receipt verifies for the grant, the budget on its pairing is still
+    /// the one that receipt approved and is honoured now (approving key
+    /// enrolled, no owner key pause), the ledger stands behind exactly this
+    /// window within the weekly total, and no other grant claims its id.
+    pub(super) fn weekly_window_admitted(
+        &self,
+        inner: &super::Inner,
+        grant: &super::SpendGrant,
+        receipt: &super::approval::ApprovalReceipt,
+    ) -> bool {
+        if !self.device_allowances_honoured() || !receipt.verifies_weekly_window(self, grant) {
+            return false;
+        }
+        let now = chrono::Utc::now().timestamp();
+        let file = &inner.file;
+        let (Some(allowance), Some(client)) = (
+            file.allowances.get(&grant.client_id),
+            file.clients.iter().find(|c| c.client_id == grant.client_id),
+        ) else {
+            return false;
+        };
+        allowance.owner_approval.as_ref() == Some(receipt)
+            && self.allowance_honoured(inner, client, allowance, now)
+            && allowance.admits_weekly_window(grant)
+            && file.grants.iter().filter(|g| g.op_id == grant.op_id).count() == 1
     }
 
     /// The allowance on a pairing, as the owner set it.
@@ -781,17 +1034,17 @@ impl super::PairingService {
         now: i64,
     ) -> Result<Result<super::PendingElevation, NoWindow>, super::PairingError> {
         use rand::Rng;
-        if !self.standing_allowance {
+        let Some(allowance) = inner.file.allowances.get(&client.client_id) else {
+            return Ok(Err(if self.standing_allowance { NoWindow::None } else { NoWindow::Off }));
+        };
+        if !self.standing_allowance && allowance.owner_approval.is_none() {
             return Ok(Err(NoWindow::Off));
         }
         if scopes != [crate::auth::Scope::Spend] {
             return Ok(Err(NoWindow::OutsideTerms("only spend opens from an allowance")));
         }
-        let Some(allowance) = inner.file.allowances.get(&client.client_id) else {
-            return Ok(Err(NoWindow::None));
-        };
         let observed_before = allowance.observed_at;
-        if !self.allowance_set_by_honoured(&allowance.set_by)
+        if !self.allowance_honoured(inner, client, allowance, now)
             || allowance.epoch != client.epoch
             || allowance.identity_fingerprint != inner.identity_fingerprint
             || client.identity_fingerprint != inner.identity_fingerprint
@@ -834,6 +1087,10 @@ impl super::PairingService {
         };
         let allowance = &inner.file.allowances[&client.client_id];
         let budget = allowance.window_budget(terms, previous.as_ref().map(|(_, budget)| budget));
+        // A weekly budget's windows carry its receipt: they are checked
+        // against it whenever they are used, and they pay messages and calls
+        // only, never an invoice or a keysend.
+        let window_receipt = allowance.owner_approval.clone();
         let mut op_bytes = [0u8; 12];
         rand::rng().fill_bytes(&mut op_bytes);
         let op_id = hex::encode(op_bytes);
@@ -847,7 +1104,7 @@ impl super::PairingService {
             epoch: client.epoch,
             granted_by: ALLOWANCE_GRANTED_BY.to_string(),
             budget: Some(budget),
-            owner_approval: None,
+            owner_approval: window_receipt,
             ended: None,
         };
         // Prepare the whole renewal on a copy: what actually moves decides
@@ -863,6 +1120,11 @@ impl super::PairingService {
         if renewal.counted > allowance.room(&renewal.donors_counted, now) {
             let remaining = allowance.room(&renewal.donors_counted, now);
             return self.refuse_window(inner, &client.client_id, observed_before, NoWindow::OverDailyCap { remaining_msat: remaining });
+        }
+        if let Some(remaining) = allowance.weekly_room(&renewal.donors_counted) {
+            if renewal.counted > remaining {
+                return self.refuse_window(inner, &client.client_id, observed_before, NoWindow::OverWeeklyCap { remaining_msat: remaining });
+            }
         }
         // Publish: each donor window counts what stayed with it, the new
         // window its budget or what it carries if that is more.

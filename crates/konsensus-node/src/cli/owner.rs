@@ -795,6 +795,7 @@ pub async fn cmd_device(command: crate::cli::DeviceCommand) -> Result<()> {
             )
         }
         DeviceCommand::Reject { op_id, config } => cmd_pair_cancel(&config, &op_id).await,
+        DeviceCommand::ConfirmOwners { config } => cmd_device_confirm_owners(&config).await,
         DeviceCommand::Revoke {
             key_id,
             approved_by,
@@ -1225,6 +1226,7 @@ impl LocalOwnerBootstrap {
         crate::mnemonic_crypto::validate_encryption_password(&self.password)?;
         let password = std::sync::Arc::new(self.password);
         let signing_password = password.clone();
+        let sealing_password = password.clone();
         Ok(bootstrap::LocalOwnerHooks {
             encrypt_seed: Box::new(move |phrase, staging| {
                 let path = crate::mnemonic_crypto::write_mnemonic(
@@ -1237,20 +1239,29 @@ impl LocalOwnerBootstrap {
                 Ok(path)
             }),
             sign_owner_approval: Box::new(move |phrase, node_id, message| {
-                let secret =
-                    crate::mnemonic_crypto::owner_secret(signing_password.as_str(), node_id)
-                        .map_err(|_| {
-                            bootstrap::CommitError::Io("owner key derivation failed".into())
-                        })?;
-                let key = konsensus_core::OwnerApprovalKey::from_mnemonic(phrase, "", &secret)
-                    .map_err(|_| {
-                        bootstrap::CommitError::Io("owner key derivation failed".into())
-                    })?;
+                let key = setup_owner_key(signing_password.as_str(), phrase, node_id)?;
                 Ok(hex::encode(key.sign(message.as_bytes()).to_bytes()))
+            }),
+            // The same derivation a start that unlocks the owner key makes
+            // (see `owner_device_authority`): setup's seal is that start's.
+            state_seal_key: Box::new(move |phrase, node_id| {
+                Ok(setup_owner_key(sealing_password.as_str(), phrase, node_id)?.state_seal_key())
             }),
             enroll_device: self.enroll_device,
         })
     }
+}
+
+/// The owner key of the identity a first run commits. Bootstrap derives the
+/// identity with an empty passphrase (it refuses a configured one).
+fn setup_owner_key(
+    password: &str,
+    phrase: &str,
+    node_id: &str,
+) -> std::result::Result<konsensus_core::OwnerApprovalKey, bootstrap::CommitError> {
+    let failed = || bootstrap::CommitError::Io("owner key derivation failed".into());
+    let secret = crate::mnemonic_crypto::owner_secret(password, node_id).map_err(|_| failed())?;
+    konsensus_core::OwnerApprovalKey::from_mnemonic(phrase, "", &secret).map_err(|_| failed())
 }
 
 /// Serve the identity-free bootstrap API.
@@ -1795,6 +1806,12 @@ mod startup_tests {
             &sig,
         )
         .unwrap();
+        // Setup seals the pairing store with the key a start that unlocks
+        // the owner key derives, so that start finds its own seal.
+        assert_eq!(
+            *(hooks.state_seal_key)(phrase, &node_id).unwrap(),
+            *owner.state_seal_key()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2541,6 +2558,60 @@ pub async fn cmd_pair_cancel(config: &Path, op_id: &str) -> Result<()> {
         )
         .await?,
     )
+}
+
+/// List the owner devices; on `confirm`, end the pause an upgrade started.
+pub async fn cmd_device_confirm_owners(config: &Path) -> Result<()> {
+    let response = send(config, ControlRequest::ConfirmOwnerDevices { confirmation: None }).await?;
+    let ControlResponse::OwnerDevices { review } = response else {
+        return report(response);
+    };
+    if review.keys.is_empty() {
+        println!("No owner devices are enrolled on this box; nothing to confirm.");
+        return Ok(());
+    }
+    for key in &review.keys {
+        safe_println!(
+            "OWNER DEVICE {} {:?} client={} enrolled_by={} registered_at={}",
+            key.key_id,
+            key.name,
+            key.client_id,
+            key.enrolled_by,
+            key.registered_at
+        );
+    }
+    if !review.upgrade_pause {
+        match review.cooldown_until {
+            Some(until) => println!(
+                "Device approvals are paused until {until} (Unix time) because an owner device \
+                 was added or removed. That pause cannot be confirmed away."
+            ),
+            None => println!("Device approvals are not paused; nothing to confirm."),
+        }
+        return Ok(());
+    }
+    println!(
+        "These are all the owner devices on this box. If you know every one of them, type \
+         confirm to end the upgrade pause, or press Enter to cancel:"
+    );
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    if line.trim() != "confirm" {
+        println!("not confirmed");
+        return Ok(());
+    }
+    match send(
+        config,
+        ControlRequest::ConfirmOwnerDevices { confirmation: Some(review.confirmation) },
+    )
+    .await?
+    {
+        ControlResponse::OwnerDevices { review } if review.confirmed => {
+            println!("Confirmed {} owner device(s); device approvals are on.", review.keys.len());
+            Ok(())
+        }
+        other => report(other),
+    }
 }
 
 pub async fn cmd_pair_reset_sas(config: &Path) -> Result<()> {

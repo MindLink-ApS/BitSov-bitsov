@@ -4,7 +4,7 @@
 //! must then behave exactly as before. Amounts are integer msat; grant windows
 //! are moved explicitly instead of waiting on the clock.
 use super::*;
-use crate::spend_budget::{CallSpendTerms, OperationReservationLink};
+use crate::spend_budget::{CallSpendStatus, CallSpendTerms, OperationReservationLink};
 
 /// The owner terminal, captured.
 #[derive(Clone, Default)]
@@ -190,6 +190,44 @@ fn expired_hold_with_continuity_off_ends_as_before() {
     assert_eq!(status(&fx, "call"), None);
     let second = CallSpendTerms::new(&peer(), "second", PRICE, 0, MINUTES).unwrap();
     assert_eq!(fx.service.reserve_call_spend(&fx.client, 1, second, 1_000_000), Err(BudgetRefusal::NoGrant));
+}
+
+/// The grant's window closes while the renewed hold is being written.
+fn renew_while_the_grant_expires(fx: &Fx) -> Result<CallSpendStatus, CallRenewRefusal> {
+    PERSIST_FAULT.with(|fault| fault.set(Some(PersistFault::ExpireBeforeWrite)));
+    let renewed = fx.service.renew_call_spend(&fx.client, fx.binding.epoch, &peer(), "call", MINUTES, 2, 1_000_000, 1_000_000);
+    PERSIST_FAULT.with(|fault| fault.set(None));
+    renewed
+}
+
+#[test]
+fn a_renewal_written_as_the_grant_expires_reports_the_hold_that_now_funds_the_call() {
+    let fx = fixture(true);
+    let g = grant(&fx, 100_000);
+    admit(&fx, "call");
+    pay(&fx, "call", 0);
+    let renewed = renew_while_the_grant_expires(&fx).unwrap_or_else(|refusal| panic!("renewal: {refusal:?}"));
+    // The answer is the hold on disk: the call may use the renewed minutes,
+    // and the caller was told so.
+    assert_eq!(renewed.max_call_minutes, MINUTES + 2);
+    assert_eq!(renewed.reserved_msat, HELD + 2 * PRICE);
+    let disk = disk_budget(&fx, &g.op_id).expect("expired grant kept for its call");
+    let hold = disk.call_reservations.values().next().unwrap();
+    assert_eq!(hold.terms.max_call_minutes, MINUTES + 2);
+    assert_eq!(status(&fx, "call"), Some((HELD + 2 * PRICE, PRICE, 0, HELD + PRICE)));
+    // The kept grant authorizes nothing new.
+    assert_eq!(new_payment(&fx).map(|_| ()), Err(BudgetRefusal::NoGrant));
+}
+
+#[test]
+fn a_renewal_written_as_the_grant_expires_with_continuity_off_leaves_nothing() {
+    let fx = fixture(false);
+    let g = grant(&fx, 100_000);
+    admit(&fx, "call");
+    pay(&fx, "call", 0);
+    assert!(matches!(renew_while_the_grant_expires(&fx), Err(CallRenewRefusal::Budget(BudgetRefusal::NoGrant))));
+    assert!(disk_budget(&fx, &g.op_id).is_none());
+    assert_eq!(status(&fx, "call"), None);
 }
 
 #[test]
