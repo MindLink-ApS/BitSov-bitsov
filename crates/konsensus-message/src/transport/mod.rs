@@ -1177,6 +1177,24 @@ impl MessageTransport for NoiseTransport {
             let mut state = conn.lock().await;
             if conn.mark_privileged(&mut state) {
                 info!(peer = %peer, "whitelisted a live connection: privileged without a reconnect");
+                // The original unprivileged PeerConnected withheld onboarding.
+                // Run the same announcement path now that the owner admitted it.
+                // Queue outside both the connection lock and the caller's registry
+                // lock: the dispatcher may need either before it can drain events.
+                let control_tx = self.control_tx.clone();
+                let peer_id = *peer;
+                drop(state);
+                tokio::spawn(async move {
+                    if let Err(error) = control_tx
+                        .send(ControlEvent::PeerConnected {
+                            peer_id,
+                            privileged: true,
+                        })
+                        .await
+                    {
+                        warn!(peer = %peer_id, %error, "failed to announce live peer admission");
+                    }
+                });
             }
         }
     }

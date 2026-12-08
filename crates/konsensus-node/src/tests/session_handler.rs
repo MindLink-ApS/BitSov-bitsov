@@ -2464,6 +2464,9 @@ async fn unprivileged_non_admission_invoice_request_is_refused_not_issued() {
 
 // ── Price query handler tests ──────────────────────────────
 
+#[path = "relay_prices.rs"]
+mod relay_prices;
+
 #[tokio::test]
 async fn unprivileged_price_table_does_not_update_peer_price_cache() {
     let peer_id = test_peer_id();

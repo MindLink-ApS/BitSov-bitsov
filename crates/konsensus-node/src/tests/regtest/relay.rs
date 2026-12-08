@@ -492,6 +492,25 @@ pub(super) async fn run() {
     .await;
     let line_before = outbound();
     let outgoing_before = settled_outgoing(&wallets[0]).await.len();
+    let price_height = apps[0].state.chain.get_block_height().await;
+    eprintln!("relay compose A price height: {price_height:?}");
+    for (name, peer) in [("B", b), ("D", d)] {
+        match apps[0].state.peer_prices.get_peer_entry(&peer).await {
+            Some(entry) => eprintln!(
+                "relay compose A peer_prices[{name}] peer={peer} block_height={} valid_blocks={} received_age_ms={} trust_discount={} prices={:?} chat={:?} status={:?} deposit={:?} stale={:?}",
+                entry.block_height,
+                entry.valid_blocks,
+                entry.received_at.elapsed().as_millis(),
+                entry.trust_discount,
+                entry.prices,
+                entry.get_discounted_price_for_kind(kind::KIND_CHAT),
+                entry.get_discounted_price_for_kind(kind::KIND_RELAY_STATUS),
+                entry.get_discounted_price_for_kind(kind::KIND_RELAY_DEPOSIT),
+                price_height.as_ref().ok().map(|height| entry.is_stale(*height, Duration::from_secs(3600))),
+            ),
+            None => eprintln!("relay compose A peer_prices[{name}] peer={peer}: MISSING"),
+        }
+    }
     let (http, receipt) = compose(&apps[0], d, false, "sealed message over one relay").await;
     assert!(http.is_success(), "{receipt}");
     assert_eq!(receipt["state"], "deposited");

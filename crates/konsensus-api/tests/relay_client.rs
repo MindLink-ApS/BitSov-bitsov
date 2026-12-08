@@ -250,26 +250,38 @@ async fn relay_uses_announced_storage_price_with_offline_recipient() {
 #[tokio::test]
 async fn relay_missing_or_expired_prices_refuse_before_any_payment() {
     for peer_is_relay in [false, true] {
-        for expired in [false, true] {
+        for unavailable in ["missing", "expired", "missing_category"] {
             let fx = fixture().await;
             let peer = if peer_is_relay {
                 fx.pointer.relay
             } else {
                 fx.pointer.recipient
             };
-            let entry = fx.state.peer_prices.get_peer_entry(&peer).await.unwrap();
+            let mut entry = fx.state.peer_prices.get_peer_entry(&peer).await.unwrap();
             fx.state.peer_prices.remove(&peer).await;
-            if expired {
+            if unavailable != "missing" {
+                if unavailable == "missing_category" {
+                    entry.prices.remove(if peer_is_relay {
+                        "relay_storage"
+                    } else {
+                        "communication"
+                    });
+                }
+                let height = if unavailable == "expired" {
+                    849_855
+                } else {
+                    850_000
+                };
                 fx.state
                     .peer_prices
-                    .update(peer, entry.prices, 849_855, 144, 0.0)
+                    .update(peer, entry.prices, height, 144, 0.0)
                     .await;
             }
             let (http, body) = compose(&fx, &id(), false, 20_000).await;
             assert_eq!(
                 http,
                 StatusCode::BAD_REQUEST,
-                "relay={peer_is_relay}, expired={expired}: {body}"
+                "relay={peer_is_relay}, unavailable={unavailable}: {body}"
             );
             assert_eq!(body["error"], "relay_requires_cached_price");
             assert_eq!(body["state"], "released");
