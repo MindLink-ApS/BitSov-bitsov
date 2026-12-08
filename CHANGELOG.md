@@ -15,7 +15,8 @@ also live on the corresponding GitHub pre-release pages.
   `owner_key_cooldown_until`. Typed, local-owner and remote-unlock starts are
   unchanged. The pause counts the node's running time (the wall clock moved
   either way does not end it), and its record carries a seal keyed from the
-  owner key: a record edited on disk pauses in full again.
+  owner key: a record edited on disk pauses in full again. Setup seals the
+  store it writes, so the first start after setup reads nothing as edited.
 - Add the `weekly_budget` owner device approval
   (`owner_device_approval_weekly_budget_v1`): approved once by a different
   owner device, a messaging budget of up to 7 days (default 7) with a weekly

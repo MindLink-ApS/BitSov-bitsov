@@ -199,8 +199,9 @@ the seal does not match (the pause edited out, the key list rewritten, a key
 relabelled as the setup key), the start pauses device approvals in full again,
 and `confirm-owners` cannot end that pause. Deleting the record altogether
 reads as a store from before this rule: the upgrade pause, which only the
-console can end after listing every owner device. A start without device
-approvals cannot seal; if it changes the owner devices, the next start with
+console can end after listing every owner device. Setup seals the record it
+writes with the same key, so the first start after setup finds its own seal and
+does not pause. A start without device approvals cannot seal; if it changes the owner devices, the next start with
 them pauses in full.
 
 **The trade that remains.** Whoever gets the disk and the password file can
