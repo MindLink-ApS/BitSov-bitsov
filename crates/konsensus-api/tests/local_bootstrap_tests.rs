@@ -81,8 +81,14 @@ fn test_hooks(enroll_device: bool) -> LocalOwnerHooks {
                     .to_bytes(),
             ))
         }),
+        state_seal_key: Box::new(|phrase, _| Ok(test_owner_key(phrase).state_seal_key())),
         enroll_device,
     }
+}
+
+/// The owner key `test_hooks` derives for `phrase`.
+fn test_owner_key(phrase: &str) -> konsensus_core::OwnerApprovalKey {
+    konsensus_core::OwnerApprovalKey::from_mnemonic(phrase, "", &[8; 32]).unwrap()
 }
 
 async fn call(
@@ -1103,6 +1109,7 @@ fn remote_owner_key(phrase: &str, password: &str) -> konsensus_core::OwnerApprov
 
 fn remote_hooks(password: zeroize::Zeroizing<String>) -> LocalOwnerHooks {
     let password = Arc::new(password);
+    let sealing = password.clone();
     let mut hooks = test_hooks(false);
     hooks.sign_owner_approval = Box::new(move |phrase, _, msg| {
         Ok(hex::encode(
@@ -1111,6 +1118,8 @@ fn remote_hooks(password: zeroize::Zeroizing<String>) -> LocalOwnerHooks {
                 .to_bytes(),
         ))
     });
+    hooks.state_seal_key =
+        Box::new(move |phrase, _| Ok(remote_owner_key(phrase, &sealing).state_seal_key()));
     hooks
 }
 
@@ -1414,6 +1423,19 @@ async fn remote_first_run_password_is_tunnel_only_and_committed() {
         .pairing
         .create_bootstrap_ticket_pairing("late", &late, &[0x57; 32])
         .is_err());
+    // The store carries the seal the first start that unlocks the owner key
+    // checks: that start reads nothing as edited.
+    let owner = remote_owner_key(phrase, REMOTE_PASSWORD);
+    let first = PairingService::open_sealed(
+        dir.path(),
+        fingerprint,
+        true,
+        Some(owner.state_seal_key()),
+    )
+    .unwrap()
+    .with_owner_approval_key(owner.verifying_key())
+    .with_owner_device_root();
+    assert_eq!(first.owner_key_cooldown_until(), None);
 }
 
 #[tokio::test]
@@ -2213,4 +2235,202 @@ async fn network_field_adds_no_routes_and_changes_no_auth() {
     }
     let (status, _) = call(&state, "", "GET", "/livez", json!({})).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+// ---- The first start after setup reads its own seals ----------------------
+
+/// Run a local first run to its commit. Returns the phrase, the fingerprint,
+/// the paired client, and the owner device key when one was enrolled.
+async fn first_run(
+    dir: &std::path::Path,
+    enroll_device: bool,
+) -> (String, String, String, Option<ring::signature::EcdsaKeyPair>) {
+    let (state, token, client) = setup_mode(dir, enroll_device);
+    let (_, p) = call(&state, &token, "POST", "/api/v1/identity/create-pending", json!({})).await;
+    let (body, device) = if enroll_device {
+        let (body, key) = device_body(&p, &client);
+        (body, Some(key))
+    } else {
+        (finalize_body(&p), None)
+    };
+    let (status, response) = call(&state, &token, "POST", "/api/v1/identity/finalize", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert!(state.layout.marker().exists());
+    let phrase = p["mnemonic"].as_str().unwrap().to_owned();
+    let fingerprint = pairing::identity_fingerprint(p["node_id"].as_str().unwrap());
+    (phrase, fingerprint, client, device)
+}
+
+/// A normal start that unlocks the owner key (and so holds the seal key),
+/// with or without the owner devices as the approval root.
+fn keyed_start(dir: &std::path::Path, phrase: &str, fingerprint: &str, device_root: bool) -> PairingService {
+    let owner = test_owner_key(phrase);
+    let service = PairingService::open_sealed(
+        dir,
+        fingerprint.to_owned(),
+        true,
+        Some(owner.state_seal_key()),
+    )
+    .unwrap()
+    .with_owner_approval_key(owner.verifying_key());
+    if device_root {
+        service.with_owner_device_root()
+    } else {
+        service
+    }
+}
+
+fn store(dir: &std::path::Path) -> String {
+    std::fs::read_to_string(dir.join("pairing/clients.json")).unwrap()
+}
+
+/// The setup key approves `client`'s own weekly budget, and a spend window
+/// opens inside it.
+fn self_approve_weekly(service: &PairingService, client: &str, device: &ring::signature::EcdsaKeyPair) {
+    let keys = service.device_keys();
+    let epoch = keys[0].epoch;
+    let op = service
+        .request_owner_approval(
+            client,
+            epoch,
+            pairing::approval::ApprovalRequest::WeeklyBudget {
+                weekly_msat: 10_000_000,
+                daily_msat: None,
+                per_call_max_msat: None,
+                days: None,
+            },
+        )
+        .unwrap();
+    assert!(op.operation.self_approval);
+    let signature = hex::encode(
+        device
+            .sign(&ring::rand::SystemRandom::new(), op.approval_message.as_bytes())
+            .unwrap()
+            .as_ref(),
+    );
+    service
+        .approve_owner_request(client, epoch, &op.operation.op_id, &keys[0].key_id, &signature)
+        .unwrap();
+    assert_eq!(service.allowance_view(client).unwrap().weekly_msat, Some(10_000_000));
+    assert!(window_opens(service, client));
+}
+
+fn window_opens(service: &PairingService, client: &str) -> bool {
+    let terms = konsensus_api::spend_budget::GrantTerms::new(1_000_000)
+        .per_call(10_000)
+        .for_secs(3_600);
+    service
+        .create_budget_elevation_request(client, vec![konsensus_api::auth::Scope::Spend], Some(terms))
+        .is_ok()
+        && service.grant_view_for(client).is_some()
+}
+
+/// Setup writes the pairing store with the seal the first start that unlocks
+/// the owner key checks: that start reads nothing as edited (no device
+/// approval pause, nothing rewritten), the setup key approves its own weekly
+/// budget at once, and a restart after it is just as clean. With and without
+/// an owner device enrolled at setup, and on either kind of keyed start.
+#[tokio::test]
+async fn the_first_start_after_setup_finds_its_own_seals() {
+    for enroll_device in [true, false] {
+        for device_root in [false, true] {
+            let case = format!("enroll_device={enroll_device} device_root={device_root}");
+            let dir = tempfile::tempdir().unwrap();
+            let (phrase, fingerprint, client, device) = first_run(dir.path(), enroll_device).await;
+            let written = store(dir.path());
+
+            let first = keyed_start(dir.path(), &phrase, &fingerprint, device_root);
+            assert_eq!(first.owner_key_cooldown_until(), None, "{case}");
+            // Nothing failed its seal, so the start rewrote nothing.
+            assert_eq!(store(dir.path()), written, "{case}: first start rewrote the store");
+            if let Some(device) = &device {
+                self_approve_weekly(&first, &client, device);
+            }
+            drop(first);
+
+            let restarted = keyed_start(dir.path(), &phrase, &fingerprint, device_root);
+            assert_eq!(restarted.owner_key_cooldown_until(), None, "{case}");
+            if device.is_some() {
+                // The budget approved on the first start kept its seal.
+                assert!(restarted.allowance_view(&client).is_some(), "{case}");
+                assert!(window_opens(&restarted, &client), "{case}");
+            }
+        }
+    }
+}
+
+/// A start without the owner key (device approvals off) leaves the setup's
+/// seals as they are, so a later start with the key is still clean.
+#[tokio::test]
+async fn a_start_without_the_owner_key_after_setup_keeps_the_seals() {
+    let dir = tempfile::tempdir().unwrap();
+    let (phrase, fingerprint, client, device) = first_run(dir.path(), true).await;
+    drop(PairingService::open(dir.path(), fingerprint.clone(), true).unwrap());
+    let keyed = keyed_start(dir.path(), &phrase, &fingerprint, true);
+    assert_eq!(keyed.owner_key_cooldown_until(), None);
+    self_approve_weekly(&keyed, &client, device.as_ref().unwrap());
+}
+
+/// Sealing at setup accepts no unsealed store: the store setup wrote, edited
+/// afterwards, still fails its seal on the next start with the key, and the
+/// pause it starts survives a restart.
+#[tokio::test]
+async fn a_store_edited_after_setup_still_fails_closed() {
+    type Edit = fn(&mut Value);
+    let edits: [(&str, Edit); 4] = [
+        ("seal dropped", |raw| {
+            raw["owner_keys"].as_object_mut().unwrap().remove("seal");
+        }),
+        ("seal of another key", |raw| {
+            raw["owner_keys"]["seal"] = json!("00".repeat(32));
+        }),
+        ("history emptied", |raw| {
+            raw["owner_keys"]["keys"] = json!([]);
+        }),
+        ("history taken out", |raw| {
+            raw.as_object_mut().unwrap().remove("owner_keys");
+        }),
+    ];
+    for (name, edit) in edits {
+        let dir = tempfile::tempdir().unwrap();
+        let (phrase, fingerprint, client, device) = first_run(dir.path(), true).await;
+        let path = dir.path().join("pairing/clients.json");
+        let mut raw: Value = serde_json::from_str(&store(dir.path())).unwrap();
+        edit(&mut raw);
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let first = keyed_start(dir.path(), &phrase, &fingerprint, true);
+        assert!(first.owner_key_cooldown_until().is_some(), "{name}: no pause");
+        let keys = first.device_keys();
+        let op = first.request_owner_approval(
+            &client,
+            keys[0].epoch,
+            pairing::approval::ApprovalRequest::WeeklyBudget {
+                weekly_msat: 10_000_000,
+                daily_msat: None,
+                per_call_max_msat: None,
+                days: None,
+            },
+        );
+        if let Ok(op) = op {
+            let signature = hex::encode(
+                device
+                    .as_ref()
+                    .unwrap()
+                    .sign(&ring::rand::SystemRandom::new(), op.approval_message.as_bytes())
+                    .unwrap()
+                    .as_ref(),
+            );
+            assert!(
+                first
+                    .approve_owner_request(&client, keys[0].epoch, &op.operation.op_id, &keys[0].key_id, &signature)
+                    .is_err(),
+                "{name}: approved during the pause"
+            );
+        }
+        assert!(first.allowance_view(&client).is_none(), "{name}");
+        drop(first);
+        let restarted = keyed_start(dir.path(), &phrase, &fingerprint, true);
+        assert!(restarted.owner_key_cooldown_until().is_some(), "{name}: pause lost on restart");
+    }
 }

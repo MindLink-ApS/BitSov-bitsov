@@ -735,6 +735,8 @@ mod minutes;
 mod settlement;
 #[path = "calls_continuity.rs"]
 mod continuity;
+#[path = "calls_renew.rs"]
+mod renew;
 #[path = "calls_free_reply.rs"]
 mod free_reply;
 #[path = "calls_free_reply_receipts.rs"]

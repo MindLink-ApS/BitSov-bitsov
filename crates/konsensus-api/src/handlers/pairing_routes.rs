@@ -489,10 +489,10 @@ async fn elevation_request(
             body.budget.map(BudgetProposal::into_terms),
         )
         .map_err(map_err)?;
-    // A window the node opened inside the owner's standing allowance needs
+    // A window the node opened inside an owner-set standing allowance (a
+    // console allowance or a weekly budget an owner device approved) needs
     // nothing from the owner.
-    let opened_by_allowance = svc.standing_allowance_enabled()
-        && matches!(svc.elevation_status(&binding.client_id, &op.op_id), Ok(ElevationStatus::Granted))
+    let opened_by_allowance = matches!(svc.elevation_status(&binding.client_id, &op.op_id), Ok(ElevationStatus::Granted))
         && svc.snapshot().pending_elevations.iter().all(|e| e.op_id != op.op_id);
     let owner_action = if opened_by_allowance {
         "none: opened within the owner's standing allowance".to_string()
@@ -544,8 +544,15 @@ async fn own_grant(
         .pairing
         .as_ref()
         .ok_or_else(|| ApiError::Forbidden("only a paired client holds a budget grant".into()))?;
-    let grant = service(&state)?.grant_view_for(&binding.client_id);
-    Ok(Json(serde_json::json!({ "grant": grant })))
+    let service = service(&state)?;
+    let grant = service.grant_view_for(&binding.client_id);
+    let mut body = serde_json::json!({ "grant": grant });
+    // The standing allowance (a weekly budget, for instance) the node opens
+    // this pairing's windows from, when there is one: terms and room only.
+    if let Some(allowance) = service.allowance_view(&binding.client_id) {
+        body["allowance"] = serde_json::json!(allowance);
+    }
+    Ok(Json(body))
 }
 
 /// `POST /api/v1/pair/first-contact-grant` body.

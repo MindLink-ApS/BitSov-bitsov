@@ -42,7 +42,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 mod calls;
-pub use calls::{CallSpend, CallSpendStatus, CallSpendTerms};
+pub use calls::{CallSpend, CallSpendStatus, CallSpendTerms, CALL_MAX_MINUTES};
 pub(crate) use calls::{CallPayment, CALL_CLOSING_MSAT};
 
 /// Capability advertised on `/api/v1/status` once this node meters grants.

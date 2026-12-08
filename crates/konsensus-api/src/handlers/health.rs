@@ -445,6 +445,8 @@ async fn status(
             let mut capabilities = vec![
                 crate::pairing::approval::CAPABILITY,
                 crate::pairing::approval::BREAKER_RESET_CAPABILITY,
+                crate::pairing::approval::WEEKLY_BUDGET_CAPABILITY,
+                crate::pairing::approval::WEEKLY_BUDGET_SELF_CAPABILITY,
                 "storage_list_diagnostics_v1",
                 "offline_readiness_v1",
                 "message_operations_v1",
@@ -469,6 +471,7 @@ async fn status(
                 konsensus_core::payloads::call::MEETING_CAPABILITY,
                 konsensus_core::payloads::room::ROOM_BINDING_CAPABILITY,
                 konsensus_message::wire::CALL_MEDIA_CAPABILITY,
+                crate::calls::CALL_HOLD_RENEW_CAPABILITY,
                 super::messages::CALL_MINUTES_CAPABILITY,
             ];
             if state.starter.config.enabled {

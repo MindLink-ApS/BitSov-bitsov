@@ -118,7 +118,7 @@ impl PairingService {
                     && g.identity_fingerprint == inner.identity_fingerprint
                     && g.is_live(now)
                     && g.scopes.contains(&Scope::Spend)
-                    && self.permits_spend_grant(g)
+                    && self.permits_spend_grant(inner, g)
             })
             .ok_or(BudgetRefusal::NoGrant)
     }
@@ -143,7 +143,7 @@ impl PairingService {
                 && g.identity_fingerprint == inner.identity_fingerprint
                 && (g.is_live(now) || g.continues_call(now))
                 && g.scopes.contains(&Scope::Spend)
-                && self.permits_spend_grant(g)
+                && self.permits_spend_grant(inner, g)
                 && g.budget.as_ref().is_some_and(|b| {
                     b.call_reservations.values().any(|c| c.terms.peer == peer && c.terms.call_id == call_id)
                 })
@@ -258,6 +258,103 @@ impl PairingService {
             return Err(BudgetRefusal::NoGrant);
         }
         Ok(reservation)
+    }
+
+    /// Renew open call `(peer, call_id)`'s hold by `add_minutes` minutes at
+    /// its pinned per-block ceiling (`GrantBudget::renew_call`), under the
+    /// live grant that holds it: never through a grant that only continues
+    /// the call after its window ended, was revoked or replaced. The caller
+    /// names the minutes it last saw (`from_minutes`): a hold already renewed
+    /// to `from_minutes + add_minutes` is answered as it is, any other change
+    /// is refused. The renewed call may cover at most the owner's `[calls]
+    /// max_renewed_call_minutes`. The renewed total must stay within the caller's consent
+    /// (`max_hold_msat`), the owner's per-call allowance limit and the
+    /// outbound liquidity not already promised to holds. One write; a
+    /// refusal changes nothing but a breaker refusal observation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn renew_call_spend(&self, client: &str, epoch: u64, peer: &str, call_id: &str, from_minutes: u16,
+        add_minutes: u16, max_hold_msat: u64, capacity_msat: u64) -> Result<CallSpendStatus, CallRenewRefusal> {
+        self.prune_call_spend(chrono::Utc::now().timestamp())
+            .map_err(|e| CallRenewRefusal::Budget(BudgetRefusal::Ledger(e.to_string())))?;
+        let mut inner = self.lock();
+        let idx = self.call_grant_index(&inner, client, epoch).map_err(CallRenewRefusal::Budget)?;
+        let key = format!("{peer}:{call_id}");
+        if inner.file.call_spend_grants.get(&key).is_some_and(|grant| *grant != inner.file.grants[idx].op_id) {
+            return Err(CallRenewRefusal::Budget(BudgetRefusal::NoGrant));
+        }
+        let (id, call) = inner.file.grants[idx].budget.as_ref()
+            .and_then(|b| b.call_reservations.iter().find(|(_, c)| c.terms.peer == peer && c.terms.call_id == call_id))
+            .map(|(id, call)| (id.clone(), call.clone()))
+            .ok_or(CallRenewRefusal::Budget(BudgetRefusal::NoGrant))?;
+        if call.closed {
+            return Err(CallRenewRefusal::Closed);
+        }
+        let renewed = from_minutes.checked_add(add_minutes);
+        if renewed == Some(call.terms.max_call_minutes) && add_minutes > 0 {
+            return Ok(call.status());
+        }
+        if call.terms.max_call_minutes != from_minutes {
+            return Err(CallRenewRefusal::Stale { max_call_minutes: call.terms.max_call_minutes });
+        }
+        let max_minutes = self.max_renewed_call_minutes;
+        if renewed.is_none_or(|minutes| minutes > max_minutes) {
+            return Err(CallRenewRefusal::TotalCap { max_minutes });
+        }
+        let ceiling = call.terms.per_block_msat.saturating_add(call.terms.per_block_fee_msat);
+        let amount = ceiling.saturating_mul(u64::from(add_minutes));
+        let reserved_msat = call.terms.reserved_msat.saturating_add(amount);
+        if reserved_msat > max_hold_msat {
+            return Err(CallRenewRefusal::AboveConsent { reserved_msat, max_hold_msat });
+        }
+        let mut terms = call.terms.clone();
+        terms.max_call_minutes = renewed.unwrap_or(u16::MAX);
+        terms.reserved_msat = reserved_msat;
+        Self::check_allowance_call(&inner.file, &inner.file.grants[idx], Some(&terms), None, &[])
+            .map_err(CallRenewRefusal::Budget)?;
+        let held = inner.file.grants.iter().filter_map(|g| g.budget.as_ref())
+            .flat_map(|b| b.call_reservations.values())
+            .fold(0u64, |sum, call| sum.saturating_add(call.status().remaining_msat));
+        let available_msat = capacity_msat.saturating_sub(held);
+        if amount > available_msat {
+            return Err(CallRenewRefusal::Budget(BudgetRefusal::CallLiquidity { required_msat: amount, available_msat }));
+        }
+        let before = inner.file.clone();
+        let op_id = inner.file.grants[idx].op_id.clone();
+        let now = chrono::Utc::now().timestamp();
+        let budget = inner.file.grants[idx].budget.as_mut().ok_or(CallRenewRefusal::Budget(BudgetRefusal::NoGrant))?;
+        if let Some(refusal) = budget.close_holds_over_limit(Some((peer, call_id))) {
+            if let Err(error) = self.persist(&mut inner.file) {
+                inner.file = before;
+                return Err(CallRenewRefusal::Budget(BudgetRefusal::Ledger(error.to_string())));
+            }
+            return Err(CallRenewRefusal::Budget(refusal));
+        }
+        if let Err(refusal) = budget.renew_call(&id, add_minutes, now) {
+            if budget.record_breaker_refusal(&refusal, now) {
+                if let Err(error) = self.persist(&mut inner.file) {
+                    inner.file = before;
+                    return Err(CallRenewRefusal::Budget(BudgetRefusal::Ledger(error.to_string())));
+                }
+            }
+            tracing::warn!(client_id = client, grant_op_id = %op_id, reason = refusal.reason(), "call hold renewal refused");
+            return Err(CallRenewRefusal::Budget(refusal));
+        }
+        if let Err(error) = self.persist(&mut inner.file) {
+            inner.file = before;
+            return Err(CallRenewRefusal::Budget(BudgetRefusal::Ledger(error.to_string())));
+        }
+        // The renewal is durable. Report the hold as written: with continuity
+        // on, a grant whose window closed during the write is kept, still
+        // funding this call, and the renewed minutes stand. Only a grant the
+        // write pruned (continuity off) leaves nothing to report.
+        let status = inner.file.grants.iter()
+            .filter(|g| g.op_id == op_id)
+            .filter_map(|g| g.budget.as_ref())
+            .find_map(|b| b.call_reservations.get(&id))
+            .map(|call| call.status())
+            .ok_or(CallRenewRefusal::Budget(BudgetRefusal::NoGrant))?;
+        tracing::info!(client_id = client, grant_op_id = %op_id, minutes = status.max_call_minutes, "call hold renewed");
+        Ok(status)
     }
 
     /// Checks before a new hold, under the ledger lock: the grant, the call's
@@ -683,4 +780,20 @@ fn call_reference(grant: &SpendGrant, id: &str, terms: &CallSpendTerms) -> Reser
             amount_msat: terms.reserved_msat,
         }],
     }
+}
+
+/// Why a call's hold was not renewed. Nothing was reserved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CallRenewRefusal {
+    /// A budget, breaker, grant or liquidity limit refused it.
+    Budget(BudgetRefusal),
+    /// The hold is closed: the call is over.
+    Closed,
+    /// The hold's minutes are not the ones the caller saw.
+    Stale { max_call_minutes: u16 },
+    /// The renewed call would pass the owner's `[calls]
+    /// max_renewed_call_minutes`.
+    TotalCap { max_minutes: u16 },
+    /// The renewed hold would pass what the caller agreed to.
+    AboveConsent { reserved_msat: u64, max_hold_msat: u64 },
 }

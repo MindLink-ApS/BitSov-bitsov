@@ -3,6 +3,8 @@
     "api_capabilities": [
       "owner_device_approval_v1",
       "owner_device_approval_breaker_reset_v1",
+      "owner_device_approval_weekly_budget_v1",
+      "owner_device_approval_weekly_budget_self_v1",
       "storage_list_diagnostics_v1",
       "offline_readiness_v1",
       "message_operations_v1",
@@ -27,6 +29,7 @@
       "call_meeting_v1",
       "room_binding_v1",
       "call_media_v1",
+      "call_hold_renew_v1",
       "call_minutes_request_v1",
       "message_held_delivery_v1"
     ],
