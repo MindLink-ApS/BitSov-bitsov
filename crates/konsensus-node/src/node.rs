@@ -959,6 +959,9 @@ pub(crate) fn default_advertised_capabilities(relay_enabled: bool) -> Vec<Capabi
     ];
     if relay_enabled {
         caps.push(Capability::Relay);
+        caps.push(Capability::Custom(
+            konsensus_core::relay_client::STATUS_CAPABILITY.to_string(),
+        ));
     }
     caps
 }

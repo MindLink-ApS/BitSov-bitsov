@@ -15,10 +15,19 @@ pub const MAX_TTL_SECS: u32 = 86_400;
 pub const MIN_TTL_SECS: u32 = 1800;
 const POINTER_DOMAIN: &[u8] = b"bitsov-relay-pointer/v1";
 
+pub fn supports_status(capabilities: &[String]) -> bool {
+    let custom = format!("Custom(\"{STATUS_CAPABILITY}\")");
+    capabilities
+        .iter()
+        .any(|capability| capability == STATUS_CAPABILITY || capability == &custom)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayPointer {
+    #[serde(deserialize_with = "crate::wire_json::strings::string_value::<_, _, 64>")]
     pub recipient: NodeId,
+    #[serde(deserialize_with = "crate::wire_json::strings::string_value::<_, _, 64>")]
     pub relay: NodeId,
     pub binding_id: [u8; 16],
     #[serde(deserialize_with = "signature_bytes")]
@@ -53,7 +62,9 @@ impl RelayPointer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BindingStatus {
+    #[serde(deserialize_with = "crate::wire_json::strings::string_value::<_, _, 64>")]
     pub recipient: NodeId,
+    #[serde(deserialize_with = "crate::wire_json::strings::string_value::<_, _, 64>")]
     pub relay: NodeId,
     pub binding_id: [u8; 16],
     pub ttl_max_secs: u32,
@@ -110,6 +121,27 @@ impl BindingStatus {
         envelope_bytes: u64,
         now: u64,
     ) -> Result<(), &'static str> {
+        self.validate_inner(pointer, envelope_bytes, now, MIN_TTL_SECS)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn validate_for_test(
+        &self,
+        pointer: &RelayPointer,
+        envelope_bytes: u64,
+        now: u64,
+        minimum_ttl_secs: u32,
+    ) -> Result<(), &'static str> {
+        self.validate_inner(pointer, envelope_bytes, now, minimum_ttl_secs)
+    }
+
+    fn validate_inner(
+        &self,
+        pointer: &RelayPointer,
+        envelope_bytes: u64,
+        now: u64,
+        minimum_ttl_secs: u32,
+    ) -> Result<(), &'static str> {
         if !pointer.verify(&pointer.recipient) || !self.verify() {
             return Err("relay_bad_signature");
         }
@@ -125,7 +157,7 @@ impl BindingStatus {
         if self.issued_at.saturating_sub(now) > 300 {
             return Err("relay_future_status");
         }
-        if !(MIN_TTL_SECS..=MAX_TTL_SECS).contains(&self.ttl_max_secs) {
+        if !(minimum_ttl_secs.max(1)..=MAX_TTL_SECS).contains(&self.ttl_max_secs) {
             return Err("relay_ttl_unavailable");
         }
         if self.held_bytes > self.quota_bytes || envelope_bytes > self.quota_bytes - self.held_bytes
@@ -188,12 +220,15 @@ pub struct OwnBinding {
 
 #[derive(Default)]
 pub struct ClientState {
+    #[cfg(feature = "test-support")]
+    pub test_min_ttl_secs: Option<u32>,
     pub enabled: bool,
     pub own: Option<OwnBinding>,
     pub pointers: HashMap<NodeId, RelayPointer>,
     retired: Vec<(u64, u32)>,
     windows: HashMap<MessageId, DrainWindow>,
     pub accepted: Vec<MessageId>,
+    pub pending_acks: Vec<(NodeId, MessageId)>,
 }
 
 struct DrainWindow {
@@ -205,7 +240,32 @@ struct DrainWindow {
     seen: HashSet<MessageId>,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+pub struct ClientSnapshot {
+    own: Option<OwnBinding>,
+    pointers: HashMap<NodeId, RelayPointer>,
+    retired: Vec<(u64, u32)>,
+    accepted: Vec<MessageId>,
+    pending_acks: Vec<(NodeId, MessageId)>,
+}
+
 impl ClientState {
+    pub fn snapshot(&self) -> ClientSnapshot {
+        ClientSnapshot {
+            own: self.own.clone(),
+            pointers: self.pointers.clone(),
+            retired: self.retired.clone(),
+            accepted: self.accepted.clone(),
+            pending_acks: self.pending_acks.clone(),
+        }
+    }
+    pub fn restore(&mut self, snapshot: ClientSnapshot) {
+        self.own = snapshot.own;
+        self.pointers = snapshot.pointers;
+        self.retired = snapshot.retired;
+        self.accepted = snapshot.accepted;
+        self.pending_acks = snapshot.pending_acks;
+    }
     pub fn open_binding(&mut self, pointer: RelayPointer, ttl_max_secs: u32) {
         self.own = Some(OwnBinding {
             pointer,
@@ -240,6 +300,11 @@ impl ClientState {
             .max()
             .unwrap_or(0)
             .max(3600)
+    }
+
+    pub fn retain_connection(&mut self, peer: &NodeId, generation: std::time::Instant) {
+        self.windows
+            .retain(|_, window| window.relay == *peer && window.generation == generation);
     }
 
     pub fn begin_drain(&mut self, id: MessageId, generation: std::time::Instant, now_ms: u64) {

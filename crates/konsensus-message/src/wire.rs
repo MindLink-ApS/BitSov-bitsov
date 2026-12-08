@@ -958,6 +958,8 @@ pub enum Frame {
 
     /// Acknowledgment that a message was received and accepted.
     MessageAck {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay: Option<konsensus_core::relay_client::RelayReply>,
         /// The ID of the acknowledged message.
         #[serde(deserialize_with = "bounded::hex_32")]
         id: MessageId,
@@ -1121,6 +1123,8 @@ pub enum Frame {
     /// (spontaneous) payments without the RequestInvoice/InvoiceResponse
     /// round-trip. This reduces message compose latency by ~100-200ms.
     LightningInfo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay_pointer: Option<konsensus_core::relay_client::RelayPointer>,
         /// Compressed Lightning node public key (hex, 66 characters).
         /// This is the pubkey of the LND/LDK/CLN node, not the Ed25519 identity key.
         #[serde(deserialize_with = "bounded::limited_string::<_, MAX_LN_PUBKEY_BYTES>")]
@@ -1695,10 +1699,24 @@ mod tests {
         #[derive(serde::Deserialize)]
         enum LegacyFrame { MessageAck { id: MessageId } }
         let id = MessageId::from_bytes([42; 32]);
-        let bytes = Frame::MessageAck { id, duplicate: true, paid_until_ms: None }.to_bytes().unwrap();
-        let LegacyFrame::MessageAck { id: old_id } = serde_json::from_slice(&bytes).unwrap();
+        let bytes = Frame::MessageAck {
+            id,
+            duplicate: true,
+            paid_until_ms: None,
+            relay: None,
+        }
+        .to_bytes()
+        .unwrap();
+        let LegacyFrame::MessageAck { id: old_id, .. } = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(old_id, id);
-        let old = Frame::MessageAck { id, duplicate: false, paid_until_ms: None }.to_bytes().unwrap();
+        let old = Frame::MessageAck {
+            id,
+            duplicate: false,
+            paid_until_ms: None,
+            relay: None,
+        }
+        .to_bytes()
+        .unwrap();
         assert!(!String::from_utf8_lossy(&old).contains("duplicate"));
         assert!(matches!(Frame::from_bytes(&old).unwrap(), Frame::MessageAck { duplicate: false, .. }));
     }
@@ -1706,7 +1724,12 @@ mod tests {
     #[test]
     fn frame_message_ack_roundtrip() {
         let id = MessageId::compute(b"test", &Nonce::from_bytes([1u8; 24]));
-        let frame = Frame::MessageAck { id, duplicate: false, paid_until_ms: None };
+        let frame = Frame::MessageAck {
+            id,
+            duplicate: false,
+            paid_until_ms: None,
+            relay: None,
+        };
 
         let bytes = frame.to_bytes().unwrap();
         let decoded = Frame::from_bytes(&bytes).unwrap();
@@ -2614,6 +2637,7 @@ mod tests {
             identity_sig: vec![7u8; 64],
             ln_key_sig: "d".repeat(104),
             route_hops: Vec::new(),
+            relay_pointer: None,
         };
         let bytes = frame.to_bytes().unwrap();
         let decoded = Frame::from_bytes(&bytes).unwrap();
@@ -2624,6 +2648,7 @@ mod tests {
                 identity_sig,
                 ln_key_sig,
                 route_hops,
+                ..
             } => {
                 assert!(route_hops.is_empty());
                 assert_eq!(ln_pubkey, test_pubkey);
@@ -2656,6 +2681,7 @@ mod tests {
             identity_sig: vec![],
             ln_key_sig: String::new(),
             route_hops: Vec::new(),
+            relay_pointer: None,
         };
         let json = String::from_utf8(unsigned.to_bytes().unwrap()).unwrap();
         assert!(!json.contains("identity_sig"));
@@ -2690,6 +2716,7 @@ mod tests {
             identity_sig: vec![1; 64],
             ln_key_sig: String::new(),
             route_hops: Vec::new(),
+            relay_pointer: None,
         };
         let json = String::from_utf8(unproven.to_bytes().unwrap()).unwrap();
         assert!(!json.contains("ln_key_sig"), "{json}");
@@ -3397,5 +3424,69 @@ mod call_media_tests {
         let frame = Frame::call_media(CALL, u32::MAX, Vec::new()).unwrap();
         let decoded = Frame::from_bytes(&frame.to_bytes().unwrap()).unwrap();
         assert!(matches!(decoded, Frame::CallMedia { seq: u32::MAX, data, .. } if data.is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod relay_wire_tests {
+    use super::*;
+    use konsensus_core::{
+        identity::NodeIdentity,
+        relay_client::{BindingStatus, RelayPointer, RelayReply},
+    };
+
+    #[test]
+    fn relay_status_and_pointer_round_trip_on_existing_carriers() {
+        let owner = NodeIdentity::from_seed(&[31; 64]).unwrap();
+        let pointer = RelayPointer::sign(&owner, NodeId::from_bytes([32; 32]), [1; 16]);
+        let status = BindingStatus::sign(&owner, &pointer, 3600, 100_000, 0, 10_000);
+        let frame = Frame::MessageAck {
+            id: MessageId::from_bytes([0; 32]),
+            duplicate: false,
+            paid_until_ms: None,
+            relay: Some(RelayReply {
+                status: Some(status),
+                ..Default::default()
+            }),
+        };
+        let Frame::MessageAck {
+            relay: Some(reply), ..
+        } = Frame::from_bytes(&frame.to_bytes().unwrap()).unwrap()
+        else {
+            panic!("missing status");
+        };
+        assert_eq!(
+            reply.status.unwrap().validate(&pointer, 1000, 10_000),
+            Ok(())
+        );
+        let frame = Frame::LightningInfo {
+            ln_pubkey: format!("02{}", "ab".repeat(32)),
+            ln_addr: None,
+            identity_sig: Vec::new(),
+            ln_key_sig: String::new(),
+            route_hops: Vec::new(),
+            relay_pointer: Some(pointer.clone()),
+        };
+        let Frame::LightningInfo {
+            relay_pointer: Some(decoded),
+            ..
+        } = Frame::from_bytes(&frame.to_bytes().unwrap()).unwrap()
+        else {
+            panic!("missing pointer");
+        };
+        assert_eq!(decoded, pointer);
+        assert!(decoded.verify(owner.node_id()));
+    }
+
+    #[test]
+    fn relay_absence_preserves_ack_bytes() {
+        let frame = Frame::MessageAck {
+            id: MessageId::from_bytes([0; 32]),
+            duplicate: false,
+            paid_until_ms: None,
+            relay: None,
+        };
+        let expected = format!("{{\"MessageAck\":{{\"id\":\"{}\"}}}}", "00".repeat(32));
+        assert_eq!(frame.to_bytes().unwrap(), expected.as_bytes());
     }
 }

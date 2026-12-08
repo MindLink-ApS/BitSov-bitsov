@@ -247,6 +247,7 @@ impl NoiseTransport {
             peers: Arc::clone(&self.peers),
             banned_peers: Arc::clone(&self.banned_peers),
             incoming_tx: self.incoming_tx.clone(),
+            relay_client: self.relay_client.clone(),
             control_tx: self.control_tx.clone(),
             call_media_tx: self.call_media_tx.clone(),
             media_ingress: Arc::clone(&self.media_ingress),

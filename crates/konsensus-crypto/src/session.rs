@@ -252,6 +252,8 @@ const SESSION_ENCRYPTION_CTX: &str = SESSION_KEY_CONTEXT;
 /// resumption across node restarts. Persisted session state is encrypted
 /// with AES-256-GCM using a key derived from the node identity (Principle 4).
 pub struct SessionManager {
+    /// Default-disabled relay discovery and pull state shared with the node.
+    pub relay_client: Arc<konsensus_core::relay_client::RelayClient>,
     /// Our node identity.
     identity: Arc<NodeIdentity>,
     /// Our current signed pre-key (rotated periodically).
@@ -276,6 +278,14 @@ impl SessionManager {
     /// the node's AES master key using domain separation.
     fn derive_session_cipher(identity: &NodeIdentity) -> Arc<RecordCipher> {
         Arc::new(RecordCipher::derived(identity.aes_key(), SESSION_ENCRYPTION_CTX, LegacyReadPolicy::default()))
+    }
+
+    pub fn with_relay_client(
+        mut self,
+        client: Arc<konsensus_core::relay_client::RelayClient>,
+    ) -> Self {
+        self.relay_client = client;
+        self
     }
 
     pub fn record_policy(&self) -> LegacyReadPolicy { self.session_cipher.policy() }
@@ -307,6 +317,7 @@ impl SessionManager {
         let otpks = (base..base + 10).map(OneTimePreKey::generate).collect();
 
         Self {
+            relay_client: Arc::default(),
             identity,
             signed_prekey: RwLock::new(spk),
             one_time_prekeys: RwLock::new(otpks),

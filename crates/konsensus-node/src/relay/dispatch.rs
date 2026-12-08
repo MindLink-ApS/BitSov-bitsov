@@ -121,6 +121,8 @@ fn bounded_merkle_path<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Res
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RegisterBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<konsensus_core::relay_client::BindingStatus>,
     #[serde(deserialize_with = "bounded::vec_u8::<_, 16>")]
     binding_id: Vec<u8>,
     quota_bytes: u64,
@@ -182,7 +184,17 @@ struct WhitelistAuth {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DrainBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<konsensus_core::relay_client::BindingStatus>,
     max: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusBody {
+    #[serde(deserialize_with = "bounded::hex_32")]
+    binding_recipient: NodeId,
+    binding_id: [u8; 16],
 }
 
 fn unix_secs() -> u64 {
@@ -258,6 +270,36 @@ pub(crate) async fn handle_relay_control(
                     )
                 }
             };
+            if let Some(status) = &body.status {
+                if status.recipient != sender
+                    || status.relay != *relay_node_id
+                    || !status.verify()
+                    || status.binding_id != binding_id
+                    || status.quota_bytes != body.quota_bytes
+                    || status.ttl_max_secs != body.ttl_max_secs
+                    || status.held_bytes != 0
+                    || status.ttl_max_secs > konsensus_core::relay_client::MAX_TTL_SECS
+                {
+                    return reply(sender, reject(id, "relay_invalid_status".into()));
+                }
+            }
+            if let Some(status) = &body.status {
+                match engine.accept_status(sender, relay_node_id, status).await {
+                    Ok(()) => {
+                        return reply(
+                            sender,
+                            Frame::MessageAck {
+                                id,
+                                duplicate: false,
+                                paid_until_ms: None,
+                                relay: None,
+                            },
+                        )
+                    }
+                    Err("relay_no_binding") => {}
+                    Err(reason) => return reply(sender, reject(id, reason.into())),
+                }
+            }
             match engine
                 .handle_register(
                     sender, // §0: owner is the authenticated sender, never a body field
@@ -270,7 +312,24 @@ pub(crate) async fn handle_relay_control(
                 )
                 .await
             {
-                Ok(()) => reply(sender, Frame::MessageAck { id, duplicate: false, paid_until_ms: None }),
+                Ok(()) => {
+                    if let Some(status) = &body.status {
+                        if let Err(reason) =
+                            engine.accept_status(sender, relay_node_id, status).await
+                        {
+                            return reply(sender, reject(id, reason.into()));
+                        }
+                    }
+                    reply(
+                        sender,
+                        Frame::MessageAck {
+                            id,
+                            duplicate: false,
+                            paid_until_ms: None,
+                            relay: None,
+                        },
+                    )
+                }
                 Err(e) => reply(sender, reject(id, format!("relay register: {e:?}"))),
             }
         }
@@ -283,7 +342,15 @@ pub(crate) async fn handle_relay_control(
                 Err(_) => return reply(sender, reject(id, "relay_ack_invalid_body".into())),
             };
             match engine.handle_ack(sender, &body.message_ids).await {
-                Ok(_count) => reply(sender, Frame::MessageAck { id, duplicate: false, paid_until_ms: None }),
+                Ok(_count) => reply(
+                    sender,
+                    Frame::MessageAck {
+                        id,
+                        duplicate: false,
+                        paid_until_ms: None,
+                        relay: None,
+                    },
+                ),
                 Err(e) => reply(sender, reject(id, format!("relay ack: {e:?}"))),
             }
         }
@@ -418,7 +485,15 @@ pub(crate) async fn handle_relay_control(
                 )
                 .await
             {
-                Ok(_seq) => reply(sender, Frame::MessageAck { id, duplicate: false, paid_until_ms: None }),
+                Ok(_seq) => reply(
+                    sender,
+                    Frame::MessageAck {
+                        id,
+                        duplicate: false,
+                        paid_until_ms: None,
+                        relay: None,
+                    },
+                ),
                 Err(e) => reply(sender, reject(id, format!("relay deposit: {e:?}"))),
             }
         }
@@ -427,6 +502,11 @@ pub(crate) async fn handle_relay_control(
                 Ok(b) => b,
                 Err(_) => return reply(sender, reject(id, "relay_drain_invalid_body".into())),
             };
+            if let Some(status) = &body.status {
+                if let Err(reason) = engine.accept_status(sender, relay_node_id, status).await {
+                    return reply(sender, reject(id, reason.into()));
+                }
+            }
             // FINDING-2 (DOCTRINE-CRITICAL): the relay RETURNS held ciphertext; it
             // never admits. Each held envelope is re-injected to the drainer as a
             // normal `Frame::Message`, byte-identical to deposit (its original
@@ -455,17 +535,74 @@ pub(crate) async fn handle_relay_control(
                     }
                 }
             }
-            if out.is_empty() {
+            if body.status.is_some() {
+                out.insert(
+                    0,
+                    (
+                        sender,
+                        Frame::MessageAck {
+                            id,
+                            duplicate: false,
+                            paid_until_ms: None,
+                            relay: Some(konsensus_core::relay_client::RelayReply {
+                                item_count: Some(out.len() as u32),
+                                held_bytes: Some(engine.held_bytes(&sender).await),
+                                status: None,
+                            }),
+                        },
+                    ),
+                );
+            } else if out.is_empty() {
                 // Nothing deliverable — ack so the drainer knows the drain ran.
-                out.push((sender, Frame::MessageAck { id, duplicate: false, paid_until_ms: None }));
+                out.push((
+                    sender,
+                    Frame::MessageAck {
+                        id,
+                        duplicate: false,
+                        paid_until_ms: None,
+                        relay: None,
+                    },
+                ));
             }
             out
+        }
+        kind::KIND_RELAY_STATUS => {
+            let body: StatusBody = match wire_json::from_slice(&envelope.ciphertext) {
+                Ok(body) => body,
+                Err(_) => return reply(sender, reject(id, "relay_status_invalid_body".into())),
+            };
+            match engine
+                .status(&body.binding_recipient, &body.binding_id)
+                .await
+            {
+                Some(status) => reply(
+                    sender,
+                    Frame::MessageAck {
+                        id,
+                        duplicate: false,
+                        paid_until_ms: None,
+                        relay: Some(konsensus_core::relay_client::RelayReply {
+                            status: Some(status),
+                            ..Default::default()
+                        }),
+                    },
+                ),
+                None => reply(sender, reject(id, "relay_no_status".into())),
+            }
         }
         kind::KIND_RELAY_UNREGISTER => {
             // §0: the binding owner is the authenticated sender; revoking its own
             // binding needs no body. Killing the registration trap = revocability.
             match engine.handle_unregister(sender).await {
-                Ok(()) => reply(sender, Frame::MessageAck { id, duplicate: false, paid_until_ms: None }),
+                Ok(()) => reply(
+                    sender,
+                    Frame::MessageAck {
+                        id,
+                        duplicate: false,
+                        paid_until_ms: None,
+                        relay: None,
+                    },
+                ),
                 Err(e) => reply(sender, reject(id, format!("relay unregister: {e:?}"))),
             }
         }

@@ -394,6 +394,7 @@ async fn route_hop_shares_skip_busy_writers_and_never_reach_unpaid_strangers() {
         identity_sig: vec![],
         ln_key_sig: String::new(),
         route_hops: vec![],
+        relay_pointer: None,
     };
     let (blocked, delivered) = tokio::join!(
         sender.share_lightning_info_within(

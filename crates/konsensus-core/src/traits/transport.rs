@@ -54,6 +54,14 @@ pub enum TransportError {
     Other(String),
 }
 
+/// Envelope plus provenance stamped by the authenticated transport reader.
+pub struct ReceivedEnvelope {
+    pub envelope: UkmEnvelope,
+    pub peer: NodeId,
+    pub generation: Option<std::time::Instant>,
+    pub relay_max_age_ms: Option<u64>,
+}
+
 /// Reliable UKM transport over Noise_XX encrypted TCP connections.
 ///
 /// Implements Principle 3 (Closed Mesh): every hop is direct node-to-node,
@@ -70,6 +78,17 @@ pub trait MessageTransport: Send + Sync {
     ///
     /// Blocks until a message is available or the transport is shut down.
     async fn recv(&self) -> Result<UkmEnvelope, TransportError>;
+
+    /// Transports without authenticated provenance cannot open relay age windows.
+    async fn recv_with_source(&self) -> Result<ReceivedEnvelope, TransportError> {
+        let envelope = self.recv().await?;
+        Ok(ReceivedEnvelope {
+            peer: envelope.sender,
+            envelope,
+            generation: None,
+            relay_max_age_ms: None,
+        })
+    }
 
     /// Connect to a peer by node ID and address.
     async fn connect(&self, peer: &NodeId, addr: &str) -> Result<(), TransportError>;

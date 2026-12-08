@@ -150,6 +150,7 @@ fn starter_and_lightning_info_strings_reject_one_byte_past_the_cap() {
         identity_sig: vec![],
         ln_key_sig: String::new(),
         route_hops: Vec::new(),
+        relay_pointer: None,
     };
     assert!(decodes(&info));
     let over_key = Frame::LightningInfo {
@@ -158,6 +159,7 @@ fn starter_and_lightning_info_strings_reject_one_byte_past_the_cap() {
         identity_sig: vec![],
         ln_key_sig: String::new(),
         route_hops: Vec::new(),
+        relay_pointer: None,
     };
     assert!(!decodes(&over_key));
     let over_addr = Frame::LightningInfo {
@@ -166,6 +168,7 @@ fn starter_and_lightning_info_strings_reject_one_byte_past_the_cap() {
         identity_sig: vec![],
         ln_key_sig: String::new(),
         route_hops: Vec::new(),
+        relay_pointer: None,
     };
     assert!(!decodes(&over_addr));
 }
@@ -189,6 +192,7 @@ fn starter_status_null_strings_and_lightning_info_without_addr_still_decode() {
         identity_sig: vec![],
         ln_key_sig: String::new(),
         route_hops: Vec::new(),
+        relay_pointer: None,
     };
     let decoded = Frame::from_bytes(&info.to_bytes().unwrap()).unwrap();
     assert!(matches!(
@@ -243,6 +247,7 @@ fn lightning_address_accepts_maximum_dns_hostname_and_five_digit_port() {
         identity_sig: vec![],
         ln_key_sig: String::new(),
         route_hops: Vec::new(),
+        relay_pointer: None,
     }));
 }
 

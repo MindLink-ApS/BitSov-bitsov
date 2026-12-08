@@ -375,6 +375,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
         transport.clone(),
         lightning.clone(),
         lightning_addr.clone(),
+        session_manager.relay_client.clone(),
         shutdown_rx.clone(),
     );
     let mut lightning_was_ready = lightning.money_ready().await;
@@ -471,11 +472,17 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                         ).await;
                     }
 
-                    ControlEvent::MessageAcked { peer_id, message_id, privileged, paid_until_ms, .. } => {
+                    ControlEvent::MessageAcked { peer_id, message_id, privileged, paid_until_ms, relay, .. } => {
+                        if session_manager.relay_client.enabled() {
+                            session_manager.relay_client.complete(&peer_id, &message_id, Ok(relay.unwrap_or_default()), konsensus_api::calls::now_ms());
+                        }
                         let _ = delivery_tx.try_send(DeliveryControl { peer: peer_id, id: message_id,
                             rejection: None, privileged, paid_until_ms, generation: None, queued_at: std::time::Instant::now() });
                     }
                     ControlEvent::MessageRejected { peer_id, message_id, reason, privileged } => {
+                        if session_manager.relay_client.enabled() {
+                            session_manager.relay_client.complete(&peer_id, &message_id, Err(reason.clone()), konsensus_api::calls::now_ms());
+                        }
                         let generation = transport.connected_since(&peer_id).await;
                         let _ = delivery_tx.try_send(DeliveryControl { peer: peer_id, id: message_id,
                             rejection: Some(reason), privileged, paid_until_ms: None, generation, queued_at: std::time::Instant::now() });
@@ -699,7 +706,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                             }
                         }
                     }
-                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, ln_key_sig, route_hops, privileged } => {
+                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, ln_key_sig, route_hops, relay_pointer, privileged } => {
                         if !privileged {
                             continue;
                         }
@@ -711,6 +718,12 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                         let verified = handle_lightning_info_received(
                             &peer_id, &ln_pubkey, &identity_sig, &ln_key_sig, &peer_ln_pubkeys, &peer_ln_key_proofs,
                         ).await;
+                        if session_manager.relay_client.enabled() {
+                            session_manager.relay_client.with_state(|client| {
+                                client.pointers.remove(&peer_id);
+                                if let Some(pointer) = relay_pointer.filter(|p| p.verify(&peer_id)) { client.pointers.insert(peer_id, pointer); }
+                            });
+                        }
                         learn_contact_route_hops(&peer_id, &route_hops, &peer_ln_pubkeys, &peer_ln_key_proofs, &lightning).await;
                         if let Some(ln_pubkey) = verified {
                             match funding_poll::record_inviter_lightning_info(
@@ -955,6 +968,7 @@ async fn send_lightning_info(
             identity_sig,
             ln_key_sig,
             route_hops: lightning.inbound_route_hops().await,
+            relay_pointer: None,
         };
         let Some((_, generation)) = transport
             .privileged_connections()

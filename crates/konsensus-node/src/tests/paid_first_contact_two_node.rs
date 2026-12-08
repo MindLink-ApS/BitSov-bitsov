@@ -1426,6 +1426,7 @@ async fn m8_paid_payee_gets_no_peer_exchange_lightning_or_gossip() {
                 identity_sig: vec![],
                 ln_key_sig: String::new(),
                 route_hops: Vec::new(),
+                relay_pointer: None,
             },
         )
         .await
@@ -1577,6 +1578,7 @@ async fn m9_m10_reconnect_needs_readmission_then_acks_count() {
                 id: konsensus_core::types::MessageId::from_bytes([3u8; 32]),
                 duplicate: false,
                 paid_until_ms: None,
+                relay: None,
             },
         )
         .await

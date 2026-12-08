@@ -3138,6 +3138,7 @@ fn demo_pre_payment_frames_count_without_retaining_strangers() {
                     connection: Arc::new(no_hello_connection()),
                 },
                 ControlEvent::MessageAcked {
+                    relay: None,
                     paid_until_ms: None,
                     duplicate: false,
                     peer_id,
@@ -3188,6 +3189,7 @@ fn demo_pre_payment_frames_count_without_retaining_strangers() {
                     privileged,
                 },
                 ControlEvent::LightningInfoReceived {
+                    relay_pointer: None,
                     peer_id,
                     ln_pubkey: "private-ln-key".into(),
                     ln_addr: Some("192.0.2.123:9735".into()),
@@ -4019,6 +4021,7 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
         .unwrap();
     match event {
         ControlEvent::LightningInfoReceived {
+            relay_pointer: None,
             ln_pubkey,
             identity_sig,
             ..

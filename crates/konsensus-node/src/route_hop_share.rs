@@ -14,7 +14,13 @@ use std::{
 };
 
 const SEND_DEADLINE: Duration = Duration::from_secs(2);
-type Shared = HashMap<(NodeId, Instant), Vec<RouteHop>>;
+type Shared = HashMap<
+    (NodeId, Instant),
+    (
+        Vec<RouteHop>,
+        Option<konsensus_core::relay_client::RelayPointer>,
+    ),
+>;
 #[async_trait::async_trait]
 trait Publisher: Send + Sync {
     async fn contacts(&self) -> Vec<(NodeId, Instant)>;
@@ -32,6 +38,7 @@ impl Publisher for NoiseTransport {
     }
 }
 
+#[cfg(test)]
 async fn refresh<P: Publisher + ?Sized>(
     shared: &mut Shared,
     identity: &NodeIdentity,
@@ -39,12 +46,24 @@ async fn refresh<P: Publisher + ?Sized>(
     lightning: &Arc<dyn LightningProvider>,
     addr: &Option<String>,
 ) {
+    refresh_with_pointer(shared, identity, transport, lightning, addr, None).await;
+}
+
+async fn refresh_with_pointer<P: Publisher + ?Sized>(
+    shared: &mut Shared,
+    identity: &NodeIdentity,
+    transport: &P,
+    lightning: &Arc<dyn LightningProvider>,
+    addr: &Option<String>,
+    pointer: Option<konsensus_core::relay_client::RelayPointer>,
+) {
     let contacts = transport.contacts().await;
     shared.retain(|peer, _| contacts.contains(peer));
     let hops = lightning.inbound_route_hops().await;
+    let publication = (hops.clone(), pointer.clone());
     let pending: Vec<_> = contacts
         .into_iter()
-        .filter(|peer| shared.get(peer) != Some(&hops))
+        .filter(|peer| shared.get(peer) != Some(&publication))
         .collect();
     if pending.is_empty() {
         return;
@@ -58,6 +77,7 @@ async fn refresh<P: Publisher + ?Sized>(
         ln_pubkey,
         ln_addr: addr.clone(),
         route_hops: hops.clone(),
+        relay_pointer: pointer,
     };
     let proven =
         matches!(&frame, Frame::LightningInfo { ln_key_sig, .. } if !ln_key_sig.is_empty());
@@ -72,7 +92,7 @@ async fn refresh<P: Publisher + ?Sized>(
             // An empty list successfully withdraws every old hop even when
             // signing is unsupported. Nonempty unproven lists must retry.
             if proven || hops.is_empty() {
-                shared.insert(*peer, hops.clone());
+                shared.insert(*peer, publication.clone());
             } else {
                 shared.remove(peer);
             }
@@ -91,6 +111,7 @@ pub(super) fn spawn(
     transport: Arc<NoiseTransport>,
     lightning: Arc<dyn LightningProvider>,
     addr: Option<String>,
+    client: Arc<konsensus_core::relay_client::RelayClient>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Watcher {
     Watcher(tokio::spawn(async move {
@@ -99,7 +120,10 @@ pub(super) fn spawn(
         let mut shared = Shared::new();
         loop {
             tokio::select! {
-                _ = tick.tick() => refresh(&mut shared, &identity, transport.as_ref(), &lightning, &addr).await,
+                _ = tick.tick() => {
+                    let pointer = client.with_state(|s| s.enabled.then(|| s.own.as_ref().filter(|b| b.registered).map(|b| b.pointer.clone())).flatten());
+                    refresh_with_pointer(&mut shared, &identity, transport.as_ref(), &lightning, &addr, pointer).await;
+                },
                 _ = shutdown.changed() => break,
             }
         }

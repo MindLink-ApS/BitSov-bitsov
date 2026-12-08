@@ -21,6 +21,7 @@ use sqlx::sqlite::SqlitePool;
 use tokio::sync::Mutex;
 
 use super::{DrainItem, RelayBindingView};
+use konsensus_core::relay_client::BindingStatus;
 
 /// A registered binding: the recipient authorised this relay to hold mail for
 /// them, with the quota/ttl/whitelist terms agreed at `RelayRegister`.
@@ -59,6 +60,8 @@ impl RelayBinding {
 /// op — it never admits, never silently drops.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RelayStoreError {
+    /// An inner envelope id was already deposited under this binding.
+    Duplicate,
     /// A binding already exists for this recipient.
     BindingExists,
     /// No binding exists for this recipient.
@@ -156,11 +159,16 @@ pub(crate) trait RelayBindingStore: Send + Sync {
     /// revoke of nothing is a reject, never a silent success).
     async fn remove_binding(&self, recipient: &NodeId) -> Result<(), RelayStoreError>;
 
+    async fn get_status(&self, recipient: &NodeId) -> Option<BindingStatus>;
+    async fn put_status(&self, status: &BindingStatus) -> Result<(), RelayStoreError>;
+
     /// Number of live bindings (feeds the global cap in SEAM-A `register_allowed`).
     async fn binding_count(&self) -> usize;
 }
 
 struct BindingState {
+    status: Option<BindingStatus>,
+    seen: HashMap<MessageId, u64>,
     binding: RelayBinding,
     held: Vec<DrainItem>,
     next_sequence: u64,
@@ -214,6 +222,8 @@ impl RelayBindingStore for InMemoryRelayStore {
         map.insert(
             recipient,
             BindingState {
+                status: None,
+                seen: HashMap::new(),
                 binding,
                 held: Vec::new(),
                 next_sequence: 0,
@@ -247,6 +257,12 @@ impl RelayBindingStore for InMemoryRelayStore {
             .get_mut(recipient)
             .ok_or(RelayStoreError::BindingNotFound)?;
         prune_expired_locked(state, deposit_received_at);
+        if state.status.is_some() {
+            state.seen.retain(|_, until| *until > deposit_received_at);
+            if state.seen.contains_key(&message_id) {
+                return Err(RelayStoreError::Duplicate);
+            }
+        }
         // Total-quota gate first (checked under this lock, so it is atomic with
         // the byte accounting below — concurrent holds serialize on the lock).
         if state.binding.held_bytes.saturating_add(size) > state.binding.quota_bytes {
@@ -269,6 +285,9 @@ impl RelayBindingStore for InMemoryRelayStore {
         let sequence = state.next_sequence;
         state.next_sequence += 1;
         state.binding.held_bytes += size;
+        if state.status.is_some() {
+            state.seen.insert(message_id, expires_at);
+        }
         state.held.push(DrainItem {
             envelope_bytes,
             message_id,
@@ -328,6 +347,31 @@ impl RelayBindingStore for InMemoryRelayStore {
         map.remove(recipient)
             .map(|_| ())
             .ok_or(RelayStoreError::BindingNotFound)
+    }
+
+    async fn get_status(&self, recipient: &NodeId) -> Option<BindingStatus> {
+        self.inner
+            .lock()
+            .await
+            .get(recipient)
+            .and_then(|b| b.status.clone())
+    }
+    async fn put_status(&self, status: &BindingStatus) -> Result<(), RelayStoreError> {
+        let mut map = self.inner.lock().await;
+        let state = map
+            .get_mut(&status.recipient)
+            .ok_or(RelayStoreError::BindingNotFound)?;
+        if state.binding.binding_id != status.binding_id {
+            return Err(RelayStoreError::BindingNotFound);
+        }
+        if state
+            .status
+            .as_ref()
+            .is_none_or(|old| status.issued_at > old.issued_at)
+        {
+            state.status = Some(status.clone());
+        }
+        Ok(())
     }
 
     async fn binding_count(&self) -> usize {
@@ -396,7 +440,12 @@ pub(crate) async fn open_durable_pool(
 /// it never crosses the migration fence. A missing table is a fail-closed error
 /// that names the table and points at the migration.
 async fn ensure_schema_present(pool: &SqlitePool) -> Result<(), RelayStoreError> {
-    for table in ["relay_bindings", "relay_held"] {
+    for table in [
+        "relay_bindings",
+        "relay_held",
+        "relay_client_status",
+        "relay_client_deposits",
+    ] {
         let present: Option<String> =
             sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
                 .bind(table)
@@ -496,6 +545,8 @@ impl SqliteRelayStore {
                  expires_at          INTEGER NOT NULL, \
                  PRIMARY KEY (recipient, seq)\
              ) STRICT",
+            "CREATE TABLE IF NOT EXISTS relay_client_status (recipient BLOB PRIMARY KEY, binding_id BLOB NOT NULL, issued_at INTEGER NOT NULL, status BLOB NOT NULL) STRICT",
+            "CREATE TABLE IF NOT EXISTS relay_client_deposits (recipient BLOB NOT NULL, message_id BLOB NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(recipient, message_id)) STRICT",
             "CREATE INDEX IF NOT EXISTS relay_held_expiry ON relay_held (recipient, expires_at)",
             "CREATE INDEX IF NOT EXISTS relay_held_msgid  ON relay_held (recipient, message_id)",
         ] {
@@ -675,6 +726,7 @@ impl RelayBindingStore for SqliteRelayStore {
         deposit_received_at: u64,
         expires_at: u64,
     ) -> Result<u64, RelayStoreError> {
+        let client_binding = self.get_status(recipient).await.is_some();
         let size = envelope_bytes.len() as u64;
         let _guard = self.write_lock.lock().await;
         let mut tx = self.pool.begin().await.map_err(backend)?;
@@ -688,6 +740,27 @@ impl RelayBindingStore for SqliteRelayStore {
         let (quota_bytes, held_bytes, next_sequence) =
             binding.ok_or(RelayStoreError::BindingNotFound)?;
         let quota_bytes = from_i64(quota_bytes);
+        if client_binding {
+            sqlx::query(
+                "DELETE FROM relay_client_deposits WHERE recipient = ? AND expires_at <= ?",
+            )
+            .bind(recipient.as_bytes().as_slice())
+            .bind(to_i64(deposit_received_at)?)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+            let seen: Option<(i64,)> = sqlx::query_as(
+                "SELECT 1 FROM relay_client_deposits WHERE recipient = ? AND message_id = ?",
+            )
+            .bind(recipient.as_bytes().as_slice())
+            .bind(message_id.as_bytes().as_slice())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(backend)?;
+            if seen.is_some() {
+                return Err(RelayStoreError::Duplicate);
+            }
+        }
         // Prune expired first (mirror the in-memory order) — this also updates
         // held_bytes. The whole method is one transaction: if a quota check below
         // rejects, the prune rolls back too and is re-applied on the next op, with
@@ -713,6 +786,17 @@ impl RelayBindingStore for SqliteRelayStore {
         let effective_cap = max_bytes_per_depositor.min(quota_bytes);
         if from_i64(depositor_sum).saturating_add(size) > effective_cap {
             return Err(RelayStoreError::PerDepositorQuotaExceeded);
+        }
+        if client_binding {
+            sqlx::query(
+                "INSERT INTO relay_client_deposits(recipient,message_id,expires_at) VALUES(?,?,?)",
+            )
+            .bind(recipient.as_bytes().as_slice())
+            .bind(message_id.as_bytes().as_slice())
+            .bind(to_i64(expires_at)?)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
         }
         // seq = the persistent per-binding counter (NOT MAX(seq)+1, which would
         // reset after acks/prunes delete rows and break the monotonic guard).
@@ -855,6 +939,22 @@ impl RelayBindingStore for SqliteRelayStore {
             return Err(RelayStoreError::BindingNotFound);
         }
         tx.commit().await.map_err(backend)?;
+        Ok(())
+    }
+
+    async fn get_status(&self, recipient: &NodeId) -> Option<BindingStatus> {
+        let row: Option<(Vec<u8>,)> = sqlx::query_as("SELECT s.status FROM relay_client_status s JOIN relay_bindings b ON b.recipient = s.recipient AND b.binding_id = s.binding_id WHERE s.recipient = ?")
+            .bind(recipient.as_bytes().as_slice()).fetch_optional(&self.pool).await.ok()?;
+        konsensus_core::wire_json::from_slice(&row?.0).ok()
+    }
+    async fn put_status(&self, status: &BindingStatus) -> Result<(), RelayStoreError> {
+        let _guard = self.write_lock.lock().await;
+        let bytes =
+            serde_json::to_vec(status).map_err(|e| RelayStoreError::Backend(e.to_string()))?;
+        let result = sqlx::query("INSERT INTO relay_client_status(recipient,binding_id,issued_at,status) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM relay_bindings WHERE recipient = ? AND binding_id = ?) ON CONFLICT(recipient) DO UPDATE SET binding_id=excluded.binding_id, issued_at=excluded.issued_at, status=excluded.status WHERE excluded.binding_id != relay_client_status.binding_id OR excluded.issued_at > relay_client_status.issued_at")
+            .bind(status.recipient.as_bytes().as_slice()).bind(status.binding_id.as_slice()).bind(to_i64(status.issued_at)?).bind(bytes)
+            .bind(status.recipient.as_bytes().as_slice()).bind(status.binding_id.as_slice()).execute(&self.pool).await.map_err(backend)?;
+        let _ = result;
         Ok(())
     }
 
@@ -1465,5 +1565,45 @@ mod sqlite_tests {
         assert!(store.list_held(&r, 10, 10).await.is_empty());
         assert_eq!(store.binding_count().await, 0);
         assert!(store.get_binding(&r).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn relay_signed_status_and_duplicate_tombstone_survive_restart() {
+        use konsensus_core::{
+            identity::NodeIdentity,
+            relay_client::{BindingStatus, RelayPointer},
+        };
+        let owner = NodeIdentity::from_seed(&[29; 64]).unwrap();
+        let recipient = *owner.node_id();
+        let pointer = RelayPointer::sign(&owner, node(9), [7; 16]);
+        let older = BindingStatus::sign(&owner, &pointer, 3600, 1000, 0, 100);
+        let newer = BindingStatus::sign(&owner, &pointer, 3600, 1000, 20, 101);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.db");
+        {
+            let pool = file_pool(&path, true).await;
+            let store = SqliteRelayStore::new(pool.clone());
+            store
+                .register_binding(binding(recipient, 1000), 16)
+                .await
+                .unwrap();
+            store.put_status(&newer).await.unwrap();
+            store.put_status(&older).await.unwrap();
+            store
+                .hold_envelope(&recipient, mid(1), node(8), vec![1; 20], 1000, 100, 3700)
+                .await
+                .unwrap();
+            store.ack_delete(&recipient, &[mid(1)]).await.unwrap();
+            pool.close().await;
+        }
+        let store = SqliteRelayStore::new(file_pool(&path, false).await);
+        assert_eq!(store.get_status(&recipient).await, Some(newer));
+        assert!(store.list_held(&recipient, 64, 101).await.is_empty());
+        assert_eq!(
+            store
+                .hold_envelope(&recipient, mid(1), node(8), vec![1; 20], 1000, 101, 3701)
+                .await,
+            Err(RelayStoreError::Duplicate)
+        );
     }
 }
