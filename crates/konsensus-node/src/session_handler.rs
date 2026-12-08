@@ -206,6 +206,37 @@ async fn restore_paid_session_repairs(
     }
 }
 
+/// Price frames from a peer we already hold an E2EE session with count as
+/// from a paid contact, even on a fresh, unpaid connection. Such a session is
+/// only ever built after a paid admission (session frames before payment are
+/// refused below), and the Noise handshake authenticates the peer's node id.
+/// Without this, a contact that has not listed us could not learn our price
+/// after a reconnect, and its paid sends would be refused as
+/// `peer_price_unknown`. Answering reveals only our own tariff, to a node
+/// that already paid first contact. Every other frame keeps its gate.
+async fn admit_session_peer_prices(event: ControlEvent, sessions: &SessionManager) -> ControlEvent {
+    use ControlEvent::*;
+    let peer = match &event {
+        PriceQueryReceived { peer_id, privileged: false, .. }
+        | PriceResponseReceived { peer_id, privileged: false, .. }
+        | PriceTableReceived { peer_id, privileged: false, .. } => *peer_id,
+        _ => return event,
+    };
+    if !sessions.has_session(&peer).await {
+        return event;
+    }
+    match event {
+        PriceQueryReceived { peer_id, kind, .. } => PriceQueryReceived { peer_id, kind, privileged: true },
+        PriceResponseReceived { peer_id, kind, price_msat, block_height, .. } => {
+            PriceResponseReceived { peer_id, kind, price_msat, block_height, privileged: true }
+        }
+        PriceTableReceived { peer_id, prices, block_height, valid_blocks, trust_discount, .. } => {
+            PriceTableReceived { peer_id, prices, block_height, valid_blocks, trust_discount, privileged: true }
+        }
+        other => other,
+    }
+}
+
 /// Refuse state-changing control frames before dispatch. This consumes no
 /// identity or payload into telemetry: only a fixed reason counter is updated.
 fn refuse_unpaid_control(event: &ControlEvent, membrane: &Membrane) -> bool {
@@ -379,6 +410,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                     break;
                 };
 
+                let event = admit_session_peer_prices(event, &session_manager).await;
                 // Unprivileged frames refused here never reach the per-arm
                 // `!privileged` guards below; those stay as defense in depth.
                 if refuse_unpaid_control(&event, audit_log.membrane()) {

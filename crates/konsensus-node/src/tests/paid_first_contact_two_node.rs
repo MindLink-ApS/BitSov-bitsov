@@ -2453,5 +2453,83 @@ async fn failed_save_after_admission_keeps_it_paid_payee_initiates() {
     failed_save_after_admission(Order::PayerHigher).await;
 }
 
+// ── Prices between E2EE-session peers on an unpaid connection ────────────
+
+/// After a reconnect the connection is unpaid at both ends, but the two nodes
+/// still hold the E2EE session from the paid first contact. The payer has
+/// lost B's price table. B answers the payer's PriceQuery, and the payer
+/// accepts the answer, so the paid send goes out at B's price instead of
+/// being refused as peer_price_unknown. No price frame is counted as a
+/// pre-payment refusal at either end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_peer_answers_a_price_query_after_a_reconnect() {
+    let mut net = pair(Shape::CardOnly, Order::PayerLower, Wallet::Plain, Wallet::Plain).await;
+    let (payer, payee) = (net.payer.id, net.payee.id);
+    let (status, body) = net.payer.compose(&payee, "first").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    net.payee.delivered_once("first").await;
+
+    net.flap().await;
+    assert!(!net.payer.privileged(&payee).await && !net.payee.privileged(&payer).await);
+    assert!(net.payer.sessions.has_session(&payee).await && net.payee.sessions.has_session(&payer).await);
+    net.payer.peer_prices.remove(&payee).await;
+    let (payer_before, payee_before) = (net.payer.refused(), net.payee.refused());
+
+    let (status, body) = net.payer.compose(&payee, "after the reconnect").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    net.payee.delivered_once("after the reconnect").await;
+    assert!(
+        net.payer.peer_prices.kind_answered_at(&payee, 0).await.is_some(),
+        "the payer took B's answer"
+    );
+    assert_eq!(
+        net.payer.paid_out().await,
+        vec![CHAT_MSAT; 4],
+        "admission + message, per connection, at B's price"
+    );
+    for (before, after) in [(&payer_before, net.payer.refused()), (&payee_before, net.payee.refused())] {
+        assert_eq!(refused_delta(before, &after, PrePaymentReason::PriceBeforePayment), 0, "{after:?}");
+    }
+    net.stop();
+}
+
+/// A node we hold no session with gets no price answer on an unpaid
+/// connection, and its unsolicited price answer is not cached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_without_a_session_gets_no_price_answer() {
+    let net = pair(Shape::CardOnly, Order::PayerLower, Wallet::Plain, Wallet::Plain).await;
+    let payer = net.payer.id;
+    let (z_identity, z) = stranger();
+    let z_id = *z_identity.node_id();
+    z.connect(&payer, &net.payer.addr()).await.unwrap();
+    wait_until("the payer sees Z", Duration::from_secs(5), || async {
+        net.payer.transport.is_connected(&z_id).await
+    })
+    .await;
+    assert!(!net.payer.sessions.has_session(&z_id).await);
+    let before = net.payer.refused();
+
+    z.send_frame(&payer, &Frame::PriceQuery { kind: 0 }).await.unwrap();
+    z.send_frame(&payer, &Frame::PriceResponse { kind: 0, price_msat: 1, block_height: 1 })
+        .await
+        .unwrap();
+
+    let back = received(&z, Duration::from_secs(3)).await;
+    assert!(
+        !back.iter().any(|e| matches!(
+            e,
+            ControlEvent::PriceResponseReceived { .. } | ControlEvent::PriceTableReceived { .. }
+        )),
+        "the payer told a stranger its price: {back:?}"
+    );
+    wait_until("both frames refused", Duration::from_secs(5), || async {
+        refused_delta(&before, &net.payer.refused(), PrePaymentReason::PriceBeforePayment) == 2
+    })
+    .await;
+    assert!(net.payer.peer_prices.get_peer_price(&z_id, 0).await.is_none());
+    assert!(net.payer.peer_prices.kind_answered_at(&z_id, 0).await.is_none());
+    net.stop();
+}
+
 #[path = "session_recovery_two_node.rs"]
 mod session_recovery;
