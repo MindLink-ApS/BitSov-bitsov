@@ -521,12 +521,17 @@ async fn handle_incoming(
         false,
     )?;
 
-    if !conn
-        .register(ctx.identity.node_id(), &peer_node_id, &ctx.peers)
+    let Some(privileged) = conn
+        .register(
+            ctx.identity.node_id(),
+            &peer_node_id,
+            &ctx.peers,
+            &ctx.whitelist,
+        )
         .await
-    {
+    else {
         return Ok(());
-    }
+    };
 
     // Spawn reader task
     spawn_reader_task(peer_node_id, reader, conn, ctx.clone());
