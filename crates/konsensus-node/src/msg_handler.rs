@@ -528,7 +528,10 @@ pub(crate) async fn run(deps: MsgHandlerDeps) {
 
                         if matches!(gate_result, Ok((_, true))) {
                             if relay_age.is_some() {
-                                session_mgr_for_recv.relay_client.with_state(|client| { if !client.accepted.contains(&msg_id) { client.accepted.push(msg_id); } if !client.pending_acks.contains(&(sender, msg_id)) { client.pending_acks.push((sender, msg_id)); } });
+                                session_mgr_for_recv.relay_client.with_state(|client| {
+                                    if !client.accepted.contains(&msg_id) { client.accepted.push(msg_id); }
+                                    if !client.pending_acks.contains(&(sender, msg_id)) { client.pending_acks.push((sender, msg_id)); }
+                                });
                             }
                             let paid_until_ms = if envelope.kind == konsensus_core::kind::KIND_CALL_BLOCK {
                                 match konsensus_api::calls::block_grant(storage_for_recv.as_ref(), &plaintext_cipher, &sender, &msg_id).await {
@@ -1279,7 +1282,10 @@ pub(crate) async fn run(deps: MsgHandlerDeps) {
                         // this receive loop or a paired device's request.
                         if wait_for_device { continue; }
                         if relay_age.is_some() {
-                            session_mgr_for_recv.relay_client.with_state(|client| { if !client.accepted.contains(&msg_id) { client.accepted.push(msg_id); } if !client.pending_acks.contains(&(sender, msg_id)) { client.pending_acks.push((sender, msg_id)); } });
+                            session_mgr_for_recv.relay_client.with_state(|client| {
+                                    if !client.accepted.contains(&msg_id) { client.accepted.push(msg_id); }
+                                    if !client.pending_acks.contains(&(sender, msg_id)) { client.pending_acks.push((sender, msg_id)); }
+                                });
                         }
                         // Send MessageAck back to sender
                         let ack = Frame::MessageAck { id: msg_id, duplicate: false, paid_until_ms, relay: None };

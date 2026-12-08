@@ -14,6 +14,7 @@ struct MockTransport {
     connected: tokio::sync::RwLock<Vec<NodeId>>,
     fail_sends: AtomicBool,
     send_count: AtomicUsize,
+    relay_enabled: AtomicBool,
 }
 
 impl MockTransport {
@@ -23,6 +24,7 @@ impl MockTransport {
             connected: tokio::sync::RwLock::new(Vec::new()),
             fail_sends: AtomicBool::new(false),
             send_count: AtomicUsize::new(0),
+            relay_enabled: AtomicBool::new(false),
         }
     }
 
@@ -33,6 +35,10 @@ impl MockTransport {
 
 #[async_trait]
 impl MessageTransport for MockTransport {
+    fn relay_client_enabled(&self) -> bool {
+        self.relay_enabled.load(Ordering::SeqCst)
+    }
+
     async fn send(&self, peer: &NodeId, envelope: &UkmEnvelope) -> Result<(), TransportError> {
         self.send_count.fetch_add(1, Ordering::SeqCst);
         if self.fail_sends.load(Ordering::SeqCst) {
@@ -478,4 +484,42 @@ async fn generic_flusher_never_sends_legacy_admission_after_sixteen_minute_flap(
     assert_eq!(transport.send_count.load(Ordering::SeqCst), 0, "only the generation-bound journal path can send admission");
     assert!(db.get_pending_for_peer(bob.node_id()).await.unwrap().is_empty());
     assert!(db.get_message(&old.id).await.unwrap().is_none(), "legacy marker must not be visible as chat");
+}
+
+#[tokio::test]
+async fn relay_control_retries_are_flagged_and_owned_by_their_journal() {
+    for (enabled, recovery, sends) in [
+        (false, "invalid legacy recovery", 1),
+        (true, "{\"relay_control\":true}", 0),
+        (true, "{\"relay_control\":false}", 1),
+        (true, "invalid recovery", 0),
+    ] {
+        let db = SqliteStorage::in_memory().await.unwrap();
+        let transport = MockTransport::new();
+        transport.relay_enabled.store(enabled, Ordering::SeqCst);
+        let directory = tempfile::tempdir().unwrap();
+        let audit = make_audit(&directory);
+        let timestamps = tokio::sync::Mutex::new(HashMap::new());
+        let identity = NodeIdentity::from_seed(&[81; 64]).unwrap();
+        let peer = NodeId::from_bytes([82; 32]);
+        let mut envelope = make_test_envelope(&identity, peer);
+        envelope.kind = konsensus_core::kind::KIND_RELAY_DEPOSIT;
+        envelope.signature = Signature::from_ed25519(&identity.sign(&envelope.signable_bytes()));
+        db.store_message(&envelope).await.unwrap();
+        db.queue_pending_delivery(&envelope.id, &peer)
+            .await
+            .unwrap();
+        let mut operation = konsensus_storage::OutboxOperation::prepared(
+            uuid::Uuid::new_v4().to_string(),
+            peer.to_hex(),
+            envelope.kind,
+            "control".into(),
+        );
+        operation.message_id = Some(envelope.id.to_hex());
+        operation.state = "paid".into();
+        operation.recovery = recovery.as_bytes().to_vec();
+        db.insert_outbox_operation(&operation).await.unwrap();
+        flush_peer(&peer, &db, &transport, &audit, &timestamps, &identity, true).await;
+        assert_eq!(transport.send_count.load(Ordering::SeqCst), sends);
+    }
 }

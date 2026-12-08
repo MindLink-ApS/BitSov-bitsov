@@ -116,6 +116,26 @@ async fn flush_peer(
             }
         };
 
+        if transport.relay_client_enabled() && matches!(envelope.kind, 600..=603 | 605) {
+            match storage.get_outbox_operation_by_message(message_id).await {
+                Ok(Some(op)) => {
+                    match konsensus_api::handlers::messages::relay_control_owns_retry(&op) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) => {
+                            warn!(%error, "relay retry marker unavailable; retaining control");
+                            continue;
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(%error, "relay control journal unavailable; retaining delivery");
+                    continue;
+                }
+            }
+        }
+
         // Pre-rework slice-one databases may contain admission sentinels.
         // They belong exclusively to the generation-bound admission journal;
         // never renew/send one on this generic reconnect path.

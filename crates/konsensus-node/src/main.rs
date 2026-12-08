@@ -1815,7 +1815,7 @@ async fn start_node_services<'a>(
     let session_manager = Arc::new(konsensus_crypto::SessionManager::with_store(
         Arc::clone(node.identity()),
         session_store,
-    ).with_record_policy(node.record_policy()));
+    ).with_record_policy(node.record_policy()).with_relay_client(node.transport().relay_client()));
 
     // Restore E2EE sessions from previous run
     let restored = session_manager.restore_sessions().await;
@@ -2209,6 +2209,19 @@ async fn start_node_services<'a>(
         node.shutdown_rx(),
     ));
 
+    let relay_client_directory = config
+        .identity
+        .mnemonic_file
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .to_path_buf();
+    relay::client::configure(&api_state, &config.relay, &relay_client_directory)?;
+    let _relay_client_handle = tokio::spawn(relay::client::run(
+        api_state.clone(),
+        relay_client_directory,
+        node.shutdown_rx(),
+    ));
+
     // R3 SEAM-B (Route B, default-off). Build the relay engine ONLY when
     // `[relay] enabled`; a disabled node holds `None`, allocates no engine/store,
     // and its receive path is byte-identical to a non-relay build. The backend is
@@ -2504,9 +2517,10 @@ async fn start_node_services<'a>(
         node.shutdown_rx(),
     ));
 
-    let nonce_cleanup_handle = tokio::spawn(housekeeping::run_nonce_cleanup(
+    let nonce_cleanup_handle = tokio::spawn(housekeeping::run_nonce_cleanup_with_relay(
         Arc::clone(node.storage()),
         node.shutdown_rx(),
+        node.transport().relay_client(),
     ));
 
     let pending_cleanup_handle = tokio::spawn(housekeeping::run_pending_cleanup(

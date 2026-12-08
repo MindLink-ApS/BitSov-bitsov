@@ -32,8 +32,10 @@ fn relay_status_checks_every_signed_constraint() {
 #[test]
 fn relay_drain_extends_with_activity_and_closes_at_count() {
     let (_, pointer, _) = fixture();
-    let mut client = ClientState::default();
-    client.enabled = true;
+    let mut client = ClientState {
+        enabled: true,
+        ..Default::default()
+    };
     client.open_binding(pointer.clone(), 7200);
     let id = MessageId::from_bytes([1; 32]);
     let generation = std::time::Instant::now();

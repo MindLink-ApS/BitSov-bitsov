@@ -950,6 +950,10 @@ async fn write_envelope(conn: &Connection, envelope: &UkmEnvelope) -> Result<(),
 
 #[async_trait]
 impl MessageTransport for NoiseTransport {
+    fn relay_client_enabled(&self) -> bool {
+        self.relay_client.enabled()
+    }
+
     #[instrument(skip(self, envelope), fields(peer = %peer))]
     async fn send(&self, peer: &NodeId, envelope: &UkmEnvelope) -> Result<(), TransportError> {
         // L0d (2026-04-30): clone the `Arc<Mutex<PeerConnection>>` inside a

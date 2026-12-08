@@ -4370,3 +4370,21 @@ fn renewed_call_cap_defaults_to_120_and_rejects_out_of_bounds() {
         assert!(toml::from_str::<crate::config::CallsConfig>(&format!("max_renewed_call_minutes = {minutes}")).is_err(), "{minutes}");
     }
 }
+
+#[test]
+fn relay_client_refuses_mainnet_even_with_owner_override() {
+    let mut config = NodeConfig::default_for_tier(
+        crate::config::NodeTier::Full,
+        PathBuf::from("/dev/null"),
+        Path::new("/tmp"),
+    );
+    config.node.allow_mainnet = true;
+    config.relay.client_enabled = true;
+    if let LightningConfig::Ldk { network, .. } = &mut config.lightning {
+        *network = "bitcoin".into();
+    }
+    let error = config.validate_bitcoin_network().unwrap_err().to_string();
+    assert!(error.contains("relay client"), "{error}");
+    config.relay.client_enabled = false;
+    assert!(config.refuse_unapproved_mainnet().is_ok());
+}

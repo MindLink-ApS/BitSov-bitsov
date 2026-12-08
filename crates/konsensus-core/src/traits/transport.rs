@@ -90,6 +90,11 @@ pub trait MessageTransport: Send + Sync {
         })
     }
 
+    /// Whether experimental relay controls use their dedicated retry journal.
+    fn relay_client_enabled(&self) -> bool {
+        false
+    }
+
     /// Connect to a peer by node ID and address.
     async fn connect(&self, peer: &NodeId, addr: &str) -> Result<(), TransportError>;
 

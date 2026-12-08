@@ -52,12 +52,20 @@ pub(crate) async fn sweep_envelope_deferrals(storage: &dyn konsensus_storage::St
 /// Without this, the nonces table grows unbounded as every incoming message
 /// stores a nonce. Nonces older than 1 hour are safe to remove because the
 /// UKM envelope timestamp check already rejects messages older than 5 minutes.
+#[cfg(test)]
 pub(crate) async fn run_nonce_cleanup(
     storage: Arc<dyn konsensus_storage::Storage>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    run_nonce_cleanup_with_relay(storage, shutdown_rx, Arc::default()).await;
+}
+
+pub(crate) async fn run_nonce_cleanup_with_relay(
+    storage: Arc<dyn konsensus_storage::Storage>,
     mut shutdown_rx: watch::Receiver<bool>,
+    relay: Arc<konsensus_core::relay_client::RelayClient>,
 ) {
     let cleanup_interval = std::time::Duration::from_secs(300); // every 5 minutes
-    let max_nonce_age_secs: u64 = 3600; // 1 hour
     // Expired paid web requests (#129 R2): once at startup, then every tick.
     sweep_outstanding_web_requests(storage.as_ref()).await;
     sweep_envelope_deferrals(storage.as_ref()).await;
@@ -70,7 +78,8 @@ pub(crate) async fn run_nonce_cleanup(
                 if let Err(e) = konsensus_api::calls::withdraw_held(storage.as_ref(), false).await {
                     warn!(error = %e, "held call signal sweep failed; they stay invisible");
                 }
-                match storage.cleanup_expired_nonces(max_nonce_age_secs).await {
+                match storage.cleanup_expired_nonces(relay.with_state(|s| s.nonce_retention(
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()))).await {
                     Ok(removed) if removed > 0 => {
                         debug!(removed, "cleaned up expired nonces");
                     }

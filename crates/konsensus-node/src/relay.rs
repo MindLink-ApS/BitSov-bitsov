@@ -30,6 +30,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod dispatch;
+pub(crate) mod client;
 mod engine;
 mod storage_payment;
 
@@ -334,7 +335,10 @@ fn verify_merkle_inclusion(depositor: &NodeId, path: &[[u8; 32]], root: &[u8; 32
     &acc == root
 }
 
-mod store;
+pub(crate) mod store;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod client_tests;
