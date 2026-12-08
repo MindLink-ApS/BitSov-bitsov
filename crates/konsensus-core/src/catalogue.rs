@@ -43,7 +43,11 @@ pub const DOMAIN_V2: &[u8] = b"bitsov-catalogue-entry/v2\0";
 pub const VERSION_V2: u8 = 2;
 /// Maximum version-2 lifetime: 30 days, in Unix seconds.
 pub const MAX_ENTRY_LIFETIME_SECS: u64 = 30 * 24 * 60 * 60;
+/// Maximum allowance for a version-2 `issued_at` ahead of the caller's clock: 5 minutes.
+pub const MAX_ENTRY_CLOCK_SKEW_SECS: u64 = 5 * 60;
+/// Maximum UTF-8 byte length of a version-2 release tag.
 pub const MAX_RELEASE_TAG: usize = 128;
+/// Maximum UTF-8 byte length of a version-2 publisher key fingerprint.
 pub const MAX_PUBLISHER_KEY_FINGERPRINT: usize = 128;
 /// One whole entry as JSON, signature included.
 pub const MAX_ENTRY_BYTES: usize = 2048;
@@ -138,6 +142,8 @@ pub enum CatalogueError {
     InvalidLifetime,
     #[error("entry has expired")]
     Expired,
+    #[error("entry is not yet valid")]
+    NotYetValid,
     #[error("free prices are not currently accepted for version-2 entries")]
     FreePriceDisallowed,
 }
@@ -422,14 +428,16 @@ pub struct CatalogueEntryV2 {
     pub service: String,
     pub price: Price,
     pub seq: u64,
-    /// Unix seconds. The verifier does not read the system clock.
+    /// Unix seconds, at most [`MAX_ENTRY_CLOCK_SKEW_SECS`] ahead of the
+    /// verifier's caller-supplied time. The verifier does not read the system clock.
     pub issued_at: u64,
     /// Exclusive expiry, greater than `issued_at` and at most 30 days later.
     pub expires_at: u64,
     pub reachability: Reachability,
-    /// Nonblank text, no control characters, at most [`MAX_RELEASE_TAG`] bytes.
+    /// Nonblank text, no Unicode control or format characters, at most
+    /// [`MAX_RELEASE_TAG`] bytes.
     pub release_tag: String,
-    /// Opaque nonblank text, no control characters, at most
+    /// Opaque nonblank text, no Unicode control or format characters, at most
     /// [`MAX_PUBLISHER_KEY_FINGERPRINT`] bytes; no key lookup is performed.
     pub publisher_key_fingerprint: String,
     /// Ed25519 over `BLAKE3(DOMAIN_V2 || canonical JSON without sig)`, lowercase hex.
@@ -549,12 +557,11 @@ impl CatalogueEntryV2 {
             Some(1..=MAX_ENTRY_LIFETIME_SECS) => {}
             _ => return Err(CatalogueError::InvalidLifetime),
         }
-        check_text(&self.release_tag, MAX_RELEASE_TAG, "release_tag", true)?;
-        check_text(
+        check_v2_text(&self.release_tag, MAX_RELEASE_TAG, "release_tag")?;
+        check_v2_text(
             &self.publisher_key_fingerprint,
             MAX_PUBLISHER_KEY_FINGERPRINT,
             "publisher_key_fingerprint",
-            true,
         )
     }
 
@@ -578,7 +585,10 @@ fn check_v2_free_price_policy(price: &Price) -> Result<(), CatalogueError> {
 /// Size is checked before decoding. Unknown, duplicate or missing fields and
 /// invalid UTF-8 are malformed; valid JSON with any other encoding or ordering
 /// is noncanonical. After field/policy checks, strict Ed25519 verifies the v2
-/// domain, then the expected network and `now < expires_at` are checked.
+/// domain, then the expected network, issuance time and expiry are checked.
+/// `issued_at` may be at most [`MAX_ENTRY_CLOCK_SKEW_SECS`] (5 minutes) ahead
+/// of `now`, and `now < expires_at` is required. Together with the 30-day
+/// lifetime cap, this bounds the acceptance window to 30 days plus that skew.
 /// `now` is caller-supplied Unix seconds. Sequence ordering and the truth of
 /// release/reachability metadata are outside this stateless verifier's scope.
 pub fn verify_entry_v2_bytes(
@@ -608,6 +618,9 @@ pub fn verify_entry_v2_bytes(
             entry: entry.network,
             ours: expected_network.to_string(),
         });
+    }
+    if entry.issued_at > now.saturating_add(MAX_ENTRY_CLOCK_SKEW_SECS) {
+        return Err(CatalogueError::NotYetValid);
     }
     if now >= entry.expires_at {
         return Err(CatalogueError::Expired);
@@ -653,6 +666,41 @@ fn check_text(value: &str, max: usize, field: &'static str, required: bool) -> R
         return Err(CatalogueError::FieldTooLong(field));
     }
     if (required && value.trim().is_empty()) || value.chars().any(|c| c.is_control()) {
+        return Err(CatalogueError::InvalidField(field));
+    }
+    Ok(())
+}
+
+// Keep the stricter release-metadata rules separate from the existing v1 fields.
+fn check_v2_text(value: &str, max: usize, field: &'static str) -> Result<(), CatalogueError> {
+    check_text(value, max, field, true)?;
+    // Unicode 17.0 General_Category=Format (Cf), including bidi and zero-width
+    // controls: https://www.unicode.org/Public/17.0.0/ucd/extracted/DerivedGeneralCategory.txt
+    if value.chars().any(|c| {
+        matches!(c,
+            '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+        )
+    }) {
         return Err(CatalogueError::InvalidField(field));
     }
     Ok(())
