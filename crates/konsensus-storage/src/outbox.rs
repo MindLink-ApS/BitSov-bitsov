@@ -1,5 +1,13 @@
 //! Durable outgoing operation metadata. Recovery bytes are opaque to storage and
 //! encrypted by EncryptedStorage; they never contain plaintext message content.
+/// Result of reserving an automatic relay control's all-in payment ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayControlReservation {
+    Accepted,
+    PerControlCap,
+    DailyCap,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxOperation {
     pub operation_id: String,

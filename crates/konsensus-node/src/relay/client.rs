@@ -1,6 +1,9 @@
 //! Recipient registration, periodic pull, deletion acknowledgments and restart state.
 use crate::config::RelayConfig;
-use konsensus_api::{handlers::messages::relay_control, AppState};
+use konsensus_api::{
+    handlers::messages::{relay_control, relay_control_price},
+    AppState,
+};
 use konsensus_core::{
     kind,
     relay_client::{BindingStatus, ClientSnapshot, RelayPointer},
@@ -17,7 +20,7 @@ fn now_ms() -> u64 {
     konsensus_api::calls::now_ms()
 }
 
-pub(crate) fn configure(
+pub(crate) async fn configure(
     state: &AppState,
     config: &RelayConfig,
     directory: &Path,
@@ -26,6 +29,7 @@ pub(crate) fn configure(
     if !config.client_enabled {
         return Ok(());
     }
+    state.storage.init_relay_client().await?;
     let path = directory.join("relay-client.json");
     if path.exists() {
         let bytes = std::fs::read(&path)?;
@@ -43,6 +47,10 @@ pub(crate) fn configure(
         .transpose()?;
     client.with_state(|s| {
         s.enabled = true;
+        s.control_limits = konsensus_core::relay_client::ControlLimits {
+            per_control_msat: config.client_control_max_msat,
+            daily_msat: config.client_control_daily_max_msat,
+        };
         if s.own
             .as_ref()
             .is_some_and(|b| Some(b.pointer.relay) != relay)
@@ -82,16 +90,6 @@ fn persist(state: &AppState, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn price(state: &AppState, relay: &NodeId, kind: u16) -> anyhow::Result<u64> {
-    if let Some(price) = state
-        .peer_prices
-        .get_discounted_peer_price(relay, kind)
-        .await
-    {
-        return Ok(price.max(1000));
-    }
-    Ok(state.pricing.get_price_msat(kind).await?.max(1000))
-}
 
 async fn send(
     state: &Arc<AppState>,
@@ -99,7 +97,7 @@ async fn send(
     kind: u16,
     body: serde_json::Value,
 ) -> Result<konsensus_core::relay_client::RelayReply, String> {
-    let price = price(state, &relay, kind)
+    let price = relay_control_price(state, &relay, kind)
         .await
         .map_err(|e| e.to_string())?;
     relay_control(

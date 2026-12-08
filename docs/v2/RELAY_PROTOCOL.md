@@ -433,6 +433,30 @@ hex node id of a settled contact to hold this node's mail. The recipient
 requests a one-hour, one-megabyte binding. A relay server independently requires
 `[relay] enabled = true` and advertises `Custom("relay_status_v1")`.
 
+Automatic register, drain, deletion-ack and status controls require a cached
+relay price fresh under the sender's one-hour/height freshness rule. Missing
+or stale prices pay nothing, warn, and retry on the next cycle. There is no
+fallback to this node's own price. `[relay] client_control_max_msat = 10000`
+caps each payment; `client_control_daily_max_msat = 100000` caps reservations
+across every relay and those four controls in a rolling 24-hour window. Both
+limits include the authorized routing fee ceiling. Reservations are durable,
+atomic and conservative: failed/uncertain attempts do not refund the daily
+allowance, and unresolved payments continue to hold it after 24 hours. Limits
+of zero disable paid controls. A refusal pays nothing, logs the relay, control,
+price and cap, and increments `/health`'s `relay_control_refused_over_cap_count`.
+Deposit payments remain subject to the sender's explicit operation caps.
+
+Client storage is initialized lazily only when `client_enabled = true`, for
+both SQLite and Postgres. `relay_client_operations` owns controls, deposits,
+recovery and relay delivery states; `relay_client_unconfirmed` retains the
+cumulative expiry receipts. The numbered schema ends at 043 and the ordinary
+outbox schema is unchanged. Payload-free outbox tombstones reserve operation
+IDs across disabling/re-enabling the client, preventing a second payment;
+a disabled node never queries the optional relay tables. Late delivery ACKs
+can mark these tombstones and are reconciled on the next enabled startup.
+A development database that applied the withdrawn relay-client migration 044
+must be reset before starting this build; no deployed database used that migration.
+
 | Kind | Body | Response |
 |---|---|---|
 | 600 REGISTER | `binding_id`, `quota_bytes`, `ttl_max_secs`, `depositor_whitelist_root`, `created_at`, optional `status` | MessageAck or MessageReject |
@@ -553,7 +577,8 @@ its original TTL passes.
 
 A successful deposit records `deposited` and `deposited_until`. Without the
 recipient's own delivery acknowledgment, expiry records `paid_not_confirmed`
-and increments the durable `relay_paid_not_confirmed_total` status counter.
+and increments the durable `relay_paid_not_confirmed_count` operation count
+(not msat), exposed on owner `/api/v1/status`.
 Neither a transport write nor a relay acknowledgment means delivered. A relay
 that withholds mail can cause this paid loss. A stale-but-valid quota snapshot
 can also permit recipient payment followed by a quota refusal; bounded deposit

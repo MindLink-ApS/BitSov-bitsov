@@ -391,8 +391,38 @@ pub trait Storage: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Cumulative relay payments whose delivery was unconfirmed at expiry.
-    async fn relay_paid_not_confirmed_total(&self) -> Result<u64, StorageError> {
+    /// Initialize the optional relay client journal only when the client is enabled.
+    async fn init_relay_client(&self) -> Result<(), StorageError> {
+        Err(StorageError::Unsupported("relay client storage".into()))
+    }
+
+    /// Transfer a prepared sender operation into the relay journal, preserving CAS.
+    /// Keep a payload-free outbox tombstone so disabling the client cannot repay its id.
+    async fn move_outbox_to_relay(
+        &self,
+        _op: &crate::OutboxOperation,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported("relay client storage".into()))
+    }
+
+    /// Reserve before dispatch, atomically across every relay and control type.
+    /// Failed/uncertain payments conservatively retain their all-in reservation.
+    async fn reserve_relay_control(
+        &self,
+        _id: &str,
+        _amount: u64,
+        _per_control: u64,
+        _daily: u64,
+        _now_ms: i64,
+    ) -> Result<crate::RelayControlReservation, StorageError> {
+        Err(StorageError::Unsupported("relay control budget".into()))
+    }
+    async fn relay_control_refused_over_cap_count(&self) -> Result<u64, StorageError> {
+        Ok(0)
+    }
+
+    /// Cumulative number of operations with relay delivery unconfirmed at expiry.
+    async fn relay_paid_not_confirmed_count(&self) -> Result<u64, StorageError> {
         Ok(0)
     }
 

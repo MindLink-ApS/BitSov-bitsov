@@ -435,11 +435,12 @@ pub(crate) async fn open_durable_pool(
     Ok(pool)
 }
 
-/// Verify the operator's `[MANUAL]` migration has been applied: both relay tables
+/// Verify the operator's `[MANUAL]` migrations have been applied: all relay tables
 /// must already exist. Read-only — queries `sqlite_master`, creates nothing — so
 /// it never crosses the migration fence. A missing table is a fail-closed error
 /// that names the table and points at the migration.
 async fn ensure_schema_present(pool: &SqlitePool) -> Result<(), RelayStoreError> {
+    let mut missing = Vec::new();
     for table in [
         "relay_bindings",
         "relay_held",
@@ -453,11 +454,14 @@ async fn ensure_schema_present(pool: &SqlitePool) -> Result<(), RelayStoreError>
                 .await
                 .map_err(backend)?;
         if present.is_none() {
-            return Err(RelayStoreError::Backend(format!(
-                "relay durable store is missing table `{table}` — run the [MANUAL] CREATE TABLE \
-                 migration (docs/v2/RELAY_DURABLE_STORE_DESIGN.md §4) before enabling durable relay"
-            )));
+            missing.push(table);
         }
+    }
+    if !missing.is_empty() {
+        return Err(RelayStoreError::Backend(format!(
+            "relay durable store missing tables: {}; apply manual schema migration in docs/v2/RELAY_DURABLE_STORE_DESIGN.md §4 and docs/v2/RELAY_PROTOCOL.md §Durable relay schema extension before enabling durable relay",
+            missing.join(", ")
+        )));
     }
     Ok(())
 }
@@ -1304,6 +1308,33 @@ mod sqlite_tests {
             msg.contains("relay_bindings") && msg.contains("migration"),
             "error must name the missing table and point at the migration: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn durable_schema_error_names_all_missing_extensions_and_their_ddl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.db");
+        let pool = file_pool(&path, true).await;
+        sqlx::query("DROP TABLE relay_client_status")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE relay_client_deposits")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = match super::ensure_schema_present(&pool).await.unwrap_err() {
+            super::RelayStoreError::Backend(error) => error,
+            other => panic!("expected a schema error, got {other:?}"),
+        };
+        assert!(error.contains("relay_client_status"), "{error}");
+        assert!(error.contains("relay_client_deposits"), "{error}");
+        assert!(
+            error.contains("docs/v2/RELAY_PROTOCOL.md")
+                && error.contains("Durable relay schema extension"),
+            "{error}"
+        );
+        assert!(!error.contains('\n'), "{error}");
     }
 
     #[tokio::test]

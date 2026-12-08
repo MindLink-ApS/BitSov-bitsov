@@ -578,8 +578,32 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         Ok(self.decrypt_list(rows, |row| self.decrypt_outbox_operation(row), |row| row.operation_id.to_string()).items)
     }
 
-    async fn relay_paid_not_confirmed_total(&self) -> Result<u64, StorageError> {
-        self.inner.relay_paid_not_confirmed_total().await
+    async fn init_relay_client(&self) -> Result<(), StorageError> {
+        self.inner.init_relay_client().await
+    }
+    async fn move_outbox_to_relay(
+        &self,
+        op: &crate::OutboxOperation,
+    ) -> Result<bool, StorageError> {
+        self.inner.move_outbox_to_relay(op).await
+    }
+    async fn reserve_relay_control(
+        &self,
+        id: &str,
+        amount: u64,
+        per_control: u64,
+        daily: u64,
+        now_ms: i64,
+    ) -> Result<crate::RelayControlReservation, StorageError> {
+        self.inner
+            .reserve_relay_control(id, amount, per_control, daily, now_ms)
+            .await
+    }
+    async fn relay_control_refused_over_cap_count(&self) -> Result<u64, StorageError> {
+        self.inner.relay_control_refused_over_cap_count().await
+    }
+    async fn relay_paid_not_confirmed_count(&self) -> Result<u64, StorageError> {
+        self.inner.relay_paid_not_confirmed_count().await
     }
 
     async fn count_held_operations(&self, recipient: Option<&str>) -> Result<u64, StorageError> {

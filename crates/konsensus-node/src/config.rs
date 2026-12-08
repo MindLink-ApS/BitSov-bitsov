@@ -1365,7 +1365,7 @@ fn default_per_peer_max_opens() -> u32 {
 /// `durable_db_path`: unset ⇒ the non-durable in-memory store (smoke-test only);
 /// set ⇒ the durable SQLite store. Either way the relay never decrypts payloads
 /// or holds user keys.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayConfig {
     /// Enable relay advertisement and gated relay-control dispatch.
@@ -1379,6 +1379,13 @@ pub struct RelayConfig {
     #[serde(default)]
     pub client_relay: Option<String>,
 
+    /// All-in msat ceiling for each register/drain/ack/status payment.
+    #[serde(default = "default_relay_control_max_msat")]
+    pub client_control_max_msat: u64,
+    /// All-in msat reserved across those controls over a rolling 24 hours.
+    #[serde(default = "default_relay_control_daily_max_msat")]
+    pub client_control_daily_max_msat: u64,
+
     /// Path to the durable relay SQLite DB (P8.1 / design SEAM-C). Ignored unless
     /// `enabled = true`.
     ///
@@ -1390,6 +1397,25 @@ pub struct RelayConfig {
     /// silent fallback to the in-memory store.
     #[serde(default)]
     pub durable_db_path: Option<PathBuf>,
+}
+
+fn default_relay_control_max_msat() -> u64 {
+    konsensus_core::relay_client::ControlLimits::default().per_control_msat
+}
+fn default_relay_control_daily_max_msat() -> u64 {
+    konsensus_core::relay_client::ControlLimits::default().daily_msat
+}
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            client_enabled: false,
+            client_relay: None,
+            client_control_max_msat: default_relay_control_max_msat(),
+            client_control_daily_max_msat: default_relay_control_daily_max_msat(),
+            durable_db_path: None,
+        }
+    }
 }
 
 /// Calls configuration (`[calls]`).

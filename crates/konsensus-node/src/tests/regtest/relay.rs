@@ -121,6 +121,7 @@ async fn compose(app: &app::App, d: NodeId, held: bool, text: &str) -> (StatusCo
     app.post("/api/v1/messages/compose",json!({"operation_id":uuid::Uuid::new_v4().to_string(),"recipient":d.to_hex(),"kind":0,"plaintext":text,"max_total_msat":100_000,"max_routing_fee_msat":20_000,"wait_ack_ms":0,"deliver_when_reachable":held}),true).await
 }
 async fn register(d: &app::App, pointer: &RelayPointer, ttl: u32) {
+    d.state.storage.init_relay_client().await.unwrap();
     d.state.session_manager.relay_client.with_state(|s| {
         s.enabled = true;
         s.open_binding(pointer.clone(), ttl);
@@ -404,6 +405,7 @@ pub(super) async fn run() {
     let (http, body) = compose(&apps[0], d, false, "flag disabled").await;
     assert!(!http.is_success(), "{body}");
     assert_eq!(settled_outgoing(&wallets[0]).await.len(), before);
+    apps[0].state.storage.init_relay_client().await.unwrap();
     apps[0].state.session_manager.relay_client.with_state(|s| {
         s.enabled = true;
         s.pointers.remove(&d);
@@ -636,6 +638,11 @@ pub(super) async fn run() {
         Some("sealed message over one relay")
     );
     assert_eq!(received.envelope.id, message);
+    assert_eq!(
+        super::relay_provenance().lock().unwrap().get(&(d, message)),
+        Some(&b),
+        "delivered envelope must arrive over B's authenticated relay hop"
+    );
     wait("recipient accepted relay id", || async {
         apps[3]
             .state
@@ -698,7 +705,7 @@ pub(super) async fn run() {
         apps[0]
             .state
             .storage
-            .relay_paid_not_confirmed_total()
+            .relay_paid_not_confirmed_count()
             .await
             .unwrap(),
         1
