@@ -7400,7 +7400,7 @@ async fn recovery_reconnect_verified_keysend_deferral_opens_only_session_control
         (Frame::RequestInvoice { request_id: "service".into(), amount_msat: 1000, purpose: "konsensus message".into() }, false),
         (Frame::PeerExchangeRequest, false),
         (Frame::PeerExchangeResponse { peers: vec![] }, false),
-        (Frame::LightningInfo { ln_pubkey: "02".repeat(33), ln_addr: None, identity_sig: vec![] }, false),
+        (Frame::LightningInfo { ln_pubkey: "02".repeat(33), ln_addr: None, identity_sig: vec![], ln_key_sig: String::new() }, false),
         (Frame::Gossip(Box::new(env.clone())), false),
     ];
     for (frame, allowed) in frames {
@@ -7488,6 +7488,7 @@ async fn recovery_reconnect_start_session_handler(
         lightning: wallet, lightning_addr: None, mock_lightning: false,
         invoice_requests: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         peer_ln_pubkeys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        peer_ln_key_proofs: Default::default(),
         ws_broadcast: broadcast::channel(8).0, ws_delivery_tx: broadcast::channel(8).0,
         pending_tx, auto_channel_tx, starter_newcomer_tx: None, starter_hub_tx: None, shutdown_rx,
     };

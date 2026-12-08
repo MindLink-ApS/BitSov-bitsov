@@ -640,6 +640,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         data_dir: Some(data_dir.clone()),
         backup_dir: None,
         peer_ln_pubkeys: Arc::clone(&peer_ln_pubkeys),
+        peer_ln_key_proofs: Default::default(),
         lightning_backend: "shared_mock".into(),
         chain_backend: "mock".into(),
         introduction: Default::default(),
@@ -714,6 +715,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         mock_lightning: true,
         invoice_requests,
         peer_ln_pubkeys: Arc::clone(&peer_ln_pubkeys),
+        peer_ln_key_proofs: Default::default(),
         ws_broadcast,
         ws_delivery_tx,
         pending_tx,
@@ -1422,6 +1424,7 @@ async fn m8_paid_payee_gets_no_peer_exchange_lightning_or_gossip() {
                 ln_pubkey: "02".repeat(33),
                 ln_addr: None,
                 identity_sig: vec![],
+                ln_key_sig: String::new(),
             },
         )
         .await

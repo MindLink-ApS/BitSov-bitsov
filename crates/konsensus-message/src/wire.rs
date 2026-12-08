@@ -203,6 +203,12 @@ pub const MAX_LN_PUBKEY_BYTES: usize = 130;
 /// fit. Config loading enforces this same cap before a node advertises it.
 pub const MAX_LN_ADDR_BYTES: usize = 262;
 
+/// Max UTF-8 bytes of `LightningInfo.ln_key_sig`.
+///
+/// A Lightning signed-message signature is 65 bytes in zbase32: 104
+/// characters. Modest headroom; anything longer does not decode.
+pub const MAX_LN_KEY_SIG_BYTES: usize = 128;
+
 /// Correlation/session identifiers. Admission quote IDs bind two 64-character
 /// identities, a timestamp and a nonce (up to 190 bytes); UUIDs are shorter.
 pub const MAX_CONTROL_ID_BYTES: usize = 256;
@@ -1092,6 +1098,19 @@ pub enum Frame {
             skip_serializing_if = "Vec::is_empty"
         )]
         identity_sig: Vec<u8>,
+        /// The Lightning node key's own signature, in the Lightning
+        /// signed-message format (zbase32), over the domain-separated
+        /// statement that `ln_pubkey` belongs to the sender's identity
+        /// (`konsensus_lightning::key_proof`). Where `identity_sig` says the
+        /// identity claims the key, this says the key's holder names the
+        /// identity. Empty from nodes that predate it or cannot sign; nodes
+        /// that predate it ignore the field.
+        #[serde(
+            default,
+            deserialize_with = "bounded::limited_string::<_, MAX_LN_KEY_SIG_BYTES>",
+            skip_serializing_if = "String::is_empty"
+        )]
+        ln_key_sig: String,
     },
 
     /// Price table announcement — a node's current pricing for all kind categories.
@@ -2540,6 +2559,7 @@ mod tests {
             ln_pubkey: test_pubkey.clone(),
             ln_addr: Some("127.0.0.1:9735".into()),
             identity_sig: vec![7u8; 64],
+            ln_key_sig: "d".repeat(104),
         };
         let bytes = frame.to_bytes().unwrap();
         let decoded = Frame::from_bytes(&bytes).unwrap();
@@ -2548,10 +2568,12 @@ mod tests {
                 ln_pubkey,
                 ln_addr,
                 identity_sig,
+                ln_key_sig,
             } => {
                 assert_eq!(ln_pubkey, test_pubkey);
                 assert_eq!(ln_addr.as_deref(), Some("127.0.0.1:9735"));
                 assert_eq!(identity_sig, vec![7u8; 64]);
+                assert_eq!(ln_key_sig, "d".repeat(104));
             }
             _ => panic!("expected LightningInfo frame"),
         }
@@ -2576,6 +2598,7 @@ mod tests {
             ln_pubkey: "02".repeat(33),
             ln_addr: None,
             identity_sig: vec![],
+            ln_key_sig: String::new(),
         };
         let json = String::from_utf8(unsigned.to_bytes().unwrap()).unwrap();
         assert!(!json.contains("identity_sig"));
@@ -2585,6 +2608,32 @@ mod tests {
             "02".repeat(33),
             vec!["0"; MAX_KEY_BYTES + 1].join(",")
         );
+        assert!(Frame::from_bytes(oversized.as_bytes()).is_err());
+    }
+
+    /// `ln_key_sig` is optional both ways. A frame without it (every node
+    /// before it, or one that cannot sign) decodes with it empty, and a frame
+    /// we send without a proof omits it. A frame with it decodes on a decoder
+    /// that does not know the field: `Frame` does not deny unknown fields, so
+    /// a node that predates the proof reads the rest of the frame as before.
+    #[test]
+    fn frame_lightning_info_key_proof_is_optional_and_ignored_by_older_decoders() {
+        let key = "02".repeat(33);
+        let without = format!(r#"{{"LightningInfo":{{"ln_pubkey":"{key}","ln_addr":null,"identity_sig":[{}]}}}}"#, vec!["1"; 64].join(","));
+        match Frame::from_bytes(without.as_bytes()).unwrap() {
+            Frame::LightningInfo { ln_key_sig, identity_sig, .. } => {
+                assert!(ln_key_sig.is_empty());
+                assert_eq!(identity_sig.len(), 64);
+            }
+            _ => panic!("expected LightningInfo frame"),
+        }
+        let unproven = Frame::LightningInfo { ln_pubkey: key.clone(), ln_addr: None, identity_sig: vec![1; 64], ln_key_sig: String::new() };
+        let json = String::from_utf8(unproven.to_bytes().unwrap()).unwrap();
+        assert!(!json.contains("ln_key_sig"), "{json}");
+        // A field this decoder does not know stands in for ours on an older one.
+        let unknown = format!(r#"{{"LightningInfo":{{"ln_pubkey":"{key}","ln_addr":null,"some_later_field":"x"}}}}"#);
+        assert!(matches!(Frame::from_bytes(unknown.as_bytes()).unwrap(), Frame::LightningInfo { .. }));
+        let oversized = format!(r#"{{"LightningInfo":{{"ln_pubkey":"{key}","ln_addr":null,"ln_key_sig":"{}"}}}}"#, "d".repeat(MAX_LN_KEY_SIG_BYTES + 1));
         assert!(Frame::from_bytes(oversized.as_bytes()).is_err());
     }
 

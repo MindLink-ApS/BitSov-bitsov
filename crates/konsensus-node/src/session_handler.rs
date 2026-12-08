@@ -20,6 +20,7 @@ use tracing::{debug, error, info, warn};
 use konsensus_core::admission_quote;
 use konsensus_core::identity::NodeIdentity;
 use konsensus_core::lightning_binding::{self, PeerLightningKey};
+use konsensus_lightning::key_proof;
 use konsensus_core::kind::KindCategory;
 use konsensus_core::payloads::call as calls;
 use konsensus_core::traits::chain::ChainProvider;
@@ -79,6 +80,8 @@ pub(crate) struct SessionHandlerDeps {
     >,
     pub peer_ln_pubkeys:
         Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>>,
+    /// Proven Lightning keys by peer (`AppState::peer_ln_key_proofs`).
+    pub peer_ln_key_proofs: Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>>,
     pub ws_broadcast: broadcast::Sender<Arc<konsensus_api::state::WsMessage>>,
     pub ws_delivery_tx: broadcast::Sender<Arc<WsDeliveryStatus>>,
     pub pending_tx: tokio::sync::mpsc::Sender<NodeId>,
@@ -281,6 +284,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
         mock_lightning,
         invoice_requests,
         peer_ln_pubkeys,
+        peer_ln_key_proofs,
         ws_broadcast,
         ws_delivery_tx,
         pending_tx,
@@ -685,7 +689,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                             }
                         }
                     }
-                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, privileged } => {
+                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, ln_key_sig, privileged } => {
                         if !privileged {
                             continue;
                         }
@@ -695,7 +699,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                         // refuses it out loud; it never reaches the inviter
                         // record or the auto-channel opener.
                         let verified = handle_lightning_info_received(
-                            &peer_id, &ln_pubkey, &identity_sig, &peer_ln_pubkeys,
+                            &peer_id, &ln_pubkey, &identity_sig, &ln_key_sig, &peer_ln_pubkeys, &peer_ln_key_proofs,
                         ).await;
                         if let Some(ln_pubkey) = verified {
                             match funding_poll::record_inviter_lightning_info(
@@ -897,6 +901,28 @@ fn sign_lightning_info(identity: &NodeIdentity, ln_pubkey: &str) -> Vec<u8> {
     }
 }
 
+/// Have our Lightning node key name our identity
+/// (`konsensus_lightning::key_proof`). Empty when the backend cannot sign or
+/// signs with another key than the one we advertise: peers then record our
+/// key as bound but not proven, exactly as for a node that predates proofs.
+async fn prove_lightning_key(node_id: &NodeId, ln_pubkey: &str, lightning: &Arc<dyn LightningProvider>) -> String {
+    let Ok(message) = key_proof::signable_bytes(node_id, ln_pubkey) else { return String::new() };
+    checked_key_proof(node_id, ln_pubkey, lightning.sign_message(&message).await.ok())
+}
+
+/// The backend's signature as our key proof, only if it verifies for the key
+/// we advertise; else none.
+fn checked_key_proof(node_id: &NodeId, ln_pubkey: &str, signed: Option<String>) -> String {
+    match signed {
+        Some(proof) if key_proof::verify(node_id, ln_pubkey, &proof) => proof,
+        Some(_) => {
+            warn!("Lightning backend signed with another key than the one it advertises; sending no key proof");
+            String::new()
+        }
+        None => String::new(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_lightning_info(
     peer_id: &NodeId,
@@ -911,10 +937,12 @@ async fn send_lightning_info(
     // Send our Lightning pubkey if available (enables keysend payments from peer).
     if let Some(ln_pubkey) = lightning.get_node_pubkey().await {
         let identity_sig = sign_lightning_info(identity, &ln_pubkey);
+        let ln_key_sig = prove_lightning_key(identity.node_id(), &ln_pubkey, lightning).await;
         let ln_frame = Frame::LightningInfo {
             ln_pubkey,
             ln_addr: lightning_addr.clone(),
             identity_sig,
+            ln_key_sig,
         };
         if let Err(e) = transport.send_frame(peer_id, &ln_frame).await {
             warn!(peer = %peer_id, error = %e, "failed to send Lightning info");
@@ -2854,11 +2882,19 @@ fn is_routable_peer_addr(addr: &std::net::SocketAddr) -> bool {
 /// [`PeerLightningKey::Unsigned`] too, replacing any earlier entry, a verified
 /// one included: the announcement comes from the peer's own authenticated
 /// session, so it means the peer no longer stands behind the earlier key.
+///
+/// The key is recorded as proven (`peer_ln_key_proofs`) only when its binding
+/// verified and `ln_key_sig` is that key's proof naming this peer
+/// (`konsensus_lightning::key_proof`). Every other announcement, a bound key
+/// without a proof or with one that does not verify included, removes any
+/// earlier proof. The proof does not change what is paid.
 async fn handle_lightning_info_received(
     peer_id: &NodeId,
     ln_pubkey: &str,
     identity_sig: &[u8],
+    ln_key_sig: &str,
     peer_ln_pubkeys: &Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>>,
+    peer_ln_key_proofs: &Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>>,
 ) -> Option<String> {
     // Validate compressed pubkey format: 66 hex chars, starts with 02 or 03.
     if let Err(e) = lightning_binding::canonical_ln_pubkey(ln_pubkey) {
@@ -2868,7 +2904,7 @@ async fn handle_lightning_info_received(
             error = %e,
             "received invalid Lightning pubkey; it will not be paid until the peer advertises a valid one"
         );
-        record_unpayable(peer_id, peer_ln_pubkeys).await;
+        record_unpayable(peer_id, peer_ln_pubkeys, peer_ln_key_proofs).await;
         return None;
     }
 
@@ -2877,18 +2913,29 @@ async fn handle_lightning_info_received(
             peer = %peer_id,
             "peer advertised a Lightning key without an identity signature; it will not be paid until the peer updates"
         );
-        record_unpayable(peer_id, peer_ln_pubkeys).await;
+        record_unpayable(peer_id, peer_ln_pubkeys, peer_ln_key_proofs).await;
         return None;
     }
 
     match lightning_binding::verify(peer_id, ln_pubkey, identity_sig) {
         Ok(key) => {
-            peer_ln_pubkeys
-                .lock()
-                .await
-                .insert(*peer_id, PeerLightningKey::Verified(key.clone()));
+            let proven = key_proof::verify(peer_id, &key, ln_key_sig);
+            if !proven && !ln_key_sig.is_empty() {
+                warn!(peer = %peer_id, "Lightning key proof does not verify; the key is not recorded as proven");
+            }
+            // Both maps under the key map's lock, then the proof map's, so a
+            // reader never sees a proof for another key than the verified one.
+            let mut keys = peer_ln_pubkeys.lock().await;
+            let mut proofs = peer_ln_key_proofs.lock().await;
+            keys.insert(*peer_id, PeerLightningKey::Verified(key.clone()));
+            if proven {
+                proofs.insert(*peer_id, key.clone());
+            } else {
+                proofs.remove(peer_id);
+            }
             debug!(
                 peer = %peer_id,
+                proven,
                 "stored identity-bound peer Lightning key for keysend"
             );
             Some(key)
@@ -2899,7 +2946,7 @@ async fn handle_lightning_info_received(
                 error = %e,
                 "rejected Lightning key binding; refusing to pay this peer until it advertises a valid one"
             );
-            record_unpayable(peer_id, peer_ln_pubkeys).await;
+            record_unpayable(peer_id, peer_ln_pubkeys, peer_ln_key_proofs).await;
             None
         }
     }
@@ -2907,18 +2954,19 @@ async fn handle_lightning_info_received(
 
 /// A peer whose latest Lightning announcement we could not accept is not paid.
 /// Record `Unsigned` (every payment path refuses it), replacing any earlier
-/// entry. A verified key is not kept: only the peer's own authenticated session
-/// sends these frames, and its latest one says it no longer stands behind that
-/// key. Leaving the entry absent would mean the unbound invoice path, which is
-/// only for peers that never advertise a key.
+/// entry, and drop any proof. A verified key is not kept: only the peer's own
+/// authenticated session sends these frames, and its latest one says it no
+/// longer stands behind that key. Leaving the entry absent would mean the
+/// unbound invoice path, which is only for peers that never advertise a key.
 async fn record_unpayable(
     peer_id: &NodeId,
     peer_ln_pubkeys: &Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>>,
+    peer_ln_key_proofs: &Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>>,
 ) {
-    peer_ln_pubkeys
-        .lock()
-        .await
-        .insert(*peer_id, PeerLightningKey::Unsigned);
+    let mut keys = peer_ln_pubkeys.lock().await;
+    let mut proofs = peer_ln_key_proofs.lock().await;
+    keys.insert(*peer_id, PeerLightningKey::Unsigned);
+    proofs.remove(peer_id);
 }
 
 /// Allowed legacy free-gossip kinds.

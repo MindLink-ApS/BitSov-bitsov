@@ -237,6 +237,7 @@ async fn start_sender(
         data_dir: Some(dir.to_path_buf()),
         backup_dir: None,
         peer_ln_pubkeys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        peer_ln_key_proofs: Default::default(),
         lightning_backend: "shared_mock".into(),
         chain_backend: "mock".into(),
         introduction: Default::default(),

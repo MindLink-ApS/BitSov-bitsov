@@ -463,6 +463,9 @@ pub(crate) async fn run_peer_ln_pubkeys_cleanup(
             >,
         >,
     >,
+    peer_ln_key_proofs: Arc<
+        tokio::sync::Mutex<std::collections::HashMap<konsensus_core::types::NodeId, String>>,
+    >,
     transport: Arc<NoiseTransport>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -481,6 +484,8 @@ pub(crate) async fn run_peer_ln_pubkeys_cleanup(
                         debug!(removed, remaining = map.len(), "cleaned up stale peer_ln_pubkeys entries");
                     }
                 }
+                // A proof lives only beside its key: same lock order as writers.
+                peer_ln_key_proofs.lock().await.retain(|peer_id, _| map.contains_key(peer_id));
             }
             _ = shutdown_rx.changed() => {
                 debug!("peer_ln_pubkeys cleanup task shutting down");

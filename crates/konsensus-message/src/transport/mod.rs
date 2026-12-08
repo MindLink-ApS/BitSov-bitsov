@@ -369,6 +369,10 @@ pub enum ControlEvent {
         /// the session handler then records the key as unsigned and the
         /// payer refuses keysend to it.
         identity_sig: Vec<u8>,
+        /// The Lightning node key's signature naming `peer_id` as its holder's
+        /// identity (`konsensus_lightning::key_proof`). Empty from peers that
+        /// do not prove their key; the binding above is unaffected by it.
+        ln_key_sig: String,
         /// M1b: privileged tag stamped from `conn.privileged` by the reader.
         /// `false` => the session handler DROPS this frame so a stranger cannot
         /// drive the durable onboarding write or queue an auto-channel open
@@ -2809,6 +2813,7 @@ mod tests {
                     ln_pubkey: "02".repeat(33),
                     ln_addr: None,
                     identity_sig: vec![],
+                    ln_key_sig: String::new(),
                 },
                 false,
             ),

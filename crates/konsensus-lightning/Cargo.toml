@@ -31,6 +31,7 @@ aes-gcm.workspace = true
 base64.workspace = true
 sha2.workspace = true
 ldk-node.workspace = true
+lightning = { path = "../../vendor/lightning" }
 bip39.workspace = true
 bitcoin.workspace = true
 lightning-invoice.workspace = true

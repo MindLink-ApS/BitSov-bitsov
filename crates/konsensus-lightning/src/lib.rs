@@ -13,6 +13,7 @@ mod balance;
 pub mod circuit_breaker;
 pub mod cln;
 pub mod forwarding_fees;
+pub mod key_proof;
 pub mod move_home;
 mod onchain;
 pub mod recover;

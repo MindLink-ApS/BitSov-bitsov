@@ -730,10 +730,12 @@ pub(super) fn spawn_reader_task(
                     ln_pubkey,
                     ln_addr,
                     identity_sig,
+                    ln_key_sig,
                 } => {
                     debug!(
                         peer = %peer_id,
                         signed = !identity_sig.is_empty(),
+                        key_proof = !ln_key_sig.is_empty(),
                         "received Lightning info for keysend"
                     );
                     if let Err(e) = control_tx
@@ -742,6 +744,7 @@ pub(super) fn spawn_reader_task(
                             ln_pubkey,
                             ln_addr,
                             identity_sig,
+                            ln_key_sig,
                             privileged,
                         })
                         .await

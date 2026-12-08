@@ -527,6 +527,15 @@ impl LightningProvider for RecoveringLightning {
             None => None,
         }
     }
+    // Signs with the recovered backend's node key, the key `get_node_pubkey`
+    // reports. Starter stays off: `starter_network` is not forwarded.
+    async fn sign_message(&self, message: &[u8]) -> Result<String, LightningError> {
+        let backend = self.state.read().unwrap().backend.clone();
+        match backend {
+            Some(p) => p.sign_message(message).await,
+            None => Err(LightningError::PaymentNotDispatched("message signing unavailable while recovering".into())),
+        }
+    }
     async fn get_funding_address(&self) -> Option<String> {
         match self.backend() {
             Ok(p) => p.get_funding_address().await,

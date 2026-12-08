@@ -235,6 +235,17 @@ pub struct AppState {
     /// invoice-request round-trip.
     pub peer_ln_pubkeys: Arc<tokio::sync::Mutex<HashMap<NodeId, PeerLightningKey>>>,
 
+    /// Lightning keys whose holder proved it names the peer's identity
+    /// (`konsensus_lightning::key_proof`), by peer identity.
+    ///
+    /// Written only together with `peer_ln_pubkeys`, under its lock and
+    /// then this one (always in that order): an entry is the key of the
+    /// peer's latest announcement whose identity binding and key proof both
+    /// verified, and every other announcement removes it. Paying a contact
+    /// does not read it. Read through [`AppState::proven_ln_key`], which
+    /// returns a key only while it is also the peer's verified key.
+    pub peer_ln_key_proofs: Arc<tokio::sync::Mutex<HashMap<NodeId, String>>>,
+
     /// Lightning backend name (e.g. "lnbits", "mock", "void").
     ///
     /// Used by the health endpoint to communicate the active Lightning
@@ -329,6 +340,18 @@ pub struct InvoiceResponseData {
 }
 
 impl AppState {
+    /// The peer's Lightning key, only if it is the peer's verified key and
+    /// its holder proved it names this peer's identity. `None` for a peer
+    /// that sent no proof, a proof that did not verify, or no verified key.
+    pub async fn proven_ln_key(&self, peer: &NodeId) -> Option<String> {
+        let keys = self.peer_ln_pubkeys.lock().await;
+        let proofs = self.peer_ln_key_proofs.lock().await;
+        match (keys.get(peer).and_then(PeerLightningKey::verified), proofs.get(peer)) {
+            (Some(verified), Some(proven)) if verified == proven => Some(proven.clone()),
+            _ => None,
+        }
+    }
+
     /// Build the whitelist as a HashSet for the payment gate.
     ///
     /// Clones the registry's internally cached whitelist set (kept in sync on

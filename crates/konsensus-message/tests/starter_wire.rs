@@ -148,18 +148,21 @@ fn starter_and_lightning_info_strings_reject_one_byte_past_the_cap() {
         ln_pubkey: "k".repeat(MAX_LN_PUBKEY_BYTES),
         ln_addr: Some("a".repeat(MAX_LN_ADDR_BYTES - ":9735".len()) + ":9735"),
         identity_sig: vec![],
+        ln_key_sig: String::new(),
     };
     assert!(decodes(&info));
     let over_key = Frame::LightningInfo {
         ln_pubkey: "k".repeat(MAX_LN_PUBKEY_BYTES + 1),
         ln_addr: None,
         identity_sig: vec![],
+        ln_key_sig: String::new(),
     };
     assert!(!decodes(&over_key));
     let over_addr = Frame::LightningInfo {
         ln_pubkey: pubkey,
         ln_addr: Some("a".repeat(MAX_LN_ADDR_BYTES + 1)),
         identity_sig: vec![],
+        ln_key_sig: String::new(),
     };
     assert!(!decodes(&over_addr));
 }
@@ -181,6 +184,7 @@ fn starter_status_null_strings_and_lightning_info_without_addr_still_decode() {
         ln_pubkey: "02".repeat(33),
         ln_addr: None,
         identity_sig: vec![],
+        ln_key_sig: String::new(),
     };
     let decoded = Frame::from_bytes(&info.to_bytes().unwrap()).unwrap();
     assert!(matches!(
@@ -233,6 +237,7 @@ fn lightning_address_accepts_maximum_dns_hostname_and_five_digit_port() {
         ln_pubkey: "02".repeat(33),
         ln_addr: Some(addr),
         identity_sig: vec![],
+        ln_key_sig: String::new(),
     }));
 }
 

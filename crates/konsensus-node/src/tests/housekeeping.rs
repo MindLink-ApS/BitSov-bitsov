@@ -627,7 +627,7 @@ async fn peer_ln_pubkeys_cleanup_shuts_down_on_signal() {
     let map = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let handle = tokio::spawn(run_peer_ln_pubkeys_cleanup(map, transport, shutdown_rx));
+    let handle = tokio::spawn(run_peer_ln_pubkeys_cleanup(map, Default::default(), transport, shutdown_rx));
     shutdown_tx.send(true).unwrap();
 
     tokio::time::timeout(std::time::Duration::from_secs(2), handle)

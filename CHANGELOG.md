@@ -5,6 +5,17 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- `LightningInfo` carries an optional Lightning key proof (`ln_key_sig`):
+  the Lightning node key's own signature, in the Lightning signed-message
+  format, over `bitsov-lightning-key-proof/v1\0 || identity node id ||
+  Lightning key (lowercase hex)`. Where the existing identity signature says
+  the identity claims the key, the proof says the key's holder names that
+  identity, so no other identity can reuse it. A node with the embedded (LDK)
+  backend sends it; others send none. On receipt the key is recorded as
+  proven for that peer only when both signatures verify for the same key, and
+  any later announcement without a valid proof removes it. Nothing reads it
+  yet: what is paid, and how, is unchanged. Nodes that predate it ignore the
+  field. No migration: proofs are kept in memory only.
 - Fresh Full `init` and `restore` start on the owner's own chain tip: `[chain]
   backend = "bitcoind"` on loopback with the Core RPC port and cookie path of
   the chosen `--network` (signet `38332` and `signet/.cookie`, regtest
