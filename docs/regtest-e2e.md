@@ -343,7 +343,9 @@ pruning. When an invoice describes the same directed channel, its entire
 policy takes precedence, including fees, CLTV and HTLC bounds. Only contact
 shares actually carried by a dispatched payment are tracked; a failed send
 withdraws those generations until their contacts share again. Invoice hints
-and shares refreshed during an in-flight payment survive the failure.
+retain their existing lifecycle: a refused or failed hinted keysend forgets
+the invoice generation it used. Invoice hints and contact shares refreshed
+during an in-flight payment survive that payment's failure.
 
 `real_ldk_regtest_three_hop_line` funds and confirms A–B–C–D private channels,
 settles all contact pairs, then checks a no-proof/no-route control with
