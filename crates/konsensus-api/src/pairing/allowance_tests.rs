@@ -494,7 +494,7 @@ fn no_schedule_of_renewals_exceeds_the_cap_in_any_24_hours() {
 
 #[test]
 fn an_ended_window_counts_until_a_day_after_its_last_possible_spend() {
-    let w = AllowanceWindow { op_id: "w".into(), opened_at: 100, committed_msat: 5, ended_at: Some(1_000) };
+    let w = AllowanceWindow { op_id: "w".into(), opened_at: 100, committed_msat: 5, ended_at: Some(1_000), weekly: false };
     let edge = 1_000 + CALL_TAIL_SECS + ROLLING_SECS;
     assert!(w.counts(edge - 1));
     assert!(!w.counts(edge));
@@ -1716,8 +1716,8 @@ fn saturated_commitments_never_admit_an_extra_msat() {
     let t0 = 1_800_000_000;
     let mut book = StandingAllowance::new(AllowanceTerms::owner_defaults(t0), SET_BY_CLI, None, 1, "identity", t0);
     book.terms.daily_msat = u64::MAX;
-    book.windows.push(AllowanceWindow { op_id: "a".into(), opened_at: t0, committed_msat: u64::MAX - 10, ended_at: Some(t0) });
-    book.windows.push(AllowanceWindow { op_id: "b".into(), opened_at: t0, committed_msat: 20, ended_at: Some(t0) });
+    book.windows.push(AllowanceWindow { op_id: "a".into(), opened_at: t0, committed_msat: u64::MAX - 10, ended_at: Some(t0), weekly: false });
+    book.windows.push(AllowanceWindow { op_id: "b".into(), opened_at: t0, committed_msat: 20, ended_at: Some(t0), weekly: false });
     let none = BTreeMap::new();
     assert_eq!(book.room(&none, t0 + 1), 0);
     assert_eq!(book.remaining_msat(t0 + 1), 0);

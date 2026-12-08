@@ -118,7 +118,7 @@ impl PairingService {
                     && g.identity_fingerprint == inner.identity_fingerprint
                     && g.is_live(now)
                     && g.scopes.contains(&Scope::Spend)
-                    && self.permits_spend_grant(g)
+                    && self.permits_spend_grant(inner, g)
             })
             .ok_or(BudgetRefusal::NoGrant)
     }
@@ -143,7 +143,7 @@ impl PairingService {
                 && g.identity_fingerprint == inner.identity_fingerprint
                 && (g.is_live(now) || g.continues_call(now))
                 && g.scopes.contains(&Scope::Spend)
-                && self.permits_spend_grant(g)
+                && self.permits_spend_grant(inner, g)
                 && g.budget.as_ref().is_some_and(|b| {
                     b.call_reservations.values().any(|c| c.terms.peer == peer && c.terms.call_id == call_id)
                 })

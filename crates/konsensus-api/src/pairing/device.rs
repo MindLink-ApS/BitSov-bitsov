@@ -1383,6 +1383,9 @@ impl PairingService {
                 "key_changed",
             ));
         }
+        // On a box whose approval root is its owner devices, a recent owner
+        // key change pauses relation envelopes too.
+        self.owner_root_ready(&inner, now)?;
         // A device intent must not reset a console grant's breakers, including
         // unresolved failure slots. The owner must revoke that grant first.
         if inner.file.grants.iter().any(|g| {
@@ -1580,8 +1583,19 @@ impl PairingService {
         epoch: u64,
         key_id: &str,
     ) -> Result<DeviceKey, PairingError> {
-        let client = inner
-            .file
+        self.intent_key_in(&inner.file, &inner.identity_fingerprint, client_id, epoch, key_id)
+    }
+
+    /// [`Self::intent_key`] against `file` and the node `identity`.
+    pub(super) fn intent_key_in(
+        &self,
+        file: &super::PairingFile,
+        identity: &str,
+        client_id: &str,
+        epoch: u64,
+        key_id: &str,
+    ) -> Result<DeviceKey, PairingError> {
+        let client = file
             .clients
             .iter()
             .find(|c| c.client_id == client_id)
@@ -1589,8 +1603,7 @@ impl PairingService {
         if client.epoch != epoch {
             return Err(PairingError::PairingInvalid("stale token epoch".into()));
         }
-        let key = inner
-            .file
+        let key = file
             .device_keys
             .iter()
             .find(|k| k.key_id == key_id && k.client_id == client_id && k.epoch == epoch)
@@ -1606,12 +1619,7 @@ impl PairingService {
         }
         verify_owner_approval(
             &owner,
-            &owner_approval_message(
-                &inner.identity_fingerprint,
-                &key.client_pubkey,
-                key.epoch,
-                &key.public_key,
-            ),
+            &owner_approval_message(identity, &key.client_pubkey, key.epoch, &key.public_key),
             &key.owner_approval,
         )
         .map_err(|_| unsigned())?;
