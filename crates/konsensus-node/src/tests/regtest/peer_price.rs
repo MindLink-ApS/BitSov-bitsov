@@ -78,6 +78,22 @@ async fn real_ldk_peer_price_unknown_pays_the_peer_price() {
             .post("/api/v1/peers", json!({"node_id": h_hex, "addr": h_addr, "auto_connect": false}), true)
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        let a_id = *alice.state.identity.node_id();
+        let a_addr = alice.transport.listen_addr().unwrap().to_string();
+        let (status, body) = harry
+            .post("/api/v1/peers", json!({"node_id": a_id.to_hex(), "addr": a_addr, "auto_connect": false}), true)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // The first contact dialled before either listing, losing the one-time
+        // Lightning info exchange. Reconnect once both are listed.
+        let old = alice.transport.connected_since(&h_id).await.unwrap();
+        alice.transport.disconnect(&h_id).await.unwrap();
+        alice.transport.connect(&h_id, &h_addr).await.unwrap();
+        wait("a fresh connection at both ends", || async {
+            alice.transport.connected_since(&h_id).await.is_some_and(|since| since != old)
+                && harry.transport.is_connected(&a_id).await
+        })
+        .await;
     }
     wait("A holds H's verified Lightning key", || async {
         matches!(
