@@ -578,6 +578,10 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         Ok(self.decrypt_list(rows, |row| self.decrypt_outbox_operation(row), |row| row.operation_id.to_string()).items)
     }
 
+    async fn relay_paid_not_confirmed_total(&self) -> Result<u64, StorageError> {
+        self.inner.relay_paid_not_confirmed_total().await
+    }
+
     async fn count_held_operations(&self, recipient: Option<&str>) -> Result<u64, StorageError> {
         self.inner.count_held_operations(recipient).await
     }

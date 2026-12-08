@@ -391,6 +391,11 @@ pub trait Storage: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Cumulative relay payments whose delivery was unconfirmed at expiry.
+    async fn relay_paid_not_confirmed_total(&self) -> Result<u64, StorageError> {
+        Ok(0)
+    }
+
     /// Number of `held` operations, for one recipient or (None) for the node.
     /// Storage without outbox support refuses, so held compose fails closed.
     async fn count_held_operations(&self, _recipient: Option<&str>) -> Result<u64, StorageError> {
