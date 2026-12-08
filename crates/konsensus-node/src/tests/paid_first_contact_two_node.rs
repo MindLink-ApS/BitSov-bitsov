@@ -977,6 +977,10 @@ impl Pair {
 
     /// The payee drops the connection; the payer dials again (card shape).
     async fn flap(&self) {
+        // Wait for the payer's connection to change, not for a disconnected
+        // moment: a redial can end that moment between two polls.
+        let old = self.payer.transport.connected_since(&self.payee.id).await;
+        assert!(old.is_some(), "connected before the flap");
         self.payee
             .transport
             .disconnect(&self.payer.id)
@@ -984,11 +988,13 @@ impl Pair {
             .unwrap();
         wait_until(
             "the payer sees the drop",
-            Duration::from_secs(5),
-            || async { !self.payer.transport.is_connected(&self.payee.id).await },
+            Duration::from_secs(30),
+            || async { self.payer.transport.connected_since(&self.payee.id).await != old },
         )
         .await;
         self.dial(Shape::CardOnly).await;
+        let new = self.payer.transport.connected_since(&self.payee.id).await;
+        assert!(new.is_some() && new != old, "the payer is on a new connection");
     }
 
     fn stop(&self) {
