@@ -615,6 +615,14 @@ impl LdkProvider {
         self
     }
 
+    /// Generation of the route hops `contact` last shared with this node, or
+    /// `None` when none are held (never shared, withdrawn, or evicted after a
+    /// failed payment). Read-only, for regtests.
+    #[cfg(feature = "regtest-e2e")]
+    pub fn contact_route_generation(&self, contact: &konsensus_core::types::NodeId) -> Option<u64> {
+        self.contact_hops.generation_of(contact)
+    }
+
     async fn pay_invoice_routed(
         &self,
         bolt11: &str,

@@ -61,6 +61,12 @@ pub(crate) fn to_hint_hop(contact: &PublicKey, hop: &RouteHop) -> Option<RouteHi
 }
 
 impl ContactHops {
+    /// Generation of `identity`'s stored share, if any; a new share bumps it.
+    #[cfg(feature = "regtest-e2e")]
+    pub(crate) fn generation_of(&self, identity: &NodeId) -> Option<u64> {
+        self.lock().entries.get(identity).map(|e| e.generation)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner
             .lock()

@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+# Read-only views the node's real-LDK regtests assert on.
+regtest-e2e = []
 # Gate the LDK integration test behind a feature flag because it auto-downloads
 # bitcoind + electrs binaries (~100 MB) and takes minutes to run.
 ldk-integration-test = ["dep:electrsd"]

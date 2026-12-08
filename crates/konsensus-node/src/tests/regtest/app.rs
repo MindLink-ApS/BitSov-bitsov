@@ -229,6 +229,27 @@ impl App {
         wallet: Arc<LdkProvider>,
         options: Option<Options>,
     ) -> Self {
+        Self::start_inner(dir, chain, wallet, options, None).await
+    }
+
+    /// As [`App::start`], re-sharing unchanged route hops every `every`
+    /// instead of the production interval.
+    pub async fn start_with_route_hop_reshare(
+        dir: &std::path::Path,
+        chain: &infra::Chain,
+        wallet: Arc<LdkProvider>,
+        every: Duration,
+    ) -> Self {
+        Self::start_inner(dir, chain, wallet, None, Some(every)).await
+    }
+
+    async fn start_inner(
+        dir: &std::path::Path,
+        chain: &infra::Chain,
+        wallet: Arc<LdkProvider>,
+        options: Option<Options>,
+        reshare: Option<Duration>,
+    ) -> Self {
         let identity = &options
             .as_ref()
             .map(|o| o.identity.clone())
@@ -421,7 +442,7 @@ impl App {
         let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
         let (pending_tx, _pending_rx) = tokio::sync::mpsc::channel(64);
         let (auto_channel_tx, _auto_channel_rx) = tokio::sync::mpsc::channel(64);
-        let session = tokio::spawn(crate::session_handler::run(
+        let session = tokio::spawn(crate::session_handler::run_with_route_hop_reshare(
             crate::session_handler::SessionHandlerDeps {
                 call_hangup_invoice: false,
                 content_server: None,
@@ -458,6 +479,7 @@ impl App {
                 auto_channel_tx,
                 shutdown_rx: shutdown_rx.clone(),
             },
+            reshare,
         ));
         let messages = tokio::spawn(crate::msg_handler::run(
             crate::msg_handler::MsgHandlerDeps {
