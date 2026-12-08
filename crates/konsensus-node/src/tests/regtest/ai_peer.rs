@@ -1260,6 +1260,280 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
     c.stop().unwrap();
 }
 
+/// A separate process with the same uid must not bypass pairing by reading
+/// A's files. Removing the sandbox or duplicating a payment breaks this test.
+/// Other platforms omit this scenario entirely, rather than weakening it.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "macOS sandbox-exec + python3 + real Bitcoin Core/electrs; scripts/regress/ai_peer_e2e.sh"]
+async fn sandboxed_automated_client_pays_unlisted_stranger_through_router() {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    // macOS's python3 can be an xcrun shim that cannot start under deny-default.
+    // Resolve the real interpreter once, outside the sandbox.
+    let python = tokio::process::Command::new("python3")
+        .args(["-I", "-c", "import sys; print(sys.executable)"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .expect("resolve Python interpreter outside the sandbox");
+    assert!(
+        python.status.success(),
+        "Python interpreter resolution failed: {}",
+        python.status
+    );
+    let python = std::path::PathBuf::from(
+        std::str::from_utf8(&python.stdout)
+            .expect("Python interpreter path is UTF-8")
+            .trim(),
+    );
+    assert!(python.is_absolute() && python.is_file());
+
+    let mut steps = Steps::new();
+    let chain = infra::Chain::start().await;
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (a, _) = routed_lightning(dirs[0].path(), &chain).await;
+    let (h, addr_h) = routed_lightning(dirs[1].path(), &chain).await;
+    let (c, addr_c) = infra::router(dirs[2].path(), &chain).await;
+    for node in [a.node(), h.node(), &c] {
+        chain.fund(node).await;
+    }
+    a.open_channel(&c.node_id().to_string(), &addr_c, 1_000_000, false, None)
+        .await
+        .unwrap();
+    chain.confirm_channel(a.node(), &c, &[h.node()]).await;
+    c.open_channel(
+        h.node().node_id(),
+        addr_h.parse().unwrap(),
+        1_000_000,
+        None,
+        None,
+    )
+    .unwrap();
+    chain.confirm_channel(&c, h.node(), &[a.node()]).await;
+    for endpoint in [a.node(), h.node()] {
+        let channels = endpoint.list_channels();
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].counterparty_node_id, c.node_id());
+    }
+    router_tariff(&c);
+    wait("sandbox route tariff reaches A and H", || async {
+        hop_policy(a.node(), &c).is_some() && hop_policy(h.node(), &c).is_some()
+    })
+    .await;
+    let to_h = hop_policy(h.node(), &c).unwrap();
+    let fee = hop_fee(to_h, PRICE);
+    assert!(fee > 0);
+    assert_fee_fits(fee);
+
+    // Match the routed scenario's real liquidity before taking the books.
+    let liquidity = 50_000_000;
+    let invoice = h
+        .create_invoice(liquidity, "sandbox AI peer liquidity", 600)
+        .await
+        .unwrap();
+    a.pay_invoice_with_fee_limit(&invoice.bolt11, hop_fee(to_h, liquidity))
+        .await
+        .unwrap();
+    settle(&a, &invoice.payment_hash).await;
+    settle(&h, &invoice.payment_hash).await;
+    wait("sandbox route liquidity committed", || async {
+        capacity(h.node()) > 10_000_000 && a.money_ready().await && h.money_ready().await
+    })
+    .await;
+
+    let root = OwnerApprovalKey::from_seed(&[42; 64], &[9; 32]).unwrap();
+    let wallets: [Arc<dyn LightningProvider>; 2] = [a.clone(), h.clone()];
+    let mut apps = Vec::new();
+    for (index, wallet) in wallets.into_iter().enumerate() {
+        apps.push(
+            app::App::start_with_options(
+                dirs[index].path(),
+                &chain,
+                wallet,
+                Some(app::Options {
+                    identity: Arc::new(NodeIdentity::generate().unwrap().1),
+                    chain_url: chain.api_url.clone(),
+                    calls: Some(app::CallOptions {
+                        block_msat: 10_000,
+                        max_minutes: 3,
+                        offer_msat: 1_000,
+                        chat_msat: PRICE,
+                    }),
+                    readiness_gated: false,
+                    owner_approval_key: (index == 0).then(|| root.verifying_key()),
+                    chain: None,
+                }),
+            )
+            .await,
+        );
+    }
+    let mut hannah = apps.pop().unwrap();
+    let mut alice = apps.pop().unwrap();
+    let aid = *alice.state.identity.node_id();
+    let hid = *hannah.state.identity.node_id();
+    for app in [&mut alice, &mut hannah] {
+        assert_eq!(app.refresh_token().await, json!(["read", "receive"]));
+        assert!(app.service.grant_view_for(&app.client).is_none());
+        assert!(app.service.device_keys_for(&app.client).is_empty());
+    }
+    assert!(!alice.state.session_manager.has_session(&hid).await);
+    assert!(!hannah.state.session_manager.has_session(&aid).await);
+    three_node::connect(&alice, &hannah, "sandbox unlisted A -> H Noise connection").await;
+    app_grant::approve(&mut alice, &root, BUDGET).await;
+    approve_routed_first_contact(&alice, &hid).await;
+    let books = RoutedBooks::snapshot(&a, &h, &c).await;
+    let empty = BTreeMap::new();
+    books
+        .reconcile([&a, &h], &c, [&alice, &hannah], [&empty, &empty])
+        .await;
+
+    // Canonical paths prevent /var vs /private/var aliases in the profile.
+    // The parent inspects entries and metadata only, never pairing-file bytes.
+    let data_dir = dirs[0].path().canonicalize().unwrap();
+    let pairing_file = alice
+        .service
+        .dir()
+        .join("clients.json")
+        .canonicalize()
+        .unwrap();
+    assert!(pairing_file.starts_with(&data_dir));
+    assert!(std::fs::read_dir(&data_dir)
+        .unwrap()
+        .any(|entry| entry.unwrap().path() == data_dir.join("pairing")));
+    assert!(std::fs::read_dir(pairing_file.parent().unwrap())
+        .unwrap()
+        .any(|entry| entry.unwrap().path() == pairing_file));
+    let metadata = std::fs::metadata(&pairing_file).unwrap();
+    assert!(metadata.is_file() && metadata.len() > 0);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = konsensus_api::build_router_for_addr(alice.state.clone(), addr);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stopped.await;
+        })
+        .await
+        .unwrap();
+    });
+    let first = routed_request(
+        60,
+        &hid,
+        "task step 60: hello from the sandbox",
+        ROUTED_FIRST_CONTACT_MSAT,
+    );
+    let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/regress")
+        .canonicalize()
+        .unwrap();
+    // Only public paths and the port appear in argv. No inherited credentials,
+    // agent stderr, raw HTTP response or stdin payload is ever logged.
+    let mut child = tokio::process::Command::new("/usr/bin/sandbox-exec")
+        .arg("-D")
+        .arg(format!("DATA_DIR={}", data_dir.display()))
+        .arg("-D")
+        .arg(format!("API_ENDPOINT=localhost:{}", addr.port()))
+        .arg("-f")
+        .arg(scripts.join("ai_peer_agent.sb"))
+        .arg(&python)
+        .arg("-I")
+        .arg(scripts.join("ai_peer_agent.py"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .current_dir(&scripts)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start macOS sandboxed agent");
+    let input = serde_json::to_vec(&json!({
+        "data_dir": data_dir, "pairing_file": pairing_file, "port": addr.port(),
+        "token": alice.token, "request": first,
+    }))
+    .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    // An early agent exit can break stdin; collect its status before reporting it.
+    let input_result = async {
+        stdin.write_all(&input).await?;
+        stdin.shutdown().await
+    }
+    .await;
+    drop(stdin);
+    let output = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
+        .await
+        .expect("sandboxed agent deadline")
+        .expect("wait for sandboxed agent");
+    if !output.status.success() {
+        // Keep keys from complete reports even if a later report is truncated.
+        // Never include values, parse errors, stderr or raw stdout.
+        let report_keys: Vec<Vec<String>> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter::<Value>()
+            .filter_map(Result::ok)
+            .filter_map(|report| {
+                report
+                    .as_object()
+                    .map(|object| object.keys().cloned().collect())
+            })
+            .collect();
+        panic!(
+            "sandboxed agent failed: {}; JSON keys: {:?}",
+            output.status, report_keys
+        );
+    }
+    input_result.expect("write sandboxed agent input");
+    let mut reports = serde_json::Deserializer::from_slice(&output.stdout).into_iter::<Value>();
+    let probes = reports.next().unwrap().expect("agent probe JSON");
+    assert_eq!(probes["uid"], metadata.uid(), "same OS user owns A's files");
+    assert_eq!(probes["list_errno"], libc::EPERM);
+    assert_eq!(probes["open_errno"], libc::EPERM);
+    let composed = reports.next().unwrap().expect("agent compose JSON");
+    assert!(reports.next().is_none(), "only probes and compose receipts");
+    let receipt = &composed["first"];
+    assert_eq!(receipt["status"], 200);
+    assert_eq!(receipt["operation_id"], first["operation_id"]);
+    assert_eq!(receipt["amount_msat"], FIRST_CONTACT);
+    assert_eq!(receipt["fee_paid_msat"], 2 * fee);
+    assert_eq!(
+        &composed["retry"], receipt,
+        "same task/step replays exactly"
+    );
+    received(
+        &mut hannah,
+        &aid,
+        receipt,
+        first["plaintext"].as_str().unwrap(),
+    )
+    .await;
+    let sent = routed_outgoing(&a, &h, &books.ledgers[0], 2, fee).await;
+    assert_eq!(
+        sent.get(receipt["payment_hash"].as_str().unwrap()),
+        Some(&(PRICE, fee))
+    );
+    books
+        .reconcile([&a, &h], &c, [&alice, &hannah], [&sent, &empty])
+        .await;
+    operation_exists(&alice, &first).await;
+    steps.pass("same OS user, macOS sandbox: EPERM reads; accepted first contact paid once with exact books");
+
+    let _ = stop.send(());
+    server.await.unwrap();
+    alice.stop().await;
+    hannah.stop().await;
+    a.shutdown().await.unwrap();
+    h.shutdown().await.unwrap();
+    c.stop().unwrap();
+}
+
 /// Preserve all receiver fields except run-specific cryptographic material,
 /// identities, clock times and the membrane sequence offset. Payment
 /// roles come from H's message records, so cross-record hash links survive.
