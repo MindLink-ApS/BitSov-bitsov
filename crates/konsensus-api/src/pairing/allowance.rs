@@ -803,19 +803,21 @@ impl super::PairingFile {
         kept
     }
 
-    /// The pairings in `read` whose window grants this store changed in its
-    /// accounting, before any expiry settling: a window grant whose budget
-    /// is not the one read (a payment reserved, resolved or released), or
-    /// one not read at all. Settling must not put these back as read: that
-    /// would undo the change, and a resolved payment would be pending again.
-    /// Such a budget is written as it now is (see
+    /// The pairings in `read` this store changed in any way, before expiry
+    /// settling: a record that is not the one read in any field (call
+    /// offers, payment identities, ledger windows, clock, breakers, terms),
+    /// or a window grant with a device receipt that is not one read in any
+    /// field (spent, pending, operation links, call holds, payment
+    /// identities, end), or one not read at all. Only expiry settling, which
+    /// runs on the copy being written, is undone by writing a budget back as
+    /// read; nothing a request changed may be. Such a budget is written as
+    /// it now is and fails closed at the next sealed start (see
     /// `keep_device_budgets_as_read`).
     pub(super) fn device_budgets_changed(&self, read: &DeviceBudgets) -> std::collections::BTreeSet<String> {
         read.iter()
-            .filter(|(client, (_, grants))| {
-                self.grants.iter().filter(|g| is_device_window(g, client)).any(|g| {
-                    !grants.iter().any(|r| r.op_id == g.op_id && r.budget == g.budget)
-                })
+            .filter(|(client, (record, grants))| {
+                self.allowances.get(*client) != Some(record)
+                    || self.grants.iter().filter(|g| is_device_window(g, client)).any(|g| !grants.contains(g))
             })
             .map(|(client, _)| client.clone())
             .collect()
