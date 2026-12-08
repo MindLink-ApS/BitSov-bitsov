@@ -12,7 +12,7 @@ const CALL: &str = "112233445566778899aabbccddeeff00";
 
 /// Enroll a separate approver, then approve the app's exact grant request.
 /// The paying pairing never receives an owner device key or console elevation.
-async fn approve(app: &mut app::App, root: &OwnerApprovalKey, requested_max: u64) {
+pub(super) async fn approve(app: &mut app::App, root: &OwnerApprovalKey, requested_max: u64) {
     let service = &app.service;
     let owner_key = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
     let owner = service
@@ -354,7 +354,7 @@ async fn receipt(pair: &paid_call::Pair, body: &Value, amount: u64, from_a: bool
     }
 }
 
-async fn stop(pair: paid_call::Pair) {
+pub(super) async fn stop(pair: paid_call::Pair) {
     // Keep the chain and directories alive through handler and wallet shutdown.
     pair.caller.stop().await;
     pair.callee.stop().await;
