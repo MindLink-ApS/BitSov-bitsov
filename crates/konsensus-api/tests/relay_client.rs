@@ -207,6 +207,80 @@ fn id() -> String {
 }
 
 #[tokio::test]
+async fn relay_uses_announced_storage_price_with_offline_recipient() {
+    let fx = fixture().await;
+    let pricing =
+        konsensus_pricing::StaticPricingEngine::new(konsensus_pricing::StaticPricingConfig {
+            relay_storage_msat: 4000,
+            ..Default::default()
+        });
+    // Replace the fixture's hand-seeded relay prices with a real announcement.
+    let table =
+        konsensus_pricing::peer_prices::build_full_price_table(&pricing, fx.state.chain.as_ref())
+            .await
+            .unwrap();
+    fx.state
+        .peer_prices
+        .update(
+            fx.pointer.relay,
+            table.prices,
+            table.block_height,
+            table.valid_blocks,
+            0.25,
+        )
+        .await;
+    assert!(!fx.transport.is_connected(&fx.pointer.recipient).await);
+    assert_eq!(
+        fx.state
+            .peer_prices
+            .get_discounted_peer_price(&fx.pointer.recipient, kind::KIND_CHAT)
+            .await,
+        Some(2000)
+    );
+    let (http, body) = compose(&fx, &id(), false, 30_000).await;
+    assert!(http.is_success(), "{body}");
+    assert_eq!(body["state"], "deposited");
+    let payments = fx.wallet.list_payments(100).await.unwrap();
+    assert_eq!(payments.len(), 3);
+    assert_eq!(payments.iter().filter(|p| p.amount_msat == 2000).count(), 1);
+    assert_eq!(payments.iter().filter(|p| p.amount_msat == 3000).count(), 2);
+    assert_eq!(fx.transport.deposits.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn relay_missing_or_expired_prices_refuse_before_any_payment() {
+    for peer_is_relay in [false, true] {
+        for expired in [false, true] {
+            let fx = fixture().await;
+            let peer = if peer_is_relay {
+                fx.pointer.relay
+            } else {
+                fx.pointer.recipient
+            };
+            let entry = fx.state.peer_prices.get_peer_entry(&peer).await.unwrap();
+            fx.state.peer_prices.remove(&peer).await;
+            if expired {
+                fx.state
+                    .peer_prices
+                    .update(peer, entry.prices, 849_855, 144, 0.0)
+                    .await;
+            }
+            let (http, body) = compose(&fx, &id(), false, 20_000).await;
+            assert_eq!(
+                http,
+                StatusCode::BAD_REQUEST,
+                "relay={peer_is_relay}, expired={expired}: {body}"
+            );
+            assert_eq!(body["error"], "relay_requires_cached_price");
+            assert_eq!(body["state"], "released");
+            assert!(body["payment_hash"].is_null());
+            assert!(fx.wallet.list_payments(100).await.unwrap().is_empty());
+            assert_eq!(fx.transport.sends.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn relay_refuses_each_invalid_status_before_recipient_payment() {
     for case in [
         "signature",
