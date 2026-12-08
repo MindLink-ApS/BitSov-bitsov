@@ -2,13 +2,28 @@
 (version 1)
 (deny default)
 
-;; Python, its standard library and the dynamic loader may read their files.
-;; Exclude the canonical data directory, including metadata and descendants.
+;; dyld's libignition opens / as an openat root on recent macOS. This literal
+;; grants no access to descendants (unlike a subpath rule).
+(allow file-read-data (literal "/"))
+
+;; Only the resolved interpreter, standard library, script and runtime libraries.
+;; Do not grant the interpreter's prefix, HOME, other nodes or temporary files.
 (allow file-read* file-map-executable
-    (require-not (subpath (param "DATA_DIR"))))
+    (literal (param "PYTHON"))
+    (literal (param "PYTHON_LIBRARY"))
+    (literal (param "AGENT_SCRIPT"))
+    (require-all
+        (subpath (param "PYTHON_STDLIB"))
+        (require-not (subpath (string-append (param "PYTHON_STDLIB") "/site-packages"))))
+    (subpath "/usr/lib")
+    (subpath "/System/Library/Frameworks")
+    (subpath "/System/Library/PrivateFrameworks")
+    (subpath "/System/Library/dyld"))
 (deny file-read* file-write* file-map-executable (subpath (param "DATA_DIR")))
-(allow process-exec)
-(allow sysctl-read)
+(allow process-exec (literal (param "PYTHON")))
+;; libSystem/CoreFoundation's OS-version check during Python startup.
+(allow sysctl-read
+    (sysctl-name "kern.osproductversion"))
 (deny signal process-info* mach-priv-task-port)
 
 ;; No DNS, Unix sockets, UDP, listening, or other TCP destinations.

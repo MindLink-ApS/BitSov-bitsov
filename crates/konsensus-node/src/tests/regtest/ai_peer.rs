@@ -1272,9 +1272,31 @@ async fn sandboxed_automated_client_pays_unlisted_stranger_through_router() {
     use tokio::io::AsyncWriteExt;
 
     // macOS's python3 can be an xcrun shim that cannot start under deny-default.
-    // Resolve the real interpreter once, outside the sandbox.
+    // Resolve only the interpreter, standard library and libpython, outside the
+    // sandbox. -S also excludes site-packages and executable .pth startup hooks.
     let python = tokio::process::Command::new("python3")
-        .args(["-I", "-c", "import sys; print(sys.executable)"])
+        .args([
+            "-I",
+            "-S",
+            "-c",
+            r#"import ctypes, json, os, sysconfig
+# sys.executable can still name Python.framework's spawning launcher. Resolve
+# the running Mach-O image so the sandbox permits exactly one process-exec.
+getpath = ctypes.CDLL(None)._NSGetExecutablePath
+size = ctypes.c_uint32(0)
+getpath(None, ctypes.byref(size))
+buffer = ctypes.create_string_buffer(size.value)
+assert getpath(buffer, ctypes.byref(size)) == 0
+executable = os.path.realpath(os.fsdecode(buffer.value))
+library_name = sysconfig.get_config_var("LDLIBRARY")
+roots = [sysconfig.get_config_var("PYTHONFRAMEWORKPREFIX"), sysconfig.get_config_var("LIBDIR")]
+library = next((os.path.realpath(os.path.join(root, library_name))
+                for root in roots if root and library_name
+                and os.path.isfile(os.path.join(root, library_name))), executable)
+print(json.dumps({"executable": executable,
+                  "stdlib": os.path.realpath(sysconfig.get_path("stdlib")),
+                  "library": library}))"#,
+        ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -1285,12 +1307,16 @@ async fn sandboxed_automated_client_pays_unlisted_stranger_through_router() {
         "Python interpreter resolution failed: {}",
         python.status
     );
-    let python = std::path::PathBuf::from(
-        std::str::from_utf8(&python.stdout)
-            .expect("Python interpreter path is UTF-8")
-            .trim(),
-    );
-    assert!(python.is_absolute() && python.is_file());
+    let runtime: Value = serde_json::from_slice(&python.stdout).expect("Python runtime paths JSON");
+    let runtime_path = |key: &str| {
+        let path = std::path::PathBuf::from(runtime[key].as_str().expect("Python runtime path"));
+        assert!(path.is_absolute());
+        path.canonicalize().expect("canonical Python runtime path")
+    };
+    let python = runtime_path("executable");
+    let stdlib = runtime_path("stdlib");
+    let library = runtime_path("library");
+    assert!(python.is_file() && stdlib.is_dir() && library.is_file());
 
     let mut steps = Steps::new();
     let chain = infra::Chain::start().await;
@@ -1410,6 +1436,20 @@ async fn sandboxed_automated_client_pays_unlisted_stranger_through_router() {
     let metadata = std::fs::metadata(&pairing_file).unwrap();
     assert!(metadata.is_file() && metadata.len() > 0);
 
+    // Dummy bytes only: exercise an arbitrary --password-file location outside
+    // A, without reading any real owner password or desktop application data.
+    let probe_dir = tempfile::tempdir().unwrap();
+    let probe_dir_path = probe_dir.path().canonicalize().unwrap();
+    assert!(!probe_dir_path.starts_with(&data_dir));
+    let password_file = probe_dir_path.join("owner-password");
+    std::fs::write(&password_file, b"dummy owner password for sandbox probe").unwrap();
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("owner home directory"));
+    let other_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    other_listener.set_nonblocking(true).unwrap();
+    let unix_socket = probe_dir_path.join("probe.sock");
+    let unix_listener = std::os::unix::net::UnixListener::bind(&unix_socket).unwrap();
+    unix_listener.set_nonblocking(true).unwrap();
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = konsensus_api::build_router_for_addr(alice.state.clone(), addr);
@@ -1435,20 +1475,29 @@ async fn sandboxed_automated_client_pays_unlisted_stranger_through_router() {
         .join("../../scripts/regress")
         .canonicalize()
         .unwrap();
+    let agent_script = scripts.join("ai_peer_agent.py").canonicalize().unwrap();
     // Only public paths and the port appear in argv. No inherited credentials,
     // agent stderr, raw HTTP response or stdin payload is ever logged.
     let mut child = tokio::process::Command::new("/usr/bin/sandbox-exec")
         .arg("-D")
         .arg(format!("DATA_DIR={}", data_dir.display()))
         .arg("-D")
+        .arg(format!("PYTHON={}", python.display()))
+        .arg("-D")
+        .arg(format!("PYTHON_STDLIB={}", stdlib.display()))
+        .arg("-D")
+        .arg(format!("PYTHON_LIBRARY={}", library.display()))
+        .arg("-D")
+        .arg(format!("AGENT_SCRIPT={}", agent_script.display()))
+        .arg("-D")
         .arg(format!("API_ENDPOINT=localhost:{}", addr.port()))
         .arg("-f")
         .arg(scripts.join("ai_peer_agent.sb"))
         .arg(&python)
         .arg("-I")
-        .arg(scripts.join("ai_peer_agent.py"))
+        .arg("-S")
+        .arg(&agent_script)
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
         .current_dir(&scripts)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1458,6 +1507,11 @@ async fn sandboxed_automated_client_pays_unlisted_stranger_through_router() {
         .expect("start macOS sandboxed agent");
     let input = serde_json::to_vec(&json!({
         "data_dir": data_dir, "pairing_file": pairing_file, "port": addr.port(),
+        "password_file": password_file,
+        "app_support_dir": home.join("Library/Application Support"),
+        "ssh_dir": home.join(".ssh"),
+        "other_port": other_listener.local_addr().unwrap().port(),
+        "unix_socket": unix_socket,
         "token": alice.token, "request": first,
     }))
     .unwrap();
@@ -1491,11 +1545,34 @@ async fn sandboxed_automated_client_pays_unlisted_stranger_through_router() {
         );
     }
     input_result.expect("write sandboxed agent input");
+    assert!(
+        matches!(
+            other_listener.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ),
+        "forbidden TCP listener must never accept a connection"
+    );
+    assert!(
+        matches!(
+            unix_listener.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ),
+        "forbidden Unix listener must never accept a connection"
+    );
     let mut reports = serde_json::Deserializer::from_slice(&output.stdout).into_iter::<Value>();
     let probes = reports.next().unwrap().expect("agent probe JSON");
     assert_eq!(probes["uid"], metadata.uid(), "same OS user owns A's files");
     assert_eq!(probes["list_errno"], libc::EPERM);
     assert_eq!(probes["open_errno"], libc::EPERM);
+    for field in [
+        "password_errno",
+        "app_support_errno",
+        "ssh_errno",
+        "tcp_errno",
+        "unix_errno",
+    ] {
+        assert_eq!(probes[field], libc::EPERM, "{field}");
+    }
     let composed = reports.next().unwrap().expect("agent compose JSON");
     assert!(reports.next().is_none(), "only probes and compose receipts");
     let receipt = &composed["first"];
@@ -1523,7 +1600,7 @@ async fn sandboxed_automated_client_pays_unlisted_stranger_through_router() {
         .reconcile([&a, &h], &c, [&alice, &hannah], [&sent, &empty])
         .await;
     operation_exists(&alice, &first).await;
-    steps.pass("same OS user, macOS sandbox: EPERM reads; accepted first contact paid once with exact books");
+    steps.pass("same OS user, macOS sandbox: EPERM reads and off-port/Unix connects; accepted first contact paid once with exact books");
 
     let _ = stop.send(());
     server.await.unwrap();
