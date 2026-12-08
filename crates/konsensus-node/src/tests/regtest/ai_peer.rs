@@ -813,6 +813,16 @@ async fn approve_routed_first_contact(app: &app::App, recipient: &NodeId) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real Bitcoin Core + electrs; scripts/regress/ai_peer_e2e.sh"]
 async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout() {
+    routed_post_dispatch_abort(ParkedPaymentMethod::InvoicePay).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real Bitcoin Core + electrs; scripts/regress/ai_peer_e2e.sh"]
+async fn automated_client_retries_routed_keysend_after_post_dispatch_abort() {
+    routed_post_dispatch_abort(ParkedPaymentMethod::Keysend).await;
+}
+
+async fn routed_post_dispatch_abort(expected_method: ParkedPaymentMethod) {
     let mut steps = Steps::new();
     let chain = infra::Chain::start().await;
     let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
@@ -1174,6 +1184,15 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
     assert_eq!(alice.used(), 3 * (PRICE + fee_h));
     assert_eq!(hannah.used(), 2 * (PRICE + fee_a));
 
+    if expected_method == ParkedPaymentMethod::Keysend {
+        // As if H's identity-bound Lightning info had arrived. A already
+        // learned H's private last-hop route hints from the invoices above.
+        alice.state.peer_ln_pubkeys.lock().await.insert(
+            hid,
+            konsensus_api::state::PeerLightningKey::Verified(h.node().node_id().to_string()),
+        );
+    }
+
     // A already has admission, so this operation must dispatch exactly one
     // message payment. Park only after real LDK accepts keysend/pay, before
     // compose receives its response, then drop the actual handler.
@@ -1196,6 +1215,10 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
         .await
         .expect("LDK dispatches before the handler is aborted")
         .unwrap();
+    assert_eq!(
+        method, expected_method,
+        "exercise the intended dispatch path"
+    );
     assert!(!payment.payment_hash.is_empty());
     assert_eq!(payment.amount_msat, PRICE);
     assert_eq!(payment.direction, PaymentDirection::Outgoing);
@@ -1224,7 +1247,7 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
     let calls_before_retry = sender_wallet.payment_calls.load(Ordering::SeqCst);
     let failed_before = [failed_payments(&a).await, failed_payments(&h).await];
     let used_before_retry = alice.used();
-    let pending_debits = || {
+    let allowance_budget = || {
         alice
             .service
             .reload_from_disk()
@@ -1235,9 +1258,8 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
             .unwrap()
             .budget
             .unwrap()
-            .pending
     };
-    let pending_before_retry = pending_debits();
+    let budget_before_retry = allowance_budget();
     let (status, retry) = tokio::time::timeout(
         Duration::from_secs(60),
         alice.post("/api/v1/messages/compose", after_dispatch.clone(), false),
@@ -1246,7 +1268,11 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
     .expect("retry resolves the original operation without another dispatch");
     assert_eq!(retry["operation_id"], after_dispatch["operation_id"]);
     if method == ParkedPaymentMethod::InvoicePay {
-        assert_eq!(status, StatusCode::OK, "invoice retry must recover: {retry}");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "invoice retry must recover: {retry}"
+        );
     }
     if status == StatusCode::OK {
         assert_eq!(retry["payment_hash"], payment.payment_hash);
@@ -1264,19 +1290,29 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
         assert_eq!(status, StatusCode::CONFLICT, "{retry}");
         assert_eq!(retry["code"], "payment_unresolved", "{retry}");
         assert_eq!(retry["state"], "payment_unknown", "{retry}");
-        assert!(
-            !pending_before_retry.is_empty(),
-            "unresolved debit stays reserved"
+        assert_eq!(budget_before_retry.pending.len(), 1, "one unresolved debit");
+        let (reservation_id, recipients) = budget_before_retry.pending.first_key_value().unwrap();
+        let link = &budget_before_retry.operation_links[reservation_id];
+        assert_eq!(link.operation_id, after_dispatch["operation_id"]);
+        assert!(!link.readmission, "reservation is for the message payment");
+        assert_eq!(
+            recipients,
+            &BTreeMap::from([(hid.to_hex(), PRICE + ROUTED_FEE_FLOOR_MSAT)]),
+            "this operation's principal plus routing fee allowance stays reserved"
         );
         assert_eq!(
             alice.used(),
             used_before_retry,
             "retry must not change allowance usage"
         );
+        let budget_after_retry = allowance_budget();
         assert_eq!(
-            pending_debits(),
-            pending_before_retry,
+            budget_after_retry.pending, budget_before_retry.pending,
             "retry must preserve the pending debit"
+        );
+        assert_eq!(
+            budget_after_retry.operation_links, budget_before_retry.operation_links,
+            "retry must preserve the pending debit's operation identity"
         );
         println!("AI PEER ROUTED post-dispatch abort: {method:?} payment_unresolved");
     }
