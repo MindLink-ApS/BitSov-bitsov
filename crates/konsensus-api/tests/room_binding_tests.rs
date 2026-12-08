@@ -52,7 +52,7 @@ impl Fixture {
         for mnemonic in MNEMONICS {
             members.push(setup_e2ee_session_with_mnemonic(&sessions, mnemonic).await);
         }
-        let transport = Arc::new(ConnectedStubTransport::new(members.clone(), Arc::clone(&state.invoice_requests)));
+        let transport = Arc::new(ConnectedStubTransport::answering(members.clone(), &state));
         Arc::get_mut(&mut state).unwrap().transport = transport.clone();
         for (i, member) in members.iter().enumerate() {
             state.peer_ln_pubkeys.lock().await.insert(
@@ -459,7 +459,7 @@ async fn a_one_member_room_chat_without_a_session_pays_nothing() {
     let (_, identity) = konsensus_core::identity::NodeIdentity::generate().unwrap();
     let peer = *identity.node_id();
     let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let transport = Arc::new(ConnectedStubTransport::new(vec![peer], Arc::clone(&state.invoice_requests)).with_invoice_responder({
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![peer], &state).with_invoice_responder({
         let asked = asked.clone();
         move |request_id, _hint| {
             asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

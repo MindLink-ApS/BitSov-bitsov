@@ -83,10 +83,7 @@ async fn recovery(stored: bool) {
     } else {
         SessionManager::new(state.identity.clone())
     });
-    let transport = Arc::new(ConnectedStubTransport::new(
-        vec![a_id],
-        state.invoice_requests.clone(),
-    ));
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![a_id], &state));
     let db = Arc::new(SqliteStorage::in_memory().await.unwrap());
     let now = chrono::Utc::now().timestamp_millis() as u64;
     let call = rules::receive(

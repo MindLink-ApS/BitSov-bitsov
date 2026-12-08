@@ -143,10 +143,7 @@ async fn paired_create_replay_conflict_and_changed_hub_are_durable() {
         trust_no_reserve: true,
     };
     let hub = konsensus_core::NodeId::from_bytes([8; 32]);
-    let transport = Arc::new(ConnectedStubTransport::new(
-        vec![hub],
-        Arc::clone(&state.invoice_requests),
-    ));
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![hub], &state));
     // NoiseTransport::peer_info exposes Capability via its Debug representation.
     transport.advertise(hub, &["Custom(\"starter_hub_v1\")"]);
     state.transport = transport.clone();
@@ -765,10 +762,7 @@ async fn concurrent_fresh_requests_only_journal_the_winner() {
         trust_no_reserve: true,
     };
     let hub = konsensus_core::NodeId::from_bytes([8; 32]);
-    let transport = Arc::new(ConnectedStubTransport::new(
-        vec![hub],
-        Arc::clone(&state.invoice_requests),
-    ));
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![hub], &state));
     // NoiseTransport::peer_info exposes Capability via its Debug representation.
     transport.advertise(hub, &["Custom(\"starter_hub_v1\")"]);
     state.transport = transport.clone();

@@ -12,10 +12,7 @@ async fn fixture() -> (Arc<AppState>, NodeId, Arc<CountingLightning>) {
     let lightning = Arc::new(CountingLightning::default());
     let mut state = test_state_with_lightning(lightning.clone());
     let peer = setup_e2ee_session(&state.session_manager).await;
-    Arc::get_mut(&mut state).unwrap().transport = Arc::new(ConnectedStubTransport::new(
-        vec![peer],
-        state.invoice_requests.clone(),
-    ));
+    Arc::get_mut(&mut state).unwrap().transport = Arc::new(ConnectedStubTransport::answering(vec![peer], &state));
     state.peer_ln_pubkeys.lock().await.insert(
         peer,
         konsensus_api::state::PeerLightningKey::Verified("02aaaa".repeat(5)),
@@ -122,7 +119,7 @@ async fn file_cap_is_checked_before_payment_and_exact_cap_is_paid_once() {
 async fn capped_first_contact_cannot_pay_an_unquoted_admission() {
     let (mut state,_,lightning)=fixture().await;
     let stranger=NodeId::from_hex(&"cc".repeat(32)).unwrap();
-    Arc::get_mut(&mut state).unwrap().transport=Arc::new(ConnectedStubTransport::new(vec![stranger],state.invoice_requests.clone()));
+    Arc::get_mut(&mut state).unwrap().transport=Arc::new(ConnectedStubTransport::answering(vec![stranger], &state));
     let (status,error)=post(&state,"/api/v1/messages/compose",json!({"recipient":stranger.to_hex(),"kind":0,"plaintext":"hello","max_total_msat":1000000})).await;
     assert_eq!(status,StatusCode::INTERNAL_SERVER_ERROR,"{error}");
     assert_eq!((lightning.money(),lightning.invoices()),(0,0));
@@ -147,7 +144,7 @@ async fn mixed_room(mode: &str, expected: &str, total: u64) {
     let mut state=test_state_with_lightning(lightning.clone());
     let first=setup_e2ee_session(&state.session_manager).await;
     let second=setup_e2ee_session_with_mnemonic(&state.session_manager,"legal winner thank year wave sausage worth useful legal winner thank yellow").await;
-    Arc::get_mut(&mut state).unwrap().transport=Arc::new(ConnectedStubTransport::new(vec![first,second],state.invoice_requests.clone()));
+    Arc::get_mut(&mut state).unwrap().transport=Arc::new(ConnectedStubTransport::answering(vec![first,second], &state));
     state.peer_ln_pubkeys.lock().await.extend([(first,konsensus_api::state::PeerLightningKey::Verified("settled".into())),(second,konsensus_api::state::PeerLightningKey::Verified(mode.into()))]);
     let (_,room)=post(&state,"/api/v1/rooms",json!({"name":"mixed"})).await;
     let id=room["id"].as_str().unwrap();
@@ -290,10 +287,7 @@ async fn one_sat_message_wallet_debit_stays_within_all_in_cap() {
     let before = wallet.get_balance_msat().await.unwrap();
     let mut state = test_state_with_lightning(wallet.clone());
     let peer = setup_e2ee_session(&state.session_manager).await;
-    Arc::get_mut(&mut state).unwrap().transport = Arc::new(ConnectedStubTransport::new(
-        vec![peer],
-        state.invoice_requests.clone(),
-    ));
+    Arc::get_mut(&mut state).unwrap().transport = Arc::new(ConnectedStubTransport::answering(vec![peer], &state));
     state.peer_ln_pubkeys.lock().await.insert(
         peer,
         konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "aa".repeat(32))),

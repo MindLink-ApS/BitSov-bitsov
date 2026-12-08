@@ -935,6 +935,21 @@ async fn pair_with_payer_store(
     .await;
     // The payee issues no admission quote in its first second (F1 quarantine).
     tokio::time::sleep(Duration::from_millis(1_100)).await;
+    // Both run the same tariff. Each holds the other's table as learned on a
+    // privileged connection, so a reconnect re-admits at a known price rather
+    // than being refused as peer_price_unknown.
+    let pricing = konsensus_pricing::StaticPricingEngine::new(konsensus_pricing::StaticPricingConfig {
+        chat_msat: CHAT_MSAT,
+        ..Default::default()
+    });
+    let height = konsensus_core::traits::chain::ChainProvider::get_block_height(
+        &konsensus_chain::mock::MockChainProvider::new(),
+    )
+    .await
+    .unwrap();
+    for (node, contact) in [(&payer, payee_node), (&payee, payer_node)] {
+        crate::session_handler::seed_contact_prices(&node.peer_prices, contact, &pricing, height).await;
+    }
     let pair = Pair {
         payer,
         payee,

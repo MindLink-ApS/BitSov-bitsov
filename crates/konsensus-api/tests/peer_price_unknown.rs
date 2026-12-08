@@ -144,3 +144,112 @@ async fn a_fresh_price_table_is_paid_without_asking() {
     assert_eq!(price_queries(&stub), 0, "a fresh table needs no query");
     assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), PEER_PRICE_MSAT);
 }
+
+/// A recipient whose tariff for everything is [`PEER_PRICE_MSAT`].
+struct RecipientTariff;
+
+#[async_trait]
+impl konsensus_core::traits::pricing::PricingEngine for RecipientTariff {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get_price_msat(&self, _kind: u16) -> Result<u64, konsensus_core::traits::pricing::PricingError> {
+        Ok(PEER_PRICE_MSAT)
+    }
+    async fn get_category_price_msat(
+        &self,
+        _category: konsensus_core::kind::KindCategory,
+    ) -> Result<u64, konsensus_core::traits::pricing::PricingError> {
+        Ok(PEER_PRICE_MSAT)
+    }
+}
+
+#[tokio::test]
+async fn a_contact_answering_above_our_own_price_is_paid_its_price() {
+    let wallet = Arc::new(Wallet::default());
+    let base = common::test_state_with_lightning(wallet.clone());
+    let peer = common::setup_e2ee_session(&base.session_manager).await;
+    // The connected contact answers the query itself, with its own tariff
+    // (2,001 msat, above this node's 1,000 msat payable minimum).
+    let stub = Arc::new(
+        common::ConnectedStubTransport::new(vec![peer], base.invoice_requests.clone()).with_price_answers(
+            common::PriceAnswers {
+                cache: base.peer_prices.clone(),
+                pricing: Arc::new(RecipientTariff),
+                chain: base.chain.clone(),
+            },
+        ),
+    );
+    let state = Arc::new(AppState { transport: stub.clone(), ..(*base).clone() });
+    state.peer_ln_pubkeys.lock().await.insert(peer, konsensus_api::state::PeerLightningKey::Verified("02aaaa".repeat(5)));
+    let (status, body) = compose(&state, &peer).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(price_queries(&stub), 1, "asked once");
+    assert_eq!(wallet.inner.money(), 1, "one payment");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), PEER_PRICE_MSAT, "the contact's price, not this node's");
+    assert_eq!(body["amount_msat"], PEER_PRICE_MSAT, "{body}");
+}
+
+/// This node's tariff (10 msat), whose lookup lets the stranger's session
+/// open: the handshake completes while the send is being priced.
+struct SessionOpensWhilePricing {
+    sessions: Arc<konsensus_crypto::SessionManager>,
+    opened: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl konsensus_core::traits::pricing::PricingEngine for SessionOpensWhilePricing {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get_price_msat(&self, _kind: u16) -> Result<u64, konsensus_core::traits::pricing::PricingError> {
+        if !self.opened.swap(true, Ordering::SeqCst) {
+            common::setup_e2ee_session(&self.sessions).await;
+        }
+        Ok(10)
+    }
+    async fn get_category_price_msat(
+        &self,
+        _category: konsensus_core::kind::KindCategory,
+    ) -> Result<u64, konsensus_core::traits::pricing::PricingError> {
+        Ok(10)
+    }
+}
+
+#[tokio::test]
+async fn a_session_opening_while_a_first_contact_is_priced_pays_nothing() {
+    let wallet = Arc::new(Wallet::default());
+    let base = common::test_state_with_lightning(wallet.clone());
+    // The stranger's id, without a session here yet.
+    let peer = common::setup_e2ee_session(&konsensus_crypto::SessionManager::new(Arc::new(common::test_identity()))).await;
+    assert!(!base.session_manager.has_session(&peer).await);
+    let stub = Arc::new(common::ConnectedStubTransport::new(vec![peer], base.invoice_requests.clone()));
+    let pricing = Arc::new(SessionOpensWhilePricing { sessions: base.session_manager.clone(), opened: Default::default() });
+    let state = Arc::new(AppState { transport: stub.clone(), pricing, ..(*base).clone() });
+    state.peer_ln_pubkeys.lock().await.insert(peer, konsensus_api::state::PeerLightningKey::Verified("02aaaa".repeat(5)));
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/messages/compose")
+        .header("authorization", common::auth_header(&state))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "recipient": peer.to_hex(), "kind": 1, "plaintext": "priced as a stranger",
+                "wait_ack_ms": 0, "max_total_msat": 100_000,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = common::test_router(state.clone()).oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert!(state.session_manager.has_session(&peer).await, "the session opened during pricing");
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["reason"], "peer_price_unknown", "{body}");
+    assert!(body["error"].as_str().unwrap().contains("connected while"), "the placeholder guard refused it: {body}");
+    assert_eq!(price_queries(&stub), 0, "priced as a first contact, not asked");
+    assert_eq!(wallet.inner.money(), 0, "the placeholder was not paid");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 0);
+    assert!(stub.sent_envelopes.lock().unwrap().is_empty());
+}

@@ -124,16 +124,28 @@ pub struct PeerPriceCache {
     /// own `received_at` moves with any table or kind update, so it cannot
     /// tell whether *this* kind was answered.
     kind_answers: RwLock<HashMap<(NodeId, u16), Instant>>,
+    /// Unique per cache for the life of the process (see [`Self::id`]).
+    id: u64,
 }
 
 impl PeerPriceCache {
     /// Create a new empty cache.
     pub fn new() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Self {
             entries: RwLock::new(HashMap::new()),
             current_height: AtomicU64::new(0),
             kind_answers: RwLock::new(HashMap::new()),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         }
+    }
+
+    /// This cache's id, never reused within the process (unlike its address).
+    /// Per-node bookkeeping kept outside the node (e.g. which price queries a
+    /// node has in flight) is keyed by it, so two nodes in one process (tests)
+    /// never share it.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     fn keep_cached_price(&self, old: &PeerPriceEntry, height: u64, valid_blocks: u32) -> bool {

@@ -50,7 +50,7 @@ async fn live_call_with(on: bool, caps: &[&str], refuser: impl Fn(&str) -> Optio
     -> (Fx, String, Arc<ConnectedStubTransport>) {
     let (mut fx, token) = prepared().await;
     let peer = fx.peer;
-    let transport = Arc::new(ConnectedStubTransport::new(vec![peer], fx.state.invoice_requests.clone())
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![peer], &fx.state)
         .with_invoice_responder(move |_, amount| Some(invoice_for(peer, amount)))
         .with_invoice_refuser(refuser));
     transport.advertise(peer, caps);

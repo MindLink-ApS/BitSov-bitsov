@@ -43,7 +43,7 @@ async fn admission_case(
         None
     };
     Arc::get_mut(&mut state).unwrap().transport = Arc::new(
-        common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
+        common::ConnectedStubTransport::answering(vec![peer], &state)
             .with_invoice_responder(move |request_id, _hint| {
                 let inv = futures::executor::block_on(b.create_invoice(
                     2000,
@@ -163,7 +163,7 @@ async fn durable_unknown_attempt_is_reconciled_without_requesting_or_paying_agai
     let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = requests.clone();
     Arc::get_mut(&mut state).unwrap().transport = Arc::new(
-        common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
+        common::ConnectedStubTransport::answering(vec![peer], &state)
             .with_invoice_responder(move |_, _| {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 None
@@ -287,7 +287,7 @@ async fn lost_admission_response_never_pays_twice_but_explicit_non_dispatch_can_
         let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = requests.clone();
         Arc::get_mut(&mut state).unwrap().transport = Arc::new(
-            common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
+            common::ConnectedStubTransport::answering(vec![peer], &state)
                 .with_invoice_responder(move |rid, _| {
                     counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let inv = futures::executor::block_on(b.create_invoice(
@@ -366,7 +366,7 @@ async fn admission_invoice_time_case(future_timestamp: bool) {
     let (_, identity) = konsensus_core::identity::NodeIdentity::generate().unwrap();
     let peer = *identity.node_id();
     Arc::get_mut(&mut state).unwrap().transport = Arc::new(
-        common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
+        common::ConnectedStubTransport::answering(vec![peer], &state)
             .with_invoice_responder(move |request_id, _| {
                 let issued: u64 = request_id.split(':').nth(3).unwrap().parse().unwrap();
                 let timestamp = if future_timestamp {
@@ -424,7 +424,7 @@ async fn unsupported_quote_surfaces_code_without_payment() {
     use konsensus_api::state::InvoiceResponseError;
     let mut state = common::test_state();
     let peer = NodeId::from_bytes([87; 32]);
-    Arc::get_mut(&mut state).unwrap().transport = Arc::new(common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone()));
+    Arc::get_mut(&mut state).unwrap().transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state));
     let requests = state.invoice_requests.clone();
     let refused = tokio::spawn(async move {
         loop {
@@ -469,7 +469,7 @@ async fn not_ready_quote_and_compose_surface_reason_without_payment() {
             let mut state = common::test_state_with_lightning(wallet);
             let peer = NodeId::from_bytes([87; 32]);
             Arc::get_mut(&mut state).unwrap().transport = Arc::new(
-                common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone()),
+                common::ConnectedStubTransport::answering(vec![peer], &state),
             );
             let requests = state.invoice_requests.clone();
             let refused = tokio::spawn(async move {
@@ -530,10 +530,7 @@ async fn legacy_recipient_without_refusal_still_times_out_without_payment() {
     );
     let mut state = common::test_state_with_lightning(wallet);
     let peer = NodeId::from_bytes([88; 32]);
-    Arc::get_mut(&mut state).unwrap().transport = Arc::new(common::ConnectedStubTransport::new(
-        vec![peer],
-        state.invoice_requests.clone(),
-    ));
+    Arc::get_mut(&mut state).unwrap().transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state));
     let token = auth::create_token(
         &state.identity.node_id().to_hex(),
         &state.jwt_secret,

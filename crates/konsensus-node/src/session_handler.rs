@@ -3468,6 +3468,29 @@ async fn prepare_call_hangup_invoice(
 #[path = "tests/session_handler.rs"]
 mod tests;
 
+/// Two-node fixtures start "after a first admission": the sender then holds
+/// the contact's price table from that exchange. Compose never quotes its
+/// own price for a peer, so a reconnect scenario seeds the table it would
+/// have learned.
+#[cfg(test)]
+pub(crate) async fn seed_contact_prices(
+    cache: &konsensus_pricing::PeerPriceCache,
+    peer: NodeId,
+    contact_pricing: &dyn konsensus_core::traits::pricing::PricingEngine,
+    height: u64,
+) {
+    use konsensus_core::kind::KindCategory::*;
+    let mut prices = std::collections::HashMap::new();
+    for category in [
+        Communication, StructuredData, FilesMedia, Collaboration, RealTimeSignaling,
+        WebContent, Storage, Control, AppExtension,
+    ] {
+        let price = contact_pricing.get_category_price_msat(category).await.unwrap();
+        prices.insert(konsensus_pricing::peer_prices::category_to_string(category), price);
+    }
+    cache.update(peer, prices, height, 0, 0.0).await;
+}
+
 #[cfg(test)]
 #[path = "tests/reconnect_two_node.rs"]
 mod reconnect_two_node;

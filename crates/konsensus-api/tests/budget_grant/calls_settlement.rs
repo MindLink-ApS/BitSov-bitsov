@@ -26,7 +26,7 @@ async fn bound_invoice_accounting(overpayment: bool) {
         side: rules::Side::Callee, ..entry
     }).await.unwrap();
     let invoice_store = callee.clone();
-    let transport = Arc::new(ConnectedStubTransport::new(vec![peer], fx.state.invoice_requests.clone())
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![peer], &fx.state)
         .with_invoice_responder(move |_, amount| {
             let bolt11 = create_test_bolt11(amount);
             let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
@@ -367,7 +367,7 @@ async fn late_settlement(resume: bool) {
     assert_eq!(send(&fx, &token, 400, 7000, 0).await.0, StatusCode::OK);
     answer(&fx).await;
     let peer = fx.peer;
-    let transport = ConnectedStubTransport::new(vec![peer], fx.state.invoice_requests.clone())
+    let transport = ConnectedStubTransport::answering(vec![peer], &fx.state)
         .with_invoice_responder(move |_, amount| {
             let bolt11 = create_test_bolt11(amount);
             let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();

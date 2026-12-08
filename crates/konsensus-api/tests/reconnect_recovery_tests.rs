@@ -190,6 +190,8 @@ async fn sender_with_recovered_journal(age_secs: Option<i64>, connection_paid: b
         admission_requests: AtomicUsize::new(0),
         stale_proofs: AtomicUsize::new(0),
     });
+    // The contact's price is known from before the restart.
+    common::contact_price_table(&state, peer).await;
     let mutable = Arc::get_mut(&mut state).unwrap();
     mutable.data_dir = Some(directory.path().to_path_buf());
     mutable.transport = transport.clone();
@@ -487,7 +489,7 @@ async fn fourteen_minute_admission_resend_renews_same_paid_envelope() {
     // The journaled proof is re-sent on the connection it was never sent on:
     // this stub reports no connection generation, so it is not classified as
     // consumed by an earlier connection.
-    let transport = Arc::new(common::ConnectedStubTransport { since: None, ..common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone()) });
+    let transport = Arc::new(common::ConnectedStubTransport { since: None, ..common::ConnectedStubTransport::answering(vec![peer], &state) });
     state.transport = transport.clone();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let mut old = UkmEnvelopeBuilder::new(konsensus_core::kind::KIND_CHAT,
@@ -652,6 +654,10 @@ async fn capped_room_reconnect_refuses_readmission_and_pays_nothing() {
         message_requests: AtomicUsize::new(0),
         admission_requests: AtomicUsize::new(0),
     });
+    // Both members' prices are known from before the reconnect.
+    for peer in [first, second] {
+        common::contact_price_table(&state, peer).await;
+    }
     Arc::get_mut(&mut state).unwrap().transport = transport.clone();
     let token = auth::create_token(
         &state.identity.node_id().to_hex(),

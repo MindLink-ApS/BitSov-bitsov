@@ -512,7 +512,7 @@ async fn after_expiry_a_hangup_quote_that_rises_above_the_closing_reserve_is_nev
 async fn live_call_with_bound_hangups() -> (Fx, Arc<ConnectedStubTransport>) {
     let (mut fx, _) = live_call(true).await;
     let peer = fx.peer;
-    let transport = Arc::new(ConnectedStubTransport::new(vec![peer], fx.state.invoice_requests.clone())
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![peer], &fx.state)
         .with_invoice_responder(move |_, amount| Some(super::invoice_for(peer, amount))));
     transport.advertise(peer, &["Custom(\"call_hangup_invoice_v1\")"]);
     fx.state = Arc::new(AppState { transport: transport.clone(), call_hangup_invoice: true, ..(*fx.state).clone() });

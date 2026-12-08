@@ -354,10 +354,7 @@ async fn call_fixture() -> (
         peer,
         konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "ab".repeat(32))),
     );
-    let transport = Arc::new(common::ConnectedStubTransport::new(
-        vec![peer],
-        state.invoice_requests.clone(),
-    ));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state));
     Arc::get_mut(&mut state).unwrap().transport = transport;
     let prices = state.peer_prices.clone();
     let answering = tokio::spawn(async move {

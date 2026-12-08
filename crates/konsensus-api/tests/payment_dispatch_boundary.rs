@@ -117,7 +117,7 @@ async fn a_hangup_while_a_call_payment_is_being_prepared_is_never_paid_afterward
     let peer = *identity.node_id();
     *wallet.peer.lock().unwrap() = Some(peer);
     let transport = Arc::new(
-        common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
+        common::ConnectedStubTransport::answering(vec![peer], &state)
             .with_invoice_responder(move |_, amount| {
                 let invoice =
                     futures::executor::block_on(payee.create_invoice(amount, "call block", 60)).unwrap();
@@ -289,7 +289,7 @@ async fn a_binding_that_cannot_be_read_at_dispatch_refuses_the_invoice_as_not_di
     let (_, identity) = konsensus_core::NodeIdentity::generate().unwrap();
     let recipient = *identity.node_id();
     Arc::get_mut(&mut state).unwrap().transport = Arc::new(
-        common::ConnectedStubTransport::new(vec![recipient], state.invoice_requests.clone())
+        common::ConnectedStubTransport::answering(vec![recipient], &state)
             .with_invoice_responder(move |_, amount| {
                 assert_eq!(amount, 1000);
                 Some(InvoiceResponseData {

@@ -5,6 +5,16 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- A paid message to a contact is no longer priced at this node's own tariff
+  when no fresh price from the contact is held. Compose now asks the contact
+  for its price and pays that; with no answer it refuses with HTTP 409
+  `peer_price_unknown` and nothing paid (an offline contact still gets 400).
+  Before, a tariff below the contact's could be paid by keysend and then be
+  refused by the contact's gate, with the payment settled. Behaviour change:
+  after a reconnect, chat to an unlisted price-open contact is refused this way
+  instead of paying re-admission, until that contact lists the sender. A room
+  member that cannot give its price is refused on its own row. See
+  `docs/PAID_SEND_CAPS.md`.
 - On a box that reads its password from a file or descriptor with `[pairing]
   unattended_device_approvals = true`, the enrolled owner devices are now the
   approval root, not the password: every owner device added or removed after

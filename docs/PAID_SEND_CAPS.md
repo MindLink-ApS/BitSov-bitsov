@@ -25,6 +25,21 @@ returns HTTP 409 with `{"code":"price_cap_exceeded","error":"…"}` and no
 invoice or payment dispatch. Existing errors retain their numeric HTTP code.
 Omitting total/recipient caps leaves principal uncapped; the routing policy still applies.
 
+A paid send to a contact is priced by that contact, never by this node's own
+tariff: a payment below the contact's price is refused by its gate, and a
+keysend settles before that gate runs. Without a fresh price table from the
+contact, compose asks it (`PriceQuery`) and pays its answer. With no answer it
+refuses with HTTP 409 `reason: peer_price_unknown`, `state: released`, and
+nothing paid; an offline contact keeps the 400 "Recipient is offline" refusal.
+A node answers a price query only from a contact it has listed or that paid
+admission on the current connection, so after a reconnect, chat to an unlisted
+price-open contact is refused this way until that contact lists the sender. A
+first contact is priced by the target's admission quote; if a session opens
+while it is being priced, so no admission runs, the send is refused the same
+way before anything is paid. In a room, a member that cannot give its price
+(no session, offline, or no answer) is refused on its own row with nothing
+paid; the other members are unaffected.
+
 First-contact compose checks the aggregate admission/message principal and
 both fee ceilings against the confirmed cap. The app confirms `quote.total_msat`
 and displays `quote.max_routing_fee_msat` separately (already included in total).

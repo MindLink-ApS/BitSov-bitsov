@@ -157,8 +157,18 @@ async fn peer_price(state: &AppState, peer: &NodeId, kind: u16, height: u64, fir
         return Ok(price);
     }
     let own = state.pricing.get_price_msat(kind).await.map_err(crate::error::pricing_error)?;
-    if first_contact || super::caps::payable(own) == 0 {
+    // Height zero is `quoted_price`'s free check before any tip is read: a
+    // price to pay is always quoted again at an observed tip, so nothing is
+    // asked (or paid) at height zero.
+    if first_contact || super::caps::payable(own) == 0 || height == 0 {
         return Ok(own);
+    }
+    // An offline contact cannot be asked, nor paid (`create_metered_payment_proof`
+    // refuses the same way): say so rather than that its price is unknown.
+    if !state.transport.is_connected(peer).await {
+        return Err(ApiError::BadRequest(
+            "Recipient is offline. The message was not sent; try again when they are online.".into(),
+        ));
     }
     let unknown = || {
         ApiError::Conflict(
@@ -168,28 +178,49 @@ async fn peer_price(state: &AppState, peer: &NodeId, kind: u16, height: u64, fir
         )
         .with_reason(REASON_PEER_PRICE_UNKNOWN)
     };
-    crate::calls::ask_peer_price(state, peer, kind, &unknown).await
+    crate::calls::ask_peer_price(state, peer, kind, Some(height), &unknown).await
 }
 
 /// A paid send whose recipient's price is not known here: nothing was paid.
 pub const REASON_PEER_PRICE_UNKNOWN: &str = "peer_price_unknown";
 
+/// A send priced as a first contact (this node's own tariff, a placeholder for
+/// the target's admission quote) found a session before it paid, so the
+/// admission that would have repriced it did not run. Paying the placeholder
+/// could pay less than the target's price, refused after a keysend settles:
+/// refuse before paying instead.
+fn placeholder_met_session(price_msat: u64) -> Result<(), ApiError> {
+    if super::caps::payable(price_msat) == 0 {
+        return Ok(());
+    }
+    Err(ApiError::Conflict(
+        "their node connected while this message was being priced, so its price is not \
+         known yet and nothing was paid; send it again"
+            .into(),
+    )
+    .with_reason(REASON_PEER_PRICE_UNKNOWN))
+}
+
 /// An established zero-price conversation needs no tip or money-ready wallet.
 /// Any price to pay is quoted again against this send's observed tip.
-async fn quoted_price(state: &AppState, peer: &NodeId, kind: u16, tip: &mut Option<ObservedTip>) -> Result<u64, ApiError> {
+///
+/// `first_contact` is the caller's one reading of "no session": the price is
+/// then only a placeholder for the target's admission quote, and the caller
+/// must never pay it unless that admission ran (see [`placeholder_met_session`]).
+/// A send that never pays first contact (a room, a hangup) passes `false`.
+async fn quoted_price(state: &AppState, peer: &NodeId, kind: u16, tip: &mut Option<ObservedTip>, first_contact: bool) -> Result<u64, ApiError> {
     let ready = state.lightning.money_ready().await;
-    if !ready && !state.session_manager.has_session(peer).await {
+    if !ready && first_contact {
         return Err(ApiError::NotReady);
     }
     // A wallet that is not ready still needs an established local free price;
     // do not wait on dynamic pricing or assume that a conversation is free.
     // Height zero is only a check for a free send, never a price to pay.
-    let first_contact = !state.session_manager.has_session(peer).await;
     let quote = peer_price(state, peer, kind, tip.as_ref().map_or(0, ObservedTip::height), first_contact);
     let mut price = if ready { quote.await? } else {
         tokio::time::timeout(Duration::from_millis(100), quote).await.map_err(|_| ApiError::NotReady)??
     };
-    if super::caps::payable(price) > 0 || !state.session_manager.has_session(peer).await {
+    if super::caps::payable(price) > 0 || first_contact {
         crate::error::require_money_ready(state).await?;
         if tip.is_none() {
             *tip = Some(crate::error::observe_tip(state).await?);
@@ -3549,6 +3580,8 @@ struct RoomFanoutCtx<'a> {
     plaintext: &'a str,
     references: &'a [MessageId],
     kind: u16,
+    /// Members priced with a placeholder: never paid.
+    unpriced: &'a std::collections::HashSet<NodeId>,
 }
 
 /// Result of fanning a room message out to a single member.
@@ -3595,6 +3628,13 @@ async fn compose_room_member(
     price_msat: u64,
 ) -> RoomMemberOutcome {
 
+    // Its price was never given (no session, offline or no answer when the
+    // room was priced). Paying the placeholder could pay less than its price,
+    // refused after a keysend settles, even if its session opened since.
+    if ctx.unpriced.contains(&member) && super::caps::payable(price_msat) > 0 {
+        return RoomMemberOutcome::stopped(member, "refused", 0,
+            "their node has not given its current price (no session, offline, or no answer); nothing paid".into());
+    }
     let _reconnect = state.transport.retain_peer(&member).await;
 
     // Encrypt via Double Ratchet for this specific member.
@@ -3864,9 +3904,33 @@ pub(super) async fn compose_message_with_policy(
         // Observe only when a member needs a positive price or a new session.
         let mut tip = None;
 
+        // A member that cannot give its price (no session, offline, or no
+        // answer) keeps this node's own tariff as a placeholder for the room's
+        // budget checks, as before, and is refused before any payment
+        // (`compose_room_member`): one such member never stops the room.
         let mut prices = Vec::new();
+        let mut unpriced = std::collections::HashSet::new();
         for member in members.iter().filter(|m| *m != state.identity.node_id()) {
-            prices.push((*member, quoted_price(&state, member, req.kind, &mut tip).await?));
+            let reachable = state.session_manager.has_session(member).await
+                && state.transport.is_connected(member).await;
+            let quoted = if reachable {
+                match quoted_price(&state, member, req.kind, &mut tip, false).await {
+                    Ok(price) => Some(price),
+                    Err(ApiError::Reasoned { reason: REASON_PEER_PRICE_UNKNOWN, .. }) => None,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+            let price = match quoted {
+                Some(price) => price,
+                None => {
+                    unpriced.insert(*member);
+                    let own = state.pricing.get_price_msat(req.kind).await.map_err(crate::error::pricing_error)?;
+                    super::caps::payable(own)
+                }
+            };
+            prices.push((*member, price));
         }
         if prices.is_empty() && !skipped.is_empty() {
             return Ok(Json(ComposeResponse {
@@ -3920,6 +3984,7 @@ pub(super) async fn compose_message_with_policy(
             plaintext: req.plaintext.as_str(),
             references: &references,
             kind: req.kind,
+            unpriced: &unpriced,
         };
         let mut outcomes: Vec<(usize, RoomMemberOutcome)> = futures::stream::iter(
             prices.into_iter().enumerate(),
@@ -4077,7 +4142,10 @@ pub(super) async fn compose_peer(
             vec![konsensus_core::payloads::call::free_reply_reference(&signal.call_id)]
         } else { references };
 
-        let mut tip = if state.lightning.money_ready().await && !state.session_manager.has_session(&peer_id).await {
+        // Read once (review P1): pricing, the admission branch and the guard
+        // before paying must agree on whether this is a first contact.
+        let first_contact = !state.session_manager.has_session(&peer_id).await;
+        let mut tip = if state.lightning.money_ready().await && first_contact {
             Some(crate::error::observe_tip(&state).await?)
         } else { None };
         let mut price_msat = if free_reply {
@@ -4085,14 +4153,13 @@ pub(super) async fn compose_peer(
         } else if req.kind == konsensus_core::kind::KIND_PAGE_REQUEST {
             crate::handlers::browse::page_price(&state, peer_id, &req.plaintext, req.max_routing_fee_msat, &mut tip).await?
         } else {
-            quoted_price(&state, &peer_id, req.kind, &mut tip).await?
+            quoted_price(&state, &peer_id, req.kind, &mut tip, first_contact).await?
         };
         let mut cap = req.max_total_msat;
         if let Some(per) = &req.max_recipient_msat {
             let recipient_cap = *per.get(&peer_id.to_hex()).ok_or_else(|| ApiError::PriceCapExceeded("recipient cap missing".into()))?;
             cap = Some(cap.map_or(recipient_cap, |total| total.min(recipient_cap)));
         }
-        let first_contact = !state.session_manager.has_session(&peer_id).await;
         // A room never pays a first contact, even if the session went away
         // since the check above.
         if first_contact && room.is_some() {
@@ -4217,7 +4284,7 @@ pub(super) async fn compose_peer(
                     // Quote closure as an ordinary hangup: the callee's
                     // payable signal price plus its approved routing ceiling.
                     let (closing_price, closing_fee) = if auth.is_metered() {
-                        let price = quoted_price(&state, &peer_id, konsensus_core::kind::KIND_CALL_HANGUP, &mut tip).await?;
+                        let price = quoted_price(&state, &peer_id, konsensus_core::kind::KIND_CALL_HANGUP, &mut tip, false).await?;
                         let fee_cap = if caller_fee_cap == Some(0)
                             || super::caps::direct_channel(&state, &peer_id, &[price]).await { Some(0) }
                             else { caller_fee_cap };
@@ -4357,7 +4424,14 @@ pub(super) async fn compose_peer(
             .encrypt(&peer_id, req.plaintext.as_bytes())
             .await
         {
-            Ok(msg) => msg,
+            Ok(msg) => {
+                // Priced as a first contact, but a session opened before the
+                // admission that reprices it: never pay the placeholder.
+                if first_contact {
+                    placeholder_met_session(price_msat)?;
+                }
+                msg
+            }
             Err(e) => {
                 // Only bootstrap admission for the no-session, connected-stranger
                 // case. If a session already exists (some other encrypt failure)

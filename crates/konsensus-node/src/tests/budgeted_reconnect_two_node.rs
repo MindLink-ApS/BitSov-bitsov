@@ -672,6 +672,14 @@ async fn two_nodes_with_outcome(
         dir_b.path(), &bob, &transport_b, &sessions_b, wallet_b, recipient_msat,
         Arc::clone(&refuse_message), Arc::clone(&refuse_admission_quote),
     ).await;
+    let height = sender.state.chain.get_block_height().await.unwrap();
+    crate::session_handler::seed_contact_prices(
+        &sender.state.peer_prices,
+        bob_id,
+        pricing_at(recipient_msat).as_ref(),
+        height,
+    )
+    .await;
 
     TwoNodes {
         transport_a,

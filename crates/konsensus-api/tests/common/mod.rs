@@ -1931,6 +1931,16 @@ pub struct ConnectedStubTransport {
     /// Invoice requests whose purpose starts with one of these are sent, but
     /// their pending answer channel is dropped without an answer.
     pub drop_answer_for: std::sync::Mutex<Vec<String>>,
+    /// Answers a message-kind `PriceQuery` as a connected contact does: see
+    /// [`ConnectedStubTransport::answering`]. `None` is a silent peer.
+    pub price_answers: std::sync::Mutex<Option<Arc<PriceAnswers>>>,
+}
+
+/// Where a stub peer's price answers go, and what it charges.
+pub struct PriceAnswers {
+    pub cache: Arc<konsensus_pricing::PeerPriceCache>,
+    pub pricing: Arc<dyn PricingEngine>,
+    pub chain: Arc<dyn ChainProvider>,
 }
 
 type InvoiceRefuser = dyn Fn(&str) -> Option<Option<String>> + Send + Sync;
@@ -1959,7 +1969,38 @@ impl ConnectedStubTransport {
             invoice_refuser: None,
             fail_send_for: std::sync::Mutex::new(Vec::new()),
             drop_answer_for: std::sync::Mutex::new(Vec::new()),
+            price_answers: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Connected to `peers`, which answer a `PriceQuery` for a message kind
+    /// with `state`'s own tariff, as of `state`'s chain tip, into `state`'s
+    /// price cache: a contact charging what this node charges. Call-tariff
+    /// queries stay unanswered (each call test scripts its own answer), and a
+    /// stub built with [`ConnectedStubTransport::new`] answers nothing.
+    pub fn answering(peers: Vec<NodeId>, state: &AppState) -> Self {
+        Self::new(peers, Arc::clone(&state.invoice_requests)).with_price_answers(PriceAnswers {
+            cache: Arc::clone(&state.peer_prices),
+            pricing: Arc::clone(&state.pricing),
+            chain: Arc::clone(&state.chain),
+        })
+    }
+
+    /// See [`ConnectedStubTransport::price_answers`].
+    pub fn with_price_answers(self, answers: PriceAnswers) -> Self {
+        *self.price_answers.lock().unwrap() = Some(Arc::new(answers));
+        self
+    }
+
+    /// From now on the connected peers answer price queries for `state`, as
+    /// [`ConnectedStubTransport::answering`] does (for a stub built before
+    /// its state).
+    pub fn answer_for(&self, state: &AppState) {
+        *self.price_answers.lock().unwrap() = Some(Arc::new(PriceAnswers {
+            cache: Arc::clone(&state.peer_prices),
+            pricing: Arc::clone(&state.pricing),
+            chain: Arc::clone(&state.chain),
+        }));
     }
 
     /// See [`ConnectedStubTransport::invoice_refuser`].
@@ -2046,6 +2087,20 @@ impl MessageTransport for ConnectedStubTransport {
         frame_bytes: &[u8],
     ) -> Result<(), TransportError> {
         self.raw_frames.lock().unwrap().push(frame_bytes.to_vec());
+        let answers = self.price_answers.lock().unwrap().clone();
+        if let (Some(answers), Ok(konsensus_message::wire::Frame::PriceQuery { kind })) =
+            (answers, konsensus_message::wire::Frame::from_bytes(frame_bytes))
+        {
+            let call = matches!(kind, konsensus_core::kind::KIND_CALL_INVITE | konsensus_core::kind::KIND_CALL_BLOCK);
+            if !call && self.connected.lock().unwrap().contains(peer) {
+                if let (Ok(price), Ok(height)) =
+                    (answers.pricing.get_price_msat(kind).await, answers.chain.get_block_height().await)
+                {
+                    answers.cache.update_kind_price(*peer, kind, price, height).await;
+                }
+            }
+            return Ok(());
+        }
         // Parse the frame to detect invoice requests and auto-respond.
         if let Ok(konsensus_message::wire::Frame::RequestInvoice {
             ref request_id,
@@ -2541,4 +2596,19 @@ impl konsensus_crypto::SessionStore for FlakySessionStore {
     async fn list_sessions(&self) -> Result<Vec<NodeId>, Box<dyn std::error::Error + Send + Sync>> {
         Ok(self.data.lock().unwrap().keys().copied().collect())
     }
+}
+
+/// `peer`'s price table as a connected contact sends it on connect: this
+/// node's own tariff for every category, fresh at `state`'s chain tip. For
+/// tests about something other than pricing whose transport answers no
+/// `PriceQuery`.
+pub async fn contact_price_table(state: &AppState, peer: NodeId) {
+    use konsensus_core::kind::KindCategory::*;
+    let mut prices = HashMap::new();
+    for category in [Communication, StructuredData, FilesMedia, Collaboration, RealTimeSignaling, WebContent, Storage, Control, AppExtension] {
+        let price = state.pricing.get_category_price_msat(category).await.unwrap();
+        prices.insert(konsensus_pricing::peer_prices::category_to_string(category), price);
+    }
+    let tip = state.chain.get_block_height().await.unwrap();
+    state.peer_prices.update(peer, prices, tip, 0, 0.0).await;
 }

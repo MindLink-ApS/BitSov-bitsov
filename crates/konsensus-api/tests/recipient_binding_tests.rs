@@ -117,7 +117,7 @@ async fn recipient_fallback_case(wrong_payee: bool, uppercase_expected: bool) {
     let (_, identity) = konsensus_core::identity::NodeIdentity::generate().unwrap();
     let recipient = *identity.node_id();
     Arc::get_mut(&mut state).unwrap().transport = Arc::new(
-        common::ConnectedStubTransport::new(vec![recipient], state.invoice_requests.clone())
+        common::ConnectedStubTransport::answering(vec![recipient], &state)
             .with_invoice_responder(move |_, amount| {
                 assert_eq!(amount, 1000);
                 Some(InvoiceResponseData {
