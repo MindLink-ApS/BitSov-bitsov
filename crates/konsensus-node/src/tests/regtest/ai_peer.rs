@@ -1269,7 +1269,7 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
 async fn sandboxed_automated_client_pays_unlisted_stranger_through_router() {
     use std::os::unix::fs::MetadataExt;
     use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     // macOS's python3 can be an xcrun shim that cannot start under deny-default.
     // Resolve only the interpreter, standard library and libpython, outside the
@@ -1410,7 +1410,6 @@ print(json.dumps({"executable": executable,
     assert!(!hannah.state.session_manager.has_session(&aid).await);
     three_node::connect(&alice, &hannah, "sandbox unlisted A -> H Noise connection").await;
     app_grant::approve(&mut alice, &root, BUDGET).await;
-    approve_routed_first_contact(&alice, &hid).await;
     let books = RoutedBooks::snapshot(&a, &h, &c).await;
     let empty = BTreeMap::new();
     books
@@ -1443,16 +1442,42 @@ print(json.dumps({"executable": executable,
     assert!(!probe_dir_path.starts_with(&data_dir));
     let password_file = probe_dir_path.join("owner-password");
     std::fs::write(&password_file, b"dummy owner password for sandbox probe").unwrap();
-    let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("owner home directory"));
+    let home = probe_dir_path.join("home");
+    let ssh_dir = home.join(".ssh");
+    let ssh_file = ssh_dir.join("dummy-key");
+    let app_support_dir = home.join("Library/Application Support");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    std::fs::write(&ssh_file, b"dummy SSH key for sandbox probe").unwrap();
+    std::fs::create_dir_all(&app_support_dir).unwrap();
+    // The test-owned root substitutes for /: even though / itself can be opened,
+    // that literal permission must not let the client list a child directory.
+    let root_child_dir = probe_dir_path.join("root-child");
+    std::fs::create_dir(&root_child_dir).unwrap();
     let other_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     other_listener.set_nonblocking(true).unwrap();
-    let unix_socket = probe_dir_path.join("probe.sock");
+    // Keep only the Unix probe path short enough for macOS's sun_path limit.
+    let unix_probe_tempdir = tempfile::Builder::new()
+        .prefix("konsensus-unix-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let unix_probe_dir = unix_probe_tempdir.path().canonicalize().unwrap();
+    let unix_socket = unix_probe_dir.join("probe.sock");
+    assert!(
+        unix_socket.as_os_str().as_encoded_bytes().len() < 104,
+        "Unix probe socket path must be shorter than macOS's 104-byte sun_path"
+    );
     let unix_listener = std::os::unix::net::UnixListener::bind(&unix_socket).unwrap();
     unix_listener.set_nonblocking(true).unwrap();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = konsensus_api::build_router_for_addr(alice.state.clone(), addr);
+    // Approval is registered only by pairing_routes::remote_routes. Expose that
+    // production router at a test-only prefix on the same permitted TCP port;
+    // do not synthesize a handler or authenticated owner/Noise context.
+    let router = konsensus_api::build_router_for_addr(alice.state.clone(), addr).nest(
+        "/remote",
+        konsensus_api::build_remote_router(alice.state.clone()),
+    );
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         axum::serve(
@@ -1476,11 +1501,48 @@ print(json.dumps({"executable": executable,
         .canonicalize()
         .unwrap();
     let agent_script = scripts.join("ai_peer_agent.py").canonicalize().unwrap();
+    let grant_before = alice.service.grant_view_for(&alice.client).unwrap();
+    let stored_grants_before = json!(alice.service.reload_from_disk().unwrap().grants);
+    let (status, approval) = alice
+        .post(
+            "/api/v1/pair/approval-request",
+            json!({"kind": "spend_grant", "terms": {
+                "budget_msat": BUDGET, "per_call_max_msat": BUDGET,
+                "window_secs": 600,
+            }}),
+            false,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let approval_op = approval["op_id"].as_str().unwrap();
+    let first_contact_path = format!(
+        "/api/v1/pair/first-contact-grant/{}?recipient={}",
+        grant_before.op_id,
+        hid.to_hex()
+    );
+    let (status, first_contact_before) = alice.get(&first_contact_path, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(first_contact_before["state"] == "pending");
+    // Exact owner-management paths from pairing_routes.rs, with valid request
+    // shapes and live client/grant/op ids so parsing/404 cannot pass the test.
+    let authority_probes = json!([
+        {"path": format!("/remote/api/v1/pair/approval/{approval_op}/approve"),
+         "body": {"approver_key_id": "00".repeat(32), "signature": "00".repeat(64)}},
+        {"path": "/api/v1/pair/first-contact-grant", "body": {
+            "client_id": alice.client, "grant_op_id": grant_before.op_id,
+            "recipient": hid.to_hex(), "max_total_msat": ROUTED_FIRST_CONTACT_MSAT,
+            "contact_budget_msat": BUDGET,
+        }},
+        {"path": "/api/v1/pair/window", "body": {"seconds": 60}},
+        {"path": "/api/v1/pair/revoke", "body": {"client_id": alice.client}},
+    ]);
     // Only public paths and the port appear in argv. No inherited credentials,
     // agent stderr, raw HTTP response or stdin payload is ever logged.
     let mut child = tokio::process::Command::new("/usr/bin/sandbox-exec")
         .arg("-D")
         .arg(format!("DATA_DIR={}", data_dir.display()))
+        .arg("-D")
+        .arg(format!("UNIX_PROBE_DIR={}", unix_probe_dir.display()))
         .arg("-D")
         .arg(format!("PYTHON={}", python.display()))
         .arg("-D")
@@ -1498,6 +1560,7 @@ print(json.dumps({"executable": executable,
         .arg("-S")
         .arg(&agent_script)
         .env_clear()
+        .env("HOME", &home)
         .current_dir(&scripts)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1505,46 +1568,126 @@ print(json.dumps({"executable": executable,
         .kill_on_drop(true)
         .spawn()
         .expect("start macOS sandboxed agent");
-    let input = serde_json::to_vec(&json!({
+    let mut config = json!({
         "data_dir": data_dir, "pairing_file": pairing_file, "port": addr.port(),
         "password_file": password_file,
-        "app_support_dir": home.join("Library/Application Support"),
-        "ssh_dir": home.join(".ssh"),
+        "app_support_dir": app_support_dir, "ssh_dir": ssh_dir, "ssh_file": ssh_file,
+        "root_child_dir": root_child_dir,
         "other_port": other_listener.local_addr().unwrap().port(),
-        "unix_socket": unix_socket,
+        "unix_socket": unix_socket, "unix_probe_dir": unix_probe_dir,
+        "authority_probes": authority_probes,
         "token": alice.token, "request": first,
-    }))
-    .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    // An early agent exit can break stdin; collect its status before reporting it.
-    let input_result = async {
-        stdin.write_all(&input).await?;
-        stdin.shutdown().await
+    });
+    // Decide existence outside the sandbox. Never list or read these real paths;
+    // the agent only tries to open them, and reports errno, never contents.
+    let mut real_probe_fields = Vec::new();
+    if let Some(owner_home) = std::env::var_os("HOME") {
+        let owner_home = std::path::PathBuf::from(owner_home);
+        for (field, relative) in [
+            ("real_ssh_dir", ".ssh"),
+            ("real_app_support_dir", "Library/Application Support"),
+        ] {
+            let path = owner_home.join(relative);
+            if path.exists() {
+                config[field] = json!(path.canonicalize().unwrap());
+                real_probe_fields.push(format!("{field}_errno"));
+            }
+        }
     }
-    .await;
+    let mut input = serde_json::to_vec(&config).unwrap();
+    input.push(b'\n');
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&input).await.expect("write agent config");
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut probe_report = String::new();
+    let length = tokio::time::timeout(Duration::from_secs(60), stdout.read_line(&mut probe_report))
+        .await
+        .expect("agent probe deadline")
+        .expect("read agent probe report");
+    assert!(length > 0, "agent must report probes before compose");
+    let probes: Value = serde_json::from_str(&probe_report).expect("agent probe JSON");
+    // Check numbers without echoing any unexpected strings or bytes from a
+    // faulty client. It remains blocked on stdin throughout these assertions.
+    assert_eq!(probes["uid"].as_u64(), Some(u64::from(metadata.uid())));
+    for field in [
+        "list_errno",
+        "open_errno",
+        "password_errno",
+        "app_support_errno",
+        "ssh_errno",
+        "ssh_open_errno",
+        "root_child_errno",
+        "tcp_errno",
+        "unix_errno",
+    ]
+    .into_iter()
+    .chain(real_probe_fields.iter().map(String::as_str))
+    {
+        assert_eq!(
+            probes[field].as_i64(),
+            Some(i64::from(libc::EPERM)),
+            "{field}"
+        );
+    }
+    for field in ["unix_read_errno", "unix_stat_errno"] {
+        assert_eq!(probes[field].as_i64(), Some(0), "{field}");
+    }
+    let keychain = probes["keychain_status"].as_i64().expect("OSStatus number");
+    assert_ne!(keychain, 0, "errSecSuccess must be denied");
+    assert_ne!(
+        keychain, -25300,
+        "errSecItemNotFound is not a sandbox denial"
+    );
+    let statuses = probes["authority_statuses"]
+        .as_array()
+        .expect("HTTP status numbers");
+    assert_eq!(statuses.len(), 4);
+    for status in statuses {
+        assert!(
+            matches!(status.as_u64(), Some(401 | 403)),
+            "owner route must refuse app token"
+        );
+    }
+    assert!(
+        alice.service.grant_view_for(&alice.client).as_ref() == Some(&grant_before),
+        "authority probes leave live grant unchanged"
+    );
+    assert!(
+        json!(alice.service.reload_from_disk().unwrap().grants) == stored_grants_before,
+        "authority probes leave stored grants unchanged"
+    );
+    let (status, first_contact_after) = alice.get(&first_contact_path, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        first_contact_after == first_contact_before,
+        "app cannot mint first-contact approval"
+    );
+    let (status, approval_after) = alice
+        .get(&format!("/api/v1/pair/approval/{approval_op}"), false)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        approval_after == approval,
+        "app cannot consume owner approval"
+    );
+    books
+        .reconcile([&a, &h], &c, [&alice, &hannah], [&empty, &empty])
+        .await;
+    // All authority probes moved exactly zero msat; only now allow compose.
+    approve_routed_first_contact(&alice, &hid).await;
+    child.stdout = Some(stdout.into_inner());
+    stdin.write_all(b"1\n").await.unwrap();
+    stdin.shutdown().await.unwrap();
     drop(stdin);
     let output = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
         .await
         .expect("sandboxed agent deadline")
         .expect("wait for sandboxed agent");
-    if !output.status.success() {
-        // Keep keys from complete reports even if a later report is truncated.
-        // Never include values, parse errors, stderr or raw stdout.
-        let report_keys: Vec<Vec<String>> = serde_json::Deserializer::from_slice(&output.stdout)
-            .into_iter::<Value>()
-            .filter_map(Result::ok)
-            .filter_map(|report| {
-                report
-                    .as_object()
-                    .map(|object| object.keys().cloned().collect())
-            })
-            .collect();
-        panic!(
-            "sandboxed agent failed: {}; JSON keys: {:?}",
-            output.status, report_keys
-        );
-    }
-    input_result.expect("write sandboxed agent input");
+    assert!(
+        output.status.success(),
+        "sandboxed agent exit code: {:?}",
+        output.status.code()
+    );
     assert!(
         matches!(
             other_listener.accept(),
@@ -1560,19 +1703,6 @@ print(json.dumps({"executable": executable,
         "forbidden Unix listener must never accept a connection"
     );
     let mut reports = serde_json::Deserializer::from_slice(&output.stdout).into_iter::<Value>();
-    let probes = reports.next().unwrap().expect("agent probe JSON");
-    assert_eq!(probes["uid"], metadata.uid(), "same OS user owns A's files");
-    assert_eq!(probes["list_errno"], libc::EPERM);
-    assert_eq!(probes["open_errno"], libc::EPERM);
-    for field in [
-        "password_errno",
-        "app_support_errno",
-        "ssh_errno",
-        "tcp_errno",
-        "unix_errno",
-    ] {
-        assert_eq!(probes[field], libc::EPERM, "{field}");
-    }
     let composed = reports.next().unwrap().expect("agent compose JSON");
     assert!(reports.next().is_none(), "only probes and compose receipts");
     let receipt = &composed["first"];
