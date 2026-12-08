@@ -139,13 +139,40 @@ pub struct MemberPaymentOutcome {
     pub code: Option<&'static str>,
 }
 
-/// The peer's fresh price for `kind` at `height`, else this node's own.
-async fn peer_or_own_price(state: &AppState, peer: &NodeId, kind: u16, height: u64) -> Result<u64, ApiError> {
-    match state.peer_prices.get_fresh_discounted_peer_price(peer, kind, height, MAX_PRICE_AGE).await {
-        Some(price) => Ok(price),
-        None => state.pricing.get_price_msat(kind).await.map_err(crate::error::pricing_error),
+/// The peer's fresh price for `kind` at `height`. Without one, the peer is
+/// asked (`PriceQuery`) and its answer is the price.
+///
+/// This node's own tariff is never a peer's quote when it would pay anything:
+/// a payment below the peer's price is refused by the peer's gate, and a
+/// keysend settles before that gate runs, so the money would be lost. With no
+/// answer the send fails `409 peer_price_unknown` and nothing is paid. Only a
+/// kind this node prices at zero keeps its own (free) quote: it pays nothing.
+///
+/// `first_contact`: there is no session, so the target's admission quote
+/// replaces this price before the message is paid (`first_contact_admission`).
+/// A stranger answers no `PriceQuery` before admission; its own tariff is only
+/// a placeholder for the cap checks there.
+async fn peer_price(state: &AppState, peer: &NodeId, kind: u16, height: u64, first_contact: bool) -> Result<u64, ApiError> {
+    if let Some(price) = state.peer_prices.get_fresh_discounted_peer_price(peer, kind, height, MAX_PRICE_AGE).await {
+        return Ok(price);
     }
+    let own = state.pricing.get_price_msat(kind).await.map_err(crate::error::pricing_error)?;
+    if first_contact || super::caps::payable(own) == 0 {
+        return Ok(own);
+    }
+    let unknown = || {
+        ApiError::Conflict(
+            "their node did not tell us its current price for this message, so nothing was paid; \
+             try again shortly"
+                .into(),
+        )
+        .with_reason(REASON_PEER_PRICE_UNKNOWN)
+    };
+    crate::calls::ask_peer_price(state, peer, kind, &unknown).await
 }
+
+/// A paid send whose recipient's price is not known here: nothing was paid.
+pub const REASON_PEER_PRICE_UNKNOWN: &str = "peer_price_unknown";
 
 /// An established zero-price conversation needs no tip or money-ready wallet.
 /// Any price to pay is quoted again against this send's observed tip.
@@ -157,7 +184,8 @@ async fn quoted_price(state: &AppState, peer: &NodeId, kind: u16, tip: &mut Opti
     // A wallet that is not ready still needs an established local free price;
     // do not wait on dynamic pricing or assume that a conversation is free.
     // Height zero is only a check for a free send, never a price to pay.
-    let quote = peer_or_own_price(state, peer, kind, tip.as_ref().map_or(0, ObservedTip::height));
+    let first_contact = !state.session_manager.has_session(peer).await;
+    let quote = peer_price(state, peer, kind, tip.as_ref().map_or(0, ObservedTip::height), first_contact);
     let mut price = if ready { quote.await? } else {
         tokio::time::timeout(Duration::from_millis(100), quote).await.map_err(|_| ApiError::NotReady)??
     };
@@ -165,7 +193,7 @@ async fn quoted_price(state: &AppState, peer: &NodeId, kind: u16, tip: &mut Opti
         crate::error::require_money_ready(state).await?;
         if tip.is_none() {
             *tip = Some(crate::error::observe_tip(state).await?);
-            price = peer_or_own_price(state, peer, kind, tip.as_ref().expect("observed tip").height()).await?;
+            price = peer_price(state, peer, kind, tip.as_ref().expect("observed tip").height(), first_contact).await?;
         }
     }
     Ok(super::caps::payable(price))

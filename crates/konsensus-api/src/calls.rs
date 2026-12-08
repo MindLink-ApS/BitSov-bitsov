@@ -1441,6 +1441,19 @@ pub async fn peer_call_kind_price(state: &AppState, peer: &NodeId, kind: u16) ->
         )
         .with_reason("call_price_unknown")
     };
+    ask_peer_price(state, peer, kind, &unknown).await
+}
+
+/// `peer`'s own current price for `kind`, answered to a `PriceQuery` sent
+/// now (or shared with one sent in the last 2 s). Only an answer for this
+/// kind that arrived after the query counts. With no answer in time the
+/// result is `unknown()`: the caller never substitutes its own tariff.
+pub(crate) async fn ask_peer_price(
+    state: &AppState,
+    peer: &NodeId,
+    kind: u16,
+    unknown: &dyn Fn() -> ApiError,
+) -> Result<u64, ApiError> {
     // No query is claimed or sent without a tip to check the answer against.
     crate::error::chain_tip(state).await?;
     let now = Instant::now();

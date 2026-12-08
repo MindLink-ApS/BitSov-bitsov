@@ -1,0 +1,146 @@
+//! A paid send is priced by its recipient, never by this node's own tariff.
+//!
+//! A payment below the recipient's price is refused by the recipient's gate,
+//! and a keysend settles before that gate runs: the money would be lost. With
+//! no fresh price from the recipient, compose asks it (`PriceQuery`) and pays
+//! its answer; with no answer it refuses `409 peer_price_unknown`, paying
+//! nothing.
+mod common;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::{body::Body, http::Request};
+use konsensus_api::state::AppState;
+use konsensus_core::traits::lightning::*;
+use konsensus_core::NodeId;
+use konsensus_message::wire::Frame;
+use tower::ServiceExt;
+
+/// The recipient's chat price; this node's own (`StubPricing`) is 10 msat,
+/// paid as the 1,000 msat invoice minimum.
+const PEER_PRICE_MSAT: u64 = 2_001;
+/// `StubChain`'s tip.
+const TIP: u64 = 850_000;
+
+/// Records the principal of every keysend; counts every money call.
+#[derive(Default)]
+struct Wallet {
+    inner: common::CountingLightning,
+    keysent_msat: AtomicU64,
+}
+
+#[async_trait]
+impl LightningProvider for Wallet {
+    async fn pay_invoice_with_fee_limit(&self, invoice: &str, cap: u64) -> Result<PaymentDetails, LightningError> {
+        self.inner.pay_invoice_with_fee_limit(invoice, cap).await
+    }
+    async fn money_ready(&self) -> bool {
+        true
+    }
+    async fn is_available(&self) -> bool {
+        true
+    }
+    async fn create_invoice(&self, amount: u64, description: &str, expiry: u32) -> Result<Invoice, LightningError> {
+        self.inner.create_invoice(amount, description, expiry).await
+    }
+    async fn pay_invoice(&self, invoice: &str) -> Result<PaymentDetails, LightningError> {
+        self.inner.pay_invoice(invoice).await
+    }
+    async fn get_payment_status(&self, hash: &str) -> Result<PaymentDetails, LightningError> {
+        self.inner.get_payment_status(hash).await
+    }
+    async fn get_balance_msat(&self) -> Result<u64, LightningError> {
+        self.inner.get_balance_msat().await
+    }
+    async fn keysend_with_fee_limit(&self, dest: &str, amount: u64, memo: Option<&str>, cap: u64) -> Result<PaymentDetails, LightningError> {
+        self.keysent_msat.fetch_add(amount, Ordering::SeqCst);
+        self.inner.keysend_with_fee_limit(dest, amount, memo, cap).await
+    }
+}
+
+/// A contact with an open session and a verified Lightning key, whose price
+/// table this node does not hold.
+async fn contact() -> (Arc<AppState>, Arc<common::ConnectedStubTransport>, Arc<Wallet>, NodeId) {
+    let wallet = Arc::new(Wallet::default());
+    let base = common::test_state_with_lightning(wallet.clone());
+    let peer = common::setup_e2ee_session(&base.session_manager).await;
+    let stub = Arc::new(common::ConnectedStubTransport::new(vec![peer], base.invoice_requests.clone()));
+    let state = Arc::new(AppState { transport: stub.clone(), ..(*base).clone() });
+    state.peer_ln_pubkeys.lock().await.insert(peer, konsensus_api::state::PeerLightningKey::Verified("02aaaa".repeat(5)));
+    assert!(state.peer_prices.get_peer_entry(&peer).await.is_none());
+    (state, stub, wallet, peer)
+}
+
+async fn compose(state: &Arc<AppState>, peer: &NodeId) -> (u16, serde_json::Value) {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/messages/compose")
+        .header("authorization", common::auth_header(state))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "recipient": peer.to_hex(), "kind": 1, "plaintext": "priced by the recipient", "wait_ack_ms": 0,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = common::test_router(state.clone()).oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), 65_536).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+fn price_queries(stub: &common::ConnectedStubTransport) -> usize {
+    stub.raw_frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| matches!(Frame::from_bytes(f), Ok(Frame::PriceQuery { kind: 1 })))
+        .count()
+}
+
+#[tokio::test]
+async fn no_price_from_the_recipient_pays_nothing() {
+    let (state, stub, wallet, peer) = contact().await;
+    let (status, body) = compose(&state, &peer).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["reason"], "peer_price_unknown", "{body}");
+    assert_eq!(price_queries(&stub), 1, "the recipient was asked once");
+    assert_eq!(wallet.inner.money(), 0, "no payment was dispatched");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 0);
+    assert_eq!(wallet.inner.invoices(), 0);
+    assert!(stub.sent_envelopes.lock().unwrap().is_empty(), "nothing was sent");
+}
+
+#[tokio::test]
+async fn the_recipients_answer_is_the_price_paid() {
+    let (state, stub, wallet, peer) = contact().await;
+    // The recipient answers the query with its own price, as a node does.
+    let (prices, answering) = (state.peer_prices.clone(), stub.clone());
+    tokio::spawn(async move {
+        while price_queries(&answering) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        prices.update_kind_price(peer, 1, PEER_PRICE_MSAT, TIP).await;
+    });
+    let (status, body) = compose(&state, &peer).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(price_queries(&stub), 1);
+    assert_eq!(wallet.inner.money(), 1, "one payment");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), PEER_PRICE_MSAT, "the recipient's price, not this node's");
+}
+
+#[tokio::test]
+async fn a_fresh_price_table_is_paid_without_asking() {
+    let (state, stub, wallet, peer) = contact().await;
+    state
+        .peer_prices
+        .update(peer, std::collections::HashMap::from([("communication".to_string(), PEER_PRICE_MSAT)]), TIP, 0, 0.0)
+        .await;
+    let (status, body) = compose(&state, &peer).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(price_queries(&stub), 0, "a fresh table needs no query");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), PEER_PRICE_MSAT);
+}
