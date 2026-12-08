@@ -908,6 +908,10 @@ pub struct PairingService {
     /// [`state_seal`]). Present only on a start that derived the owner key;
     /// its seals were checked when the store was read.
     state_seal: Option<state_seal::StateSealKey>,
+    /// On a start without `state_seal`: the device-approved budgets as the
+    /// store held them when read. Every write puts them back as they were,
+    /// so their seals still hold (see `keep_device_budgets_as_read`).
+    budgets_as_read: allowance::DeviceBudgets,
 }
 
 struct Inner {
@@ -1169,6 +1173,10 @@ impl PairingService {
             }
         };
 
+        // A start that cannot seal writes device-approved budgets back as
+        // it reads them here, before anything changes the store.
+        let budgets_as_read =
+            if state_seal.is_none() { file.device_budgets() } else { Default::default() };
         // Check the seals before anything changes the store. A pause or a
         // ledger edited on disk fails closed here.
         let mut seals_failed = false;
@@ -1259,6 +1267,7 @@ impl PairingService {
             device_authority_off: Some(device::OWNER_KEY_UNAVAILABLE),
             owner_device_root: false,
             state_seal,
+            budgets_as_read,
         };
         // A grant that expired while the node was down, or an unmetered
         // pre-G1 grant, must not survive the restart on disk either.
@@ -2874,6 +2883,18 @@ impl PairingService {
     /// per-operation owner approval, never a consequence of having paired
     /// during bootstrap.
     pub fn rebind_to_identity(&self, fingerprint: &str) -> Result<(), PairingError> {
+        self.rebind_to_identity_sealed(fingerprint, None)
+    }
+
+    /// [`Self::rebind_to_identity`] at setup, writing the store with `seal`
+    /// (the key the first start that unlocks the owner key derives) when
+    /// setup has one, so a setup stopped after this write leaves a store
+    /// that start reads as its own.
+    pub(crate) fn rebind_to_identity_sealed(
+        &self,
+        fingerprint: &str,
+        seal: Option<&state_seal::StateSealKey>,
+    ) -> Result<(), PairingError> {
         let mut inner = self.lock();
         inner.identity_fingerprint = fingerprint.to_string();
         for client in inner.file.clients.iter_mut() {
@@ -2897,7 +2918,7 @@ impl PairingService {
         inner.file.pending_device_keys.clear();
         inner.file.registered_ops.clear();
         inner.owner_confirmations.clear();
-        self.persist(&mut inner.file)?;
+        self.persist_setup(&mut inner.file, seal)?;
         self.notify_authority_change();
         Ok(())
     }
@@ -4777,6 +4798,19 @@ impl PairingService {
         self.persist_sealed(&mut inner.file, Some(key), || chrono::Utc::now().timestamp())
     }
 
+    /// A setup write: sealed with `seal` when setup has one, else as
+    /// [`Self::persist`].
+    pub(crate) fn persist_setup(
+        &self,
+        file: &mut PairingFile,
+        seal: Option<&state_seal::StateSealKey>,
+    ) -> Result<(), PairingError> {
+        match seal {
+            Some(key) => self.persist_sealed(file, Some(key), || chrono::Utc::now().timestamp()),
+            None => self.persist(file),
+        }
+    }
+
     fn persist_with_clock(
         &self,
         file: &mut PairingFile,
@@ -4817,9 +4851,25 @@ impl PairingService {
         loop {
             let now = clock();
             candidate.retain_live_grants(now, self.call_continuity);
-            if let Some(key) = state_seal {
-                candidate.seal_state(key);
-            }
+            // Budgets kept as read hold window grants this start settled as
+            // ended: inert here, and checked and pruned by the next start
+            // that can seal. Every other grant must be live.
+            let kept_as_read = match state_seal {
+                Some(key) => {
+                    candidate.seal_state(key);
+                    Default::default()
+                }
+                None => candidate.keep_device_budgets_as_read(&self.budgets_as_read, now),
+            };
+            let has_dead_grant = |candidate: &PairingFile, now: i64| {
+                if kept_as_read.is_empty() {
+                    candidate.has_dead_grant(now, self.call_continuity)
+                } else {
+                    candidate
+                        .without_device_budgets(&kept_as_read)
+                        .has_dead_grant(now, self.call_continuity)
+                }
+            };
             let bytes = serde_json::to_vec_pretty(&candidate)
                 .map_err(|e| PairingError::Io(format!("serializing pairing store: {e}")))?;
             if let Err(e) = write_protected(&tmp, &bytes) {
@@ -4829,7 +4879,7 @@ impl PairingService {
                 return Err(e.into());
             }
             let now = clock();
-            if candidate.has_dead_grant(now, self.call_continuity) {
+            if has_dead_grant(&candidate, now) {
                 continue;
             }
             if let Err(e) = std::fs::rename(&tmp, &self.file_path) {
@@ -4844,7 +4894,7 @@ impl PairingService {
                 return Err(PairingError::Io("injected failure after the write (test)".into()));
             }
             let now = clock();
-            if candidate.has_dead_grant(now, self.call_continuity) {
+            if has_dead_grant(&candidate, now) {
                 continue;
             }
             *file = candidate;

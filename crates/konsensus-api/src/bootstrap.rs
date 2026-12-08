@@ -360,6 +360,9 @@ pub enum CommitFault {
     AbortBeforeRename,
     /// Stop after the rename, before the marker is written.
     AbortAfterRename,
+    /// Stop after the pairings are rebound and the first owner device is
+    /// installed, before setup seals the store and writes the marker.
+    AbortAfterDeviceInstall,
 }
 
 /// What a completed transition produced.
@@ -650,6 +653,16 @@ fn commit_first_run_local(
     let node_id = identity.node_id().to_hex();
     let fingerprint = pairing::identity_fingerprint(&node_id);
 
+    // The key the first start that unlocks the owner key derives: every
+    // write of the pairing store from here on carries its seal, so a setup
+    // stopped at any point leaves nothing that start reads as edited. A
+    // setup without an owner password has no owner key to seal with, and no
+    // start derives one from its plaintext seed.
+    let setup_seal = match (pairing, local) {
+        (Some(_), Some(hooks)) => Some((hooks.state_seal_key)(mnemonic, &node_id)?),
+        _ => None,
+    };
+
     std::fs::create_dir_all(&layout.data_dir)?;
 
     // 1. Staging.
@@ -723,26 +736,27 @@ fn commit_first_run_local(
     //    `identity` scope as part of this same commit.
     if let Some(service) = pairing {
         service
-            .rebind_to_identity(&fingerprint)
+            .rebind_to_identity_sealed(&fingerprint, setup_seal.as_ref())
             .map_err(|e| CommitError::Pairing(e.to_string()))?;
     }
 
     if let Some(record) = device {
         pairing
             .ok_or_else(|| CommitError::Pairing("pairing unavailable".into()))?
-            .install_first_run_device_key(record)
+            .install_first_run_device_key(record, setup_seal.as_ref())
             .map_err(|e| CommitError::Pairing(e.to_string()))?;
     }
 
-    // Seal what setup wrote with the key the first start that unlocks the
-    // owner key derives, before the marker: a store that reaches the marker
-    // is sealed, and that start reads none of it as edited. A setup without
-    // an owner password has no owner key to seal with, and no start derives
-    // one from its plaintext seed.
-    if let (Some(service), Some(hooks)) = (pairing, local) {
-        let key = (hooks.state_seal_key)(mnemonic, &node_id)?;
+    if fault == CommitFault::AbortAfterDeviceInstall {
+        return Err(CommitError::Aborted(fault));
+    }
+
+    // Seal the whole store once more before the marker: a store that
+    // reaches the marker is sealed, and the first keyed start reads none of
+    // it as edited.
+    if let (Some(service), Some(key)) = (pairing, setup_seal.as_ref()) {
         service
-            .seal_setup_state(&key)
+            .seal_setup_state(key)
             .map_err(|e| CommitError::Pairing(e.to_string()))?;
     }
 

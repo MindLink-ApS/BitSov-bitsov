@@ -1323,3 +1323,100 @@ fn a_key_change_stops_an_open_weekly_window_on_a_device_root_start() {
     f.set_history(&[&key], None);
     assert!(f.granted());
 }
+
+// ---- Writes the pause and the weekly ledger survive -------------------------
+
+/// Store writes less than a second apart still wear the pause down: the
+/// part of a second one write did not count carries into the next, so a busy
+/// node's pause ends on time instead of restarting its count at every write.
+#[test]
+fn writes_less_than_a_second_apart_still_count_down_the_pause() {
+    let f = Fixture::new(true, "console");
+    f.persist();
+    {
+        let mut inner = f.svc.lock();
+        let history = inner.file.owner_keys.as_mut().unwrap();
+        history.pause_left_secs = Some(100);
+        history.counted_from = Some(std::time::Instant::now());
+    }
+    // Ten writes, 300 ms of running time apart: three seconds in all.
+    for _ in 0..10 {
+        {
+            let mut inner = f.svc.lock();
+            let history = inner.file.owner_keys.as_mut().unwrap();
+            history.counted_from = history
+                .counted_from
+                .and_then(|t| t.checked_sub(std::time::Duration::from_millis(300)));
+        }
+        f.persist();
+    }
+    let written = f.svc.lock().file.owner_keys.clone().unwrap();
+    assert!(
+        written.pause_left_secs.is_some_and(|left| (96..=97).contains(&left)),
+        "three seconds of writes must count: {written:?}"
+    );
+    let until = f.svc.owner_key_cooldown_until().expect("still running");
+    assert!((until - now() - 97).abs() <= 2, "{until}");
+}
+
+/// A start that cannot seal (no device authority) honours no weekly budget,
+/// and the store it writes keeps every device-approved budget as it read it:
+/// the next start that checks seals keeps the budget and what the week
+/// already spent, instead of dropping it so that a new approval starts the
+/// weekly total from zero.
+#[test]
+fn a_start_that_cannot_seal_leaves_the_weekly_budget_and_its_total_intact() {
+    let f = Fixture::weekly_with_window(false, 3_000_000);
+    f.persist();
+    let remaining =
+        |f: &Fixture| f.svc.allowance_view(&f.requester.client_id).and_then(|v| v.weekly_remaining_msat);
+    assert_eq!(remaining(&f), Some(2_000_000));
+    let Fixture { dir, svc, owner, requester, key, key_id } = f;
+    drop(svc);
+    let unsealed = PairingService::open(dir.path(), NODE.into(), true)
+        .unwrap()
+        .with_device_authority_disabled(device::SEED_PASSWORD_NOT_TYPED);
+    {
+        // Two hours on: the window has expired, and this start's writes
+        // settle the store as they always do.
+        let mut inner = unsealed.lock();
+        let later = now() + 2 * 3_600;
+        unsealed.persist_with_clock(&mut inner.file, || later).unwrap();
+        unsealed.persist(&mut inner.file).unwrap();
+    }
+    drop(unsealed);
+    let f = Fixture { svc: open(dir.path(), false), dir, owner, requester, key, key_id };
+    let allowance = f.allowance().expect("the budget survives a start that could not seal it");
+    assert_eq!(allowance.weekly_msat, Some(3_000_000));
+    assert_eq!(remaining(&f), Some(2_000_000), "what the week spent still counts");
+}
+
+/// Only expiry settling is tolerated: an unsealed start that also removed a
+/// window grant still live writes the budget as it now is, so its original
+/// seal no longer holds and the next sealed start drops it (fail closed).
+#[test]
+fn a_start_that_cannot_seal_and_removes_a_live_window_still_fails_closed() {
+    let f = Fixture::weekly_with_window(false, 3_000_000);
+    f.persist();
+    let Fixture { dir, svc, owner, requester, key, key_id } = f;
+    drop(svc);
+    let unsealed = PairingService::open(dir.path(), NODE.into(), true)
+        .unwrap()
+        .with_device_authority_disabled(device::SEED_PASSWORD_NOT_TYPED);
+    {
+        let mut inner = unsealed.lock();
+        let client = requester.client_id.clone();
+        let before = inner.file.grants.len();
+        inner
+            .file
+            .grants
+            .retain(|g| !(g.client_id == client && g.granted_by == ALLOWANCE_GRANTED_BY && g.is_live(now())));
+        assert_eq!(inner.file.grants.len(), before - 1, "one live window grant removed");
+        unsealed.persist(&mut inner.file).unwrap();
+    }
+    drop(unsealed);
+    let f = Fixture { svc: open(dir.path(), false), dir, owner, requester, key, key_id };
+    assert!(f.allowance().is_none(), "a budget changed beyond expiry settling is dropped");
+    assert!(!f.granted());
+    assert!(!f.window(1_000_000));
+}
