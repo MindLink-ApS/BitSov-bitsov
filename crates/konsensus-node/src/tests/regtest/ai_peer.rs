@@ -1273,8 +1273,6 @@ async fn routed_post_dispatch_abort(expected_method: ParkedPaymentMethod) {
             StatusCode::OK,
             "invoice retry must recover: {retry}"
         );
-    }
-    if status == StatusCode::OK {
         assert_eq!(retry["payment_hash"], payment.payment_hash);
         assert_eq!(retry["amount_msat"], PRICE);
         assert_eq!(retry["fee_paid_msat"], fee_h);
@@ -1284,7 +1282,7 @@ async fn routed_post_dispatch_abort(expected_method: ParkedPaymentMethod) {
         println!("AI PEER ROUTED post-dispatch abort: {method:?} same hash");
     } else {
         // An invoice hash was journaled before dispatch and can be recovered.
-        // A lost keysend response may leave no hash in the journal: preserve
+        // A lost keysend response leaves no hash in the journal: preserve
         // that unresolved operation/reservation rather than sending again.
         assert_eq!(method, ParkedPaymentMethod::Keysend, "{retry}");
         assert_eq!(status, StatusCode::CONFLICT, "{retry}");
@@ -1329,7 +1327,7 @@ async fn routed_post_dispatch_abort(expected_method: ParkedPaymentMethod) {
     books
         .reconcile_payments([&a, &h], &c, [&sent_a, &sent_h])
         .await;
-    steps.pass("A compose aborted after dispatch: same hash or payment_unresolved, no second HTLC or extra A/C/H msat");
+    steps.pass("A compose aborted after dispatch: invoice recovers the same hash, keysend stays payment_unresolved, no second HTLC or extra A/C/H msat");
     println!(
         "AI PEER ROUTED PASS A-out=H-in=4 H-out=A-in=2 principal_msat={} C_fee_msat={} contacts=0",
         6 * PRICE,
