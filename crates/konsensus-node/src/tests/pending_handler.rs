@@ -495,6 +495,9 @@ async fn relay_control_retries_are_flagged_and_owned_by_their_journal() {
         (true, "invalid recovery", 0),
     ] {
         let db = SqliteStorage::in_memory().await.unwrap();
+        if enabled {
+            db.init_relay_client().await.unwrap();
+        }
         let transport = MockTransport::new();
         transport.relay_enabled.store(enabled, Ordering::SeqCst);
         let directory = tempfile::tempdir().unwrap();
