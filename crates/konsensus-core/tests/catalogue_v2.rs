@@ -508,13 +508,61 @@ fn release_metadata_refuses_unicode_format_characters() {
 }
 
 #[test]
-fn visible_unicode_metadata_and_legacy_text_remain_accepted() {
+fn v2_display_text_refuses_unicode_format_characters() {
+    let entry = CatalogueEntryV2::issue_with_key(&key(), "signet", fields_v2()).unwrap();
+    for character in ['\u{202e}', '\u{200b}'] {
+        for field in ["name", "summary"] {
+            let value = format!("Voice{character}notes");
+            let mut fields = fields_v2();
+            let mut entry = entry.clone();
+            if field == "name" {
+                fields.base.name = value.clone();
+                entry.name = value;
+            } else {
+                fields.base.summary = value.clone();
+                entry.summary = value;
+            }
+            let bytes = signed(std::str::from_utf8(&entry.canonical_json().unwrap()).unwrap());
+            assert_eq!(
+                verify_entry_v2_bytes(&bytes, "signet", NOW),
+                Err(CatalogueError::InvalidField(field)),
+                "{field}: {character:?}"
+            );
+            assert_eq!(
+                CatalogueEntryV2::issue_with_key(&key(), "signet", fields),
+                Err(CatalogueError::InvalidField(field)),
+                "{field}: {character:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn v1_display_text_still_accepts_unicode_format_characters() {
+    for character in ['\u{202e}', '\u{200b}'] {
+        for field in ["name", "summary"] {
+            let value = format!("Voice{character}notes");
+            let mut fields = fields();
+            if field == "name" {
+                fields.name = value;
+            } else {
+                fields.summary = value;
+            }
+            let entry = CatalogueEntry::issue_with_key(&key(), "signet", fields).unwrap();
+            let parsed = CatalogueEntry::parse(&entry.to_json().unwrap()).unwrap();
+            assert!(parsed.verify("signet").is_ok(), "{field}: {character:?}");
+            assert_eq!(parsed, entry);
+        }
+    }
+}
+
+#[test]
+fn visible_unicode_text_remains_accepted() {
     let mut fields_v2 = fields_v2();
     fields_v2.release_tag = "版本-é-مرحبا".into();
     fields_v2.publisher_key_fingerprint = "公開鍵-é-مفتاح".into();
-    // The existing v1 fields retain their text rules, also when used in v2.
-    fields_v2.base.name = "Voice\u{202e}notes".into();
-    fields_v2.base.summary = "Voice\u{200b}notes".into();
+    fields_v2.base.name = "Voice-é-مرحبا".into();
+    fields_v2.base.summary = "Voice notes-é-مرحبا".into();
     let v1 = CatalogueEntry::issue_with_key(&key(), "signet", fields_v2.base.clone()).unwrap();
     assert!(v1.verify("signet").is_ok());
     let v2 = CatalogueEntryV2::issue_with_key(&key(), "signet", fields_v2).unwrap();
@@ -522,6 +570,19 @@ fn visible_unicode_metadata_and_legacy_text_remain_accepted() {
         verify_entry_v2_bytes(v2.to_json().unwrap().as_bytes(), "signet", NOW),
         Ok(v2)
     );
+}
+
+#[test]
+fn v2_summary_remains_optional() {
+    for summary in ["", " "] {
+        let mut fields = fields_v2();
+        fields.base.summary = summary.into();
+        let entry = CatalogueEntryV2::issue_with_key(&key(), "signet", fields).unwrap();
+        assert_eq!(
+            verify_entry_v2_bytes(entry.to_json().unwrap().as_bytes(), "signet", NOW),
+            Ok(entry)
+        );
+    }
 }
 
 #[test]
