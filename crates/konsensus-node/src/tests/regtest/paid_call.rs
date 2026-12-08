@@ -152,6 +152,7 @@ pub(super) struct Pair {
     pub callee: app::App,
     pub a: Arc<LdkProvider>,
     pub b: Arc<LdkProvider>,
+    pub(super) b_config: konsensus_lightning::LdkConfig,
     _dirs: [tempfile::TempDir; 2],
     pub(super) _chain: infra::Chain,
 }
@@ -274,6 +275,7 @@ impl Pair {
             callee,
             a,
             b,
+            b_config: configs[second].clone(),
             _dirs: dirs,
             _chain: chain,
         }
@@ -301,6 +303,7 @@ async fn lane(max_minutes: u16, caller_higher: bool) -> Lane {
         mut callee,
         a,
         b,
+        b_config: _,
         _dirs,
         _chain,
     } = Pair::start_ordered(

@@ -23,12 +23,20 @@ mod paid_call;
 #[path = "regtest/app_grant.rs"]
 mod app_grant;
 
-async fn wait<F, Fut>(label: &str, mut check: F)
+async fn wait<F, Fut>(label: &str, check: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    tokio::time::timeout(Duration::from_secs(60), async {
+    wait_with_timeout(label, Duration::from_secs(60), check).await;
+}
+
+async fn wait_with_timeout<F, Fut>(label: &str, timeout: Duration, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    tokio::time::timeout(timeout, async {
         while !check().await {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1877,22 +1885,85 @@ async fn real_ldk_predispatch_refusal() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
 async fn real_ldk_regtest_held_delivery_when_back() {
+    held_delivery_when_back(false).await;
+}
+
+/// A whole-box restart can restore Noise before the Lightning channel.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
+async fn real_ldk_regtest_held_delivery_when_whole_box_back() {
+    held_delivery_when_back(true).await;
+}
+
+#[cfg(unix)]
+async fn held_delivery_when_back(whole_box: bool) {
     use axum::http::StatusCode;
     use konsensus_core::traits::transport::MessageTransport;
 
     // Include every status: even a failed or in-flight attempt while offline
     // would violate the promise that holding makes no payment.
-    async fn payment_hashes(node: &LdkProvider, direction: PaymentDirection) -> Vec<String> {
+    async fn payment_hashes(
+        node: &LdkProvider,
+        direction: PaymentDirection,
+        settled_only: bool,
+    ) -> Vec<String> {
         let mut hashes: Vec<_> = node
             .list_payments(200)
             .await
             .unwrap()
             .into_iter()
-            .filter(|payment| payment.direction == direction)
+            .filter(|payment| {
+                payment.direction == direction
+                    && (!settled_only || payment.status == PaymentStatus::Settled)
+            })
             .map(|payment| payment.payment_hash)
             .collect();
         hashes.sort();
         hashes
+    }
+
+    async fn assert_progress(a: &LdkProvider, before: &[String], view: &Value) -> usize {
+        // This isolated pair has no other outgoing traffic after the baseline.
+        // Failed attempts may precede the single live/settled payment, but may
+        // never strand the operation in a terminal state.
+        let attempts: Vec<_> = a
+            .list_payments(200)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|p| {
+                p.direction == PaymentDirection::Outgoing && !before.contains(&p.payment_hash)
+            })
+            .collect();
+        assert!(
+            matches!(
+                view["state"].as_str(),
+                Some(
+                    "held"
+                        | "paying"
+                        | "payment_unknown"
+                        | "paid"
+                        | "sent"
+                        | "acked"
+                        | "prepared"
+                        | "released"
+                        | "rejected_retryable"
+                )
+            ),
+            "whole-box return became terminal: {view}; payments={attempts:?}"
+        );
+        let failed = attempts
+            .iter()
+            .filter(|p| matches!(p.status, PaymentStatus::Failed | PaymentStatus::Expired))
+            .count();
+        assert!(
+            attempts.len() - failed <= 1,
+            "at most one live or settled outgoing payment: {view}; payments={attempts:?}"
+        );
+        // `held` is automatically retryable by the sweeper; its API
+        // retry_allowed flag describes a manual retry and is false there.
+        failed
     }
 
     // Reuse paid_message_and_reply's real two-node direct-channel fixture.
@@ -1910,7 +1981,7 @@ async fn real_ldk_regtest_held_delivery_when_back() {
     )
     .await;
     // Keep the fixture's chain and directories alive through app/wallet shutdown.
-    let (a, d, chain) = (&pair.a, &pair.b, &pair._chain);
+    let (a, mut d, chain) = (&pair.a, pair.b, &pair._chain);
     let (mut alice, mut dave) = (pair.caller, pair.callee);
     let a_id = *alice.state.identity.node_id();
     let d_id = *dave.state.identity.node_id();
@@ -1955,7 +2026,7 @@ async fn real_ldk_regtest_held_delivery_when_back() {
         .compose(&mut dave, "settled contact before the hold")
         .await;
     settle(a, first["payment_hash"].as_str().unwrap()).await;
-    settle(d, first["payment_hash"].as_str().unwrap()).await;
+    settle(&d, first["payment_hash"].as_str().unwrap()).await;
     wait("initial message channel settlement", || async {
         capacity(a.node()) == a_before_first - 2_001 && capacity(d.node()) == d_before_first + 2_001
     })
@@ -1974,15 +2045,34 @@ async fn real_ldk_regtest_held_delivery_when_back() {
         .await
         .unwrap()
         .len();
-    let outgoing_before = payment_hashes(a, PaymentDirection::Outgoing).await;
-    let incoming_before = payment_hashes(d, PaymentDirection::Incoming).await;
+    let outgoing_before = payment_hashes(a, PaymentDirection::Outgoing, false).await;
+    let incoming_before = payment_hashes(&d, PaymentDirection::Incoming, false).await;
+    let outgoing_settled_before = payment_hashes(a, PaymentDirection::Outgoing, true).await;
+    let incoming_settled_before = payment_hashes(&d, PaymentDirection::Incoming, true).await;
     let (a_capacity, d_capacity, used_before) =
         (capacity(a.node()), capacity(d.node()), alice.used());
 
-    // Product reachability is the Noise app transport, not Lightning. Stop
-    // D's whole app and join its handlers, as in three_node_paid_e2e's restart;
-    // leave D's LDK node/channel up so both wallets remain observable offline.
+    // Join D's app handlers before stopping or reopening its persistent state.
+    // The original variant leaves Lightning running and observable offline.
     dave.stop().await;
+    let d_ln_id = d.node().node_id();
+    if whole_box {
+        d.shutdown().await.unwrap();
+        assert!(!d.node().status().is_running);
+        wait("A sees D's Lightning channel unusable", || async {
+            !a.node()
+                .list_channels()
+                .iter()
+                .any(|c| c.counterparty_node_id == d_ln_id && c.is_usable)
+        })
+        .await;
+        let channels = a.node().list_channels();
+        assert_eq!(channels.len(), 1, "channel survives the offline box");
+        assert!(
+            !channels[0].is_usable,
+            "A must observe D's Lightning absence"
+        );
+    }
     wait("D's app is unreachable", || async {
         !alice.transport.is_connected(&d_id).await
     })
@@ -2024,12 +2114,12 @@ async fn real_ldk_regtest_held_delivery_when_back() {
         assert!(view["payment_hash"].is_null(), "{view}");
         assert_eq!(view["delivered"], false, "{view}");
         assert_eq!(
-            payment_hashes(a, PaymentDirection::Outgoing).await,
+            payment_hashes(a, PaymentDirection::Outgoing, false).await,
             outgoing_before,
             "offline: no outgoing payment"
         );
         assert_eq!(
-            payment_hashes(d, PaymentDirection::Incoming).await,
+            payment_hashes(&d, PaymentDirection::Incoming, false).await,
             incoming_before,
             "offline: no incoming payment"
         );
@@ -2038,6 +2128,23 @@ async fn real_ldk_regtest_held_delivery_when_back() {
         assert_eq!(capacity(d.node()), d_capacity, "offline: no channel credit");
     }
 
+    if whole_box {
+        // App::stop joined its tasks. Release its last provider handle before
+        // rebuilding with the original config, including storage and listener.
+        wait("D's app released its LDK provider", || async {
+            Arc::strong_count(&d) == 1
+        })
+        .await;
+        drop(d);
+        d = Arc::new(
+            LdkProvider::new(pair.b_config.clone())
+                .await
+                .unwrap()
+                .with_routing_fee_policy(three_node::direct_channel_fee_policy()),
+        );
+        assert_eq!(d.node().node_id(), d_ln_id, "same Lightning node from disk");
+        assert_eq!(capacity(d.node()), d_capacity, "persisted channel balance");
+    }
     dave = app::App::start_with_options(
         &d_dir,
         chain,
@@ -2061,13 +2168,54 @@ async fn real_ldk_regtest_held_delivery_when_back() {
         dave.state.session_manager.has_session(&a_id).await,
         "recipient session restored from disk"
     );
-    three_node::connect(&alice, &dave, "held recipient back on Noise").await;
-    wait("held operation sent", || async {
+    let window_channel_usable = if whole_box {
+        let addr = dave.transport.listen_addr().unwrap().to_string();
+        // Observe A while the ordinary Noise dial runs, without the connect
+        // helper's quote-gate sleep. Never dial/reestablish the LDK peer here.
+        let (connected, usable) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(alice.transport.connect(&d_id, &addr), async {
+                while !alice.transport.is_connected(&d_id).await {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let usable = a
+                    .node()
+                    .list_channels()
+                    .iter()
+                    .any(|c| c.counterparty_node_id == d_ln_id && c.is_usable);
+                println!("window_channel_usable={usable}");
+                konsensus_api::handlers::messages::reconcile_operations(&alice.state)
+                    .await
+                    .unwrap();
+                let (status, view) = alice.get(&uri, true).await;
+                assert_eq!(status, StatusCode::OK, "{view}");
+                let failed = assert_progress(a, &outgoing_before, &view).await;
+                println!(
+                    "whole-box window failed_attempts={failed} row_state={}",
+                    view["state"]
+                );
+                usable
+            })
+        })
+        .await
+        .expect("whole-box recipient reconnects on Noise");
+        connected.unwrap();
+        usable
+    } else {
+        three_node::connect(&alice, &dave, "held recipient back on Noise").await;
+        true
+    };
+    // A whole-box return may need a full 60s peer reconnect interval, plus
+    // channel reestablishment and settlement. Keep the original deadline otherwise.
+    let delivery_timeout = Duration::from_secs(if whole_box { 120 } else { 60 });
+    wait_with_timeout("held operation sent", delivery_timeout, || async {
         konsensus_api::handlers::messages::reconcile_operations(&alice.state)
             .await
             .unwrap();
         let (status, view) = alice.get(&uri, true).await;
         assert_eq!(status, StatusCode::OK, "{view}");
+        if whole_box {
+            assert_progress(a, &outgoing_before, &view).await;
+        }
         assert!(
             !matches!(
                 view["state"].as_str(),
@@ -2097,11 +2245,15 @@ async fn real_ldk_regtest_held_delivery_when_back() {
     assert_eq!(received.envelope.payment_proof.amount_msat, 2_001);
     let hash = hex::encode(received.envelope.payment_proof.payment_hash);
     settle(a, &hash).await;
-    settle(d, &hash).await;
+    settle(&d, &hash).await;
     let outgoing = a.get_payment_status(&hash).await.unwrap();
     let incoming = d.get_payment_status(&hash).await.unwrap();
     assert_eq!(outgoing.direction, PaymentDirection::Outgoing);
     assert_eq!(incoming.direction, PaymentDirection::Incoming);
+    assert_eq!(outgoing.status, PaymentStatus::Settled);
+    assert_eq!(incoming.status, PaymentStatus::Settled);
+    assert_eq!(outgoing.payment_hash, hash);
+    assert_eq!(incoming.payment_hash, hash);
     assert_eq!(outgoing.amount_msat, 2_001);
     assert_eq!(incoming.amount_msat, outgoing.amount_msat);
     assert_eq!(outgoing.fee_msat.unwrap_or(0), 0, "direct channel");
@@ -2116,6 +2268,9 @@ async fn real_ldk_regtest_held_delivery_when_back() {
             .unwrap();
         let (status, view) = alice.get(&uri, true).await;
         assert_eq!(status, StatusCode::OK, "{view}");
+        if whole_box {
+            assert_progress(a, &outgoing_before, &view).await;
+        }
         view["state"] == "acked"
     })
     .await;
@@ -2124,10 +2279,28 @@ async fn real_ldk_regtest_held_delivery_when_back() {
             && capacity(d.node()) == d_capacity + outgoing.amount_msat
     })
     .await;
-    let mut outgoing_expected = outgoing_before;
+    let (_, acked) = alice.get(&uri, true).await;
+    if whole_box {
+        let failed = assert_progress(a, &outgoing_before, &acked).await;
+        println!(
+            "whole-box return failed_attempts={failed} row_state={}",
+            acked["state"]
+        );
+    }
+    let outgoing_after = payment_hashes(a, PaymentDirection::Outgoing, false).await;
+    let incoming_after = payment_hashes(&d, PaymentDirection::Incoming, false).await;
+    let mut outgoing_expected = if whole_box {
+        outgoing_settled_before
+    } else {
+        outgoing_before
+    };
     outgoing_expected.push(hash.clone());
     outgoing_expected.sort();
-    let mut incoming_expected = incoming_before;
+    let mut incoming_expected = if whole_box {
+        incoming_settled_before
+    } else {
+        incoming_before
+    };
     incoming_expected.push(hash.clone());
     incoming_expected.sort();
 
@@ -2146,14 +2319,24 @@ async fn real_ldk_regtest_held_delivery_when_back() {
         assert_eq!(view["payment_hash"], hash);
         assert_eq!(view["delivered"], true, "{view}");
         assert_eq!(
-            payment_hashes(a, PaymentDirection::Outgoing).await,
+            payment_hashes(a, PaymentDirection::Outgoing, whole_box).await,
             outgoing_expected,
             "exactly one new outgoing payment"
         );
         assert_eq!(
-            payment_hashes(d, PaymentDirection::Incoming).await,
+            payment_hashes(&d, PaymentDirection::Incoming, whole_box).await,
             incoming_expected,
             "exactly one new incoming payment"
+        );
+        assert_eq!(
+            payment_hashes(a, PaymentDirection::Outgoing, false).await,
+            outgoing_after,
+            "no further outgoing attempt after ACK"
+        );
+        assert_eq!(
+            payment_hashes(&d, PaymentDirection::Incoming, false).await,
+            incoming_after,
+            "no further incoming attempt after ACK"
         );
         assert_eq!(
             a_capacity - capacity(a.node()),
@@ -2199,7 +2382,11 @@ async fn real_ldk_regtest_held_delivery_when_back() {
     dave.stop().await;
     a.shutdown().await.unwrap();
     d.shutdown().await.unwrap();
-    println!("HELD DELIVERY PASS paid_once=1 offline_paid=0");
+    if whole_box {
+        println!("HELD DELIVERY WHOLE BOX PASS paid_once=1 offline_paid=0 window_channel_usable={window_channel_usable}");
+    } else {
+        println!("HELD DELIVERY PASS paid_once=1 offline_paid=0");
+    }
 }
 
 /// `x` and `y` become contacts the ordinary way: x pays first contact, lists
