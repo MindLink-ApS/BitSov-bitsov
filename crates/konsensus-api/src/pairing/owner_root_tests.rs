@@ -1172,6 +1172,104 @@ fn a_self_approval_request_is_discoverable_by_its_device() {
         .all(|v| v.operation.op_id != spend.operation.op_id));
 }
 
+// ── The node-wide daily total ────────────────────────────────────────────
+
+/// An allowance window for `client_id` of `budget_msat`, per call at most
+/// `per_call`, straight against its allowance.
+fn window_for(svc: &PairingService, client_id: &str, budget_msat: u64, per_call: u64) -> Result<String, NoWindow> {
+    let mut inner = svc.lock();
+    let client = inner.file.clients.iter().find(|c| c.client_id == client_id).unwrap().clone();
+    let terms = GrantTerms::new(budget_msat).per_call(budget_msat.min(per_call)).for_secs(3_600);
+    svc.open_allowance_window(&mut inner, &client, &[Scope::Spend], &terms, now())
+        .unwrap()
+        .map(|op| op.op_id)
+}
+
+/// One shared 2,500 sats a day: the weekly budget's windows on one pairing
+/// and an AI client's allowance on another draw from the same total.
+#[test]
+fn a_weekly_budget_and_an_ai_allowance_share_the_node_total() {
+    let mut f = Fixture::new(false, "console");
+    f.persist();
+    f.svc = open(f.dir.path(), false).with_standing_allowance(true);
+    let op = f.ask(weekly(10_000_000)).unwrap();
+    f.approve(&op).unwrap();
+    let ai = f
+        .svc
+        .create_ticket_remote_pairing_with_allowance(
+            "ai client",
+            &hex::encode(ed25519_dalek::SigningKey::from_bytes(&[41; 32]).verifying_key().to_bytes()),
+            &[42; 32],
+            "ai-ticket",
+            Some(&allowance::AllowanceTerms::from_sats(1_000, 50, 7, now()).unwrap()),
+        )
+        .unwrap()
+        .client_id;
+    f.open_window_at(2_000_000, now()).expect("the weekly budget opens a window");
+    assert_eq!(
+        window_for(&f.svc, &ai, 1_000_000, 50_000),
+        Err(NoWindow::NodeDailyTotal { remaining_msat: 500_000 }),
+        "the AI's own cap has room, the node's total does not"
+    );
+    window_for(&f.svc, &ai, 500_000, 50_000).expect("what is left of the total");
+    // The weekly budget's next window gets back only what its own earlier
+    // window did not use; the AI's 500 stays counted.
+    assert_eq!(
+        f.open_window_at(2_100_000, now()),
+        Err(NoWindow::NodeDailyTotal { remaining_msat: 2_000_000 })
+    );
+    assert!(f.open_window_at(2_000_000, now()).is_ok());
+}
+
+/// Push a grant that drew `msat` from the total through the hook, as the
+/// owner-present self grant does.
+fn draw_through_the_hook(f: &Fixture, msat: u64) {
+    let mut inner = f.svc.lock();
+    let at = now();
+    inner.file.draw_node_total("self-grant", &f.owner.client_id, msat, at).unwrap();
+    inner.file.grants.push(SpendGrant {
+        owner_approval: None,
+        op_id: "self-grant".into(),
+        client_id: f.owner.client_id.clone(),
+        scopes: vec![Scope::Spend],
+        granted_at: at,
+        expires_at: at + 3_600,
+        identity_fingerprint: NODE.into(),
+        epoch: f.owner.epoch,
+        granted_by: format!("device:{}", f.key_id),
+        budget: Some(GrantBudget::from_terms(&GrantTerms::new(msat))),
+        ended: None,
+    });
+    f.svc.persist(&mut inner.file).unwrap();
+}
+
+/// With no owner console to fall back on, the request is refused with the
+/// total's own reason instead of "no owner approval".
+#[test]
+fn without_an_owner_console_the_total_refuses_with_its_own_reason() {
+    let f = Fixture::new(false, "console");
+    let op = f.ask(weekly(10_000_000)).unwrap();
+    f.approve(&op).unwrap();
+    draw_through_the_hook(&f, 2_000_000);
+    let terms = GrantTerms::new(1_000_000).per_call(10_000).for_secs(3_600);
+    let (_, refused) = f
+        .svc
+        .create_budget_elevation_request_with_refusal(&f.requester.client_id, vec![Scope::Spend], Some(terms.clone()))
+        .unwrap();
+    assert_eq!(refused, Some(NoWindow::NodeDailyTotal { remaining_msat: 500_000 }));
+    let Fixture { dir, svc, requester, .. } = f;
+    drop(svc);
+    let svc = PairingService::open_sealed(dir.path(), NODE.into(), false, Some(root().state_seal_key()))
+        .unwrap()
+        .with_owner_approval_key(root().verifying_key())
+        .with_local_owner_device();
+    assert!(matches!(
+        svc.create_budget_elevation_request(&requester.client_id, vec![Scope::Spend], Some(terms)),
+        Err(PairingError::NodeDailyTotal { remaining_msat: 500_000 })
+    ));
+    assert!(svc.allowance_view(&requester.client_id).is_some_and(|v| v.node_daily_remaining_msat == 500_000));
+}
+
 // ---- The weekly total at every use of a window ------------------------------
 
 impl Fixture {
@@ -1322,4 +1420,319 @@ fn a_key_change_stops_an_open_weekly_window_on_a_device_root_start() {
     // When the pause is over the window pays again, until it expires.
     f.set_history(&[&key], None);
     assert!(f.granted());
+}
+
+/// Record that the allowance window `op_id` has actually spent `msat`.
+fn spend_on(f: &Fixture, op_id: &str, msat: u64) {
+    let mut inner = f.svc.lock();
+    let grant = inner.file.grants.iter_mut().find(|g| g.op_id == op_id).unwrap();
+    grant.budget.as_mut().unwrap().used_msat = msat;
+    f.svc.persist(&mut inner.file).unwrap();
+}
+
+/// What every allowance window opened in the last day can spend at most: a
+/// window that still has its meter, the larger of its budget and what it
+/// used; one that was replaced, what it had spent when it was (`spent`).
+fn spendable(f: &Fixture, spent: &std::collections::BTreeMap<String, u64>) -> u64 {
+    let inner = f.svc.lock();
+    let at = now();
+    let metered: std::collections::BTreeMap<&str, u64> = inner
+        .file
+        .grants
+        .iter()
+        .filter(|g| g.granted_by == ALLOWANCE_GRANTED_BY && g.granted_at > at - 86_400)
+        .filter_map(|g| g.budget.as_ref().map(|b| (g.op_id.as_str(), b.budget_msat.max(b.used_msat))))
+        .collect();
+    let replaced: u64 = spent
+        .iter()
+        .filter(|(op, _)| !metered.contains_key(op.as_str()))
+        .map(|(_, msat)| *msat)
+        .sum();
+    metered.values().sum::<u64>() + replaced
+}
+
+fn ai_client(f: &Fixture) -> String {
+    f.svc
+        .create_ticket_remote_pairing_with_allowance(
+            "ai client",
+            &hex::encode(ed25519_dalek::SigningKey::from_bytes(&[41; 32]).verifying_key().to_bytes()),
+            &[42; 32],
+            "ai-ticket",
+            Some(&allowance::AllowanceTerms::from_sats(2_500, 2_500, 7, now()).unwrap()),
+        )
+        .unwrap()
+        .client_id
+}
+
+fn weekly_and_ai() -> (Fixture, String) {
+    let mut f = Fixture::new(false, "console");
+    f.persist();
+    f.svc = open(f.dir.path(), false).with_standing_allowance(true);
+    let op = f.ask(weekly(10_000_000)).unwrap();
+    f.approve(&op).unwrap();
+    let ai = ai_client(&f);
+    (f, ai)
+}
+
+/// The regtest sequence: a weekly-budget window draws 1,000 sats; the AI is
+/// refused 2,000 (1,500 left), opens 1,500 (0 left), then opens 1 more. The
+/// last window replaces the AI's own 1,500 window, which spent nothing: its
+/// unspent reservation is freed, and nothing over the total can be spent.
+#[test]
+fn a_replaced_ai_window_frees_only_what_it_did_not_spend() {
+    let (f, ai) = weekly_and_ai();
+    let mut spent = std::collections::BTreeMap::new();
+    let weekly_window = f.open_window_at(1_000_000, now()).expect("weekly window");
+    spend_on(&f, &weekly_window, 1_000_000);
+    assert_eq!(f.svc.lock().file.node_total_room(now()), 1_500_000);
+    assert_eq!(
+        window_for(&f.svc, &ai, 2_000_000, 2_500_000),
+        Err(NoWindow::NodeDailyTotal { remaining_msat: 1_500_000 })
+    );
+    let first = window_for(&f.svc, &ai, 1_500_000, 2_500_000).expect("what is left");
+    assert_eq!(f.svc.lock().file.node_total_room(now()), 0);
+    assert!(spendable(&f, &spent) <= DAY_TOTAL);
+    // The third draw: it replaces `first`, which spent nothing.
+    spent.insert(first.clone(), 0);
+    let third = window_for(&f.svc, &ai, 1_000, 2_500_000).expect("replaces the AI's own window");
+    let s = spendable(&f, &spent);
+    assert_eq!(s, 1_000_000 + 1_000, "weekly spent + new window; the replaced one keeps 0");
+    assert!(s <= DAY_TOTAL);
+    {
+        let inner = f.svc.lock();
+        assert!(
+            inner.file.grants.iter().filter(|g| g.op_id == first).all(|g| g.budget.is_none() && !g.is_live(now())),
+            "the replaced window can spend nothing more"
+        );
+        assert!(inner.file.grants.iter().any(|g| g.op_id == third && g.is_live(now())));
+        assert_eq!(inner.file.node_total_room(now()), DAY_TOTAL - 1_001_000);
+    }
+    // And the AI cannot now reach past the total with a bigger renewal.
+    assert_eq!(
+        window_for(&f.svc, &ai, 1_600_000, 2_500_000),
+        Err(NoWindow::NodeDailyTotal { remaining_msat: 1_500_000 })
+    );
+}
+
+/// Replacing a window that already spent part of its budget keeps that
+/// spending in the total; only the unspent rest is freed.
+#[test]
+fn a_replaced_window_keeps_what_it_spent_in_the_total() {
+    let (f, ai) = weekly_and_ai();
+    let mut spent = std::collections::BTreeMap::new();
+    let weekly_window = f.open_window_at(1_000_000, now()).unwrap();
+    spend_on(&f, &weekly_window, 1_000_000);
+    let first = window_for(&f.svc, &ai, 1_500_000, 2_500_000).unwrap();
+    spend_on(&f, &first, 600_000);
+    spent.insert(first.clone(), 600_000);
+    assert_eq!(
+        window_for(&f.svc, &ai, 1_500_000, 2_500_000),
+        Err(NoWindow::NodeDailyTotal { remaining_msat: 900_000 }),
+        "1,000 weekly + 600 spent by the replaced window stay counted"
+    );
+    let second = window_for(&f.svc, &ai, 900_000, 2_500_000).expect("exactly what is left");
+    spend_on(&f, &second, 900_000);
+    spent.insert(second.clone(), 900_000);
+    assert_eq!(spendable(&f, &spent), DAY_TOTAL);
+    assert_eq!(f.svc.lock().file.node_total_room(now()), 0);
+    // A third renewal: `second` spent everything, so nothing frees up.
+    assert_eq!(
+        window_for(&f.svc, &ai, 1_000, 2_500_000),
+        Err(NoWindow::NodeDailyTotal { remaining_msat: 0 })
+    );
+    // Durable: after a restart the same holds.
+    let Fixture { dir, svc, .. } = f;
+    drop(svc);
+    let svc = open(dir.path(), false).with_standing_allowance(true);
+    assert_eq!(svc.lock().file.node_total_room(now()), 0);
+    assert_eq!(
+        window_for(&svc, &ai, 1_000, 2_500_000),
+        Err(NoWindow::NodeDailyTotal { remaining_msat: 0 })
+    );
+}
+
+const DAY_TOTAL: u64 = node_total::NODE_DAILY_TOTAL_MSAT;
+
+// ---- The node-wide total at every use, sealed, across a restart -------------
+
+impl Fixture {
+    fn grant_by_id(&self, op_id: &str) -> SpendGrant {
+        self.svc.lock().file.grants.iter().find(|g| g.op_id == op_id).cloned().unwrap()
+    }
+
+    /// Reopen the store, as a restart with the seal key does.
+    fn restarted(self) -> Self {
+        let Fixture { dir, svc, owner, requester, key, key_id } = self;
+        drop(svc);
+        let svc = open(dir.path(), false).with_standing_allowance(true);
+        Fixture { dir, svc, owner, requester, key, key_id }
+    }
+
+    fn bump_total_entry(&self, op_id: &str, by: i64) {
+        let mut inner = self.svc.lock();
+        for e in &mut inner.file.daily_total.as_mut().unwrap().entries {
+            if e.op_id == op_id {
+                e.committed_msat = e.committed_msat.saturating_add_signed(by);
+            }
+        }
+    }
+}
+
+/// Two windows opened under the total, on two pairings, fill it exactly.
+/// Once the ledger counts more than the total across them (a settlement
+/// above a reservation), the spend gate refuses both at their next use, not
+/// only new windows; back within the total, both pay again.
+#[test]
+fn the_gate_refuses_spending_past_the_total_across_open_windows() {
+    let (f, ai) = weekly_and_ai();
+    let weekly_window = f.open_window_at(1_500_000, now()).expect("weekly window");
+    let ai_window = window_for(&f.svc, &ai, 1_000_000, 2_500_000).expect("the rest of the total");
+    let (w, a) = (f.grant_by_id(&weekly_window), f.grant_by_id(&ai_window));
+    assert_eq!(f.svc.lock().file.node_total_room(now()), 0);
+    assert!(f.admits(&w) && f.admits(&a), "exactly the total: both pay");
+    f.bump_total_entry(&weekly_window, 100_000);
+    assert!(!f.admits(&w), "past the total: the weekly window is refused");
+    assert!(!f.admits(&a), "past the total: the AI window is refused");
+    assert!(!f.granted());
+    assert!(f.svc.grant_view_for(&ai).is_none());
+    f.bump_total_entry(&weekly_window, -100_000);
+    assert!(f.admits(&w) && f.admits(&a));
+    // A window the ledger counts below its budget is not one it opened.
+    f.bump_total_entry(&ai_window, -1);
+    assert!(!f.admits(&a));
+    assert!(f.admits(&w));
+}
+
+/// The ledger edited on disk (counts zeroed, entries emptied, the ledger or
+/// its seal removed) does not carry the node's seal. The start removes every
+/// budget an owner device approved, self-approved ones included, counts the
+/// whole total as spent, and no allowance window opens or pays. A spend the
+/// owner approves still works.
+#[test]
+fn a_node_total_edited_on_disk_stops_allowance_spend_not_the_owner_path() {
+    let edits: [(&str, StoreEdit); 4] = [
+        ("zeroed", |raw| {
+            for e in raw["daily_total"]["entries"].as_array_mut().unwrap() {
+                e["committed_msat"] = 0.into();
+            }
+        }),
+        ("emptied", |raw| raw["daily_total"]["entries"] = serde_json::json!([])),
+        ("removed", |raw| {
+            raw.as_object_mut().unwrap().remove("daily_total");
+        }),
+        ("seal removed", |raw| {
+            raw["daily_total"].as_object_mut().unwrap().remove("seal");
+        }),
+    ];
+    let setup = || {
+        let f = Fixture::new(false, "local_first_run");
+        let own = f.ask_self(weekly(10_000_000));
+        assert!(own.operation.self_approval);
+        f.approve(&own).unwrap();
+        assert!(f.owner_window(1_000_000), "self-approved window");
+        let op = f.ask(weekly(10_000_000)).unwrap();
+        f.approve(&op).unwrap();
+        assert!(f.window(1_000_000), "device-approved window");
+        assert_eq!(f.svc.lock().file.node_total_room(now()), 500_000);
+        f
+    };
+    for (name, edit) in edits {
+        let f = edited(setup(), false, edit);
+        assert!(f.allowance().is_none(), "{name}");
+        assert!(!f.svc.lock().file.allowances.contains_key(&f.owner.client_id), "{name}");
+        assert_eq!(f.svc.lock().file.node_total_room(now()), 0, "{name}");
+        assert!(!f.granted(), "{name}");
+        assert!(!f.owner_window(1_000), "{name}");
+        assert!(!f.window(1_000), "{name}");
+        {
+            let inner = f.svc.lock();
+            assert!(
+                inner
+                    .file
+                    .grants
+                    .iter()
+                    .filter(|g| g.granted_by == ALLOWANCE_GRANTED_BY)
+                    .all(|g| !f.svc.permits_spend_grant(&inner, g)),
+                "{name}"
+            );
+        }
+        // The owner path: a spend the owner device approves, outside the total.
+        let op = f.ask(Fixture::spend()).unwrap();
+        f.approve(&op).unwrap();
+        assert!(f.granted(), "{name}");
+        // The lock is written down: another start finds the same.
+        let f = edited(f, false, |_| {});
+        assert_eq!(f.svc.lock().file.node_total_room(now()), 0, "{name}");
+        assert!(f.granted(), "{name}");
+    }
+    // Unedited, the same store reopens with both budgets and its room.
+    let f = edited(setup(), false, |_| {});
+    assert!(f.allowance().is_some());
+    assert!(f.svc.lock().file.allowances.contains_key(&f.owner.client_id));
+    assert!(f.granted());
+    assert_eq!(f.svc.lock().file.node_total_room(now()), 500_000);
+}
+
+/// A restart keeps the ledger, its seal and its gate: what the windows spent
+/// still fills the total, the windows still pay within it, and nothing new
+/// opens.
+#[test]
+fn a_restart_keeps_the_node_total() {
+    let (f, ai) = weekly_and_ai();
+    let weekly_window = f.open_window_at(1_500_000, now()).unwrap();
+    let ai_window = window_for(&f.svc, &ai, 1_000_000, 2_500_000).unwrap();
+    spend_on(&f, &weekly_window, 1_500_000);
+    spend_on(&f, &ai_window, 1_000_000);
+    let before = f.svc.lock().file.daily_total.clone().unwrap().entries;
+    let f = f.restarted();
+    assert!(f.allowance().is_some(), "the seal held: the weekly budget stays");
+    assert_eq!(f.svc.lock().file.daily_total.clone().unwrap().entries, before);
+    assert_eq!(f.svc.lock().file.node_total_room(now()), 0);
+    assert!(f.admits(&f.grant_by_id(&weekly_window)));
+    assert!(f.admits(&f.grant_by_id(&ai_window)));
+    assert_eq!(
+        window_for(&f.svc, &ai, 1_000, 2_500_000),
+        Err(NoWindow::NodeDailyTotal { remaining_msat: 0 })
+    );
+    assert_eq!(f.open_window_at(1_000, now()), Err(NoWindow::NodeDailyTotal { remaining_msat: 0 }));
+}
+
+/// A store written before the node-wide total (version 9, owner key history
+/// and a live weekly window included) is an upgrade, not an edit: the first
+/// start starts the ledger from the allowance ledgers, keeps the weekly
+/// budget, and counts the open window against the total, nothing more. The
+/// same store at version 10 without its ledger still fails closed.
+#[test]
+fn a_store_from_before_the_total_is_upgraded_not_read_as_edited() {
+    let setup = || {
+        let f = Fixture::new(false, "local_first_run");
+        let op = f.ask(weekly(10_000_000)).unwrap();
+        f.approve(&op).unwrap();
+        assert!(f.window(1_000_000), "device-approved window");
+        assert_eq!(f.svc.lock().file.node_total_room(now()), DAY_TOTAL - 1_000_000);
+        f
+    };
+    let f = edited(setup(), false, |raw| {
+        assert!(raw["owner_keys"].is_object());
+        raw.as_object_mut().unwrap().remove("daily_total");
+        raw["version"] = 9.into();
+    });
+    {
+        let inner = f.svc.lock();
+        let total = inner.file.daily_total.as_ref().expect("the ledger started");
+        assert!(total.entries.iter().all(|e| e.op_id != "unsealed-ledger"), "read as edited");
+    }
+    assert!(f.allowance().is_some(), "the weekly budget stays");
+    assert!(f.granted(), "the open window still pays");
+    assert_eq!(f.svc.lock().file.node_total_room(now()), DAY_TOTAL - 1_000_000);
+    // Written back sealed: a restart finds the same.
+    let f = f.restarted();
+    assert!(f.allowance().is_some());
+    assert_eq!(f.svc.lock().file.node_total_room(now()), DAY_TOTAL - 1_000_000);
+
+    let f = edited(setup(), false, |raw| {
+        raw.as_object_mut().unwrap().remove("daily_total");
+    });
+    assert!(f.allowance().is_none());
+    assert_eq!(f.svc.lock().file.node_total_room(now()), 0);
 }

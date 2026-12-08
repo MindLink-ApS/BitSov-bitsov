@@ -94,7 +94,7 @@ pub const CALL_TAIL_SECS: i64 = 240 * 60 + 60;
 pub const MAX_LEDGER_WINDOWS: usize = 512;
 
 /// `op_id` of the entry that merges ended windows (never a grant's id).
-const AGGREGATE_WINDOW: &str = "earlier-windows";
+pub(super) const AGGREGATE_WINDOW: &str = "earlier-windows";
 
 /// Domain of a device-approved budget's seal.
 const WEEKLY_SEAL_DOMAIN: &str = "device-weekly-budget";
@@ -309,6 +309,10 @@ pub enum NoWindow {
     OverDailyCap { remaining_msat: u64 },
     /// The weekly budget has no room left for this budget.
     OverWeeklyCap { remaining_msat: u64 },
+    /// The node-wide daily total, shared by every pairing's allowance
+    /// windows and every other grant that draws from it, has no room left
+    /// for this budget (see [`super::node_total`]).
+    NodeDailyTotal { remaining_msat: u64 },
     /// A live window the owner wrote governs this pairing; the allowance
     /// does not replace it.
     OwnerWindow,
@@ -592,10 +596,15 @@ pub struct AllowanceView {
     /// Room left in the weekly budget, if one is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weekly_remaining_msat: Option<u64>,
+    /// The node-wide daily total every allowance window draws from, msat.
+    pub node_daily_msat: u64,
+    /// Room left under it now, msat. A window opens only within both this
+    /// and `remaining_msat`.
+    pub node_daily_remaining_msat: u64,
 }
 
 impl AllowanceView {
-    pub(crate) fn of(allowance: &StandingAllowance, now: i64) -> Self {
+    pub(crate) fn of(allowance: &StandingAllowance, node_room_msat: u64, now: i64) -> Self {
         Self {
             daily_msat: allowance.terms.daily_msat,
             per_call_max_msat: allowance.terms.per_call_max_msat,
@@ -605,6 +614,8 @@ impl AllowanceView {
             remaining_msat: allowance.remaining_msat(now),
             weekly_msat: allowance.weekly_msat,
             weekly_remaining_msat: allowance.weekly_room(&Default::default()),
+            node_daily_msat: super::node_total::NODE_DAILY_TOTAL_MSAT,
+            node_daily_remaining_msat: node_room_msat,
         }
     }
 }
@@ -732,7 +743,8 @@ impl super::PairingFile {
         serde_json::json!({"client_id": client_id, "allowance": record, "grants": grants})
     }
 
-    /// Seal every device-approved budget and the owner key history with `key`.
+    /// Seal every device-approved budget, the owner key history and the
+    /// node-wide daily total with `key`.
     pub(super) fn seal_state(&mut self, key: &[u8; 32]) {
         let seals: Vec<(String, String)> = self
             .allowances
@@ -751,6 +763,7 @@ impl super::PairingFile {
         if let Some(history) = self.owner_keys.as_mut() {
             history.seal_with(key);
         }
+        self.seal_node_total(key);
     }
 
     /// Drop every device-approved budget whose seal does not hold for `key`:
@@ -925,6 +938,11 @@ impl super::PairingFile {
                     b.call_reservations.values().any(|c| format!("{}:{}", c.terms.peer, c.terms.call_id) == *key)
                 })
             });
+        }
+        // The node-wide total follows every ledger before any of them merges
+        // its old windows, so it sees each window's last record.
+        self.settle_node_total(now);
+        for allowance in self.allowances.values_mut() {
             // Every write records the time it saw (see `observe`).
             allowance.observe(now);
             allowance.forget_old_windows(now);
@@ -1020,7 +1038,8 @@ impl super::PairingService {
         let inner = self.lock();
         let client = inner.file.clients.iter().find(|c| c.client_id == client_id)?;
         let allowance = inner.file.allowances.get(client_id)?;
-        (allowance.epoch == client.epoch).then(|| AllowanceView::of(allowance, now))
+        (allowance.epoch == client.epoch)
+            .then(|| AllowanceView::of(allowance, inner.file.node_total_room(now), now))
     }
 
     /// Open a spend window from the client's allowance, if the request fits
@@ -1126,6 +1145,21 @@ impl super::PairingService {
                 return self.refuse_window(inner, &client.client_id, observed_before, NoWindow::OverWeeklyCap { remaining_msat: remaining });
             }
         }
+        // The node-wide total, shared by every pairing: what the donors keep
+        // counts there too, by the same numbers as in their own ledger.
+        prepared.settle_node_total(now);
+        let total = prepared.daily_total.clone().unwrap_or_default();
+        if !total.has_slot(now) {
+            return self.refuse_window(inner, &client.client_id, observed_before, NoWindow::OutsideTerms("too many windows across the node in the last day"));
+        }
+        let remaining = total.room(&renewal.donors_counted, now);
+        if renewal.counted > remaining {
+            return self.refuse_window(inner, &client.client_id, observed_before, NoWindow::NodeDailyTotal { remaining_msat: remaining });
+        }
+        let allowance = prepared
+            .allowances
+            .get_mut(&client.client_id)
+            .expect("checked above under the same lock");
         // Publish: each donor window counts what stayed with it, the new
         // window its budget or what it carries if that is more.
         for donor in &renewal.donors {
@@ -1133,6 +1167,8 @@ impl super::PairingService {
         }
         allowance.open_window(&op_id, renewal.counted, now);
         prepared.grants.push(renewal.grant);
+        // The new window joins the node-wide total now, under this lock.
+        prepared.settle_node_total(now);
         inner.file = prepared;
         if let Err(error) = self.persist(&mut inner.file) {
             inner.file = before;
@@ -1260,8 +1296,10 @@ impl super::PairingService {
             .iter()
             .filter_map(|donor| {
                 let window = allowance?.windows.iter().find(|w| w.op_id == donor.op_id)?;
+                // What the donor spent stays with it, a settlement above its
+                // reservation included: never clamped back to its budget.
                 let kept = match window.ended_at {
-                    None => window.committed_msat.min(donor.used_msat.saturating_sub(donor.moved_msat)),
+                    None => donor.used_msat.saturating_sub(donor.moved_msat),
                     Some(_) => window.committed_msat.saturating_sub(donor.moved_msat),
                 };
                 Some((donor.op_id.clone(), kept))

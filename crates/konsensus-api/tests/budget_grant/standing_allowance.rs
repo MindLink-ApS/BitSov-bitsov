@@ -608,3 +608,41 @@ async fn each_recipient_cap_bounds_the_request_by_what_is_left_of_it() {
         .await;
     }
 }
+
+/// Two apps with their own allowances share one node-wide daily total. The
+/// second app's request is told why no window opened, and still reaches the
+/// owner, whose console grant stays outside the total.
+#[tokio::test]
+async fn a_second_app_is_held_to_the_node_daily_total() {
+    let (fx, first, first_key) = with_allowance(true).await;
+    assert!(capabilities(&fx).await.contains(&json!(konsensus_api::pairing::node_total::CAPABILITY)));
+    let second_key = SigningKey::from_bytes(&[0x71; 32]);
+    let second = fx
+        .service
+        .create_ticket_remote_pairing_with_allowance(
+            "laptop",
+            &hex::encode(second_key.verifying_key().to_bytes()),
+            &[0x72; 32],
+            "second-ticket",
+            Some(&AllowanceTerms::owner_defaults(chrono::Utc::now().timestamp())),
+        )
+        .unwrap()
+        .client_id;
+    let ask = |budget: u64| json!({"scopes": ["spend"], "budget": {"budget_msat": budget, "per_call_max_msat": budget.min(700_000), "ttl_secs": 3_600}});
+    let read = fx.token_as(&first, &first_key).await;
+    let (status, op) = fx.call("POST", "/api/v1/pair/elevation-request", Some(ask(2_000_000)), Some(&read)).await;
+    assert_eq!(status, StatusCode::OK, "{op}");
+    assert!(op.get("allowance_refusal").is_none(), "{op}");
+
+    let read = fx.token_as(&second, &second_key).await;
+    let (status, op) = fx.call("POST", "/api/v1/pair/elevation-request", Some(ask(1_000_000)), Some(&read)).await;
+    assert_eq!(status, StatusCode::OK, "{op}");
+    assert_eq!(op["allowance_refusal"], json!({"reason": "node_daily_total", "remaining_msat": 500_000}), "{op}");
+    assert!(op["owner_action"].as_str().unwrap().contains("konsensus grant"), "{op}");
+    let view = fx.service.allowance_view(&second).unwrap();
+    assert_eq!((view.remaining_msat, view.node_daily_msat, view.node_daily_remaining_msat), (2_500_000, 2_500_000, 500_000));
+    let (status, op) = fx.call("POST", "/api/v1/pair/elevation-request", Some(ask(500_000)), Some(&read)).await;
+    assert_eq!(status, StatusCode::OK, "{op}");
+    assert!(op.get("allowance_refusal").is_none(), "{op}");
+    assert!(op["owner_action"].as_str().unwrap().starts_with("none:"), "{op}");
+}

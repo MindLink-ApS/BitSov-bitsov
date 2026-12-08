@@ -2434,3 +2434,149 @@ async fn a_store_edited_after_setup_still_fails_closed() {
         assert!(restarted.owner_key_cooldown_until().is_some(), "{name}: pause lost on restart");
     }
 }
+
+/// What the node-wide daily total has left right now, and whether a start
+/// counted the whole day as spent because its ledger failed the seal.
+fn node_total(service: &PairingService) -> (u64, bool) {
+    let file = service.snapshot();
+    let now = chrono::Utc::now().timestamp();
+    let tampered = file
+        .daily_total
+        .as_ref()
+        .is_some_and(|t| t.entries.iter().any(|e| e.op_id == "unsealed-ledger"));
+    (file.node_total_room(now), tampered)
+}
+
+/// Setup seals the node-wide daily total with the rest of the store: the
+/// first start that unlocks the owner key finds the full 2,500 sats free and
+/// nothing counted as spent, without rewriting the store, and so does a
+/// restart after it.
+#[tokio::test]
+async fn the_first_start_after_setup_has_the_whole_node_total() {
+    let full = pairing::node_total::NODE_DAILY_TOTAL_MSAT;
+    assert_eq!(full, 2_500_000);
+    for enroll_device in [true, false] {
+        let case = format!("enroll_device={enroll_device}");
+        let dir = tempfile::tempdir().unwrap();
+        let (phrase, fingerprint, _, _) = first_run(dir.path(), enroll_device).await;
+        let written = store(dir.path());
+        let raw: Value = serde_json::from_str(&written).unwrap();
+        assert!(raw["daily_total"]["seal"].is_string(), "{case}: setup left the ledger unsealed");
+
+        let first = keyed_start(dir.path(), &phrase, &fingerprint, true);
+        assert_eq!(node_total(&first), (full, false), "{case}");
+        assert_eq!(store(dir.path()), written, "{case}: first start rewrote the store");
+        drop(first);
+
+        let restarted = keyed_start(dir.path(), &phrase, &fingerprint, true);
+        assert_eq!(node_total(&restarted), (full, false), "{case}: restart");
+    }
+}
+
+/// The ledger setup sealed, edited afterwards, still fails closed: the next
+/// start with the key counts the whole day as spent, and a restart keeps it.
+#[tokio::test]
+async fn a_node_total_edited_after_setup_still_fails_closed() {
+    type Edit = fn(&mut Value);
+    let edits: [(&str, Edit); 4] = [
+        ("seal dropped", |raw| {
+            raw["daily_total"].as_object_mut().unwrap().remove("seal");
+        }),
+        ("seal of another key", |raw| {
+            raw["daily_total"]["seal"] = json!("00".repeat(32));
+        }),
+        ("ledger taken out", |raw| {
+            raw.as_object_mut().unwrap().remove("daily_total");
+        }),
+        ("entry added", |raw| {
+            raw["daily_total"]["entries"] = json!([{
+                "op_id": "edited",
+                "client_id": "",
+                "opened_at": 0,
+                "committed_msat": 0,
+                "ended_at": 0
+            }]);
+        }),
+    ];
+    for (name, edit) in edits {
+        let dir = tempfile::tempdir().unwrap();
+        let (phrase, fingerprint, _, _) = first_run(dir.path(), true).await;
+        let path = dir.path().join("pairing/clients.json");
+        let mut raw: Value = serde_json::from_str(&store(dir.path())).unwrap();
+        edit(&mut raw);
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let first = keyed_start(dir.path(), &phrase, &fingerprint, true);
+        assert_eq!(node_total(&first), (0, true), "{name}");
+        drop(first);
+        let restarted = keyed_start(dir.path(), &phrase, &fingerprint, true);
+        assert_eq!(node_total(&restarted), (0, true), "{name}: lost on restart");
+    }
+}
+
+/// A start without the owner key cannot seal, yet its run may still change
+/// the node-wide daily total (here it revokes the window the keyed start
+/// opened, which ends its ledger entry). The next start with the key must then count at most
+/// one full day as used and never leave more room than the day has: what was
+/// drawn plus what is left stays within 2,500 sats, on that start and after a
+/// restart.
+#[tokio::test]
+async fn an_unkeyed_run_that_changes_the_node_total_never_overspends() {
+    let full = pairing::node_total::NODE_DAILY_TOTAL_MSAT;
+    let unsealed = |service: &PairingService| {
+        service
+            .snapshot()
+            .daily_total
+            .as_ref()
+            .map_or(0, |t| t.entries.iter().filter(|e| e.op_id == "unsealed-ledger").count())
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (phrase, fingerprint, client, device) = first_run(dir.path(), true).await;
+    {
+        let keyed = keyed_start(dir.path(), &phrase, &fingerprint, true);
+        self_approve_weekly(&keyed, &client, device.as_ref().unwrap());
+        assert_eq!(node_total(&keyed), (full - 1_000_000, false));
+    }
+    let ledger_before = serde_json::from_str::<Value>(&store(dir.path())).unwrap()["daily_total"].clone();
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        let unkeyed = PairingService::open(dir.path(), fingerprint.clone(), true).unwrap();
+        // Without the owner key no window opens, but the run can still end
+        // the one the keyed start opened, which ends its ledger entry.
+        let opened = window_opens(&unkeyed, &client);
+        let revoked = unkeyed.revoke_grants(Some(&client)).unwrap();
+        drop(unkeyed);
+        let ledger_after = serde_json::from_str::<Value>(&store(dir.path())).unwrap()["daily_total"].clone();
+        println!(
+            "UNKEYED RUN window_opened={opened} revoked={revoked} ledger_changed={}",
+            ledger_after != ledger_before
+        );
+        assert!(!opened, "a start without the owner key opened a window");
+        assert_ne!(ledger_after, ledger_before, "the unkeyed run must change the ledger for this test");
+    }
+    for start in 1..=2 {
+        let keyed = keyed_start(dir.path(), &phrase, &fingerprint, true);
+        let (room, _) = node_total(&keyed);
+        let drawn: u64 = keyed.snapshot().daily_total.as_ref().map_or(0, |t| {
+            t.entries
+                .iter()
+                .filter(|e| e.op_id != "unsealed-ledger")
+                .map(|e| e.committed_msat)
+                .sum()
+        });
+        println!("UNKEYED RUN keyed start {start}: room={room} drawn={drawn} unsealed_entries={}", unsealed(&keyed));
+        assert!(unsealed(&keyed) <= 1, "start {start}: more than one full day counted");
+        assert!(room <= full, "start {start}");
+        assert!(
+            room == 0 || room + drawn.min(full) <= full,
+            "start {start}: room {room} + drawn {drawn} exceeds the day"
+        );
+        // Spending what is left never takes the day past the total.
+        let mut opened = 0;
+        while opened < 4 && window_opens(&keyed, &client) {
+            opened += 1;
+        }
+        let (after, _) = node_total(&keyed);
+        assert!(after <= room, "start {start}: room grew from {room} to {after}");
+    }
+}

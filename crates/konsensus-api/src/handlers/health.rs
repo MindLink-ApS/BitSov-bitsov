@@ -447,6 +447,7 @@ async fn status(
                 crate::pairing::approval::BREAKER_RESET_CAPABILITY,
                 crate::pairing::approval::WEEKLY_BUDGET_CAPABILITY,
                 crate::pairing::approval::WEEKLY_BUDGET_SELF_CAPABILITY,
+                crate::pairing::node_total::CAPABILITY,
                 "storage_list_diagnostics_v1",
                 "offline_readiness_v1",
                 "message_operations_v1",

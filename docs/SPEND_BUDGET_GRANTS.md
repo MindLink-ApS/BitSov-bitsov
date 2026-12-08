@@ -564,3 +564,69 @@ The new fields are optional in `pairing/clients.json`, and the file version
 does not change: an older node ignores the allowance (and drops it on its
 next write); a window it finds is treated like a console window, so it is
 honoured on an owner-run node until it expires, never longer than 24 hours.
+
+## One daily total for the whole node
+
+Each allowance has its own daily cap, counted per pairing. On top of that, the
+node keeps **one total of 2,500 sats over any rolling 24 hours** that every
+window an allowance opens draws from, on every pairing:
+
+- windows of a console allowance (`pair-ticket --allow`, also the way an AI
+  client is given an allowance);
+- windows of a weekly budget an owner device approved;
+- any other grant whose writer draws from it before writing the grant. The
+  owner-present self grant is meant to do this.
+
+Spend grants the owner confirms at the console (`konsensus grant`) stay
+outside the total: they neither count against it nor are refused by it.
+
+The total counts the same way as an allowance's own cap: a window counts its
+whole budget while it can spend, what it used once it has ended, and keeps
+counting until 24 hours after its end plus the longest call. A renewal counts
+what the earlier window kept, not both budgets. A window opens only if its
+budget fits both its allowance's room and the total's room. Two apps, or an
+app and an AI client, therefore cannot spend more than 2,500 sats together in
+any 24 hours, and neither can a pairing that was revoked and paired again:
+revoking a pairing, replacing its allowance or ending a grant never removes
+what its windows could have spent.
+
+The total is stored in `pairing/clients.json` (`daily_total`), so a restart
+does not reset it. A window joins the total when it opens and counts by its own
+record, never by comparing its opening time with the clock: a window opened
+while the clock was set back still counts. Old entries are merged, never
+dropped, at the latest of their ends, so a clock that jumps forward and comes
+back finds them counting again. A store from before the total (any version
+below 10, one that holds the owner key history included) starts from every
+allowance window, earlier merged windows included, even those that do not count
+at that moment, so a clock corrected after the upgrade finds them counting.
+
+The total is checked at every use of a window, in the same spend gate as a
+weekly budget's ledger, not only when the window opens: the ledger must hold
+exactly one entry for the window, on its pairing, counting at least its budget
+while it can spend, and everything that counts must add up to no more than
+2,500 sats. Otherwise the window pays nothing more, whichever pairing it is on.
+
+On a start that holds the owner key, the ledger carries the node's seal, as the
+owner key history and device-approved budgets do (see
+[OWNER-APPROVALS](v2/OWNER-APPROVALS.md)). A ledger edited on disk, emptied,
+removed from a v10 store or stripped of its seal fails closed at the next such
+start: every budget an owner device approved (self-approved ones included) is
+removed, the whole total counts as spent from that start for the next day, and
+until then no allowance window opens or pays. Spend the owner approves, at the
+console or from an owner device, is outside the total and still works. A start
+without the owner key writes the ledger without a new seal, so the next start
+with the key treats a ledger it changed as edited.
+
+When the total has no room:
+
+- on a node with an owner console, the request takes the owner path as
+  before, and the `POST /api/v1/pair/elevation-request` response adds
+  `"allowance_refusal": {"reason": "node_daily_total", "remaining_msat": N}`;
+- on a node without one, the request is refused with HTTP 409 and
+  `reason: node_daily_total`.
+
+`GET /api/v1/pair/grant` adds `node_daily_msat` (2,500,000) and
+`node_daily_remaining_msat` to `allowance`. `GET /api/v1/status` lists
+`node_daily_total_v1`. The total is a fixed node default in this version.
+Pairing storage moves to v10; an older node refuses the store rather than drop
+the total.

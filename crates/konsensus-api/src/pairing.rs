@@ -68,6 +68,9 @@ pub mod console;
 mod call_spend;
 pub(crate) use call_spend::CallRenewRefusal;
 pub mod device;
+pub mod node_total;
+#[cfg(test)]
+mod node_total_tests;
 pub mod owner_keys;
 pub mod state_seal;
 pub mod second_device;
@@ -302,6 +305,17 @@ pub enum PairingError {
         /// Unix seconds the cooldown ends.
         until: i64,
     },
+    /// The node-wide daily total (2,500 sats over any rolling 24 hours,
+    /// shared by every allowance window and device-approved grant) has no
+    /// room for this window, and there is no owner console to ask instead.
+    #[error(
+        "node_daily_total: the node's shared daily total has {remaining_msat} msat left, less \
+         than this window needs. It frees up as earlier spending passes 24 hours"
+    )]
+    NodeDailyTotal {
+        /// Room left under the total, msat.
+        remaining_msat: u64,
+    },
     /// Durable state could not be read or written.
     #[error("pairing store error: {0}")]
     Io(String),
@@ -347,6 +361,7 @@ impl From<PairingError> for PairingRefusal {
             PairingError::BindingMismatch => "pairing_refused:BindingMismatch",
             PairingError::OwnerApprovalUnavailable => "pairing_refused:OwnerApprovalUnavailable",
             PairingError::OwnerKeyCooldown { .. } => owner_keys::KEY_COOLDOWN,
+            PairingError::NodeDailyTotal { .. } => node_total::REASON,
         };
         Self::new(error, reason)
     }
@@ -630,6 +645,12 @@ pub struct PairingFile {
     /// before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_keys: Option<owner_keys::OwnerKeyHistory>,
+    /// The node-wide daily total every allowance window, and every other
+    /// grant that draws from it, counts against (see [`node_total`]).
+    /// Absent in files written before it existed; the first write starts it
+    /// from the allowance ledgers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_total: Option<node_total::NodeDailyTotal>,
 }
 
 impl PairingFile {
@@ -751,7 +772,9 @@ impl PairingFile {
 /// 9: owner device key history (key-change cooldown) and weekly budgets an
 /// owner device approved. An older node must refuse the store: it would drop
 /// the history and could not read a device-approved budget.
-pub const PAIRING_FILE_VERSION: u32 = 9;
+/// 10: the node-wide daily total. An older node must refuse the store: it
+/// would drop the ledger, and with it what was spent in the last day.
+pub const PAIRING_FILE_VERSION: u32 = 10;
 
 /// A pending pairing request. Held in memory; the challenge itself lives in the
 /// protected file under `data_dir`, which is the actual control.
@@ -1175,6 +1198,7 @@ impl PairingService {
                 ..PairingFile::default()
             }
         };
+        let version_on_disk = file_path.exists().then_some(file.version);
 
         // Check the seals before anything changes the store. A pause or a
         // ledger edited on disk fails closed here.
@@ -1195,6 +1219,26 @@ impl PairingService {
                      was removed and the owner can approve a new one"
                 );
             }
+            if let Some(version) = version_on_disk {
+                if file.verify_node_total(key, version, chrono::Utc::now().timestamp()) {
+                    seals_failed = true;
+                    // As with an edited weekly ledger, every budget an owner
+                    // device approved goes; the owner approves a new one.
+                    file.allowances.retain(|_, a| a.owner_approval.is_none());
+                    tracing::warn!(
+                        "the node-wide daily total in the pairing store does not carry this \
+                         node's seal; budgets owner devices approved were removed, the total \
+                         counts as spent for the next day, and until then only windows the \
+                         owner approves open"
+                    );
+                }
+            }
+        }
+        // A store from before the node-wide total starts it now, so a window
+        // already open is in the ledger the spend gate reads.
+        let total_started = file.daily_total.is_none() && !file.allowances.is_empty();
+        if total_started {
+            file.settle_node_total(chrono::Utc::now().timestamp());
         }
         // This run counts what is left of a pause from now.
         if let Some(history) = file.owner_keys.as_mut() {
@@ -1282,7 +1326,7 @@ impl PairingService {
             chrono::Utc::now().timestamp(),
             false,
         ) && service.file_path.exists();
-        if funding_upgraded || consumed_upgraded || owner_keys_noted || seals_failed {
+        if funding_upgraded || consumed_upgraded || owner_keys_noted || seals_failed || total_started {
             service.persist(&mut service.lock_without_cleanup().file)?;
         }
         service.prune_expired_grants()?;
@@ -1315,12 +1359,15 @@ impl PairingService {
     /// Deployment gate shared by scopes, grant views, staging, reservation and dispatch.
     fn permits_spend_grant(&self, inner: &Inner, grant: &SpendGrant) -> bool {
         if grant.granted_by == allowance::ALLOWANCE_GRANTED_BY {
-            return match &grant.owner_approval {
+            let admitted = match &grant.owner_approval {
                 None => self.allowance_windows_honoured(),
                 // A weekly budget's window: its receipt, its budget and its
                 // ledger, checked on every use.
                 Some(receipt) => self.weekly_window_admitted(inner, grant, receipt),
             };
+            // Every allowance window draws from the node-wide daily total,
+            // checked on every use as well as when the window opens.
+            return admitted && inner.file.node_total_admits(grant, chrono::Utc::now().timestamp());
         }
         if let Some(receipt) = &grant.owner_approval {
             return (self.owner_control_enabled || self.local_owner_device)
@@ -2942,6 +2989,20 @@ impl PairingService {
         scopes: Vec<Scope>,
         proposed_terms: Option<GrantTerms>,
     ) -> Result<PendingElevation, PairingError> {
+        self.create_budget_elevation_request_with_refusal(client_id, scopes, proposed_terms)
+            .map(|(op, _)| op)
+    }
+
+    /// [`Self::create_budget_elevation_request`], also saying why the
+    /// client's standing allowance did not open the window, when it has one
+    /// and it did not. Without an owner console to ask instead, a request
+    /// the node-wide daily total refused fails with that reason.
+    pub fn create_budget_elevation_request_with_refusal(
+        &self,
+        client_id: &str,
+        scopes: Vec<Scope>,
+        proposed_terms: Option<GrantTerms>,
+    ) -> Result<(PendingElevation, Option<allowance::NoWindow>), PairingError> {
         let proposed_terms = proposed_terms
             .map(GrantTerms::normalized)
             .transpose()
@@ -2980,12 +3041,17 @@ impl PairingService {
             .ok_or(PairingError::UnknownClient)?;
         // Inside an owner-set standing allowance the node opens the window
         // itself; anything outside it takes the owner path below, unchanged.
+        let mut refused = None;
         if let Some(terms) = proposed_terms.as_ref() {
-            if let Ok(op) = self.open_allowance_window(&mut inner, &client, &scopes, terms, now)? {
-                return Ok(op);
+            match self.open_allowance_window(&mut inner, &client, &scopes, terms, now)? {
+                Ok(op) => return Ok((op, None)),
+                Err(why) => refused = Some(why),
             }
         }
         if !self.owner_control_enabled {
+            if let Some(allowance::NoWindow::NodeDailyTotal { remaining_msat }) = refused {
+                return Err(PairingError::NodeDailyTotal { remaining_msat });
+            }
             return Err(PairingError::OwnerApprovalUnavailable);
         }
         // Hold the same lock through check and insertion so concurrent requests
@@ -3026,7 +3092,7 @@ impl PairingService {
             inner.owner_confirmations.remove(&op.op_id);
             return Err(error);
         }
-        Ok(op)
+        Ok((op, refused))
     }
 
     /// Read this client's elevation status. Other clients and unknown IDs receive
