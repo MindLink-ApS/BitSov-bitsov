@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 # Integration-test clock injection; production builds use the system clock.
-test-support = []
+test-support = ["konsensus-core/test-support"]
 
 [dependencies]
 konsensus-core = { path = "../konsensus-core" }

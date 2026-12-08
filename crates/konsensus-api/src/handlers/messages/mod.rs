@@ -27,6 +27,9 @@ pub(crate) mod caps;
 mod admission_journal;
 mod compose;
 pub(crate) mod operations;
+mod relay;
+pub use operations::relay::control as relay_control;
+pub use operations::relay_control_owns_retry;
 pub use operations::reconcile_operations;
 mod query;
 mod receive;
@@ -142,6 +145,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/v1/messages/operations/:id", get(operations::get_operation))
         .route("/api/v1/messages/operations/:id/abandon", post(operations::abandon_operation))
         .route("/api/v1/messages/resync", post(resync::resync_messages))
+        .route("/api/v1/messages/relay/quote", post(relay::quote))
         .route("/api/v1/messages/first-contact/quote", post(compose::first_contact_quote))
         .route(
             "/api/v1/messages/:id",

@@ -262,6 +262,32 @@ impl MeteredSpend {
             })
     }
 
+    /// Relay control charges belong to the same compose consent as the message.
+    pub(crate) fn check_relay_total(
+        &self,
+        state: &AppState,
+        total_msat: u64,
+    ) -> Result<(), ApiError> {
+        self.refuse_call_block_only()?;
+        let Meter::Grant { client_id, .. } = &self.meter else {
+            return Ok(());
+        };
+        let grant = state
+            .pairing
+            .as_ref()
+            .and_then(|service| service.grant_view_for(client_id))
+            .ok_or(ApiError::BudgetExceeded(BudgetRefusal::NoGrant))?;
+        let maximum = grant
+            .per_call_max_msat
+            .min(grant.message_per_payment_max_msat);
+        if total_msat > maximum {
+            return Err(ApiError::BudgetExceeded(BudgetRefusal::PerCall {
+                max_msat: maximum,
+            }));
+        }
+        Ok(())
+    }
+
     pub(crate) fn debit_operation(&self, state: &AppState, charges: Vec<Charge>, approval: Option<FirstContactAuthorization>, cap: Option<u64>, operation: &crate::handlers::messages::operations::Operation) -> Result<Debit, ApiError> {
         self.refuse_call_block_only()?;
         if let Meter::CallClosing { grant_op_id, peer, call_id } = &self.meter {
