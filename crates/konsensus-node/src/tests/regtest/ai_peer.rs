@@ -394,17 +394,25 @@ async fn automated_client_pays_stranger_under_owner_allowance() {
 type RoutedLedger = BTreeMap<String, (u64, PaymentDirection, u64)>;
 type RoutedPayments = BTreeMap<String, (u64, u64)>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParkedPaymentMethod {
+    InvoicePay,
+    Keysend,
+}
+
 /// Delay one successful wallet response after LDK has dispatched the payment.
 /// Cancellation here loses the response, not the HTLC. Errors pass through so
 /// a private-route keysend refusal can still fall back to a real invoice.
 struct ParkAfterDispatch {
     inner: Arc<LdkProvider>,
-    park_next: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<PaymentDetails>>>,
+    park_next: std::sync::Mutex<
+        Option<tokio::sync::oneshot::Sender<(ParkedPaymentMethod, PaymentDetails)>>,
+    >,
     payment_calls: AtomicUsize,
 }
 
 impl ParkAfterDispatch {
-    fn arm(&self) -> tokio::sync::oneshot::Receiver<PaymentDetails> {
+    fn arm(&self) -> tokio::sync::oneshot::Receiver<(ParkedPaymentMethod, PaymentDetails)> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         assert!(self.park_next.lock().unwrap().replace(tx).is_none());
         rx
@@ -412,12 +420,13 @@ impl ParkAfterDispatch {
 
     async fn after_dispatch(
         &self,
+        method: ParkedPaymentMethod,
         result: Result<PaymentDetails, LightningError>,
     ) -> Result<PaymentDetails, LightningError> {
         if let Ok(details) = &result {
             let parked = self.park_next.lock().unwrap().take();
             if let Some(parked) = parked {
-                parked.send(details.clone()).unwrap();
+                parked.send((method, details.clone())).unwrap();
                 std::future::pending::<()>().await;
             }
         }
@@ -478,8 +487,11 @@ impl LightningProvider for ParkAfterDispatch {
 
     async fn pay_invoice(&self, bolt11: &str) -> Result<PaymentDetails, LightningError> {
         self.payment_calls.fetch_add(1, Ordering::SeqCst);
-        self.after_dispatch(self.inner.pay_invoice(bolt11).await)
-            .await
+        self.after_dispatch(
+            ParkedPaymentMethod::InvoicePay,
+            self.inner.pay_invoice(bolt11).await,
+        )
+        .await
     }
 
     async fn pay_invoice_with_fee_limit(
@@ -488,8 +500,11 @@ impl LightningProvider for ParkAfterDispatch {
         max_fee: u64,
     ) -> Result<PaymentDetails, LightningError> {
         self.payment_calls.fetch_add(1, Ordering::SeqCst);
-        self.after_dispatch(self.inner.pay_invoice_with_fee_limit(bolt11, max_fee).await)
-            .await
+        self.after_dispatch(
+            ParkedPaymentMethod::InvoicePay,
+            self.inner.pay_invoice_with_fee_limit(bolt11, max_fee).await,
+        )
+        .await
     }
 
     async fn keysend(
@@ -499,8 +514,11 @@ impl LightningProvider for ParkAfterDispatch {
         memo: Option<&str>,
     ) -> Result<PaymentDetails, LightningError> {
         self.payment_calls.fetch_add(1, Ordering::SeqCst);
-        self.after_dispatch(self.inner.keysend(dest, amount, memo).await)
-            .await
+        self.after_dispatch(
+            ParkedPaymentMethod::Keysend,
+            self.inner.keysend(dest, amount, memo).await,
+        )
+        .await
     }
 
     async fn keysend_with_fee_limit(
@@ -512,6 +530,7 @@ impl LightningProvider for ParkAfterDispatch {
     ) -> Result<PaymentDetails, LightningError> {
         self.payment_calls.fetch_add(1, Ordering::SeqCst);
         self.after_dispatch(
+            ParkedPaymentMethod::Keysend,
             self.inner
                 .keysend_with_fee_limit(dest, amount, memo, max_fee)
                 .await,
@@ -1173,7 +1192,7 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
             .post("/api/v1/messages/compose", original_request, false)
             .await
     });
-    let payment = tokio::time::timeout(Duration::from_secs(60), dispatched)
+    let (method, payment) = tokio::time::timeout(Duration::from_secs(60), dispatched)
         .await
         .expect("LDK dispatches before the handler is aborted")
         .unwrap();
@@ -1204,6 +1223,21 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
 
     let calls_before_retry = sender_wallet.payment_calls.load(Ordering::SeqCst);
     let failed_before = [failed_payments(&a).await, failed_payments(&h).await];
+    let used_before_retry = alice.used();
+    let pending_debits = || {
+        alice
+            .service
+            .reload_from_disk()
+            .unwrap()
+            .grants
+            .into_iter()
+            .find(|grant| grant.client_id == alice.client)
+            .unwrap()
+            .budget
+            .unwrap()
+            .pending
+    };
+    let pending_before_retry = pending_debits();
     let (status, retry) = tokio::time::timeout(
         Duration::from_secs(60),
         alice.post("/api/v1/messages/compose", after_dispatch.clone(), false),
@@ -1211,6 +1245,9 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
     .await
     .expect("retry resolves the original operation without another dispatch");
     assert_eq!(retry["operation_id"], after_dispatch["operation_id"]);
+    if method == ParkedPaymentMethod::InvoicePay {
+        assert_eq!(status, StatusCode::OK, "invoice retry must recover: {retry}");
+    }
     if status == StatusCode::OK {
         assert_eq!(retry["payment_hash"], payment.payment_hash);
         assert_eq!(retry["amount_msat"], PRICE);
@@ -1218,13 +1255,30 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
         books
             .reconcile([&a, &h], &c, [&alice, &hannah], [&sent_a, &sent_h])
             .await;
+        println!("AI PEER ROUTED post-dispatch abort: {method:?} same hash");
     } else {
         // An invoice hash was journaled before dispatch and can be recovered.
         // A lost keysend response may leave no hash in the journal: preserve
         // that unresolved operation/reservation rather than sending again.
+        assert_eq!(method, ParkedPaymentMethod::Keysend, "{retry}");
         assert_eq!(status, StatusCode::CONFLICT, "{retry}");
         assert_eq!(retry["code"], "payment_unresolved", "{retry}");
         assert_eq!(retry["state"], "payment_unknown", "{retry}");
+        assert!(
+            !pending_before_retry.is_empty(),
+            "unresolved debit stays reserved"
+        );
+        assert_eq!(
+            alice.used(),
+            used_before_retry,
+            "retry must not change allowance usage"
+        );
+        assert_eq!(
+            pending_debits(),
+            pending_before_retry,
+            "retry must preserve the pending debit"
+        );
+        println!("AI PEER ROUTED post-dispatch abort: {method:?} payment_unresolved");
     }
     assert_eq!(
         sender_wallet.payment_calls.load(Ordering::SeqCst),
