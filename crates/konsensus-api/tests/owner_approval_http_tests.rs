@@ -42,7 +42,7 @@ impl Fixture {
         let fp = pairing::identity_fingerprint(&base.identity.node_id().to_hex());
         let root = konsensus_core::OwnerApprovalKey::from_mnemonic(MNEMONIC, "", &[9; 32]).unwrap();
         let console = OwnerConsole::default();
-        let svc = PairingService::open(dir.path(), fp.clone(), true)
+        let svc = PairingService::open_sealed(dir.path(), fp.clone(), true, Some(root.state_seal_key()))
             .unwrap()
             .with_owner_approval_key(root.verifying_key())
             .with_owner_console(Box::new(console.clone()))
@@ -135,7 +135,7 @@ impl Fixture {
             .unwrap();
         }
         drop(svc);
-        let mut svc = PairingService::open(dir.path(), fp, !home)
+        let mut svc = PairingService::open_sealed(dir.path(), fp, !home, Some(root.state_seal_key()))
             .unwrap()
             .with_owner_approval_key(root.verifying_key())
             .without_stdout_code();
@@ -551,7 +551,7 @@ async fn restart_drops_pending_and_retains_signed_spend_receipt() {
     );
     let pending = f.request(false).await;
     let root = konsensus_core::OwnerApprovalKey::from_mnemonic(MNEMONIC, "", &[9; 32]).unwrap();
-    let reopened = PairingService::open(f.dir.path(), f.svc.bound_fingerprint(), false)
+    let reopened = PairingService::open_sealed(f.dir.path(), f.svc.bound_fingerprint(), false, Some(root.state_seal_key()))
         .unwrap()
         .with_local_owner_device()
         .with_owner_approval_key(root.verifying_key());
@@ -802,6 +802,10 @@ async fn status_advertises_capability_and_console_cannot_approve_device_operatio
         .as_array()
         .unwrap()
         .contains(&json!("owner_device_approval_breaker_reset_v1")));
+    assert!(body["api_capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("owner_device_approval_weekly_budget_v1")));
     let op = f.request(false).await;
     let response=test_router(f.state.clone()).oneshot(Request::builder().method("POST")
         .uri(format!("/api/v1/pair/approval/{}/approve",op["op_id"].as_str().unwrap()))
@@ -996,7 +1000,7 @@ async fn breaker_reset_is_bounded_audited_and_requires_an_independent_owner_tunn
         assert!(!audit.contains(first["nonce"].as_str().unwrap()));
         // The reset allowance and current pause survive a real reopen.
         let root = konsensus_core::OwnerApprovalKey::from_mnemonic(MNEMONIC, "", &[9; 32]).unwrap();
-        let reopened = PairingService::open(f.dir.path(), f.svc.bound_fingerprint(), !home)
+        let reopened = PairingService::open_sealed(f.dir.path(), f.svc.bound_fingerprint(), !home, Some(root.state_seal_key()))
             .unwrap()
             .with_local_owner_device()
             .with_owner_approval_key(root.verifying_key());
@@ -1020,4 +1024,92 @@ async fn breaker_reset_is_bounded_audited_and_requires_an_independent_owner_tunn
             ))
         ));
     }
+}
+
+/// A window the node opened inside a weekly budget needs nothing from the
+/// owner, so the elevation response must not tell the app to run a console
+/// command, with or without the console allowance switch.
+#[tokio::test]
+async fn a_window_opened_by_a_weekly_budget_names_no_owner_command() {
+    for home in [false, true] {
+        let f = Fixture::new(home);
+        let (status, op) = f
+            .call(
+                false,
+                true,
+                "POST",
+                "/api/v1/pair/approval-request",
+                json!({"kind":"weekly_budget","terms":{"weekly_msat":10000000}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{op}");
+        let signature = f.sign(op["approval_message"].as_str().unwrap());
+        let (status, body) = f.approve(&op, signature, true, true).await;
+        assert_eq!(status, StatusCode::OK, "home={home}: {body}");
+        let (status, elevation) = f
+            .call(
+                false,
+                true,
+                "POST",
+                "/api/v1/pair/elevation-request",
+                json!({"scopes":["spend"],"budget":{"budget_msat":1000000,"per_call_max_msat":10000,"ttl_secs":3600}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "home={home}: {elevation}");
+        let action = elevation["owner_action"].as_str().unwrap();
+        assert!(action.starts_with("none"), "home={home}: {action}");
+        assert!(!action.contains("konsensus"), "home={home}: {action}");
+    }
+}
+
+/// Starts whose root is not the owner devices report no owner-key cooldown,
+/// yet a weekly budget the only owner device approves for itself waits one
+/// out there too. The device-keys response says until when, during the
+/// pause, and the self approval meets exactly that pause.
+#[tokio::test]
+async fn device_keys_report_the_self_approval_cooldown_on_every_start() {
+    for home in [false, true] {
+        let f = Fixture::new(home);
+        let (status, keys) = f
+            .call(true, true, "GET", "/api/v1/pair/device-keys", json!(null))
+            .await;
+        assert_eq!(status, StatusCode::OK, "home={home}: {keys}");
+        assert!(keys["owner_key_cooldown_until"].is_null(), "home={home}: {keys}");
+        let until = keys["self_approval_cooldown_until"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("home={home}: {keys}"));
+        assert!(until > chrono::Utc::now().timestamp(), "home={home}: {keys}");
+        let (status, op) = f
+            .call(
+                true,
+                true,
+                "POST",
+                "/api/v1/pair/approval-request",
+                json!({"kind":"weekly_budget","terms":{"weekly_msat":10000000}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "home={home}: {op}");
+        let signature = f.sign(op["approval_message"].as_str().unwrap());
+        let (status, body) = f.approve(&op, signature, true, true).await;
+        assert_ne!(status, StatusCode::OK, "home={home}: {body}");
+        // Each answer states the end as the wall clock's whole seconds plus
+        // what is left of the pause, counted in whole seconds of run time.
+        // The two round down at different moments, so between two calls the
+        // same pause can be stated one second apart.
+        let refused_until =
+            cooldown_end_in(&body).unwrap_or_else(|| panic!("home={home}: no pause end in {body}"));
+        assert!(
+            (refused_until - until).abs() <= 1,
+            "home={home}: device-keys said {until}, the refusal {refused_until}: {body}"
+        );
+        assert!(f.svc.allowance_view(&f.owner.client_id).is_none(), "home={home}");
+    }
+}
+
+/// The Unix time a cooldown refusal names: the number after "until ".
+fn cooldown_end_in(body: &Value) -> Option<i64> {
+    let text = body["error"].as_str()?;
+    let (_, rest) = text.split_once("until ")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }

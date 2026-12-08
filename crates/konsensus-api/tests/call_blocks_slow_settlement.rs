@@ -129,7 +129,7 @@ async fn settlement_after_first_poll_never_charges_an_ungranted_interval() {
             }),
     );
     let mutable = Arc::get_mut(&mut state).unwrap();
-    mutable.transport = transport;
+    mutable.transport = transport.clone();
     mutable.storage = Arc::new(SqliteStorage::in_memory().await.unwrap());
     let target = konsensus_crypto::SessionManager::new(Arc::new(identity));
     state
@@ -162,8 +162,21 @@ async fn settlement_after_first_poll_never_charges_an_ungranted_interval() {
     let request = Request::builder().method("POST").uri("/api/v1/messages/compose")
         .header("authorization", common::auth_header(&state)).header("content-type", "application/json")
         .body(Body::from(serde_json::json!({"operation_id":uuid::Uuid::new_v4().to_string(),"recipient":peer.to_hex(),"kind":404,"plaintext":plaintext,"wait_ack_ms":0}).to_string())).unwrap();
+    // Answer only once compose has asked: a price injected before its query
+    // is rejected as stale, and storage can take longer than any fixed delay.
     let quote = async {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !transport.raw_frames.lock().unwrap().iter().any(|bytes| {
+                matches!(
+                    konsensus_message::wire::Frame::from_bytes(bytes),
+                    Ok(konsensus_message::wire::Frame::PriceQuery { kind: 404 })
+                )
+            }) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("compose must request the block price before the peer answers");
         state
             .peer_prices
             .update_kind_price(peer, 404, 23_000, 850_000)

@@ -4356,3 +4356,17 @@ fn the_build_platform_picks_its_own_core_data_dir() {
     };
     assert_eq!(CoreDataDirOs::current(), expected);
 }
+
+#[test]
+fn renewed_call_cap_defaults_to_120_and_rejects_out_of_bounds() {
+    let default: crate::config::CallsConfig = toml::from_str("").unwrap();
+    assert_eq!(serde_json::to_value(&default).unwrap()["max_renewed_call_minutes"], 120);
+    assert_eq!(serde_json::to_value(crate::config::CallsConfig::default()).unwrap()["max_renewed_call_minutes"], 120);
+    for minutes in [1, 120, 240] {
+        let parsed: crate::config::CallsConfig = toml::from_str(&format!("max_renewed_call_minutes = {minutes}")).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap()["max_renewed_call_minutes"], minutes);
+    }
+    for minutes in [0, 241, -1] {
+        assert!(toml::from_str::<crate::config::CallsConfig>(&format!("max_renewed_call_minutes = {minutes}")).is_err(), "{minutes}");
+    }
+}

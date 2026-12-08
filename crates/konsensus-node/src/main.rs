@@ -1276,6 +1276,9 @@ struct StartAuthority {
 struct OwnerDeviceAuthority {
     verifying_key: ed25519_dalek::VerifyingKey,
     signing_key: Option<konsensus_core::OwnerApprovalKey>,
+    /// Seals the pairing store's owner device record and device-approved
+    /// budgets. Never logged.
+    state_seal: konsensus_api::pairing::state_seal::StateSealKey,
 }
 
 impl std::fmt::Debug for OwnerDeviceAuthority {
@@ -1288,9 +1291,12 @@ impl std::fmt::Debug for OwnerDeviceAuthority {
 
 /// Stated at startup and in the docs whenever the owner's setting is in effect.
 const UNATTENDED_DEVICE_APPROVALS_TRADE: &str =
-    "whoever gets this disk and the password can approve as the owner, and so can any \
-     program running as this OS user. Keep the password file owner-only and out of backups, \
-     and do not use this setting on a machine someone else runs for you.";
+    "the owner devices enrolled on this box are the approval root, not the password. Every \
+     owner device added or removed after setup pauses device approvals for 3 days, so a device \
+     enrolled by someone holding the password cannot approve before you can see it in the \
+     device list. Whoever gets this disk and the password can still enroll one, and any program \
+     running as this OS user acts as the node. Keep the password file owner-only and out of \
+     backups, and do not use this setting on a machine someone else runs for you.";
 
 /// Why `[pairing] unattended_device_approvals` does not apply to this start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1394,6 +1400,7 @@ fn owner_approval_key(
     konsensus_core::OwnerApprovalKey::from_mnemonic(&mnemonic, &config.identity.passphrase, &secret)
         .map(|key| OwnerDeviceAuthority {
             verifying_key: key.verifying_key(),
+            state_seal: key.state_seal_key(),
             signing_key: local_owner_device.then_some(key),
         })
         .map_err(|_| OWNER_KEY_UNAVAILABLE)
@@ -1420,6 +1427,13 @@ fn device_approvals_mode(source: PasswordSource, local_owner_device: bool) -> De
     } else {
         DeviceApprovalsMode::OwnerSetting
     }
+}
+
+/// Whether the enrolled owner devices, not the unlock input, are the approval
+/// root of this start: only when the owner's unattended setting turned device
+/// approvals on. A typed password and local owner authority are unchanged.
+fn owner_device_root(mode: DeviceApprovalsMode) -> bool {
+    mode == DeviceApprovalsMode::OwnerSetting
 }
 
 /// Why the owner's setting did not turn approvals on.
@@ -1852,10 +1866,11 @@ async fn start_node_services<'a>(
     let identity_fingerprint =
         konsensus_api::pairing::identity_fingerprint(&node.node_id().to_hex());
     let pairing_service = Arc::new({
-        let service = konsensus_api::pairing::PairingService::open(
+        let service = konsensus_api::pairing::PairingService::open_sealed(
             &data_dir,
             identity_fingerprint.clone(),
             owner_control,
+            device_authority.as_ref().ok().map(|a| a.state_seal.clone()),
         )
         .map_err(|e| anyhow::anyhow!("failed to open pairing state: {e}"))?
         // The owner command the app and console show names this exact config.
@@ -1865,6 +1880,7 @@ async fn start_node_services<'a>(
         .with_second_device_claim_v1(config.pairing.second_device_claim_v1)
         .with_standing_allowance(config.pairing.standing_allowance_v1)
         .with_call_continuity(config.calls.call_continuity_v1)
+        .with_max_renewed_call_minutes(config.calls.max_renewed_call_minutes)
         .with_enrollment_audit(Arc::clone(&audit_log));
         let service = if local_owner_device {
             service.with_local_owner_device()
@@ -1873,7 +1889,8 @@ async fn start_node_services<'a>(
         };
         match device_authority {
             Ok(key) => {
-                match device_approvals_mode(password_source, local_owner_device) {
+                let mode = device_approvals_mode(password_source, local_owner_device);
+                match mode {
                     DeviceApprovalsMode::OwnerSetting => {
                         use std::io::Write;
                         let notice = format!(
@@ -1899,10 +1916,17 @@ async fn start_node_services<'a>(
                          seed, with the password typed at start"
                     ),
                 }
-                if let Some(signer) = key.signing_key {
+                let service = if let Some(signer) = key.signing_key {
                     service.with_owner_signing_key(signer)
                 } else {
                     service.with_owner_approval_key(key.verifying_key)
+                };
+                // The password of this start came from a file or descriptor:
+                // the owner devices are the root, and key changes cool down.
+                if owner_device_root(mode) {
+                    service.with_owner_device_root()
+                } else {
+                    service
                 }
             }
             Err(reason) => {
@@ -3244,8 +3268,31 @@ mod owner_key_startup_tests {
         let path =
             mnemonic_crypto::write_mnemonic(&dir.path().join("mnemonic.txt"), PHRASE, password)
                 .unwrap();
-        let config = NodeConfig::default_for_tier(crate::config::NodeTier::Light, path, dir.path());
+        let mut config =
+            NodeConfig::default_for_tier(crate::config::NodeTier::Light, path, dir.path());
+        // An existing config, written before fresh ones turned the setting on.
+        config.pairing.unattended_device_approvals = false;
         (dir, config)
+    }
+
+    /// A fresh config turns owner device approvals on for a box that restarts
+    /// by itself; a hosted tier never does, and a config without the line
+    /// (every existing one) keeps them off.
+    #[test]
+    fn a_fresh_config_turns_unattended_device_approvals_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mnemonic.enc");
+        for tier in [crate::config::NodeTier::Light, crate::config::NodeTier::Full] {
+            let fresh = NodeConfig::default_for_tier(tier, path.clone(), dir.path());
+            assert!(fresh.pairing.unattended_device_approvals, "{tier:?}");
+            assert!(toml::to_string(&fresh)
+                .unwrap()
+                .contains("unattended_device_approvals = true"));
+        }
+        let cloud = NodeConfig::default_for_tier(crate::config::NodeTier::Cloud, path, dir.path());
+        assert!(!cloud.pairing.unattended_device_approvals);
+        let parsed: crate::config::PairingConfig = toml::from_str("").unwrap();
+        assert!(!parsed.unattended_device_approvals);
     }
 
     fn node_id() -> String {
@@ -3569,7 +3616,9 @@ mod owner_key_startup_tests {
     #[test]
     fn the_startup_trade_is_stated_plainly() {
         for words in [
-            "whoever gets this disk and the password can approve as the owner",
+            "the owner devices enrolled on this box are the approval root, not the password",
+            "pauses device approvals for 3 days",
+            "Whoever gets this disk and the password can still enroll one",
             "any program running as this OS user",
             "owner-only",
             "out of backups",
@@ -3577,6 +3626,21 @@ mod owner_key_startup_tests {
         ] {
             assert!(UNATTENDED_DEVICE_APPROVALS_TRADE.contains(words), "{words}");
         }
+    }
+
+    /// Only a start the unattended setting turned on makes the owner devices
+    /// the approval root, with the key-change cooldown; a typed password and
+    /// local owner authority keep today's rules.
+    #[test]
+    fn only_the_unattended_setting_makes_the_owner_devices_the_root() {
+        assert!(owner_device_root(DeviceApprovalsMode::OwnerSetting));
+        assert!(!owner_device_root(DeviceApprovalsMode::TypedPassword));
+        assert!(!owner_device_root(DeviceApprovalsMode::LocalOwner));
+        assert!(owner_device_root(device_approvals_mode(
+            PasswordSource::File(InputAccess::OwnerOnly),
+            false
+        )));
+        assert!(!owner_device_root(device_approvals_mode(DESCRIPTOR, true)));
     }
 
     #[test]

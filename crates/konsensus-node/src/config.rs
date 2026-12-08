@@ -217,9 +217,11 @@ pub struct PairingConfig {
     pub second_device_claim_v1: bool,
     /// The owner's choice for an unattended box: device approvals (Touch ID)
     /// stay available when the password of an encrypted seed comes from an
-    /// owner-only file or a descriptor rather than being typed. Whoever gets
-    /// the disk and that file can then approve as the owner. Off by default,
-    /// and refused for a plaintext seed or a machine run for someone else.
+    /// owner-only file or a descriptor rather than being typed. The enrolled
+    /// owner devices are then the approval root: every owner device change
+    /// after setup pauses device approvals for 3 days. Off when the line is
+    /// absent; `konsensus init` writes it on for a fresh box (not the cloud
+    /// tier). Refused for a plaintext seed or a machine run for someone else.
     /// See `docs/operations/password-input.md`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unattended_device_approvals: bool,
@@ -1400,6 +1402,11 @@ pub struct CallsConfig {
     /// Outgoing paid minutes reserved per call; one minute per block.
     #[serde(default = "default_max_call_minutes", deserialize_with = "deserialize_max_call_minutes")]
     pub max_call_minutes: u16,
+    /// The most minutes one outgoing call may last once its hold is renewed
+    /// (`POST /api/v1/calls/renew`), 1 to 240; 120 by default. A renewal past
+    /// it is refused (`call_total_cap`) and the call ends when its hold is used.
+    #[serde(default = "default_max_renewed_call_minutes", deserialize_with = "deserialize_max_renewed_call_minutes")]
+    pub max_renewed_call_minutes: u16,
     /// Media packets per second one direction of one routed call may carry,
     /// from 100 (the default) to 1000. Both nodes of a call must allow a rate
     /// for a call to reach it. No effect on price or admission.
@@ -1496,6 +1503,16 @@ impl CallsConfig {
 
 fn default_max_call_minutes() -> u16 { 60 }
 
+fn default_max_renewed_call_minutes() -> u16 { konsensus_api::pairing::DEFAULT_MAX_RENEWED_CALL_MINUTES }
+
+fn deserialize_max_renewed_call_minutes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    let value = u16::deserialize(deserializer)?;
+    if !(1..=240).contains(&value) {
+        return Err(serde::de::Error::custom("calls.max_renewed_call_minutes must be between 1 and 240"));
+    }
+    Ok(value)
+}
+
 fn deserialize_max_call_minutes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
     let value = u16::deserialize(deserializer)?;
     if !(1..=240).contains(&value) {
@@ -1509,6 +1526,7 @@ impl Default for CallsConfig {
         Self {
             stun_listen: None,
             max_call_minutes: default_max_call_minutes(),
+            max_renewed_call_minutes: default_max_renewed_call_minutes(),
             media_max_frames_per_second: default_media_max_frames_per_second(),
             media_max_bytes_per_second: default_media_max_bytes_per_second(),
             media_drop_bulk_over_share: false,
@@ -2045,6 +2063,7 @@ impl NodeConfig {
             );
         }
         anyhow::ensure!((1..=240).contains(&self.calls.max_call_minutes), "calls.max_call_minutes must be between 1 and 240");
+        anyhow::ensure!((1..=240).contains(&self.calls.max_renewed_call_minutes), "calls.max_renewed_call_minutes must be between 1 and 240");
         self.lightning.validate_address_lengths()?;
         self.validate_starter_hub(false)?;
         self.tower.validate()?;
@@ -2548,7 +2567,13 @@ impl NodeConfig {
         let verify_lightning_settlement = !matches!(&lightning, LightningConfig::Mock { .. });
 
         Self {
-            pairing: PairingConfig::default(),
+            // A fresh box lets its owner devices approve when it restarts by
+            // itself (password from a file); a hosted one never does. Configs
+            // without the line keep it off.
+            pairing: PairingConfig {
+                unattended_device_approvals: !matches!(tier, NodeTier::Cloud),
+                ..PairingConfig::default()
+            },
             setup_page: Default::default(),
             tower: Default::default(),
             node: NodeDisplayConfig::default(),

@@ -1,9 +1,10 @@
-//! Read-only, owner-scoped view of durable open calls. See docs/v2/API_CALLS.md.
+//! Owner-scoped view of durable open calls, and the renewal of an outgoing
+//! call's hold. See docs/v2/API_CALLS.md.
 use std::sync::Arc;
 
 use axum::{
     extract::{rejection::QueryRejection, Query, State},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use konsensus_core::{payloads::call::Side, NodeId};
@@ -103,6 +104,43 @@ async fn open_calls(
     Ok(Json(calls))
 }
 
+/// `POST /api/v1/calls/renew`: reserve `add_minutes` more minutes for an
+/// open outgoing call whose hold covers `from_minutes`, at that hold's pinned
+/// per-minute ceiling, with the renewed total at most `max_hold_msat`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenewCallRequest {
+    peer: String,
+    call_id: String,
+    from_minutes: u16,
+    add_minutes: u16,
+    max_hold_msat: u64,
+}
+
+async fn renew_call(
+    auth: crate::metered::MeteredSpend,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RenewCallRequest>,
+) -> Result<Json<crate::spend_budget::CallSpendStatus>, ApiError> {
+    let peer = NodeId::from_hex(&req.peer).map_err(|_| ApiError::BadRequest("invalid peer id".into()))?;
+    if req.call_id.len() != 32 || !req.call_id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(ApiError::BadRequest("invalid call id".into()));
+    }
+    let total = req.from_minutes.saturating_add(req.add_minutes);
+    if !(1..=state.max_call_minutes).contains(&req.add_minutes) || req.from_minutes == 0
+        || total > crate::spend_budget::CALL_MAX_MINUTES {
+        return Err(ApiError::BadRequest(format!(
+            "add_minutes must be 1 to {} and the renewed call at most {} minutes; nothing was reserved",
+            state.max_call_minutes, crate::spend_budget::CALL_MAX_MINUTES)).with_reason("call_minutes_out_of_range"));
+    }
+    let status = crate::calls::renew_call_hold(&state, &peer, &req.call_id, total, |capacity| {
+        auth.renew_call(&state, &peer.to_hex(), &req.call_id, req.from_minutes, req.add_minutes, req.max_hold_msat, capacity)
+    }).await?;
+    Ok(Json(status))
+}
+
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/api/v1/calls", get(open_calls))
+    Router::new()
+        .route("/api/v1/calls", get(open_calls))
+        .route("/api/v1/calls/renew", post(renew_call))
 }

@@ -155,6 +155,67 @@ must also cover its pinned price and original amount; it cannot silently
 resize that hold. Replaying an already-paid operation returns its existing
 receipt without spending again; new limits cannot undo that payment.
 
+### Renewing a call's hold (`call_hold_renew_v1`)
+
+A call does not have to stop when its first hold runs out. A paired app may
+renew the hold of its own live outgoing call:
+
+```
+POST /api/v1/calls/renew
+{"peer": "<callee-node-id>", "call_id": "<32 lowercase hex>",
+ "from_minutes": 10, "add_minutes": 10, "max_hold_msat": 202000}
+```
+
+- `from_minutes` is the hold's `max_call_minutes` as the app last read it
+  (`GET /api/v1/calls`). `add_minutes` is 1 through the node's
+  `max_call_minutes`; the renewed call may cover at most 240 minutes in all
+  (the protocol's four-hour limit). Otherwise HTTP 400,
+  `reason: "call_minutes_out_of_range"`.
+- The owner caps how long a renewed call may last in all:
+
+  ```toml
+  [calls]
+  max_renewed_call_minutes = 120
+  ```
+
+  1 through 240, **120 by default**; restart to apply. A renewal that would
+  take the call past it is refused with HTTP 409, `reason: "call_total_cap"`,
+  and nothing is reserved; the call then ends when its hold is used up
+  (`duration_cap`). Renewing up to exactly the cap is allowed. The first hold
+  (`max_call_minutes`) is not affected.
+  An older binary refuses a config that names this key: remove it before
+  starting one.
+- The node renews only once at most **two** of the hold's minutes are unpaid
+  (the next block included); earlier it answers HTTP 409,
+  `reason: "call_renew_not_due"`, so a renewal never runs ahead of the call.
+  Only a live outgoing call is renewed (`call_not_live`), and not once every
+  minute of its hold is paid and its paid time has run out, even in the
+  seconds before maintenance ends it (`call_duration_cap`).
+- The extra amount is `add_minutes × (pinned block price + pinned routing-fee
+  ceiling)`, at the hold's own pinned prices. It is a new reservation and
+  meets every check a new hold does: a **live** grant of this pairing (a grant
+  that only continues a call after its window ended, was revoked or replaced
+  renews nothing: `no_grant`), not paused, the owner's per-payment limit, a
+  relation envelope, the circuit breakers (one more payment, and its amount
+  toward the 10-minute velocity limit), the budget left (`total`), the
+  contact's recipient budget (`recipient`), a standing allowance's per-call
+  limit, and outbound liquidity not already promised to other holds
+  (`call_liquidity_insufficient`). Refusals are HTTP 409
+  `code: "budget_exceeded"` with the usual `reason`.
+- `max_hold_msat` is the caller's consent for the renewed total (closing
+  reserve included); above it: HTTP 400 `reason: "call_hold_above_consent"`.
+  A hold whose minutes are no longer `from_minutes` is refused with
+  `reason: "call_hold_changed"`, except the same renewal asked again (its
+  answer was lost), which is answered with the hold as it is and reserves
+  nothing more. The owner's own session keeps no hold:
+  `reason: "call_renew_need_grant"`.
+
+On success the answer is the hold (`CallSpendStatus`) with the new
+`max_call_minutes` and `reserved_msat`. Every refusal reserves nothing and
+leaves the hold as it was: the call then ends at its paid boundary with
+`duration_cap`, as below. Blocks still draw from the one hold, each sequence
+paid once; the closing reserve does not change.
+
 ### Settlement and release
 
 After the final allowed block, `next_block_due_ms` is null and a new block is

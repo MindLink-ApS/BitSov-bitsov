@@ -5,6 +5,55 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- On a box that reads its password from a file or descriptor with `[pairing]
+  unattended_device_approvals = true`, the enrolled owner devices are now the
+  approval root, not the password: every owner device added or removed after
+  setup pauses device approvals (owner approval v1, relation envelopes, weekly
+  budget windows) for 3 days, with HTTP 409 `approval_key_cooldown`. The key
+  enrolled with a new identity at setup is exempt; an upgraded store starts
+  with a pause. `GET /api/v1/pair/device-keys` adds `owner_device_root` and
+  `owner_key_cooldown_until`. Typed, local-owner and remote-unlock starts are
+  unchanged. The pause counts the node's running time (the wall clock moved
+  either way does not end it), and its record carries a seal keyed from the
+  owner key: a record edited on disk pauses in full again. Setup seals the
+  store it writes, so the first start after setup reads nothing as edited.
+- Add the `weekly_budget` owner device approval
+  (`owner_device_approval_weekly_budget_v1`): approved once by a different
+  owner device, a messaging budget of up to 7 days (default 7) with a weekly
+  total, a rolling daily cap of at most 2,500 sats and a per-call cap, inside
+  which the node opens the app's 24-hour windows by itself. Revocable by
+  `grant-revoke`, by revoking the approving key or the pairing. Pairing storage
+  moves to v9. The spend gate checks the live approval, the window's ledger
+  entry and the weekly total at every use of a window, not only when it opens;
+  a ledger or window grants edited on disk fail their seal and the budget is
+  removed.
+- On a box with exactly one owner device, that device may approve its own
+  weekly budget (`owner_device_approval_weekly_budget_self_v1`, operation field
+  `self_approval`, signed `self_approval:true` line), with the same limits and a
+  3-day key-change cooldown on every start.
+  Enrolling a second owner device, or a key-change pause, also ends the window
+  such a budget already opened. `GET /api/v1/pair/device-keys` adds
+  `self_approval_cooldown_until`, which reports that pause on every start.
+- `konsensus device confirm-owners` lists the owner devices and, on `confirm`,
+  ends the device-approval pause that the upgrade started (never a pause from a
+  key change). Audited as `pair.owner_devices_confirmed`.
+- `konsensus init` writes `[pairing] unattended_device_approvals = true` into a
+  fresh config (not for the cloud tier). Existing configs without the line keep
+  it off.
+- Add `[calls] max_renewed_call_minutes` (1 to 240, default 120): the most
+  minutes one call may last once its hold is renewed. `POST
+  /api/v1/calls/renew` refuses a renewal past it with `call_total_cap` and
+  reserves nothing; renewing up to exactly the cap is allowed. The first
+  hold is unchanged.
+- Add `POST /api/v1/calls/renew` (capability `call_hold_renew_v1`): a paired
+  app renews its live outgoing call's hold by more minutes, at the hold's
+  pinned per-minute price, once at most two of its minutes are unpaid. The
+  renewal is a new reservation under every grant check (live grant, budget,
+  recipient budget, breakers including the 10-minute velocity limit,
+  per-payment limit, allowance and liquidity) and the caller's consent
+  (`max_hold_msat`); a call covers at most 240 minutes in all. A refused
+  renewal changes nothing, and the call ends at its paid boundary with
+  `duration_cap` as before. No migration and no wire change.
 - `LightningInfo` carries an optional Lightning key proof (`ln_key_sig`):
   the Lightning node key's own signature, in the Lightning signed-message
   format, over `bitsov-lightning-key-proof/v1\0 || identity node id ||

@@ -46,6 +46,67 @@ async fn settle(a: &LdkProvider, hash: &str) {
     .await;
 }
 
+/// Routing-fee authority of the paying test nodes in the routed scenarios.
+///
+/// The messaging cap bounds a first contact at 6,000 msat all-in, including a
+/// routing-fee allowance on each leg. Under the production 5,000 msat floor a
+/// routed 2,001 + 2,001 quote is 14,002 msat, which the cap refuses. The cap is
+/// the intended rule. A routed first contact on default settings needs a
+/// direct channel; these scenarios exist to exercise the routed path, so the
+/// test nodes authorize a fee near what the router really charges instead.
+/// The quote becomes 2 * (2,001 + 100) = 4,202 msat.
+fn routed_fee_policy() -> konsensus_core::traits::lightning::RoutingFeePolicy {
+    konsensus_core::traits::lightning::RoutingFeePolicy {
+        minimum_msat: ROUTED_FEE_FLOOR_MSAT,
+        proportional_millionths: 10_000,
+        maximum_msat: 10_000,
+    }
+}
+const ROUTED_FEE_FLOOR_MSAT: u64 = 100;
+/// The quote for a 2,001 msat admission plus a 2,001 msat message, each with
+/// the routed scenarios' fee allowance.
+const ROUTED_FIRST_CONTACT_MSAT: u64 = 2 * (2_001 + ROUTED_FEE_FLOOR_MSAT);
+
+/// An app node with the routed scenarios' fee policy.
+async fn routed_lightning(
+    dir: &std::path::Path,
+    chain: &infra::Chain,
+) -> (Arc<LdkProvider>, String) {
+    let config = infra::lightning_config(dir, &chain.url);
+    let addr = config.listening_address.clone().unwrap();
+    let provider = LdkProvider::new(config)
+        .await
+        .unwrap()
+        .with_routing_fee_policy(routed_fee_policy());
+    (Arc::new(provider), addr)
+}
+
+/// The routing-only node is plain ldk-node, so its channels keep LDK's stock
+/// 1,000 msat flat forwarding fee. Two such legs alone take a routed first
+/// contact over the cap. Put the router on the tariff a forwarding node of
+/// ours applies to its private channels (10 msat + 0.1%).
+fn router_tariff(router: &ldk_node::Node) {
+    use konsensus_lightning::forwarding_fees::{
+        DEFAULT_FORWARDING_FEE_BASE_MSAT, DEFAULT_FORWARDING_FEE_PPM,
+    };
+    for channel in router.list_channels() {
+        let mut config = channel.config;
+        config.forwarding_fee_base_msat = DEFAULT_FORWARDING_FEE_BASE_MSAT;
+        config.forwarding_fee_proportional_millionths = DEFAULT_FORWARDING_FEE_PPM;
+        router
+            .update_channel_config(&channel.user_channel_id, channel.counterparty_node_id, config)
+            .unwrap();
+    }
+}
+
+/// The router's real fee on a 2,001 msat leg must fit the test allowance.
+fn assert_fee_fits(fee_msat: u64) {
+    assert!(
+        fee_msat <= routed_fee_policy().ceiling(2_001, None),
+        "router fee {fee_msat} msat exceeds the routed scenarios' fee allowance"
+    );
+}
+
 fn capacity(node: &ldk_node::Node) -> u64 {
     node.list_channels()
         .iter()
@@ -145,8 +206,8 @@ async fn real_ldk_regtest_e2e() {
     let mut steps = Steps::new();
     let chain = infra::Chain::start().await;
     let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
-    let (a, _) = infra::lightning(dirs[0].path(), &chain).await;
-    let (b, addr_b) = infra::lightning(dirs[1].path(), &chain).await;
+    let (a, _) = routed_lightning(dirs[0].path(), &chain).await;
+    let (b, addr_b) = routed_lightning(dirs[1].path(), &chain).await;
     let (c, addr_c) = infra::router(dirs[2].path(), &chain).await;
     let c_pubkey = c.node_id().to_string();
     steps.pass("chain + 3 real LDK nodes started");
@@ -204,6 +265,7 @@ async fn real_ldk_regtest_e2e() {
     );
     steps.pass("channels A->C and C->B opened via estimator and usable");
 
+    router_tariff(&c);
     wait("C's channel_update reaches A and B", || async {
         hop_policy(a.node(), &c).is_some() && hop_policy(b.node(), &c).is_some()
     })
@@ -217,6 +279,8 @@ async fn real_ldk_regtest_e2e() {
         fee_b > 0 && fee_a > 0,
         "C must charge a positive forwarding fee"
     );
+    assert_fee_fits(fee_b);
+    assert_fee_fits(fee_a);
     println!("C forwarding policy: towards B {to_b:?}, towards A {to_a:?}; 2001 msat pays {fee_b} / {fee_a} msat");
 
     // Give B outbound liquidity to clear its reserve and reply. A real routed
@@ -289,7 +353,7 @@ async fn real_ldk_regtest_e2e() {
     println!("stateless quote: {quote}");
     assert_eq!(quote["admission_msat"], 2_001);
     assert_eq!(quote["message_msat"], 2_001);
-    assert_eq!(quote["total_msat"], 14_002);
+    assert_eq!(quote["total_msat"], ROUTED_FIRST_CONTACT_MSAT);
     assert_eq!(
         b.list_payments(100).await.unwrap().len(),
         payments_before,
@@ -308,7 +372,7 @@ async fn real_ldk_regtest_e2e() {
         )
         .await;
     assert_eq!(status, axum::http::StatusCode::OK, "{body}");
-    steps.pass("stateless first-contact quote 14002 msat + owner grant");
+    steps.pass("stateless first-contact quote 4202 msat + owner grant");
 
     alice.compose(&mut bob, "hello stranger").await;
     assert!(
@@ -600,8 +664,8 @@ async fn real_ldk_regtest_calls() {
     let mut steps = Steps::new();
     let chain = infra::Chain::start().await;
     let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
-    let (a, _) = infra::lightning(dirs[0].path(), &chain).await;
-    let (b, addr_b) = infra::lightning(dirs[1].path(), &chain).await;
+    let (a, _) = routed_lightning(dirs[0].path(), &chain).await;
+    let (b, addr_b) = routed_lightning(dirs[1].path(), &chain).await;
     let (c, addr_c) = infra::router(dirs[2].path(), &chain).await;
     let c_pubkey = c.node_id().to_string();
     steps.pass("chain + 3 real LDK nodes started");
@@ -646,6 +710,7 @@ async fn real_ldk_regtest_calls() {
     );
     steps.pass("channels A->C and C->B opened via estimator and usable");
 
+    router_tariff(&c);
     wait("C's channel_update reaches A and B", || async {
         hop_policy(a.node(), &c).is_some() && hop_policy(b.node(), &c).is_some()
     })
@@ -659,6 +724,8 @@ async fn real_ldk_regtest_calls() {
         fee_b > 0 && fee_a > 0,
         "C must charge a positive forwarding fee"
     );
+    assert_fee_fits(fee_b);
+    assert_fee_fits(fee_a);
     println!("C forwarding policy: towards B {to_b:?}, towards A {to_a:?}; 2001 msat pays {fee_b} / {fee_a} msat");
 
     // Give B outbound liquidity to clear its reserve and reply. A real routed
@@ -731,7 +798,7 @@ async fn real_ldk_regtest_calls() {
     println!("stateless quote: {quote}");
     assert_eq!(quote["admission_msat"], 2_001);
     assert_eq!(quote["message_msat"], 2_001);
-    assert_eq!(quote["total_msat"], 14_002);
+    assert_eq!(quote["total_msat"], ROUTED_FIRST_CONTACT_MSAT);
     assert_eq!(
         b.list_payments(100).await.unwrap().len(),
         payments_before,
@@ -750,7 +817,7 @@ async fn real_ldk_regtest_calls() {
         )
         .await;
     assert_eq!(status, axum::http::StatusCode::OK, "{body}");
-    steps.pass("stateless first-contact quote 14002 msat + owner grant");
+    steps.pass("stateless first-contact quote 4202 msat + owner grant");
 
     alice.compose(&mut bob, "hello stranger").await;
     assert!(
@@ -1018,9 +1085,9 @@ async fn real_ldk_regtest_meeting() {
     let mut steps = Steps::new();
     let chain = infra::Chain::start().await;
     let dirs = [(); 4].map(|_| tempfile::tempdir().unwrap());
-    let (a, _) = infra::lightning(dirs[0].path(), &chain).await;
-    let (b, addr_b) = infra::lightning(dirs[1].path(), &chain).await;
-    let (c, addr_c) = infra::lightning(dirs[2].path(), &chain).await;
+    let (a, _) = routed_lightning(dirs[0].path(), &chain).await;
+    let (b, addr_b) = routed_lightning(dirs[1].path(), &chain).await;
+    let (c, addr_c) = routed_lightning(dirs[2].path(), &chain).await;
     let (r, addr_r) = infra::router(dirs[3].path(), &chain).await;
     steps.pass("chain + 4 real LDK nodes started (apps A, B, C; router R)");
     // The inbound anchor acceptor must hold its reserve on-chain.
@@ -1058,6 +1125,7 @@ async fn real_ldk_regtest_meeting() {
         .await;
     steps.pass("channels A->R, R->B, R->C opened and usable");
 
+    router_tariff(&r);
     wait("R's channel_updates reach A, B and C", || async {
         hop_policy(a.node(), &r).is_some()
             && hop_policy(b.node(), &r).is_some()
@@ -1304,10 +1372,10 @@ async fn real_ldk_regtest_room() {
     let mut steps = Steps::new();
     let chain = infra::Chain::start().await;
     let dirs = [(); 5].map(|_| tempfile::tempdir().unwrap());
-    let (a, _) = infra::lightning(dirs[0].path(), &chain).await;
-    let (b, addr_b) = infra::lightning(dirs[1].path(), &chain).await;
-    let (c, addr_c) = infra::lightning(dirs[2].path(), &chain).await;
-    let (d, addr_d) = infra::lightning(dirs[3].path(), &chain).await;
+    let (a, _) = routed_lightning(dirs[0].path(), &chain).await;
+    let (b, addr_b) = routed_lightning(dirs[1].path(), &chain).await;
+    let (c, addr_c) = routed_lightning(dirs[2].path(), &chain).await;
+    let (d, addr_d) = routed_lightning(dirs[3].path(), &chain).await;
     let (r, addr_r) = infra::router(dirs[4].path(), &chain).await;
     steps.pass("chain + 5 real LDK nodes started (apps A, B, C, D; router R)");
     // The inbound anchor acceptor must hold its reserve on-chain.
@@ -1357,6 +1425,7 @@ async fn real_ldk_regtest_room() {
         .await;
     steps.pass("channels A->R, R->B, R->C, R->D opened and usable");
 
+    router_tariff(&r);
     wait("R's channel_updates reach A, B, C and D", || async {
         [a.node(), b.node(), c.node(), d.node()]
             .iter()
@@ -1967,8 +2036,8 @@ async fn mexico_demo_rehearsal() {
         .try_init();
     let chain = infra::Chain::start().await;
     let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
-    let (a, _) = infra::lightning(dirs[0].path(), &chain).await;
-    let (b, addr_b) = infra::lightning(dirs[1].path(), &chain).await;
+    let (a, _) = routed_lightning(dirs[0].path(), &chain).await;
+    let (b, addr_b) = routed_lightning(dirs[1].path(), &chain).await;
     let (c, addr_c) = infra::router(dirs[2].path(), &chain).await;
     let c_pubkey = c.node_id().to_string();
     // The inbound anchor acceptor must hold its reserve on-chain.
@@ -1997,6 +2066,7 @@ async fn mexico_demo_rehearsal() {
         "A and B must not share a channel"
     );
 
+    router_tariff(&c);
     wait("C's channel_update reaches A and B", || async {
         hop_policy(a.node(), &c).is_some() && hop_policy(b.node(), &c).is_some()
     })
@@ -2010,6 +2080,8 @@ async fn mexico_demo_rehearsal() {
         fee_b > 0 && fee_a > 0,
         "C must charge a positive forwarding fee"
     );
+    assert_fee_fits(fee_b);
+    assert_fee_fits(fee_a);
 
     let liquidity = 50_000_000;
     let inv = b
@@ -2138,6 +2210,7 @@ async fn mexico_demo_rehearsal() {
         quote["message_msat"], card["prices"]["message_msat"],
         "{quote}"
     );
+    assert_eq!(quote["total_msat"], ROUTED_FIRST_CONTACT_MSAT, "{quote}");
     let paid_before = settled_outgoing(&a).await.len();
     let grant = alice.service.grant_view_for(&alice.client).unwrap();
     let (status, body) = alice
