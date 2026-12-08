@@ -180,6 +180,33 @@ async fn a_retry_with_other_minutes_pays_nothing_more_and_keeps_the_pinned_hold(
 }
 
 #[tokio::test]
+async fn a_paid_offer_retried_after_the_node_limit_was_lowered_replays_from_its_journal() {
+    let (mut fx, token) = contact_call(5_000_000, 60).await;
+    let first = offer_asking(&fx, Some(json!(5)));
+    let (status, body) = send_request(&fx, &token, MINUTE, first.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (used, paid) = (fx.used(), fx.wallet.money());
+    // The owner lowers the call limit below the asked minutes and restarts.
+    fx.restart();
+    fx.state = Arc::new(AppState { max_call_minutes: 4, ..(*fx.state).clone() });
+    // The same operation is answered from its journal: no refusal, no second
+    // payment, and the pinned five-minute hold stays as it was.
+    let (status, again) = send_request(&fx, &token, MINUTE, first).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["operation_id"], body["operation_id"], "{again}");
+    assert_eq!((fx.used(), fx.wallet.money()), (used, paid));
+    let hold = fx.service.call_spend_status(&fx.peer.to_hex(), CALL).unwrap();
+    assert_eq!((hold.max_call_minutes, hold.reserved_msat), (5, 51_000));
+    // A new offer asking above the lowered limit is still refused unpaid.
+    let mut fresh = offer_asking(&fx, Some(json!(5)));
+    fresh["plaintext"] = json!(json!({"v": 1, "call_id": "f".repeat(32), "sdp": "offer", "media": "audio"}).to_string());
+    let (status, body) = send_request(&fx, &token, MINUTE, fresh).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["reason"], "call_minutes_out_of_range", "{body}");
+    assert_eq!((fx.used(), fx.wallet.money()), (used, paid));
+}
+
+#[tokio::test]
 async fn status_lists_the_call_minutes_capability() {
     let (fx, _) = contact_call(5_000_000, 60).await;
     let owner = konsensus_api::auth::create_token(&fx.state.identity.node_id().to_hex(), &fx.state.jwt_secret, Scope::all()).unwrap();

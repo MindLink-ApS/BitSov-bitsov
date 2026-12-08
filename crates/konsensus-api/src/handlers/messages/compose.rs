@@ -3816,7 +3816,15 @@ pub(super) async fn compose_message_with_policy(
                 "asked call minutes need a spending grant: an owner call keeps no hold to end it at them; nothing was paid".into(),
             ).with_reason(CALL_MINUTES_NEED_GRANT));
         }
-        if asked == 0 || asked > state.max_call_minutes {
+        // The node's limit is checked only for an operation not yet begun: a
+        // retry of a journaled offer (perhaps paid, its hold pinned) replays
+        // from its journal even after the limit was lowered.
+        let journaled = match req.operation_id.as_deref() {
+            Some(id) => state.storage.get_outbox_operation(&super::operations::operation_id(Some(id))?).await
+                .map_err(|e| ApiError::Storage(e.to_string()))?.is_some(),
+            None => false,
+        };
+        if asked == 0 || (!journaled && asked > state.max_call_minutes) {
             return Err(ApiError::NotDispatched(format!(
                 "asked call minutes must be between 1 and this node's call limit of {}; nothing was paid", state.max_call_minutes,
             )).with_reason(CALL_MINUTES_OUT_OF_RANGE));
