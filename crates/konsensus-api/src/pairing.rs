@@ -1197,6 +1197,11 @@ impl PairingService {
         // ledger edited on disk fails closed here.
         let mut seals_failed = false;
         if let Some(key) = state_seal.as_ref() {
+            // Read before the history is checked: a failed check replaces it.
+            let ledger_marked = file
+                .owner_keys
+                .as_ref()
+                .is_some_and(|h| h.node_total_sealed || !h.seal_holds(key));
             if owner_keys::verify_history(&mut file, key, chrono::Utc::now().timestamp()) {
                 seals_failed = true;
                 tracing::warn!(
@@ -1213,7 +1218,7 @@ impl PairingService {
                 );
             }
             if let Some(version) = version_on_disk {
-                if file.verify_node_total(key, version, chrono::Utc::now().timestamp()) {
+                if file.verify_node_total(key, version, ledger_marked, chrono::Utc::now().timestamp()) {
                     seals_failed = true;
                     // As with an edited weekly ledger, every budget an owner
                     // device approved goes; the owner approves a new one.

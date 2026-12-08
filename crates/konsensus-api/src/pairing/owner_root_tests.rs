@@ -1713,9 +1713,14 @@ fn a_store_from_before_the_total_is_upgraded_not_read_as_edited() {
         f
     };
     let f = edited(setup(), false, |raw| {
-        assert!(raw["owner_keys"].is_object());
+        assert_eq!(raw["owner_keys"]["node_total_sealed"], true);
         raw.as_object_mut().unwrap().remove("daily_total");
         raw["version"] = 9.into();
+        // A version-9 node sealed its history without the ledger mark.
+        let mut history: OwnerKeyHistory = serde_json::from_value(raw["owner_keys"].take()).unwrap();
+        history.node_total_sealed = false;
+        history.seal_with(&root().state_seal_key());
+        raw["owner_keys"] = serde_json::to_value(history).unwrap();
     });
     {
         let inner = f.svc.lock();
@@ -1735,4 +1740,42 @@ fn a_store_from_before_the_total_is_upgraded_not_read_as_edited() {
     });
     assert!(f.allowance().is_none());
     assert_eq!(f.svc.lock().file.node_total_room(now()), 0);
+}
+
+/// Once a keyed start has sealed the node-wide total, the sealed owner key
+/// history says so. A later store without the ledger is then read as edited
+/// whatever its version says: setting the version back to 9 does not make
+/// the missing ledger an upgrade. Taking the mark out too breaks the
+/// history's seal, and the ledger still counts as edited.
+#[test]
+fn a_ledger_removed_with_the_version_set_back_still_fails_closed() {
+    let setup = || {
+        let f = Fixture::new(false, "local_first_run");
+        let op = f.ask(weekly(10_000_000)).unwrap();
+        f.approve(&op).unwrap();
+        assert!(f.window(1_000_000), "device-approved window");
+        f
+    };
+    let edits: [(&str, StoreEdit); 2] = [
+        ("version set back", |raw| {
+            raw.as_object_mut().unwrap().remove("daily_total");
+            raw["version"] = 9.into();
+        }),
+        ("version set back and the mark removed", |raw| {
+            raw.as_object_mut().unwrap().remove("daily_total");
+            raw["version"] = 9.into();
+            raw["owner_keys"].as_object_mut().unwrap().remove("node_total_sealed");
+        }),
+    ];
+    for (name, edit) in edits {
+        let f = edited(setup(), false, edit);
+        {
+            let inner = f.svc.lock();
+            let total = inner.file.daily_total.as_ref().expect("a ledger");
+            assert!(total.entries.iter().any(|e| e.op_id == "unsealed-ledger"), "{name}: read as edited");
+        }
+        assert!(f.allowance().is_none(), "{name}");
+        assert_eq!(f.svc.lock().file.node_total_room(now()), 0, "{name}");
+        assert!(!f.window(1_000), "{name}");
+    }
 }
