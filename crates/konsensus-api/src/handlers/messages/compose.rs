@@ -4756,7 +4756,9 @@ pub(super) async fn compose_peer(
                     let terms = crate::spend_budget::CallSpendTerms::new(&peer_id.to_hex(), &signal.call_id, block_price, fee, minutes)
                         .and_then(|terms| if auth.is_metered() { terms.with_closing_signal(closing_price, closing_fee) } else { Ok(terms) })
                         .map_err(ApiError::BudgetExceeded)?
-                        .over_direct_channel(direct && fee == 0);
+                        .over_direct_channel(direct && fee == 0)
+                        // Fewer minutes than the node's limit: never renewed.
+                        .with_minutes_asked(req.max_call_minutes.is_some_and(|asked| asked < state.max_call_minutes));
                     // An offer's hold is reserved with the offer below, in one
                     // ledger transaction, so a refusal of either keeps neither.
                     if req.kind == konsensus_core::kind::KIND_CALL_INVITE && auth.is_metered() {

@@ -187,3 +187,60 @@ async fn status_lists_the_call_minutes_capability() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["api_capabilities"].as_array().unwrap().contains(&json!("call_minutes_request_v1")), "{body}");
 }
+
+/// Make block `seq` due now, as the clock would, and pay it.
+async fn pay(fx: &Fx, token: &str, seq: u32) {
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    let mut entry = fx.state.storage.call_get(&fx.peer, CALL).await.unwrap().unwrap();
+    if entry.paid_until_ms.is_some() {
+        entry.paid_until_ms = Some(now + 1_000);
+        entry.deadline_ms = now + 20_000;
+        fx.state.storage.call_put(&fx.peer, CALL, &entry).await.unwrap();
+    }
+    let (status, body) = send(fx, token, 404, MINUTE, seq).await;
+    assert_eq!(status, StatusCode::OK, "minute {seq}: {body}");
+    let id = konsensus_core::MessageId::from_hex(body["message_id"].as_str().unwrap()).unwrap();
+    fx.state.storage.remove_pending_delivery(&id, &fx.peer).await.unwrap();
+}
+
+async fn renew(fx: &Fx, token: &str, from: u16, add: u16) -> (StatusCode, Value) {
+    fx.call("POST", "/api/v1/calls/renew", Some(json!({
+        "peer": fx.peer.to_hex(), "call_id": CALL, "from_minutes": from, "add_minutes": add,
+        "max_hold_msat": u64::MAX,
+    })), Some(token)).await
+}
+
+#[tokio::test]
+async fn a_call_that_asked_for_fewer_minutes_is_never_renewed() {
+    let (fx, token) = contact_call(5_000_000, 60).await;
+    let (status, body) = send_request(&fx, &token, MINUTE, offer_asking(&fx, Some(json!(3)))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    answer(&fx).await;
+    pay(&fx, &token, 0).await;
+    let hold = fx.service.call_spend_status(&fx.peer.to_hex(), CALL).unwrap();
+    assert!(hold.minutes_asked);
+    // Two minutes unpaid: an ordinary hold would renew now. This one ends at
+    // the three minutes the app asked for, and nothing more is reserved.
+    let (used, paid) = (fx.used(), fx.wallet.money());
+    let (status, body) = renew(&fx, &token, 3, 3).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reason"], "call_minutes_asked", "{body}");
+    assert_eq!((fx.used(), fx.wallet.money()), (used, paid));
+    let hold = fx.service.call_spend_status(&fx.peer.to_hex(), CALL).unwrap();
+    assert_eq!((hold.max_call_minutes, hold.reserved_msat), (3, 31_000));
+}
+
+#[tokio::test]
+async fn asking_for_the_node_limit_itself_keeps_the_hold_renewable() {
+    let (fx, token) = contact_call(5_000_000, 4).await;
+    let (status, body) = send_request(&fx, &token, MINUTE, offer_asking(&fx, Some(json!(4)))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    answer(&fx).await;
+    pay(&fx, &token, 0).await;
+    pay(&fx, &token, 1).await;
+    assert!(!fx.service.call_spend_status(&fx.peer.to_hex(), CALL).unwrap().minutes_asked);
+    let (status, body) = renew(&fx, &token, 4, 4).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["max_call_minutes"], 8, "{body}");
+    assert!(body.get("minutes_asked").is_none(), "{body}");
+}
