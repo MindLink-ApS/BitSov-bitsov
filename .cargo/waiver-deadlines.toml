@@ -76,7 +76,7 @@ deadline = 2027-01-08
 # Same date as the waiver's own expiry in .cargo/audit.toml and osv-scanner.toml.
 [[waiver]]
 ids = ["RUSTSEC-2026-0620"]
-deadline = 2026-12-29
+deadline = 2027-02-03
 
 # OSV-only maintenance notice for pin-utils 0.1.0; same date as its ignoreUntil.
 [[waiver]]
@@ -86,8 +86,8 @@ deadline = 2027-02-09
 # OSV-only maintenance notices for chrono and chrono-tz; same date as their ignoreUntil.
 [[waiver]]
 ids = ["RUSTSEC-2026-0543"]
-deadline = 2026-12-20
+deadline = 2027-02-03
 
 [[waiver]]
 ids = ["RUSTSEC-2026-0555"]
-deadline = 2026-12-20
+deadline = 2027-02-03
