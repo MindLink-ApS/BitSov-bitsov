@@ -207,6 +207,29 @@ async fn a_paid_offer_retried_after_the_node_limit_was_lowered_replays_from_its_
 }
 
 #[tokio::test]
+async fn an_unpaid_attempt_retried_after_the_node_limit_was_lowered_is_refused_before_any_hold() {
+    let (mut fx, token) = contact_call(5_000_000, 60).await;
+    let first = offer_asking(&fx, Some(json!(5)));
+    // The first attempt is refused before any hold or payment: no liquidity.
+    fx.wallet.call_capacity.store(0, Ordering::SeqCst);
+    let (status, body) = send_request(&fx, &token, MINUTE, first.clone()).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_nothing_held(&fx);
+    assert_eq!((fx.used(), fx.wallet.money()), (0, 0));
+    // The owner lowers the call limit below the asked minutes and restarts.
+    fx.restart();
+    fx.state = Arc::new(AppState { max_call_minutes: 4, ..(*fx.state).clone() });
+    fx.wallet.call_capacity.store(10_000_000, Ordering::SeqCst);
+    // The same operation found nothing paid: it is a new hold, so the lowered
+    // limit applies and it is refused before anything is held or paid.
+    let (status, body) = send_request(&fx, &token, MINUTE, first).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["reason"], "call_minutes_out_of_range", "{body}");
+    assert_nothing_held(&fx);
+    assert_eq!((fx.used(), fx.wallet.money()), (0, 0));
+}
+
+#[tokio::test]
 async fn status_lists_the_call_minutes_capability() {
     let (fx, _) = contact_call(5_000_000, 60).await;
     let owner = konsensus_api::auth::create_token(&fx.state.identity.node_id().to_hex(), &fx.state.jwt_secret, Scope::all()).unwrap();
