@@ -229,6 +229,26 @@ impl App {
         wallet: Arc<LdkProvider>,
         options: Option<Options>,
     ) -> Self {
+        Self::start_inner(dir, chain, wallet, options, None).await
+    }
+
+    /// A legacy-setup node whose own chat tariff is `chat_msat`.
+    pub async fn start_priced(
+        dir: &std::path::Path,
+        chain: &infra::Chain,
+        wallet: Arc<LdkProvider>,
+        chat_msat: u64,
+    ) -> Self {
+        Self::start_inner(dir, chain, wallet, None, Some(chat_msat)).await
+    }
+
+    async fn start_inner(
+        dir: &std::path::Path,
+        chain: &infra::Chain,
+        wallet: Arc<LdkProvider>,
+        options: Option<Options>,
+        chat_msat: Option<u64>,
+    ) -> Self {
         let identity = &options
             .as_ref()
             .map(|o| o.identity.clone())
@@ -338,7 +358,7 @@ impl App {
             },
             pricing: Arc::new(konsensus_pricing::StaticPricingEngine::new(
                 konsensus_pricing::StaticPricingConfig {
-                    chat_msat: calls.map_or(2_001, |c| c.chat_msat),
+                    chat_msat: calls.map_or(chat_msat.unwrap_or(2_001), |c| c.chat_msat),
                     call_block_msat: calls.map_or(10_000, |c| c.block_msat),
                     // Tests choose offer and block tariffs independently.
                     call_msat: calls.map_or(10_000, |c| c.offer_msat),

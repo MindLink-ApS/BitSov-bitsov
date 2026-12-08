@@ -22,6 +22,9 @@ mod paid_call;
 #[cfg(unix)]
 #[path = "regtest/app_grant.rs"]
 mod app_grant;
+#[cfg(unix)]
+#[path = "regtest/peer_price.rs"]
+mod peer_price;
 
 async fn wait<F, Fut>(label: &str, mut check: F)
 where
