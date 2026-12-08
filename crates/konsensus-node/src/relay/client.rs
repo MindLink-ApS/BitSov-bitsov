@@ -17,7 +17,7 @@ fn now_ms() -> u64 {
     konsensus_api::calls::now_ms()
 }
 
-pub(crate) fn configure(
+pub(crate) async fn configure(
     state: &AppState,
     config: &RelayConfig,
     directory: &Path,
@@ -26,6 +26,7 @@ pub(crate) fn configure(
     if !config.client_enabled {
         return Ok(());
     }
+    state.storage.init_relay_client().await?;
     let path = directory.join("relay-client.json");
     if path.exists() {
         let bytes = std::fs::read(&path)?;

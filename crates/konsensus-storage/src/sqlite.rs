@@ -26,6 +26,7 @@ use crate::traits::Storage;
 /// SQLite-backed storage for T1 Light and development.
 pub struct SqliteStorage {
     pool: SqlitePool,
+    relay_client_ready: std::sync::atomic::AtomicBool,
 }
 
 /// The on-disk file a SQLite connection string names, resolved with the same
@@ -53,6 +54,33 @@ pub fn sqlite_file_path(connection: &str) -> Option<std::path::PathBuf> {
 }
 
 impl SqliteStorage {
+    fn operation_tables(&self) -> &'static [&'static str] {
+        if self
+            .relay_client_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            &["relay_client_operations", "outbox_operations"]
+        } else {
+            &["outbox_operations"]
+        }
+    }
+
+    async fn operation_table(&self, id: &str) -> Result<&'static str, StorageError> {
+        if self
+            .relay_client_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM relay_client_operations WHERE operation_id = ?)",
+            )
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?
+        {
+            return Ok("relay_client_operations");
+        }
+        Ok("outbox_operations")
+    }
+
     async fn load_message_record(
         &self,
         id: &MessageId,
@@ -133,7 +161,10 @@ impl SqliteStorage {
             .connect_with(options)
             .await?;
 
-        let storage = Self { pool };
+        let storage = Self {
+            pool,
+            relay_client_ready: std::sync::atomic::AtomicBool::new(false),
+        };
         storage.run_migrations(migrations_dir).await?;
         Ok(storage)
     }
@@ -150,7 +181,10 @@ impl SqliteStorage {
             .connect_with(options)
             .await?;
 
-        let storage = Self { pool };
+        let storage = Self {
+            pool,
+            relay_client_ready: std::sync::atomic::AtomicBool::new(false),
+        };
         let dir = std::env::var_os("KONSENSUS_SQLITE_MIGRATIONS_DIR").map(std::path::PathBuf::from);
         storage.run_migrations(dir.as_deref()).await?;
         Ok(storage)
@@ -167,6 +201,11 @@ impl SqliteStorage {
     ) -> Result<(), StorageError> {
         // Runtime sources on purpose: the sqlx `macros` feature (`sqlx::migrate!`) pulls
         // in MySQL support and the vulnerable `rsa` crate.
+        let old_relay: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'relay_unconfirmed')")
+            .fetch_one(&self.pool).await?;
+        if old_relay {
+            return Err(StorageError::Unsupported("withdrawn relay client migration 044 detected; reset this development database before starting".into()));
+        }
         let migrator = match migrations_dir {
             Some(path) => {
                 validate_external_migrations_dir(path)?;
@@ -174,6 +213,12 @@ impl SqliteStorage {
             }
             None => Migrator::new(EmbeddedMigrations).await?,
         };
+        if migrator
+            .iter()
+            .any(|m| m.version == 44 && m.description == "relay client")
+        {
+            return Err(StorageError::Unsupported("withdrawn relay client migration 044 in external migrations; remove it and reset any development database that applied it".into()));
+        }
         migrator.run(&self.pool).await?;
         Ok(())
     }
@@ -253,7 +298,6 @@ const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
     (41, "call offer binding", include_str!("../migrations/041_call_offer_binding.sql")),
     (42, "call free reply receipts", include_str!("../migrations/042_call_free_reply_receipts.sql")),
     (43, "outbox held", include_str!("../migrations/043_outbox_held.sql")),
-    (44, "relay client", include_str!("../migrations/044_relay_client.sql")),
 ];
 
 /// Migration version numbers compiled into this binary, in ascending order.
@@ -683,10 +727,11 @@ impl SqliteStorage {
         if op.state != "paid" || op.message_id.as_deref() != Some(envelope.id.to_hex().as_str()) || envelope.recipient != Recipient::Node(NodeId::from_hex(&op.recipient).map_err(|e| StorageError::Conversion(e.to_string()))?) {
             return Err(StorageError::Conversion("invalid paid operation binding".into()));
         }
+        let table = self.operation_table(&op.operation_id).await?;
         let mut tx = self.pool.begin().await?;
 
         if let Some(previous) = previous {
-            let current: Option<crate::OutboxOperation> = sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE operation_id = ?")
+            let current: Option<crate::OutboxOperation> = sqlx::query_as(&"SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE operation_id = ?".replace("outbox_operations", table))
                 .bind(&op.operation_id).fetch_optional(&mut *tx).await?;
             let Some(current) = current else { tx.rollback().await?; return Ok(false); };
             if !crate::outbox::validate_handover_replacement(&current, op, previous, envelope)? {
@@ -710,7 +755,7 @@ impl SqliteStorage {
             sqlx::query("DELETE FROM pending_deliveries WHERE message_id = ? AND recipient_id = ?")
                 .bind(previous.to_hex()).bind(&op.recipient).execute(&mut *tx).await?;
         }
-        let changed = sqlx::query("UPDATE outbox_operations SET state = ?, payment_hash = ?, admission_payment_hash = ?, message_id = ?, settled_msat = ?, readmission_msat = ?, updated_at = ?, last_sent_at = ?, attempts = ?, last_error = ?, recovery = ?, accounting_pending = ?, recovery_compacted = ?, version = version + 1 WHERE operation_id = ? AND version = ?")
+        let changed = sqlx::query(&"UPDATE outbox_operations SET state = ?, payment_hash = ?, admission_payment_hash = ?, message_id = ?, settled_msat = ?, readmission_msat = ?, updated_at = ?, last_sent_at = ?, attempts = ?, last_error = ?, recovery = ?, accounting_pending = ?, recovery_compacted = ?, version = version + 1 WHERE operation_id = ? AND version = ?".replace("outbox_operations", table))
             .bind(&op.state)
             .bind(&op.payment_hash)
             .bind(&op.admission_payment_hash)
@@ -727,6 +772,10 @@ impl SqliteStorage {
             .bind(&op.operation_id).bind(op.version)
             .execute(&mut *tx).await?.rows_affected() == 1;
         if !changed { tx.rollback().await?; return Ok(false); }
+        if table == "relay_client_operations" {
+            sqlx::query("UPDATE outbox_operations SET message_id = ?, recipient = ? WHERE operation_id = ? AND last_error = 'relay_client_journal'")
+                .bind(&op.message_id).bind(&op.recipient).bind(&op.operation_id).execute(&mut *tx).await?;
+        }
         let id = envelope.id.to_hex();
         let kind = i64::from(envelope.kind);
         let sender = envelope.sender.to_hex();
@@ -926,6 +975,43 @@ impl SqliteStorage {
 
 #[async_trait]
 impl Storage for SqliteStorage {
+    async fn init_relay_client(&self) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::Executor::execute(&mut *tx, include_str!("relay_client_sqlite.sql")).await?;
+        sqlx::query("UPDATE relay_client_operations SET state = 'acked', version = version + 1 WHERE state IN ('paid', 'sent', 'rejected_retryable', 'deposited', 'paid_not_confirmed') AND EXISTS (SELECT 1 FROM outbox_operations f WHERE f.operation_id = relay_client_operations.operation_id AND f.last_error = 'relay_client_journal' AND f.state = 'acked')")
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        self.relay_client_ready
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    async fn move_outbox_to_relay(
+        &self,
+        op: &crate::OutboxOperation,
+    ) -> Result<bool, StorageError> {
+        if !self
+            .relay_client_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(StorageError::Unsupported(
+                "relay client storage is disabled".into(),
+            ));
+        }
+        if self.operation_table(&op.operation_id).await? == "relay_client_operations" {
+            return Ok(true);
+        }
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query("INSERT INTO relay_client_operations SELECT * FROM outbox_operations WHERE operation_id = ? AND version = ? ON CONFLICT(operation_id) DO NOTHING")
+            .bind(&op.operation_id).bind(op.version).execute(&mut *tx).await?.rows_affected() == 1;
+        if inserted {
+            sqlx::query("UPDATE outbox_operations SET state = 'abandoned', last_error = 'relay_client_journal', recovery = X'', accounting_pending = FALSE, recovery_compacted = TRUE, version = version + 1 WHERE operation_id = ? AND version = ?")
+                .bind(&op.operation_id).bind(op.version).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
     async fn record_upgrade_rows(&self, table: crate::record_upgrade::RecordTable, after: Option<&str>, limit: u32) -> Result<Vec<crate::record_upgrade::RecordRow>, StorageError> {
         crate::record_upgrade::sqlite::rows(&self.pool, table, after, limit).await
     }
@@ -965,13 +1051,50 @@ impl Storage for SqliteStorage {
     }
 
     async fn record_outbox_sent(&self, id: &MessageId, peer: &NodeId) -> Result<(), StorageError> {
-        sqlx::query("UPDATE outbox_operations SET state = 'sent', last_sent_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000, updated_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000, version = version + 1 WHERE message_id = ? AND recipient = ? AND state IN ('paid', 'sent')")
+        for table in self.operation_tables() {
+            let sql = "UPDATE outbox_operations SET state = 'sent', last_sent_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000, updated_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000, version = version + 1 WHERE message_id = ? AND recipient = ? AND state IN ('paid', 'sent')".replace("outbox_operations", table);
+            sqlx::query(&sql)
             .bind(id.to_hex()).bind(peer.to_hex()).execute(&self.pool).await?;
+        }
         Ok(())
     }
 
     async fn insert_outbox_operation(&self, op: &crate::OutboxOperation) -> Result<bool, StorageError> {
-        Ok(sqlx::query("INSERT INTO outbox_operations (operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(operation_id) DO NOTHING")
+        let relay = self.relay_client_ready.load(std::sync::atomic::Ordering::Acquire)
+            && (600..=605).contains(&op.kind);
+        let mut fence = op.clone();
+        if relay {
+            fence.state = "abandoned".into();
+            fence.last_error = Some("relay_client_journal".into());
+            fence.recovery.clear();
+            fence.accounting_pending = false;
+            fence.recovery_compacted = true;
+        }
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query("INSERT INTO outbox_operations (operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(operation_id) DO NOTHING")
+            .bind(&fence.operation_id)
+            .bind(&fence.recipient)
+            .bind(fence.kind)
+            .bind(&fence.request_hash)
+            .bind(&fence.state)
+            .bind(&fence.payment_hash)
+            .bind(&fence.admission_payment_hash)
+            .bind(&fence.message_id)
+            .bind(fence.settled_msat)
+            .bind(fence.readmission_msat)
+            .bind(fence.created_at)
+            .bind(fence.updated_at)
+            .bind(fence.last_sent_at)
+            .bind(fence.attempts)
+            .bind(&fence.last_error)
+            .bind(fence.version)
+            .bind(&fence.recovery)
+            .bind(fence.accounting_pending)
+            .bind(fence.recovery_compacted)
+            .bind(fence.held_until)
+            .execute(&mut *tx).await?.rows_affected() == 1;
+        if inserted && relay {
+            sqlx::query(&"INSERT INTO outbox_operations (operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(operation_id) DO NOTHING".replace("outbox_operations", "relay_client_operations"))
             .bind(&op.operation_id)
             .bind(&op.recipient)
             .bind(op.kind)
@@ -992,10 +1115,14 @@ impl Storage for SqliteStorage {
             .bind(op.accounting_pending)
             .bind(op.recovery_compacted)
             .bind(op.held_until)
-            .execute(&self.pool).await?.rows_affected() == 1)
+            .execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(inserted)
     }
     async fn update_outbox_operation(&self, op: &crate::OutboxOperation) -> Result<bool, StorageError> {
-        Ok(sqlx::query("UPDATE outbox_operations SET state = ?, payment_hash = ?, admission_payment_hash = ?, message_id = ?, settled_msat = ?, readmission_msat = ?, updated_at = ?, last_sent_at = ?, attempts = ?, last_error = ?, recovery = ?, accounting_pending = ?, recovery_compacted = ?, version = version + 1 WHERE operation_id = ? AND version = ?")
+        let table = self.operation_table(&op.operation_id).await?;
+        Ok(sqlx::query(&"UPDATE outbox_operations SET state = ?, payment_hash = ?, admission_payment_hash = ?, message_id = ?, settled_msat = ?, readmission_msat = ?, updated_at = ?, last_sent_at = ?, attempts = ?, last_error = ?, recovery = ?, accounting_pending = ?, recovery_compacted = ?, version = version + 1 WHERE operation_id = ? AND version = ?".replace("outbox_operations", table))
             .bind(&op.state)
             .bind(&op.payment_hash)
             .bind(&op.admission_payment_hash)
@@ -1014,10 +1141,44 @@ impl Storage for SqliteStorage {
     }
 
     async fn get_outbox_operation(&self, id: &str) -> Result<Option<crate::OutboxOperation>, StorageError> {
-        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE operation_id = ?").bind(id).fetch_optional(&self.pool).await?)
+        for table in self.operation_tables() {
+            let op: Option<crate::OutboxOperation> = sqlx::query_as(&"SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE operation_id = ?".replace("outbox_operations", table))
+                .bind(id).fetch_optional(&self.pool).await?;
+            if *table == "outbox_operations"
+                && op.as_ref().is_some_and(|op| {
+                    op.recovery_compacted
+                        && op.recovery.is_empty()
+                        && matches!(op.state.as_str(), "abandoned" | "acked")
+                        && op.last_error.as_deref() == Some("relay_client_journal")
+                })
+            {
+                return Err(StorageError::Unsupported("operation belongs to the relay client journal; enable the relay client to recover it".into()));
+            }
+            if op.is_some() {
+                return Ok(op);
+            }
+        }
+        Ok(None)
     }
     async fn get_outbox_operation_by_message(&self, id: &MessageId) -> Result<Option<crate::OutboxOperation>, StorageError> {
-        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE message_id = ?").bind(id.to_hex()).fetch_optional(&self.pool).await?)
+        for table in self.operation_tables() {
+            let op: Option<crate::OutboxOperation> = sqlx::query_as(&"SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE message_id = ?".replace("outbox_operations", table))
+                .bind(id.to_hex()).fetch_optional(&self.pool).await?;
+            if *table == "outbox_operations"
+                && op.as_ref().is_some_and(|op| {
+                    op.recovery_compacted
+                        && op.recovery.is_empty()
+                        && matches!(op.state.as_str(), "abandoned" | "acked")
+                        && op.last_error.as_deref() == Some("relay_client_journal")
+                })
+            {
+                return Err(StorageError::Unsupported("operation belongs to the relay client journal; enable the relay client to recover it".into()));
+            }
+            if op.is_some() {
+                return Ok(op);
+            }
+        }
+        Ok(None)
     }
     async fn starter_update(&self, update: crate::starter::StarterUpdate, now: Option<i64>) -> Result<crate::starter::StarterOutcome, StorageError> {
         crate::starter::sqlite::update(&self.pool, update, now).await
@@ -1077,18 +1238,36 @@ impl Storage for SqliteStorage {
             .execute(&self.pool).await?.rows_affected() == 1)
     }
     async fn list_recoverable_operations(&self) -> Result<Vec<crate::OutboxOperation>, StorageError> {
-        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations INDEXED BY outbox_operations_recovery WHERE (accounting_pending = TRUE OR state IN ('paying', 'payment_unknown', 'paid', 'sent', 'rejected_retryable')) ORDER BY created_at").fetch_all(&self.pool).await?)
+        let mut rows: Vec<crate::OutboxOperation> = Vec::new();
+        for table in self.operation_tables() {
+            let sql = "SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations INDEXED BY outbox_operations_recovery WHERE (accounting_pending = TRUE OR state IN ('paying', 'payment_unknown', 'paid', 'sent', 'rejected_retryable')) ORDER BY created_at".replace("outbox_operations", table);
+            rows.extend(sqlx::query_as(&sql).fetch_all(&self.pool).await?);
+        }
+        rows.sort_by_key(|op| op.created_at);
+        Ok(rows)
     }
     // Pin the partial index: without statistics SQLite can prefer the old
     // state index, walking all terminal history and sorting before LIMIT.
     async fn list_failed_prepared_operations(&self) -> Result<Vec<crate::OutboxOperation>, StorageError> {
-        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations INDEXED BY outbox_operations_state WHERE state = 'prepared' AND last_error IS NOT NULL ORDER BY created_at").fetch_all(&self.pool).await?)
+        let mut rows: Vec<crate::OutboxOperation> = Vec::new();
+        for table in self.operation_tables() {
+            let sql = "SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations INDEXED BY outbox_operations_state WHERE state = 'prepared' AND last_error IS NOT NULL ORDER BY created_at".replace("outbox_operations", table);
+            rows.extend(sqlx::query_as(&sql).fetch_all(&self.pool).await?);
+        }
+        rows.sort_by_key(|op| op.created_at);
+        Ok(rows)
     }
     async fn list_held_operations(&self) -> Result<Vec<crate::OutboxOperation>, StorageError> {
         Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations INDEXED BY outbox_operations_held WHERE state = 'held' ORDER BY held_until").fetch_all(&self.pool).await?)
     }
     async fn relay_paid_not_confirmed_total(&self) -> Result<u64, StorageError> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM relay_unconfirmed")
+        if !self
+            .relay_client_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(0);
+        }
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM relay_client_unconfirmed")
             .fetch_one(&self.pool)
             .await?;
         Ok(count.max(0) as u64)
@@ -1102,11 +1281,27 @@ impl Storage for SqliteStorage {
         Ok(u64::try_from(count).unwrap_or(0))
     }
     async fn has_settled_delivery_to(&self, recipient: &str) -> Result<bool, StorageError> {
-        Ok(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM outbox_operations WHERE recipient = ? AND state = 'acked' AND settled_msat > 0 AND payment_hash IS NOT NULL").bind(recipient).fetch_one(&self.pool).await? > 0)
+        for table in self.operation_tables() {
+            if sqlx::query_scalar::<_, i64>(&"SELECT COUNT(*) FROM outbox_operations WHERE recipient = ? AND state = 'acked' AND settled_msat > 0 AND payment_hash IS NOT NULL".replace("outbox_operations", table))
+                .bind(recipient).fetch_one(&self.pool).await? > 0 { return Ok(true); }
+        }
+        Ok(false)
     }
     async fn list_compactable_operations(&self, before_ms: i64, limit: u32) -> Result<Vec<crate::OutboxOperation>, StorageError> {
-        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations INDEXED BY outbox_operations_retention WHERE accounting_pending = FALSE AND recovery_compacted = FALSE AND state IN ('acked', 'failed_paid', 'released', 'abandoned', 'expired_unpaid') AND updated_at < ? ORDER BY updated_at LIMIT ?")
-            .bind(before_ms).bind(i64::from(limit)).fetch_all(&self.pool).await?)
+        let mut rows: Vec<crate::OutboxOperation> = Vec::new();
+        for table in self.operation_tables() {
+            let sql = "SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations INDEXED BY outbox_operations_retention WHERE accounting_pending = FALSE AND recovery_compacted = FALSE AND state IN ('acked', 'failed_paid', 'released', 'abandoned', 'expired_unpaid') AND updated_at < ? ORDER BY updated_at LIMIT ?".replace("outbox_operations", table);
+            rows.extend(
+                sqlx::query_as(&sql)
+                    .bind(before_ms)
+                    .bind(i64::from(limit))
+                    .fetch_all(&self.pool)
+                    .await?,
+            );
+        }
+        rows.sort_by_key(|op| op.updated_at);
+        rows.truncate(limit as usize);
+        Ok(rows)
     }
 
 
@@ -1342,10 +1537,15 @@ impl Storage for SqliteStorage {
 
     async fn session_repair_expires_at(&self, own: &NodeId, peer: &NodeId) -> Result<Option<i64>, StorageError> {
         let now = crate::traits::deferral_now_ms();
-        sqlx::query_scalar("SELECT MAX(expires_at_ms) FROM (SELECT d.expires_at_ms FROM envelope_deferrals d WHERE d.sender = ?2 AND d.recipient_type = 'node' AND d.recipient_id = ?1 AND d.amount_msat > 0 AND d.expires_at_ms > ?3 AND NOT EXISTS (SELECT 1 FROM payment_receipts r WHERE r.payment_hash = d.payment_hash) UNION ALL SELECT ?4 WHERE EXISTS (SELECT 1 FROM outbox_operations o JOIN pending_deliveries p ON p.message_id = o.message_id AND p.recipient_id = o.recipient JOIN messages m ON m.id = o.message_id WHERE o.recipient = ?2 AND o.state IN ('paid', 'sent', 'rejected_retryable') AND substr(o.last_error, 1, 17) = 'session_handover:' AND p.state IN ('pending', 'stalled') AND p.dispatched = 1 AND p.rejection_reason = o.last_error AND m.sender = ?1 AND m.recipient_type = 'node' AND m.recipient_id = ?2 AND m.kind = o.kind AND m.amount_msat > 0 AND o.settled_msat = m.amount_msat AND o.payment_hash = m.payment_hash) ) repair")
+        let mut latest: Option<i64> = None;
+        for table in self.operation_tables() {
+            let expires: Option<i64> = sqlx::query_scalar(&"SELECT MAX(expires_at_ms) FROM (SELECT d.expires_at_ms FROM envelope_deferrals d WHERE d.sender = ?2 AND d.recipient_type = 'node' AND d.recipient_id = ?1 AND d.amount_msat > 0 AND d.expires_at_ms > ?3 AND NOT EXISTS (SELECT 1 FROM payment_receipts r WHERE r.payment_hash = d.payment_hash) UNION ALL SELECT ?4 WHERE EXISTS (SELECT 1 FROM outbox_operations o JOIN pending_deliveries p ON p.message_id = o.message_id AND p.recipient_id = o.recipient JOIN messages m ON m.id = o.message_id WHERE o.recipient = ?2 AND o.state IN ('paid', 'sent', 'rejected_retryable') AND substr(o.last_error, 1, 17) = 'session_handover:' AND p.state IN ('pending', 'stalled') AND p.dispatched = 1 AND p.rejection_reason = o.last_error AND m.sender = ?1 AND m.recipient_type = 'node' AND m.recipient_id = ?2 AND m.kind = o.kind AND m.amount_msat > 0 AND o.settled_msat = m.amount_msat AND o.payment_hash = m.payment_hash) ) repair".replace("outbox_operations", table))
             .bind(own.to_hex()).bind(peer.to_hex()).bind(now)
             .bind(now.saturating_add(crate::ENVELOPE_DEFERRAL_TTL_MS))
-            .fetch_one(&self.pool).await.map_err(Into::into)
+            .fetch_one(&self.pool).await?;
+            latest = latest.max(expires);
+        }
+        Ok(latest)
     }
 
     async fn cleanup_expired_deferrals(&self, now_ms: i64, max: u32) -> Result<u64, StorageError> {
@@ -1384,7 +1584,14 @@ impl Storage for SqliteStorage {
             .bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?.rows_affected();
         if changed != 1 { return Err(StorageError::Conversion("delivery is not eligible for dispatch".into())); }
         if changed == 1 {
-            sqlx::query("UPDATE outbox_operations SET state = CASE WHEN state = 'rejected_retryable' THEN 'paid' ELSE state END, version = version + 1, updated_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000, attempts = attempts + 1 WHERE message_id = ? AND recipient = ? AND state IN ('paid', 'sent', 'rejected_retryable')").bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?;
+            for table in self.operation_tables() {
+                let sql = "UPDATE outbox_operations SET state = CASE WHEN state = 'rejected_retryable' THEN 'paid' ELSE state END, version = version + 1, updated_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000, attempts = attempts + 1 WHERE message_id = ? AND recipient = ? AND state IN ('paid', 'sent', 'rejected_retryable')".replace("outbox_operations", table);
+                sqlx::query(&sql)
+                    .bind(id.to_hex())
+                    .bind(peer.to_hex())
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         tx.commit().await?;
         Ok(())
@@ -1407,7 +1614,20 @@ impl Storage for SqliteStorage {
             .bind(id.to_hex()).bind(peer.to_hex()).bind(sender.to_hex())
             .execute(&mut *tx).await?.rows_affected() == 1;
             if changed {
-            sqlx::query("UPDATE outbox_operations SET state = ?, last_error = ?, version = version + 1, updated_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000 WHERE message_id = ? AND recipient = ? AND state IN ('paid', 'sent', 'rejected_retryable')").bind(if terminal { "failed_paid" } else { "rejected_retryable" }).bind(reason).bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?;
+            for table in self.operation_tables() {
+                let sql = "UPDATE outbox_operations SET state = ?, last_error = ?, version = version + 1, updated_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000 WHERE message_id = ? AND recipient = ? AND state IN ('paid', 'sent', 'rejected_retryable')".replace("outbox_operations", table);
+                sqlx::query(&sql)
+                    .bind(if terminal {
+                        "failed_paid"
+                    } else {
+                        "rejected_retryable"
+                    })
+                    .bind(reason)
+                    .bind(id.to_hex())
+                    .bind(peer.to_hex())
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         tx.commit().await?;
         Ok(changed)
@@ -1418,7 +1638,22 @@ impl Storage for SqliteStorage {
         let changed = sqlx::query("DELETE FROM pending_deliveries WHERE message_id = ? AND recipient_id = ? AND dispatched = 1 AND state != 'failed_paid' AND EXISTS (SELECT 1 FROM messages WHERE id = pending_deliveries.message_id AND sender = ?)").bind(id.to_hex()).bind(peer.to_hex()).bind(sender.to_hex())
             .execute(&mut *tx).await?.rows_affected() == 1;
             if changed {
-            sqlx::query("UPDATE outbox_operations SET state = 'acked', version = version + 1, updated_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000 WHERE message_id = ? AND recipient = ? AND state IN ('paid', 'sent', 'rejected_retryable', 'deposited', 'paid_not_confirmed')").bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?;
+            for table in self.operation_tables() {
+                let sql = "UPDATE outbox_operations SET state = 'acked', version = version + 1, updated_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000 WHERE message_id = ? AND recipient = ? AND state IN ('paid', 'sent', 'rejected_retryable')".replace("outbox_operations", table);
+                let sql = if *table == "relay_client_operations" {
+                    sql.replace(
+                        "'rejected_retryable')",
+                        "'rejected_retryable', 'deposited', 'paid_not_confirmed')",
+                    )
+                } else {
+                    sql.replace("state IN ('paid', 'sent', 'rejected_retryable')", "(state IN ('paid', 'sent', 'rejected_retryable') OR (state = 'abandoned' AND last_error = 'relay_client_journal'))")
+                };
+                sqlx::query(&sql)
+                    .bind(id.to_hex())
+                    .bind(peer.to_hex())
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         tx.commit().await?;
         Ok(changed)
@@ -1429,7 +1664,22 @@ impl Storage for SqliteStorage {
         let changed = sqlx::query("DELETE FROM pending_deliveries WHERE message_id = ? AND recipient_id = ? AND dispatched = 1 AND state != 'failed_paid' AND EXISTS (SELECT 1 FROM messages WHERE id = pending_deliveries.message_id AND sender = ? AND payment_hash = ?)").bind(id.to_hex()).bind(peer.to_hex()).bind(sender.to_hex()).bind(hex::encode(hash))
             .execute(&mut *tx).await?.rows_affected() == 1;
             if changed {
-            sqlx::query("UPDATE outbox_operations SET state = 'acked', version = version + 1, updated_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000 WHERE message_id = ? AND recipient = ? AND state IN ('paid', 'sent', 'rejected_retryable', 'deposited', 'paid_not_confirmed')").bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?;
+            for table in self.operation_tables() {
+                let sql = "UPDATE outbox_operations SET state = 'acked', version = version + 1, updated_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000 WHERE message_id = ? AND recipient = ? AND state IN ('paid', 'sent', 'rejected_retryable')".replace("outbox_operations", table);
+                let sql = if *table == "relay_client_operations" {
+                    sql.replace(
+                        "'rejected_retryable')",
+                        "'rejected_retryable', 'deposited', 'paid_not_confirmed')",
+                    )
+                } else {
+                    sql.replace("state IN ('paid', 'sent', 'rejected_retryable')", "(state IN ('paid', 'sent', 'rejected_retryable') OR (state = 'abandoned' AND last_error = 'relay_client_journal'))")
+                };
+                sqlx::query(&sql)
+                    .bind(id.to_hex())
+                    .bind(peer.to_hex())
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         tx.commit().await?;
         Ok(changed)
@@ -4295,4 +4545,203 @@ async fn call_invite_locked(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, id: &M
 /// on to ringing or live. Never the receipt alone.
 fn call_invite_delivered(phase: Option<&str>, accepted: Option<i32>) -> bool {
     accepted == Some(1) && matches!(phase, Some("ringing" | "live"))
+}
+
+#[cfg(test)]
+mod lazy_relay_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn relay_disabled_keeps_043_schema_and_creates_no_relay_tables() {
+        let db = SqliteStorage::in_memory().await.unwrap();
+        let base = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        for migration in EmbeddedMigrations::migrations()
+            .into_iter()
+            .filter(|m| m.version <= 43)
+        {
+            sqlx::raw_sql(&migration.sql).execute(&base).await.unwrap();
+        }
+        let schema = |pool: SqlitePool| async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT sql FROM sqlite_master WHERE name = 'outbox_operations'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(schema(db.pool.clone()).await, schema(base).await);
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'relay_%'",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert!(tables.is_empty(), "disabled client created {tables:?}");
+    }
+    #[tokio::test]
+    async fn relay_schema_is_lazy_idempotent_and_operations_use_own_journal() {
+        let db = SqliteStorage::in_memory().await.unwrap();
+        let before: String =
+            sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'outbox_operations'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        db.init_relay_client().await.unwrap();
+        let schema: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT name, sql FROM sqlite_master ORDER BY name")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        let mut op =
+            crate::OutboxOperation::prepared("deposit".into(), "peer".into(), 1, "request".into());
+        db.insert_outbox_operation(&op).await.unwrap();
+        assert!(db.move_outbox_to_relay(&op).await.unwrap());
+        op.state = "deposited".into();
+        assert!(db.update_outbox_operation(&op).await.unwrap());
+        op.version += 1;
+        assert_eq!(
+            db.get_outbox_operation("deposit").await.unwrap(),
+            Some(op.clone())
+        );
+        assert_eq!(db.list_recoverable_operations().await.unwrap(), vec![op]);
+        db.init_relay_client().await.unwrap();
+        assert_eq!(
+            schema,
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT name, sql FROM sqlite_master ORDER BY name"
+            )
+            .fetch_all(&db.pool)
+            .await
+            .unwrap()
+        );
+        let after: String =
+            sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'outbox_operations'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(before, after);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM outbox_operations")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap(),
+            1
+        );
+        let control =
+            crate::OutboxOperation::prepared("control".into(), "relay".into(), 603, "drain".into());
+        db.insert_outbox_operation(&control).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM relay_client_operations")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn withdrawn_relay_migration_requires_development_database_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let db = SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+        sqlx::query("CREATE TABLE relay_unconfirmed (operation_id TEXT PRIMARY KEY)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let error = SqliteStorage::open(path.to_str().unwrap())
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("044") && error.contains("reset"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn relay_replay_fence_survives_disabled_reopen_and_late_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.db");
+        let db = SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+        db.init_relay_client().await.unwrap();
+        let sender = NodeId::from_bytes([1; 32]);
+        let peer = NodeId::from_bytes([2; 32]);
+        let env = konsensus_core::UkmEnvelopeBuilder::new(
+            1,
+            sender,
+            Recipient::Node(peer),
+            vec![3],
+            PaymentProof::new([4; 32], [5; 32], 1000),
+        )
+        .build();
+        let mut op = crate::OutboxOperation::prepared(
+            "paid-relay".into(),
+            peer.to_hex(),
+            1,
+            "request".into(),
+        );
+        db.insert_outbox_operation(&op).await.unwrap();
+        db.move_outbox_to_relay(&op).await.unwrap();
+        op.state = "paid".into();
+        op.message_id = Some(env.id.to_hex());
+        op.accounting_pending = false;
+        assert!(db.commit_outbox_envelope(&op, &env).await.unwrap());
+        db.mark_pending_sent(&env.id, &peer).await.unwrap();
+        let off = SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+        assert!(off.get_outbox_operation(&op.operation_id).await.is_err());
+        assert!(!off.insert_outbox_operation(&op).await.unwrap());
+        assert!(off
+            .acknowledge_pending(&env.id, &peer, &sender)
+            .await
+            .unwrap());
+        // A disabled process must not touch the optional journal even if it exists.
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT state FROM relay_client_operations WHERE operation_id = 'paid-relay'"
+            )
+            .fetch_one(&off.pool)
+            .await
+            .unwrap(),
+            "paid"
+        );
+        off.init_relay_client().await.unwrap();
+        assert_eq!(
+            off.get_outbox_operation(&op.operation_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "acked"
+        );
+    }
+
+    #[tokio::test]
+    async fn encrypted_relay_journal_preserves_recovery_across_transfer() {
+        let db = crate::EncryptedStorage::new(SqliteStorage::in_memory().await.unwrap(), &[7; 32]);
+        db.init_relay_client().await.unwrap();
+        let mut op = crate::OutboxOperation::prepared(
+            "encrypted-relay".into(),
+            "peer".into(),
+            1,
+            "request".into(),
+        );
+        op.recovery = b"opaque recovery".to_vec();
+        db.insert_outbox_operation(&op).await.unwrap();
+        db.move_outbox_to_relay(&op).await.unwrap();
+        assert_eq!(
+            db.get_outbox_operation(&op.operation_id).await.unwrap(),
+            Some(op.clone())
+        );
+        op.state = "deposited".into();
+        assert!(db.update_outbox_operation(&op).await.unwrap());
+        op.version += 1;
+        assert_eq!(db.list_recoverable_operations().await.unwrap(), vec![op]);
+        let bytes: Vec<u8> = sqlx::query_scalar("SELECT recovery FROM relay_client_operations")
+            .fetch_one(db.inner().pool())
+            .await
+            .unwrap();
+        assert_ne!(bytes, b"opaque recovery");
+    }
 }

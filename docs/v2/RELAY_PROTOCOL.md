@@ -433,6 +433,17 @@ hex node id of a settled contact to hold this node's mail. The recipient
 requests a one-hour, one-megabyte binding. A relay server independently requires
 `[relay] enabled = true` and advertises `Custom("relay_status_v1")`.
 
+Client storage is initialized lazily only when `client_enabled = true`, for
+both SQLite and Postgres. `relay_client_operations` owns controls, deposits,
+recovery and relay delivery states; `relay_client_unconfirmed` retains the
+cumulative expiry receipts. The numbered schema ends at 043 and the ordinary
+outbox schema is unchanged. Payload-free outbox tombstones reserve operation
+IDs across disabling/re-enabling the client, preventing a second payment;
+a disabled node never queries the optional relay tables. Late delivery ACKs
+can mark these tombstones and are reconciled on the next enabled startup.
+A development database that applied the withdrawn relay-client migration 044
+must be reset before starting this build; no deployed database used that migration.
+
 | Kind | Body | Response |
 |---|---|---|
 | 600 REGISTER | `binding_id`, `quota_bytes`, `ttl_max_secs`, `depositor_whitelist_root`, `created_at`, optional `status` | MessageAck or MessageReject |

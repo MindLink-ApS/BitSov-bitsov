@@ -262,6 +262,17 @@ impl Operation {
     pub(crate) async fn relay_plan(&self, delivery: RelayDelivery) -> Result<(), ApiError> {
         let mut op = self.load().await?;
         let mut data = recovery(&op)?;
+        if !self
+            .state
+            .storage
+            .move_outbox_to_relay(&op)
+            .await
+            .map_err(storage)?
+        {
+            return Err(ApiError::Conflict(
+                "relay operation changed concurrently".into(),
+            ));
+        }
         data.relay = Some(delivery);
         encode(&mut op, &data)?;
         save(&self.state, &mut op).await

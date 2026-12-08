@@ -113,6 +113,7 @@ async fn fixture() -> Fixture {
             .await
             .unwrap(),
     );
+    db.init_relay_client().await.unwrap();
     let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new());
     let mut state = common::test_state_with_lightning(wallet.clone());
     let owner =
@@ -541,7 +542,7 @@ async fn relay_late_control_settlement_is_reported_even_after_delivery_ack() {
     konsensus_api::handlers::messages::reconcile_operations(&fx.state)
         .await
         .unwrap();
-    sqlx::query("UPDATE outbox_operations SET updated_at = 0")
+    sqlx::query("UPDATE relay_client_operations SET updated_at = 0")
         .execute(fx.db.pool())
         .await
         .unwrap();
@@ -628,7 +629,7 @@ async fn relay_control_terminal_recovery_never_requeues_or_repays() {
             .await
             .unwrap()
             .is_empty());
-        sqlx::query("UPDATE outbox_operations SET updated_at = 0")
+        sqlx::query("UPDATE relay_client_operations SET updated_at = 0")
             .execute(fx.db.pool())
             .await
             .unwrap();

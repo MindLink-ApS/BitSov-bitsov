@@ -391,6 +391,20 @@ pub trait Storage: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Initialize the optional relay client journal only when the client is enabled.
+    async fn init_relay_client(&self) -> Result<(), StorageError> {
+        Err(StorageError::Unsupported("relay client storage".into()))
+    }
+
+    /// Transfer a prepared sender operation into the relay journal, preserving CAS.
+    /// Keep a payload-free outbox tombstone so disabling the client cannot repay its id.
+    async fn move_outbox_to_relay(
+        &self,
+        _op: &crate::OutboxOperation,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported("relay client storage".into()))
+    }
+
     /// Cumulative relay payments whose delivery was unconfirmed at expiry.
     async fn relay_paid_not_confirmed_total(&self) -> Result<u64, StorageError> {
         Ok(0)

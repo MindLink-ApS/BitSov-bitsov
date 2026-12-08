@@ -2215,7 +2215,7 @@ async fn start_node_services<'a>(
         .parent()
         .unwrap_or(std::path::Path::new("."))
         .to_path_buf();
-    relay::client::configure(&api_state, &config.relay, &relay_client_directory)?;
+    relay::client::configure(&api_state, &config.relay, &relay_client_directory).await?;
     let _relay_client_handle = tokio::spawn(relay::client::run(
         api_state.clone(),
         relay_client_directory,
