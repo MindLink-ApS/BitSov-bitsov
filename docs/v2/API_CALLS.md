@@ -235,6 +235,12 @@ paired app with a spending grant:
   the field is refused with `reason: "call_minutes_offer_only"`.
 - A retry of an offer whose hold already pinned more minutes than asked is
   refused with `reason: "call_minutes_above_request"`.
+- A call that asked for fewer minutes than the node's limit ends at them: its
+  hold is never renewed. `POST /api/v1/calls/renew` answers HTTP 409 with
+  `reason: "call_minutes_asked"` and reserves nothing. The hold
+  (`reservation` in `GET /api/v1/calls`, and the renew answer) shows
+  `"minutes_asked": true`; clients do not offer a renewal for it. Asking for
+  exactly the node's limit is not fewer minutes and renews as before.
 
 Absent, the node's own limit applies, as before. The field is between the app
 and its own node only: the offer sent to the other node is unchanged, so the

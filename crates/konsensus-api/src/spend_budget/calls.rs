@@ -46,6 +46,11 @@ pub struct CallSpendTerms {
     /// each block is paid only while that channel still carries it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub direct: bool,
+    /// The paired app asked for fewer minutes than the node's call limit
+    /// (`call_minutes_request_v1`): the call ends at them and the hold is
+    /// never renewed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub minutes_asked: bool,
 }
 
 impl CallSpendTerms {
@@ -84,12 +89,19 @@ impl CallSpendTerms {
             reserved_msat,
             closing_fee_msat: 0,
             direct: false,
+            minutes_asked: false,
         })
     }
 
     /// Mark the zero per-block fee as pinned for a direct channel.
     pub fn over_direct_channel(mut self, direct: bool) -> Self {
         self.direct = direct;
+        self
+    }
+
+    /// Mark the minutes as asked below the node's limit: never renewed.
+    pub fn with_minutes_asked(mut self, asked: bool) -> Self {
+        self.minutes_asked = asked;
         self
     }
 }
@@ -128,6 +140,10 @@ pub struct CallSpendStatus {
     /// Blocks are paid only over the direct channel their zero fee relies on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub direct: bool,
+    /// The app asked for these minutes below the node's limit: the call ends
+    /// at them, and `POST /api/v1/calls/renew` refuses it (`call_minutes_asked`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub minutes_asked: bool,
 }
 
 impl CallSpend {
@@ -160,6 +176,7 @@ impl CallSpend {
             released_msat: self.released_msat,
             closed: self.closed,
             direct: self.terms.direct,
+            minutes_asked: self.terms.minutes_asked,
         }
     }
 }

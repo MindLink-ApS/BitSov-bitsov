@@ -65,6 +65,9 @@ also live on the corresponding GitHub pre-release pages.
   Absent, the node's own limit applies as before; the offer sent to the other
   node is unchanged. Values outside 1 to the node's limit, on any other kind,
   or from an owner session are refused before anything is held or paid.
+  A call that asked for fewer minutes is never renewed: `POST
+  /api/v1/calls/renew` refuses it with `call_minutes_asked` and reserves
+  nothing, and its hold shows `minutes_asked: true`.
 - Fresh Full `init` and `restore` start on the owner's own chain tip: `[chain]
   backend = "bitcoind"` on loopback with the Core RPC port and cookie path of
   the chosen `--network` (signet `38332` and `signet/.cookie`, regtest
