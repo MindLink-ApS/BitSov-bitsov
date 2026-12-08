@@ -689,7 +689,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                             }
                         }
                     }
-                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, ln_key_sig, privileged, .. } => {
+                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, ln_key_sig, route_hops, privileged } => {
                         if !privileged {
                             continue;
                         }
@@ -701,6 +701,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                         let verified = handle_lightning_info_received(
                             &peer_id, &ln_pubkey, &identity_sig, &ln_key_sig, &peer_ln_pubkeys, &peer_ln_key_proofs,
                         ).await;
+                        learn_contact_route_hops(&peer_id, &route_hops, &peer_ln_pubkeys, &peer_ln_key_proofs, &lightning).await;
                         if let Some(ln_pubkey) = verified {
                             match funding_poll::record_inviter_lightning_info(
                                 storage.as_ref(),
@@ -3537,3 +3538,18 @@ mod session_race_two_node;
 #[cfg(test)]
 #[path = "tests/sim_many_nodes.rs"]
 mod sim_many_nodes;
+
+/// Every hop ends implicitly at this peer's proven key. Missing/invalid proof
+/// clears this identity's old share even when its identity binding still verifies.
+async fn learn_contact_route_hops(
+    peer: &NodeId,
+    hops: &[konsensus_core::traits::lightning::RouteHop],
+    keys: &tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>,
+    proofs: &tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>,
+    lightning: &Arc<dyn LightningProvider>,
+) {
+    let proven = konsensus_api::state::proven_ln_key(peer, keys, proofs).await;
+    lightning
+        .learn_contact_route_hops(peer, proven.as_deref(), hops)
+        .await;
+}

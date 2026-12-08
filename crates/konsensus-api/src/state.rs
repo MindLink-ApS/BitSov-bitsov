@@ -344,12 +344,7 @@ impl AppState {
     /// its holder proved it names this peer's identity. `None` for a peer
     /// that sent no proof, a proof that did not verify, or no verified key.
     pub async fn proven_ln_key(&self, peer: &NodeId) -> Option<String> {
-        let keys = self.peer_ln_pubkeys.lock().await;
-        let proofs = self.peer_ln_key_proofs.lock().await;
-        match (keys.get(peer).and_then(PeerLightningKey::verified), proofs.get(peer)) {
-            (Some(verified), Some(proven)) if verified == proven => Some(proven.clone()),
-            _ => None,
-        }
+        proven_ln_key(peer, &self.peer_ln_pubkeys, &self.peer_ln_key_proofs).await
     }
 
     /// Build the whitelist as a HashSet for the payment gate.
@@ -360,5 +355,23 @@ impl AppState {
     /// `PeerRegistry::whitelist_set` to avoid even this clone (see HARD-11).
     pub async fn whitelist_set(&self) -> HashSet<NodeId> {
         self.peer_registry.read().await.whitelist_set().clone()
+    }
+}
+
+/// Shared proof check for the session dispatcher and AppState. Lock order is
+/// always verified keys, then proofs, matching announcement updates.
+pub async fn proven_ln_key(
+    peer: &NodeId,
+    keys: &tokio::sync::Mutex<HashMap<NodeId, PeerLightningKey>>,
+    proofs: &tokio::sync::Mutex<HashMap<NodeId, String>>,
+) -> Option<String> {
+    let keys = keys.lock().await;
+    let proofs = proofs.lock().await;
+    match (
+        keys.get(peer).and_then(PeerLightningKey::verified),
+        proofs.get(peer),
+    ) {
+        (Some(verified), Some(proven)) if verified == proven => Some(proven.clone()),
+        _ => None,
     }
 }

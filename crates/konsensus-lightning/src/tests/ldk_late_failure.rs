@@ -75,7 +75,7 @@ async fn settlement_reread_after_late_failure_hint_retains_success_and_proof() {
             provider.inbound_tx.clone(),
             provider.outgoing_tx.clone(),
             Default::default(),
-            provider.route_hints.clone(),
+            provider.contact_hops.clone(),
         );
         let hint = tokio::time::timeout(Duration::from_secs(5), updates.next())
             .await

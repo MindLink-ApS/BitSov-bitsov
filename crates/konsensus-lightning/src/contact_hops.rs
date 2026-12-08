@@ -1,0 +1,508 @@
+//! Bounded routes over private channels shared by proven, settled contacts.
+//! Each stored hop ends at its sharer's proven key. No ownership inference or
+//! third-party fallback is needed. A failure withdraws only carried generations.
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Mutex, MutexGuard};
+
+use bitcoin::secp256k1::PublicKey;
+use konsensus_core::{traits::lightning::RouteHop, types::NodeId};
+use ldk_node::lightning::routing::router::{RouteHint, RouteHintHop};
+use ldk_node::lightning_types::routing::RoutingFees;
+
+pub(crate) const MAX_CONTACTS: usize = 256;
+pub const MAX_HOPS_PER_CONTACT: usize = 16;
+const MAX_FRONTIER: usize = 64;
+const MAX_SEARCH_EDGES: usize = 8_192;
+const MAX_PENDING: usize = 1024;
+type Share = (NodeId, u64);
+
+struct Entry {
+    key: PublicKey,
+    hops: Vec<RouteHintHop>,
+    generation: u64,
+}
+#[derive(Default)]
+struct Inner {
+    entries: HashMap<NodeId, Entry>,
+    generation: u64,
+    pending: HashMap<[u8; 32], Vec<Share>>,
+    early: VecDeque<([u8; 32], bool)>,
+    done: VecDeque<[u8; 32]>,
+    dispatching: usize,
+}
+#[derive(Default)]
+pub(crate) struct ContactHops {
+    inner: Mutex<Inner>,
+}
+#[derive(Default)]
+pub(crate) struct BuiltHints {
+    pub(crate) hints: Vec<RouteHint>,
+    pub(crate) carried: Vec<Share>,
+    edges: usize,
+    peak_frontier: usize,
+}
+
+pub(crate) fn to_hint_hop(contact: &PublicKey, hop: &RouteHop) -> Option<RouteHintHop> {
+    let src = hop.src.parse().ok()?;
+    if &src == contact || hop.scid == 0 || hop.cltv_expiry_delta > 144 {
+        return None;
+    }
+    Some(RouteHintHop {
+        src_node_id: src,
+        short_channel_id: hop.scid,
+        fees: RoutingFees {
+            base_msat: hop.fee_base_msat,
+            proportional_millionths: hop.fee_ppm,
+        },
+        cltv_expiry_delta: hop.cltv_expiry_delta,
+        htlc_minimum_msat: hop.htlc_minimum_msat,
+        htlc_maximum_msat: hop.htlc_maximum_msat,
+    })
+}
+
+impl ContactHops {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `proven` comes ONLY from AppState::proven_ln_key at the session boundary.
+    /// A missing proof, an empty share or a rotated key clears this identity's
+    /// old entry; none can consume a slot or mutate another identity's entry.
+    pub(crate) fn learn(&self, identity: NodeId, proven: Option<PublicKey>, hops: &[RouteHop]) {
+        let mut inner = self.lock();
+        let Some(key) = proven else {
+            inner.entries.remove(&identity);
+            return;
+        };
+        let mut seen = HashSet::new();
+        let hops: Vec<_> = hops
+            .iter()
+            .take(MAX_HOPS_PER_CONTACT)
+            .filter_map(|h| to_hint_hop(&key, h))
+            .filter(|h| seen.insert((h.src_node_id, h.short_channel_id)))
+            .collect();
+        if hops.is_empty() {
+            inner.entries.remove(&identity);
+            return;
+        }
+        if inner.entries.len() >= MAX_CONTACTS && !inner.entries.contains_key(&identity) {
+            if let Some(oldest) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.generation)
+                .map(|(id, _)| *id)
+            {
+                inner.entries.remove(&oldest);
+            }
+        }
+        inner.generation += 1;
+        let generation = inner.generation;
+        inner.entries.insert(
+            identity,
+            Entry {
+                key,
+                hops,
+                generation,
+            },
+        );
+    }
+
+    /// Invoice policy replaces the ENTIRE matching directed channel before
+    /// amount pruning. Channel identity includes its destination, not just
+    /// (source, SCID). A copied contact policy cannot cheapen a signed one.
+    pub(crate) fn hints_to(
+        &self,
+        payee: &PublicKey,
+        us: &PublicKey,
+        first_peers: &[PublicKey],
+        amount: u64,
+        invoices: Vec<RouteHint>,
+    ) -> BuiltHints {
+        let mut result = BuiltHints {
+            hints: invoices.clone(),
+            ..Default::default()
+        };
+        result
+            .hints
+            .truncate(crate::peer_route_hints::MAX_HINTS_PER_PAYEE);
+        if payee == us || first_peers.is_empty() {
+            return result;
+        }
+        let mut signed = HashMap::new();
+        for hint in &invoices {
+            for (i, hop) in hint.0.iter().enumerate() {
+                let dest = hint.0.get(i + 1).map_or(*payee, |h| h.src_node_id);
+                signed
+                    .entry((dest, hop.src_node_id, hop.short_channel_id))
+                    .or_insert(hop);
+            }
+        }
+        let mut graph: HashMap<PublicKey, Vec<(RouteHintHop, Share)>> = HashMap::new();
+        {
+            let inner = self.lock();
+            let mut entries: Vec<_> = inner.entries.iter().collect();
+            entries.sort_by_key(|(id, _)| *id.as_bytes());
+            for (id, entry) in entries {
+                for hop in &entry.hops {
+                    let policy = signed
+                        .get(&(entry.key, hop.src_node_id, hop.short_channel_id))
+                        .filter(|invoice| ***invoice != *hop)
+                        .map_or(hop, |invoice| *invoice);
+                    graph
+                        .entry(entry.key)
+                        .or_default()
+                        .push((policy.clone(), (*id, entry.generation)));
+                }
+            }
+        }
+        #[derive(Clone)]
+        struct Path {
+            node: PublicKey,
+            hops: Vec<RouteHintHop>,
+            shares: Vec<Share>,
+            needed: u64,
+        }
+        let mut frontier = vec![Path {
+            node: *payee,
+            hops: vec![],
+            shares: vec![],
+            needed: amount,
+        }];
+        for depth in 0..crate::peer_route_hints::MAX_HOPS_PER_HINT {
+            let mut next = Vec::<Path>::new();
+            for path in &frontier {
+                for (hop, share) in graph.get(&path.node).into_iter().flatten() {
+                    if result.edges == MAX_SEARCH_EDGES {
+                        return result;
+                    }
+                    result.edges += 1;
+                    let src = hop.src_node_id;
+                    if src == *us
+                        || src == *payee
+                        || path.hops.iter().any(|h| h.src_node_id == src)
+                        || hop.htlc_minimum_msat.is_some_and(|min| path.needed < min)
+                        || hop.htlc_maximum_msat.is_some_and(|max| path.needed > max)
+                    {
+                        continue;
+                    }
+                    let Some(fee) = path
+                        .needed
+                        .checked_mul(u64::from(hop.fees.proportional_millionths))
+                        .map(|n| n / 1_000_000)
+                        .and_then(|n| n.checked_add(u64::from(hop.fees.base_msat)))
+                    else {
+                        continue;
+                    };
+                    let Some(needed) = path.needed.checked_add(fee) else {
+                        continue;
+                    };
+                    let mut longer = Path {
+                        node: src,
+                        hops: vec![hop.clone()],
+                        shares: vec![*share],
+                        needed,
+                    };
+                    longer.hops.extend(path.hops.iter().cloned());
+                    longer.shares.extend(path.shares.iter().copied());
+                    if first_peers.contains(&src) {
+                        let hint = RouteHint(longer.hops);
+                        if !result.hints.contains(&hint) {
+                            if result.hints.len() == crate::peer_route_hints::MAX_HINTS_PER_PAYEE {
+                                continue;
+                            }
+                            result.hints.push(hint);
+                        }
+                        for share in longer.shares {
+                            if !result.carried.contains(&share) {
+                                result.carried.push(share);
+                            }
+                        }
+                    } else if depth + 1 < crate::peer_route_hints::MAX_HOPS_PER_HINT {
+                        next.push(longer);
+                        // Bound the frontier while building it, including parallel
+                        // channels. Filter HTLC bounds before comparing path fees.
+                        next.sort_by_key(|p| (p.needed, p.node.serialize()));
+                        next.truncate(MAX_FRONTIER);
+                    }
+                }
+            }
+            result.peak_frontier = result.peak_frontier.max(next.len());
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        result
+    }
+
+    fn fail(inner: &mut Inner, shares: &[Share]) {
+        for (id, generation) in shares {
+            if inner
+                .entries
+                .get(id)
+                .is_some_and(|e| e.generation == *generation)
+            {
+                inner.entries.remove(id);
+            }
+        }
+    }
+    pub(crate) fn begin_dispatch(&self) -> Option<DispatchGuard<'_>> {
+        let mut inner = self.lock();
+        if inner.pending.len() + inner.dispatching >= MAX_PENDING {
+            return None;
+        }
+        inner.dispatching += 1;
+        Some(DispatchGuard(self))
+    }
+    /// Called only after dispatch succeeded, with only shares actually carried.
+    pub(crate) fn track(&self, hash: [u8; 32], carried: Vec<Share>) {
+        if carried.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        if let Some(i) = inner.early.iter().position(|(h, _)| *h == hash) {
+            let (_, failed) = inner.early.remove(i).unwrap();
+            if failed {
+                Self::fail(&mut inner, &carried);
+            }
+            Self::done(&mut inner, hash);
+        } else if inner.pending.len() < MAX_PENDING {
+            inner.pending.insert(hash, carried);
+        }
+    }
+    pub(crate) fn settled(&self, hash: &[u8; 32], failed: bool) {
+        let mut inner = self.lock();
+        if let Some(carried) = inner.pending.remove(hash) {
+            if failed {
+                Self::fail(&mut inner, &carried);
+            }
+            Self::done(&mut inner, *hash);
+        } else if inner.dispatching > 0
+            && !inner.done.contains(hash)
+            && !inner.early.iter().any(|(h, _)| h == hash)
+        {
+            if inner.early.len() == MAX_PENDING {
+                inner.early.pop_front();
+            }
+            inner.early.push_back((*hash, failed));
+        }
+    }
+    fn done(inner: &mut Inner, hash: [u8; 32]) {
+        if inner.done.len() == MAX_PENDING {
+            inner.done.pop_front();
+        }
+        inner.done.push_back(hash);
+    }
+}
+pub(crate) struct DispatchGuard<'a>(&'a ContactHops);
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.0.lock();
+        inner.dispatching -= 1;
+        if inner.dispatching == 0 {
+            inner.early.clear();
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn key(n: u8) -> PublicKey {
+        PublicKey::from_secret_key(
+            &bitcoin::secp256k1::Secp256k1::new(),
+            &bitcoin::secp256k1::SecretKey::from_slice(&[n; 32]).unwrap(),
+        )
+    }
+    fn id(n: u8) -> NodeId {
+        NodeId::from_bytes([n; 32])
+    }
+    fn hop(src: u8, scid: u64) -> RouteHop {
+        RouteHop {
+            src: key(src).to_string(),
+            scid,
+            fee_base_msat: 10,
+            fee_ppm: 1000,
+            cltv_expiry_delta: 72,
+            htlc_minimum_msat: Some(1),
+            htlc_maximum_msat: None,
+        }
+    }
+    fn search(s: &ContactHops, dest: u8, invoice: Vec<RouteHint>, amount: u64) -> BuiltHints {
+        s.hints_to(&key(dest), &key(1), &[key(2)], amount, invoice)
+    }
+    fn line() -> ContactHops {
+        let s = ContactHops::default();
+        s.learn(id(3), Some(key(3)), &[hop(2, 23)]);
+        s.learn(id(4), Some(key(4)), &[hop(3, 34)]);
+        s
+    }
+    #[test]
+    fn three_hop_line_starts_at_our_channel_peer_and_preserves_policy() {
+        let s = line();
+        let got = search(&s, 4, vec![], 1000);
+        assert_eq!(got.hints.len(), 1);
+        assert_eq!(
+            got.hints[0]
+                .0
+                .iter()
+                .map(|h| h.short_channel_id)
+                .collect::<Vec<_>>(),
+            vec![23, 34]
+        );
+        assert_eq!(got.hints[0].0[0].fees.base_msat, 10);
+        assert_eq!(got.carried.len(), 2);
+        assert!(s
+            .hints_to(&key(4), &key(1), &[key(9)], 1000, vec![])
+            .hints
+            .is_empty());
+    }
+    #[test]
+    fn unproven_shares_never_change_output_or_consume_a_slot() {
+        for seed in 5..60 {
+            let s = line();
+            let before = search(&s, 4, vec![], 1000).hints;
+            let bogus = [hop(2, 99)];
+            for i in 0..50 {
+                s.learn(id(seed), None, if i % 2 == 0 { &[] } else { &bogus });
+                assert_eq!(search(&s, 4, vec![], 1000).hints, before);
+                assert_eq!(s.lock().entries.len(), 2);
+            }
+        }
+    }
+    #[test]
+    fn empty_owner_and_unproven_impersonator_leave_no_route() {
+        let s = line();
+        s.learn(id(4), Some(key(4)), &[]);
+        s.learn(id(5), None, &[hop(2, 99)]);
+        assert!(search(&s, 4, vec![], 1000).hints.is_empty());
+        s.learn(id(3), None, &[hop(2, 23)]);
+        assert!(s.lock().entries.is_empty());
+    }
+    #[test]
+    fn cltv_cap_and_malformed_hops_are_dropped() {
+        let s = ContactHops::default();
+        let mut h = hop(2, 23);
+        h.cltv_expiry_delta = 145;
+        s.learn(id(3), Some(key(3)), &[h.clone(), hop(3, 1), hop(2, 0)]);
+        assert!(search(&s, 3, vec![], 1000).hints.is_empty());
+        h.cltv_expiry_delta = 144;
+        s.learn(id(3), Some(key(3)), &[h]);
+        assert_eq!(search(&s, 3, vec![], 1000).hints.len(), 1);
+    }
+    #[test]
+    fn invoice_policy_wins_and_failed_carried_copy_is_cleared() {
+        for variant in 0..4 {
+            let s = line();
+            let mut copy = hop(3, 34);
+            match variant {
+                0 => copy.fee_base_msat = 0,
+                1 => copy.cltv_expiry_delta = 144,
+                2 => copy.htlc_maximum_msat = Some(1),
+                _ => copy.htlc_minimum_msat = Some(10000),
+            }
+            s.learn(id(4), Some(key(4)), &[copy]);
+            let invoice = vec![RouteHint(vec![to_hint_hop(&key(4), &hop(3, 34)).unwrap()])];
+            let got = search(&s, 4, invoice.clone(), 1000);
+            assert_eq!(got.hints.len(), 2);
+            assert_eq!(got.hints[1].0[1], invoice[0].0[0]);
+            let _guard = s.begin_dispatch().unwrap();
+            s.track([1; 32], got.carried);
+            s.settled(&[1; 32], true);
+            assert_eq!(search(&s, 4, invoice.clone(), 1000).hints, invoice);
+        }
+    }
+    #[test]
+    fn failures_without_carried_hops_do_not_change_contact_or_invoice_hints() {
+        let s = line();
+        let invoice = vec![RouteHint(vec![to_hint_hop(&key(4), &hop(3, 34)).unwrap()])];
+        let before = search(&s, 4, invoice.clone(), 1000).hints;
+        let _guard = s.begin_dispatch().unwrap();
+        s.track([2; 32], vec![]);
+        s.settled(&[2; 32], true);
+        assert_eq!(search(&s, 4, invoice, 1000).hints, before);
+    }
+    #[test]
+    fn failures_only_clear_dispatched_generations_and_reconcile_early_outcomes() {
+        let s = line();
+        let _guard = s.begin_dispatch().unwrap();
+        let used = search(&s, 4, vec![], 1000).carried;
+        s.settled(&[1; 32], true);
+        s.learn(id(4), Some(key(4)), &[hop(3, 34)]);
+        s.track([1; 32], used);
+        assert!(!s.lock().entries.contains_key(&id(3)));
+        assert!(
+            s.lock().entries.contains_key(&id(4)),
+            "fresh share survives old failure"
+        );
+    }
+    #[test]
+    fn amount_pruning_keeps_the_usable_parallel_channel_and_includes_downstream_fees() {
+        let s = line();
+        let mut cheap = hop(3, 34);
+        cheap.fee_base_msat = 0;
+        cheap.htlc_maximum_msat = Some(999);
+        s.learn(id(4), Some(key(4)), &[cheap, hop(3, 35)]);
+        let got = search(&s, 4, vec![], 1000);
+        assert_eq!(got.hints.len(), 1);
+        assert_eq!(got.hints[0].0[1].short_channel_id, 35);
+        let mut upstream = hop(2, 23);
+        upstream.htlc_maximum_msat = Some(1010);
+        s.learn(id(3), Some(key(3)), &[upstream]);
+        assert!(
+            search(&s, 4, vec![], 1000).hints.is_empty(),
+            "upstream must carry 1011 msat"
+        );
+    }
+    #[test]
+    fn search_caps_paths_loops_frontier_and_edges_under_shared_key_floods() {
+        for identities in [12, 48] {
+            let s = ContactHops::default();
+            for i in 0..identities {
+                let layer = 3 + i % 3;
+                let hops: Vec<_> = (0..16)
+                    .map(|j| hop(3 + (layer - 2) % 3, 1 + u64::from(i) * 16 + j))
+                    .collect();
+                s.learn(id(i + 10), Some(key(layer)), &hops);
+            }
+            let got = search(&s, 3, vec![], 1000);
+            assert!(got.edges <= 8192);
+            assert!(got.peak_frontier <= 64);
+            assert!(got.hints.is_empty());
+        }
+        let s = line();
+        s.learn(id(5), Some(key(5)), &[hop(4, 45)]);
+        s.learn(id(6), Some(key(6)), &[hop(5, 56)]);
+        assert_eq!(search(&s, 5, vec![], 1000).hints[0].0.len(), 3);
+        assert!(search(&s, 6, vec![], 1000).hints.is_empty());
+    }
+    #[test]
+    fn hints_never_revisit_the_payee_or_our_own_node() {
+        let s = ContactHops::default();
+        s.learn(id(3), Some(key(3)), &[hop(2, 23), hop(4, 43), hop(1, 13)]);
+        s.learn(id(4), Some(key(4)), &[hop(3, 34)]);
+        s.learn(id(9), Some(key(1)), &[hop(2, 21)]);
+        let got = search(&s, 3, vec![], 1000);
+        assert_eq!(
+            got.hints.len(),
+            1,
+            "no route may cycle through the payee or us"
+        );
+        assert_eq!(got.hints[0].0.len(), 1);
+        assert_eq!(got.hints[0].0[0].short_channel_id, 23);
+    }
+    #[test]
+    fn invoice_channel_matching_includes_its_destination() {
+        let s = line();
+        let mut signed = hop(2, 23);
+        signed.fee_base_msat = 2000;
+        let invoice = vec![RouteHint(vec![to_hint_hop(&key(4), &signed).unwrap()])];
+        let got = search(&s, 4, invoice, 1000);
+        assert_eq!(got.hints.len(), 2);
+        assert_eq!(
+            got.hints[1].0[0].fees.base_msat, 10,
+            "B->D's same source/SCID must not replace B->C's policy"
+        );
+    }
+}

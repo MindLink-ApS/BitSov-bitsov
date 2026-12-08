@@ -8343,3 +8343,92 @@ async fn call_hangup_invoice_keeps_the_hangup_price_bounds_and_needs_a_session()
         calls::MAX_CALL_BLOCK_INVOICES,
     );
 }
+
+#[tokio::test]
+async fn contact_hops_require_the_lightning_keys_proof_and_clear_on_proof_loss() {
+    use konsensus_core::traits::lightning::{Invoice, PaymentDetails, RouteHop};
+    #[derive(Default)]
+    struct Hops(std::sync::Mutex<std::collections::HashMap<NodeId, Vec<RouteHop>>>);
+    #[async_trait::async_trait]
+    impl LightningProvider for Hops {
+        async fn create_invoice(&self, _: u64, _: &str, _: u32) -> Result<Invoice, LightningError> {
+            unreachable!()
+        }
+        async fn pay_invoice(&self, _: &str) -> Result<PaymentDetails, LightningError> {
+            unreachable!()
+        }
+        async fn get_payment_status(&self, _: &str) -> Result<PaymentDetails, LightningError> {
+            unreachable!()
+        }
+        async fn get_balance_msat(&self) -> Result<u64, LightningError> {
+            Ok(0)
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn learn_contact_route_hops(
+            &self,
+            peer: &NodeId,
+            proven: Option<&str>,
+            hops: &[RouteHop],
+        ) {
+            let mut store = self.0.lock().unwrap();
+            if proven.is_some() && !hops.is_empty() {
+                store.insert(*peer, hops.to_vec());
+            } else {
+                store.remove(peer);
+            }
+        }
+    }
+    let owner = NodeIdentity::generate().unwrap().1;
+    let x = NodeIdentity::generate().unwrap().1;
+    let other = NodeIdentity::generate().unwrap().1;
+    let (sk, key) = proving_ln_key(41);
+    let (wrong_sk, _) = proving_ln_key(42);
+    let owner_proof = key_proof::sign(&sk, owner.node_id(), &key).unwrap();
+    let (keys, proofs) = (empty_peer_ln_keys(), PeerLnProofs::default());
+    let store = Arc::new(Hops::default());
+    let lightning: Arc<dyn LightningProvider> = store.clone();
+    let hops = vec![RouteHop {
+        src: proving_ln_key(43).1,
+        scid: 42,
+        fee_base_msat: 0,
+        fee_ppm: 0,
+        cltv_expiry_delta: 72,
+        htlc_minimum_msat: None,
+        htlc_maximum_msat: None,
+    }];
+    let sig = lightning_binding::sign(&owner, &key).unwrap();
+    handle_lightning_info_received(owner.node_id(), &key, &sig, &owner_proof, &keys, &proofs).await;
+    learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
+    assert_eq!(store.0.lock().unwrap().get(owner.node_id()), Some(&hops));
+    // X signs the victim's key with X's identity: this is a binding, never proof.
+    let sig = lightning_binding::sign(&x, &key).unwrap();
+    for proof in [
+        String::new(),
+        owner_proof.clone(),
+        key_proof::sign(&wrong_sk, x.node_id(), &key).unwrap(),
+        key_proof::sign(&sk, other.node_id(), &key).unwrap(),
+    ] {
+        handle_lightning_info_received(x.node_id(), &key, &sig, &proof, &keys, &proofs).await;
+        learn_contact_route_hops(x.node_id(), &hops, &keys, &proofs, &lightning).await;
+        assert_eq!(store.0.lock().unwrap().len(), 1);
+        assert_eq!(store.0.lock().unwrap().get(owner.node_id()), Some(&hops));
+    }
+    for _ in 0..50 {
+        learn_contact_route_hops(x.node_id(), &[], &keys, &proofs, &lightning).await;
+        assert_eq!(store.0.lock().unwrap().len(), 1);
+    }
+    // The proven owner withdraws its list; X still cannot add one for the key.
+    learn_contact_route_hops(owner.node_id(), &[], &keys, &proofs, &lightning).await;
+    learn_contact_route_hops(x.node_id(), &hops, &keys, &proofs, &lightning).await;
+    assert!(store.0.lock().unwrap().is_empty());
+    learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
+    let sig = lightning_binding::sign(&owner, &key).unwrap();
+    handle_lightning_info_received(owner.node_id(), &key, &sig, "", &keys, &proofs).await;
+    learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
+    assert!(
+        store.0.lock().unwrap().is_empty(),
+        "later missing proof withdraws old hops"
+    );
+}
