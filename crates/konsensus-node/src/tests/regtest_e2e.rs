@@ -2767,6 +2767,32 @@ async fn real_ldk_regtest_three_hop_line() {
     for i in 0..4 {
         for j in i + 1..4 {
             let (left, right) = apps.split_at_mut(j);
+            // The first message to a new contact is a paid first contact:
+            // the owner confirms it once, at the quoted total.
+            let peer = right[0].state.identity.node_id().to_hex();
+            // The target rate-limits admission quotes (one per 10 s): retry.
+            let (status, quote) = loop {
+                let answer = left[i]
+                    .post("/api/v1/messages/first-contact/quote", json!({"recipient": peer}), false)
+                    .await;
+                if answer.0 != StatusCode::TOO_MANY_REQUESTS {
+                    break answer;
+                }
+                tokio::time::sleep(Duration::from_secs(11)).await;
+            };
+            assert_eq!(status, StatusCode::OK, "first-contact quote {i}->{j}: {quote}");
+            let grant = left[i].service.grant_view_for(&left[i].client).unwrap();
+            let (status, body) = left[i]
+                .post(
+                    "/api/v1/pair/first-contact-grant",
+                    json!({
+                        "client_id": left[i].client, "grant_op_id": grant.op_id, "recipient": peer,
+                        "max_total_msat": quote["total_msat"], "contact_budget_msat": 100_000
+                    }),
+                    true,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "first-contact grant {i}->{j}: {body}");
             left[i]
                 .compose(&mut right[0], "settled contact fixture")
                 .await;
