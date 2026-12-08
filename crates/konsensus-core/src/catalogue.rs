@@ -16,6 +16,11 @@
 //! Ed25519 over `BLAKE3(DOMAIN_V1 || canonical JSON without sig)`, the same
 //! construction as the front-door card but under its own domain tag, so a
 //! signature made for one can never verify as the other.
+//!
+//! Wire version 2 adds sequence, lifetime, reachability and release metadata.
+//! Its separate domain is [`DOMAIN_V2`]; [`verify_entry_v2_bytes`] accepts only
+//! canonical bytes and needs only the expected network and caller-supplied time.
+//! The version-1 entry and contact store retain their original wire behavior.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -32,6 +37,14 @@ use crate::types::NodeId;
 pub const DOMAIN_V1: &[u8] = b"bitsov-catalogue-entry/v1\0";
 /// Entry format version.
 pub const VERSION: u8 = 1;
+/// Domain-separation tag for version-2 entry signatures.
+pub const DOMAIN_V2: &[u8] = b"bitsov-catalogue-entry/v2\0";
+/// Extended entry format version. [`VERSION`] remains version 1.
+pub const VERSION_V2: u8 = 2;
+/// Maximum version-2 lifetime: 30 days, in Unix seconds.
+pub const MAX_ENTRY_LIFETIME_SECS: u64 = 30 * 24 * 60 * 60;
+pub const MAX_RELEASE_TAG: usize = 128;
+pub const MAX_PUBLISHER_KEY_FINGERPRINT: usize = 128;
 /// One whole entry as JSON, signature included.
 pub const MAX_ENTRY_BYTES: usize = 2048;
 /// Entries one seller may publish at once.
@@ -119,6 +132,14 @@ pub enum CatalogueError {
     InvalidSignature,
     #[error("entry is signed by another node than the one that sent it")]
     NotFromSeller,
+    #[error("version-2 entry JSON is not canonical")]
+    NonCanonical,
+    #[error("entry lifetime must be positive and at most 30 days")]
+    InvalidLifetime,
+    #[error("entry has expired")]
+    Expired,
+    #[error("free prices are not currently accepted for version-2 entries")]
+    FreePriceDisallowed,
 }
 
 /// What a buyer pays for.
@@ -355,6 +376,243 @@ impl CatalogueEntry {
         }
         serde_json::from_str(text).map_err(|_| CatalogueError::Malformed)
     }
+}
+
+/// How a seller says its service can be reached. This is signed metadata;
+/// verification does not attempt a connection or resolve any address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reachability {
+    PublicPort,
+    Tailscale,
+    ContactsOnly,
+}
+
+/// Seller-supplied fields for a version-2 entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryFieldsV2 {
+    pub base: EntryFields,
+    /// Publisher's sequence number; replay ordering is the caller's concern.
+    pub seq: u64,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub reachability: Reachability,
+    pub release_tag: String,
+    pub publisher_key_fingerprint: String,
+}
+
+/// Extended signed entry, separate from [`CatalogueEntry`] and its wire format.
+///
+/// Canonical JSON uses declaration order below, compact serde_json encoding,
+/// UTF-8, no extra whitespace and no trailing newline. The signing body is the
+/// same object with `sig` omitted. Release metadata is a seller assertion: this
+/// format does not authenticate a source release or a publisher's external key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogueEntryV2 {
+    pub v: u8,
+    pub network: String,
+    /// Seller node's Ed25519 public key, lowercase hex.
+    pub seller: String,
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub source_url: String,
+    pub licence: String,
+    pub service: String,
+    pub price: Price,
+    pub seq: u64,
+    /// Unix seconds. The verifier does not read the system clock.
+    pub issued_at: u64,
+    /// Exclusive expiry, greater than `issued_at` and at most 30 days later.
+    pub expires_at: u64,
+    pub reachability: Reachability,
+    /// Nonblank text, no control characters, at most [`MAX_RELEASE_TAG`] bytes.
+    pub release_tag: String,
+    /// Opaque nonblank text, no control characters, at most
+    /// [`MAX_PUBLISHER_KEY_FINGERPRINT`] bytes; no key lookup is performed.
+    pub publisher_key_fingerprint: String,
+    /// Ed25519 over `BLAKE3(DOMAIN_V2 || canonical JSON without sig)`, lowercase hex.
+    pub sig: String,
+}
+
+impl CatalogueEntryV2 {
+    pub fn issue(
+        identity: &NodeIdentity,
+        network: &str,
+        fields: EntryFieldsV2,
+    ) -> Result<Self, CatalogueError> {
+        Self::issue_with_key(identity.ed25519_signing_key(), network, fields)
+    }
+
+    pub fn issue_with_key(
+        key: &SigningKey,
+        network: &str,
+        fields: EntryFieldsV2,
+    ) -> Result<Self, CatalogueError> {
+        let mut entry = Self {
+            v: VERSION_V2,
+            network: network.to_string(),
+            seller: hex::encode(key.verifying_key().to_bytes()),
+            id: fields.base.id,
+            name: fields.base.name,
+            summary: fields.base.summary,
+            source_url: fields.base.source_url,
+            licence: fields.base.licence,
+            service: fields.base.service,
+            price: fields.base.price,
+            seq: fields.seq,
+            issued_at: fields.issued_at,
+            expires_at: fields.expires_at,
+            reachability: fields.reachability,
+            release_tag: fields.release_tag,
+            publisher_key_fingerprint: fields.publisher_key_fingerprint,
+            sig: String::new(),
+        };
+        entry.check_shape()?;
+        entry.sig = hex::encode(key.sign(&entry.digest()?).to_bytes());
+        let len = entry.to_json()?.len();
+        if len > MAX_ENTRY_BYTES {
+            return Err(CatalogueError::TooLarge(len));
+        }
+        Ok(entry)
+    }
+
+    /// Canonical signing body, excluding only `sig`.
+    pub fn canonical_json(&self) -> Result<Vec<u8>, CatalogueError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            v: u8,
+            network: &'a str,
+            seller: &'a str,
+            id: &'a str,
+            name: &'a str,
+            summary: &'a str,
+            source_url: &'a str,
+            licence: &'a str,
+            service: &'a str,
+            price: &'a Price,
+            seq: u64,
+            issued_at: u64,
+            expires_at: u64,
+            reachability: Reachability,
+            release_tag: &'a str,
+            publisher_key_fingerprint: &'a str,
+        }
+        serde_json::to_vec(&Body {
+            v: self.v,
+            network: &self.network,
+            seller: &self.seller,
+            id: &self.id,
+            name: &self.name,
+            summary: &self.summary,
+            source_url: &self.source_url,
+            licence: &self.licence,
+            service: &self.service,
+            price: &self.price,
+            seq: self.seq,
+            issued_at: self.issued_at,
+            expires_at: self.expires_at,
+            reachability: self.reachability,
+            release_tag: &self.release_tag,
+            publisher_key_fingerprint: &self.publisher_key_fingerprint,
+        })
+        .map_err(|_| CatalogueError::Malformed)
+    }
+
+    fn digest(&self) -> Result<[u8; 32], CatalogueError> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(DOMAIN_V2);
+        hasher.update(&self.canonical_json()?);
+        Ok(*hasher.finalize().as_bytes())
+    }
+
+    fn check_shape(&self) -> Result<(), CatalogueError> {
+        if self.v != VERSION_V2 {
+            return Err(CatalogueError::UnsupportedVersion(self.v));
+        }
+        check_v2_free_price_policy(&self.price)?;
+        // Reuse the existing field and licence rules without changing v1.
+        CatalogueEntry::check_fields(
+            &self.network,
+            &EntryFields {
+                id: self.id.clone(),
+                name: self.name.clone(),
+                summary: self.summary.clone(),
+                source_url: self.source_url.clone(),
+                licence: self.licence.clone(),
+                service: self.service.clone(),
+                price: self.price,
+            },
+        )?;
+        match self.expires_at.checked_sub(self.issued_at) {
+            Some(1..=MAX_ENTRY_LIFETIME_SECS) => {}
+            _ => return Err(CatalogueError::InvalidLifetime),
+        }
+        check_text(&self.release_tag, MAX_RELEASE_TAG, "release_tag", true)?;
+        check_text(
+            &self.publisher_key_fingerprint,
+            MAX_PUBLISHER_KEY_FINGERPRINT,
+            "publisher_key_fingerprint",
+            true,
+        )
+    }
+
+    /// Canonical wire JSON, including the signature. This does not verify it.
+    pub fn to_json(&self) -> Result<String, CatalogueError> {
+        serde_json::to_string(self).map_err(|_| CatalogueError::Malformed)
+    }
+}
+
+/// Owner policy pending a decision on free offerings. Keep this refusal
+/// separate from price syntax and from version-1's acceptance of free entries.
+fn check_v2_free_price_policy(price: &Price) -> Result<(), CatalogueError> {
+    if price.unit == PriceUnit::Free {
+        return Err(CatalogueError::FreePriceDisallowed);
+    }
+    Ok(())
+}
+
+/// Verify untrusted version-2 bytes without I/O, network access or a clock read.
+///
+/// Size is checked before decoding. Unknown, duplicate or missing fields and
+/// invalid UTF-8 are malformed; valid JSON with any other encoding or ordering
+/// is noncanonical. After field/policy checks, strict Ed25519 verifies the v2
+/// domain, then the expected network and `now < expires_at` are checked.
+/// `now` is caller-supplied Unix seconds. Sequence ordering and the truth of
+/// release/reachability metadata are outside this stateless verifier's scope.
+pub fn verify_entry_v2_bytes(
+    bytes: &[u8],
+    expected_network: &str,
+    now: u64,
+) -> Result<CatalogueEntryV2, CatalogueError> {
+    if bytes.len() > MAX_ENTRY_BYTES {
+        return Err(CatalogueError::TooLarge(bytes.len()));
+    }
+    let entry: CatalogueEntryV2 =
+        serde_json::from_slice(bytes).map_err(|_| CatalogueError::Malformed)?;
+    if entry.to_json()?.as_bytes() != bytes {
+        return Err(CatalogueError::NonCanonical);
+    }
+    entry.check_shape()?;
+    if entry.sig.is_empty() {
+        return Err(CatalogueError::Unsigned);
+    }
+    let key = decode_fixed::<32>(&entry.seller).ok_or(CatalogueError::InvalidKey)?;
+    let key = VerifyingKey::from_bytes(&key).map_err(|_| CatalogueError::InvalidKey)?;
+    let sig = decode_fixed::<64>(&entry.sig).ok_or(CatalogueError::InvalidSignature)?;
+    key.verify_strict(&entry.digest()?, &Signature::from_bytes(&sig))
+        .map_err(|_| CatalogueError::InvalidSignature)?;
+    if entry.network != expected_network {
+        return Err(CatalogueError::WrongNetwork {
+            entry: entry.network,
+            ours: expected_network.to_string(),
+        });
+    }
+    if now >= entry.expires_at {
+        return Err(CatalogueError::Expired);
+    }
+    Ok(entry)
 }
 
 /// True when `licence` is one listed open-source licence, or a choice
