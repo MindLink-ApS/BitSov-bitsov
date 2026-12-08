@@ -48,6 +48,8 @@ async fn real_ldk_peer_price_unknown_pays_the_peer_price() {
     chain.confirm_channel(h.node(), a.node(), &[]).await;
     let mut alice = app::App::start_priced(dir_a.path(), &chain, a.clone(), A_CHAT_MSAT).await;
     let mut harry = app::App::start_priced(dir_h.path(), &chain, h.clone(), H_CHAT_MSAT).await;
+    // The stateless quote gate deliberately quarantines the first second.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     contacts(&mut alice, &mut harry).await;
     let h_id = *harry.state.identity.node_id();
     wait("A holds H's verified Lightning key", || async {
