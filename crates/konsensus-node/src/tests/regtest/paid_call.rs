@@ -153,7 +153,7 @@ pub(super) struct Pair {
     pub a: Arc<LdkProvider>,
     pub b: Arc<LdkProvider>,
     _dirs: [tempfile::TempDir; 2],
-    _chain: infra::Chain,
+    pub(super) _chain: infra::Chain,
 }
 
 impl Pair {

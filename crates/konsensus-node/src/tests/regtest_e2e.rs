@@ -1871,6 +1871,337 @@ async fn real_ldk_predispatch_refusal() {
     b.shutdown().await.unwrap();
 }
 
+/// A sender keeps an offline contact's message unpaid, then pays and delivers
+/// that same sealed message once the recipient's persistent app comes back.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
+async fn real_ldk_regtest_held_delivery_when_back() {
+    use axum::http::StatusCode;
+    use konsensus_core::traits::transport::MessageTransport;
+
+    // Include every status: even a failed or in-flight attempt while offline
+    // would violate the promise that holding makes no payment.
+    async fn payment_hashes(node: &LdkProvider, direction: PaymentDirection) -> Vec<String> {
+        let mut hashes: Vec<_> = node
+            .list_payments(200)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|payment| payment.direction == direction)
+            .map(|payment| payment.payment_hash)
+            .collect();
+        hashes.sort();
+        hashes
+    }
+
+    // Reuse paid_message_and_reply's real two-node direct-channel fixture.
+    let calls = || app::CallOptions {
+        block_msat: 7_001,
+        max_minutes: 3,
+        offer_msat: 1_000,
+        chat_msat: 2_001,
+    };
+    let pair = paid_call::Pair::start(
+        calls(),
+        calls(),
+        [None; 2],
+        three_node::direct_channel_fee_policy(),
+    )
+    .await;
+    // Keep the fixture's chain and directories alive through app/wallet shutdown.
+    let (a, d, chain) = (&pair.a, &pair.b, &pair._chain);
+    let (mut alice, mut dave) = (pair.caller, pair.callee);
+    let a_id = *alice.state.identity.node_id();
+    let d_id = *dave.state.identity.node_id();
+    let d_identity = dave.state.identity.clone();
+    let d_dir = dave.state.data_dir.clone().unwrap();
+    three_node::elevate(&mut alice, &[]).await;
+    // As in app_grant::pair, reconnect after both contacts are listed: the
+    // initial supervised dial can precede the reciprocal LightningInfo exchange.
+    let old_a = alice.transport.connected_since(&d_id).await.unwrap();
+    let old_d = dave.transport.connected_since(&a_id).await.unwrap();
+    alice.transport.disconnect(&d_id).await.unwrap();
+    three_node::connect(&alice, &dave, "held contact setup reconnect").await;
+    wait("held contact replacement connections", || async {
+        alice
+            .transport
+            .connected_since(&d_id)
+            .await
+            .is_some_and(|generation| generation != old_a)
+            && dave
+                .transport
+                .connected_since(&a_id)
+                .await
+                .is_some_and(|generation| generation != old_d)
+    })
+    .await;
+    wait("D's bound Lightning identity", || async {
+        matches!(
+            alice.state.peer_ln_pubkeys.lock().await.get(&d_id),
+            Some(konsensus_api::state::PeerLightningKey::Verified(key))
+                if key == &d.node().node_id().to_string()
+        )
+    })
+    .await;
+    assert_eq!(a.node().list_channels().len(), 1, "only the A->D channel");
+    assert!(a.node().list_channels()[0].is_usable);
+    assert_eq!(
+        a.node().list_channels()[0].counterparty_node_id,
+        d.node().node_id()
+    );
+    let (a_before_first, d_before_first) = (capacity(a.node()), capacity(d.node()));
+    let first = alice
+        .compose(&mut dave, "settled contact before the hold")
+        .await;
+    settle(a, first["payment_hash"].as_str().unwrap()).await;
+    settle(d, first["payment_hash"].as_str().unwrap()).await;
+    wait("initial message channel settlement", || async {
+        capacity(a.node()) == a_before_first - 2_001 && capacity(d.node()) == d_before_first + 2_001
+    })
+    .await;
+    assert!(alice
+        .state
+        .storage
+        .has_settled_delivery_to(&d_id.to_hex())
+        .await
+        .unwrap());
+    assert!(alice.state.session_manager.can_send(&d_id).await);
+    let received_before = dave
+        .state
+        .storage
+        .get_conversation_messages(&d_id.to_hex(), &a_id.to_hex(), false, 100, None)
+        .await
+        .unwrap()
+        .len();
+    let outgoing_before = payment_hashes(a, PaymentDirection::Outgoing).await;
+    let incoming_before = payment_hashes(d, PaymentDirection::Incoming).await;
+    let (a_capacity, d_capacity, used_before) =
+        (capacity(a.node()), capacity(d.node()), alice.used());
+
+    // Product reachability is the Noise app transport, not Lightning. Stop
+    // D's whole app and join its handlers, as in three_node_paid_e2e's restart;
+    // leave D's LDK node/channel up so both wallets remain observable offline.
+    dave.stop().await;
+    wait("D's app is unreachable", || async {
+        !alice.transport.is_connected(&d_id).await
+    })
+    .await;
+    let operation = uuid::Uuid::new_v4().to_string();
+    let uri = format!("/api/v1/messages/operations/{operation}");
+    let plaintext = "held on A until D is reachable again";
+    // Holds currently require the owner key; a paired grant cannot reserve a
+    // delayed spend. The existing app grant must remain untouched throughout.
+    let (status, held) = alice
+        .post(
+            "/api/v1/messages/compose",
+            json!({
+                "operation_id": operation, "recipient": d_id.to_hex(), "kind": 0,
+                "plaintext": plaintext, "deliver_when_reachable": true,
+                "max_total_msat": 6_000, "wait_ack_ms": 0,
+            }),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{held}");
+    assert_eq!(held["state"], "held", "{held}");
+    assert!(held["payment_hash"].is_null(), "{held}");
+    assert_eq!(held["delivered"], false, "{held}");
+    let message_id = held["message_id"].as_str().unwrap();
+    konsensus_core::MessageId::from_hex(message_id).expect("sealed message id at hold");
+    assert!(held["held_until"].as_i64().unwrap() > chrono::Utc::now().timestamp_millis());
+
+    // Drive the same production reconciliation entry point as the timer.
+    for _ in 0..2 {
+        konsensus_api::handlers::messages::reconcile_operations(&alice.state)
+            .await
+            .unwrap();
+        let (status, view) = alice.get(&uri, true).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        assert_eq!(view["state"], "held", "{view}");
+        assert_eq!(view["message_id"], held["message_id"]);
+        assert_eq!(view["held_until"], held["held_until"]);
+        assert!(view["payment_hash"].is_null(), "{view}");
+        assert_eq!(view["delivered"], false, "{view}");
+        assert_eq!(
+            payment_hashes(a, PaymentDirection::Outgoing).await,
+            outgoing_before,
+            "offline: no outgoing payment"
+        );
+        assert_eq!(
+            payment_hashes(d, PaymentDirection::Incoming).await,
+            incoming_before,
+            "offline: no incoming payment"
+        );
+        assert_eq!(alice.used(), used_before, "offline: no app budget used");
+        assert_eq!(capacity(a.node()), a_capacity, "offline: no channel debit");
+        assert_eq!(capacity(d.node()), d_capacity, "offline: no channel credit");
+    }
+
+    dave = app::App::start_with_options(
+        &d_dir,
+        chain,
+        d.clone(),
+        Some(app::Options {
+            identity: d_identity,
+            chain_url: chain.api_url.clone(),
+            calls: Some(calls()),
+            readiness_gated: false,
+            owner_approval_key: None,
+            chain: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        *dave.state.identity.node_id(),
+        d_id,
+        "same recipient identity"
+    );
+    assert!(
+        dave.state.session_manager.has_session(&a_id).await,
+        "recipient session restored from disk"
+    );
+    three_node::connect(&alice, &dave, "held recipient back on Noise").await;
+    wait("held operation sent", || async {
+        konsensus_api::handlers::messages::reconcile_operations(&alice.state)
+            .await
+            .unwrap();
+        let (status, view) = alice.get(&uri, true).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        assert!(
+            !matches!(
+                view["state"].as_str(),
+                Some("abandoned" | "expired_unpaid" | "failed_paid")
+            ),
+            "{view}"
+        );
+        matches!(view["state"].as_str(), Some("sent" | "acked"))
+    })
+    .await;
+    let received = recv_from(&mut dave, &a_id, 0).await;
+    assert_eq!(
+        received.envelope.id.to_hex(),
+        message_id,
+        "same message sealed at hold"
+    );
+    assert_eq!(
+        received.envelope.recipient,
+        konsensus_core::Recipient::Node(d_id)
+    );
+    assert_eq!(received.plaintext.as_deref(), Some(plaintext));
+    assert_ne!(
+        received.envelope.ciphertext,
+        plaintext.as_bytes(),
+        "encrypted on the wire"
+    );
+    assert_eq!(received.envelope.payment_proof.amount_msat, 2_001);
+    let hash = hex::encode(received.envelope.payment_proof.payment_hash);
+    settle(a, &hash).await;
+    settle(d, &hash).await;
+    let outgoing = a.get_payment_status(&hash).await.unwrap();
+    let incoming = d.get_payment_status(&hash).await.unwrap();
+    assert_eq!(outgoing.direction, PaymentDirection::Outgoing);
+    assert_eq!(incoming.direction, PaymentDirection::Incoming);
+    assert_eq!(outgoing.amount_msat, 2_001);
+    assert_eq!(incoming.amount_msat, outgoing.amount_msat);
+    assert_eq!(outgoing.fee_msat.unwrap_or(0), 0, "direct channel");
+    assert_eq!(
+        outgoing.preimage,
+        Some(hex::encode(received.envelope.payment_proof.preimage))
+    );
+    assert_eq!(incoming.preimage, outgoing.preimage);
+    wait("held operation acknowledged", || async {
+        konsensus_api::handlers::messages::reconcile_operations(&alice.state)
+            .await
+            .unwrap();
+        let (status, view) = alice.get(&uri, true).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        view["state"] == "acked"
+    })
+    .await;
+    wait("held payment channel debit", || async {
+        capacity(a.node()) == a_capacity - outgoing.amount_msat
+            && capacity(d.node()) == d_capacity + outgoing.amount_msat
+    })
+    .await;
+    let mut outgoing_expected = outgoing_before;
+    outgoing_expected.push(hash.clone());
+    outgoing_expected.sort();
+    let mut incoming_expected = incoming_before;
+    incoming_expected.push(hash.clone());
+    incoming_expected.sort();
+
+    // Assert once at ACK, then twice more after full sweeps: no new payment,
+    // message, channel movement or app budget charge may appear later.
+    for check in 0..3 {
+        if check > 0 {
+            konsensus_api::handlers::messages::reconcile_operations(&alice.state)
+                .await
+                .unwrap();
+        }
+        let (status, view) = alice.get(&uri, true).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        assert_eq!(view["state"], "acked", "{view}");
+        assert_eq!(view["message_id"], message_id);
+        assert_eq!(view["payment_hash"], hash);
+        assert_eq!(view["delivered"], true, "{view}");
+        assert_eq!(
+            payment_hashes(a, PaymentDirection::Outgoing).await,
+            outgoing_expected,
+            "exactly one new outgoing payment"
+        );
+        assert_eq!(
+            payment_hashes(d, PaymentDirection::Incoming).await,
+            incoming_expected,
+            "exactly one new incoming payment"
+        );
+        assert_eq!(
+            a_capacity - capacity(a.node()),
+            outgoing.amount_msat,
+            "A->D debit"
+        );
+        assert_eq!(
+            capacity(d.node()) - d_capacity,
+            incoming.amount_msat,
+            "D channel credit"
+        );
+        assert_eq!(
+            alice.used(),
+            used_before,
+            "owner delivery does not spend the app grant"
+        );
+        let messages = dave
+            .state
+            .storage
+            .get_conversation_messages(&d_id.to_hex(), &a_id.to_hex(), false, 100, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            messages.len(),
+            received_before + 1,
+            "exactly one received message"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.id.to_hex() == message_id)
+                .count(),
+            1
+        );
+        while let Ok(extra) = dave.received.try_recv() {
+            assert_ne!(
+                extra.envelope.sender, a_id,
+                "no duplicate recipient event: {extra:?}"
+            );
+        }
+    }
+    alice.stop().await;
+    dave.stop().await;
+    a.shutdown().await.unwrap();
+    d.shutdown().await.unwrap();
+    println!("HELD DELIVERY PASS paid_once=1 offline_paid=0");
+}
+
 /// `x` and `y` become contacts the ordinary way: x pays first contact, lists
 /// y, and y replies (returns y's reply receipt). No meeting or room shortcut.
 async fn contacts(x: &mut app::App, y: &mut app::App) -> Value {
