@@ -1483,3 +1483,90 @@ fn a_start_that_cannot_seal_does_not_rewrite_a_kept_window_again_and_again() {
     assert_eq!(allowance.weekly_msat, Some(3_000_000));
     assert!(!f.granted(), "the ended window authorises nothing");
 }
+
+/// A payment resolved on an ended window by a start that cannot seal is an
+/// accounting change, not expiry settling: the write keeps the resolution
+/// and drops the pending link, instead of putting the window back as read
+/// with the link that recovery would find and resolve again without end.
+/// The budget no longer matches its seal, so the next sealed start drops it
+/// (fail closed).
+#[test]
+fn a_start_that_cannot_seal_keeps_a_resolution_on_an_ended_window() {
+    let f = Fixture::weekly_with_window(false, 3_000_000);
+    let client = f.requester.client_id.clone();
+    let recipient = "bb".repeat(32);
+    let link = crate::spend_budget::OperationReservationLink {
+        operation_id: "payment-1".into(),
+        execution_id: "attempt".into(),
+        readmission: false,
+    };
+    let reservation = f
+        .svc
+        .reserve_operation_spend(
+            &client,
+            f.requester.epoch,
+            vec![Charge { recipient: recipient.clone(), amount_msat: 5_000 }],
+            link,
+        )
+        .unwrap();
+    {
+        // The window ended a minute ago, written by the sealed start that
+        // opened it before it ended, the payment still open.
+        let mut inner = f.svc.lock();
+        for grant in inner
+            .file
+            .grants
+            .iter_mut()
+            .filter(|g| g.client_id == client && g.granted_by == ALLOWANCE_GRANTED_BY)
+        {
+            let length = grant.expires_at - grant.granted_at;
+            grant.expires_at = now() - 60;
+            grant.granted_at = grant.expires_at - length;
+        }
+        let then = now() - 120;
+        f.svc.persist_with_clock(&mut inner.file, || then).unwrap();
+    }
+    let Fixture { dir, svc, owner, requester, key, key_id } = f;
+    drop(svc);
+    let unsealed = PairingService::open(dir.path(), NODE.into(), true)
+        .unwrap()
+        .with_device_authority_disabled(device::SEED_PASSWORD_NOT_TYPED);
+    let store = unsealed.file_path.clone();
+    let link_on_disk = |store: &std::path::Path| {
+        let file: PairingFile = serde_json::from_slice(&std::fs::read(store).unwrap()).unwrap();
+        file.grants.iter().any(|g| {
+            g.budget.as_ref().is_some_and(|b| b.operation_links.contains_key(&reservation.id))
+        })
+    };
+    assert!(link_on_disk(&store));
+    assert_eq!(unsealed.pending_operation_reservations().len(), 1);
+    unsealed.try_resolve_spend(&reservation, &recipient, 1_000).unwrap();
+    assert!(
+        unsealed.pending_operation_reservations().is_empty(),
+        "a resolved payment must not be found pending again"
+    );
+    assert!(!link_on_disk(&store), "the resolution is on disk");
+    // Resolving again changes nothing and finds nothing pending.
+    unsealed.try_resolve_spend(&reservation, &recipient, 1_000).unwrap();
+    assert!(unsealed.pending_operation_reservations().is_empty());
+    // A later write of this start does not put the window back as read.
+    unsealed.persist(&mut unsealed.lock().file).unwrap();
+    assert!(!link_on_disk(&store), "a later write must not undo the resolution");
+    assert!(unsealed.pending_operation_reservations().is_empty());
+    let written = || {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&store).unwrap().ino()
+    };
+    let before = written();
+    for _ in 0..3 {
+        unsealed.prune_expired_grants().unwrap();
+        assert!(unsealed.pending_operation_reservations().is_empty());
+        assert!(unsealed.grant_cleanup_delay() > std::time::Duration::ZERO);
+    }
+    assert_eq!(written(), before, "nothing left to rewrite");
+    drop(unsealed);
+    let f = Fixture { svc: open(dir.path(), false), dir, owner, requester, key, key_id };
+    assert!(f.allowance().is_none(), "a budget changed beyond expiry settling is dropped");
+    assert!(!f.granted());
+    assert!(!f.window(1_000_000));
+}

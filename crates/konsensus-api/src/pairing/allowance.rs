@@ -761,15 +761,19 @@ impl super::PairingFile {
     /// what the approval already counted. A budget this start ended, or
     /// changed in any other way (a window grant removed while still live, a
     /// grant added or changed), is written as it now is and fails closed at
-    /// the next start, as before. Returns the pairings kept as read.
+    /// the next start, as before; so is a budget in `changed` (see
+    /// `device_budgets_changed`). Returns the pairings kept as read.
     pub(super) fn keep_device_budgets_as_read(
         &mut self,
         read: &DeviceBudgets,
         now: i64,
+        changed: &std::collections::BTreeSet<String>,
     ) -> std::collections::BTreeSet<String> {
         let mut kept = std::collections::BTreeSet::new();
         for (client, (record, grants)) in read {
-            if !self.allowances.get(client).is_some_and(|a| a.owner_approval.is_some()) {
+            if changed.contains(client)
+                || !self.allowances.get(client).is_some_and(|a| a.owner_approval.is_some())
+            {
                 continue;
             }
             let settled_only = self.grants.iter().filter(|g| is_device_window(g, client)).all(|g| {
@@ -787,6 +791,24 @@ impl super::PairingFile {
             kept.insert(client.clone());
         }
         kept
+    }
+
+    /// The pairings in `read` whose window grants this store changed in its
+    /// accounting, before any expiry settling: a window grant whose budget
+    /// is not the one read (a payment reserved, resolved or released), or
+    /// one not read at all. Settling must not put these back as read: that
+    /// would undo the change, and a resolved payment would be pending again.
+    /// Such a budget is written as it now is (see
+    /// `keep_device_budgets_as_read`).
+    pub(super) fn device_budgets_changed(&self, read: &DeviceBudgets) -> std::collections::BTreeSet<String> {
+        read.iter()
+            .filter(|(client, (_, grants))| {
+                self.grants.iter().filter(|g| is_device_window(g, client)).any(|g| {
+                    !grants.iter().any(|r| r.op_id == g.op_id && r.budget == g.budget)
+                })
+            })
+            .map(|(client, _)| client.clone())
+            .collect()
     }
 
     /// The store without the budgets on `clients` and their window grants.

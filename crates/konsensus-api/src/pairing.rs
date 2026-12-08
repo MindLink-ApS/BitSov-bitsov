@@ -931,6 +931,10 @@ pub struct PairingService {
     /// store held them when read. Every write puts them back as they were,
     /// so their seals still hold (see `keep_device_budgets_as_read`).
     budgets_as_read: allowance::DeviceBudgets,
+    /// The pairings of `budgets_as_read` a write of this start left as they
+    /// now are: their seal is broken on disk, and no later write may put
+    /// them back as read, which would undo what changed.
+    budgets_not_kept: Mutex<std::collections::BTreeSet<String>>,
 }
 
 struct Inner {
@@ -1288,6 +1292,7 @@ impl PairingService {
             owner_device_root: false,
             state_seal,
             budgets_as_read,
+            budgets_not_kept: Mutex::default(),
         };
         // A grant that expired while the node was down, or an unmetered
         // pre-G1 grant, must not survive the restart on disk either.
@@ -4725,6 +4730,13 @@ impl PairingService {
         Ok(before.saturating_sub(file.grants.len() + file.front_door_grants.len()))
     }
 
+    fn budgets_not_kept(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<String>> {
+        match self.budgets_not_kept.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
     /// On a start that cannot seal: an ended window grant `file` holds
     /// exactly as this start read it, with its budget record as read, which
     /// every write puts back for the next start that can seal to check (see
@@ -4888,6 +4900,15 @@ impl PairingService {
         self.end_unbacked_self_approved_windows(file, clock());
         // Do not forget a failed deletion: subsequent accesses and the expiry
         // scheduler must still see it until removal is durable.
+        // Budgets whose accounting this run changed are written as they now
+        // are, never put back as read by the expiry settling below.
+        let changed = if state_seal.is_none() {
+            let mut changed = file.device_budgets_changed(&self.budgets_as_read);
+            changed.extend(self.budgets_not_kept().iter().cloned());
+            changed
+        } else {
+            Default::default()
+        };
         let mut candidate = file.clone();
         candidate.version = PAIRING_FILE_VERSION;
         let tmp = self.file_path.with_extension("json.tmp");
@@ -4917,7 +4938,7 @@ impl PairingService {
                     candidate.seal_state(key);
                     Default::default()
                 }
-                None => candidate.keep_device_budgets_as_read(&self.budgets_as_read, now),
+                None => candidate.keep_device_budgets_as_read(&self.budgets_as_read, now, &changed),
             };
             let has_dead_grant = |candidate: &PairingFile, now: i64| {
                 if kept_as_read.is_empty() {
@@ -4954,6 +4975,11 @@ impl PairingService {
             let now = clock();
             if has_dead_grant(&candidate, now) {
                 continue;
+            }
+            if state_seal.is_none() {
+                self.budgets_not_kept().extend(
+                    self.budgets_as_read.keys().filter(|c| !kept_as_read.contains(*c)).cloned(),
+                );
             }
             *file = candidate;
             self.grant_changes.notify_one();
