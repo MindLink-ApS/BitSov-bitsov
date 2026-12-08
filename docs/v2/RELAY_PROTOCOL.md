@@ -489,6 +489,12 @@ An eligible sender-held request takes priority. The quote lists the message,
 STATUS and DEPOSIT prices, routing ceilings and the maximum with two deposit
 retries. Since the pointer carries no TTL, the read-only quote uses a full-day
 storage ceiling; compose narrows it after verifying the fetched status.
+The read-only `POST /api/v1/messages/relay/quote` accepts `recipient`, `kind`,
+`size_bytes` (an upper estimate of the serialized inner envelope size), and an
+optional `max_routing_fee_msat`. It returns `message_price_msat`,
+`status_price_msat`, `deposit_price_msat`, `total_msat` and
+`max_with_retries_msat`. Compose fetches and verifies the paid status before
+authorizing the recipient payment.
 The owner's total and recipient ceilings cover the complete operation; grant
 budgets also cover each relay payment.
 
