@@ -14,7 +14,13 @@ use std::{
 };
 
 const SEND_DEADLINE: Duration = Duration::from_secs(2);
-type Shared = HashMap<(NodeId, Instant), Vec<RouteHop>>;
+/// A receiver drops the hops a failed payment carried, while this side still
+/// counts them as shared. Re-sending an unchanged list after this long bounds
+/// how long such a contact stays unreachable over private hops, at the cost of
+/// at most one extra frame per contact per interval. Changes go out at once.
+pub(super) const RESHARE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// What each live contact last accepted, and when.
+type Shared = HashMap<(NodeId, Instant), (Vec<RouteHop>, tokio::time::Instant)>;
 #[async_trait::async_trait]
 trait Publisher: Send + Sync {
     async fn contacts(&self) -> Vec<(NodeId, Instant)>;
@@ -38,13 +44,17 @@ async fn refresh<P: Publisher + ?Sized>(
     transport: &P,
     lightning: &Arc<dyn LightningProvider>,
     addr: &Option<String>,
+    reshare: Duration,
 ) {
     let contacts = transport.contacts().await;
     shared.retain(|peer, _| contacts.contains(peer));
     let hops = lightning.inbound_route_hops().await;
     let pending: Vec<_> = contacts
         .into_iter()
-        .filter(|peer| shared.get(peer) != Some(&hops))
+        .filter(|peer| match shared.get(peer) {
+            Some((sent, at)) => *sent != hops || at.elapsed() >= reshare,
+            None => true,
+        })
         .collect();
     if pending.is_empty() {
         return;
@@ -72,7 +82,7 @@ async fn refresh<P: Publisher + ?Sized>(
             // An empty list successfully withdraws every old hop even when
             // signing is unsupported. Nonempty unproven lists must retry.
             if proven || hops.is_empty() {
-                shared.insert(*peer, hops.clone());
+                shared.insert(*peer, (hops.clone(), tokio::time::Instant::now()));
             } else {
                 shared.remove(peer);
             }
@@ -91,6 +101,7 @@ pub(super) fn spawn(
     transport: Arc<NoiseTransport>,
     lightning: Arc<dyn LightningProvider>,
     addr: Option<String>,
+    reshare: Duration,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Watcher {
     Watcher(tokio::spawn(async move {
@@ -99,7 +110,7 @@ pub(super) fn spawn(
         let mut shared = Shared::new();
         loop {
             tokio::select! {
-                _ = tick.tick() => refresh(&mut shared, &identity, transport.as_ref(), &lightning, &addr).await,
+                _ = tick.tick() => refresh(&mut shared, &identity, transport.as_ref(), &lightning, &addr, reshare).await,
                 _ = shutdown.changed() => break,
             }
         }
@@ -199,15 +210,39 @@ mod tests {
             frames: Mutex::new(vec![]),
         };
         let mut shared = Shared::new();
-        refresh(&mut shared, &identity, &rx, &lightning, &None).await;
+        refresh(
+            &mut shared,
+            &identity,
+            &rx,
+            &lightning,
+            &None,
+            RESHARE_INTERVAL,
+        )
+        .await;
         assert_eq!(*rx.frames.lock().unwrap(), vec![(b.0, vec![])]);
         assert!(!shared.contains_key(&a));
-        refresh(&mut shared, &identity, &rx, &lightning, &None).await;
+        refresh(
+            &mut shared,
+            &identity,
+            &rx,
+            &lightning,
+            &None,
+            RESHARE_INTERVAL,
+        )
+        .await;
         assert_eq!(
             *rx.frames.lock().unwrap(),
             vec![(b.0, vec![]), (a.0, vec![])]
         );
-        refresh(&mut shared, &identity, &rx, &lightning, &None).await;
+        refresh(
+            &mut shared,
+            &identity,
+            &rx,
+            &lightning,
+            &None,
+            RESHARE_INTERVAL,
+        )
+        .await;
         assert_eq!(rx.attempts.load(Ordering::SeqCst), 3);
         assert!(!rx
             .frames
@@ -216,10 +251,26 @@ mod tests {
             .iter()
             .any(|(peer, _)| peer == &stranger.0));
         rx.contacts.lock().unwrap().push(stranger);
-        refresh(&mut shared, &identity, &rx, &lightning, &None).await;
+        refresh(
+            &mut shared,
+            &identity,
+            &rx,
+            &lightning,
+            &None,
+            RESHARE_INTERVAL,
+        )
+        .await;
         assert!(shared.contains_key(&stranger));
         rx.contacts.lock().unwrap()[0].1 += Duration::from_secs(1);
-        refresh(&mut shared, &identity, &rx, &lightning, &None).await;
+        refresh(
+            &mut shared,
+            &identity,
+            &rx,
+            &lightning,
+            &None,
+            RESHARE_INTERVAL,
+        )
+        .await;
         assert_eq!(rx.attempts.load(Ordering::SeqCst), 5);
         let hops = vec![RouteHop {
             src: "02".repeat(33),
@@ -231,13 +282,29 @@ mod tests {
             htlc_maximum_msat: Some(50000),
         }];
         *wallet.hops.lock().unwrap() = hops.clone();
-        refresh(&mut shared, &identity, &rx, &lightning, &None).await;
+        refresh(
+            &mut shared,
+            &identity,
+            &rx,
+            &lightning,
+            &None,
+            RESHARE_INTERVAL,
+        )
+        .await;
         assert_eq!(rx.attempts.load(Ordering::SeqCst), 8);
         assert!(rx.frames.lock().unwrap()[4..]
             .iter()
             .all(|(_, h)| h == &hops));
         wallet.hops.lock().unwrap().clear();
-        refresh(&mut shared, &identity, &rx, &lightning, &None).await;
+        refresh(
+            &mut shared,
+            &identity,
+            &rx,
+            &lightning,
+            &None,
+            RESHARE_INTERVAL,
+        )
+        .await;
         assert_eq!(rx.attempts.load(Ordering::SeqCst), 11);
         assert!(rx.frames.lock().unwrap()[7..]
             .iter()
@@ -265,13 +332,29 @@ mod tests {
             frames: Mutex::new(vec![]),
         };
         let mut shared = Shared::new();
-        refresh(&mut shared, &identity, &rx, &lightning, &None).await;
+        refresh(
+            &mut shared,
+            &identity,
+            &rx,
+            &lightning,
+            &None,
+            RESHARE_INTERVAL,
+        )
+        .await;
         assert!(
             shared.is_empty(),
             "unproven delivery is not a successful hop share"
         );
         wallet.fail_sign.store(false, Ordering::SeqCst);
-        refresh(&mut shared, &identity, &rx, &lightning, &None).await;
+        refresh(
+            &mut shared,
+            &identity,
+            &rx,
+            &lightning,
+            &None,
+            RESHARE_INTERVAL,
+        )
+        .await;
         assert_eq!(rx.frames.lock().unwrap().len(), 2);
         assert!(shared.contains_key(&contact));
     }
@@ -287,7 +370,15 @@ mod tests {
             frames: Mutex::new(vec![]),
         };
         let mut shared = Shared::new();
-        refresh(&mut shared, &identity, &rx, &lightning, &None).await;
+        refresh(
+            &mut shared,
+            &identity,
+            &rx,
+            &lightning,
+            &None,
+            RESHARE_INTERVAL,
+        )
+        .await;
         assert!(shared.contains_key(&contact));
         *wallet.hops.lock().unwrap() = vec![RouteHop {
             src: "02".repeat(33),
@@ -299,19 +390,163 @@ mod tests {
             htlc_maximum_msat: None,
         }];
         wallet.fail_sign.store(true, Ordering::SeqCst);
-        refresh(&mut shared, &identity, &rx, &lightning, &None).await;
+        refresh(
+            &mut shared,
+            &identity,
+            &rx,
+            &lightning,
+            &None,
+            RESHARE_INTERVAL,
+        )
+        .await;
         assert!(
             shared.is_empty(),
             "delivered missing proof withdrew the receiver's old share"
         );
         wallet.hops.lock().unwrap().clear();
         wallet.fail_sign.store(false, Ordering::SeqCst);
-        refresh(&mut shared, &identity, &rx, &lightning, &None).await;
+        refresh(
+            &mut shared,
+            &identity,
+            &rx,
+            &lightning,
+            &None,
+            RESHARE_INTERVAL,
+        )
+        .await;
         assert_eq!(
             rx.frames.lock().unwrap().len(),
             3,
             "old topology must be shared with proof again"
         );
+        assert!(shared.contains_key(&contact));
+    }
+    fn hop(scid: u64) -> RouteHop {
+        RouteHop {
+            src: "02".repeat(33),
+            scid,
+            fee_base_msat: 10,
+            fee_ppm: 1000,
+            cltv_expiry_delta: 72,
+            htlc_minimum_msat: None,
+            htlc_maximum_msat: None,
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn unchanged_hops_go_again_once_per_interval() {
+        let identity = NodeIdentity::generate().unwrap().1;
+        let wallet = Arc::new(Wallet::default());
+        *wallet.hops.lock().unwrap() = vec![hop(42)];
+        let lightning: Arc<dyn LightningProvider> = wallet.clone();
+        let contact = (NodeId::from_bytes([1; 32]), Instant::now());
+        let rx = Receiver {
+            contacts: Mutex::new(vec![contact]),
+            attempts: AtomicUsize::new(1),
+            frames: Mutex::new(vec![]),
+        };
+        let every = Duration::from_secs(60);
+        let sent = || rx.frames.lock().unwrap().len();
+        let mut shared = Shared::new();
+        refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
+        assert_eq!(sent(), 1);
+        for round in 2..=3 {
+            // One tick short of the interval: nothing goes out.
+            tokio::time::advance(every - Duration::from_secs(1)).await;
+            refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
+            assert_eq!(sent(), round - 1);
+            // At the interval: exactly one more frame, then quiet again.
+            tokio::time::advance(Duration::from_secs(1)).await;
+            for _ in 0..3 {
+                refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
+            }
+            assert_eq!(sent(), round);
+        }
+        assert!(rx
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, h)| h == &[hop(42)]));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_change_goes_out_at_once_and_restarts_the_interval() {
+        let identity = NodeIdentity::generate().unwrap().1;
+        let wallet = Arc::new(Wallet::default());
+        *wallet.hops.lock().unwrap() = vec![hop(42)];
+        let lightning: Arc<dyn LightningProvider> = wallet.clone();
+        let contact = (NodeId::from_bytes([1; 32]), Instant::now());
+        let rx = Receiver {
+            contacts: Mutex::new(vec![contact]),
+            attempts: AtomicUsize::new(1),
+            frames: Mutex::new(vec![]),
+        };
+        let every = Duration::from_secs(60);
+        let sent = || rx.frames.lock().unwrap().len();
+        let mut shared = Shared::new();
+        refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        *wallet.hops.lock().unwrap() = vec![hop(43)];
+        refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
+        assert_eq!(sent(), 2, "a change does not wait for the interval");
+        // 31 s later the first share is past the interval, the change is not.
+        tokio::time::advance(Duration::from_secs(31)).await;
+        refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
+        assert_eq!(sent(), 2);
+        tokio::time::advance(Duration::from_secs(29)).await;
+        refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
+        assert_eq!(sent(), 3);
+        assert_eq!(rx.frames.lock().unwrap()[2].1, vec![hop(43)]);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_periodic_share_retries_on_the_next_tick() {
+        let identity = NodeIdentity::generate().unwrap().1;
+        let wallet = Arc::new(Wallet::default());
+        *wallet.hops.lock().unwrap() = vec![hop(42)];
+        let lightning: Arc<dyn LightningProvider> = wallet.clone();
+        let contact = (NodeId::from_bytes([1; 32]), Instant::now());
+        let rx = Receiver {
+            contacts: Mutex::new(vec![contact]),
+            attempts: AtomicUsize::new(1),
+            frames: Mutex::new(vec![]),
+        };
+        let every = Duration::from_secs(60);
+        let mut shared = Shared::new();
+        refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
+        tokio::time::advance(every).await;
+        // The receiver's next publish fails once.
+        rx.attempts.store(0, Ordering::SeqCst);
+        refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
+        assert_eq!(rx.frames.lock().unwrap().len(), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
+        assert_eq!(rx.frames.lock().unwrap().len(), 2);
+        refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
+        assert_eq!(rx.frames.lock().unwrap().len(), 2);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn an_unproven_list_keeps_retrying_inside_the_interval() {
+        let identity = NodeIdentity::generate().unwrap().1;
+        let wallet = Arc::new(Wallet::default());
+        *wallet.hops.lock().unwrap() = vec![hop(42)];
+        wallet.fail_sign.store(true, Ordering::SeqCst);
+        let lightning: Arc<dyn LightningProvider> = wallet.clone();
+        let contact = (NodeId::from_bytes([1; 32]), Instant::now());
+        let rx = Receiver {
+            contacts: Mutex::new(vec![contact]),
+            attempts: AtomicUsize::new(1),
+            frames: Mutex::new(vec![]),
+        };
+        let every = Duration::from_secs(60);
+        let mut shared = Shared::new();
+        for sent in 1..=3 {
+            refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
+            assert_eq!(rx.frames.lock().unwrap().len(), sent);
+            assert!(shared.is_empty(), "an unproven share never counts as sent");
+        }
+        wallet.fail_sign.store(false, Ordering::SeqCst);
+        refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
+        refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
+        assert_eq!(rx.frames.lock().unwrap().len(), 4);
         assert!(shared.contains_key(&contact));
     }
 }

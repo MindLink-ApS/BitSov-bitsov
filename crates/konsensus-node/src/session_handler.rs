@@ -262,6 +262,20 @@ struct DeliveryControl {
 
 /// Runs the session/control event handler loop.
 pub(crate) async fn run(deps: SessionHandlerDeps) {
+    run_inner(deps, route_hop_share::RESHARE_INTERVAL).await;
+}
+
+/// [`run`] for real-LDK regtests; `Some` replaces the route-hop re-share
+/// interval.
+#[cfg(all(test, feature = "regtest-e2e"))]
+pub(crate) async fn run_with_route_hop_reshare(
+    deps: SessionHandlerDeps,
+    reshare: Option<std::time::Duration>,
+) {
+    run_inner(deps, reshare.unwrap_or(route_hop_share::RESHARE_INTERVAL)).await;
+}
+
+async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Duration) {
     let SessionHandlerDeps {
         content_server,
         front_door,
@@ -375,6 +389,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
         transport.clone(),
         lightning.clone(),
         lightning_addr.clone(),
+        route_hop_reshare,
         shutdown_rx.clone(),
     );
     let mut lightning_was_ready = lightning.money_ready().await;
