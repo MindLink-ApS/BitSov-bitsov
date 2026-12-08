@@ -523,12 +523,18 @@ async fn handle_incoming(
     )?;
 
     if !conn
-        .register(ctx.identity.node_id(), &peer_node_id, &ctx.peers)
+        .register(
+            ctx.identity.node_id(),
+            &peer_node_id,
+            &ctx.peers,
+            &ctx.whitelist,
+        )
         .await
     {
         return Ok(());
     }
 
+    let privileged = conn.is_privileged();
     // Spawn reader task
     spawn_reader_task(peer_node_id, reader, conn, ctx.clone());
 

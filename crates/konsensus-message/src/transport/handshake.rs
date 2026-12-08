@@ -554,7 +554,15 @@ pub(super) async fn connect_to_peer(
         memory_budget_window_start: now,
     }, peer_node_id, Arc::clone(&ctx.peers), true)?;
 
-    if !conn.register(ctx.identity.node_id(), &peer_node_id, &ctx.peers).await {
+    if !conn
+        .register(
+            ctx.identity.node_id(),
+            &peer_node_id,
+            &ctx.peers,
+            &ctx.whitelist,
+        )
+        .await
+    {
         return Ok(());
     }
 
@@ -566,13 +574,13 @@ pub(super) async fn connect_to_peer(
     );
 
     // Notify application layer of new peer connection. M1b: carry the privilege
-    // tag (computed above from our own whitelist) so the session handler does NOT
+    // tag after registration so the session handler does NOT
     // volunteer X3DH/onboarding to a stranger we dialed in PriceOpen until they pay.
     if let Err(e) = ctx
         .control_tx
         .send(ControlEvent::PeerConnected {
             peer_id: peer_node_id,
-            privileged,
+            privileged: conn.is_privileged(),
         })
         .await
     {
