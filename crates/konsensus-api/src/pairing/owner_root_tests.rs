@@ -1134,16 +1134,34 @@ fn windows_opened_after_a_clock_set_back_still_count_against_the_week() {
     f.approve(&op).unwrap();
     let set_at = f.allowance().unwrap().set_at;
     // Ten minutes back: the one-hour window is still live in real time.
-    assert!(f.open_window_at(1_000_000, set_at - 600).is_ok());
+    assert!(f.open_window_at(10_000, set_at - 600).is_ok());
     let book = f.allowance().unwrap();
-    assert_eq!(book.weekly_room(&Default::default()), Some(2_000_000), "{:?}", book.windows);
+    assert_eq!(book.weekly_room(&Default::default()), Some(2_990_000), "{:?}", book.windows);
+    // The window it opened pays, up to its budget and no further, and never
+    // outlives what it was opened for.
+    let grant = f.window_grant();
+    assert!(grant.expires_at <= set_at - 600 + 3_600);
+    assert!(f.admits(&grant));
+    let pay = |amount_msat| {
+        f.svc.reserve_spend(
+            &f.requester.client_id,
+            f.requester.epoch,
+            vec![Charge {
+                recipient: "aa".repeat(32),
+                amount_msat,
+            }],
+        )
+    };
+    assert!(pay(5_000).is_ok());
+    assert!(pay(5_000).is_ok());
+    assert!(matches!(pay(1), Err(BudgetRefusal::Total { remaining_msat: 0 })));
     // And it stays counted once the daily ledger has forgotten it.
     let mut aged = book.clone();
     for w in &mut aged.windows {
         w.ended_at = Some(set_at);
     }
     aged.forget_old_windows(set_at + 5 * 86_400);
-    assert_eq!(aged.weekly_room(&Default::default()), Some(2_000_000));
+    assert_eq!(aged.weekly_room(&Default::default()), Some(2_990_000));
 }
 
 /// A request the sole owner device may approve itself shows up in its own
