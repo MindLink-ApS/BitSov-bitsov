@@ -1553,6 +1553,14 @@ impl Storage for PostgresStorage {
         let mut rows: Vec<crate::OutboxOperation> = Vec::new();
         for table in self.operation_tables() {
             let sql = "SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE accounting_pending = FALSE AND recovery_compacted = FALSE AND state IN ('acked', 'failed_paid', 'released', 'abandoned', 'expired_unpaid') AND updated_at < $1 ORDER BY updated_at LIMIT $2".replace("outbox_operations", table);
+            let sql = if *table == "relay_client_operations" {
+                sql.replace(
+                    "'expired_unpaid')",
+                    "'expired_unpaid', 'paid_not_confirmed')",
+                )
+            } else {
+                sql
+            };
             rows.extend(
                 sqlx::query_as(&sql)
                     .bind(before_ms)

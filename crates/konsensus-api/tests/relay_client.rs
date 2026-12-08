@@ -763,6 +763,45 @@ async fn relay_control_missing_or_stale_price_pays_nothing() {
     }
 }
 
+#[tokio::test]
+async fn relay_unconfirmed_recovery_is_compacted_without_losing_its_count() {
+    let fx = fixture().await;
+    let operation = id();
+    let (_, body) = compose(&fx, &operation, false, 20_000).await;
+    assert_eq!(body["state"], "deposited");
+    let mut op = fx
+        .db
+        .get_outbox_operation(&operation)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut recovery: serde_json::Value = serde_json::from_slice(&op.recovery).unwrap();
+    recovery["relay"]["deposited_until"] =
+        serde_json::json!(konsensus_api::calls::now_ms().saturating_sub(1));
+    op.recovery = serde_json::to_vec(&recovery).unwrap();
+    fx.db.update_outbox_operation(&op).await.unwrap();
+    konsensus_api::handlers::messages::reconcile_operations(&fx.state)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE relay_client_operations SET updated_at = 0 WHERE operation_id = ?")
+        .bind(&operation)
+        .execute(fx.db.pool())
+        .await
+        .unwrap();
+    konsensus_api::handlers::messages::reconcile_operations(&fx.state)
+        .await
+        .unwrap();
+    let op = fx
+        .db
+        .get_outbox_operation(&operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.state, "paid_not_confirmed");
+    assert!(op.recovery_compacted);
+    assert_eq!(fx.db.relay_paid_not_confirmed_total().await.unwrap(), 1);
+}
+
 async fn relay_health(fx: &Fixture) -> serde_json::Value {
     let request = Request::builder()
         .uri("/api/v1/health")

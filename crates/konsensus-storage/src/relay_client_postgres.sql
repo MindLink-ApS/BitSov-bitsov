@@ -24,8 +24,9 @@ CREATE INDEX IF NOT EXISTS relay_client_operations_message ON relay_client_opera
 CREATE INDEX IF NOT EXISTS relay_client_operations_state ON relay_client_operations(state);
 CREATE INDEX IF NOT EXISTS relay_client_operations_recovery ON relay_client_operations(created_at)
 WHERE accounting_pending = TRUE OR state IN ('paying', 'payment_unknown', 'paid', 'sent', 'rejected_retryable');
-CREATE INDEX IF NOT EXISTS relay_client_operations_retention ON relay_client_operations(updated_at)
-WHERE accounting_pending = FALSE AND recovery_compacted = FALSE AND state IN ('acked', 'failed_paid', 'released', 'abandoned', 'expired_unpaid');
+DROP INDEX IF EXISTS relay_client_operations_retention;
+CREATE INDEX IF NOT EXISTS relay_client_operations_retention_v2 ON relay_client_operations(updated_at)
+WHERE accounting_pending = FALSE AND recovery_compacted = FALSE AND state IN ('acked', 'failed_paid', 'released', 'abandoned', 'expired_unpaid', 'paid_not_confirmed');
 CREATE TABLE IF NOT EXISTS relay_client_unconfirmed (operation_id TEXT PRIMARY KEY NOT NULL);
 
 CREATE TABLE IF NOT EXISTS relay_client_control_budget (

@@ -1378,6 +1378,18 @@ impl Storage for SqliteStorage {
         let mut rows: Vec<crate::OutboxOperation> = Vec::new();
         for table in self.operation_tables() {
             let sql = "SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations INDEXED BY outbox_operations_retention WHERE accounting_pending = FALSE AND recovery_compacted = FALSE AND state IN ('acked', 'failed_paid', 'released', 'abandoned', 'expired_unpaid') AND updated_at < ? ORDER BY updated_at LIMIT ?".replace("outbox_operations", table);
+            let sql = if *table == "relay_client_operations" {
+                sql.replace(
+                    "relay_client_operations_retention",
+                    "relay_client_operations_retention_v2",
+                )
+                .replace(
+                    "'expired_unpaid')",
+                    "'expired_unpaid', 'paid_not_confirmed')",
+                )
+            } else {
+                sql
+            };
             rows.extend(
                 sqlx::query_as(&sql)
                     .bind(before_ms)
@@ -4935,5 +4947,29 @@ mod lazy_relay_tests {
             Reserved::PerControlCap
         );
         assert_eq!(db.relay_control_refused_over_cap_count().await.unwrap(), 2);
+    }
+    #[tokio::test]
+    async fn relay_retention_upgrades_an_existing_lazy_index() {
+        let db = SqliteStorage::in_memory().await.unwrap();
+        db.init_relay_client().await.unwrap();
+        sqlx::Executor::execute(db.pool(), "DROP INDEX relay_client_operations_retention_v2; CREATE INDEX relay_client_operations_retention ON relay_client_operations(updated_at) WHERE accounting_pending = FALSE AND recovery_compacted = FALSE AND state IN ('acked', 'failed_paid', 'released', 'abandoned', 'expired_unpaid')").await.unwrap();
+        let mut op = crate::OutboxOperation::prepared(
+            "expired-deposit".into(),
+            "peer".into(),
+            1,
+            "request".into(),
+        );
+        db.insert_outbox_operation(&op).await.unwrap();
+        db.move_outbox_to_relay(&op).await.unwrap();
+        op.state = "paid_not_confirmed".into();
+        op.accounting_pending = false;
+        op.updated_at = 0;
+        assert!(db.update_outbox_operation(&op).await.unwrap());
+        op.version += 1;
+        db.init_relay_client().await.unwrap();
+        assert_eq!(
+            db.list_compactable_operations(1, 100).await.unwrap(),
+            vec![op]
+        );
     }
 }
