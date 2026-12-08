@@ -94,8 +94,7 @@ pub(crate) struct SessionHandlerDeps {
 /// Per-peer session negotiation cooldown to prevent DoS via rapid
 /// PrekeyOffer/SessionInit flooding. A whitelisted peer could otherwise
 /// force expensive X3DH computations + storage churn with no rate limit.
-pub(crate) const SESSION_NEGOTIATION_COOLDOWN: std::time::Duration =
-    std::time::Duration::from_secs(10);
+pub(crate) const SESSION_NEGOTIATION_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[path = "route_hop_share.rs"]
 mod route_hop_share;

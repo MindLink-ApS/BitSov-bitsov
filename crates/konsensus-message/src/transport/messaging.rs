@@ -364,11 +364,20 @@ impl NoiseTransport {
     /// [`promote_to_privileged`]: NoiseTransport::promote_to_privileged
     /// [`connected_session_peers`]: NoiseTransport::connected_session_peers
     pub async fn connected_privileged_peers(&self) -> Vec<NodeId> {
-        self.privileged_connections()
-            .await
-            .into_iter()
-            .map(|(peer, _)| peer)
-            .collect()
+        // Scoped-clone the Arcs first so the `peers` read guard is not held across
+        // each `conn.lock().await` (same lock-ordering discipline as `send_frame`
+        // and `promote_to_privileged`).
+        let conns: Vec<(NodeId, Arc<Connection>)> = {
+            let peers = self.peers.read().await;
+            peers.iter().map(|(id, c)| (*id, Arc::clone(c))).collect()
+        };
+        let mut privileged = Vec::with_capacity(conns.len());
+        for (id, conn) in conns {
+            if conn.lock().await.privileged {
+                privileged.push(id);
+            }
+        }
+        privileged
     }
 
     /// Settled peers and their connection generation, without waiting on any
@@ -419,8 +428,7 @@ impl NoiseTransport {
         for (id, conn) in conns {
             if conn.admission_paid.load(std::sync::atomic::Ordering::Acquire)
                 || conn.session_repair_active()
-                || conn.is_privileged()
-            {
+                || conn.lock().await.privileged {
                 eligible.push(id);
             }
         }
@@ -797,7 +805,7 @@ pub(super) fn spawn_reader_task(
                             ln_addr,
                             identity_sig,
                             ln_key_sig,
-                    route_hops,
+                            route_hops,
                             privileged,
                         })
                         .await

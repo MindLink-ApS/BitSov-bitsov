@@ -379,10 +379,13 @@ async fn route_hop_shares_skip_busy_writers_and_never_reach_unpaid_strangers() {
     let held = conn.lock().await;
     let privileged = tokio::time::timeout(
         Duration::from_millis(100),
-        sender.connected_privileged_peers(),
+        sender.privileged_connections(),
     )
     .await
-    .expect("a busy writer cannot block the contact list");
+    .expect("a busy writer cannot block the contact list")
+    .into_iter()
+    .map(|(peer, _)| peer)
+    .collect::<Vec<_>>();
     assert!(privileged.contains(busy_id) && privileged.contains(ready_id));
     assert!(!privileged.contains(stranger.identity.node_id()));
     let frame = Frame::LightningInfo {
