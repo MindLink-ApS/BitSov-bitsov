@@ -218,8 +218,24 @@ pub struct OwnBinding {
     pub registered: bool,
 }
 
+/// All-in limits for automatically paid register/drain/ack/status controls.
+#[derive(Debug, Clone, Copy)]
+pub struct ControlLimits {
+    pub per_control_msat: u64,
+    pub daily_msat: u64,
+}
+impl Default for ControlLimits {
+    fn default() -> Self {
+        Self {
+            per_control_msat: 10_000,
+            daily_msat: 100_000,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ClientState {
+    pub control_limits: ControlLimits,
     #[cfg(feature = "test-support")]
     pub test_min_ttl_secs: Option<u32>,
     pub enabled: bool,

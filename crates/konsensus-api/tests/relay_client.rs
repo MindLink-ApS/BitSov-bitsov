@@ -61,6 +61,9 @@ impl MessageTransport for RelayTransport {
                     Ok(RelayReply::default())
                 }
             }
+            kind::KIND_RELAY_REGISTER | kind::KIND_RELAY_DRAIN | kind::KIND_RELAY_ACK => {
+                Ok(RelayReply::default())
+            }
             _ => panic!("unexpected control kind"),
         };
         self.client
@@ -664,4 +667,115 @@ async fn relay_control_terminal_recovery_never_requeues_or_repays() {
             .unwrap()
             .is_empty());
     }
+}
+
+async fn automatic_control(
+    fx: &Fixture,
+    kind: u16,
+    price: u64,
+) -> Result<RelayReply, konsensus_api::error::ApiError> {
+    konsensus_api::handlers::messages::relay_control(
+        &fx.state,
+        fx.pointer.relay,
+        kind,
+        b"{}".to_vec(),
+        price,
+        Some(0),
+        format!("control-test:{}", id()),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn relay_control_above_fixed_cap_pays_nothing() {
+    for (price, fee) in [(100_001, Some(0)), (6000, None), (u64::MAX, None)] {
+        let fx = fixture().await;
+        fx.state
+            .peer_prices
+            .update_kind_price(fx.pointer.relay, kind::KIND_RELAY_STATUS, price, 850_000)
+            .await;
+        let result = konsensus_api::handlers::messages::relay_control(
+            &fx.state,
+            fx.pointer.relay,
+            kind::KIND_RELAY_STATUS,
+            b"{}".to_vec(),
+            price,
+            fee,
+            format!("expensive-control:{}", id()),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(fx.wallet.list_payments(100).await.unwrap().is_empty());
+        assert_eq!(fx.transport.sends.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            relay_health(&fx).await["relay_control_refused_over_cap_count"],
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn relay_controls_share_one_rolling_day_cap() {
+    let fx = fixture().await;
+    for i in 0..100 {
+        let kind = [
+            kind::KIND_RELAY_REGISTER,
+            kind::KIND_RELAY_DRAIN,
+            kind::KIND_RELAY_ACK,
+            kind::KIND_RELAY_STATUS,
+        ][i % 4];
+        automatic_control(&fx, kind, 1000).await.unwrap();
+    }
+    assert!(automatic_control(&fx, kind::KIND_RELAY_STATUS, 1000)
+        .await
+        .is_err());
+    let payments = fx.wallet.list_payments(1000).await.unwrap();
+    assert_eq!(payments.iter().map(|p| p.amount_msat).sum::<u64>(), 100_000);
+    assert_eq!(fx.transport.sends.load(Ordering::SeqCst), 100);
+    assert_eq!(
+        relay_health(&fx).await["relay_control_refused_over_cap_count"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn relay_control_missing_or_stale_price_pays_nothing() {
+    for stale in [false, true] {
+        let fx = fixture().await;
+        let entry = fx
+            .state
+            .peer_prices
+            .get_peer_entry(&fx.pointer.relay)
+            .await
+            .unwrap();
+        fx.state.peer_prices.remove(&fx.pointer.relay).await;
+        if stale {
+            fx.state
+                .peer_prices
+                .update(fx.pointer.relay, entry.prices, 849_855, 144, 0.0)
+                .await;
+        }
+        assert!(automatic_control(&fx, kind::KIND_RELAY_STATUS, 1000)
+            .await
+            .is_err());
+        assert!(fx.wallet.list_payments(100).await.unwrap().is_empty());
+        assert_eq!(fx.transport.sends.load(Ordering::SeqCst), 0);
+    }
+}
+
+async fn relay_health(fx: &Fixture) -> serde_json::Value {
+    let request = Request::builder()
+        .uri("/api/v1/health")
+        .header("authorization", common::auth_header(&fx.state))
+        .body(Body::empty())
+        .unwrap();
+    let response = common::test_router(fx.state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
 }

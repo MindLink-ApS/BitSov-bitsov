@@ -32,3 +32,22 @@ WHEN NEW.state = 'paid_not_confirmed'
 BEGIN
     INSERT OR IGNORE INTO relay_client_unconfirmed(operation_id) VALUES(NEW.operation_id);
 END;
+
+CREATE TABLE IF NOT EXISTS relay_client_control_budget (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    refused_over_cap_count BIGINT NOT NULL DEFAULT 0
+);
+INSERT INTO relay_client_control_budget(id) VALUES(1) ON CONFLICT(id) DO NOTHING;
+CREATE TABLE IF NOT EXISTS relay_client_control_spend (
+    operation_id TEXT PRIMARY KEY NOT NULL,
+    amount_msat BIGINT NOT NULL CHECK (amount_msat >= 0),
+    reserved_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS relay_client_control_spend_time ON relay_client_control_spend(reserved_at);
+
+CREATE TRIGGER IF NOT EXISTS relay_client_control_settled AFTER UPDATE OF settled_msat ON relay_client_operations
+WHEN OLD.settled_msat <= 0 AND NEW.settled_msat > 0
+BEGIN
+    UPDATE relay_client_control_spend SET reserved_at = MAX(reserved_at, NEW.updated_at)
+    WHERE operation_id = NEW.operation_id;
+END;

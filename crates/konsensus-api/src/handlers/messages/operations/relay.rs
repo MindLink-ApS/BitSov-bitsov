@@ -21,6 +21,16 @@ pub(crate) struct RelayDelivery {
     pub deposited_until: i64,
 }
 
+/// Require the same height and wall-clock freshness rule as sender fallback.
+pub async fn control_price(state: &AppState, peer: &NodeId, kind: u16) -> Result<u64, ApiError> {
+    let tip = crate::error::observe_tip(state).await?;
+    state.peer_prices.get_fresh_discounted_peer_price(peer, kind, tip.height(), super::super::compose::MAX_PRICE_AGE)
+        .await.map(super::super::caps::payable).ok_or_else(|| {
+            tracing::warn!(relay = %peer, control = kind, "relay control price missing or stale; nothing paid; retry next cycle");
+            ApiError::BadRequest("relay_control_requires_fresh_price".into())
+        })
+}
+
 /// Send a paid control body using the ordinary payment/outbox journal.
 /// The caller supplies an id so an unknown payment is always resumed, never repeated.
 #[allow(clippy::too_many_arguments)]
@@ -51,6 +61,57 @@ pub(crate) async fn control_for(
         return Err(ApiError::BadRequest("relay_client_disabled".into()));
     }
     let _guard = lock(state, &id).await?;
+    // Existing controls can only recover their original payment. New control
+    // intents must reserve a durable all-in ceiling before any money is sent.
+    if matches!(
+        kind,
+        kind::KIND_RELAY_REGISTER
+            | kind::KIND_RELAY_DRAIN
+            | kind::KIND_RELAY_ACK
+            | kind::KIND_RELAY_STATUS
+    ) && state
+        .storage
+        .get_outbox_operation(&id)
+        .await
+        .map_err(storage)?
+        .is_none()
+    {
+        let fresh = control_price(state, &peer, kind).await?;
+        if fresh != price_msat {
+            tracing::warn!(relay = %peer, control = kind, price_msat, fresh_price_msat = fresh, "relay control price changed; nothing paid; retry next cycle");
+            return Err(ApiError::PriceCapExceeded(
+                "relay control price changed; retry with a fresh price".into(),
+            ));
+        }
+        let total = super::super::caps::all_in(state, price_msat, fee_limit).unwrap_or(u64::MAX);
+        let limits = state
+            .session_manager
+            .relay_client
+            .with_state(|s| s.control_limits);
+        let reserved = state
+            .storage
+            .reserve_relay_control(
+                &id,
+                total,
+                limits.per_control_msat,
+                limits.daily_msat,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .map_err(storage)?;
+        use konsensus_storage::RelayControlReservation;
+        let cap = match reserved {
+            RelayControlReservation::Accepted => None,
+            RelayControlReservation::PerControlCap => Some(limits.per_control_msat),
+            RelayControlReservation::DailyCap => Some(limits.daily_msat),
+        };
+        if let Some(cap) = cap {
+            tracing::warn!(relay = %peer, control = kind, price_msat, total_msat = total, cap_msat = cap, limit = ?reserved, "relay control payment refused: configured cap exceeded; nothing paid");
+            return Err(ApiError::PriceCapExceeded(
+                "relay control payment exceeds configured cap".into(),
+            ));
+        }
+    }
     let digest = blake3::hash(&body).to_hex().to_string();
     let mut op = OutboxOperation::prepared(id.clone(), peer.to_hex(), kind, digest.clone());
     let execution_id = uuid::Uuid::new_v4().to_string();

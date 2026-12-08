@@ -27,6 +27,8 @@ pub const NODE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct HealthResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_paid_not_confirmed_total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_control_refused_over_cap_count: Option<u64>,
     /// Opt-in, read-only discovery. This view never grants authority.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compound_readiness: Option<crate::compound_readiness::Discovery>,
@@ -209,6 +211,8 @@ pub fn stun_status(
 /// deploy/keepalive probes read (status + counts + availability flags).
 #[derive(Serialize)]
 pub struct PublicHealthResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_control_refused_over_cap_count: Option<u64>,
     /// Additive enrollment capability, omitted with rollout off.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub api_capabilities: Vec<&'static str>,
@@ -261,6 +265,17 @@ pub(crate) async fn health(
             0
         }
     };
+    let relay_control_refused_over_cap_count = if state.session_manager.relay_client.enabled() {
+        match state.storage.relay_control_refused_over_cap_count().await {
+            Ok(count) => Some(count),
+            Err(error) => {
+                tracing::warn!(%error, "relay control refusal count unavailable for health check");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let chain_read = DataFreshness::now();
     let (block_height, freshness) = if !readiness.money_ready {
         (None, DataFreshness::unknown())
@@ -279,6 +294,7 @@ pub(crate) async fn health(
     (
         freshness,
         Json(PublicHealthResponse {
+            relay_control_refused_over_cap_count,
             api_capabilities: if state
                 .pairing
                 .as_ref()
@@ -427,6 +443,17 @@ async fn status(
         })
     });
     Ok(Json(HealthResponse {
+        relay_control_refused_over_cap_count: if state.session_manager.relay_client.enabled() {
+            Some(
+                state
+                    .storage
+                    .relay_control_refused_over_cap_count()
+                    .await
+                    .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?,
+            )
+        } else {
+            None
+        },
         relay_paid_not_confirmed_total: if state.session_manager.relay_client.enabled() {
             Some(
                 state

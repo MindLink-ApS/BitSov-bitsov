@@ -405,6 +405,22 @@ pub trait Storage: Send + Sync {
         Err(StorageError::Unsupported("relay client storage".into()))
     }
 
+    /// Reserve before dispatch, atomically across every relay and control type.
+    /// Failed/uncertain payments conservatively retain their all-in reservation.
+    async fn reserve_relay_control(
+        &self,
+        _id: &str,
+        _amount: u64,
+        _per_control: u64,
+        _daily: u64,
+        _now_ms: i64,
+    ) -> Result<crate::RelayControlReservation, StorageError> {
+        Err(StorageError::Unsupported("relay control budget".into()))
+    }
+    async fn relay_control_refused_over_cap_count(&self) -> Result<u64, StorageError> {
+        Ok(0)
+    }
+
     /// Cumulative relay payments whose delivery was unconfirmed at expiry.
     async fn relay_paid_not_confirmed_total(&self) -> Result<u64, StorageError> {
         Ok(0)

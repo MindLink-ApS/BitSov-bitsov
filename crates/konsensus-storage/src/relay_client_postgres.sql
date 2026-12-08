@@ -27,17 +27,34 @@ WHERE accounting_pending = TRUE OR state IN ('paying', 'payment_unknown', 'paid'
 CREATE INDEX IF NOT EXISTS relay_client_operations_retention ON relay_client_operations(updated_at)
 WHERE accounting_pending = FALSE AND recovery_compacted = FALSE AND state IN ('acked', 'failed_paid', 'released', 'abandoned', 'expired_unpaid');
 CREATE TABLE IF NOT EXISTS relay_client_unconfirmed (operation_id TEXT PRIMARY KEY NOT NULL);
+
+CREATE TABLE IF NOT EXISTS relay_client_control_budget (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    refused_over_cap_count BIGINT NOT NULL DEFAULT 0
+);
+INSERT INTO relay_client_control_budget(id) VALUES(1) ON CONFLICT(id) DO NOTHING;
+CREATE TABLE IF NOT EXISTS relay_client_control_spend (
+    operation_id TEXT PRIMARY KEY NOT NULL,
+    amount_msat BIGINT NOT NULL CHECK (amount_msat >= 0),
+    reserved_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS relay_client_control_spend_time ON relay_client_control_spend(reserved_at);
+
 CREATE OR REPLACE FUNCTION record_relay_client_unconfirmed() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF NEW.state = 'paid_not_confirmed' THEN
         INSERT INTO relay_client_unconfirmed(operation_id) VALUES(NEW.operation_id) ON CONFLICT DO NOTHING;
+    END IF;
+    IF OLD.settled_msat <= 0 AND NEW.settled_msat > 0 THEN
+        UPDATE relay_client_control_spend SET reserved_at = GREATEST(reserved_at, NEW.updated_at)
+        WHERE operation_id = NEW.operation_id;
     END IF;
     RETURN NEW;
 END;
 $$;
 DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'relay_client_unconfirmed_count' AND tgrelid = 'relay_client_operations'::regclass) THEN
-        CREATE TRIGGER relay_client_unconfirmed_count AFTER UPDATE OF state ON relay_client_operations
+        CREATE TRIGGER relay_client_unconfirmed_count AFTER UPDATE OF state, settled_msat ON relay_client_operations
         FOR EACH ROW EXECUTE FUNCTION record_relay_client_unconfirmed();
     END IF;
 END $$;

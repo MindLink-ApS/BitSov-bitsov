@@ -1260,6 +1260,93 @@ impl Storage for SqliteStorage {
     async fn list_held_operations(&self) -> Result<Vec<crate::OutboxOperation>, StorageError> {
         Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations INDEXED BY outbox_operations_held WHERE state = 'held' ORDER BY held_until").fetch_all(&self.pool).await?)
     }
+    async fn reserve_relay_control(
+        &self,
+        id: &str,
+        amount: u64,
+        per_control: u64,
+        daily: u64,
+        now_ms: i64,
+    ) -> Result<crate::RelayControlReservation, StorageError> {
+        use crate::RelayControlReservation as Reserved;
+        if !self
+            .relay_client_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(StorageError::Unsupported(
+                "relay client storage is disabled".into(),
+            ));
+        }
+        let mut tx = self.pool.begin().await?;
+        // Take the singleton's write lock before reading the rolling sum. Both
+        // backends serialize competing controls, including other connections.
+        sqlx::query("UPDATE relay_client_control_budget SET refused_over_cap_count = refused_over_cap_count WHERE id = 1")
+            .execute(&mut *tx).await?;
+        let previous: Option<i64> = sqlx::query_scalar(
+            "SELECT amount_msat FROM relay_client_control_spend WHERE operation_id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(previous) = previous {
+            if u64::try_from(previous).ok() != Some(amount) {
+                return Err(StorageError::Conversion(
+                    "relay control reservation terms changed".into(),
+                ));
+            }
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM relay_client_operations WHERE operation_id = ?)",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if exists {
+                tx.commit().await?;
+                return Ok(Reserved::Accepted);
+            }
+            // No journal row means no payment could have started. Renew the
+            // orphan only under today's limits and rolling window.
+            sqlx::query("DELETE FROM relay_client_control_spend WHERE operation_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let cutoff = now_ms.saturating_sub(24 * 60 * 60 * 1000);
+        let spent: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(amount_msat), 0) FROM relay_client_control_spend s WHERE reserved_at > ? OR EXISTS (SELECT 1 FROM relay_client_operations o WHERE o.operation_id = s.operation_id AND (o.state IN ('paying', 'payment_unknown') OR o.accounting_pending = TRUE))")
+            .bind(cutoff).fetch_one(&mut *tx).await?;
+        let result = if amount > per_control || amount > i64::MAX as u64 {
+            Reserved::PerControlCap
+        } else if u128::from(spent.max(0) as u64) + u128::from(amount) > u128::from(daily) {
+            Reserved::DailyCap
+        } else {
+            Reserved::Accepted
+        };
+        if result == Reserved::Accepted {
+            sqlx::query("INSERT INTO relay_client_control_spend(operation_id, amount_msat, reserved_at) VALUES(?, ?, ?)")
+                .bind(id).bind(amount as i64).bind(now_ms).execute(&mut *tx).await?;
+        } else {
+            sqlx::query("UPDATE relay_client_control_budget SET refused_over_cap_count = refused_over_cap_count + 1 WHERE id = 1")
+                .execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    async fn relay_control_refused_over_cap_count(&self) -> Result<u64, StorageError> {
+        if !self
+            .relay_client_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(0);
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT refused_over_cap_count FROM relay_client_control_budget WHERE id = 1",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count.max(0) as u64)
+    }
+
     async fn relay_paid_not_confirmed_total(&self) -> Result<u64, StorageError> {
         if !self
             .relay_client_ready
@@ -4743,5 +4830,110 @@ mod lazy_relay_tests {
             .await
             .unwrap();
         assert_ne!(bytes, b"opaque recovery");
+    }
+
+    #[tokio::test]
+    async fn relay_control_budget_is_atomic_durable_and_rolling() {
+        use crate::RelayControlReservation as Reserved;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("budget.db");
+        let a = SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+        let b = SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+        a.init_relay_client().await.unwrap();
+        b.init_relay_client().await.unwrap();
+        let now = 1_000_000;
+        assert_eq!(
+            a.reserve_relay_control("first", 1000, 1500, 2000, now)
+                .await
+                .unwrap(),
+            Reserved::Accepted
+        );
+        assert_eq!(
+            b.reserve_relay_control("first", 1000, 1500, 2000, now)
+                .await
+                .unwrap(),
+            Reserved::Accepted
+        );
+        let (one, two) = tokio::join!(
+            a.reserve_relay_control("second", 1000, 1500, 2000, now),
+            b.reserve_relay_control("third", 1000, 1500, 2000, now),
+        );
+        let results = [one.unwrap(), two.unwrap()];
+        assert_eq!(
+            results.iter().filter(|r| **r == Reserved::Accepted).count(),
+            1
+        );
+        assert_eq!(
+            results.iter().filter(|r| **r == Reserved::DailyCap).count(),
+            1
+        );
+        assert_eq!(
+            a.reserve_relay_control("expensive", 1501, 1500, 2000, now)
+                .await
+                .unwrap(),
+            Reserved::PerControlCap
+        );
+        let reopened = SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+        reopened.init_relay_client().await.unwrap();
+        assert_eq!(
+            reopened
+                .relay_control_refused_over_cap_count()
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            reopened
+                .reserve_relay_control("still-full", 1, 1500, 2000, now + 86_399_999)
+                .await
+                .unwrap(),
+            Reserved::DailyCap
+        );
+        assert_eq!(
+            reopened
+                .reserve_relay_control("next-day", 1000, 1500, 2000, now + 86_400_000)
+                .await
+                .unwrap(),
+            Reserved::Accepted
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_control_orphan_reservations_cannot_bypass_new_limits_or_the_day() {
+        use crate::RelayControlReservation as Reserved;
+        let db = SqliteStorage::in_memory().await.unwrap();
+        db.init_relay_client().await.unwrap();
+        assert_eq!(
+            db.reserve_relay_control("orphan", 1000, 1000, 2000, 1)
+                .await
+                .unwrap(),
+            Reserved::Accepted
+        );
+        assert_eq!(
+            db.reserve_relay_control("zero-cap", 1000, 1000, 2000, 1)
+                .await
+                .unwrap(),
+            Reserved::Accepted
+        );
+        let tomorrow = 86_400_001;
+        assert_eq!(
+            db.reserve_relay_control("new-day", 2000, 2000, 2000, tomorrow)
+                .await
+                .unwrap(),
+            Reserved::Accepted
+        );
+        assert_eq!(
+            db.reserve_relay_control("orphan", 1000, 1000, 2000, tomorrow)
+                .await
+                .unwrap(),
+            Reserved::DailyCap
+        );
+        assert_eq!(
+            db.reserve_relay_control("zero-cap", 1000, 0, 2000, tomorrow)
+                .await
+                .unwrap(),
+            Reserved::PerControlCap
+        );
+        assert_eq!(db.relay_control_refused_over_cap_count().await.unwrap(), 2);
     }
 }

@@ -293,7 +293,7 @@ impl<S: Storage + ?Sized> konsensus_core::gate::NonceStore for StorageNonceAdapt
 }
 
 pub mod outbox;
-pub use outbox::OutboxOperation;
+pub use outbox::{OutboxOperation, RelayControlReservation};
 
 pub mod channel_open;
 pub use channel_open::ChannelOpenOperation;

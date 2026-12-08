@@ -587,6 +587,21 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
     ) -> Result<bool, StorageError> {
         self.inner.move_outbox_to_relay(op).await
     }
+    async fn reserve_relay_control(
+        &self,
+        id: &str,
+        amount: u64,
+        per_control: u64,
+        daily: u64,
+        now_ms: i64,
+    ) -> Result<crate::RelayControlReservation, StorageError> {
+        self.inner
+            .reserve_relay_control(id, amount, per_control, daily, now_ms)
+            .await
+    }
+    async fn relay_control_refused_over_cap_count(&self) -> Result<u64, StorageError> {
+        self.inner.relay_control_refused_over_cap_count().await
+    }
     async fn relay_paid_not_confirmed_total(&self) -> Result<u64, StorageError> {
         self.inner.relay_paid_not_confirmed_total().await
     }

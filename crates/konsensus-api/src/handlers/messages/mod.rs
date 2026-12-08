@@ -28,7 +28,7 @@ mod admission_journal;
 mod compose;
 pub(crate) mod operations;
 mod relay;
-pub use operations::relay::control as relay_control;
+pub use operations::relay::{control as relay_control, control_price as relay_control_price};
 pub use operations::relay_control_owns_retry;
 pub use operations::reconcile_operations;
 mod query;

@@ -433,6 +433,19 @@ hex node id of a settled contact to hold this node's mail. The recipient
 requests a one-hour, one-megabyte binding. A relay server independently requires
 `[relay] enabled = true` and advertises `Custom("relay_status_v1")`.
 
+Automatic register, drain, deletion-ack and status controls require a cached
+relay price fresh under the sender's one-hour/height freshness rule. Missing
+or stale prices pay nothing, warn, and retry on the next cycle. There is no
+fallback to this node's own price. `[relay] client_control_max_msat = 10000`
+caps each payment; `client_control_daily_max_msat = 100000` caps reservations
+across every relay and those four controls in a rolling 24-hour window. Both
+limits include the authorized routing fee ceiling. Reservations are durable,
+atomic and conservative: failed/uncertain attempts do not refund the daily
+allowance, and unresolved payments continue to hold it after 24 hours. Limits
+of zero disable paid controls. A refusal pays nothing, logs the relay, control,
+price and cap, and increments `/health`'s `relay_control_refused_over_cap_count`.
+Deposit payments remain subject to the sender's explicit operation caps.
+
 Client storage is initialized lazily only when `client_enabled = true`, for
 both SQLite and Postgres. `relay_client_operations` owns controls, deposits,
 recovery and relay delivery states; `relay_client_unconfirmed` retains the

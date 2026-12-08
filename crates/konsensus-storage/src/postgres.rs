@@ -1435,6 +1435,93 @@ impl Storage for PostgresStorage {
     async fn list_held_operations(&self) -> Result<Vec<crate::OutboxOperation>, StorageError> {
         Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE state = 'held' ORDER BY held_until").fetch_all(&self.pool).await?)
     }
+    async fn reserve_relay_control(
+        &self,
+        id: &str,
+        amount: u64,
+        per_control: u64,
+        daily: u64,
+        now_ms: i64,
+    ) -> Result<crate::RelayControlReservation, StorageError> {
+        use crate::RelayControlReservation as Reserved;
+        if !self
+            .relay_client_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(StorageError::Unsupported(
+                "relay client storage is disabled".into(),
+            ));
+        }
+        let mut tx = self.pool.begin().await?;
+        // Take the singleton's write lock before reading the rolling sum. Both
+        // backends serialize competing controls, including other connections.
+        sqlx::query("UPDATE relay_client_control_budget SET refused_over_cap_count = refused_over_cap_count WHERE id = 1")
+            .execute(&mut *tx).await?;
+        let previous: Option<i64> = sqlx::query_scalar(
+            "SELECT amount_msat FROM relay_client_control_spend WHERE operation_id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(previous) = previous {
+            if u64::try_from(previous).ok() != Some(amount) {
+                return Err(StorageError::Conversion(
+                    "relay control reservation terms changed".into(),
+                ));
+            }
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM relay_client_operations WHERE operation_id = $1)",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if exists {
+                tx.commit().await?;
+                return Ok(Reserved::Accepted);
+            }
+            // No journal row means no payment could have started. Renew the
+            // orphan only under today's limits and rolling window.
+            sqlx::query("DELETE FROM relay_client_control_spend WHERE operation_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let cutoff = now_ms.saturating_sub(24 * 60 * 60 * 1000);
+        let spent: i64 = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(amount_msat), 0) AS BIGINT) FROM relay_client_control_spend s WHERE reserved_at > $1 OR EXISTS (SELECT 1 FROM relay_client_operations o WHERE o.operation_id = s.operation_id AND (o.state IN ('paying', 'payment_unknown') OR o.accounting_pending = TRUE))")
+            .bind(cutoff).fetch_one(&mut *tx).await?;
+        let result = if amount > per_control || amount > i64::MAX as u64 {
+            Reserved::PerControlCap
+        } else if u128::from(spent.max(0) as u64) + u128::from(amount) > u128::from(daily) {
+            Reserved::DailyCap
+        } else {
+            Reserved::Accepted
+        };
+        if result == Reserved::Accepted {
+            sqlx::query("INSERT INTO relay_client_control_spend(operation_id, amount_msat, reserved_at) VALUES($1, $2, $3)")
+                .bind(id).bind(amount as i64).bind(now_ms).execute(&mut *tx).await?;
+        } else {
+            sqlx::query("UPDATE relay_client_control_budget SET refused_over_cap_count = refused_over_cap_count + 1 WHERE id = 1")
+                .execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    async fn relay_control_refused_over_cap_count(&self) -> Result<u64, StorageError> {
+        if !self
+            .relay_client_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(0);
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT refused_over_cap_count FROM relay_client_control_budget WHERE id = 1",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count.max(0) as u64)
+    }
+
     async fn relay_paid_not_confirmed_total(&self) -> Result<u64, StorageError> {
         if !self
             .relay_client_ready
@@ -6059,4 +6146,73 @@ async fn call_invite_locked(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, id: 
 /// on to ringing or live. Never the receipt alone.
 fn call_invite_delivered(phase: Option<&str>, accepted: Option<i32>) -> bool {
     accepted == Some(1) && matches!(phase, Some("ringing" | "live"))
+}
+
+#[cfg(test)]
+mod relay_client_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires BITSOV_TEST_POSTGRES_URL pointing to a disposable loopback PostgreSQL server"]
+    async fn relay_client_schema_is_lazy_and_budget_is_durable() {
+        use crate::RelayControlReservation as Reserved;
+        let url = std::env::var("BITSOV_TEST_POSTGRES_URL").unwrap();
+        let options = sqlx::postgres::PgConnectOptions::from_str(&url).unwrap();
+        assert!(matches!(
+            options.get_host(),
+            "localhost" | "127.0.0.1" | "::1"
+        ));
+        let admin = PgPool::connect(&url).await.unwrap();
+        let name = format!("relay_client_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let db_url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
+        let db = PostgresStorage::connect(&db_url).await.unwrap();
+        let present: bool =
+            sqlx::query_scalar("SELECT to_regclass('relay_client_operations') IS NOT NULL")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(!present);
+        let constraint: String = sqlx::query_scalar("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'outbox_operations'::regclass AND conname = 'outbox_operations_state_check'").fetch_one(&db.pool).await.unwrap();
+        db.init_relay_client().await.unwrap();
+        db.init_relay_client().await.unwrap();
+        assert_eq!(constraint, sqlx::query_scalar::<_, String>("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'outbox_operations'::regclass AND conname = 'outbox_operations_state_check'").fetch_one(&db.pool).await.unwrap());
+        assert_eq!(
+            db.reserve_relay_control("first", 1000, 1000, 2000, 100)
+                .await
+                .unwrap(),
+            Reserved::Accepted
+        );
+        assert_eq!(
+            db.reserve_relay_control("second", 1000, 1000, 2000, 100)
+                .await
+                .unwrap(),
+            Reserved::Accepted
+        );
+        assert_eq!(
+            db.reserve_relay_control("third", 1, 1000, 2000, 100)
+                .await
+                .unwrap(),
+            Reserved::DailyCap
+        );
+        db.pool.close().await;
+        let db = PostgresStorage::connect(&db_url).await.unwrap();
+        db.init_relay_client().await.unwrap();
+        assert_eq!(db.relay_control_refused_over_cap_count().await.unwrap(), 1);
+        assert_eq!(
+            db.reserve_relay_control("fourth", 1, 1000, 2000, 101)
+                .await
+                .unwrap(),
+            Reserved::DailyCap
+        );
+        db.pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
+    }
 }
