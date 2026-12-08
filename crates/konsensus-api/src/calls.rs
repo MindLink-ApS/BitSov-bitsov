@@ -137,6 +137,17 @@ pub(crate) fn call_max_minutes(state: &AppState, peer: &NodeId, id: &str) -> u16
         .map_or(state.max_call_minutes, |s| s.max_call_minutes)
 }
 
+/// End of a caller's paid time once every minute its hold allows is paid:
+/// the call's duration-cap boundary. `None` while minutes remain.
+fn duration_cap_until(entry: &CallEntry, minutes: u32) -> Option<u64> {
+    let until = entry.paid_until_ms.filter(|_| entry.next_block_seq >= minutes)?;
+    Some(until.saturating_sub(u64::from(entry.next_block_seq - minutes) * rules::CALL_BLOCK_MS))
+}
+
+fn duration_cap_reached(entry: &CallEntry, minutes: u32, now: u64) -> bool {
+    duration_cap_until(entry, minutes).is_some_and(|until| now >= until)
+}
+
 async fn expire_call_caps(state: &AppState, now: u64, slots: &std::sync::Arc<tokio::sync::Semaphore>)
     -> Result<Vec<ClosingNotification>, konsensus_storage::StorageError> {
     let _guard = lock().lock().await;
@@ -144,8 +155,7 @@ async fn expire_call_caps(state: &AppState, now: u64, slots: &std::sync::Arc<tok
     for (peer, id, mut entry) in state.storage.call_live().await? {
         if entry.side != rules::Side::Caller || entry.phase != rules::Phase::Live { continue; }
         let minutes = u32::from(call_max_minutes(state, &peer, &id));
-        let Some(until) = entry.paid_until_ms.filter(|_| entry.next_block_seq >= minutes) else { continue };
-        let until = until.saturating_sub(u64::from(entry.next_block_seq - minutes) * rules::CALL_BLOCK_MS);
+        let Some(until) = duration_cap_until(&entry, minutes) else { continue };
         if now < until { continue; }
         entry.phase = rules::Phase::Ended;
         entry.end_reason = Some(rules::HangupReason::DurationCap);
@@ -434,8 +444,7 @@ pub(crate) async fn with_new_call_spend<T>(state: &AppState, peer: &NodeId, sign
     reserve: impl FnOnce(u64) -> Result<T, ApiError>) -> Result<Option<T>, ApiError> {
     // Serialize capacity observations only with other new holds. A remote
     // wallet RPC must never stall block renewal, incoming media or hangup.
-    static RESERVATIONS: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    let _reservation_guard = RESERVATIONS.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+    let _reservation_guard = hold_reservations().lock().await;
     let channels = state.lightning.list_channels().await.map_err(|_| {
         ApiError::NotDispatched("call outbound liquidity unavailable".into()).with_reason("call_liquidity_unavailable")
     })?;
@@ -452,11 +461,59 @@ pub(crate) async fn with_new_call_spend<T>(state: &AppState, peer: &NodeId, sign
     if entry.next_block_seq != 0 {
         return Err(ApiError::BadRequest("call reservation missing after block zero; start a new call".into()));
     }
-    // One active outbound channel must cover the hold. Do not infer spendable
-    // capacity from wallet balance, channel size, or an unknown provider field.
-    let capacity = channels.iter().filter(|c| c.active)
-        .filter_map(|c| c.outbound_capacity_msat).max().unwrap_or(0);
-    reserve(capacity).map(Some)
+    reserve(hold_capacity(&channels)).map(Some)
+}
+
+/// New holds and hold renewals observe outbound capacity one at a time.
+fn hold_reservations() -> &'static tokio::sync::Mutex<()> {
+    static RESERVATIONS: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    RESERVATIONS.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// One active outbound channel must cover a hold. Do not infer spendable
+/// capacity from wallet balance, channel size, or an unknown provider field.
+fn hold_capacity(channels: &[konsensus_core::traits::lightning::ChannelInfo]) -> u64 {
+    channels.iter().filter(|c| c.active).filter_map(|c| c.outbound_capacity_msat).max().unwrap_or(0)
+}
+
+/// A call's hold may be renewed once at most this many of its minutes are
+/// still unpaid (the next block included), so a renewal never runs ahead of
+/// the call by more than one renewal.
+pub const CALL_RENEW_WITHIN_MINUTES: u32 = 2;
+
+/// Advertised: `POST /api/v1/calls/renew` renews an open outgoing call's
+/// hold (see [`renew_call_hold`]).
+pub const CALL_HOLD_RENEW_CAPABILITY: &str = "call_hold_renew_v1";
+
+/// `call_hold_renew_v1`: renew open outgoing call `call_id`'s hold to
+/// `renewed_minutes` with `renew` (given the observed outbound capacity) once
+/// its unpaid minutes are at most [`CALL_RENEW_WITHIN_MINUTES`]. The call lock orders it with
+/// duration expiry: a call that ended, or is not this node's live outgoing
+/// call, is never renewed.
+pub(crate) async fn renew_call_hold<T>(state: &AppState, peer: &NodeId, call_id: &str, renewed_minutes: u16,
+    renew: impl FnOnce(u64) -> Result<T, ApiError>) -> Result<T, ApiError> {
+    let _reservation_guard = hold_reservations().lock().await;
+    let channels = state.lightning.list_channels().await.map_err(|_| {
+        ApiError::NotDispatched("call outbound liquidity unavailable".into()).with_reason("call_liquidity_unavailable")
+    })?;
+    let _guard = lock().lock().await;
+    let entry = current(state.storage.as_ref(), peer, call_id, now_ms()).await
+        .map_err(|e| ApiError::Storage(e.to_string()))?;
+    let Some(entry) = entry.filter(|e| e.side == rules::Side::Caller && e.phase == rules::Phase::Live) else {
+        return Err(ApiError::Conflict("only a live outgoing call's hold can be renewed".into()).with_reason("call_not_live"));
+    };
+    // The same renewal asked again (its answer was lost) is answered by the ledger as it is.
+    let minutes = call_max_minutes(state, peer, call_id);
+    // A call at its cap whose paid time has run out is over, though it shows
+    // live until maintenance records `duration_cap` (`expire_call_caps`).
+    if duration_cap_reached(&entry, u32::from(minutes), now_ms()) {
+        return Err(ApiError::BadRequest("call duration cap reached; nothing was reserved".into()).with_reason("call_duration_cap"));
+    }
+    if minutes != renewed_minutes && u32::from(minutes).saturating_sub(entry.next_block_seq) > CALL_RENEW_WITHIN_MINUTES {
+        return Err(ApiError::Conflict("this call's hold still covers more than two unpaid minutes; nothing was reserved".into())
+            .with_reason("call_renew_not_due"));
+    }
+    renew(hold_capacity(&channels))
 }
 
 /// Recovery may resend settled blocks, but a new charge needs a still-payable

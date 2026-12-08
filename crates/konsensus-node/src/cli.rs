@@ -787,6 +787,14 @@ pub enum DeviceCommand {
         #[arg(short, long, default_value = "konsensus.toml")]
         config: PathBuf,
     },
+    /// After an upgrade: list the owner devices and, once you have checked
+    /// them, confirm them to end the 3-day pause of device approvals the
+    /// upgrade started. A pause from a device added or removed is not ended.
+    ConfirmOwners {
+        /// Path to the configuration file.
+        #[arg(short, long, default_value = "konsensus.toml")]
+        config: PathBuf,
+    },
     /// List registered and pending device keys.
     List {
         /// Path to the configuration file.

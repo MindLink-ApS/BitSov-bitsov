@@ -536,6 +536,107 @@ async fn paid_call_and_unused_hold_release() {
     stop(pair).await;
 }
 
+/// `call_hold_renew_v1` on real LDK: a two-minute hold is renewed by two
+/// more minutes once at most two of its minutes are unpaid, so the call runs
+/// past its first hold. Every one of the four minutes is paid once (four
+/// distinct settled payments), the minute past the renewed hold is refused
+/// unpaid, and the node ends the call at its paid boundary (`duration_cap`)
+/// with its paid closing notice. Channels and the grant reconcile exactly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real Bitcoin Core + electrs; scripts/regress/two_node_app_grant_e2e.sh"]
+async fn renewed_hold_runs_the_call_past_its_first_hold() {
+    let mut pair = pair(2, BUDGET).await;
+    let before = Books::snapshot(&pair).await;
+    let aid = *pair.caller.state.identity.node_id();
+    let bid = *pair.callee.state.identity.node_id();
+    let (status, body) = signal(&pair.caller, &bid, 400, offer()).await;
+    assert_eq!(status, StatusCode::OK, "offer: {body}");
+    receipt(&pair, &body, 10_000, true).await;
+    device_rings(&mut pair.callee, &aid, CALL).await;
+    let first = pair.caller.service.call_spend_status(&bid.to_hex(), CALL).unwrap();
+    assert_eq!((first.max_call_minutes, first.reserved_msat), (2, 21_000));
+    assert_eq!(pair.caller.used(), before.used[0] + 31_000);
+    let (status, body) = signal(&pair.callee, &aid, 401, json!({"v":1, "call_id":CALL, "sdp":paid_call::SDP})).await;
+    assert_eq!(status, StatusCode::OK, "answer: {body}");
+    receipt(&pair, &body, 1_000, false).await;
+    recv_kind(&mut pair.caller, &bid, 401).await;
+    let renew = |from: u16, add: u16, max_hold_msat: u64| {
+        let caller = &pair.caller;
+        async move {
+            caller.post("/api/v1/calls/renew", json!({
+                "peer": bid.to_hex(), "call_id": CALL, "from_minutes": from, "add_minutes": add,
+                "max_hold_msat": max_hold_msat,
+            }), false).await
+        }
+    };
+    let mut hashes = std::collections::BTreeSet::new();
+    for seq in 0..4u32 {
+        if seq > 0 {
+            // Each end counts the minute from its own answer time: wait until both say it is due.
+            let due = entry_of(&pair.caller, &bid).await.next_block_due_ms().unwrap()
+                .max(entry_of(&pair.callee, &aid).await.next_block_due_ms().unwrap());
+            tokio::time::sleep(Duration::from_millis(due.saturating_sub(paid_call::now_ms()) + 200)).await;
+        }
+        let (status, body) = signal(&pair.caller, &bid, 404, json!({"call_id":CALL, "seq":seq})).await;
+        assert_eq!(status, StatusCode::OK, "block {seq}: {body}");
+        receipt(&pair, &body, 10_000, true).await;
+        let received = recv_kind(&mut pair.callee, &aid, 404).await;
+        assert_eq!(hex::encode(received.envelope.payment_proof.payment_hash), body["payment_hash"]);
+        assert!(hashes.insert(body["payment_hash"].as_str().unwrap().to_owned()), "minute {seq} paid once");
+        if seq == 0 {
+            // One minute of the first hold is unpaid: renew it by two more.
+            let used = pair.caller.used();
+            let (status, renewed) = renew(2, 2, 41_000).await;
+            assert_eq!(status, StatusCode::OK, "renewal: {renewed}");
+            assert_eq!((renewed["max_call_minutes"].as_u64(), renewed["reserved_msat"].as_u64()), (Some(4), Some(41_000)));
+            assert_eq!(pair.caller.used(), used + 20_000, "the renewal reserves exactly two minutes");
+            // Three unpaid minutes now: no further renewal ahead of the call.
+            let (status, early) = renew(4, 2, 61_000).await;
+            assert_eq!((status, early["reason"].as_str()), (StatusCode::CONFLICT, Some("call_renew_not_due")), "{early}");
+            assert_eq!(pair.caller.used(), used + 20_000);
+        }
+        let hold = pair.caller.service.call_spend_status(&bid.to_hex(), CALL).unwrap();
+        assert_eq!(hold.spent_msat, u64::from(seq + 1) * 10_000);
+        assert_eq!(entry_of(&pair.callee, &aid).await.next_block_seq, seq + 1);
+    }
+    // The minute past the renewed hold is refused before anything is paid.
+    let payments = pair.a.list_payments(100).await.unwrap().len();
+    let (status, body) = signal(&pair.caller, &bid, 404, json!({"call_id":CALL, "seq":4})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "past the hold: {body}");
+    assert_eq!(body["reason"], "call_duration_cap");
+    assert_eq!(pair.a.list_payments(100).await.unwrap().len(), payments);
+    // The caller's node ends the call at the paid boundary, past the first hold.
+    let until = entry_of(&pair.caller, &bid).await.paid_until_ms.unwrap();
+    tokio::time::sleep(Duration::from_millis(until.saturating_sub(paid_call::now_ms()))).await;
+    wait("caller ends the call at its renewed cap", || async {
+        entry_of(&pair.caller, &bid).await.phase == Phase::Ended
+    })
+    .await;
+    let notice = recv_kind(&mut pair.callee, &aid, 403).await;
+    let notice: Value = serde_json::from_str(notice.plaintext.as_deref().unwrap()).unwrap();
+    assert_eq!(notice["reason"], "duration_cap");
+    for (app, peer) in [(&pair.caller, &bid), (&pair.callee, &aid)] {
+        wait("both ends ended", || async { entry_of(app, peer).await.phase == Phase::Ended }).await;
+        assert_eq!(entry_of(app, peer).await.end_reason.map(|r| r.as_str()), Some("duration_cap"));
+    }
+    wait("renewed hold closed", || async {
+        pair.caller.service.call_spend_status(&bid.to_hex(), CALL).unwrap().closed
+    })
+    .await;
+    let hold = pair.caller.service.call_spend_status(&bid.to_hex(), CALL).unwrap();
+    // Four minutes and the paid closing notice; nothing left to release.
+    assert_eq!((hold.spent_msat, hold.remaining_msat, hold.released_msat), (41_000, 0, 0));
+    before
+        .reconcile(&pair, &[10_000, 10_000, 10_000, 10_000, 10_000, 1_000], &[1_000])
+        .await;
+    println!("APP GRANT PASS renewed_call first_hold_minutes=2 renewed_minutes=4 paid_blocks=4 reserved_msat=41000 spent_msat=41000 released_msat=0 end=duration_cap routing_fee_msat=0");
+    stop(pair).await;
+}
+
+async fn entry_of(app: &app::App, peer: &NodeId) -> konsensus_core::payloads::call::CallEntry {
+    app.state.storage.call_get(peer, CALL).await.unwrap().unwrap()
+}
+
 async fn refused(minutes: u16, cap: u64, reason: &str) {
     let pair = pair(minutes, cap).await;
     let before = Books::snapshot(&pair).await;

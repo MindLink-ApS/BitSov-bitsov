@@ -131,6 +131,14 @@ impl OwnerApprovalKey {
         use ed25519_dalek::Signer;
         self.signing.sign(message)
     }
+
+    /// Key that seals the node's own records of owner device changes and
+    /// device-approved budgets. Derived from this key, so producing a seal
+    /// needs the same seed and password; it cannot sign anything.
+    pub fn state_seal_key(&self) -> Zeroizing<[u8; 32]> {
+        let secret = Zeroizing::new(self.signing.to_bytes());
+        derive_key(CTX_OWNER_STATE_SEAL, secret.as_ref())
+    }
 }
 
 // blake3 KDF context strings — domain separation
@@ -139,6 +147,7 @@ const CTX_X25519: &str = "konsensus-v2 x25519 key exchange";
 const CTX_SECP256K1: &str = "konsensus-v2 secp256k1 bitcoin key";
 const CTX_AES256: &str = "konsensus-v2 aes256 storage key";
 const CTX_OWNER_APPROVAL: &str = "konsensus-v2 ed25519 owner-approval key v2 (seed+owner secret)";
+const CTX_OWNER_STATE_SEAL: &str = "konsensus-v2 owner state seal v1";
 
 fn mnemonic_seed(mnemonic_str: &str, passphrase: &str) -> Result<Zeroizing<[u8; 64]>, IdentityError> {
     let mnemonic = bip39::Mnemonic::parse(mnemonic_str)
