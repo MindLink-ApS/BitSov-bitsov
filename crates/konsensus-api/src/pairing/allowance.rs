@@ -726,6 +726,16 @@ fn is_device_window(grant: &super::SpendGrant, client_id: &str) -> bool {
         && grant.owner_approval.is_some()
 }
 
+/// A window grant with an owner device receipt on one of `clients`. Only
+/// these are kept as read with their budget; any other grant on the same
+/// pairing, such as a console window, is checked as usual.
+pub(super) fn is_device_window_of(
+    grant: &super::SpendGrant,
+    clients: &std::collections::BTreeSet<String>,
+) -> bool {
+    clients.contains(&grant.client_id) && is_device_window(grant, &grant.client_id)
+}
+
 impl super::PairingFile {
     /// What the seal of the device-approved budget on `client_id` covers:
     /// its whole record, and every window grant on that pairing that carries
@@ -811,13 +821,6 @@ impl super::PairingFile {
             .collect()
     }
 
-    /// The store without the budgets on `clients` and their window grants.
-    pub(super) fn without_device_budgets(&self, clients: &std::collections::BTreeSet<String>) -> Self {
-        let mut rest = self.clone();
-        rest.allowances.retain(|client, _| !clients.contains(client));
-        rest.grants.retain(|g| !clients.iter().any(|client| is_device_window(g, client)));
-        rest
-    }
 
     /// Seal every device-approved budget and the owner key history with `key`.
     pub(super) fn seal_state(&mut self, key: &[u8; 32]) {

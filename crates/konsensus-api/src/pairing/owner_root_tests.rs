@@ -1570,3 +1570,84 @@ fn a_start_that_cannot_seal_keeps_a_resolution_on_an_ended_window() {
     assert!(!f.granted());
     assert!(!f.window(1_000_000));
 }
+
+/// A console allowance turned into a device-approved weekly budget keeps its
+/// open console window, which carries no device receipt. A start that cannot
+/// seal keeps that budget as read; checking the written store must not read
+/// the live console window as orphaned, or the write retries until the
+/// window ends, holding the pairing store the whole time.
+#[test]
+fn a_start_that_cannot_seal_writes_once_with_a_console_window_on_a_weekly_budget() {
+    let f = Fixture::new(false, "local_first_run");
+    f.persist();
+    let Fixture { dir, svc, owner, requester, key, key_id } = f;
+    drop(svc);
+    let f = Fixture {
+        svc: open(dir.path(), false).with_standing_allowance(true),
+        dir,
+        owner,
+        requester,
+        key,
+        key_id,
+    };
+    let client = f.requester.client_id.clone();
+    f.svc.lock().file.allowances.insert(
+        client.clone(),
+        allowance::StandingAllowance::new(
+            allowance::AllowanceTerms::owner_defaults(now()),
+            allowance::SET_BY_CLI,
+            None,
+            f.requester.epoch,
+            &f.requester.identity_fingerprint,
+            now(),
+        ),
+    );
+    f.persist();
+    assert!(f.window(1_000_000), "the console allowance opens a window");
+    let op = f.ask(weekly(3_000_000)).unwrap();
+    f.approve(&op).unwrap();
+    {
+        let inner = f.svc.lock();
+        assert!(inner.file.allowances[&client].owner_approval.is_some(), "now a weekly budget");
+        assert!(
+            inner.file.grants.iter().any(|g| g.client_id == client
+                && g.granted_by == ALLOWANCE_GRANTED_BY
+                && g.owner_approval.is_none()
+                && g.is_live(now())),
+            "the console window is still open"
+        );
+    }
+    let Fixture { dir, svc, .. } = f;
+    drop(svc);
+    let unsealed = PairingService::open(dir.path(), NODE.into(), true)
+        .unwrap()
+        .with_standing_allowance(true)
+        .with_device_authority_disabled(device::SEED_PASSWORD_NOT_TYPED);
+    // Count the clock reads of one write. A write that keeps retrying is
+    // let go after many reads, by moving the clock past every window.
+    let reads = std::cell::Cell::new(0u32);
+    let clock = || {
+        reads.set(reads.get() + 1);
+        if reads.get() > 200 { now() + 30 * 86_400 } else { now() }
+    };
+    {
+        let mut inner = unsealed.lock();
+        unsealed.persist_with_clock(&mut inner.file, clock).unwrap();
+        assert!(reads.get() < 20, "one write, not a retry loop: {} clock reads", reads.get());
+        assert!(
+            !inner.file.grants.iter().any(|g| inner.file.is_orphan_allowance_window(g)),
+            "the console window is not an orphan"
+        );
+    }
+    let store = unsealed.file_path.clone();
+    let written = || {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&store).unwrap().ino()
+    };
+    let before = written();
+    for _ in 0..3 {
+        unsealed.prune_expired_grants().unwrap();
+        assert!(unsealed.grant_cleanup_delay() > std::time::Duration::ZERO);
+    }
+    assert_eq!(written(), before, "cleanup finds nothing to rewrite");
+}

@@ -663,14 +663,9 @@ impl PairingFile {
         revoked
     }
 
-    /// Any grant, of either kind, that can no longer authorise anything.
-    /// With `continuity`, an expired grant still funding an admitted call is
-    /// not dead yet.
-    fn has_dead_grant(&self, now: i64, continuity: bool) -> bool {
-        self.has_dead_grant_except(now, continuity, |_| false)
-    }
-
-    /// [`Self::has_dead_grant`], passing over the grants `kept` picks.
+    /// Any grant, of either kind, that can no longer authorise anything,
+    /// passing over the grants `kept` picks. With `continuity`, an expired
+    /// grant still funding an admitted call is not dead yet.
     fn has_dead_grant_except(
         &self,
         now: i64,
@@ -4940,14 +4935,12 @@ impl PairingService {
                 }
                 None => candidate.keep_device_budgets_as_read(&self.budgets_as_read, now, &changed),
             };
+            // Their records stay in the check: a console window on the same
+            // pairing still has its window on record and is not an orphan.
             let has_dead_grant = |candidate: &PairingFile, now: i64| {
-                if kept_as_read.is_empty() {
-                    candidate.has_dead_grant(now, self.call_continuity)
-                } else {
-                    candidate
-                        .without_device_budgets(&kept_as_read)
-                        .has_dead_grant(now, self.call_continuity)
-                }
+                candidate.has_dead_grant_except(now, self.call_continuity, |g| {
+                    allowance::is_device_window_of(g, &kept_as_read)
+                })
             };
             let bytes = serde_json::to_vec_pretty(&candidate)
                 .map_err(|e| PairingError::Io(format!("serializing pairing store: {e}")))?;
