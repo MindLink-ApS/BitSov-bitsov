@@ -298,6 +298,26 @@ fn a_descriptor_with_a_dropped_peer_keeps_approvals_off_with_the_setting_on() {
     let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
     writer.write_all(PASSWORD.as_bytes()).unwrap();
     drop(writer);
+    // A child another test forks meanwhile holds a copy of the writer until it
+    // execs, so dropping ours does not close the peer yet. Start the node only
+    // once the peer is gone as the node checks it: no peer address.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        use std::os::fd::AsRawFd;
+        // SAFETY: an all-zero sockaddr_storage is a valid output buffer.
+        let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of_val(&addr) as libc::socklen_t;
+        // SAFETY: reader owns a valid socket descriptor; addr and len are
+        // writable and len holds addr's size.
+        let peer = unsafe {
+            libc::getpeername(reader.as_raw_fd(), (&mut addr as *mut libc::sockaddr_storage).cast(), &mut len)
+        };
+        if peer != 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the dropped peer never closed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let log = start_log_with(&node, |cmd| {
         cmd.args(["--password-fd", "0"])
             .stdin(Stdio::from(std::os::fd::OwnedFd::from(reader)));
