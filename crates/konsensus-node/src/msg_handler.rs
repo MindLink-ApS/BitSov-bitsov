@@ -430,6 +430,9 @@ pub(crate) async fn run(deps: MsgHandlerDeps) {
             result = transport_for_recv.recv_with_source() => {
                 match result {
                     Ok(received) => {
+                        #[cfg(all(test, feature = "regtest-e2e"))]
+                        crate::regtest_e2e::relay_provenance().lock().unwrap()
+                            .insert((*identity_for_recv.node_id(), received.envelope.id), received.peer);
                         let envelope = received.envelope;
                         let relay_age = session_mgr_for_recv.relay_client.enabled().then_some(received.relay_max_age_ms).flatten();
                         let relay_gate = relay_age.map(|age| gate_for_recv.with_message_age(age));

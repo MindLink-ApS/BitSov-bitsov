@@ -3029,6 +3029,19 @@ async fn real_ldk_regtest_three_hop_line() {
     println!("THREE-HOP LINE PASS delivered=1 hops=3");
 }
 
+// Observe the authenticated source consumed by the real message handler. The
+// WebSocket delivery event contains plaintext but does not carry hop provenance.
+type RelayProvenance = std::sync::Mutex<
+    std::collections::HashMap<
+        (konsensus_core::NodeId, konsensus_core::MessageId),
+        konsensus_core::NodeId,
+    >,
+>;
+pub(crate) fn relay_provenance() -> &'static RelayProvenance {
+    static SOURCES: std::sync::OnceLock<RelayProvenance> = std::sync::OnceLock::new();
+    SOURCES.get_or_init(Default::default)
+}
+
 #[path = "regtest/relay.rs"]
 mod relay_line;
 

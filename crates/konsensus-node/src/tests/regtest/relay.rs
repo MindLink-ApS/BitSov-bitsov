@@ -638,6 +638,11 @@ pub(super) async fn run() {
         Some("sealed message over one relay")
     );
     assert_eq!(received.envelope.id, message);
+    assert_eq!(
+        super::relay_provenance().lock().unwrap().get(&(d, message)),
+        Some(&b),
+        "delivered envelope must arrive over B's authenticated relay hop"
+    );
     wait("recipient accepted relay id", || async {
         apps[3]
             .state
