@@ -2434,3 +2434,82 @@ async fn a_store_edited_after_setup_still_fails_closed() {
         assert!(restarted.owner_key_cooldown_until().is_some(), "{name}: pause lost on restart");
     }
 }
+
+/// What the node-wide daily total has left right now, and whether a start
+/// counted the whole day as spent because its ledger failed the seal.
+fn node_total(service: &PairingService) -> (u64, bool) {
+    let file = service.snapshot();
+    let now = chrono::Utc::now().timestamp();
+    let tampered = file
+        .daily_total
+        .as_ref()
+        .is_some_and(|t| t.entries.iter().any(|e| e.op_id == "unsealed-ledger"));
+    (file.node_total_room(now), tampered)
+}
+
+/// Setup seals the node-wide daily total with the rest of the store: the
+/// first start that unlocks the owner key finds the full 2,500 sats free and
+/// nothing counted as spent, without rewriting the store, and so does a
+/// restart after it.
+#[tokio::test]
+async fn the_first_start_after_setup_has_the_whole_node_total() {
+    let full = pairing::node_total::NODE_DAILY_TOTAL_MSAT;
+    assert_eq!(full, 2_500_000);
+    for enroll_device in [true, false] {
+        let case = format!("enroll_device={enroll_device}");
+        let dir = tempfile::tempdir().unwrap();
+        let (phrase, fingerprint, _, _) = first_run(dir.path(), enroll_device).await;
+        let written = store(dir.path());
+        let raw: Value = serde_json::from_str(&written).unwrap();
+        assert!(raw["daily_total"]["seal"].is_string(), "{case}: setup left the ledger unsealed");
+
+        let first = keyed_start(dir.path(), &phrase, &fingerprint, true);
+        assert_eq!(node_total(&first), (full, false), "{case}");
+        assert_eq!(store(dir.path()), written, "{case}: first start rewrote the store");
+        drop(first);
+
+        let restarted = keyed_start(dir.path(), &phrase, &fingerprint, true);
+        assert_eq!(node_total(&restarted), (full, false), "{case}: restart");
+    }
+}
+
+/// The ledger setup sealed, edited afterwards, still fails closed: the next
+/// start with the key counts the whole day as spent, and a restart keeps it.
+#[tokio::test]
+async fn a_node_total_edited_after_setup_still_fails_closed() {
+    type Edit = fn(&mut Value);
+    let edits: [(&str, Edit); 4] = [
+        ("seal dropped", |raw| {
+            raw["daily_total"].as_object_mut().unwrap().remove("seal");
+        }),
+        ("seal of another key", |raw| {
+            raw["daily_total"]["seal"] = json!("00".repeat(32));
+        }),
+        ("ledger taken out", |raw| {
+            raw.as_object_mut().unwrap().remove("daily_total");
+        }),
+        ("entry added", |raw| {
+            raw["daily_total"]["entries"] = json!([{
+                "op_id": "edited",
+                "client_id": "",
+                "opened_at": 0,
+                "committed_msat": 0,
+                "ended_at": 0
+            }]);
+        }),
+    ];
+    for (name, edit) in edits {
+        let dir = tempfile::tempdir().unwrap();
+        let (phrase, fingerprint, _, _) = first_run(dir.path(), true).await;
+        let path = dir.path().join("pairing/clients.json");
+        let mut raw: Value = serde_json::from_str(&store(dir.path())).unwrap();
+        edit(&mut raw);
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let first = keyed_start(dir.path(), &phrase, &fingerprint, true);
+        assert_eq!(node_total(&first), (0, true), "{name}");
+        drop(first);
+        let restarted = keyed_start(dir.path(), &phrase, &fingerprint, true);
+        assert_eq!(node_total(&restarted), (0, true), "{name}: lost on restart");
+    }
+}
