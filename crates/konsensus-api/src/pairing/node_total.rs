@@ -332,16 +332,24 @@ impl super::PairingFile {
                     continue;
                 }
                 recorded.insert(window.op_id.clone());
+                // A provider can settle a payment above its reservation: a
+                // window counts at least what its grant has used, never less.
+                let used = grants
+                    .iter()
+                    .find(|g| g.op_id == window.op_id)
+                    .and_then(|g| g.budget.as_ref())
+                    .map_or(0, |b| b.used_msat);
+                let committed_msat = window.committed_msat.max(used);
                 match total.entries.iter_mut().find(|e| e.op_id == window.op_id) {
                     Some(entry) => {
-                        entry.committed_msat = window.committed_msat;
+                        entry.committed_msat = committed_msat;
                         entry.ended_at = window.ended_at;
                     }
                     None => total.entries.push(TotalEntry {
                         op_id: window.op_id.clone(),
                         client_id: client_id.clone(),
                         opened_at: window.opened_at,
-                        committed_msat: window.committed_msat,
+                        committed_msat,
                         ended_at: window.ended_at,
                     }),
                 }
@@ -356,7 +364,11 @@ impl super::PairingFile {
         {
             let grant = grants.iter().find(|g| g.op_id == entry.op_id && g.client_id == entry.client_id);
             match grant.and_then(|g| g.budget.as_ref().map(|b| (g, b))) {
-                Some((grant, _)) if grant.is_live(now) => {}
+                // A live grant counts at least what it has used: a settlement
+                // above its reservation raises the draw.
+                Some((grant, budget)) if grant.is_live(now) => {
+                    entry.committed_msat = entry.committed_msat.max(budget.used_msat);
+                }
                 Some((grant, budget)) => {
                     if entry.ended_at.is_none() {
                         entry.ended_at = Some(grant.expires_at.min(now));

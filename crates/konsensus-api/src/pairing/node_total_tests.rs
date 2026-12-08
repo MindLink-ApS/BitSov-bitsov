@@ -65,6 +65,13 @@ impl Fixture {
         self.window_at(client_id, budget_msat, now())
     }
 
+    /// The app reserves a payment of `msat` from its live window.
+    fn pay(&self, client_id: &str, msat: u64, id: &str) -> Result<Reservation, BudgetRefusal> {
+        let epoch = self.svc.lock().file.clients.iter().find(|c| c.client_id == client_id).unwrap().epoch;
+        let charge = Charge { recipient: "bb".repeat(33), amount_msat: msat };
+        self.svc.reserve_payment(client_id, epoch, vec![charge], vec![id.into()])
+    }
+
     fn room(&self) -> u64 {
         self.svc.lock().file.node_total_room(now())
     }
@@ -347,4 +354,28 @@ fn the_refusal_has_its_own_reason() {
     let refusal = PairingRefusal::from(PairingError::NodeDailyTotal { remaining_msat: 1 });
     assert_eq!(refusal.reason, REASON);
     assert_eq!(REASON, "node_daily_total");
+}
+
+/// A provider can report a settlement above what was reserved. The live
+/// window then counts what it spent, never less: windows that filled the
+/// total leave no room for another pairing after the overrun.
+#[test]
+fn a_settlement_above_its_reservation_raises_a_live_window() {
+    let f = node();
+    let a = f.app(1, None);
+    let b = f.app(3, None);
+    f.window(&a, 6_000).unwrap();
+    f.window(&b, DAY_CAP - 6_000).unwrap();
+    assert_eq!(f.room(), 0);
+    let payee = "bb".repeat(33);
+    let paid = f.pay(&a, 6_000, "overrun").unwrap();
+    f.svc.try_resolve_spend(&paid, &payee, 7_000).unwrap();
+    let ledger = f.svc.lock().file.node_total_at(now());
+    let window = ledger.entries.iter().find(|e| e.op_id == paid.op_id).unwrap();
+    assert_eq!((window.ended_at, window.committed_msat), (None, 7_000), "a live window counts what it spent");
+    assert_eq!(ledger.committed_msat(&Default::default(), now()), DAY_CAP + 1_000);
+    // App B's own window still has room, but the node is over its total.
+    assert!(f.pay(&b, 1_000, "after").is_err());
+    let f = f.reopen();
+    assert!(f.pay(&b, 1_000, "after restart").is_err());
 }
