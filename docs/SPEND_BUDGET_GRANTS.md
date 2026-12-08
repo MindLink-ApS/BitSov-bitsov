@@ -583,7 +583,12 @@ outside the total: they neither count against it nor are refused by it.
 The total counts the same way as an allowance's own cap: a window counts its
 whole budget while it can spend, what it used once it has ended, and keeps
 counting until 24 hours after its end plus the longest call. A renewal counts
-what the earlier window kept, not both budgets. A window opens only if its
+what the earlier window kept, not both budgets. A pairing that asks for a new
+window while its own window is still live gives up that window's unspent rest:
+the earlier window ends and counts only what it used. So
+`node_daily_remaining_msat` can go up after a new request, even from 0, and a
+new window can open where the room read 0 just before. What counts never adds
+up to more than the total. A window opens only if its
 budget fits both its allowance's room and the total's room. Two apps, or an
 app and an AI client, therefore cannot spend more than 2,500 sats together in
 any 24 hours, and neither can a pairing that was revoked and paired again:
@@ -609,9 +614,12 @@ while it can spend, and everything that counts must add up to no more than
 On a start that holds the owner key, the ledger carries the node's seal, as the
 owner key history and device-approved budgets do (see
 [OWNER-APPROVALS](v2/OWNER-APPROVALS.md)). A ledger edited on disk, emptied,
-removed from a v10 store or stripped of its seal fails closed at the next such
-start: every budget an owner device approved (self-approved ones included) is
-removed, the whole total counts as spent from that start for the next day, and
+removed or stripped of its seal fails closed at the next such start. Removed
+means missing from a v10 store, or from any store whose sealed owner key
+history records that a ledger was sealed: setting the store version back does
+not make a removed ledger an upgrade, and taking that record out breaks the
+history's seal. On failing closed, every budget an owner device approved
+(self-approved ones included) is removed, the whole total counts as spent from that start for the next day, and
 until then no allowance window opens or pays. Spend the owner approves, at the
 console or from an owner device, is outside the total and still works. A start
 without the owner key writes the ledger without a new seal, so the next start

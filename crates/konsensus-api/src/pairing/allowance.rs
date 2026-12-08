@@ -760,7 +760,9 @@ impl super::PairingFile {
                 a.seal = Some(seal);
             }
         }
+        let ledger = self.daily_total.is_some();
         if let Some(history) = self.owner_keys.as_mut() {
+            history.node_total_sealed |= ledger;
             history.seal_with(key);
         }
         self.seal_node_total(key);

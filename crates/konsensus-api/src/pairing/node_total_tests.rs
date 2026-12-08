@@ -437,3 +437,33 @@ fn an_ended_window_keeps_a_settled_overrun_in_the_total() {
     let f = f.reopen();
     assert_eq!(f.room(), DAY_CAP - 7_000, "restart");
 }
+
+/// With the total used up, a 1-sat window does not open: not on a pairing
+/// without a window, nor on one whose window spent all it had, before or
+/// after a restart. Only a pairing whose own live window still holds unspent
+/// budget can renew it, and the renewal moves that budget, never adds to
+/// the total.
+#[test]
+fn no_window_opens_with_the_total_used_up() {
+    let f = node();
+    let a = f.app(1, None);
+    let ai = f.app(3, None);
+    let fresh = f.app(5, None);
+    f.window(&a, DAY_CAP - PER_CALL).unwrap();
+    f.window(&ai, PER_CALL).unwrap();
+    assert_eq!(f.room(), 0);
+    let payee = "bb".repeat(33);
+    let paid = f.pay(&ai, PER_CALL, "all of it").unwrap();
+    f.svc.try_resolve_spend(&paid, &payee, PER_CALL).unwrap();
+    assert_eq!(f.window(&ai, 1_000), full(0), "spent window renewed past the total");
+    assert_eq!(f.window(&fresh, 1_000), full(0), "new pairing opened past the total");
+    assert_eq!(f.room(), 0);
+    let f = f.reopen();
+    assert_eq!(f.window(&ai, 1_000), full(0), "restart");
+    assert_eq!(f.window(&fresh, 1_000), full(0), "restart");
+    // The pairing with unspent budget renews within it: the total is unchanged.
+    f.window(&a, 1_000).expect("renews its own unspent window");
+    let ledger = f.svc.lock().file.node_total_at(now());
+    assert_eq!(ledger.committed_msat(&Default::default(), now()), PER_CALL + 1_000);
+    assert!(ledger.committed_msat(&Default::default(), now()) <= DAY_CAP);
+}

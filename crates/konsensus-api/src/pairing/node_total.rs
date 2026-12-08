@@ -209,11 +209,14 @@ impl super::PairingFile {
 
     /// Check the ledger read from disk (written as `version`) against `key`.
     /// A ledger whose seal does not hold, or one missing from a store that
-    /// always holds it once written, was changed outside the node: the whole
-    /// total is counted as spent from `now`, so no allowance window opens
+    /// holds it once written, was changed outside the node. A store holds it
+    /// once written if its version says so, or if `marked`: its owner key
+    /// history records that a keyed start sealed a ledger, or that history's
+    /// own seal does not hold (so the record cannot be read as absent). On a
+    /// failure the whole total is counted as spent from `now`, so no allowance window opens
     /// or pays until that has passed. What the ledger held is kept. Grants
     /// the owner confirms stay outside the total. Returns whether it failed.
-    pub(super) fn verify_node_total(&mut self, key: &[u8; 32], version: u32, now: i64) -> bool {
+    pub(super) fn verify_node_total(&mut self, key: &[u8; 32], version: u32, marked: bool, now: i64) -> bool {
         let failed = match self.daily_total.as_ref() {
             Some(total) => {
                 let unsealed = NodeDailyTotal { seal: None, ..total.clone() };
@@ -221,7 +224,9 @@ impl super::PairingFile {
             }
             // A store from before the ledger (any version below it, the
             // owner key history's included) starts it from the allowances.
-            None => version >= LEDGER_VERSION,
+            // Setting the version back does not make a ledger a keyed start
+            // sealed into an upgrade.
+            None => version >= LEDGER_VERSION || marked,
         };
         if failed {
             if self.daily_total.is_none() {

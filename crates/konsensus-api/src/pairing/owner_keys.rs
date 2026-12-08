@@ -71,6 +71,11 @@ pub struct OwnerKeyHistory {
     /// history), not from a key change; only that one can be confirmed away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub upgraded: bool,
+    /// A start with the owner key sealed the node-wide daily total in this
+    /// store. From then on a store without the ledger had it removed,
+    /// whatever its version says (see [`super::PairingFile::verify_node_total`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub node_total_sealed: bool,
     /// Seal over the fields above (see [`super::state_seal`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal: Option<String>,
@@ -88,6 +93,7 @@ impl OwnerKeyHistory {
             changed_at: Some(now),
             pause_left_secs: Some(COOLDOWN_SECS),
             upgraded,
+            node_total_sealed: false,
             seal: None,
             counted_from: Some(Instant::now()),
         }
@@ -182,7 +188,10 @@ pub(super) fn note_owner_keys(
                     ..history.clone()
                 }
             } else {
-                OwnerKeyHistory::paused(current, now, false)
+                OwnerKeyHistory {
+                    node_total_sealed: history.node_total_sealed,
+                    ..OwnerKeyHistory::paused(current, now, false)
+                }
             };
             file.owner_keys = Some(next);
             true
