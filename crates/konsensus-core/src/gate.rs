@@ -338,6 +338,14 @@ pub struct PaymentGate {
 }
 
 impl PaymentGate {
+    /// A copy with a different age ceiling for an authenticated relay pull.
+    /// All signature, settlement, future-time and replay checks are preserved.
+    pub fn with_message_age(&self, max_message_age_ms: u64) -> Self {
+        let mut config = self.config.clone();
+        config.max_message_age_ms = max_message_age_ms;
+        Self::with_config(config)
+    }
+
     /// Create a new payment gate with default configuration.
     pub fn new() -> Self {
         Self {
