@@ -18,7 +18,11 @@ also live on the corresponding GitHub pre-release pages.
   refused by the contact's gate, with the payment settled. Behaviour change:
   after a reconnect, chat to an unlisted price-open contact is refused this way
   instead of paying re-admission, until that contact lists the sender. A room
-  member that cannot give its price is refused on its own row. See
+  member that cannot give its price is refused on its own row, and counts
+  as 0 toward the room's caps and budget debit. A price answer applies only
+  to the kind it was asked for, and price tables now carry each kind whose
+  tariff differs from its category's (such as long-form mail), so one kind is
+  never paid at a sibling kind's tariff. See
   `docs/PAID_SEND_CAPS.md`.
 - On a box that reads its password from a file or descriptor with `[pairing]
   unattended_device_approvals = true`, the enrolled owner devices are now the
