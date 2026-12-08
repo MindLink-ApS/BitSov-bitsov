@@ -2822,6 +2822,7 @@ async fn real_ldk_regtest_three_hop_line() {
                 identity_sig: binding.clone(),
                 ln_key_sig: String::new(),
                 route_hops: d_hops.clone(),
+                relay_pointer: None,
             },
         )
         .await
@@ -2889,6 +2890,7 @@ async fn real_ldk_regtest_three_hop_line() {
                 identity_sig: binding,
                 ln_key_sig: proof,
                 route_hops: d_hops,
+                relay_pointer: None,
             },
         )
         .await
@@ -3025,4 +3027,13 @@ async fn real_ldk_regtest_three_hop_line() {
         wallet.shutdown().await.unwrap();
     }
     println!("THREE-HOP LINE PASS delivered=1 hops=3");
+}
+
+#[path = "regtest/relay.rs"]
+mod relay_line;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local Bitcoin Core and electrs"]
+async fn real_ldk_regtest_relay_carries_message() {
+    relay_line::run().await;
 }

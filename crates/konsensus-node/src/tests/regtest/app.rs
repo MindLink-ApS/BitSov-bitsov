@@ -229,6 +229,28 @@ impl App {
         wallet: Arc<LdkProvider>,
         options: Option<Options>,
     ) -> Self {
+        Self::start_relay_options(dir, chain, wallet, options, None, None).await
+    }
+
+    pub async fn start_relay(
+        dir: &std::path::Path,
+        chain: &infra::Chain,
+        wallet: Arc<LdkProvider>,
+        relay_store: Option<Arc<dyn crate::relay::RelayBindingStore>>,
+        max_age_ms: Option<u64>,
+    ) -> Self {
+        Self::start_relay_options(dir, chain, wallet, None, relay_store, max_age_ms).await
+    }
+
+    async fn start_relay_options(
+        dir: &std::path::Path,
+        chain: &infra::Chain,
+        wallet: Arc<LdkProvider>,
+        options: Option<Options>,
+        relay_store: Option<Arc<dyn crate::relay::RelayBindingStore>>,
+        max_age_ms: Option<u64>,
+    ) -> Self {
+        let relay_enabled = relay_store.is_some();
         let identity = &options
             .as_ref()
             .map(|o| o.identity.clone())
@@ -238,7 +260,7 @@ impl App {
             TransportConfig {
                 listen_addr: "127.0.0.1:0".parse().unwrap(),
                 admission_mode: ReachabilityMode::PriceOpen,
-                capabilities: crate::node::default_advertised_capabilities(false),
+                capabilities: crate::node::default_advertised_capabilities(relay_enabled),
                 ..Default::default()
             },
         ));
@@ -263,7 +285,7 @@ impl App {
             )
         } else {
             SessionManager::new(identity.clone())
-        });
+        }.with_relay_client(transport.relay_client()));
         sessions.restore_sessions().await;
         let pairing = if options.is_some() {
             read_only_client(
@@ -346,7 +368,8 @@ impl App {
                 },
             )),
             gate: Arc::new(konsensus_core::PaymentGate::with_config(konsensus_core::gate::GateConfig {
-                verify_lightning_settlement: readiness_gated,
+                verify_lightning_settlement: readiness_gated || relay_enabled || max_age_ms.is_some(),
+                max_message_age_ms: max_age_ms.unwrap_or(300_000),
                 ..Default::default()
             })),
             peer_registry: Arc::new(tokio::sync::RwLock::new(registry)),
@@ -485,7 +508,12 @@ impl App {
                 ws_tx: state.ws_broadcast.clone(),
                 audit_log: state.audit_log.clone(),
                 admission_mode: ReachabilityMode::PriceOpen,
-                relay_engine: None,
+                relay_engine: relay_store.map(|store| {
+                    Arc::new(crate::relay::RelayEngine::new(
+                        store,
+                        crate::relay::RelayPolicy::inert_default(),
+                    ))
+                }),
                 shutdown_rx,
             },
         ));
