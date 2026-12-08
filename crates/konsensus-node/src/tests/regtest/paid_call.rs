@@ -163,7 +163,34 @@ impl Pair {
         approval_keys: [Option<ed25519_dalek::VerifyingKey>; 2],
         fee_policy: konsensus_core::traits::lightning::RoutingFeePolicy,
     ) -> Self {
-        Self::start_ordered(caller_calls, callee_calls, approval_keys, fee_policy, false).await
+        Self::start_ordered(
+            caller_calls,
+            callee_calls,
+            approval_keys,
+            fee_policy,
+            false,
+            true,
+        )
+        .await
+    }
+
+    /// Fund the same real channel and pair both clients, leaving contacts and
+    /// sessions empty so a scenario can exercise paid stranger admission.
+    pub async fn start_unlisted(
+        caller_calls: app::CallOptions,
+        callee_calls: app::CallOptions,
+        approval_keys: [Option<ed25519_dalek::VerifyingKey>; 2],
+        fee_policy: konsensus_core::traits::lightning::RoutingFeePolicy,
+    ) -> Self {
+        Self::start_ordered(
+            caller_calls,
+            callee_calls,
+            approval_keys,
+            fee_policy,
+            false,
+            false,
+        )
+        .await
     }
 
     async fn start_ordered(
@@ -172,6 +199,7 @@ impl Pair {
         approval_keys: [Option<ed25519_dalek::VerifyingKey>; 2],
         fee_policy: konsensus_core::traits::lightning::RoutingFeePolicy,
         caller_higher: bool,
+        list_contacts: bool,
     ) -> Self {
         let chain = infra::Chain::start().await;
         let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
@@ -258,16 +286,18 @@ impl Pair {
             a.money_ready().await && b.money_ready().await
         })
         .await;
-        three_node::list_contact(&caller, &callee, "M6 owners list their call peer").await;
-        three_node::list_contact(&callee, &caller, "M6 owners list their call peer").await;
-        three_node::connect(&caller, &callee, "M6 Noise connection").await;
-        // Listing contacts can race the first supervised handshake. A transport
-        // connection alone does not prove the prekey exchange has completed.
-        wait("both signaling sessions established", || async {
-            session_recovered(&caller.state.session_manager, &bid).await
-                && session_recovered(&callee.state.session_manager, &aid).await
-        })
-        .await;
+        if list_contacts {
+            three_node::list_contact(&caller, &callee, "M6 owners list their call peer").await;
+            three_node::list_contact(&callee, &caller, "M6 owners list their call peer").await;
+            three_node::connect(&caller, &callee, "M6 Noise connection").await;
+            // Listing contacts can race the first supervised handshake. A transport
+            // connection alone does not prove the prekey exchange has completed.
+            wait("both signaling sessions established", || async {
+                session_recovered(&caller.state.session_manager, &bid).await
+                    && session_recovered(&callee.state.session_manager, &aid).await
+            })
+            .await;
+        }
 
         Self {
             caller,
@@ -319,6 +349,7 @@ async fn lane(max_minutes: u16, caller_higher: bool) -> Lane {
         [None; 2],
         three_node::direct_channel_fee_policy(),
         caller_higher,
+        true,
     )
     .await;
     let aid = *caller.state.identity.node_id();
