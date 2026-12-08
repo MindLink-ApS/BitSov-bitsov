@@ -1296,8 +1296,10 @@ impl super::PairingService {
             .iter()
             .filter_map(|donor| {
                 let window = allowance?.windows.iter().find(|w| w.op_id == donor.op_id)?;
+                // What the donor spent stays with it, a settlement above its
+                // reservation included: never clamped back to its budget.
                 let kept = match window.ended_at {
-                    None => window.committed_msat.min(donor.used_msat.saturating_sub(donor.moved_msat)),
+                    None => donor.used_msat.saturating_sub(donor.moved_msat),
                     Some(_) => window.committed_msat.saturating_sub(donor.moved_msat),
                 };
                 Some((donor.op_id.clone(), kept))

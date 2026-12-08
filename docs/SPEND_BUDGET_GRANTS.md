@@ -595,7 +595,8 @@ does not reset it. A window joins the total when it opens and counts by its own
 record, never by comparing its opening time with the clock: a window opened
 while the clock was set back still counts. Old entries are merged, never
 dropped, at the latest of their ends, so a clock that jumps forward and comes
-back finds them counting again. A store from before the total starts from every
+back finds them counting again. A store from before the total (any version
+below 10, one that holds the owner key history included) starts from every
 allowance window, earlier merged windows included, even those that do not count
 at that moment, so a clock corrected after the upgrade finds them counting.
 

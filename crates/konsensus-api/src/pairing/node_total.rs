@@ -219,9 +219,9 @@ impl super::PairingFile {
                 let unsealed = NodeDailyTotal { seal: None, ..total.clone() };
                 !super::state_seal::holds(key, SEAL_DOMAIN, &unsealed, total.seal.as_deref())
             }
-            // A store from before the ledger starts it from the allowances.
-            // One the owner key history was written to is not from before.
-            None => version >= LEDGER_VERSION || self.owner_keys.is_some(),
+            // A store from before the ledger (any version below it, the
+            // owner key history's included) starts it from the allowances.
+            None => version >= LEDGER_VERSION,
         };
         if failed {
             if self.daily_total.is_none() {

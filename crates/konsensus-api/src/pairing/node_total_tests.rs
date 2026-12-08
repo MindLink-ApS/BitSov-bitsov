@@ -379,3 +379,61 @@ fn a_settlement_above_its_reservation_raises_a_live_window() {
     let f = f.reopen();
     assert!(f.pay(&b, 1_000, "after restart").is_err());
 }
+
+/// A renewal keeps what the earlier window spent, a settlement above its
+/// reservation included: the overrun is not handed back to the total, so
+/// another pairing cannot spend it again, before or after a restart.
+#[test]
+fn a_renewal_keeps_a_settled_overrun_in_the_total() {
+    let f = node();
+    let a = f.app(1, None);
+    let b = f.app(3, None);
+    let c = f.app(5, None);
+    let first = f.window(&a, 6_000).unwrap();
+    f.window(&b, DAY_CAP - 9_000).unwrap();
+    assert_eq!(f.room(), 3_000);
+    let payee = "bb".repeat(33);
+    let paid = f.pay(&a, 6_000, "overrun").unwrap();
+    f.svc.try_resolve_spend(&paid, &payee, 7_000).unwrap();
+    assert_eq!(f.room(), 2_000);
+    // A's next window renews the first one, which keeps all 7,000 it spent.
+    let renewed = f.window(&a, 1_000).unwrap();
+    assert_ne!(renewed, first);
+    let counted = |f: &Fixture| {
+        let ledger = f.svc.lock().file.node_total_at(now());
+        ledger.entries.iter().find(|e| e.op_id == first).map(|e| e.committed_msat)
+    };
+    assert_eq!(counted(&f), Some(7_000), "the renewal reset the overrun");
+    assert_eq!(f.room(), 1_000);
+    // Another pairing cannot take the overrun back.
+    assert_eq!(f.window(&c, 2_000), full(1_000));
+    let f = f.reopen();
+    assert_eq!(counted(&f), Some(7_000), "restart");
+    assert_eq!(f.room(), 1_000);
+    assert_eq!(f.window(&c, 2_000), full(1_000));
+}
+
+/// A window that ends with a settlement above its reservation keeps the
+/// overrun in the total once its grant is gone, across a restart.
+#[test]
+fn an_ended_window_keeps_a_settled_overrun_in_the_total() {
+    let f = node();
+    let a = f.app(1, None);
+    let first = f.window(&a, 6_000).unwrap();
+    let payee = "bb".repeat(33);
+    let paid = f.pay(&a, 6_000, "overrun").unwrap();
+    f.svc.try_resolve_spend(&paid, &payee, 7_000).unwrap();
+    {
+        let mut inner = f.svc.lock();
+        let past = now() - 10;
+        for g in inner.file.grants.iter_mut().filter(|g| g.op_id == first) {
+            g.expires_at = past;
+        }
+        f.svc.persist(&mut inner.file).unwrap();
+        inner.file.grants.retain(|g| g.op_id != first);
+        f.svc.persist(&mut inner.file).unwrap();
+    }
+    assert_eq!(f.room(), DAY_CAP - 7_000);
+    let f = f.reopen();
+    assert_eq!(f.room(), DAY_CAP - 7_000, "restart");
+}

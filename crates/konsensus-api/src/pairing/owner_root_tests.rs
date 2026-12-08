@@ -1696,3 +1696,43 @@ fn a_restart_keeps_the_node_total() {
     );
     assert_eq!(f.open_window_at(1_000, now()), Err(NoWindow::NodeDailyTotal { remaining_msat: 0 }));
 }
+
+/// A store written before the node-wide total (version 9, owner key history
+/// and a live weekly window included) is an upgrade, not an edit: the first
+/// start starts the ledger from the allowance ledgers, keeps the weekly
+/// budget, and counts the open window against the total, nothing more. The
+/// same store at version 10 without its ledger still fails closed.
+#[test]
+fn a_store_from_before_the_total_is_upgraded_not_read_as_edited() {
+    let setup = || {
+        let f = Fixture::new(false, "local_first_run");
+        let op = f.ask(weekly(10_000_000)).unwrap();
+        f.approve(&op).unwrap();
+        assert!(f.window(1_000_000), "device-approved window");
+        assert_eq!(f.svc.lock().file.node_total_room(now()), DAY_TOTAL - 1_000_000);
+        f
+    };
+    let f = edited(setup(), false, |raw| {
+        assert!(raw["owner_keys"].is_object());
+        raw.as_object_mut().unwrap().remove("daily_total");
+        raw["version"] = 9.into();
+    });
+    {
+        let inner = f.svc.lock();
+        let total = inner.file.daily_total.as_ref().expect("the ledger started");
+        assert!(total.entries.iter().all(|e| e.op_id != "unsealed-ledger"), "read as edited");
+    }
+    assert!(f.allowance().is_some(), "the weekly budget stays");
+    assert!(f.granted(), "the open window still pays");
+    assert_eq!(f.svc.lock().file.node_total_room(now()), DAY_TOTAL - 1_000_000);
+    // Written back sealed: a restart finds the same.
+    let f = f.restarted();
+    assert!(f.allowance().is_some());
+    assert_eq!(f.svc.lock().file.node_total_room(now()), DAY_TOTAL - 1_000_000);
+
+    let f = edited(setup(), false, |raw| {
+        raw.as_object_mut().unwrap().remove("daily_total");
+    });
+    assert!(f.allowance().is_none());
+    assert_eq!(f.svc.lock().file.node_total_room(now()), 0);
+}
