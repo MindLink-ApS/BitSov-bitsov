@@ -1092,7 +1092,24 @@ async fn device_keys_report_the_self_approval_cooldown_on_every_start() {
         let signature = f.sign(op["approval_message"].as_str().unwrap());
         let (status, body) = f.approve(&op, signature, true, true).await;
         assert_ne!(status, StatusCode::OK, "home={home}: {body}");
-        assert!(body.to_string().contains(&until.to_string()), "home={home}: {body}");
+        // Each answer states the end as the wall clock's whole seconds plus
+        // what is left of the pause, counted in whole seconds of run time.
+        // The two round down at different moments, so between two calls the
+        // same pause can be stated one second apart.
+        let refused_until =
+            cooldown_end_in(&body).unwrap_or_else(|| panic!("home={home}: no pause end in {body}"));
+        assert!(
+            (refused_until - until).abs() <= 1,
+            "home={home}: device-keys said {until}, the refusal {refused_until}: {body}"
+        );
         assert!(f.svc.allowance_view(&f.owner.client_id).is_none(), "home={home}");
     }
+}
+
+/// The Unix time a cooldown refusal names: the number after "until ".
+fn cooldown_end_in(body: &Value) -> Option<i64> {
+    let text = body["error"].as_str()?;
+    let (_, rest) = text.split_once("until ")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
