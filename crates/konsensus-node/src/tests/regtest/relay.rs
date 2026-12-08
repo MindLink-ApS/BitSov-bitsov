@@ -203,8 +203,9 @@ pub(super) async fn run() {
             .await,
         );
     }
-    // Explicit owner admission of all contact pairs, before dialing. The
-    // measured path uses only privileged, mutually settled contacts below.
+    // Owner admission starts transport supervision, even with auto_connect off.
+    // Each registering connection must observe that admission. The measured
+    // path uses only privileged, mutually settled contacts below.
     for i in 0..4 {
         for j in 0..4 {
             if i == j {
@@ -229,30 +230,48 @@ pub(super) async fn run() {
                 .unwrap();
         }
     }
-    wait("all four nodes exchange proven Lightning keys", || async {
-        for i in 0..4 {
-            if apps[i].transport.connected_privileged_peers().await.len() != 3 {
-                return false;
-            }
-            for j in 0..4 {
-                if i != j
-                    && apps[i]
-                        .state
-                        .proven_ln_key(apps[j].state.identity.node_id())
-                        .await
-                        != Some(nodes[j].node_id().to_string())
-                {
-                    return false;
+    let mut missing = Vec::new();
+    let ready = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            missing.clear();
+            for (i, app) in apps.iter().enumerate() {
+                let privileged = app.transport.connected_privileged_peers().await;
+                for (j, other) in apps.iter().enumerate() {
+                    if i == j {
+                        continue;
+                    }
+                    let peer = other.state.identity.node_id();
+                    if !privileged.contains(peer) {
+                        missing.push(format!("{i}->{j}: privileged connection"));
+                    }
+                    if app.state.proven_ln_key(peer).await != Some(nodes[j].node_id().to_string()) {
+                        missing.push(format!("{i}->{j}: proven Lightning key"));
+                    }
                 }
             }
+            if missing.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        true
     })
     .await;
+    assert!(
+        ready.is_ok(),
+        "timeout: all four nodes exchange proven Lightning keys; missing pairs (nodes 0..3): {missing:?}"
+    );
     // Settle every directed contact on the real messaging path before taking
     // the baseline. This also waits for each pair's E2EE session and hop share.
     for i in 0..4 {
         for j in i + 1..4 {
+            if j - i == 3 {
+                let d = *apps[j].state.identity.node_id();
+                // Three private hops need an E2EE session before first-contact admission can dispatch.
+                wait("three-hop contact E2EE session", || async {
+                    apps[i].state.session_manager.has_session(&d).await
+                })
+                .await;
+            }
             let (left, right) = apps.split_at_mut(j);
             // The first message to a new contact is a paid first contact:
             // the owner confirms it once, at the quoted total.
