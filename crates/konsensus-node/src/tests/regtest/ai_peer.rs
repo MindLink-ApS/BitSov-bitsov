@@ -4,9 +4,13 @@
 use super::*;
 use axum::http::StatusCode;
 use konsensus_api::control::{self, ControlRequest, ControlResponse};
+use konsensus_core::traits::lightning::{
+    ChannelInfo, Invoice, LightningError, PaymentDetails, RoutingFeePolicy, WalletSync,
+};
 use konsensus_core::{NodeId, OwnerApprovalKey};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const TASK_ID: &str = "ai-peer:answer-stranger-task";
 const PRICE: u64 = 2_001;
@@ -390,6 +394,168 @@ async fn automated_client_pays_stranger_under_owner_allowance() {
 type RoutedLedger = BTreeMap<String, (u64, PaymentDirection, u64)>;
 type RoutedPayments = BTreeMap<String, (u64, u64)>;
 
+/// Delay one successful wallet response after LDK has dispatched the payment.
+/// Cancellation here loses the response, not the HTLC. Errors pass through so
+/// a private-route keysend refusal can still fall back to a real invoice.
+struct ParkAfterDispatch {
+    inner: Arc<LdkProvider>,
+    park_next: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<PaymentDetails>>>,
+    payment_calls: AtomicUsize,
+}
+
+impl ParkAfterDispatch {
+    fn arm(&self) -> tokio::sync::oneshot::Receiver<PaymentDetails> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(self.park_next.lock().unwrap().replace(tx).is_none());
+        rx
+    }
+
+    async fn after_dispatch(
+        &self,
+        result: Result<PaymentDetails, LightningError>,
+    ) -> Result<PaymentDetails, LightningError> {
+        if let Ok(details) = &result {
+            let parked = self.park_next.lock().unwrap().take();
+            if let Some(parked) = parked {
+                parked.send(details.clone()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        }
+        result
+    }
+}
+
+#[async_trait::async_trait]
+impl LightningProvider for ParkAfterDispatch {
+    async fn sign_message(&self, message: &[u8]) -> Result<String, LightningError> {
+        self.inner.sign_message(message).await
+    }
+
+    async fn verify_message(
+        &self,
+        message: &[u8],
+        signature: &str,
+        pubkey: &str,
+    ) -> Result<bool, LightningError> {
+        self.inner.verify_message(message, signature, pubkey).await
+    }
+
+    async fn create_invoice(
+        &self,
+        amount: u64,
+        description: &str,
+        expiry: u32,
+    ) -> Result<Invoice, LightningError> {
+        self.inner.create_invoice(amount, description, expiry).await
+    }
+
+    async fn create_stateless_invoice(
+        &self,
+        amount: u64,
+        description: &str,
+        expiry: u32,
+    ) -> Result<Invoice, LightningError> {
+        self.inner
+            .create_stateless_invoice(amount, description, expiry)
+            .await
+    }
+
+    async fn forget_pending_invoice(&self, hash: &str) -> Result<bool, LightningError> {
+        self.inner.forget_pending_invoice(hash).await
+    }
+
+    async fn purge_expired_pending_invoices(&self, now: u64) -> Result<u32, LightningError> {
+        self.inner.purge_expired_pending_invoices(now).await
+    }
+
+    async fn pending_invoice_expiries(&self) -> Result<Vec<(String, u64)>, LightningError> {
+        self.inner.pending_invoice_expiries().await
+    }
+
+    fn routing_fee_policy(&self) -> RoutingFeePolicy {
+        self.inner.routing_fee_policy()
+    }
+
+    async fn pay_invoice(&self, bolt11: &str) -> Result<PaymentDetails, LightningError> {
+        self.payment_calls.fetch_add(1, Ordering::SeqCst);
+        self.after_dispatch(self.inner.pay_invoice(bolt11).await)
+            .await
+    }
+
+    async fn pay_invoice_with_fee_limit(
+        &self,
+        bolt11: &str,
+        max_fee: u64,
+    ) -> Result<PaymentDetails, LightningError> {
+        self.payment_calls.fetch_add(1, Ordering::SeqCst);
+        self.after_dispatch(self.inner.pay_invoice_with_fee_limit(bolt11, max_fee).await)
+            .await
+    }
+
+    async fn keysend(
+        &self,
+        dest: &str,
+        amount: u64,
+        memo: Option<&str>,
+    ) -> Result<PaymentDetails, LightningError> {
+        self.payment_calls.fetch_add(1, Ordering::SeqCst);
+        self.after_dispatch(self.inner.keysend(dest, amount, memo).await)
+            .await
+    }
+
+    async fn keysend_with_fee_limit(
+        &self,
+        dest: &str,
+        amount: u64,
+        memo: Option<&str>,
+        max_fee: u64,
+    ) -> Result<PaymentDetails, LightningError> {
+        self.payment_calls.fetch_add(1, Ordering::SeqCst);
+        self.after_dispatch(
+            self.inner
+                .keysend_with_fee_limit(dest, amount, memo, max_fee)
+                .await,
+        )
+        .await
+    }
+
+    async fn get_payment_status(&self, hash: &str) -> Result<PaymentDetails, LightningError> {
+        self.inner.get_payment_status(hash).await
+    }
+
+    async fn get_balance_msat(&self) -> Result<u64, LightningError> {
+        self.inner.get_balance_msat().await
+    }
+
+    async fn list_payments(&self, limit: u32) -> Result<Vec<PaymentDetails>, LightningError> {
+        self.inner.list_payments(limit).await
+    }
+
+    async fn list_channels(&self) -> Result<Vec<ChannelInfo>, LightningError> {
+        self.inner.list_channels().await
+    }
+
+    async fn is_available(&self) -> bool {
+        self.inner.is_available().await
+    }
+
+    async fn money_ready(&self) -> bool {
+        self.inner.money_ready().await
+    }
+
+    async fn is_payment_capable(&self) -> bool {
+        self.inner.is_payment_capable().await
+    }
+
+    async fn wallet_sync(&self) -> WalletSync {
+        self.inner.wallet_sync().await
+    }
+
+    async fn get_node_pubkey(&self) -> Option<String> {
+        self.inner.get_node_pubkey().await
+    }
+}
+
 // Settled books deliberately ignore failed route probes. Refusals must also
 // leave these raw records unchanged, proving they never tried to pay.
 async fn failed_payments(wallet: &LdkProvider) -> Vec<String> {
@@ -500,11 +666,10 @@ impl RoutedBooks {
         }
     }
 
-    async fn reconcile(
+    async fn reconcile_payments(
         &self,
         wallets: [&LdkProvider; 2],
         c: &ldk_node::Node,
-        apps: [&app::App; 2],
         sent: [&RoutedPayments; 2],
     ) {
         let principal =
@@ -556,8 +721,23 @@ impl RoutedBooks {
                 expected,
                 "A-out = H-in and H-out = A-in, one record per hash"
             );
+        }
+    }
+
+    async fn reconcile(
+        &self,
+        wallets: [&LdkProvider; 2],
+        c: &ldk_node::Node,
+        apps: [&app::App; 2],
+        sent: [&RoutedPayments; 2],
+    ) {
+        self.reconcile_payments(wallets, c, sent).await;
+        for index in 0..2 {
             let app = apps[index];
-            let used = principal[index] + fees[index];
+            let used = sent[index]
+                .values()
+                .map(|(amount, fee)| amount + fee)
+                .sum::<u64>();
             let grant = app.service.grant_view_for(&app.client);
             assert_eq!(
                 grant.map_or(0, |grant| grant.used_msat),
@@ -684,8 +864,14 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
     .await;
 
     let roots = [42, 43].map(|seed| OwnerApprovalKey::from_seed(&[seed; 64], &[9; 32]).unwrap());
+    let sender_wallet = Arc::new(ParkAfterDispatch {
+        inner: a.clone(),
+        park_next: Default::default(),
+        payment_calls: AtomicUsize::new(0),
+    });
+    let wallets: [Arc<dyn LightningProvider>; 2] = [sender_wallet.clone(), h.clone()];
     let mut apps = Vec::new();
-    for (index, wallet) in [a.clone(), h.clone()].into_iter().enumerate() {
+    for (index, wallet) in wallets.into_iter().enumerate() {
         apps.push(
             app::App::start_with_options(
                 dirs[index].path(),
@@ -798,7 +984,8 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
     operation_exists(&alice, &first).await;
     // Timing out a borrowed JoinHandle leaves this handler running. The retry
     // exercises concurrent duplicates, not cancellation: a real server drops
-    // its handler on disconnect. The reverse-direction case below aborts it.
+    // its handler on disconnect. The reverse-direction case below aborts it
+    // before dispatch; the final A case aborts it after dispatch.
     assert!(
         tokio::time::timeout(Duration::from_millis(1), &mut compose)
             .await
@@ -914,9 +1101,9 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
         ROUTED_FIRST_CONTACT_MSAT,
     );
     let hannah = Arc::new(hannah);
-    // The compose path checks direct-channel eligibility under this lock
-    // after journaling its operation. Hold it so the live handler cannot
-    // finish before abort, even if another runtime worker runs ahead.
+    // Abort before dispatch: compose reads this lock after journaling its
+    // operation but before calling the wallet. This case only covers a
+    // cancellation with no payment dispatched.
     let dispatch_gate = hannah.state.peer_ln_pubkeys.lock().await;
     let server = hannah.clone();
     let original_request = reply.clone();
@@ -962,11 +1149,106 @@ async fn automated_clients_pay_unlisted_strangers_through_router_after_timeout()
     books
         .reconcile([&a, &h], &c, [&alice, &hannah], [&sent_a, &sent_h])
         .await;
-    steps.pass("aborted H compose retried with same operation_id: exactly one admission + reply, no extra msat");
+    steps.pass(
+        "H compose aborted before dispatch, then retried: one admission + reply, no extra msat",
+    );
     assert_eq!(alice.used(), 3 * (PRICE + fee_h));
     assert_eq!(hannah.used(), 2 * (PRICE + fee_a));
-    println!("AI PEER ROUTED PASS A-out=H-in=3 H-out=A-in=2 principal_msat={} C_fee_msat={} contacts=0 pending_debits=0",
-        5 * PRICE, 3 * fee_h + 2 * fee_a);
+
+    // A already has admission, so this operation must dispatch exactly one
+    // message payment. Park only after real LDK accepts keysend/pay, before
+    // compose receives its response, then drop the actual handler.
+    let after_dispatch = routed_request(
+        26,
+        &hid,
+        "task step 26: abort after wallet dispatch",
+        PRICE + ROUTED_FEE_FLOOR_MSAT,
+    );
+    let dispatched = sender_wallet.arm();
+    let alice = Arc::new(alice);
+    let server = alice.clone();
+    let original_request = after_dispatch.clone();
+    let compose = tokio::spawn(async move {
+        server
+            .post("/api/v1/messages/compose", original_request, false)
+            .await
+    });
+    let payment = tokio::time::timeout(Duration::from_secs(60), dispatched)
+        .await
+        .expect("LDK dispatches before the handler is aborted")
+        .unwrap();
+    assert!(!payment.payment_hash.is_empty());
+    assert_eq!(payment.amount_msat, PRICE);
+    assert_eq!(payment.direction, PaymentDirection::Outgoing);
+    assert!(matches!(
+        payment.status,
+        PaymentStatus::InFlight | PaymentStatus::Pending | PaymentStatus::Settled
+    ));
+    assert!(
+        !compose.is_finished(),
+        "the wallet response is still parked"
+    );
+    compose.abort();
+    assert!(compose.await.unwrap_err().is_cancelled());
+    operation_exists(&alice, &after_dispatch).await;
+    // Independently confirm the captured hash settled in both real wallets;
+    // dispatch notification alone is not proof that any money moved.
+    settle(&a, &payment.payment_hash).await;
+    settle(&h, &payment.payment_hash).await;
+    assert!(sent_a
+        .insert(payment.payment_hash.clone(), (PRICE, fee_h))
+        .is_none());
+    books
+        .reconcile_payments([&a, &h], &c, [&sent_a, &sent_h])
+        .await;
+
+    let calls_before_retry = sender_wallet.payment_calls.load(Ordering::SeqCst);
+    let failed_before = [failed_payments(&a).await, failed_payments(&h).await];
+    let (status, retry) = tokio::time::timeout(
+        Duration::from_secs(60),
+        alice.post("/api/v1/messages/compose", after_dispatch.clone(), false),
+    )
+    .await
+    .expect("retry resolves the original operation without another dispatch");
+    assert_eq!(retry["operation_id"], after_dispatch["operation_id"]);
+    if status == StatusCode::OK {
+        assert_eq!(retry["payment_hash"], payment.payment_hash);
+        assert_eq!(retry["amount_msat"], PRICE);
+        assert_eq!(retry["fee_paid_msat"], fee_h);
+        books
+            .reconcile([&a, &h], &c, [&alice, &hannah], [&sent_a, &sent_h])
+            .await;
+    } else {
+        // An invoice hash was journaled before dispatch and can be recovered.
+        // A lost keysend response may leave no hash in the journal: preserve
+        // that unresolved operation/reservation rather than sending again.
+        assert_eq!(status, StatusCode::CONFLICT, "{retry}");
+        assert_eq!(retry["code"], "payment_unresolved", "{retry}");
+        assert_eq!(retry["state"], "payment_unknown", "{retry}");
+    }
+    assert_eq!(
+        sender_wallet.payment_calls.load(Ordering::SeqCst),
+        calls_before_retry,
+        "retry must not call keysend/pay again, even if a second HTLC would fail"
+    );
+    assert_eq!(
+        [failed_payments(&a).await, failed_payments(&h).await],
+        failed_before,
+        "retry must not create even a failed payment attempt"
+    );
+    books
+        .reconcile_payments([&a, &h], &c, [&sent_a, &sent_h])
+        .await;
+    steps.pass("A compose aborted after dispatch: same hash or payment_unresolved, no second HTLC or extra A/C/H msat");
+    println!(
+        "AI PEER ROUTED PASS A-out=H-in=4 H-out=A-in=2 principal_msat={} C_fee_msat={} contacts=0",
+        6 * PRICE,
+        4 * fee_h + 2 * fee_a
+    );
+    let alice = match Arc::try_unwrap(alice) {
+        Ok(app) => app,
+        Err(_) => panic!("aborted compose task must release A"),
+    };
     let hannah = match Arc::try_unwrap(hannah) {
         Ok(app) => app,
         Err(_) => panic!("aborted compose task must release H"),
@@ -1017,6 +1299,7 @@ fn canonical_stranger_records(
         assert_eq!(message["recipient"], receiver.to_hex());
         message["recipient"] = json!("receiver");
         message["timestamp"] = json!(0);
+        message["ciphertext_len"] = json!(ciphertext.len());
         message["ciphertext"] = json!(format!("ciphertext:{role}"));
         message["payment_hash"] = json!(format!("payment:{role}"));
     }
@@ -1293,7 +1576,14 @@ async fn automated_and_owner_senders_have_identical_stranger_records() {
 
     for (sender, wallet, receiver, receiver_wallet, owner, label) in [
         (&alice, &a, &mut hannah_agent, &h_agent, false, "A"),
-        (&control, &a_ctrl, &mut hannah_human, &h_human, true, "A-ctrl"),
+        (
+            &control,
+            &a_ctrl,
+            &mut hannah_human,
+            &h_human,
+            true,
+            "A-ctrl",
+        ),
     ] {
         let hid = *receiver.state.identity.node_id();
         let sender_id = *sender.state.identity.node_id();
@@ -1547,6 +1837,18 @@ async fn automated_and_owner_senders_have_identical_stranger_records() {
     }
     let human_view = views.pop().unwrap();
     let agent_view = views.pop().unwrap();
+    for (agent, human) in agent_view["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(human_view["messages"].as_array().unwrap())
+    {
+        assert_eq!(
+            agent["ciphertext_len"], human["ciphertext_len"],
+            "normalised ciphertext lengths match for {}",
+            agent["id"]
+        );
+    }
     println!(
         "H-AGENT VIEW {}",
         serde_json::to_string_pretty(&agent_view).unwrap()

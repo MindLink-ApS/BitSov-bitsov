@@ -226,7 +226,7 @@ impl App {
     pub async fn start_with_options(
         dir: &std::path::Path,
         chain: &infra::Chain,
-        wallet: Arc<LdkProvider>,
+        wallet: Arc<dyn LightningProvider>,
         options: Option<Options>,
     ) -> Self {
         let identity = &options
@@ -299,7 +299,7 @@ impl App {
         let owned_chain = options.as_ref().and_then(|o| o.chain.clone());
         let lightning: Arc<dyn LightningProvider> = if readiness_gated {
             let policy = wallet.routing_fee_policy();
-            let backend = wallet.clone() as Arc<dyn LightningProvider>;
+            let backend = wallet.clone();
             let recovering = konsensus_lightning::RecoveringLightning::new(
                 move || {
                     let backend = backend.clone();
