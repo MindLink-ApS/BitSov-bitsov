@@ -4607,6 +4607,10 @@ pub(super) async fn compose_peer(
             Err(ApiError::PaymentUnresolved(_)) if admission.current_dispatch => {},
             Err(ApiError::PaymentProofUnavailable { amount_msat, .. }) => debit.settled(&peer_key, amount_msat.saturating_sub(admission.readmission_msat)),
             Err(_) if req.kind == konsensus_core::kind::KIND_CALL_BLOCK => operation.release_call_debit(&debit, &peer_key).await,
+            // Refused before dispatch: this call paid nothing (a settled or
+            // in-flight admission became the classes above), so it is not a
+            // failed payment for the grant's pause (e.g. a session handover).
+            Err(error) if matches!(error.without_reason(), ApiError::NotDispatched(_)) => debit.refused_unpaid(&peer_key),
             Err(_) => debit.released(&peer_key),
         }
         let message_msat = admission.message_authorized.unwrap_or(price_msat);
