@@ -2807,16 +2807,19 @@ async fn three_hop_line(recover: bool) {
     .await;
     // Settle every directed contact on the real messaging path before taking
     // the baseline. This also waits for each pair's E2EE session and hop share.
-    for i in 0..4 {
-        for j in i + 1..4 {
+    // A--D goes first, before any session to D can form: the first contact to
+    // a payee three private hops away is paid by its admission invoice, with
+    // the hops its proven contacts shared chained onto the invoice's hints.
+    let mut pairs: Vec<(usize, usize)> =
+        (0..4).flat_map(|i| (i + 1..4).map(move |j| (i, j))).collect();
+    pairs.sort_by_key(|&(i, j)| j - i != 3);
+    for (i, j) in pairs {
+        {
             if j - i == 3 {
-                // A first-contact admission to D, three private hops away, is
-                // not dispatched today; settle A--D on its own E2EE session.
-                let d = *apps[j].state.identity.node_id();
-                wait("A--D session before the three-hop contact", || async {
-                    apps[i].state.session_manager.has_session(&d).await
-                })
-                .await;
+                let d = apps[j].state.identity.node_id();
+                let sessionless = !apps[i].state.session_manager.has_session(d).await;
+                println!("FIRST CONTACT A--D sessionless={sessionless}");
+                assert!(sessionless, "A--D must be a sessionless first contact");
             }
             let (left, right) = apps.split_at_mut(j);
             // The first message to a new contact is a paid first contact:

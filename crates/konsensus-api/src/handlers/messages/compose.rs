@@ -659,7 +659,29 @@ fn pay_admission_invoice<'a>(
         if let Err(reason) = invoice_payee_reason_now(state, peer_id, &invoice) {
             return Err(LightningError::PaymentNotDispatched(reason.to_owned()));
         }
-        state.lightning.pay_invoice_with_fee_limit(bolt11, fee_ceiling_msat).await
+        pay_contact_invoice(state, peer_id, bolt11, fee_ceiling_msat).await
+    }
+}
+
+/// Pay an invoice the contact being paid issued. When the contact's verified
+/// Lightning key is the payee, the wallet may add route hops the contact's
+/// proven peers shared, so a contact behind more than one private channel is
+/// reachable; payee, amount, hash and the fee ceiling are unchanged. Any other
+/// binding pays with the invoice's own hints only.
+async fn pay_contact_invoice(
+    state: &AppState,
+    peer_id: &NodeId,
+    bolt11: &str,
+    fee_ceiling_msat: u64,
+) -> Result<PaymentDetails, LightningError> {
+    match binding_now(state, peer_id) {
+        Ok(Some(PeerLightningKey::Verified(key))) => {
+            state
+                .lightning
+                .pay_contact_invoice_with_fee_limit(bolt11, fee_ceiling_msat, &key)
+                .await
+        }
+        _ => state.lightning.pay_invoice_with_fee_limit(bolt11, fee_ceiling_msat).await,
     }
 }
 
@@ -1420,7 +1442,7 @@ async fn create_payment_proof_via_invoice(
         if let Err(reason) = invoice_payee_reason_now(state, peer_id, &invoice) {
             return Err(LightningError::PaymentNotDispatched(reason.to_owned()));
         }
-        state.lightning.pay_invoice_with_fee_limit(&response.bolt11, fee_limit).await
+        pay_contact_invoice(state, peer_id, &response.bolt11, fee_limit).await
     };
     let details = debit.dispatch_message(state, Some(invoice.payment_hash().to_string()), invoice_amount_msat, tip, dispatch)
         .await?

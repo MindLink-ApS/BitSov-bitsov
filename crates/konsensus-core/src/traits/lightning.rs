@@ -739,6 +739,21 @@ pub trait LightningProvider: Send + Sync {
         ))
     }
 
+    /// [`Self::pay_invoice_with_fee_limit`] for an invoice from the BitSov
+    /// contact being paid, whose verified Lightning key is `contact_ln_pubkey`.
+    /// Only when that key is the invoice's payee may a backend add route hops
+    /// the contact's proven peers shared, so a payee behind more than one
+    /// private channel is reachable. Payee, amount, hash and the fee ceiling
+    /// are unchanged. Backends without contact hops pay as the plain call.
+    async fn pay_contact_invoice_with_fee_limit(
+        &self,
+        bolt11: &str,
+        max_fee_msat: u64,
+        _contact_ln_pubkey: &str,
+    ) -> Result<PaymentDetails, LightningError> {
+        self.pay_invoice_with_fee_limit(bolt11, max_fee_msat).await
+    }
+
     /// Check the status of a payment by its payment hash.
     async fn get_payment_status(
         &self,
