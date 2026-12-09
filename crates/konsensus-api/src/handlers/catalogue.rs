@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use konsensus_core::catalogue_offer::{CatalogueOffer, CatalogueOfferError, CatalogueOfferFields};
 use konsensus_core::front_door::FrontDoorCard;
 use konsensus_core::payloads::content::PageStatus;
+use konsensus_core::traits::lightning::RoutingFeePolicy;
 
 use crate::auth::scoped::{Admin, ScopedAuth};
 use crate::error::ApiError;
@@ -142,9 +143,15 @@ async fn buy(
         .await
         .get(&req.offer.seller.to_ascii_lowercase())
         .cloned();
-    buy_offer(req, now_unix(), &network, held.as_ref(), |fetch| {
-        fetch_for(auth, state, fetch)
-    })
+    let routing_policy = state.lightning.routing_fee_policy();
+    buy_offer(
+        req,
+        now_unix(),
+        &network,
+        held.as_ref(),
+        routing_policy,
+        |fetch| fetch_for(auth, state, fetch),
+    )
     .await
     .map(Json)
 }
@@ -155,6 +162,7 @@ async fn buy_offer<F, Fut>(
     now: u64,
     network: &str,
     held: Option<&FrontDoorCard>,
+    routing_policy: RoutingFeePolicy,
     read: F,
 ) -> Result<BuyResponse, ApiError>
 where
@@ -173,12 +181,24 @@ where
     }
     let signed = req.offer.signed_canonical_bytes().map_err(invalid)?;
     let offer_id = req.offer.offer_id().map_err(invalid)?;
-    // The porch tariff and routing fee are quoted and capped by browse, exactly
-    // as for a direct fetch. The signed price is metadata, not a tariff override.
+    // Reuse browse/compose's routing policy for the signed principal when the
+    // caller supplies no fee ceiling. The live quote must fit this total before
+    // paying; browse/compose's price_cap_exceeded error and any reason pass through.
+    let routing_ceiling = req
+        .max_routing_fee_msat
+        .unwrap_or_else(|| routing_policy.ceiling(req.offer.price_msat, None));
+    let signed_cap = req
+        .offer
+        .price_msat
+        .checked_add(routing_ceiling)
+        .ok_or_else(|| invalid("offer price plus routing ceiling overflows"))?;
+    let total_cap = req
+        .max_total_msat
+        .map_or(signed_cap, |cap| cap.min(signed_cap));
     let Json(fetched) = read(FetchRequest {
         node_id: req.offer.seller.clone(),
         path: req.offer.path.clone(),
-        max_total_msat: req.max_total_msat,
+        max_total_msat: Some(total_cap),
         max_routing_fee_msat: req.max_routing_fee_msat,
     })
     .await?;
@@ -246,6 +266,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paid_read_cap_is_signed_price_plus_routing_ceiling_or_lower_caller_cap() {
+        let policy = RoutingFeePolicy {
+            minimum_msat: 7,
+            proportional_millionths: 20_000,
+            maximum_msat: 30,
+        };
+        for (total, routing, expected) in [
+            (None, Some(0), 1_000),
+            (None, Some(40), 1_040),
+            (Some(1_010), Some(40), 1_010),
+            (Some(2_000), Some(40), 1_040),
+            (None, None, 1_020),
+            (Some(1_010), None, 1_010),
+        ] {
+            let mut req = request();
+            req.max_total_msat = total;
+            req.max_routing_fee_msat = routing;
+            let reads = AtomicUsize::new(0);
+            let counter = &reads;
+            let result = buy_offer(req, NOW, "regtest", None, policy, |fetch| async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(fetch.max_total_msat, Some(expected));
+                assert_eq!(fetch.max_routing_fee_msat, routing);
+                Err(ApiError::PriceCapExceeded("quote above cap".into())
+                    .with_reason("quote_above_cap"))
+            })
+            .await;
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            assert!(matches!(
+                result,
+                Err(ApiError::Reasoned {
+                    reason: "quote_above_cap",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn caller_cap_below_signed_price_never_reaches_paid_read() {
+        let mut req = request();
+        req.max_total_msat = Some(req.offer.price_msat - 1);
+        let result = buy_offer(
+            req,
+            NOW,
+            "regtest",
+            None,
+            RoutingFeePolicy::default(),
+            |_| async { panic!("a cap below the signed price must refuse before the read") },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ApiError::Reasoned {
+                reason: "offer_invalid",
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn overflowing_signed_total_never_reaches_paid_read() {
+        let mut req = request();
+        req.max_total_msat = None;
+        req.max_routing_fee_msat = Some(u64::MAX);
+        let result = buy_offer(
+            req,
+            NOW,
+            "regtest",
+            None,
+            RoutingFeePolicy::default(),
+            |_| async { panic!("an overflowing total must refuse before the read") },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ApiError::Reasoned {
+                reason: "offer_invalid",
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
     async fn cached_card_mismatch_never_reaches_paid_read() {
         // The public card cache keys cards by their signed node_id, so it cannot
         // hold this inconsistency. Exercise the same buy flow with a wrong card.
@@ -277,10 +381,17 @@ mod tests {
         )
         .unwrap();
         let paid_reads = AtomicUsize::new(0);
-        let result = buy_offer(request(), NOW, "regtest", Some(&card), |_| async {
-            paid_reads.fetch_add(1, Ordering::SeqCst);
-            Err(ApiError::Internal("unexpected paid read".into()))
-        })
+        let result = buy_offer(
+            request(),
+            NOW,
+            "regtest",
+            Some(&card),
+            RoutingFeePolicy::default(),
+            |_| async {
+                paid_reads.fetch_add(1, Ordering::SeqCst);
+                Err(ApiError::Internal("unexpected paid read".into()))
+            },
+        )
         .await;
         assert!(matches!(
             result,
@@ -329,24 +440,31 @@ mod tests {
             let paid_reads = AtomicUsize::new(0);
             let counter = &paid_reads;
             let expected = &original;
-            let response = buy_offer(request(), NOW, "regtest", None, |fetch| async move {
-                counter.fetch_add(1, Ordering::SeqCst);
-                assert_eq!(fetch.node_id, expected.seller);
-                assert_eq!(fetch.path, expected.path);
-                assert_eq!(fetch.max_total_msat, Some(1_000));
-                assert_eq!(fetch.max_routing_fee_msat, Some(0));
-                Ok(Json(FetchResponse {
-                    node_id: fetch.node_id,
-                    path: fetch.path,
-                    status,
-                    content_type: "text/plain".into(),
-                    body,
-                    amount_msat: 1_000,
-                    readmission_msat: None,
-                    message_id: "ab".repeat(32),
-                    card: None,
-                }))
-            })
+            let response = buy_offer(
+                request(),
+                NOW,
+                "regtest",
+                None,
+                RoutingFeePolicy::default(),
+                |fetch| async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(fetch.node_id, expected.seller);
+                    assert_eq!(fetch.path, expected.path);
+                    assert_eq!(fetch.max_total_msat, Some(1_000));
+                    assert_eq!(fetch.max_routing_fee_msat, Some(0));
+                    Ok(Json(FetchResponse {
+                        node_id: fetch.node_id,
+                        path: fetch.path,
+                        status,
+                        content_type: "text/plain".into(),
+                        body,
+                        amount_msat: 1_000,
+                        readmission_msat: None,
+                        message_id: "ab".repeat(32),
+                        card: None,
+                    }))
+                },
+            )
             .await
             .unwrap();
             assert_eq!(paid_reads.load(Ordering::SeqCst), 1);

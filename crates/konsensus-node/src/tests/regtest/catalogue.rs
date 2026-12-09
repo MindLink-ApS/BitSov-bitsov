@@ -130,6 +130,16 @@ async fn paid_read_receipts(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires regtest fixtures; scripts/regress/two_node_catalogue_e2e.sh"]
 async fn offer_paid_once() {
+    catalogue_scenario(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires regtest fixtures; scripts/regress/two_node_catalogue_e2e.sh"]
+async fn tariff_above_signed_price_refused() {
+    catalogue_scenario(Some(PRICE + 1_000)).await;
+}
+
+async fn catalogue_scenario(web_content_msat: Option<u64>) {
     let chain = infra::Chain::start().await;
     let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
     let configs = dirs
@@ -186,6 +196,7 @@ async fn offer_paid_once() {
         &chain,
         b.clone(),
         dirs[1].path().join("pages"),
+        web_content_msat,
     )
     .await;
     assert!(buyer.state.content_dir.is_none());
@@ -292,6 +303,64 @@ async fn offer_paid_once() {
     })
     .await;
     println!("CATALOGUE PASS paid_first_contact admission_msat=2001 message_msat=2001");
+
+    if let Some(tariff) = web_content_msat {
+        let (status, published) = seller
+            .post(
+                "/api/v1/catalogue/offers",
+                json!({
+                    "name": "demo", "version": "1.0.0", "source": "https://example.org/demo",
+                    "licence": "MIT", "artifact_sha256": artifact_hash,
+                    "path": "/offer-tariff.txt", "price_msat": PRICE
+                }),
+                true,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{published}");
+        let signed: CatalogueOffer = serde_json::from_value(published["offer"].clone()).unwrap();
+        signed.verify_signature().unwrap();
+        assert_eq!(signed.price_msat, PRICE);
+
+        let before = Books::snapshot([&a, &b], [&buyer, &seller]).await;
+        let grants = [&buyer, &seller].map(|app| app.service.grant_view_for(&app.client).unwrap());
+        let (status, quote) = buyer
+            .post(
+                "/api/v1/browse/quote",
+                json!({
+                    "node_id": peer, "path": signed.path, "max_routing_fee_msat": 0
+                }),
+                false,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{quote}");
+        assert_eq!(quote["status"], "Ok", "{quote}");
+        assert_eq!(quote["amount_msat"], tariff);
+        assert_eq!(quote["max_total_msat"], tariff);
+        assert!(tariff > signed.price_msat);
+
+        // Omit the caller's total cap: the signed offer must still bound the read.
+        let (status, refused) = buyer
+            .post(
+                "/api/v1/catalogue/buy",
+                json!({"offer": signed, "max_routing_fee_msat": 0}),
+                false,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "price_cap_exceeded", "{refused}");
+        before.reconcile([&a, &b], [&buyer, &seller], 0).await;
+        assert_eq!(
+            [&buyer, &seller].map(|app| app.service.grant_view_for(&app.client).unwrap()),
+            grants
+        );
+        println!("CATALOGUE PASS tariff_above_signed_price_refused signed_price_msat={PRICE} tariff_msat={tariff} buyer_payments=0 seller_payments=0 grant_used_msat=0 channel_delta_msat=0");
+
+        buyer.stop().await;
+        seller.stop().await;
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+        return;
+    }
 
     let before = Books::snapshot([&a, &b], [&buyer, &seller]).await;
     let (status, quote) = buyer
