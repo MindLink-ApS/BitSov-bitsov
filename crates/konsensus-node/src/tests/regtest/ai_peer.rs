@@ -1895,6 +1895,15 @@ async fn owner_local_pairing_helper_exports_read_receive_credentials() {
     let chain = infra::Chain::start().await;
     let node_dir = tempfile::tempdir().unwrap();
     let output_dir = tempfile::tempdir().unwrap();
+    crate::config::NodeConfig::default_for_tier_on_network(
+        crate::config::NodeTier::Full,
+        "regtest",
+        PathBuf::from("/dev/null"),
+        node_dir.path(),
+    )
+    .unwrap()
+    .save(&node_dir.path().join("konsensus.toml"))
+    .unwrap();
     let config = infra::lightning_config(node_dir.path(), &chain.url);
     let wallet = Arc::new(LdkProvider::new(config).await.unwrap());
     let node = app::App::start(node_dir.path(), &chain, wallet.clone()).await;
