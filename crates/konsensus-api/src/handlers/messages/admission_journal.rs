@@ -16,9 +16,9 @@ pub(super) struct ReadmissionSettlement {
 }
 
 /// The message price the target signed with this admission's invoice
-/// (`konsensus:{request_id}:message=<n>`), bound to the send it was asked for.
-/// It prices only the resumed send of that same operation, for that kind,
-/// before it expires (see `compose::signed_message_price`).
+/// (`konsensus:{request_id}:message=<n>`). It prices chat on the connection
+/// the admission paid, before it expires (see `compose::signed_message_price`).
+/// `operation_id` records the send it was asked for; it gates nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct MessageQuote {
     pub request_id: String,

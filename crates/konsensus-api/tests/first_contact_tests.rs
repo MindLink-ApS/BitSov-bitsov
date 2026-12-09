@@ -570,6 +570,7 @@ async fn legacy_recipient_without_refusal_still_times_out_without_payment() {
 /// its invoice, valid `expiry_secs`.
 struct Stale {
     state: Arc<konsensus_api::state::AppState>,
+    transport: Arc<common::ConnectedStubTransport>,
     a: Arc<SharedMockProvider>,
     peer: NodeId,
     token: String,
@@ -580,6 +581,17 @@ struct Stale {
 
 impl Stale {
     async fn new(admission_msat: u64, message_msat: u64, expiry_secs: u64) -> (Self, StatusCode, serde_json::Value) {
+        Self::announced_first(admission_msat, message_msat, expiry_secs, None).await
+    }
+
+    /// [`Self::new`], with the peer announcing `announced` for chat before the
+    /// admission quote.
+    async fn announced_first(
+        admission_msat: u64,
+        message_msat: u64,
+        expiry_secs: u64,
+        announced: Option<u64>,
+    ) -> (Self, StatusCode, serde_json::Value) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ledger.db");
         let a = Arc::new(SharedMockProvider::new(&path, "a", 100_000).unwrap());
@@ -591,7 +603,7 @@ impl Stale {
         let admitted = std::sync::atomic::AtomicBool::new(false);
         let inner = Arc::get_mut(&mut state).unwrap();
         inner.data_dir = Some(dir.path().join("node"));
-        inner.transport = Arc::new(
+        let transport = Arc::new(
             common::ConnectedStubTransport::new(vec![peer], requests).with_paid_connections().with_invoice_responder(move |request_id, amount| {
                 // The first request is the admission; later ones are message
                 // invoices for the amount asked (a real payee's behaviour).
@@ -605,8 +617,12 @@ impl Stale {
                 Some(InvoiceResponseData { recipient: peer, bolt11: inv.bolt11, payment_hash: inv.payment_hash })
             }),
         );
+        inner.transport = transport.clone();
         let token = auth::create_token(&state.identity.node_id().to_hex(), &state.jwt_secret, auth::Scope::all()).unwrap();
-        let stale = Self { state, a, peer, token, op: uuid::Uuid::new_v4().to_string(), admission_msat, _dir: dir };
+        let stale = Self { state, transport, a, peer, token, op: uuid::Uuid::new_v4().to_string(), admission_msat, _dir: dir };
+        if let Some(price) = announced {
+            stale.announce(price).await;
+        }
         let (status, body) = stale.send(&stale.op, 20_000).await;
         // The payee's session arrives late (its offer reached us after the window).
         let target = konsensus_crypto::SessionManager::new(Arc::new(identity));
@@ -615,13 +631,22 @@ impl Stale {
     }
 
     async fn send(&self, op: &str, cap: u64) -> (StatusCode, serde_json::Value) {
+        self.send_kind(op, 0, cap).await
+    }
+
+    async fn send_kind(&self, op: &str, kind: u16, cap: u64) -> (StatusCode, serde_json::Value) {
         let response = common::test_router(self.state.clone()).oneshot(Request::builder().method("POST").uri("/api/v1/messages/compose")
             .header("authorization", format!("Bearer {}", self.token)).header("content-type", "application/json")
-            .body(Body::from(serde_json::json!({"operation_id": op, "recipient": self.peer.to_hex(), "kind": 0,
+            .body(Body::from(serde_json::json!({"operation_id": op, "recipient": self.peer.to_hex(), "kind": kind,
                 "plaintext": "hello stranger", "max_total_msat": cap}).to_string())).unwrap()).await.unwrap();
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 16_384).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn announce(&self, price: u64) {
+        let height = self.state.chain.get_block_height().await.unwrap_or(850_000);
+        self.state.peer_prices.update_kind_price(self.peer, 0, price, height).await;
     }
 
     async fn spent(&self) -> u64 {
@@ -638,8 +663,8 @@ impl Stale {
         body["required_msat"].as_u64().expect("required_msat") - body["max_routing_fee_msat"].as_u64().expect("fee ceiling")
     }
 
-    async fn refused_unpaid(&self, op: &str) {
-        let (status, body) = self.send(op, 20_000).await;
+    async fn refused_unpaid(&self, op: &str, kind: u16) {
+        let (status, body) = self.send_kind(op, kind, 20_000).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["reason"], "peer_price_unknown", "{body}");
         assert_eq!(self.spent().await, self.admission_msat, "nothing more paid");
@@ -667,32 +692,101 @@ async fn stale_admission_502_then_exact_signed_message_price_then_one_payment() 
     assert_eq!(stale.spent().await, 5_001, "admission once plus the signed message price");
 }
 
-/// A new message is not the send the quote was signed for: the peer is asked,
-/// and with no answer nothing more is paid.
-#[tokio::test(start_paused = true)]
-async fn the_signed_message_price_never_prices_another_message() {
-    let (stale, status, _) = Stale::new(3_000, 2_001, 55).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    stale.refused_unpaid(&uuid::Uuid::new_v4().to_string()).await;
+fn new_op() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
-/// Past the signed expiry the quote prices nothing.
+/// While the quote lives, a new chat on the connection the admission paid is
+/// priced at it too (D7): under a cap that covers it, it pays exactly it.
+#[tokio::test(start_paused = true)]
+async fn a_new_chat_in_the_window_pays_the_signed_price() {
+    let (stale, status, _) = Stale::new(3_000, 2_001, 55).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let (status, body) = stale.send(&new_op(), 20_000).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(stale.spent().await, 5_001, "admission once plus the signed message price");
+}
+
+/// Past the signed expiry the quote prices nothing: the peer is asked, and
+/// with no answer nothing more is paid.
 #[tokio::test(start_paused = true)]
 async fn an_expired_signed_message_price_prices_nothing() {
     let (stale, status, _) = Stale::new(3_000, 2_001, 3).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     std::thread::sleep(std::time::Duration::from_secs(4));
-    stale.refused_unpaid(&stale.op.clone()).await;
+    stale.refused_unpaid(&new_op(), 0).await;
 }
 
-/// A fresh announced price wins over the signed one.
+/// A new connection is not the one the admission paid: the quote prices nothing.
 #[tokio::test(start_paused = true)]
-async fn a_fresh_announced_price_wins_over_the_signed_message_price() {
+async fn a_new_connection_drops_the_signed_message_price() {
     let (stale, status, _) = Stale::new(3_000, 2_001, 55).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
-    let height = stale.state.chain.get_block_height().await.unwrap_or(850_000);
-    stale.state.peer_prices.update_kind_price(stale.peer, 0, 3_000, height).await;
+    stale.transport.new_connection();
+    stale.refused_unpaid(&new_op(), 0).await;
+}
+
+/// The quote signs a chat price: long-form in the window never uses it.
+#[tokio::test(start_paused = true)]
+async fn long_form_in_the_window_never_uses_the_chat_quote() {
+    let (stale, status, _) = Stale::new(3_000, 2_001, 55).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    stale.refused_unpaid(&new_op(), konsensus_core::kind::KIND_LONGFORM).await;
+}
+
+/// Nor does a file in the window.
+#[tokio::test(start_paused = true)]
+async fn a_file_in_the_window_never_uses_the_chat_quote() {
+    let (stale, status, _) = Stale::new(3_000, 2_001, 55).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let call = |method: &'static str, uri: String, body: serde_json::Value| {
+        let state = stale.state.clone();
+        let token = stale.token.clone();
+        async move {
+            let response = common::test_router(state).oneshot(Request::builder().method(method).uri(uri)
+                .header("authorization", format!("Bearer {token}")).header("content-type", "application/json")
+                .body(Body::from(body.to_string())).unwrap()).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 16_384).await.unwrap();
+            (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or(serde_json::json!({})))
+        }
+    };
+    let (_, file) = call("POST", "/api/v1/files".into(), serde_json::json!({"filename": "hi.txt", "mime_type": "text/plain", "data_b64": "aGk="})).await;
+    let (status, body) = call("POST", format!("/api/v1/files/{}/send", file["file_id"].as_str().unwrap()),
+        serde_json::json!({"recipient": stale.peer.to_hex(), "max_total_msat": 20_000})).await;
+    let paid = if status.is_success() { body["amount_msat"].as_u64().unwrap() } else { 0 };
+    assert_ne!(paid, 2_001, "a file is never priced at the chat quote: {status} {body}");
+    assert_eq!(stale.spent().await, 3_000 + paid, "{status} {body}");
+}
+
+/// The message is priced at the higher of the signed quote and a fresh
+/// announced price (D7): the two have no common clock.
+async fn priced_after_502(announced_first: Option<u64>, quoted: u64, announced_after: Option<u64>) -> u64 {
+    let (stale, status, body) = Stale::announced_first(3_000, quoted, 55, announced_first).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    if let Some(price) = announced_after {
+        stale.announce(price).await;
+    }
+    let due = stale.due().await;
     let (status, body) = stale.send(&stale.op, 20_000).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(stale.spent().await, 6_000, "admission once plus the announced 3,000");
+    assert_eq!(stale.spent().await, 3_000 + due, "admission once plus the shown amount");
+    due
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_higher_quote_after_an_announcement_prices_the_message() {
+    assert_eq!(priced_after_502(Some(1_000), 2_000, None).await, 2_000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_higher_announcement_after_the_quote_prices_the_message() {
+    assert_eq!(priced_after_502(None, 2_001, Some(3_000)).await, 3_000);
+}
+
+/// The documented overpay: a price the recipient lowered within the quote's
+/// life is still charged at the higher price it quoted.
+#[tokio::test(start_paused = true)]
+async fn a_lower_announcement_after_the_quote_still_pays_the_quote() {
+    assert_eq!(priced_after_502(None, 2_000, Some(1_000)).await, 2_000);
 }

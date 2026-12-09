@@ -254,9 +254,11 @@ async fn recovered_admission_never_pays_the_quoted_message_above_the_owner_cap()
     assert_eq!(p.spent().await, 2_000, "nothing more paid under a 1500 cap");
     // The refused call still re-delivered the paid proof: the connection is
     // admitted, and the next message pays its price only, never admission again.
+    // Within the quote's life that price is the higher of the announced (1000)
+    // and the signed quote (2000), D7.
     let (status, body) = p.compose("after the recovered admission", 2_000).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(p.spent().await, 3_000, "the message once, no second admission");
+    assert_eq!(p.spent().await, 4_000, "the quoted message once, no second admission");
 }
 
 #[tokio::test]

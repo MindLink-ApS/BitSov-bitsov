@@ -870,7 +870,7 @@ async fn readmit_then_pay(
         if coverage == SettledCoverage::Consumed {
             reconcile_admission_budget(state, peer_id, debit.reservation().as_ref()).await?;
             super::admission_journal::clear(state, peer_id)?;
-            lock_admission_ledger().quotes.remove(peer_id);
+            { let mut ledger = lock_admission_ledger(); ledger.quotes.remove(peer_id); ledger.message_quotes.remove(peer_id); }
         }
         let mut attempt = FirstContactCharge { operation: charge.operation.clone(), ..Default::default() };
         let mut readmit = Readmit {
@@ -910,10 +910,8 @@ async fn readmit_then_pay(
     }
     if covered {
         if let Some(kind) = kind {
-            let operation_id = charge.operation.as_ref().map(|op| op.reservation_link(false).operation_id);
-            let height = tip.height();
-            if let Some(price) = signed_message_price(state, peer_id, kind, operation_id.as_deref(), height).await? {
-                charge.message_price = Some(price);
+            if let Some(price) = signed_message_price(state, peer_id, kind, QuoteGeneration::Delivering).await? {
+                charge.message_price = Some(signed_or_announced(state, peer_id, kind, tip, price).await);
             }
         }
     }
@@ -1730,6 +1728,9 @@ enum SettledCoverage {
 struct AdmissionLedger {
     readmissions: std::collections::HashMap<NodeId, super::admission_journal::ReadmissionSettlement>,
     quotes: std::collections::HashMap<NodeId, (u16, u64)>,
+    /// The bound signed message price of each journaled attempt, mirrored for
+    /// states without a data directory (tests); the journal is read first.
+    message_quotes: std::collections::HashMap<NodeId, super::admission_journal::MessageQuote>,
     entries: std::collections::HashMap<NodeId, AdmissionRecord>,
 }
 
@@ -1885,6 +1886,21 @@ impl AdmissionLedger {
         SettledCoverage::Covered
     }
 
+    /// Whether a settled admission to `peer` belongs to the live connection
+    /// generation ([`SettledCoverage::Covered`] or [`SettledCoverage::Unsent`]),
+    /// without forgetting a consumed one: that is the compose path's to do.
+    fn settled_on_live_generation(&self, peer: &NodeId, connected_since: Option<Instant>, paid_on_live: bool) -> bool {
+        if paid_on_live {
+            return true;
+        }
+        match self.entries.get(peer) {
+            Some(AdmissionRecord::Settled { settled_at, recovered, delivered, .. }) => {
+                !*delivered || !connected_since.is_some_and(|since| *recovered || *settled_at < since)
+            }
+            _ => false,
+        }
+    }
+
     /// What we know about a prior admission to `peer` as of `now`.
     fn prior_admission(&self, peer: &NodeId, now: Instant) -> PriorAdmission {
         match self.entries.get(peer) {
@@ -1938,6 +1954,7 @@ impl AdmissionLedger {
             }
         });
         self.quotes.retain(|peer, _| self.entries.contains_key(peer));
+        self.message_quotes.retain(|peer, _| self.entries.contains_key(peer));
         self.readmissions.retain(|peer, _| self.entries.contains_key(peer));
     }
 }
@@ -2480,44 +2497,86 @@ async fn admitted_on_live_connection(state: &AppState, peer: &NodeId) -> bool {
 
 
 /// The message price `peer` signed with a settled admission's invoice, usable
-/// for this send only when all of these hold (D7):
+/// for a send only when all of these hold (D7):
 /// - the send is chat, the kind the quote priced;
-/// - it is the resumed send of the operation the quote was asked for;
-/// - the signed expiry has not passed, and the live connection is the one the
-///   admission's proof went out on (marked paid; a replacement never is);
-/// - the peer has announced no fresh price for the kind (an announcement wins).
+/// - the same connection generation: the settled admission covers the live
+///   connection, or its proof has not gone out and goes out on it now (a
+///   proof consumed on an earlier connection drops the quote);
+/// - the signed expiry has not passed, nor the settled admission's life in the
+///   ledger (15 minutes), whichever ends first.
+///
+/// It prices any chat send in that window, not only the resumed one: while it
+/// lives, a lower price could be refused by the peer's gate after a keysend
+/// settles. Where it is used, the message is priced at the higher of it and
+/// the peer's fresh announced price ([`signed_or_announced`]): the two have no
+/// common clock, so neither is known to be newer. A price the recipient
+/// lowered within the quote's life may therefore still be charged at the
+/// higher one.
 ///
 /// Otherwise `None`: the caller asks the peer (`PriceQuery`), else refuses
-/// with nothing paid. The quote is read from the admission's journal entry,
-/// never from a cache shared across sends.
+/// with nothing paid. The quote is read from the admission's journal entry
+/// (or, in a state with no data directory, the same record on the ledger
+/// entry), never from a cache shared across admissions.
 async fn signed_message_price(
     state: &AppState,
     peer: &NodeId,
     kind: u16,
-    operation_id: Option<&str>,
-    height: u64,
+    generation: QuoteGeneration,
 ) -> Result<Option<u64>, ApiError> {
-    let Some(operation_id) = operation_id else { return Ok(None) };
     if kind != konsensus_core::kind::KIND_CHAT {
         return Ok(None);
     }
-    if state.peer_prices.get_fresh_discounted_peer_price(peer, kind, height, MAX_PRICE_AGE).await.is_some() {
+    let quote = match super::admission_journal::load(state, peer)? {
+        // An entry journaled before the signed expiry was recorded carries only
+        // its (kind, price): the ledger's life (checked below) bounds it alone.
+        Some(attempt) => attempt.message_quote.map(|q| (q.kind, q.message_msat, q.expires_at_unix))
+            .or(attempt.quote.map(|(kind, price)| (kind, price, u64::MAX))),
+        None if state.data_dir.is_none() => {
+            lock_admission_ledger().message_quotes.get(peer).map(|q| (q.kind, q.message_msat, q.expires_at_unix))
+        }
+        None => None,
+    };
+    let Some((_, price, _)) = quote.filter(|&(quoted, _, expires)| quoted == kind && now_unix() < expires) else {
+        return Ok(None);
+    };
+    let paid_on_live = state.transport.admission_paid_on_connection(peer).await;
+    let prior = lock_admission_ledger().prior_admission(peer, Instant::now());
+    let settled = matches!(prior, PriorAdmission::SettledWithProof(_) | PriorAdmission::SettledNoProof);
+    let live = match generation {
+        QuoteGeneration::Admitted => settled && paid_on_live,
+        // An admission still in flight has sent no proof yet; a settled one
+        // covers the live connection or sends its unsent proof on it now. A
+        // proof consumed on an earlier connection drops the quote with it.
+        QuoteGeneration::Delivering if !settled => {
+            matches!(prior, PriorAdmission::InFlight { .. } | PriorAdmission::DispatchUnknown { .. })
+        }
+        QuoteGeneration::Delivering if paid_on_live => true,
+        QuoteGeneration::Delivering => {
+            let connected_since = state.transport.connected_since(peer).await;
+            lock_admission_ledger().settled_on_live_generation(peer, connected_since, false)
+        }
+    };
+    if !live {
         return Ok(None);
     }
-    if !state.transport.admission_paid_on_connection(peer).await {
-        return Ok(None);
-    }
-    let quote = super::admission_journal::load(state, peer)?.and_then(|attempt| attempt.message_quote);
-    Ok(quote
-        .filter(|q| q.kind == kind && q.operation_id.as_deref() == Some(operation_id) && now_unix() < q.expires_at_unix)
-        .map(|q| q.message_msat))
+    Ok(Some(price))
 }
 
-/// The peer's fresh announced price for `kind`, else `signed`.
-async fn announced_or(state: &AppState, peer: &NodeId, kind: u16, tip: &ObservedTip, signed: u64) -> u64 {
-    super::caps::payable(
-        state.peer_prices.get_fresh_discounted_peer_price(peer, kind, tip.height(), MAX_PRICE_AGE).await.unwrap_or(signed),
-    )
+/// Which connection generation a signed message price is checked against.
+#[derive(Clone, Copy, Debug)]
+enum QuoteGeneration {
+    /// A send on a session: the live connection must be the one the
+    /// admission's proof admitted (marked paid).
+    Admitted,
+    /// Completing the admission itself: still in flight, or settled and
+    /// covering the live connection or sending its unsent proof on it now.
+    Delivering,
+}
+
+/// The higher of `signed` and the peer's fresh announced price for `kind`.
+async fn signed_or_announced(state: &AppState, peer: &NodeId, kind: u16, tip: &ObservedTip, signed: u64) -> u64 {
+    let announced = state.peer_prices.get_fresh_discounted_peer_price(peer, kind, tip.height(), MAX_PRICE_AGE).await;
+    super::caps::payable(announced.map_or(signed, |announced| announced.max(signed)))
 }
 
 /// Stable `reason` for [`message_price_due`].
@@ -3136,12 +3195,11 @@ async fn first_contact_admission_at(
     if coverage == SettledCoverage::Consumed {
         reconcile_admission_budget(state, peer_id, debit.reservation().as_ref()).await?;
         super::admission_journal::clear(state, peer_id)?;
-        lock_admission_ledger().quotes.remove(peer_id);
+        { let mut ledger = lock_admission_ledger(); ledger.quotes.remove(peer_id); ledger.message_quotes.remove(peer_id); }
     }
     // Before this call re-sends anything: the live connection is the one the
     // settled admission's proof already went out on.
-    let operation_id = charge.operation.as_ref().map(|op| op.reservation_link(false).operation_id);
-    if let Some(price) = signed_message_price(state, peer_id, kind, operation_id.as_deref(), 0).await? {
+    if let Some(price) = signed_message_price(state, peer_id, kind, QuoteGeneration::Delivering).await? {
         charge.message_price = Some(price);
     }
     let prior = lock_admission_ledger().prior_admission(peer_id, Instant::now());
@@ -3535,6 +3593,9 @@ async fn first_contact_admission_at(
     lock_admission_ledger()
         .quotes
         .insert(*peer_id, (kind, message_price));
+    if let Some(quote) = attempt.message_quote.clone() {
+        lock_admission_ledger().message_quotes.insert(*peer_id, quote);
+    }
     lock_admission_ledger().record_dispatch_unknown(
         *peer_id,
         bolt11_payment_hash.clone(),
@@ -4268,14 +4329,13 @@ pub(super) async fn compose_peer(
         } else if req.kind == konsensus_core::kind::KIND_PAGE_REQUEST {
             crate::handlers::browse::page_price(&state, peer_id, &req.plaintext, req.max_routing_fee_msat, &mut tip).await?
         } else if !first_contact {
-            let operation_id = operation.reservation_link(false).operation_id;
-            match signed_message_price(&state, &peer_id, req.kind, Some(&operation_id), 0).await? {
-                // The resumed send of a message whose admission settled on this
-                // connection: its signed price, unless the peer announced one.
+            match signed_message_price(&state, &peer_id, req.kind, QuoteGeneration::Admitted).await? {
+                // A chat on the connection a settled admission paid, while its
+                // quote lives: the signed price, or the announced one if higher.
                 Some(signed) => {
                     crate::error::require_money_ready(&state).await?;
                     if tip.is_none() { tip = Some(crate::error::observe_tip(&state).await?); }
-                    announced_or(&state, &peer_id, req.kind, tip.as_ref().expect("observed tip"), signed).await
+                    signed_or_announced(&state, &peer_id, req.kind, tip.as_ref().expect("observed tip"), signed).await
                 }
                 None => quoted_price(&state, &peer_id, req.kind, &mut tip, first_contact).await?,
             }
@@ -4596,8 +4656,8 @@ pub(super) async fn compose_peer(
                         tip = Some(crate::error::observe_tip(&state).await?);
                     }
                     price_msat = match (&tip, admission.prior_settled_msat > 0) {
-                        // A resumed admission's signed price yields to a fresh announcement.
-                        (Some(tip), true) => announced_or(&state, &peer_id, req.kind, tip, target_price).await,
+                        // A resumed admission's signed price, or a higher fresh announcement.
+                        (Some(tip), true) => signed_or_announced(&state, &peer_id, req.kind, tip, target_price).await,
                         _ => target_price,
                     };
                 } else {

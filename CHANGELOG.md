@@ -5,6 +5,16 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- A first contact whose admission settled but whose message did not arrive
+  (HTTP 502 `payment_settled_send_incomplete`) now says what is still due, in
+  fields a client need not parse from the text: `admission_paid`,
+  `admission_msat`, `message_paid`, `message_due_msat` and
+  `retry_pays_admission_on_this_connection`. A retry under a cap that does not
+  cover the message is refused with HTTP 409, `reason: message_price_due` and
+  `required_msat`, and pays nothing. The message is priced at the higher of
+  the price the recipient signed in its admission quote and its fresh
+  announced price: a price the recipient lowered within the last 15 minutes
+  may still be charged at the higher price it quoted.
 - A node now answers a `PriceQuery`, and accepts the price answer, from a
   peer it already holds an E2EE session with, even on a fresh unpaid
   connection. After a reconnect, paid chat to such a contact is priced again

@@ -64,6 +64,10 @@ async fn fixture() -> Fx {
     }));
     for (node, key) in [(peer, "02aaaa"), (other, "02bbbb")] {
         state.peer_ln_pubkeys.lock().await.insert(node, konsensus_api::state::PeerLightningKey::Verified(key.repeat(5)));
+        // Both announced their prices: only the handover may stop a payment.
+        for kind in [0, 100] {
+            state.peer_prices.update_kind_price(node, kind, 1000, 850_000).await;
+        }
     }
     Fx { state, peer, other, lightning, transport, _dir: dir }
 }
