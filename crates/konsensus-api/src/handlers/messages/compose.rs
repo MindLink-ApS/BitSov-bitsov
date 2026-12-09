@@ -2425,7 +2425,7 @@ impl FirstContactCharge {
         // or grant refusal before this call paid must retain its API/N2 code.
         if self.settled_msat == 0 && self.message_settled == 0
             && (matches!(error.without_reason(), ApiError::PriceCapExceeded(_) | ApiError::BudgetExceeded(_))
-                || matches!(&error, ApiError::Reasoned { reason, .. } if *reason == PEER_PRICE_UNKNOWN))
+                || matches!(&error, ApiError::Reasoned { reason, .. } if *reason == REASON_PEER_PRICE_UNKNOWN))
         {
             return error;
         }
@@ -2473,10 +2473,6 @@ async fn admitted_on_live_connection(state: &AppState, peer: &NodeId) -> bool {
         )
 }
 
-
-/// Stable `reason`: a prior admission is paid but the target's price for this
-/// kind is unknown, so nothing more was paid.
-pub(crate) const PEER_PRICE_UNKNOWN: &str = "peer_price_unknown";
 
 /// Stable `reason` for [`message_price_due`].
 pub(crate) const MESSAGE_PRICE_DUE: &str = "message_price_due";
@@ -4541,12 +4537,11 @@ pub(super) async fn compose_peer(
                     if tip.is_none() {
                         tip = Some(crate::error::observe_tip(&state).await?);
                     }
-                    price_msat = state.peer_prices.get_fresh_discounted_peer_price(
-                        &peer_id, req.kind, tip.as_ref().expect("observed tip").height(), MAX_PRICE_AGE,
-                    ).await.map(super::caps::payable).ok_or_else(|| ApiError::NotDispatched(
-                        "prior admission is paid, but the target quote for this kind is unknown; \
-                         nothing more was paid".into()
-                    ).with_reason(PEER_PRICE_UNKNOWN))?;
+                    // The peer's fresh price, else its answer to a PriceQuery,
+                    // else 409 peer_price_unknown with nothing more paid.
+                    price_msat = super::caps::payable(peer_price(
+                        &state, &peer_id, req.kind, tip.as_ref().expect("observed tip").height(), false,
+                    ).await?);
                 }
 
                 // Poll for the session the target establishes after promotion via
@@ -5307,8 +5302,8 @@ mod admission_tests {
         assert_eq!(admission, crate::error::SettledAdmission { admission_msat: 2001, message_paid: false, message_due_msat: Some(2000) });
 
         let resumed = FirstContactCharge { prior_settled_msat: 2001, ..Default::default() };
-        let refusal = ApiError::NotDispatched("unknown".into()).with_reason(PEER_PRICE_UNKNOWN);
-        assert!(matches!(resumed.error(refusal), ApiError::Reasoned { reason, .. } if reason == PEER_PRICE_UNKNOWN),
+        let refusal = ApiError::Conflict("unknown".into()).with_reason(REASON_PEER_PRICE_UNKNOWN);
+        assert!(matches!(resumed.error(refusal), ApiError::Reasoned { reason, .. } if reason == REASON_PEER_PRICE_UNKNOWN),
             "an unknown price after a resumed admission pays nothing and says so");
     }
 
