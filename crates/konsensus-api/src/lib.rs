@@ -338,6 +338,36 @@ fn parse_cors_allowed_origins(raw: &str) -> Vec<HeaderValue> {
 /// Start the API server.
 ///
 /// Listens on the given address and serves until the shutdown signal fires.
+/// How often outbox recovery runs.
+pub const OPERATION_RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Outbox recovery, every [`OPERATION_RECOVERY_INTERVAL`] until `shutdown`
+/// changes. It polls recorded payments and queues their encrypted envelopes,
+/// and delivers held messages whose recipient is reachable again: the only
+/// recovery path that pays, once, within the sender's caps. The returned
+/// receiver counts completed sweeps.
+pub fn spawn_operation_recovery(
+    state: Arc<AppState>,
+    mut shutdown: watch::Receiver<bool>,
+) -> watch::Receiver<u64> {
+    let (swept, sweeps) = watch::channel(0u64);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(OPERATION_RECOVERY_INTERVAL);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if let Err(error) = handlers::messages::reconcile_operations(&state).await {
+                        tracing::warn!(%error, "outbox operation reconciliation failed");
+                    }
+                    swept.send_modify(|count| *count += 1);
+                }
+                _ = shutdown.changed() => break,
+            }
+        }
+    });
+    sweeps
+}
+
 pub async fn serve(
     addr: SocketAddr,
     state: Arc<AppState>,
@@ -397,22 +427,7 @@ pub async fn serve(
             }
         }
     });
-    // Recovery polls recorded payments and queues their encrypted envelopes. It
-    // also delivers held messages whose recipient is reachable again; that is the
-    // only recovery path that pays, once, within the sender's caps.
-    let operation_state = state.clone();
-    let mut operation_shutdown = shutdown_rx.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
-        loop {
-            tokio::select! {
-                _ = tick.tick() => if let Err(error) = handlers::messages::reconcile_operations(&operation_state).await {
-                    tracing::warn!(%error, "outbox operation reconciliation failed");
-                },
-                _ = operation_shutdown.changed() => break,
-            }
-        }
-    });
+    spawn_operation_recovery(state.clone(), shutdown_rx.clone());
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let app = build_router_for_addr(state, listener.local_addr()?)
         .into_make_service_with_connect_info::<SocketAddr>();
