@@ -477,10 +477,16 @@ async fn await_settlement(
 
 /// Keep operation checkpoints while using the subscription taken before dispatch.
 async fn await_message_settlement(state: &AppState, debit: &Debit, updates: SettlementUpdates, mut details: PaymentDetails, method: &str) -> Result<PaymentDetails, ApiError> {
-    let Some(operation) = debit.operation() else { return await_settlement(&state.lightning, updates, details, method).await; };
+    let operation = debit.operation();
+    if operation.is_none() && debit.calendar_delivery().await.is_none() {
+        return await_settlement(&state.lightning, updates, details, method).await;
+    }
     let mut poll = SettlementPoll::new(updates, &details.payment_hash);
     loop {
-        operation.record(&details).await.map_err(|e| ApiError::PaymentUnresolved(format!("payment polled but journal failed: {e}")))?;
+        debit.record_calendar_message(state, &details).await?;
+        if let Some(operation) = operation {
+            operation.record(&details).await.map_err(|e| ApiError::PaymentUnresolved(format!("payment polled but journal failed: {e}")))?;
+        }
         match details.status {
             PaymentStatus::Settled => return Ok(details),
             PaymentStatus::Failed | PaymentStatus::Expired => return Err(ApiError::Lightning(format!("{method} payment failed"))),
@@ -2046,6 +2052,15 @@ impl Drop for ReservationGuard<'_> {
     }
 }
 
+async fn record_calendar_admission_details(state: &AppState, debit: &Debit, details: &PaymentDetails) -> Result<(), ApiError> {
+    let outcome = match details.status {
+        PaymentStatus::Settled => "settled",
+        PaymentStatus::Failed | PaymentStatus::Expired => "refused",
+        _ => return Ok(()), // The hash and unknown intent were saved before dispatch.
+    };
+    debit.record_calendar_admission(state, &details.payment_hash, outcome, details.amount_msat).await
+}
+
 /// Poll a trackable admission payment to terminal settlement.
 ///
 /// Unlike the generic [`await_settlement`], this helper knows about the
@@ -2061,6 +2076,7 @@ async fn await_admission_settlement(
     peer_id: &NodeId,
     updates: SettlementUpdates,
     initial: PaymentDetails,
+    debit: &Debit,
 ) -> Result<PaymentDetails, ApiError> {
     let validate = |details: &PaymentDetails| -> Result<(), ApiError> {
         match lock_admission_ledger().prior_admission(peer_id, Instant::now()) {
@@ -2070,6 +2086,7 @@ async fn await_admission_settlement(
         }
     };
     validate(&initial)?;
+    record_calendar_admission_details(state, debit, &initial).await?;
     match initial.status {
         PaymentStatus::Settled => return Ok(initial),
         PaymentStatus::Failed | PaymentStatus::Expired => {
@@ -2106,6 +2123,7 @@ async fn await_admission_settlement(
             })?;
 
         validate(&details)?;
+        record_calendar_admission_details(state, debit, &details).await?;
         match details.status {
             PaymentStatus::Settled => return Ok(details),
             PaymentStatus::Failed | PaymentStatus::Expired => {
@@ -3095,7 +3113,7 @@ async fn first_contact_admission_at(
                 memo: Some("konsensus admission retry".into()),
                 fee_msat: None,
             };
-            let settled = await_admission_settlement(state, peer_id, updates, initial).await?;
+            let settled = await_admission_settlement(state, peer_id, updates, initial, debit).await?;
             charge.prior_settled_msat = settled.amount_msat;
             charge.reserved_msat = 0;
             deliver_settled_admission(state, peer_id, settled).await?;
@@ -3123,7 +3141,7 @@ async fn first_contact_admission_at(
                         amount_msat,
                     );
                     let settled =
-                        await_admission_settlement(state, peer_id, updates, details).await?;
+                        await_admission_settlement(state, peer_id, updates, details, debit).await?;
                     charge.prior_settled_msat = settled.amount_msat;
                     charge.reserved_msat = 0;
                     deliver_settled_admission(state, peer_id, settled).await?;
@@ -3154,7 +3172,7 @@ async fn first_contact_admission_at(
                         fee_msat: None,
                     };
                     let settled =
-                        await_admission_settlement(state, peer_id, updates, initial).await?;
+                        await_admission_settlement(state, peer_id, updates, initial, debit).await?;
                     charge.prior_settled_msat = settled.amount_msat;
                     charge.reserved_msat = 0;
                     deliver_settled_admission(state, peer_id, settled).await?;
@@ -3403,6 +3421,9 @@ async fn first_contact_admission_at(
         budget_msat: r.parent.contact_budget(&peer_id.to_hex()), reported: false,
     });
     let readmission_fee_counter = readmit.as_ref().map(|r| r.fee_ceiling);
+    // The admission reservation has its own debit; the delivery journal stays
+    // on the parent that will also pay the message.
+    let calendar_debit = debit;
     let debit: &Debit = match readmit.as_mut() {
         Some(r) => {
             let reserved = r.reserved.insert(r.parent.reserve_quoted_readmission(
@@ -3432,6 +3453,8 @@ async fn first_contact_admission_at(
     //    unknown dispatch never expires. Recording it commits the capacity reservation (the slot is
     //    now a DispatchUnknown with its own lifecycle, no longer released on drop).
     let bolt11_payment_hash = hex::encode(invoice.payment_hash());
+    let calendar_rollback = calendar_debit.calendar_admission_rollback(state, &bolt11_payment_hash).await;
+    calendar_debit.record_calendar_admission(state, &bolt11_payment_hash, "unknown", admission_msat).await?;
     let mut attempt = super::admission_journal::Attempt {
             dispatch_started: false,
             previous_attempt: super::admission_journal::load(state, peer_id)?.map(Box::new),
@@ -3469,6 +3492,7 @@ async fn first_contact_admission_at(
     // while the journal was written backs out exactly like a wallet refusal.
     let tip_ready = tip.recheck(state).await;
     if state.transport.connected_since(peer_id).await != quote_generation || tip_ready.is_err() {
+        calendar_debit.record_calendar_admission(state, &bolt11_payment_hash, "refused", 0).await?;
         super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
         if let Some(operation) = &charge.operation { operation.admission_not_dispatched().await?; }
         super::admission_journal::clear_failed(state, peer_id)?;
@@ -3500,7 +3524,14 @@ async fn first_contact_admission_at(
         counter.fetch_add(admission_fee_ceiling, std::sync::atomic::Ordering::Relaxed);
     }
     let updates = SettlementUpdates::subscribe(state.lightning.as_ref());
-    let dispatched = match debit.dispatch(pay_admission_invoice(state, peer_id, &response.bolt11, admission_fee_ceiling, &tip)).await {
+    let dispatched = debit.dispatch(async {
+        if let Some(rollback) = &calendar_rollback { rollback.wallet_polled(); }
+        pay_admission_invoice(state, peer_id, &response.bolt11, admission_fee_ceiling, &tip).await
+    }).await;
+    if matches!(&dispatched, Ok(Err(LightningError::NotReady | LightningError::PaymentNotDispatched(_))) | Err(ApiError::BudgetExceeded(_))) {
+        calendar_debit.record_calendar_admission(state, &bolt11_payment_hash, "refused", 0).await?;
+    }
+    let dispatched = match dispatched {
         Ok(result) => result,
         Err(error @ ApiError::BudgetExceeded(_)) => {
             super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
@@ -3567,7 +3598,7 @@ async fn first_contact_admission_at(
             "admission backend returned mismatched payment details".into(),
         ));
     }
-    let settled = await_admission_settlement(state, peer_id, updates, details).await?;
+    let settled = await_admission_settlement(state, peer_id, updates, details, calendar_debit).await?;
     if settled.payment_hash != bolt11_payment_hash
         || settled.amount_msat != admission_msat
         || settled.direction != PaymentDirection::Outgoing

@@ -3367,21 +3367,24 @@ impl Storage for SqliteStorage {
     async fn store_calendar_delivery(&self, record: &crate::CalendarDeliveryRecord) -> Result<(), StorageError> {
         let amount = i64::try_from(record.amount_msat)
             .map_err(|_| StorageError::Conversion("calendar payment amount overflows i64".into()))?;
-        sqlx::query("INSERT INTO calendar_deliveries (id, event_id, recipient, payment, payment_hash, amount_msat, message_id, delivered, dispatching, created_at_ms, attempt_order)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(attempt_order), 0) + 1 FROM calendar_deliveries WHERE event_id = ?)) ON CONFLICT(id) DO UPDATE SET
+        let admission = i64::try_from(record.admission_msat)
+            .map_err(|_| StorageError::Conversion("calendar admission amount overflows i64".into()))?;
+        sqlx::query("INSERT INTO calendar_deliveries (id, event_id, recipient, payment, payment_hash, amount_msat, message_id, delivered, dispatching, created_at_ms, admission_hash, admission_state, admission_msat, attempt_order)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(attempt_order), 0) + 1 FROM calendar_deliveries WHERE event_id = ?)) ON CONFLICT(id) DO UPDATE SET
             payment = excluded.payment, payment_hash = excluded.payment_hash, amount_msat = excluded.amount_msat, message_id = excluded.message_id,
+            admission_hash = excluded.admission_hash, admission_state = excluded.admission_state, admission_msat = excluded.admission_msat,
             created_at_ms = excluded.created_at_ms,
             delivered = (calendar_deliveries.delivered OR excluded.delivered),
             dispatching = (excluded.dispatching AND NOT calendar_deliveries.delivered)")
             .bind(&record.id).bind(&record.event_id).bind(&record.recipient).bind(&record.payment)
-            .bind(&record.payment_hash).bind(amount).bind(&record.message_id).bind(record.delivered).bind(record.dispatching).bind(record.created_at_ms).bind(&record.event_id)
+            .bind(&record.payment_hash).bind(amount).bind(&record.message_id).bind(record.delivered).bind(record.dispatching).bind(record.created_at_ms).bind(&record.admission_hash).bind(&record.admission_state).bind(admission).bind(&record.event_id)
             .execute(&self.pool).await?;
         Ok(())
     }
 
     async fn list_calendar_deliveries(&self, event_id: &str) -> Result<Vec<crate::CalendarDeliveryRecord>, StorageError> {
-        Ok(sqlx::query_as("SELECT id, event_id, recipient, payment, payment_hash, amount_msat, message_id, delivered, dispatching, created_at_ms, attempt_order
-            FROM calendar_deliveries WHERE event_id = ? ORDER BY attempt_order")
+        Ok(sqlx::query_as("SELECT id, event_id, recipient, payment, payment_hash, amount_msat, message_id, delivered, dispatching, created_at_ms, admission_hash, admission_state, admission_msat, attempt_order
+            FROM calendar_deliveries WHERE event_id = ? ORDER BY attempt_order, id")
             .bind(event_id).fetch_all(&self.pool).await?)
     }
 

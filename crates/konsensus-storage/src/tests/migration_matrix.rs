@@ -186,6 +186,9 @@ async fn upgrade_from_043_preserves_calendar_events_without_backfilling_deliveri
         ("delivery-a", "event-a", "peer-a", "unknown", 123)
     );
     assert!(delivery.payment_hash.is_none());
+    assert!(delivery.admission_hash.is_none());
+    assert_eq!(delivery.admission_state, "none");
+    assert_eq!(delivery.admission_msat, 0);
     assert!(delivery.message_id.is_none());
     assert!(!delivery.delivered);
     assert!(!delivery.dispatching);
@@ -194,6 +197,9 @@ async fn upgrade_from_043_preserves_calendar_events_without_backfilling_deliveri
     checkpoint.payment_hash = Some("wallet-operation-reference".into());
     checkpoint.dispatching = true;
     checkpoint.created_at_ms = 1234;
+    checkpoint.admission_hash = Some("admission-hash".into());
+    checkpoint.admission_state = "settled".into();
+    checkpoint.admission_msat = 1000;
     db.store_calendar_delivery(&checkpoint).await.unwrap();
     let rows = db.list_calendar_deliveries("event-a").await.unwrap();
     assert_eq!(
@@ -202,6 +208,9 @@ async fn upgrade_from_043_preserves_calendar_events_without_backfilling_deliveri
     );
     assert!(rows[0].dispatching);
     assert_eq!(rows[0].created_at_ms, 1234);
+    assert_eq!(rows[0].admission_hash.as_deref(), Some("admission-hash"));
+    assert_eq!(rows[0].admission_state, "settled");
+    assert_eq!(rows[0].admission_msat, 1000);
     db.pool().close().await;
 }
 
@@ -359,6 +368,9 @@ async fn calendar_delivery_attempt_order_ignores_dispatch_timestamps() {
         recipient: "peer".into(),
         payment: "settled".into(),
         payment_hash: None,
+        admission_hash: None,
+        admission_state: "none".into(),
+        admission_msat: 0,
         amount_msat: 1000,
         message_id: Some("first-envelope".into()),
         delivered: false,
@@ -382,4 +394,10 @@ async fn calendar_delivery_attempt_order_ignores_dispatch_timestamps() {
             vec!["z-first", "a-second"]
         );
     }
+    // Legacy/default orders can tie. The ID makes selection deterministic.
+    sqlx::query("UPDATE calendar_deliveries SET attempt_order = 0 WHERE event_id = 'ordered'")
+        .execute(db.pool()).await.unwrap();
+    let rows = db.list_calendar_deliveries("ordered").await.unwrap();
+    assert_eq!(rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), vec!["a-second", "z-first"]);
+
 }
