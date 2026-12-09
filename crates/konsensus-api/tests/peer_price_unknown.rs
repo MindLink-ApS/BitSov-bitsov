@@ -462,3 +462,67 @@ async fn an_invite_to_a_silent_attendee_fails_that_attendee_unpaid() {
     assert_eq!(wallet.inner.money(), 0);
     assert!(stub.sent_envelopes.lock().unwrap().is_empty());
 }
+
+/// Three attendees, the middle one offline with no price held. An invite and
+/// then an update each pay the two reachable attendees their own price
+/// (2,001, not this node's), list the middle one in `failed_for` unpaid, and
+/// return 200 with both receipts: never an error after a payment, which a
+/// retry would pay again.
+#[tokio::test]
+async fn an_offline_attendee_fails_alone_in_an_invite_and_an_update() {
+    let wallet = Arc::new(Wallet::default());
+    let base = common::test_state_with_lightning(wallet.clone());
+    let mut attendees = Vec::new();
+    for n in 0..3 {
+        let identity = konsensus_core::NodeIdentity::from_mnemonic(
+            "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
+            &format!("attendee-{n}"),
+        )
+        .unwrap();
+        let peer = *identity.node_id();
+        let peer_sm = konsensus_crypto::SessionManager::new(Arc::new(identity));
+        base.session_manager.initiate_session(&peer, &peer_sm.prekey_bundle().await).await.unwrap();
+        base.peer_ln_pubkeys
+            .lock()
+            .await
+            .insert(peer, konsensus_api::state::PeerLightningKey::Verified("02aaaa".repeat(5)));
+        attendees.push(peer);
+    }
+    let (first, offline, last) = (attendees[0], attendees[1], attendees[2]);
+    let stub = Arc::new(common::ConnectedStubTransport::new(vec![first, last], base.invoice_requests.clone()));
+    let state = Arc::new(AppState { transport: stub.clone(), ..(*base).clone() });
+    let hex: Vec<String> = attendees.iter().map(NodeId::to_hex).collect();
+
+    let invite_kind = konsensus_core::kind::KIND_CALENDAR_EVENT;
+    let update_kind = konsensus_core::kind::KIND_CALENDAR_UPDATE;
+    for peer in [first, last] {
+        for kind in [invite_kind, update_kind] {
+            state.peer_prices.update_kind_price(peer, kind, PEER_PRICE_MSAT, TIP).await;
+        }
+    }
+
+    let (status, invite) = call(
+        &state,
+        "POST",
+        "/api/v1/calendar/events",
+        serde_json::json!({
+            "title": "Standup", "start": 1_700_000_000_000u64, "end": 1_700_003_600_000u64,
+            "tz": "UTC", "attendees": hex,
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{invite}");
+    assert_eq!(invite["delivered_to"], serde_json::json!([first.to_hex(), last.to_hex()]), "{invite}");
+    assert_eq!(invite["failed_for"], serde_json::json!([offline.to_hex()]), "{invite}");
+    assert_eq!(wallet.inner.money(), 2, "exactly two payments");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 2 * PEER_PRICE_MSAT, "each at the attendee's price");
+
+    let id = invite["event_id"].as_str().unwrap();
+    let (status, update) =
+        call(&state, "PUT", &format!("/api/v1/calendar/events/{id}"), serde_json::json!({"title": "Moved"})).await;
+    assert_eq!(status, 200, "{update}");
+    assert_eq!(update["delivered_to"], serde_json::json!([first.to_hex(), last.to_hex()]), "{update}");
+    assert_eq!(update["failed_for"], serde_json::json!([offline.to_hex()]), "{update}");
+    assert_eq!(wallet.inner.money(), 4, "exactly two more payments");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 4 * PEER_PRICE_MSAT);
+}

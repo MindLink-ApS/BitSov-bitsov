@@ -248,8 +248,9 @@ pub struct EventActionResponse {
     pub message_id: Option<String>,
     pub delivered_to: Vec<String>,
     pub queued_for: Vec<String>,
-    /// Attendees whose price was unknown (they did not answer a price query)
-    /// or whose encryption failed; no payment or delivery was attempted.
+    /// Attendees that could not be priced (no answer to a price query, or
+    /// offline with no price held) or whose encryption failed; no payment or
+    /// delivery was attempted.
     pub failed_for: Vec<String>,
     pub amount_msat: u64,
 }
@@ -592,17 +593,18 @@ async fn create_event(
             .map_err(|e| ApiError::Internal(format!("payload serialization: {e}")))?;
 
         // The attendee's price, asked before the ratchet advances. With no
-        // session the encrypt below skips it; an unknown price fails only
-        // this attendee, unpaid (409 peer_price_unknown for a single send).
+        // session the encrypt below skips it. Any pricing failure (no answer,
+        // offline, no tip) fails only this attendee, unpaid: earlier
+        // attendees may already be paid, so the request must still return
+        // their receipts rather than an error a retry would pay again.
         let price_msat = if state.session_manager.has_session(peer_id).await {
             match super::messages::session_peer_price(&state, peer_id, KIND_CALENDAR_EVENT).await {
                 Ok(price) => price,
-                Err(ApiError::Reasoned { reason: super::messages::REASON_PEER_PRICE_UNKNOWN, .. }) => {
-                    tracing::warn!(peer = %peer_id, "attendee price unknown, skipping");
+                Err(error) => {
+                    tracing::warn!(peer = %peer_id, %error, "attendee not priced, skipping");
                     failed_for.push(peer_id.to_hex());
                     continue;
                 }
-                Err(e) => return Err(e),
             }
         } else {
             0
@@ -839,17 +841,18 @@ async fn update_event(
             .map_err(|e| ApiError::Internal(format!("payload serialization: {e}")))?;
 
         // The attendee's price, asked before the ratchet advances. With no
-        // session the encrypt below skips it; an unknown price fails only
-        // this attendee, unpaid (409 peer_price_unknown for a single send).
+        // session the encrypt below skips it. Any pricing failure (no answer,
+        // offline, no tip) fails only this attendee, unpaid: earlier
+        // attendees may already be paid, so the request must still return
+        // their receipts rather than an error a retry would pay again.
         let price_msat = if state.session_manager.has_session(peer_id).await {
             match super::messages::session_peer_price(&state, peer_id, KIND_CALENDAR_UPDATE).await {
                 Ok(price) => price,
-                Err(ApiError::Reasoned { reason: super::messages::REASON_PEER_PRICE_UNKNOWN, .. }) => {
-                    tracing::warn!(peer = %peer_id, "attendee price unknown, skipping");
+                Err(error) => {
+                    tracing::warn!(peer = %peer_id, %error, "attendee not priced, skipping");
                     failed_for.push(peer_id.to_hex());
                     continue;
                 }
-                Err(e) => return Err(e),
             }
         } else {
             0
