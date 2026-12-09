@@ -850,6 +850,11 @@ impl LightningProvider for LndProvider {
                 if let Some(err) = pr.error {
                     let msg = err.message.unwrap_or_else(|| "unknown error".into());
                     self.payment_capable.store(false, Ordering::Relaxed);
+                    // Stays `PaymentFailed` (unresolved to callers), never
+                    // `PaymentNotDispatched`: this error arrives in the payment
+                    // stream, after LND accepted the request, so HTLCs may be out.
+                    // A wrong "not dispatched" lets compose retry by invoice and
+                    // pay twice; "unresolved" only blocks a retry.
                     return Err(LightningError::PaymentFailed(msg));
                 }
                 if let Some(result) = pr.result {
@@ -1315,6 +1320,11 @@ impl LightningProvider for LndProvider {
             if let Ok(pr) = serde_json::from_str::<PaymentResponse>(line) {
                 if let Some(err) = pr.error {
                     let msg = err.message.unwrap_or_else(|| "unknown error".into());
+                    // Stays `PaymentFailed` (unresolved to callers), never
+                    // `PaymentNotDispatched`: this error arrives in the payment
+                    // stream, after LND accepted the request, so HTLCs may be out.
+                    // A wrong "not dispatched" lets compose retry by invoice and
+                    // pay twice; "unresolved" only blocks a retry.
                     return Err(LightningError::PaymentFailed(msg));
                 }
                 if let Some(result) = pr.result {

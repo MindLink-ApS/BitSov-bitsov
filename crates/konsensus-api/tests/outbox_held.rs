@@ -1644,3 +1644,23 @@ async fn a_recorded_payment_hash_without_the_dispatched_flag_is_never_paid_twice
     assert!(!sent.is_empty() && sent.iter().all(|env| hex::encode(env.payment_proof.payment_hash) == hash),
         "only the one payment's proof leaves");
 }
+
+/// With no price from the contact known, the hold is not judged by this
+/// node's own tariff (1,000 msat payable here, over the 500 msat cap): it is
+/// held, and delivery's fresh quote from the contact is the cap check, which
+/// abandons it unpaid when that quote is over the cap.
+#[tokio::test]
+async fn an_unknown_contact_price_is_not_judged_by_our_own_tariff() {
+    let fx = fixture(Options::default()).await;
+    let op = id();
+    let (status, held) = fx.compose(&op, "their price decides", true, 500).await;
+    assert_eq!(held["state"], "held", "{status} {held}");
+    fx.connect();
+    fx.price(2_000).await;
+    fx.sweep().await;
+    fx.sweep().await;
+    let (_, view) = fx.view(&op).await;
+    assert_eq!(view["state"], "abandoned", "{view}");
+    assert_eq!(fx.payments().await, 0);
+    assert!(fx.sent().is_empty());
+}
