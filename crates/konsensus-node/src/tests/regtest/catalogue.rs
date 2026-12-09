@@ -1,6 +1,8 @@
 //! One catalogue offer read over a real direct channel, with bilateral receipts.
 use super::*;
 use axum::http::StatusCode;
+use ed25519_dalek::Signer;
+use konsensus_core::catalogue_offer::{CatalogueOffer, DOMAIN_V1};
 use konsensus_core::traits::lightning::PaymentDetails;
 use konsensus_core::MessageTransport;
 use sha2::{Digest, Sha256};
@@ -80,6 +82,49 @@ async fn receipt(wallet: &LdkProvider, hash: &str, direction: PaymentDirection) 
         hex::decode(payment.preimage.as_ref().expect("settled receipt preimage")).unwrap();
     assert_eq!(hex::encode(Sha256::digest(preimage)), hash);
     payment
+}
+
+/// Reconcile the one paid request against both wallets and the free bound reply.
+async fn paid_read_receipts(
+    buyer: &mut app::App,
+    seller: &mut app::App,
+    a: &LdkProvider,
+    b: &LdkProvider,
+    before: &Books,
+    fetched: &serde_json::Value,
+) -> String {
+    let buyer_id = *buyer.state.identity.node_id();
+    let seller_id = *seller.state.identity.node_id();
+    let request = recv_from(seller, &buyer_id, 500).await;
+    let reply = recv_from(buyer, &seller_id, 501).await;
+    assert_eq!(request.envelope.id.to_hex(), fetched["message_id"]);
+    assert_eq!(request.envelope.payment_proof.amount_msat, PRICE);
+    assert!(reply.envelope.references.contains(&request.envelope.id));
+    assert_eq!(reply.envelope.payment_proof.amount_msat, 0);
+    assert_eq!(
+        reply.envelope.payment_proof.payment_hash,
+        request.envelope.payment_proof.payment_hash
+    );
+    let hash = hex::encode(request.envelope.payment_proof.payment_hash);
+    let outgoing = receipt(a, &hash, PaymentDirection::Outgoing).await;
+    let incoming = receipt(b, &hash, PaymentDirection::Incoming).await;
+    assert_eq!(outgoing.preimage, incoming.preimage);
+    assert_eq!(
+        outgoing.preimage.as_deref(),
+        Some(hex::encode(reply.envelope.payment_proof.preimage).as_str())
+    );
+    assert_eq!(outgoing.fee_msat, Some(0));
+    for (index, wallet) in [a, b].into_iter().enumerate() {
+        let payments = wallet.list_payments(100).await.unwrap();
+        let new: Vec<_> = payments
+            .iter()
+            .filter(|p| !before.hashes[index].contains(&p.payment_hash))
+            .collect();
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert_eq!(new[0].payment_hash, hash);
+    }
+    before.reconcile([a, b], [&*buyer, &*seller], PRICE).await;
+    hash
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -279,35 +324,7 @@ async fn offer_paid_once() {
     assert_eq!(fetched["status"], "Ok");
     assert_eq!(fetched["body"], offer);
     assert_eq!(fetched["amount_msat"], quote["amount_msat"]);
-    let request = recv_from(&mut seller, &buyer_id, 500).await;
-    let reply = recv_from(&mut buyer, &seller_id, 501).await;
-    assert_eq!(request.envelope.id.to_hex(), fetched["message_id"]);
-    assert_eq!(request.envelope.payment_proof.amount_msat, PRICE);
-    assert!(reply.envelope.references.contains(&request.envelope.id));
-    assert_eq!(reply.envelope.payment_proof.amount_msat, 0);
-    assert_eq!(
-        reply.envelope.payment_proof.payment_hash,
-        request.envelope.payment_proof.payment_hash
-    );
-    let hash = hex::encode(request.envelope.payment_proof.payment_hash);
-    let outgoing = receipt(&a, &hash, PaymentDirection::Outgoing).await;
-    let incoming = receipt(&b, &hash, PaymentDirection::Incoming).await;
-    assert_eq!(outgoing.preimage, incoming.preimage);
-    assert_eq!(
-        outgoing.preimage.as_deref(),
-        Some(hex::encode(reply.envelope.payment_proof.preimage).as_str())
-    );
-    assert_eq!(outgoing.fee_msat, Some(0));
-    for (index, wallet) in [&a, &b].into_iter().enumerate() {
-        let payments = wallet.list_payments(100).await.unwrap();
-        let new: Vec<_> = payments
-            .iter()
-            .filter(|p| !before.hashes[index].contains(&p.payment_hash))
-            .collect();
-        assert_eq!(new.len(), 1, "{new:?}");
-        assert_eq!(new[0].payment_hash, hash);
-    }
-    before.reconcile([&a, &b], [&buyer, &seller], PRICE).await;
+    let hash = paid_read_receipts(&mut buyer, &mut seller, &a, &b, &before, &fetched).await;
     println!("CATALOGUE PASS offer_paid_once amount_msat={PRICE} buyer_payments=1 seller_payments=1 routing_fee_msat=0");
     println!("CATALOGUE PASS receipts_verified payment_hash={hash}");
     println!("CATALOGUE PASS exact_deltas buyer_msat=-1000 seller_msat=1000 grant_used_msat=1000");
@@ -322,6 +339,121 @@ async fn offer_paid_once() {
     println!(
         "CATALOGUE PASS missing_page_refused new_payments=0 grant_used_msat=0 channel_delta_msat=0"
     );
+    let published_fields = json!({
+        "name": "demo", "version": "1.0.0", "source": "https://example.org/demo",
+        "licence": "MIT", "artifact_sha256": artifact_hash, "path": "/offer-demo.txt",
+        "price_msat": PRICE
+    });
+    let (status, published) = seller
+        .post("/api/v1/catalogue/offers", published_fields.clone(), true)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{published}");
+    let signed: CatalogueOffer = serde_json::from_value(published["offer"].clone()).unwrap();
+    signed.verify_signature().unwrap();
+    assert_eq!(signed.seller, peer);
+    assert_eq!(published["offer_id"], signed.offer_id().unwrap());
+    let (status, saved) = seller
+        .get("/api/v1/content/pages/offer-demo.txt", true)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        CatalogueOffer::parse(saved["content"].as_str().unwrap()).unwrap(),
+        signed
+    );
+    println!("CATALOGUE PASS signed_offer_published");
+
+    let mut invalid_copies = Vec::new();
+    for (field, value) in [
+        ("price_msat", json!(PRICE + 1_000)),
+        ("artifact_sha256", json!("cd".repeat(32))),
+        ("licence", json!("ISC")),
+    ] {
+        let mut copy = published["offer"].clone();
+        copy[field] = value;
+        invalid_copies.push((field, copy));
+    }
+    let third_key = ed25519_dalek::SigningKey::from_bytes(&[19; 32]);
+    let mut forged = signed.clone();
+    let mut bytes = DOMAIN_V1.to_vec();
+    bytes.extend_from_slice(&forged.canonical_json().unwrap());
+    // Keep the victim seller while signing the canonical body with a third key.
+    forged.sig = hex::encode(third_key.sign(blake3::hash(&bytes).as_bytes()).to_bytes());
+    invalid_copies.push(("third_key", serde_json::to_value(forged).unwrap()));
+    for (case, copy) in invalid_copies {
+        let before = Books::snapshot([&a, &b], [&buyer, &seller]).await;
+        let (status, refused) = buyer
+            .post(
+                "/api/v1/catalogue/buy",
+                json!({
+                    "offer": copy, "max_total_msat": PRICE + 1_000, "max_routing_fee_msat": 0
+                }),
+                false,
+            )
+            .await;
+        assert!(status.is_client_error(), "{case}: {status} {refused}");
+        assert_eq!(refused["reason"], "offer_invalid", "{case}: {refused}");
+        before.reconcile([&a, &b], [&buyer, &seller], 0).await;
+        println!("CATALOGUE PASS signed_offer_refused case={case} new_payments=0 grant_used_msat=0 channel_delta_msat=0");
+    }
+
+    let before = Books::snapshot([&a, &b], [&buyer, &seller]).await;
+    let (status, bought) = buyer
+        .post(
+            "/api/v1/catalogue/buy",
+            json!({
+                "offer": signed, "max_total_msat": PRICE, "max_routing_fee_msat": 0
+            }),
+            false,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{bought}");
+    assert_eq!(bought["offer_id"], published["offer_id"]);
+    assert_eq!(bought["seller"], peer);
+    assert_eq!(bought["path"], "/offer-demo.txt");
+    assert_eq!(bought["amount_msat"], PRICE);
+    assert_eq!(bought["offer_valid"], true);
+    assert!(bought.get("offer_mismatch_reason").is_none());
+    let hash = paid_read_receipts(&mut buyer, &mut seller, &a, &b, &before, &bought).await;
+    println!("CATALOGUE PASS signed_offer_paid_once amount_msat={PRICE} offer_valid=true buyer_payments=1 seller_payments=1 payment_hash={hash}");
+    println!("CATALOGUE PASS signed_offer_exact_deltas buyer_msat=-1000 seller_msat=1000 grant_used_msat=1000 routing_fee_msat=0");
+
+    let mut updated_fields = published_fields;
+    updated_fields["price_msat"] = json!(PRICE + 1_000);
+    let (status, updated) = seller
+        .post("/api/v1/catalogue/offers", updated_fields, true)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_ne!(updated["offer_id"], published["offer_id"]);
+    assert_eq!(updated["offer"]["price_msat"], PRICE + 1_000);
+    // This is the post-read case: the cached offer remains valid, but the
+    // changed signed page can only be discovered after paying one porch read.
+    // Republishing offer metadata does not change the live porch tariff.
+    let before = Books::snapshot([&a, &b], [&buyer, &seller]).await;
+    let (status, stale) = buyer
+        .post(
+            "/api/v1/catalogue/buy",
+            json!({
+                "offer": signed, "max_total_msat": PRICE, "max_routing_fee_msat": 0
+            }),
+            false,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{stale}");
+    assert_eq!(stale["offer_id"], published["offer_id"]);
+    assert_eq!(stale["seller"], peer);
+    assert_eq!(stale["path"], "/offer-demo.txt");
+    assert_eq!(stale["amount_msat"], PRICE);
+    assert_eq!(stale["offer_valid"], false);
+    assert!(
+        stale["offer_mismatch_reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{stale}"
+    );
+    let hash = paid_read_receipts(&mut buyer, &mut seller, &a, &b, &before, &stale).await;
+    println!("CATALOGUE PASS post_read_mismatch amount_msat={PRICE} offer_valid=false buyer_payments=1 seller_payments=1 payment_hash={hash}");
+    println!("CATALOGUE PASS post_read_exact_deltas buyer_msat=-1000 seller_msat=1000 grant_used_msat=1000 routing_fee_msat=0");
+
     buyer.stop().await;
     seller.stop().await;
     a.shutdown().await.unwrap();

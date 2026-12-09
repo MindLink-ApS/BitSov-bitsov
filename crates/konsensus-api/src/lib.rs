@@ -244,6 +244,7 @@ fn build_router_with_options(
         .merge(handlers::introduction::routes())
         .merge(handlers::front_door::routes())
         .merge(handlers::browse::routes())
+        .merge(handlers::catalogue::routes())
         .merge(handlers::sponsor::routes())
         .merge(handlers::onboarding::routes())
         .merge(handlers::starter_hub::routes())

@@ -1,0 +1,360 @@
+//! Publish signed offers and validate cached copies before buying one porch read.
+
+use std::future::Future;
+use std::sync::Arc;
+
+use axum::extract::{rejection::JsonRejection, State};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+
+use konsensus_core::catalogue_offer::{CatalogueOffer, CatalogueOfferError, CatalogueOfferFields};
+use konsensus_core::front_door::FrontDoorCard;
+use konsensus_core::payloads::content::PageStatus;
+
+use crate::auth::scoped::{Admin, ScopedAuth};
+use crate::error::ApiError;
+use crate::handlers::browse::{fetch_for, FetchRequest, FetchResponse};
+use crate::metered::MeteredSpend;
+use crate::state::AppState;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishRequest {
+    pub name: String,
+    pub version: String,
+    pub source: String,
+    pub licence: String,
+    pub artifact_sha256: String,
+    pub path: String,
+    pub price_msat: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PublishResponse {
+    pub offer: CatalogueOffer,
+    pub offer_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuyRequest {
+    pub offer: CatalogueOffer,
+    pub max_total_msat: Option<u64>,
+    pub max_routing_fee_msat: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BuyResponse {
+    pub offer_id: String,
+    pub seller: String,
+    pub path: String,
+    pub amount_msat: u64,
+    pub message_id: String,
+    pub offer_valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offer_mismatch_reason: Option<String>,
+}
+
+pub fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/v1/catalogue/offers", post(publish_offer))
+        .route("/api/v1/catalogue/buy", post(buy))
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn invalid(detail: impl std::fmt::Display) -> ApiError {
+    ApiError::BadRequest(format!("offer_invalid: {detail}; nothing paid"))
+        .with_reason("offer_invalid")
+}
+
+async fn publish_offer(
+    _auth: ScopedAuth<Admin>,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PublishRequest>,
+) -> Result<Json<PublishResponse>, ApiError> {
+    let network = state
+        .introduction
+        .network
+        .as_deref()
+        .ok_or_else(|| ApiError::BadRequest("offer network is not configured".into()))?;
+    let offer = CatalogueOffer::issue(
+        &state.identity,
+        CatalogueOfferFields {
+            network: network.into(),
+            name: req.name,
+            version: req.version,
+            source: req.source,
+            licence: req.licence,
+            artifact_sha256: req.artifact_sha256,
+            path: req.path,
+            price_msat: req.price_msat,
+            issued_at: now_unix(),
+        },
+    )
+    .map_err(|error| {
+        let reason = if error == CatalogueOfferError::LicenceNotOss {
+            "offer_licence_not_oss"
+        } else {
+            "offer_invalid"
+        };
+        ApiError::BadRequest(error.to_string()).with_reason(reason)
+    })?;
+    let bytes = offer
+        .signed_canonical_bytes()
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let offer_id = offer
+        .offer_id()
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let dir = state
+        .content_dir
+        .as_deref()
+        .ok_or_else(|| ApiError::BadRequest("content server is not enabled".into()))?;
+    // Issuance has checked the flat .txt porch path before any filesystem write.
+    std::fs::create_dir_all(dir)
+        .map_err(|e| ApiError::Internal(format!("failed to create content directory: {e}")))?;
+    std::fs::write(dir.join(&offer.path[1..]), bytes)
+        .map_err(|e| ApiError::Internal(format!("failed to write offer: {e}")))?;
+    Ok(Json(PublishResponse { offer, offer_id }))
+}
+
+async fn buy(
+    auth: MeteredSpend,
+    State(state): State<Arc<AppState>>,
+    request: Result<Json<BuyRequest>, JsonRejection>,
+) -> Result<Json<BuyResponse>, ApiError> {
+    let Json(req) = request.map_err(|e| invalid(e.body_text()))?;
+    let network = state
+        .introduction
+        .network
+        .clone()
+        .ok_or_else(|| invalid("offer network is not configured"))?;
+    let held = state
+        .front_door
+        .known
+        .lock()
+        .await
+        .get(&req.offer.seller.to_ascii_lowercase())
+        .cloned();
+    buy_offer(req, now_unix(), &network, held.as_ref(), |fetch| {
+        fetch_for(auth, state, fetch)
+    })
+    .await
+    .map(Json)
+}
+
+/// Keep validation ahead of the paid read, including when a cached card is supplied.
+async fn buy_offer<F, Fut>(
+    req: BuyRequest,
+    now: u64,
+    network: &str,
+    held: Option<&FrontDoorCard>,
+    read: F,
+) -> Result<BuyResponse, ApiError>
+where
+    F: FnOnce(FetchRequest) -> Fut,
+    Fut: Future<Output = Result<Json<FetchResponse>, ApiError>>,
+{
+    req.offer.verify(now, network).map_err(invalid)?;
+    if req
+        .max_total_msat
+        .is_some_and(|cap| req.offer.price_msat > cap)
+    {
+        return Err(invalid("offer price exceeds max_total_msat"));
+    }
+    if held.is_some_and(|card| card.node_id != req.offer.seller) {
+        return Err(invalid("cached card node_id does not match offer seller"));
+    }
+    let signed = req.offer.signed_canonical_bytes().map_err(invalid)?;
+    let offer_id = req.offer.offer_id().map_err(invalid)?;
+    // The porch tariff and routing fee are quoted and capped by browse, exactly
+    // as for a direct fetch. The signed price is metadata, not a tariff override.
+    let Json(fetched) = read(FetchRequest {
+        node_id: req.offer.seller.clone(),
+        path: req.offer.path.clone(),
+        max_total_msat: req.max_total_msat,
+        max_routing_fee_msat: req.max_routing_fee_msat,
+    })
+    .await?;
+
+    // A changed or invalid served document can only be detected after the paid
+    // read. Return the payment evidence even when the cached copy no longer matches.
+    let mismatch = if fetched.status != PageStatus::Ok {
+        Some(format!("served page status: {:?}", fetched.status))
+    } else {
+        match CatalogueOffer::parse(&fetched.body).and_then(|served| {
+            served.verify_signature()?;
+            served.signed_canonical_bytes()
+        }) {
+            Ok(bytes) if bytes == signed => None,
+            Ok(_) => Some("served offer differs from presented signed offer".into()),
+            Err(error) => Some(format!("served offer invalid: {error}")),
+        }
+    };
+    Ok(BuyResponse {
+        offer_id,
+        seller: req.offer.seller,
+        path: req.offer.path,
+        amount_msat: fetched.amount_msat,
+        message_id: fetched.message_id,
+        offer_valid: mismatch.is_none(),
+        offer_mismatch_reason: mismatch,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use konsensus_core::front_door::{
+        FrontDoorFields, FrontDoorPrices, FrontDoorProfile, ProfileKind,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const NOW: u64 = 1_700_000_000;
+
+    fn offer() -> CatalogueOffer {
+        CatalogueOffer::issue_with_key(
+            &SigningKey::from_bytes(&[7; 32]),
+            CatalogueOfferFields {
+                network: "regtest".into(),
+                name: "demo".into(),
+                version: "1.0.0".into(),
+                source: "https://example.org/demo".into(),
+                licence: "MIT".into(),
+                artifact_sha256: "ab".repeat(32),
+                path: "/offer-demo.txt".into(),
+                price_msat: 1_000,
+                issued_at: NOW,
+            },
+        )
+        .unwrap()
+    }
+
+    fn request() -> BuyRequest {
+        BuyRequest {
+            offer: offer(),
+            max_total_msat: Some(1_000),
+            max_routing_fee_msat: Some(0),
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_card_mismatch_never_reaches_paid_read() {
+        // The public card cache keys cards by their signed node_id, so it cannot
+        // hold this inconsistency. Exercise the same buy flow with a wrong card.
+        let card = FrontDoorCard::issue_with_key(
+            &SigningKey::from_bytes(&[8; 32]),
+            FrontDoorFields {
+                network: "regtest".into(),
+                endpoint: "node.example.org:9000".into(),
+                seq: 1,
+                issued_at: NOW,
+                prices: FrontDoorPrices {
+                    admission_msat: 2_000,
+                    message_msat: 2_000,
+                    page_msat: 1_000,
+                    price_epoch: 0,
+                },
+                profile: FrontDoorProfile {
+                    kind: ProfileKind::Person,
+                    display_name: "Other seller".into(),
+                    tagline: String::new(),
+                    about: String::new(),
+                    avatar: None,
+                },
+                cv: None,
+                media: vec![],
+                site: None,
+                links: vec![],
+            },
+        )
+        .unwrap();
+        let paid_reads = AtomicUsize::new(0);
+        let result = buy_offer(request(), NOW, "regtest", Some(&card), |_| async {
+            paid_reads.fetch_add(1, Ordering::SeqCst);
+            Err(ApiError::Internal("unexpected paid read".into()))
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(ApiError::Reasoned {
+                reason: "offer_invalid",
+                ..
+            })
+        ));
+        assert_eq!(paid_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn post_read_comparisons_keep_payment_evidence_and_caps() {
+        let original = offer();
+        let mut changed = original.clone();
+        changed.price_msat += 1_000;
+        let mut bytes = konsensus_core::catalogue_offer::DOMAIN_V1.to_vec();
+        bytes.extend_from_slice(&changed.canonical_json().unwrap());
+        changed.sig = hex::encode(
+            SigningKey::from_bytes(&[7; 32])
+                .sign(blake3::hash(&bytes).as_bytes())
+                .to_bytes(),
+        );
+        changed.verify_signature().unwrap();
+        let mut invalid_sig = original.clone();
+        invalid_sig.sig = "00".repeat(64);
+        for (status, body, valid) in [
+            (
+                PageStatus::Ok,
+                serde_json::to_string_pretty(&original).unwrap(),
+                true,
+            ),
+            (
+                PageStatus::Ok,
+                serde_json::to_string(&changed).unwrap(),
+                false,
+            ),
+            (
+                PageStatus::Ok,
+                serde_json::to_string(&invalid_sig).unwrap(),
+                false,
+            ),
+            (PageStatus::Ok, "not an offer".into(), false),
+            (PageStatus::NotFound, String::new(), false),
+        ] {
+            let paid_reads = AtomicUsize::new(0);
+            let counter = &paid_reads;
+            let expected = &original;
+            let response = buy_offer(request(), NOW, "regtest", None, |fetch| async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(fetch.node_id, expected.seller);
+                assert_eq!(fetch.path, expected.path);
+                assert_eq!(fetch.max_total_msat, Some(1_000));
+                assert_eq!(fetch.max_routing_fee_msat, Some(0));
+                Ok(Json(FetchResponse {
+                    node_id: fetch.node_id,
+                    path: fetch.path,
+                    status,
+                    content_type: "text/plain".into(),
+                    body,
+                    amount_msat: 1_000,
+                    readmission_msat: None,
+                    message_id: "ab".repeat(32),
+                    card: None,
+                }))
+            })
+            .await
+            .unwrap();
+            assert_eq!(paid_reads.load(Ordering::SeqCst), 1);
+            assert_eq!(response.offer_id, original.offer_id().unwrap());
+            assert_eq!(response.offer_valid, valid);
+            assert_eq!(response.offer_mismatch_reason.is_some(), !valid);
+            assert_eq!(response.amount_msat, 1_000);
+            assert_eq!(response.message_id, "ab".repeat(32));
+        }
+    }
+}

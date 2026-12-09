@@ -183,6 +183,15 @@ async fn fetch(
     State(state): State<Arc<AppState>>,
     Json(req): Json<FetchRequest>,
 ) -> Result<Json<FetchResponse>, ApiError> {
+    fetch_for(auth, state, req).await
+}
+
+/// Shared paid porch read; callers retain the same caps, grant and reply checks.
+pub(crate) async fn fetch_for(
+    auth: MeteredSpend,
+    state: Arc<AppState>,
+    req: FetchRequest,
+) -> Result<Json<FetchResponse>, ApiError> {
     if !is_porch_path(&req.path) {
         return Err(ApiError::BadRequest(format!(
             "porch_path_invalid: {:?} is not {PORCH_CARD_PATH} or a flat .md/.txt page",
