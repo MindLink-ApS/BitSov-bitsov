@@ -42,9 +42,18 @@ retry). An invite or update never returns an error after a payment.
 the same position. For each `failures[].payment` value, a client should tell
 the owner:
 
-- `refused`: nothing was paid for this attendee; sending to them again is safe.
-- `settled`: paid, not delivered: do not send again; redelivery comes later. `amount_msat` is what was paid.
-- `unknown`: the payment is not yet known: do not retry. `amount_msat` is the price that may have been paid.
+- `refused`: nothing was paid for this attendee. This version has no way to send
+  to one attendee alone: sending again means editing the event
+  (`PUT /api/v1/calendar/events/:id`), which pays every attendee again, or
+  creating a new event, which pays everyone again and leaves a duplicate event.
+- `settled`: paid, not delivered. Do not invite again or edit the event: both
+  pay again. This version has no way to resend the paid invitation;
+  `POST /api/v1/calendar/events/:id/redeliver` arrives with a later change.
+  `amount_msat` is what was paid.
+- `unknown`: the payment is not yet known. Do not retry, invite again or edit
+  the event. `amount_msat` is the price that may have been paid, plus routing
+  fees up to the response's `max_routing_fee_msat` (one ceiling for the whole
+  invite or update).
 
 A node answers a price query only from a contact it has listed or that paid
 admission on the current connection, so after a reconnect, chat to an unlisted
