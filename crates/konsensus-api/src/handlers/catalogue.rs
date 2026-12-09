@@ -181,12 +181,10 @@ where
     }
     let signed = req.offer.signed_canonical_bytes().map_err(invalid)?;
     let offer_id = req.offer.offer_id().map_err(invalid)?;
-    // Reuse browse/compose's routing policy for the signed principal when the
-    // caller supplies no fee ceiling. The live quote must fit this total before
+    // Reuse browse/compose's routing policy for the signed principal; a caller's
+    // fee cap may tighten, never widen, it. The live quote must fit this total before
     // paying; browse/compose's price_cap_exceeded error and any reason pass through.
-    let routing_ceiling = req
-        .max_routing_fee_msat
-        .unwrap_or_else(|| routing_policy.ceiling(req.offer.price_msat, None));
+    let routing_ceiling = routing_policy.ceiling(req.offer.price_msat, req.max_routing_fee_msat);
     let signed_cap = req
         .offer
         .price_msat
@@ -269,15 +267,17 @@ mod tests {
     async fn paid_read_cap_is_signed_price_plus_routing_ceiling_or_lower_caller_cap() {
         let policy = RoutingFeePolicy {
             minimum_msat: 7,
-            proportional_millionths: 20_000,
+            proportional_millionths: 40_000,
             maximum_msat: 30,
         };
         for (total, routing, expected) in [
             (None, Some(0), 1_000),
-            (None, Some(40), 1_040),
+            (None, Some(10), 1_010),
+            (None, Some(40), 1_030),
+            (None, Some(50_000), 1_030),
             (Some(1_010), Some(40), 1_010),
-            (Some(2_000), Some(40), 1_040),
-            (None, None, 1_020),
+            (Some(2_000), Some(40), 1_030),
+            (None, None, 1_030),
             (Some(1_010), None, 1_010),
         ] {
             let mut req = request();
@@ -331,14 +331,15 @@ mod tests {
         let mut req = request();
         req.max_total_msat = None;
         req.max_routing_fee_msat = Some(u64::MAX);
-        let result = buy_offer(
-            req,
-            NOW,
-            "regtest",
-            None,
-            RoutingFeePolicy::default(),
-            |_| async { panic!("an overflowing total must refuse before the read") },
-        )
+        // Permit the fee at the policy layer so the signed-total overflow is reached.
+        let policy = RoutingFeePolicy {
+            minimum_msat: u64::MAX,
+            proportional_millionths: 0,
+            maximum_msat: u64::MAX,
+        };
+        let result = buy_offer(req, NOW, "regtest", None, policy, |_| async {
+            panic!("an overflowing total must refuse before the read")
+        })
         .await;
         assert!(matches!(
             result,

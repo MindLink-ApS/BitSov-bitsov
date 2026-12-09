@@ -338,22 +338,29 @@ async fn catalogue_scenario(web_content_msat: Option<u64>) {
         assert_eq!(quote["max_total_msat"], tariff);
         assert!(tariff > signed.price_msat);
 
-        // Omit the caller's total cap: the signed offer must still bound the read.
-        let (status, refused) = buyer
-            .post(
-                "/api/v1/catalogue/buy",
+        // The signed offer and node policy must bound every read without a total cap.
+        for (case, request) in [
+            (
+                "zero_routing_cap",
                 json!({"offer": signed, "max_routing_fee_msat": 0}),
-                false,
-            )
-            .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
-        assert_eq!(refused["code"], "price_cap_exceeded", "{refused}");
-        before.reconcile([&a, &b], [&buyer, &seller], 0).await;
-        assert_eq!(
-            [&buyer, &seller].map(|app| app.service.grant_view_for(&app.client).unwrap()),
-            grants
-        );
-        println!("CATALOGUE PASS tariff_above_signed_price_refused signed_price_msat={PRICE} tariff_msat={tariff} buyer_payments=0 seller_payments=0 grant_used_msat=0 channel_delta_msat=0");
+            ),
+            (
+                "routing_cap_above_policy",
+                json!({"offer": signed, "max_routing_fee_msat": 50000}),
+            ),
+            ("no_caller_caps", json!({"offer": signed})),
+        ] {
+            let (status, refused) = buyer.post("/api/v1/catalogue/buy", request, false).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{case}: {refused}");
+            assert_eq!(refused["code"], "price_cap_exceeded", "{case}: {refused}");
+            before.reconcile([&a, &b], [&buyer, &seller], 0).await;
+            assert_eq!(
+                [&buyer, &seller].map(|app| app.service.grant_view_for(&app.client).unwrap()),
+                grants,
+                "{case}"
+            );
+            println!("CATALOGUE PASS tariff_above_signed_price_refused case={case} signed_price_msat={PRICE} tariff_msat={tariff} buyer_payments=0 seller_payments=0 grant_used_msat=0 channel_delta_msat=0");
+        }
 
         buyer.stop().await;
         seller.stop().await;
@@ -467,13 +474,7 @@ async fn catalogue_scenario(web_content_msat: Option<u64>) {
 
     let before = Books::snapshot([&a, &b], [&buyer, &seller]).await;
     let (status, bought) = buyer
-        .post(
-            "/api/v1/catalogue/buy",
-            json!({
-                "offer": signed, "max_total_msat": PRICE, "max_routing_fee_msat": 0
-            }),
-            false,
-        )
+        .post("/api/v1/catalogue/buy", json!({"offer": signed}), false)
         .await;
     assert_eq!(status, StatusCode::OK, "{bought}");
     assert_eq!(bought["offer_id"], published["offer_id"]);
