@@ -361,10 +361,17 @@ async fn reconcile_calendar_deliveries(
         if delivery.admission_state == "unknown" {
             if let Some(hash) = delivery.admission_hash.as_deref() {
                 if let Ok(details) = state.lightning.get_payment_status(hash).await {
-                    // A status response must identify this admission, never the message.
-                    if details.payment_hash == hash && details.amount_msat == delivery.admission_msat
+                    // Hash and direction identify this admission; status amounts may include fees.
+                    if details.payment_hash == hash
                         && details.direction == konsensus_core::traits::lightning::PaymentDirection::Outgoing
                     {
+                        if details.amount_msat != delivery.admission_msat {
+                            tracing::warn!(
+                                admission_msat = delivery.admission_msat,
+                                reported_msat = details.amount_msat,
+                                "calendar admission status amount differs from recorded principal"
+                            );
+                        }
                         match details.status {
                             PaymentStatus::Settled => delivery.admission_state = "settled".into(),
                             PaymentStatus::Failed | PaymentStatus::Expired => {
