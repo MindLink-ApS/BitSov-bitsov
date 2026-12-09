@@ -17,6 +17,21 @@ pub(crate) fn refusal_response(response: impl IntoResponse, reason: &'static str
 }
 
 /// API errors — converted to appropriate HTTP status codes.
+/// What a settled first-contact admission left behind when the send did not
+/// complete. A retry on the same connection resends the held proof and never
+/// pays admission again; after a reconnect a new admission is paid only within
+/// the retry's cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledAdmission {
+    /// Admission settled, by this call and any earlier one for this peer.
+    pub admission_msat: u64,
+    /// Whether the message itself was also paid.
+    pub message_paid: bool,
+    /// The recipient's message price still to pay on a retry, if known; 0 once
+    /// the message was paid (even if its proof was not usable).
+    pub message_due_msat: Option<u64>,
+}
+
 #[derive(Debug, Error)]
 pub enum ApiError {
     /// Unlocked process has no live owner signer.
@@ -44,6 +59,9 @@ pub enum ApiError {
     /// must not parse the English message. Status and `code` are unchanged.
     #[error("{source}")]
     Reasoned { source: Box<ApiError>, reason: &'static str },
+    /// `source`'s response plus one stable numeric field (`key`).
+    #[error("{source}")]
+    Amount { source: Box<ApiError>, key: &'static str, msat: u64 },
     /// The backend positively refused the operation before any dispatch.
     #[error("not dispatched: {0}")]
     NotDispatched(String),
@@ -62,8 +80,9 @@ pub enum ApiError {
     #[error("payment outcome unknown: {0}")]
     PaymentUnresolved(String),
     /// Payment settled, but an envelope proof could not be constructed.
+    /// `admission`: set when a first-contact admission is among what settled.
     #[error("payment settled but proof unavailable: {reason}")]
-    PaymentProofUnavailable { amount_msat: u64, reason: String },
+    PaymentProofUnavailable { admission: Option<SettledAdmission>, amount_msat: u64, reason: String },
 
     /// Resource not found.
     #[error("not found: {0}")]
@@ -149,13 +168,19 @@ impl ApiError {
     pub(crate) fn with_reason(self, reason: &'static str) -> Self {
         Self::Reasoned { source: Box::new(self), reason }
     }
+    pub(crate) fn with_amount(self, key: &'static str, msat: u64) -> Self {
+        Self::Amount { source: Box::new(self), key, msat }
+    }
     /// Whether this is a send refused because its session state could not be saved.
     pub(crate) fn is_session_save_failure(&self) -> bool {
         matches!(self, Self::Reasoned { reason, .. } if *reason == SESSION_SAVE_FAILED)
     }
     /// The error a `reason` was added to.
     pub(crate) fn without_reason(&self) -> &Self {
-        match self { Self::Reasoned { source, .. } => source.without_reason(), other => other }
+        match self {
+            Self::Reasoned { source, .. } | Self::Amount { source, .. } => source.without_reason(),
+            other => other,
+        }
     }
     fn response_parts(&self) -> (StatusCode, serde_json::Value) {
         if let Self::Operation { source, operation_id, state, payment_hash, retry_allowed } = self {
@@ -193,6 +218,11 @@ impl ApiError {
         if let Self::Reasoned { source, reason } = self {
             let (status, mut body) = source.response_parts();
             body["reason"] = (*reason).into();
+            return (status, body);
+        }
+        if let Self::Amount { source, key, msat } = self {
+            let (status, mut body) = source.response_parts();
+            body[*key] = (*msat).into();
             return (status, body);
         }
         if let Self::NotDispatched(reason) = self {
@@ -236,10 +266,19 @@ impl ApiError {
                 "error": message, "code": "price_cap_exceeded"
             }));
         }
-        if let ApiError::PaymentProofUnavailable { amount_msat, reason } = &self {
-            return (StatusCode::BAD_GATEWAY, serde_json::json!({
+        if let ApiError::PaymentProofUnavailable { amount_msat, reason, admission } = &self {
+            let mut body = serde_json::json!({
                 "error": reason, "code": "payment_settled_send_incomplete", "amount_msat": amount_msat
-            }));
+            });
+            if let Some(admission) = admission {
+                // Stable fields for clients that must not parse `error`.
+                body["admission_paid"] = true.into();
+                body["admission_msat"] = admission.admission_msat.into();
+                body["retry_pays_admission_on_this_connection"] = false.into();
+                body["message_paid"] = admission.message_paid.into();
+                body["message_due_msat"] = serde_json::json!(admission.message_due_msat);
+            }
+            return (StatusCode::BAD_GATEWAY, body);
         }
         if let ApiError::BudgetExceeded(refusal) = &self {
             if matches!(
@@ -286,6 +325,7 @@ impl ApiError {
             | ApiError::PeerNotReady { .. }
             | ApiError::RoutingFee { .. }
             | ApiError::Reasoned { .. }
+            | ApiError::Amount { .. }
             | ApiError::NotDispatched(_)
             | ApiError::PriceCapExceeded(_)
             | ApiError::BudgetExceeded(_)
@@ -430,6 +470,44 @@ impl From<konsensus_core::traits::lightning::LightningError> for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settled_admission_502_carries_structured_retry_fields() {
+        let error = ApiError::PaymentProofUnavailable {
+            admission: Some(SettledAdmission { admission_msat: 2001, message_paid: false, message_due_msat: Some(2001) }),
+            amount_msat: 2001,
+            reason: "reworded at will".into(),
+        };
+        let (status, body) = error.response_parts();
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["code"], "payment_settled_send_incomplete");
+        assert_eq!(body["admission_paid"], true);
+        assert_eq!(body["admission_msat"], 2001);
+        assert_eq!(body["retry_pays_admission_on_this_connection"], false);
+        assert_eq!(body["message_paid"], false);
+        assert_eq!(body["message_due_msat"], 2001);
+    }
+
+    #[test]
+    fn a_502_without_an_admission_claims_nothing_about_one() {
+        let error = ApiError::PaymentProofUnavailable { admission: None, amount_msat: 5, reason: "x".into() };
+        let (_, body) = error.response_parts();
+        assert!(body.get("admission_paid").is_none());
+        assert!(body.get("message_due_msat").is_none());
+    }
+
+    #[test]
+    fn message_price_due_keeps_the_409_and_adds_reason_and_amount() {
+        let error = ApiError::PriceCapExceeded("over".into())
+            .with_reason("message_price_due")
+            .with_amount("required_msat", 2101);
+        assert!(matches!(error.without_reason(), ApiError::PriceCapExceeded(_)));
+        let (status, body) = error.response_parts();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "price_cap_exceeded");
+        assert_eq!(body["reason"], "message_price_due");
+        assert_eq!(body["required_msat"], 2101);
+    }
 
     /// Parse the JSON body from an ApiError response.
     async fn error_body(err: ApiError) -> (StatusCode, serde_json::Value) {

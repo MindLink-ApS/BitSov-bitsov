@@ -254,9 +254,11 @@ async fn recovered_admission_never_pays_the_quoted_message_above_the_owner_cap()
     assert_eq!(p.spent().await, 2_000, "nothing more paid under a 1500 cap");
     // The refused call still re-delivered the paid proof: the connection is
     // admitted, and the next message pays its price only, never admission again.
+    // Within the quote's life that price is the higher of the announced (1000)
+    // and the signed quote (2000), D7.
     let (status, body) = p.compose("after the recovered admission", 2_000).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(p.spent().await, 3_000, "the message once, no second admission");
+    assert_eq!(p.spent().await, 4_000, "the quoted message once, no second admission");
 }
 
 #[tokio::test]
@@ -283,6 +285,26 @@ async fn resumed_in_flight_admission_never_pays_the_quoted_message_above_the_cap
     let (status, body) = p.compose("resumed admission", 1_500).await;
     assert!(status.is_client_error(), "refused before the message: {status} {body}");
     assert_eq!(p.spent().await, 2_000, "nothing more paid under a 1500 cap");
+}
+
+/// D7 limit 5 on a resumed admission: the contact announced 1,000 above its
+/// signed quote after the admission went out, so the message is priced at the
+/// announcement. A cap that covers only the signed price pays nothing more; a
+/// cap that covers the announcement pays it. Never the old signed price.
+#[tokio::test]
+async fn resumed_in_flight_admission_pays_a_higher_announcement_or_nothing() {
+    let p = Probe::new(false).await;
+    p.wallet.lose_next.store(true, Ordering::SeqCst);
+    let (status, body) = p.compose("admission outcome lost", 4_000).await;
+    assert!(status.is_server_error(), "{status} {body}");
+    assert_eq!(p.spent().await, 2_000);
+    p.fx.state.peer_prices.update_kind_price(p.contact.peer, 0, 3_000, 850_000).await;
+    let (status, body) = p.compose("covers the signed price only", 2_500).await;
+    assert!(status.is_client_error(), "refused before the message: {status} {body}");
+    assert_eq!(p.spent().await, 2_000, "nothing more paid; never the old signed 2,000");
+    let (status, body) = p.compose("covers the announcement", 10_000).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(p.spent().await, 5_000, "admission once plus the announced 3,000");
 }
 
 #[tokio::test]

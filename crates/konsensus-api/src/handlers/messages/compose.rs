@@ -870,7 +870,7 @@ async fn readmit_then_pay(
         if coverage == SettledCoverage::Consumed {
             reconcile_admission_budget(state, peer_id, debit.reservation().as_ref()).await?;
             super::admission_journal::clear(state, peer_id)?;
-            lock_admission_ledger().quotes.remove(peer_id);
+            { let mut ledger = lock_admission_ledger(); ledger.quotes.remove(peer_id); ledger.message_quotes.remove(peer_id); }
         }
         let mut attempt = FirstContactCharge { operation: charge.operation.clone(), ..Default::default() };
         let mut readmit = Readmit {
@@ -909,8 +909,10 @@ async fn readmit_then_pay(
         charge.readmission_blocks_message = false;
     }
     if covered {
-        if let Some((quoted_kind, price)) = lock_admission_ledger().quotes.get(peer_id) {
-            if Some(*quoted_kind) == kind { charge.message_price = Some(*price); }
+        if let Some(kind) = kind {
+            if let Some(price) = signed_message_price(state, peer_id, kind, QuoteGeneration::Delivering).await? {
+                charge.message_price = Some(signed_or_announced(state, peer_id, kind, tip, price).await);
+            }
         }
     }
     // The stateless admission quote prices chat only. Never substitute it for
@@ -1061,14 +1063,14 @@ async fn try_keysend(
     debit.record_payment(&peer_id.to_hex(), &settled);
 
     let preimage_hex = settled.preimage.ok_or_else(|| {
-        ApiError::PaymentProofUnavailable { amount_msat, reason: "keysend settled but no preimage returned".into() }
+        ApiError::PaymentProofUnavailable { admission: None, amount_msat, reason: "keysend settled but no preimage returned".into() }
     })?;
 
     let preimage_bytes: [u8; 32] = hex::decode(&preimage_hex)
         .ok()
         .and_then(|v| <[u8; 32]>::try_from(v).ok())
         .ok_or_else(|| {
-            ApiError::PaymentProofUnavailable { amount_msat, reason: "malformed proof from settled keysend".into() }
+            ApiError::PaymentProofUnavailable { admission: None, amount_msat, reason: "malformed proof from settled keysend".into() }
         })?;
 
     let hash_bytes: [u8; 32] = Sha256::digest(preimage_bytes).into();
@@ -1499,21 +1501,21 @@ async fn create_payment_proof_via_invoice(
 
     // Extract and validate the preimage.
     let preimage_hex = details.preimage.ok_or_else(|| {
-        ApiError::PaymentProofUnavailable { amount_msat: invoice_amount_msat, reason: "payment succeeded but no preimage returned".into() }
+        ApiError::PaymentProofUnavailable { admission: None, amount_msat: invoice_amount_msat, reason: "payment succeeded but no preimage returned".into() }
     })?;
 
     let preimage_bytes: [u8; 32] = hex::decode(&preimage_hex)
         .ok()
         .and_then(|v| <[u8; 32]>::try_from(v).ok())
         .ok_or_else(|| {
-            ApiError::PaymentProofUnavailable { amount_msat: invoice_amount_msat, reason: "malformed proof from settled invoice payment".into() }
+            ApiError::PaymentProofUnavailable { admission: None, amount_msat: invoice_amount_msat, reason: "malformed proof from settled invoice payment".into() }
         })?;
 
     let hash_bytes: [u8; 32] = Sha256::digest(preimage_bytes).into();
     if hex::encode(hash_bytes) != invoice.payment_hash().to_string()
         || details.payment_hash != invoice.payment_hash().to_string()
         || details.amount_msat != invoice_msat || details.direction != PaymentDirection::Outgoing {
-        return Err(ApiError::PaymentProofUnavailable { amount_msat: invoice_msat, reason: "settled invoice payment identity/proof mismatch".into() });
+        return Err(ApiError::PaymentProofUnavailable { admission: None, amount_msat: invoice_msat, reason: "settled invoice payment identity/proof mismatch".into() });
     }
 
     tracing::info!(
@@ -1726,6 +1728,9 @@ enum SettledCoverage {
 struct AdmissionLedger {
     readmissions: std::collections::HashMap<NodeId, super::admission_journal::ReadmissionSettlement>,
     quotes: std::collections::HashMap<NodeId, (u16, u64)>,
+    /// The bound signed message price of each journaled attempt, mirrored for
+    /// states without a data directory (tests); the journal is read first.
+    message_quotes: std::collections::HashMap<NodeId, super::admission_journal::MessageQuote>,
     entries: std::collections::HashMap<NodeId, AdmissionRecord>,
 }
 
@@ -1881,6 +1886,21 @@ impl AdmissionLedger {
         SettledCoverage::Covered
     }
 
+    /// Whether a settled admission to `peer` belongs to the live connection
+    /// generation ([`SettledCoverage::Covered`] or [`SettledCoverage::Unsent`]),
+    /// without forgetting a consumed one: that is the compose path's to do.
+    fn settled_on_live_generation(&self, peer: &NodeId, connected_since: Option<Instant>, paid_on_live: bool) -> bool {
+        if paid_on_live {
+            return true;
+        }
+        match self.entries.get(peer) {
+            Some(AdmissionRecord::Settled { settled_at, recovered, delivered, .. }) => {
+                !*delivered || !connected_since.is_some_and(|since| *recovered || *settled_at < since)
+            }
+            _ => false,
+        }
+    }
+
     /// What we know about a prior admission to `peer` as of `now`.
     fn prior_admission(&self, peer: &NodeId, now: Instant) -> PriorAdmission {
         match self.entries.get(peer) {
@@ -1934,6 +1954,7 @@ impl AdmissionLedger {
             }
         });
         self.quotes.retain(|peer, _| self.entries.contains_key(peer));
+        self.message_quotes.retain(|peer, _| self.entries.contains_key(peer));
         self.readmissions.retain(|peer, _| self.entries.contains_key(peer));
     }
 }
@@ -2313,6 +2334,7 @@ async fn deliver_settled_admission(
         quote: lock_admission_ledger().quotes.get(peer_id).copied(), envelope: Some(envelope.clone()),
         settled_at_unix: Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()),
         proof_delivered: false,
+        message_quote: previous.as_ref().and_then(|a| a.message_quote.clone()),
     })?;
 
     send_admission_proof(state, peer_id, since, &envelope, |e| {
@@ -2405,6 +2427,21 @@ impl FirstContactCharge {
         if attempt.message_price.is_some() { self.message_price = attempt.message_price; }
         if attempt.message_reserved_all_in.is_some() { self.message_reserved_all_in = attempt.message_reserved_all_in; }
     }
+    /// The structured part of a settled-but-undelivered first contact.
+    fn settled_admission(&self) -> Option<crate::error::SettledAdmission> {
+        self.settled_admission_with(self.message_settled)
+    }
+
+    /// [`Self::settled_admission`] with `message_settled` msat of the message
+    /// paid: once it is, nothing is due for it.
+    fn settled_admission_with(&self, message_settled: u64) -> Option<crate::error::SettledAdmission> {
+        let admission_msat = self.settled_msat.saturating_add(self.prior_settled_msat);
+        (admission_msat > 0).then_some(crate::error::SettledAdmission {
+            admission_msat,
+            message_paid: message_settled > 0,
+            message_due_msat: if message_settled > 0 { Some(0) } else { self.message_price },
+        })
+    }
     pub(crate) fn error(&self, error: ApiError) -> ApiError {
         if self.reserved_msat > self.settled_msat {
             return ApiError::PaymentUnresolved(format!(
@@ -2415,7 +2452,8 @@ impl FirstContactCharge {
         // A recovered admission belongs to an earlier call. A definitive cap
         // or grant refusal before this call paid must retain its API/N2 code.
         if self.settled_msat == 0 && self.message_settled == 0
-            && matches!(error.without_reason(), ApiError::PriceCapExceeded(_) | ApiError::BudgetExceeded(_))
+            && (matches!(error.without_reason(), ApiError::PriceCapExceeded(_) | ApiError::BudgetExceeded(_))
+                || matches!(&error, ApiError::Reasoned { reason, .. } if *reason == REASON_PEER_PRICE_UNKNOWN))
         {
             return error;
         }
@@ -2424,11 +2462,141 @@ impl FirstContactCharge {
         }
         match error {
             ApiError::PaymentUnresolved(reason) => ApiError::PaymentUnresolved(format!("admission settled for {} msat; message outcome unknown: {reason}", self.settled_msat)),
-            ApiError::PaymentProofUnavailable { amount_msat, reason } => ApiError::PaymentProofUnavailable { amount_msat: self.settled_msat.saturating_add(amount_msat), reason },
-            other => ApiError::PaymentProofUnavailable { amount_msat: self.settled_msat + self.message_settled, reason: format!("payment settled but send did not complete (prior admission: {} msat; current call: {} msat): {other}", self.prior_settled_msat, self.settled_msat + self.message_settled) },
+            // Straight from the wallet (no admission summary yet), this is the
+            // message payment: it settled, only its proof is missing or
+            // malformed. It is paid, so the retry must not be told to pay it.
+            ApiError::PaymentProofUnavailable { admission, amount_msat, reason } => ApiError::PaymentProofUnavailable {
+                admission: if admission.is_none() {
+                    self.settled_admission_with(self.message_settled.max(amount_msat))
+                } else {
+                    self.settled_admission()
+                },
+                amount_msat: self.settled_msat.saturating_add(amount_msat),
+                reason,
+            },
+            other => ApiError::PaymentProofUnavailable { admission: self.settled_admission(), amount_msat: self.settled_msat + self.message_settled, reason: format!("payment settled but send did not complete (prior admission: {} msat; current call: {} msat): {other}", self.prior_settled_msat, self.settled_msat + self.message_settled) },
         }
     }
 }
+
+/// A cap refusal after this peer's first-contact admission settled and covers
+/// the live connection (`admitted`): only the message price is due (the retry pays no admission on this
+/// connection), so say so with the amount instead of the plain refusal a
+/// first admission gets.
+fn message_price_due(
+    error: ApiError,
+    state: &AppState,
+    admitted: bool,
+    price_msat: u64,
+    max_routing_fee_msat: Option<u64>,
+) -> ApiError {
+    let mut refusal = error.without_reason();
+    while let ApiError::RoutingFee { source, .. } = refusal { refusal = source.without_reason(); }
+    if !admitted || !matches!(refusal, ApiError::PriceCapExceeded(_)) {
+        return error;
+    }
+    match super::caps::all_in(state, price_msat, max_routing_fee_msat) {
+        Ok(required) => error.with_reason(MESSAGE_PRICE_DUE).with_amount("required_msat", required),
+        Err(_) => error,
+    }
+}
+
+/// Whether a settled admission to `peer` covers the live connection: its proof
+/// went out on it, so a retry owes the message only. A connection that was
+/// replaced since may need admission again; that is the re-admission path's.
+async fn admitted_on_live_connection(state: &AppState, peer: &NodeId) -> bool {
+    state.transport.admission_paid_on_connection(peer).await
+        && matches!(
+            lock_admission_ledger().prior_admission(peer, Instant::now()),
+            PriorAdmission::SettledWithProof(_) | PriorAdmission::SettledNoProof
+        )
+}
+
+
+/// The message price `peer` signed with a settled admission's invoice, usable
+/// for a send only when all of these hold (D7):
+/// - the send is chat, the kind the quote priced;
+/// - the same connection generation: the settled admission covers the live
+///   connection, or its proof has not gone out and goes out on it now (a
+///   proof consumed on an earlier connection drops the quote);
+/// - the signed expiry has not passed, nor the settled admission's life in the
+///   ledger (15 minutes), whichever ends first.
+///
+/// It prices any chat send in that window, not only the resumed one: while it
+/// lives, a lower price could be refused by the peer's gate after a keysend
+/// settles. Where it is used, the message is priced at the higher of it and
+/// the peer's fresh announced price ([`signed_or_announced`]): the two have no
+/// common clock, so neither is known to be newer. A price the recipient
+/// lowered within the quote's life may therefore still be charged at the
+/// higher one.
+///
+/// Otherwise `None`: the caller asks the peer (`PriceQuery`), else refuses
+/// with nothing paid. The quote is read from the admission's journal entry
+/// (or, in a state with no data directory, the same record on the ledger
+/// entry), never from a cache shared across admissions.
+async fn signed_message_price(
+    state: &AppState,
+    peer: &NodeId,
+    kind: u16,
+    generation: QuoteGeneration,
+) -> Result<Option<u64>, ApiError> {
+    if kind != konsensus_core::kind::KIND_CHAT {
+        return Ok(None);
+    }
+    let quote = match super::admission_journal::load(state, peer)? {
+        // An entry journaled before the signed expiry was recorded carries no
+        // expiry: it is treated as expired, never as valid forever.
+        Some(attempt) => attempt.message_quote.map(|q| (q.kind, q.message_msat, q.expires_at_unix)),
+        None if state.data_dir.is_none() => {
+            lock_admission_ledger().message_quotes.get(peer).map(|q| (q.kind, q.message_msat, q.expires_at_unix))
+        }
+        None => None,
+    };
+    let Some((_, price, _)) = quote.filter(|&(quoted, _, expires)| quoted == kind && now_unix() < expires) else {
+        return Ok(None);
+    };
+    let paid_on_live = state.transport.admission_paid_on_connection(peer).await;
+    let prior = lock_admission_ledger().prior_admission(peer, Instant::now());
+    let settled = matches!(prior, PriorAdmission::SettledWithProof(_) | PriorAdmission::SettledNoProof);
+    let live = match generation {
+        QuoteGeneration::Admitted => settled && paid_on_live,
+        // An admission still in flight has sent no proof yet; a settled one
+        // covers the live connection or sends its unsent proof on it now. A
+        // proof consumed on an earlier connection drops the quote with it.
+        QuoteGeneration::Delivering if !settled => {
+            matches!(prior, PriorAdmission::InFlight { .. } | PriorAdmission::DispatchUnknown { .. })
+        }
+        QuoteGeneration::Delivering if paid_on_live => true,
+        QuoteGeneration::Delivering => {
+            let connected_since = state.transport.connected_since(peer).await;
+            lock_admission_ledger().settled_on_live_generation(peer, connected_since, false)
+        }
+    };
+    if !live {
+        return Ok(None);
+    }
+    Ok(Some(price))
+}
+
+/// Which connection generation a signed message price is checked against.
+#[derive(Clone, Copy, Debug)]
+enum QuoteGeneration {
+    /// A send on a session: the live connection must be the one the
+    /// admission's proof admitted (marked paid).
+    Admitted,
+    /// Completing the admission itself: still in flight, or settled and
+    /// covering the live connection or sending its unsent proof on it now.
+    Delivering,
+}
+
+/// The higher of `signed` and the peer's fresh announced price for `kind`.
+async fn signed_or_announced(state: &AppState, peer: &NodeId, kind: u16, tip: &ObservedTip, signed: u64) -> u64 {
+    let announced = state.peer_prices.get_fresh_discounted_peer_price(peer, kind, tip.height(), MAX_PRICE_AGE).await;
+    super::caps::payable(announced.map_or(signed, |announced| announced.max(signed)))
+}
+
+/// Stable `reason` for [`message_price_due`].
+pub(crate) const MESSAGE_PRICE_DUE: &str = "message_price_due";
 
 /// A stranger's quote, validated: the admission invoice and the signed price
 /// of the first message.
@@ -3043,12 +3211,16 @@ async fn first_contact_admission_at(
     if coverage == SettledCoverage::Consumed {
         reconcile_admission_budget(state, peer_id, debit.reservation().as_ref()).await?;
         super::admission_journal::clear(state, peer_id)?;
-        lock_admission_ledger().quotes.remove(peer_id);
+        { let mut ledger = lock_admission_ledger(); ledger.quotes.remove(peer_id); ledger.message_quotes.remove(peer_id); }
     }
-    if let Some((quoted_kind, price)) = lock_admission_ledger().quotes.get(peer_id) {
-        if *quoted_kind == kind {
-            charge.message_price = Some(*price);
-        }
+    // Before this call re-sends anything: the live connection is the one the
+    // settled admission's proof already went out on.
+    // On every branch below (a covered, settled, in-flight or unknown
+    // admission alike) the message is priced at the higher of the signed price
+    // and a fresh announced one (D7), and every caller checks its cap on that.
+    if let Some(price) = signed_message_price(state, peer_id, kind, QuoteGeneration::Delivering).await? {
+        let tip = crate::error::observe_tip(state).await?;
+        charge.message_price = Some(signed_or_announced(state, peer_id, kind, &tip, price).await);
     }
     let prior = lock_admission_ledger().prior_admission(peer_id, Instant::now());
     match prior {
@@ -3429,11 +3601,21 @@ async fn first_contact_admission_at(
             message_may_have_dispatched: false,
             readmission: readmission_event.clone(),
             proof_delivered: false,
+            message_quote: Some(super::admission_journal::MessageQuote {
+                request_id: request_id.clone(),
+                kind,
+                message_msat: message_price,
+                expires_at_unix,
+                operation_id: charge.operation.as_ref().map(|op| op.reservation_link(false).operation_id),
+            }),
         };
     super::admission_journal::save(state, peer_id, &attempt)?;
     lock_admission_ledger()
         .quotes
         .insert(*peer_id, (kind, message_price));
+    if let Some(quote) = attempt.message_quote.clone() {
+        lock_admission_ledger().message_quotes.insert(*peer_id, quote);
+    }
     lock_admission_ledger().record_dispatch_unknown(
         *peer_id,
         bolt11_payment_hash.clone(),
@@ -3674,7 +3856,7 @@ async fn compose_room_member(
                         RoomMemberOutcome::stopped(member, "unknown", 0, "Admission outcome unresolved; message was not dispatched; do not retry".into())
                     },
                     ApiError::PaymentUnresolved(_) => RoomMemberOutcome::stopped(member, "unknown", price_msat, "Payment outcome unresolved; do not retry".into()),
-                    ApiError::PaymentProofUnavailable { amount_msat, reason } => RoomMemberOutcome::stopped(member, "settled", amount_msat.saturating_sub(admission.readmission_msat), reason),
+                    ApiError::PaymentProofUnavailable { amount_msat, reason, .. } => RoomMemberOutcome::stopped(member, "settled", amount_msat.saturating_sub(admission.readmission_msat), reason),
                     _ => RoomMemberOutcome::stopped(member, "refused", 0, "Payment was not dispatched or was confirmed failed".into()),
                 };
             }
@@ -4166,6 +4348,17 @@ pub(super) async fn compose_peer(
             0
         } else if req.kind == konsensus_core::kind::KIND_PAGE_REQUEST {
             crate::handlers::browse::page_price(&state, peer_id, &req.plaintext, req.max_routing_fee_msat, &mut tip).await?
+        } else if !first_contact {
+            match signed_message_price(&state, &peer_id, req.kind, QuoteGeneration::Admitted).await? {
+                // A chat on the connection a settled admission paid, while its
+                // quote lives: the signed price, or the announced one if higher.
+                Some(signed) => {
+                    crate::error::require_money_ready(&state).await?;
+                    if tip.is_none() { tip = Some(crate::error::observe_tip(&state).await?); }
+                    signed_or_announced(&state, &peer_id, req.kind, tip.as_ref().expect("observed tip"), signed).await
+                }
+                None => quoted_price(&state, &peer_id, req.kind, &mut tip, first_contact).await?,
+            }
         } else {
             quoted_price(&state, &peer_id, req.kind, &mut tip, first_contact).await?
         };
@@ -4344,7 +4537,10 @@ pub(super) async fn compose_peer(
             cap = Some(cap.map_or(confirmed.max_total_msat, |asked| asked.min(confirmed.max_total_msat)));
         }
         if !first_contact {
-            super::caps::check_payment(&state, price_msat, req.max_routing_fee_msat, cap)?;
+            if let Err(error) = super::caps::check_payment(&state, price_msat, req.max_routing_fee_msat, cap) {
+                let admitted = admitted_on_live_connection(&state, &peer_id).await;
+                return Err(message_price_due(error, &state, admitted, price_msat, req.max_routing_fee_msat));
+            }
         } else if cap.is_none() {
             auth.refuse_unpriced("first contact requires an aggregate cap")?;
             // The owner's key too: a payment to a peer without an open session
@@ -4479,7 +4675,11 @@ pub(super) async fn compose_peer(
                     if target_price > 0 && tip.is_none() {
                         tip = Some(crate::error::observe_tip(&state).await?);
                     }
-                    price_msat = target_price;
+                    price_msat = match (&tip, admission.prior_settled_msat > 0) {
+                        // A resumed admission's signed price, or a higher fresh announcement.
+                        (Some(tip), true) => signed_or_announced(&state, &peer_id, req.kind, tip, target_price).await,
+                        _ => target_price,
+                    };
                 } else {
                     // A resumed admission may belong to another kind. Never
                     // substitute this node's own price for the target's quote,
@@ -4487,11 +4687,11 @@ pub(super) async fn compose_peer(
                     if tip.is_none() {
                         tip = Some(crate::error::observe_tip(&state).await?);
                     }
-                    price_msat = state.peer_prices.get_fresh_discounted_peer_price(
-                        &peer_id, req.kind, tip.as_ref().expect("observed tip").height(), MAX_PRICE_AGE,
-                    ).await.map(super::caps::payable).ok_or_else(|| ApiError::Lightning(
-                        "prior admission is paid, but the target quote for this kind is unknown".into()
-                    ))?;
+                    // The peer's fresh price, else its answer to a PriceQuery,
+                    // else 409 peer_price_unknown with nothing more paid.
+                    price_msat = super::caps::payable(peer_price(
+                        &state, &peer_id, req.kind, tip.as_ref().expect("observed tip").height(), false,
+                    ).await?);
                 }
 
                 // Poll for the session the target establishes after promotion via
@@ -4534,7 +4734,12 @@ pub(super) async fn compose_peer(
         };
         super::caps::first_contact_total(
             super::caps::all_in(&state, admission.settled_msat, req.max_routing_fee_msat)?,
-            super::caps::all_in(&state, price_msat, req.max_routing_fee_msat)?, cap)?;
+            super::caps::all_in(&state, price_msat, req.max_routing_fee_msat)?, cap)
+            .map_err(|error| if admission.settled_msat == 0 {
+                // A resumed admission, re-delivered on this connection: this call
+                // paid none, only the message is due.
+                message_price_due(error, &state, true, price_msat, req.max_routing_fee_msat)
+            } else { error })?;
         let ciphertext = ratchet_message_to_bytes(&ratchet_msg);
 
         let draft = konsensus_core::UkmEnvelopeBuilder::new(
@@ -4635,7 +4840,7 @@ pub(super) async fn compose_peer(
                 // Paid: publish the call transition before the envelope goes out.
                 let request_hash = super::operations::request_digest(&peer_id, &req).unwrap_or_default();
                 crate::calls::commit_outgoing_for(&state, &auth.user, &peer_id, &req.plaintext, &operation.id, &request_hash).await
-                    .map_err(|e| ApiError::PaymentProofUnavailable { amount_msat, reason: format!("paid call transition failed: {e}") })?;
+                    .map_err(|e| ApiError::PaymentProofUnavailable { admission: None, amount_msat, reason: format!("paid call transition failed: {e}") })?;
             }
             operation.settled_envelope(proof, debit.fee_limit(&state, amount_msat).saturating_add(admission.fee_ceiling_msat)).await?
         };
@@ -5236,6 +5441,43 @@ mod settlement_tests {
 mod admission_tests {
     use super::*;
     use konsensus_core::identity::NodeIdentity;
+
+    #[test]
+    fn a_settled_admission_without_its_message_reports_the_message_still_due() {
+        let charge = FirstContactCharge { settled_msat: 2001, message_price: Some(2000), ..Default::default() };
+        let ApiError::PaymentProofUnavailable { admission: Some(admission), amount_msat, .. } =
+            charge.error(ApiError::Internal("session did not establish".into()))
+        else { panic!("a settled admission stays a settled-send error") };
+        assert_eq!(amount_msat, 2001);
+        assert_eq!(admission, crate::error::SettledAdmission { admission_msat: 2001, message_paid: false, message_due_msat: Some(2000) });
+
+        let resumed = FirstContactCharge { prior_settled_msat: 2001, ..Default::default() };
+        let refusal = ApiError::Conflict("unknown".into()).with_reason(REASON_PEER_PRICE_UNKNOWN);
+        assert!(matches!(resumed.error(refusal), ApiError::Reasoned { reason, .. } if reason == REASON_PEER_PRICE_UNKNOWN),
+            "an unknown price after a resumed admission pays nothing and says so");
+    }
+
+    /// After admission settled, a message payment that settled with a missing
+    /// or malformed preimage is paid: the 502 says so and asks for nothing more.
+    #[test]
+    fn a_message_settled_without_a_usable_proof_is_reported_paid() {
+        for reason in ["payment succeeded but no preimage returned", "malformed proof from settled invoice payment",
+            "keysend settled but no preimage returned", "malformed proof from settled keysend"] {
+            let charge = FirstContactCharge { settled_msat: 3000, message_price: Some(2001), ..Default::default() };
+            let ApiError::PaymentProofUnavailable { admission: Some(admission), amount_msat, .. } =
+                charge.error(ApiError::PaymentProofUnavailable { admission: None, amount_msat: 2001, reason: reason.into() })
+            else { panic!("a settled send error: {reason}") };
+            assert_eq!(amount_msat, 5001, "admission plus the settled message: {reason}");
+            assert_eq!(admission, crate::error::SettledAdmission { admission_msat: 3000, message_paid: true, message_due_msat: Some(0) }, "{reason}");
+        }
+        // A summary already built upstream is kept as it is.
+        let charge = FirstContactCharge { settled_msat: 3000, message_price: Some(2001), ..Default::default() };
+        let upstream = crate::error::SettledAdmission { admission_msat: 3000, message_paid: false, message_due_msat: Some(2001) };
+        let ApiError::PaymentProofUnavailable { admission: Some(admission), .. } =
+            charge.error(ApiError::PaymentProofUnavailable { admission: Some(upstream), amount_msat: 0, reason: "session".into() })
+        else { panic!("a settled send error") };
+        assert!(!admission.message_paid);
+    }
 
     #[test]
     fn reconnect_during_compose_retains_prior_spend_and_unresolved_attempt() {

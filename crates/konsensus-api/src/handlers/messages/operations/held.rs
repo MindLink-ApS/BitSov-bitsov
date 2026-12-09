@@ -380,7 +380,7 @@ pub(super) async fn rehold_if_unpaid(state: &AppState, op: &mut OutboxOperation)
 fn cap_refusal(error: &ApiError) -> bool {
     match error {
         ApiError::PriceCapExceeded(_) => true,
-        ApiError::Reasoned { source, .. } | ApiError::RoutingFee { source, .. } => cap_refusal(source),
+        ApiError::Reasoned { source, .. } | ApiError::Amount { source, .. } | ApiError::RoutingFee { source, .. } => cap_refusal(source),
         _ => false,
     }
 }

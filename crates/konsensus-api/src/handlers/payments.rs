@@ -697,7 +697,7 @@ fn audit_paired_payment<T>(
     while let Some(
         ApiError::RoutingFee { source, .. }
         | ApiError::Operation { source, .. }
-        | ApiError::Reasoned { source, .. },
+        | ApiError::Reasoned { source, .. } | ApiError::Amount { source, .. },
     ) = error
     {
         error = Some(source);

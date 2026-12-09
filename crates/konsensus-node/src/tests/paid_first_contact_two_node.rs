@@ -1109,12 +1109,13 @@ async fn first_contact_delivers_once_with(shape: Shape, order: Order, prices_kno
     // The session holds: the next message pays the message only.
     let (status, body) = net.payer.compose(&payee, "again").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    // With no table held, the payee answered our PriceQuery and we took the
-    // answer on the connection we paid admission on (not peer_price_unknown).
+    // With no table held, the second chat is priced by the message price the
+    // payee signed with the admission, on the connection it paid (D7): no
+    // PriceQuery is needed, and it pays that price (not peer_price_unknown).
     if !prices_known {
         assert!(
-            net.payer.peer_prices.kind_answered_at(&payee, 0).await.is_some(),
-            "{shape:?}/{order:?}: the second send was priced by the payee's answer"
+            net.payer.peer_prices.kind_answered_at(&payee, 0).await.is_none(),
+            "{shape:?}/{order:?}: the second send was priced by the signed admission quote"
         );
     }
     net.payee.delivered_once("again").await;
