@@ -263,9 +263,10 @@ impl AttendeeFailure {
         Self { recipient: peer.to_hex(), payment: "settled", amount_msat, reason: reason.into() }
     }
 
-    /// The room path's classification of a payment error (`compose_room_member`).
+    /// The room path's classification of a payment error (`compose_room_member`),
+    /// read under the routing-fee wrapper every calendar payment error has.
     fn from_payment_error(peer: &NodeId, price_msat: u64, error: &ApiError) -> Self {
-        match error {
+        match error.payment_state() {
             ApiError::PaymentUnresolved(_) => Self {
                 recipient: peer.to_hex(),
                 payment: "unknown",

@@ -29,8 +29,19 @@ const TIP: u64 = 850_000;
 struct Wallet {
     inner: common::CountingLightning,
     keysent_msat: AtomicU64,
-    /// A keysend to this Lightning key fails (no route), and nothing moves.
-    fail_to: std::sync::Mutex<Option<String>>,
+    /// A keysend to this Lightning key ends this way instead of settling.
+    outcome_to: std::sync::Mutex<Option<(String, Outcome)>>,
+}
+
+/// How a keysend to the chosen key ends.
+#[derive(Clone, Copy)]
+enum Outcome {
+    /// Dispatched, then reported failed: nothing moved (`refused`).
+    Failed,
+    /// The backend gives no answer that proves either way (`unknown`).
+    Unresolved,
+    /// Settled, but no preimage came back (`settled`, no proof).
+    NoPreimage,
 }
 
 #[async_trait]
@@ -57,11 +68,25 @@ impl LightningProvider for Wallet {
         self.inner.get_balance_msat().await
     }
     async fn keysend_with_fee_limit(&self, dest: &str, amount: u64, memo: Option<&str>, cap: u64) -> Result<PaymentDetails, LightningError> {
-        if self.fail_to.lock().unwrap().as_deref() == Some(dest) {
-            return Err(LightningError::PaymentFailed("no route".into()));
+        let outcome = self.outcome_to.lock().unwrap().clone().filter(|(key, _)| key == dest).map(|(_, o)| o);
+        if let Some(Outcome::Unresolved) = outcome {
+            return Err(LightningError::PaymentFailed("connection reset reading the payment result".into()));
         }
-        self.keysent_msat.fetch_add(amount, Ordering::SeqCst);
-        self.inner.keysend_with_fee_limit(dest, amount, memo, cap).await
+        let mut details = self.inner.keysend_with_fee_limit(dest, amount, memo, cap).await?;
+        match outcome {
+            Some(Outcome::Failed) => {
+                details.status = PaymentStatus::Failed;
+                details.preimage = None;
+            }
+            Some(Outcome::NoPreimage) => {
+                self.keysent_msat.fetch_add(amount, Ordering::SeqCst);
+                details.preimage = None;
+            }
+            _ => {
+                self.keysent_msat.fetch_add(amount, Ordering::SeqCst);
+            }
+        }
+        Ok(details)
     }
 }
 
@@ -532,11 +557,8 @@ async fn an_offline_attendee_fails_alone_in_an_invite_and_an_update() {
     assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 4 * PEER_PRICE_MSAT);
 }
 
-/// A payment to the middle attendee fails (no route): that attendee fails
-/// alone, `refused` with nothing paid, and the other two are paid and sent.
-/// The request returns 200 with both receipts, never an error after a payment.
-#[tokio::test]
-async fn a_failed_payment_to_one_attendee_fails_it_alone() {
+/// Three attendees with sessions, verified keys and fresh calendar prices.
+async fn paid_trio() -> (Arc<AppState>, Arc<common::ConnectedStubTransport>, Arc<Wallet>, [NodeId; 3]) {
     let wallet = Arc::new(Wallet::default());
     let base = common::test_state_with_lightning(wallet.clone());
     let mut attendees = Vec::new();
@@ -553,17 +575,25 @@ async fn a_failed_payment_to_one_attendee_fails_it_alone() {
         base.peer_ln_pubkeys.lock().await.insert(peer, konsensus_api::state::PeerLightningKey::Verified(key));
         attendees.push(peer);
     }
-    let (first, failing, last) = (attendees[0], attendees[1], attendees[2]);
-    *wallet.fail_to.lock().unwrap() = Some(format!("02{}", "a1".repeat(32)));
     let stub = Arc::new(common::ConnectedStubTransport::new(attendees.clone(), base.invoice_requests.clone()));
     let state = Arc::new(AppState { transport: stub.clone(), ..(*base).clone() });
     for peer in &attendees {
-        state.peer_prices.update_kind_price(*peer, konsensus_core::kind::KIND_CALENDAR_EVENT, PEER_PRICE_MSAT, TIP).await;
+        for kind in [konsensus_core::kind::KIND_CALENDAR_EVENT, konsensus_core::kind::KIND_CALENDAR_UPDATE] {
+            state.peer_prices.update_kind_price(*peer, kind, PEER_PRICE_MSAT, TIP).await;
+        }
     }
+    (state, stub, wallet, [attendees[0], attendees[1], attendees[2]])
+}
 
+/// The middle attendee's keysend ends with `outcome` from now on.
+fn middle_ends(wallet: &Wallet, outcome: Outcome) {
+    *wallet.outcome_to.lock().unwrap() = Some((format!("02{}", "a1".repeat(32)), outcome));
+}
+
+async fn invite_trio(state: &Arc<AppState>, attendees: &[NodeId; 3]) -> (u16, serde_json::Value) {
     let hex: Vec<String> = attendees.iter().map(NodeId::to_hex).collect();
-    let (status, invite) = call(
-        &state,
+    call(
+        state,
         "POST",
         "/api/v1/calendar/events",
         serde_json::json!({
@@ -571,15 +601,90 @@ async fn a_failed_payment_to_one_attendee_fails_it_alone() {
             "tz": "UTC", "attendees": hex,
         }),
     )
-    .await;
+    .await
+}
+
+async fn update_event(state: &Arc<AppState>, invite: &serde_json::Value) -> (u16, serde_json::Value) {
+    let id = invite["event_id"].as_str().unwrap();
+    call(state, "PUT", &format!("/api/v1/calendar/events/{id}"), serde_json::json!({"title": "Moved"})).await
+}
+
+/// The middle attendee alone failed with `payment` and `amount_msat`; the
+/// other two were paid and sent; the action's total counts what moved.
+fn middle_failed_alone(body: &serde_json::Value, attendees: &[NodeId; 3], payment: &str, amount_msat: u64, total_msat: u64) {
+    let [first, middle, last] = attendees;
+    assert_eq!(body["delivered_to"], serde_json::json!([first.to_hex(), last.to_hex()]), "{body}");
+    assert_eq!(body["failed_for"], serde_json::json!([middle.to_hex()]), "{body}");
+    assert_eq!(body["failures"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["failures"][0]["recipient"], middle.to_hex(), "{body}");
+    assert_eq!(body["failures"][0]["payment"], payment, "{body}");
+    assert_eq!(body["failures"][0]["amount_msat"], amount_msat, "{body}");
+    assert_eq!(body["amount_msat"], total_msat, "{body}");
+}
+
+/// A payment to the middle attendee is reported failed: that attendee fails
+/// alone, `refused` with nothing paid, and the other two are paid and sent.
+/// The request returns 200 with both receipts, never an error after a payment.
+#[tokio::test]
+async fn a_failed_payment_to_one_attendee_fails_it_alone() {
+    let (state, stub, wallet, attendees) = paid_trio().await;
+    middle_ends(&wallet, Outcome::Failed);
+    let (status, invite) = invite_trio(&state, &attendees).await;
     assert_eq!(status, 200, "{invite}");
-    assert_eq!(invite["delivered_to"], serde_json::json!([first.to_hex(), last.to_hex()]), "{invite}");
-    assert_eq!(invite["failed_for"], serde_json::json!([failing.to_hex()]), "{invite}");
-    assert_eq!(invite["failures"][0]["recipient"], failing.to_hex(), "{invite}");
-    assert_eq!(invite["failures"][0]["payment"], "refused", "{invite}");
-    assert_eq!(invite["failures"][0]["amount_msat"], 0, "{invite}");
-    assert_eq!(invite["amount_msat"], 2 * PEER_PRICE_MSAT, "{invite}");
-    assert_eq!(wallet.inner.money(), 2, "exactly two payments");
+    middle_failed_alone(&invite, &attendees, "refused", 0, 2 * PEER_PRICE_MSAT);
     assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 2 * PEER_PRICE_MSAT);
     assert_eq!(stub.sent_envelopes.lock().unwrap().len(), 2, "no envelope for the unpaid attendee");
+}
+
+/// Every calendar payment error carries the routing-fee ceiling. A payment
+/// that settled without a proof is still `settled` under it, with what was
+/// paid, and that amount is in the action's total: a retry must not pay it
+/// again.
+#[tokio::test]
+async fn an_invite_reports_a_settled_attendee_without_proof_as_settled() {
+    let (state, stub, wallet, attendees) = paid_trio().await;
+    middle_ends(&wallet, Outcome::NoPreimage);
+    let (status, invite) = invite_trio(&state, &attendees).await;
+    assert_eq!(status, 200, "{invite}");
+    middle_failed_alone(&invite, &attendees, "settled", PEER_PRICE_MSAT, 3 * PEER_PRICE_MSAT);
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 3 * PEER_PRICE_MSAT);
+    assert_eq!(stub.sent_envelopes.lock().unwrap().len(), 2);
+}
+
+/// An unresolved payment under the routing-fee wrapper is `unknown` (do not
+/// retry), with its price, not `refused` with nothing paid.
+#[tokio::test]
+async fn an_invite_reports_an_unresolved_attendee_as_unknown() {
+    let (state, stub, wallet, attendees) = paid_trio().await;
+    middle_ends(&wallet, Outcome::Unresolved);
+    let (status, invite) = invite_trio(&state, &attendees).await;
+    assert_eq!(status, 200, "{invite}");
+    middle_failed_alone(&invite, &attendees, "unknown", PEER_PRICE_MSAT, 2 * PEER_PRICE_MSAT);
+    assert_eq!(stub.sent_envelopes.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_update_reports_a_settled_attendee_without_proof_as_settled() {
+    let (state, stub, wallet, attendees) = paid_trio().await;
+    let (status, invite) = invite_trio(&state, &attendees).await;
+    assert_eq!(status, 200, "{invite}");
+    middle_ends(&wallet, Outcome::NoPreimage);
+    let (status, update) = update_event(&state, &invite).await;
+    assert_eq!(status, 200, "{update}");
+    middle_failed_alone(&update, &attendees, "settled", PEER_PRICE_MSAT, 3 * PEER_PRICE_MSAT);
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 6 * PEER_PRICE_MSAT);
+    assert_eq!(stub.sent_envelopes.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn an_update_reports_an_unresolved_attendee_as_unknown() {
+    let (state, stub, wallet, attendees) = paid_trio().await;
+    let (status, invite) = invite_trio(&state, &attendees).await;
+    assert_eq!(status, 200, "{invite}");
+    middle_ends(&wallet, Outcome::Unresolved);
+    let (status, update) = update_event(&state, &invite).await;
+    assert_eq!(status, 200, "{update}");
+    middle_failed_alone(&update, &attendees, "unknown", PEER_PRICE_MSAT, 2 * PEER_PRICE_MSAT);
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 5 * PEER_PRICE_MSAT);
+    assert_eq!(stub.sent_envelopes.lock().unwrap().len(), 5);
 }

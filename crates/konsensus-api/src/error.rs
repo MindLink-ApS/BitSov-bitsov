@@ -153,6 +153,17 @@ impl ApiError {
     pub(crate) fn is_session_save_failure(&self) -> bool {
         matches!(self, Self::Reasoned { reason, .. } if *reason == SESSION_SAVE_FAILED)
     }
+    /// The payment outcome under any routing-fee, reason or operation
+    /// wrapper, for classifying what moved: `PaymentUnresolved` (unknown),
+    /// `PaymentProofUnavailable` (settled), or anything else (not paid).
+    pub(crate) fn payment_state(&self) -> &Self {
+        match self {
+            Self::RoutingFee { source, .. } | Self::Reasoned { source, .. } | Self::Operation { source, .. } => {
+                source.payment_state()
+            }
+            other => other,
+        }
+    }
     /// The error a `reason` was added to.
     pub(crate) fn without_reason(&self) -> &Self {
         match self { Self::Reasoned { source, .. } => source.without_reason(), other => other }
