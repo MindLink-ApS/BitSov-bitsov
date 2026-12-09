@@ -629,7 +629,6 @@ impl Stale {
     }
 
     /// The zero-cap retry of the same operation: refused, with the amount due.
-    #[allow(dead_code)]
     async fn due(&self) -> u64 {
         let (status, body) = self.send(&self.op, 0).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -645,6 +644,27 @@ impl Stale {
         assert_eq!(body["reason"], "peer_price_unknown", "{body}");
         assert_eq!(self.spent().await, self.admission_msat, "nothing more paid");
     }
+}
+
+/// The app's retry of the same operation: at cap 0 it is refused with the
+/// exact message amount due, and the approved retry pays exactly the signed
+/// message price (2,001 against a 3,000 admission) and no admission again.
+#[tokio::test(start_paused = true)]
+async fn stale_admission_502_then_exact_signed_message_price_then_one_payment() {
+    let (stale, status, body) = Stale::new(3_000, 2_001, 55).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["code"], "payment_settled_send_incomplete", "{body}");
+    assert_eq!(body["admission_paid"], true, "{body}");
+    assert_eq!(body["admission_msat"], 3_000, "{body}");
+    assert_eq!(body["message_paid"], false, "{body}");
+    assert_eq!(body["message_due_msat"], 2_001, "{body}");
+    assert_eq!(body["retry_pays_admission_on_this_connection"], false, "{body}");
+    assert_eq!(stale.spent().await, 3_000);
+
+    assert_eq!(stale.due().await, 2_001, "the signed message price, not the admission price");
+    let (status, body) = stale.send(&stale.op, 20_000).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(stale.spent().await, 5_001, "admission once plus the signed message price");
 }
 
 /// A new message is not the send the quote was signed for: the peer is asked,

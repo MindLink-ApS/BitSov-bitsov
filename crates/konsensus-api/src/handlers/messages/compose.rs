@@ -4267,6 +4267,18 @@ pub(super) async fn compose_peer(
             0
         } else if req.kind == konsensus_core::kind::KIND_PAGE_REQUEST {
             crate::handlers::browse::page_price(&state, peer_id, &req.plaintext, req.max_routing_fee_msat, &mut tip).await?
+        } else if !first_contact {
+            let operation_id = operation.reservation_link(false).operation_id;
+            match signed_message_price(&state, &peer_id, req.kind, Some(&operation_id), 0).await? {
+                // The resumed send of a message whose admission settled on this
+                // connection: its signed price, unless the peer announced one.
+                Some(signed) => {
+                    crate::error::require_money_ready(&state).await?;
+                    if tip.is_none() { tip = Some(crate::error::observe_tip(&state).await?); }
+                    announced_or(&state, &peer_id, req.kind, tip.as_ref().expect("observed tip"), signed).await
+                }
+                None => quoted_price(&state, &peer_id, req.kind, &mut tip, first_contact).await?,
+            }
         } else {
             quoted_price(&state, &peer_id, req.kind, &mut tip, first_contact).await?
         };
