@@ -111,7 +111,7 @@ async fn no_price_from_the_recipient_pays_nothing() {
     let (status, body) = compose(&state, &peer).await;
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["reason"], "peer_price_unknown", "{body}");
-    assert_eq!(price_queries(&stub), 1, "the recipient was asked once");
+    assert_eq!(price_queries(&stub), 2, "the recipient was asked, then once more");
     assert_eq!(wallet.inner.money(), 0, "no payment was dispatched");
     assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 0);
     assert_eq!(wallet.inner.invoices(), 0);
@@ -134,6 +134,26 @@ async fn the_recipients_answer_is_the_price_paid() {
     assert_eq!(price_queries(&stub), 1);
     assert_eq!(wallet.inner.money(), 1, "one payment");
     assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), PEER_PRICE_MSAT, "the recipient's price, not this node's");
+}
+
+/// A recipient that drops the first query (over its answer limit, or the
+/// frame was lost) is asked once more at half the wait, and that answer is
+/// paid.
+#[tokio::test]
+async fn a_dropped_first_query_is_asked_again_and_paid() {
+    let (state, stub, wallet, peer) = contact().await;
+    let (prices, answering) = (state.peer_prices.clone(), stub.clone());
+    tokio::spawn(async move {
+        while price_queries(&answering) < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        prices.update_kind_price(peer, 1, PEER_PRICE_MSAT, TIP).await;
+    });
+    let (status, body) = compose(&state, &peer).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(price_queries(&stub), 2, "one re-send, no more");
+    assert_eq!(wallet.inner.money(), 1, "one payment");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), PEER_PRICE_MSAT);
 }
 
 #[tokio::test]
