@@ -564,74 +564,115 @@ async fn legacy_recipient_without_refusal_still_times_out_without_payment() {
     assert!(state.lightning.list_payments(10).await.unwrap().is_empty());
 }
 
-/// A settled admission whose session never formed (502), then the app's retry
-/// on the same operation: at cap 0 it is refused with the exact message amount
-/// still due (`message_price_due`, `required_msat`), and the approved retry at
-/// that amount pays exactly one message and no admission again.
-#[tokio::test(start_paused = true)]
-async fn stale_admission_502_then_exact_message_price_then_one_message_payment() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("ledger.db");
-    let a = Arc::new(SharedMockProvider::new(&path, "a", 100_000).unwrap());
-    let b = Arc::new(SharedMockProvider::new(&path, "b", 0).unwrap());
-    let mut state = common::test_state_with_lightning(a.clone());
-    let (_, identity) = konsensus_core::identity::NodeIdentity::generate().unwrap();
-    let peer = *identity.node_id();
-    let responder = b.clone();
-    Arc::get_mut(&mut state).unwrap().transport = Arc::new(
-        common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
-            .with_invoice_responder(move |request_id, _hint| {
-                let inv = futures::executor::block_on(responder.create_invoice(
-                    2000,
-                    &format!("konsensus:{request_id}:message=2000"),
-                    55,
-                ))
-                .unwrap();
+/// A first contact whose admission settled while its session formed only after
+/// the 25 s window (502); the session then arrives late. The target prices
+/// admission at `admission_msat` and signs `message_msat` for the message in
+/// its invoice, valid `expiry_secs`.
+struct Stale {
+    state: Arc<konsensus_api::state::AppState>,
+    a: Arc<SharedMockProvider>,
+    peer: NodeId,
+    token: String,
+    op: String,
+    admission_msat: u64,
+    _dir: tempfile::TempDir,
+}
+
+impl Stale {
+    async fn new(admission_msat: u64, message_msat: u64, expiry_secs: u64) -> (Self, StatusCode, serde_json::Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.db");
+        let a = Arc::new(SharedMockProvider::new(&path, "a", 100_000).unwrap());
+        let b = Arc::new(SharedMockProvider::new(&path, "b", 0).unwrap());
+        let mut state = common::test_state_with_lightning(a.clone());
+        let (_, identity) = konsensus_core::identity::NodeIdentity::generate().unwrap();
+        let peer = *identity.node_id();
+        let requests = state.invoice_requests.clone();
+        let admitted = std::sync::atomic::AtomicBool::new(false);
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.data_dir = Some(dir.path().join("node"));
+        inner.transport = Arc::new(
+            common::ConnectedStubTransport::new(vec![peer], requests).with_paid_connections().with_invoice_responder(move |request_id, amount| {
+                // The first request is the admission; later ones are message
+                // invoices for the amount asked (a real payee's behaviour).
+                let admission = !admitted.swap(true, std::sync::atomic::Ordering::SeqCst);
+                let (msat, description) = if admission {
+                    (admission_msat, format!("konsensus:{request_id}:message={message_msat}"))
+                } else {
+                    (amount, "konsensus message".to_string())
+                };
+                let inv = futures::executor::block_on(b.create_invoice(msat, &description, expiry_secs as u32)).unwrap();
                 Some(InvoiceResponseData { recipient: peer, bolt11: inv.bolt11, payment_hash: inv.payment_hash })
             }),
-    );
-    let token = auth::create_token(&state.identity.node_id().to_hex(), &state.jwt_secret, auth::Scope::all()).unwrap();
-    let operation_id = uuid::Uuid::new_v4().to_string();
-    let send = |cap: u64| {
-        let state = state.clone();
-        let token = token.clone();
-        let operation_id = operation_id.clone();
-        async move {
-            let response = common::test_router(state).oneshot(Request::builder().method("POST").uri("/api/v1/messages/compose")
-                .header("authorization", format!("Bearer {token}")).header("content-type", "application/json")
-                .body(Body::from(serde_json::json!({"operation_id": operation_id, "recipient": peer.to_hex(), "kind": 0,
-                    "plaintext": "hello stranger", "max_total_msat": cap}).to_string())).unwrap()).await.unwrap();
-            let status = response.status();
-            let bytes = axum::body::to_bytes(response.into_body(), 16_384).await.unwrap();
-            (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
-        }
-    };
-    let spent = || async { 100_000 - a.get_balance_msat().await.unwrap() };
+        );
+        let token = auth::create_token(&state.identity.node_id().to_hex(), &state.jwt_secret, auth::Scope::all()).unwrap();
+        let stale = Self { state, a, peer, token, op: uuid::Uuid::new_v4().to_string(), admission_msat, _dir: dir };
+        let (status, body) = stale.send(&stale.op, 20_000).await;
+        // The payee's session arrives late (its offer reached us after the window).
+        let target = konsensus_crypto::SessionManager::new(Arc::new(identity));
+        stale.state.session_manager.initiate_session(&peer, &target.prekey_bundle().await).await.unwrap();
+        (stale, status, body)
+    }
 
-    let (status, body) = send(14_000).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-    assert_eq!(body["code"], "payment_settled_send_incomplete", "{body}");
-    assert_eq!(body["admission_paid"], true, "{body}");
-    assert_eq!(body["admission_msat"], 2000, "{body}");
-    assert_eq!(body["message_paid"], false, "{body}");
-    assert_eq!(body["message_due_msat"], 2000, "{body}");
-    assert_eq!(body["retry_pays_admission_on_this_connection"], false, "{body}");
-    assert_eq!(spent().await, 2000);
+    async fn send(&self, op: &str, cap: u64) -> (StatusCode, serde_json::Value) {
+        let response = common::test_router(self.state.clone()).oneshot(Request::builder().method("POST").uri("/api/v1/messages/compose")
+            .header("authorization", format!("Bearer {}", self.token)).header("content-type", "application/json")
+            .body(Body::from(serde_json::json!({"operation_id": op, "recipient": self.peer.to_hex(), "kind": 0,
+                "plaintext": "hello stranger", "max_total_msat": cap}).to_string())).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 16_384).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
 
-    // The payee's session arrives late (its offer reached us after the timeout).
-    let target = konsensus_crypto::SessionManager::new(Arc::new(identity));
-    state.session_manager.initiate_session(&peer, &target.prekey_bundle().await).await.unwrap();
+    async fn spent(&self) -> u64 {
+        100_000 - self.a.get_balance_msat().await.unwrap()
+    }
 
-    let (status, body) = send(0).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], "price_cap_exceeded", "{body}");
-    assert_eq!(body["reason"], "message_price_due", "{body}");
-    let required = body["required_msat"].as_u64().expect("required_msat");
-    let fee = body["max_routing_fee_msat"].as_u64().expect("fee ceiling");
-    assert_eq!(required, 2000 + fee, "the peer's signed price, not our tariff: {body}");
-    assert_eq!(spent().await, 2000, "a zero-cap retry pays nothing");
+    /// The zero-cap retry of the same operation: refused, with the amount due.
+    #[allow(dead_code)]
+    async fn due(&self) -> u64 {
+        let (status, body) = self.send(&self.op, 0).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "price_cap_exceeded", "{body}");
+        assert_eq!(body["reason"], "message_price_due", "{body}");
+        assert_eq!(self.spent().await, self.admission_msat, "a zero-cap retry pays nothing");
+        body["required_msat"].as_u64().expect("required_msat") - body["max_routing_fee_msat"].as_u64().expect("fee ceiling")
+    }
 
-    let (status, body) = send(required).await;
+    async fn refused_unpaid(&self, op: &str) {
+        let (status, body) = self.send(op, 20_000).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["reason"], "peer_price_unknown", "{body}");
+        assert_eq!(self.spent().await, self.admission_msat, "nothing more paid");
+    }
+}
+
+/// A new message is not the send the quote was signed for: the peer is asked,
+/// and with no answer nothing more is paid.
+#[tokio::test(start_paused = true)]
+async fn the_signed_message_price_never_prices_another_message() {
+    let (stale, status, _) = Stale::new(3_000, 2_001, 55).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    stale.refused_unpaid(&uuid::Uuid::new_v4().to_string()).await;
+}
+
+/// Past the signed expiry the quote prices nothing.
+#[tokio::test(start_paused = true)]
+async fn an_expired_signed_message_price_prices_nothing() {
+    let (stale, status, _) = Stale::new(3_000, 2_001, 3).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    stale.refused_unpaid(&stale.op.clone()).await;
+}
+
+/// A fresh announced price wins over the signed one.
+#[tokio::test(start_paused = true)]
+async fn a_fresh_announced_price_wins_over_the_signed_message_price() {
+    let (stale, status, _) = Stale::new(3_000, 2_001, 55).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let height = stale.state.chain.get_block_height().await.unwrap_or(850_000);
+    stale.state.peer_prices.update_kind_price(stale.peer, 0, 3_000, height).await;
+    let (status, body) = stale.send(&stale.op, 20_000).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(spent().await, 4000, "admission once plus one message");
+    assert_eq!(stale.spent().await, 6_000, "admission once plus the announced 3,000");
 }

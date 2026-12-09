@@ -15,6 +15,19 @@ pub(super) struct ReadmissionSettlement {
     pub reported: bool,
 }
 
+/// The message price the target signed with this admission's invoice
+/// (`konsensus:{request_id}:message=<n>`), bound to the send it was asked for.
+/// It prices only the resumed send of that same operation, for that kind,
+/// before it expires (see `compose::signed_message_price`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct MessageQuote {
+    pub request_id: String,
+    pub kind: u16,
+    pub message_msat: u64,
+    pub expires_at_unix: u64,
+    pub operation_id: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Attempt {
     /// False proves the operation-journal handshake has not reached dispatch.
@@ -44,6 +57,8 @@ pub(super) struct Attempt {
     /// consumed, so it is never re-sent on a replacement connection.
     #[serde(default = "legacy_proof_delivered")]
     pub proof_delivered: bool,
+    #[serde(default)]
+    pub message_quote: Option<MessageQuote>,
 }
 fn legacy_proof_delivered() -> bool {
     true
@@ -185,6 +200,7 @@ mod relative_config_tests {
             message_may_have_dispatched: false,
             readmission: None,
             proof_delivered: false,
+            message_quote: None,
         }
     }
 

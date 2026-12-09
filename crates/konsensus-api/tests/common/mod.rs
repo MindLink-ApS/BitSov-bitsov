@@ -1934,6 +1934,10 @@ pub struct ConnectedStubTransport {
     /// Answers a message-kind `PriceQuery` as a connected contact does: see
     /// [`ConnectedStubTransport::answering`]. `None` is a silent peer.
     pub price_answers: std::sync::Mutex<Option<Arc<PriceAnswers>>>,
+    /// `Some`: connections are marked admission-paid (`mark_admission_paid`)
+    /// for the stub's one generation, and the mark is reported back. `None`
+    /// (the default) keeps the trait's never-paid behaviour.
+    pub paid_connections: Option<std::sync::Mutex<std::collections::HashSet<NodeId>>>,
 }
 
 /// Where a stub peer's price answers go, and what it charges.
@@ -1969,6 +1973,7 @@ impl ConnectedStubTransport {
             invoice_refuser: None,
             fail_send_for: std::sync::Mutex::new(Vec::new()),
             drop_answer_for: std::sync::Mutex::new(Vec::new()),
+            paid_connections: None,
             price_answers: std::sync::Mutex::new(None),
         }
     }
@@ -2020,6 +2025,12 @@ impl ConnectedStubTransport {
             .insert(peer, capabilities.iter().map(|c| c.to_string()).collect());
     }
 
+    /// Track admission-paid connections, as the real transport does.
+    pub fn with_paid_connections(mut self) -> Self {
+        self.paid_connections = Some(std::sync::Mutex::new(std::collections::HashSet::new()));
+        self
+    }
+
     pub fn with_invoice_responder(
         mut self,
         responder: impl Fn(String, u64) -> Option<konsensus_api::state::InvoiceResponseData>
@@ -2034,6 +2045,18 @@ impl ConnectedStubTransport {
 
 #[async_trait]
 impl MessageTransport for ConnectedStubTransport {
+    async fn mark_admission_paid(&self, peer: &NodeId, since: std::time::Instant) {
+        if let Some(paid) = &self.paid_connections {
+            if self.since == Some(since) && self.connected.lock().unwrap().contains(peer) {
+                paid.lock().unwrap().insert(*peer);
+            }
+        }
+    }
+
+    async fn admission_paid_on_connection(&self, peer: &NodeId) -> bool {
+        self.paid_connections.as_ref().is_some_and(|paid| paid.lock().unwrap().contains(peer))
+    }
+
     async fn send(&self, peer: &NodeId, envelope: &UkmEnvelope) -> Result<(), TransportError> {
         if !self.connected.lock().unwrap().contains(peer) {
             return Err(TransportError::NotConnected(peer.to_hex()));
