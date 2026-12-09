@@ -4607,6 +4607,13 @@ pub(super) async fn compose_peer(
             Err(ApiError::PaymentUnresolved(_)) if admission.current_dispatch => {},
             Err(ApiError::PaymentProofUnavailable { amount_msat, .. }) => debit.settled(&peer_key, amount_msat.saturating_sub(admission.readmission_msat)),
             Err(_) if req.kind == konsensus_core::kind::KIND_CALL_BLOCK => operation.release_call_debit(&debit, &peer_key).await,
+            // Refused before dispatch: this call paid nothing, so it is not a
+            // failed payment for the grant's pause (e.g. a session handover).
+            // The guard is `FirstContactCharge::error` above: once this call
+            // has a settled or in-flight admission or message, it turns every
+            // error, a NotDispatched included, into PaymentProofUnavailable or
+            // PaymentUnresolved, so a call that paid never reaches this arm.
+            Err(error) if matches!(error.without_reason(), ApiError::NotDispatched(_)) => debit.refused_unpaid(&peer_key),
             Err(_) => debit.released(&peer_key),
         }
         let message_msat = admission.message_authorized.unwrap_or(price_msat);
@@ -5130,6 +5137,23 @@ mod admission_tests {
         let mut settled = FirstContactCharge { reserved_msat: 7000, settled_msat: 7000, ..Default::default() };
         settled.include_attempt(FirstContactCharge { reserved_msat: 7000, settled_msat: 7000, ..Default::default() });
         assert!(matches!(settled.error(ApiError::Internal("message failed".into())), ApiError::PaymentProofUnavailable { amount_msat: 14000, .. }));
+    }
+
+    /// Pins the guard for compose's `refused_unpaid` arm: a NotDispatched
+    /// refusal (a session handover here) after this call settled or
+    /// dispatched anything never stays NotDispatched, so the debit settles or
+    /// stays reserved instead of being released as unpaid.
+    #[test]
+    fn a_refusal_after_this_call_paid_is_never_reported_unpaid() {
+        let handover = || ApiError::NotDispatched("handover".into()).with_reason("session_handover");
+        let message = FirstContactCharge { message_settled: 2000, ..Default::default() };
+        assert!(matches!(message.error(handover()), ApiError::PaymentProofUnavailable { amount_msat: 2000, .. }));
+        let admission = FirstContactCharge { reserved_msat: 7000, settled_msat: 7000, ..Default::default() };
+        assert!(matches!(admission.error(handover()), ApiError::PaymentProofUnavailable { amount_msat: 7000, .. }));
+        let in_flight = FirstContactCharge { reserved_msat: 7000, current_dispatch: true, ..Default::default() };
+        assert!(matches!(in_flight.error(handover()), ApiError::PaymentUnresolved(_)));
+        // Control: a call that paid nothing keeps the refusal as it is.
+        assert!(matches!(FirstContactCharge::default().error(handover()).without_reason(), ApiError::NotDispatched(_)));
     }
 
     /// The admission amount must come from OUR pricing (peer-announced if fresh,
