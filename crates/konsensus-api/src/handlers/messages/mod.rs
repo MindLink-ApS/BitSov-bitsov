@@ -33,7 +33,7 @@ mod receive;
 mod resync;
 mod send;
 
-pub use compose::{create_payment_proof, ComposeRequest, ComposeResponse};
+pub use compose::{create_payment_proof, ComposeRequest, ComposeResponse, CALL_MINUTES_CAPABILITY};
 pub(crate) use compose::{
     create_metered_payment_proof, create_payment_proof_with_fee_report, FirstContactCharge,
     Readmission, SettlementPoll, SettlementUpdates,

@@ -66,6 +66,20 @@ also live on the corresponding GitHub pre-release pages.
   (`max_hold_msat`); a call covers at most 240 minutes in all. A refused
   renewal changes nothing, and the call ends at its paid boundary with
   `duration_cap` as before. No migration and no wire change.
+- Calls: a paired app's call offer (kind 400) may ask for fewer paid minutes
+  than the node's `[calls] max_call_minutes` with the new optional
+  `max_call_minutes` compose field (capability `call_minutes_request_v1`).
+  The node holds only those minutes, pins them on the call's hold, and ends
+  the call at them exactly as at its own limit (`call_duration_cap`, closing
+  hangup `duration_cap`). This lets a contact added through a first contact,
+  whose contact budget cannot hold a 60-minute call, be called for the minutes
+  it can hold. No budget, contact budget, breaker or per-payment limit changes.
+  Absent, the node's own limit applies as before; the offer sent to the other
+  node is unchanged. Values outside 1 to the node's limit, on any other kind,
+  or from an owner session are refused before anything is held or paid.
+  A call that asked for fewer minutes is never renewed: `POST
+  /api/v1/calls/renew` refuses it with `call_minutes_asked` and reserves
+  nothing, and its hold shows `minutes_asked: true`.
 - Fresh Full `init` and `restore` start on the owner's own chain tip: `[chain]
   backend = "bitcoind"` on loopback with the Core RPC port and cookie path of
   the chosen `--network` (signet `38332` and `signet/.cookie`, regtest

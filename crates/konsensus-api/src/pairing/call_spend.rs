@@ -289,6 +289,10 @@ impl PairingService {
         if call.closed {
             return Err(CallRenewRefusal::Closed);
         }
+        // The app chose these minutes: the call ends at them, never renewed.
+        if call.terms.minutes_asked {
+            return Err(CallRenewRefusal::MinutesAsked { max_call_minutes: call.terms.max_call_minutes });
+        }
         let renewed = from_minutes.checked_add(add_minutes);
         if renewed == Some(call.terms.max_call_minutes) && add_minutes > 0 {
             return Ok(call.status());
@@ -791,6 +795,8 @@ pub(crate) enum CallRenewRefusal {
     Closed,
     /// The hold's minutes are not the ones the caller saw.
     Stale { max_call_minutes: u16 },
+    /// The app asked for this call's minutes below the node's limit.
+    MinutesAsked { max_call_minutes: u16 },
     /// The renewed call would pass the owner's `[calls]
     /// max_renewed_call_minutes`.
     TotalCap { max_minutes: u16 },
