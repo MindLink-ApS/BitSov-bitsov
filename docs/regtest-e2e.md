@@ -98,6 +98,20 @@ REGTEST_TEST=regtest_e2e::real_ldk_predispatch_refusal \
   scripts/regress/regtest_e2e.sh
 ```
 
+The runner prints `Revision: <git HEAD>` first (`-dirty` when tracked files
+are modified), so every log names what it proves. A run in which no test
+started fails (`REGTEST-E2E FAIL: no test ran for filter ...`, exit 1): a
+filter that matches nothing is not a pass. `REGTEST_TEST` is a Cargo name
+filter, so it also runs every test whose path starts with it; set
+`REGTEST_EXACT=1` to run only the test it names exactly. With
+`REGTEST_LOG_DIR` the runner also writes the run to
+`<filter>-<revision>.log` in that directory:
+
+```sh
+REGTEST_TEST=regtest_e2e::real_ldk_regtest_three_hop_line REGTEST_EXACT=1 \
+REGTEST_LOG_DIR=/path/to/evidence scripts/regress/regtest_e2e.sh
+```
+
 For LDK/app detail on a failure:
 
 ```sh
