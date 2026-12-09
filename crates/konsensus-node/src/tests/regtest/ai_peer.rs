@@ -1873,3 +1873,177 @@ async fn automated_and_owner_senders_have_identical_stranger_records() {
     h_human.shutdown().await.unwrap();
     c.stop().unwrap();
 }
+
+/// The owner runs this process outside the AI client's sandbox. Only its output
+/// file crosses that boundary; no owner token or node-directory access is given
+/// to the client. A wrong proof, leaked secret, permissive file, or elevated token
+/// must break this scenario.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "local Bitcoin Core + electrs; scripts/regress/ai_peer_e2e.sh"]
+async fn owner_local_pairing_helper_exports_read_receive_credentials() {
+    use axum::{body::Body, middleware, response::Response};
+    use base64::Engine;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    let mut steps = Steps::new();
+    let helper = std::env::var_os("AI_PEER_PAIR_HELPER")
+        .map(PathBuf::from)
+        .expect("run scripts/regress/ai_peer_e2e.sh to build and select local_pair");
+    assert!(helper.is_file(), "local_pair example must be built first");
+    let chain = infra::Chain::start().await;
+    let node_dir = tempfile::tempdir().unwrap();
+    let output_dir = tempfile::tempdir().unwrap();
+    crate::config::NodeConfig::default_for_tier_on_network(
+        crate::config::NodeTier::Full,
+        "regtest",
+        PathBuf::from("/dev/null"),
+        node_dir.path(),
+    )
+    .unwrap()
+    .save(&node_dir.path().join("konsensus.toml"))
+    .unwrap();
+    let config = infra::lightning_config(node_dir.path(), &chain.url);
+    let wallet = Arc::new(LdkProvider::new(config).await.unwrap());
+    let node = app::App::start(node_dir.path(), &chain, wallet.clone()).await;
+    // The fixture already has a paired app; the owner opens the window before
+    // pairing another client, just as on an initialized production node.
+    node.service.open_pairing_window(Duration::from_secs(60));
+
+    // Observe the actual challenge before confirm consumes its file. The
+    // middleware forwards the real production response without changing it.
+    let challenges = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let captured = challenges.clone();
+    let router = konsensus_api::build_router(node.state.clone()).layer(middleware::from_fn(
+        move |request: axum::extract::Request, next: middleware::Next| {
+            let captured = captured.clone();
+            async move {
+                let pairing = request.uri().path() == "/api/v1/pair/request";
+                let response = next.run(request).await;
+                if !pairing || !response.status().is_success() {
+                    return response;
+                }
+                let (parts, body) = response.into_parts();
+                let bytes = axum::body::to_bytes(body, 16_384).await.unwrap();
+                let pending: Value = serde_json::from_slice(&bytes).unwrap();
+                let challenge = std::fs::read(pending["challenge_path"].as_str().unwrap()).unwrap();
+                captured.lock().unwrap().push(challenge);
+                Response::from_parts(parts, Body::from(bytes))
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stopped.await;
+        })
+        .await
+        .unwrap();
+    });
+    let output = tokio::process::Command::new(helper)
+        .arg("--api")
+        .arg(&api)
+        .arg("--data-dir")
+        .arg(node_dir.path())
+        .arg("--output-dir")
+        .arg(output_dir.path())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    // Never include captured streams or credential values in failure messages.
+    assert!(output.status.success(), "local_pair failed");
+    assert!(output.stderr.is_empty(), "helper wrote to stderr");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("safe JSON report");
+    let fields = report.as_object().unwrap();
+    assert_eq!(fields.len(), 3);
+    assert!(fields.contains_key("client_id"));
+    assert!(fields.contains_key("pair_id"));
+    assert!(fields.contains_key("file_path"));
+    let path = PathBuf::from(report["file_path"].as_str().unwrap());
+    let metadata = std::fs::symlink_metadata(&path).unwrap();
+    assert!(metadata.file_type().is_file());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    let path = path.canonicalize().unwrap();
+    assert!(path.starts_with(output_dir.path().canonicalize().unwrap()));
+    assert!(!path.starts_with(node_dir.path().canonicalize().unwrap()));
+    assert_eq!(std::fs::read_dir(output_dir.path()).unwrap().count(), 1);
+    let credentials: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let token = credentials["token"].as_str().unwrap();
+    let key_hex = credentials["client_secret_key_hex"].as_str().unwrap();
+    let key_bytes = hex::decode(key_hex).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(key_bytes.as_slice().try_into().unwrap());
+    let public = key.verifying_key().to_bytes();
+    assert!(credentials["client_id"] == report["client_id"]);
+    assert!(
+        credentials["client_id"]
+            == konsensus_api::pairing::client_id_from_pubkey(&hex::encode(public))
+    );
+    assert_eq!(credentials["scopes"], json!(["read", "receive"]));
+    assert!(credentials["expires_at"].as_i64().unwrap() > chrono::Utc::now().timestamp());
+    let mut secrets = vec![token.as_bytes().to_vec(), key_bytes, public.to_vec()];
+    let challenges = challenges.lock().unwrap().clone();
+    assert_eq!(challenges.len(), 1);
+    secrets.extend(challenges);
+    for secret in secrets {
+        for encoding in [
+            secret.clone(),
+            hex::encode(&secret).into_bytes(),
+            base64::engine::general_purpose::STANDARD
+                .encode(&secret)
+                .into_bytes(),
+        ] {
+            assert!(!encoding.is_empty());
+            for stream in [&output.stdout, &output.stderr] {
+                assert!(
+                    !stream.windows(encoding.len()).any(|part| part == encoding),
+                    "helper leaked secret bytes"
+                );
+            }
+        }
+    }
+    assert!(!node
+        .service
+        .dir()
+        .join(format!("challenge-{}", report["pair_id"].as_str().unwrap()))
+        .exists());
+    steps.pass("owner helper exported private credentials without printing secrets");
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let status = http
+        .get(format!("{api}/api/v1/status"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status.status(), StatusCode::OK);
+    let refused = http
+        .post(format!("{api}/api/v1/messages/compose"))
+        .bearer_auth(token)
+        .json(&request(
+            90,
+            node.state.identity.node_id(),
+            "no spend authority",
+            FIRST_CONTACT,
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        refused.text().await.unwrap(),
+        "token lacks required scope: spend"
+    );
+    steps.pass("exported read+receive token reads status and cannot compose");
+    let _ = shutdown.send(());
+    server.await.unwrap();
+    node.stop().await;
+    wallet.shutdown().await.unwrap();
+}
