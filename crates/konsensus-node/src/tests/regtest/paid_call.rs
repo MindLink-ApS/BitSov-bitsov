@@ -152,26 +152,79 @@ pub(super) struct Pair {
     pub callee: app::App,
     pub a: Arc<LdkProvider>,
     pub b: Arc<LdkProvider>,
+    callee_dir: std::path::PathBuf,
+    caller_dir: std::path::PathBuf,
     _dirs: [tempfile::TempDir; 2],
     _chain: infra::Chain,
 }
 
 impl Pair {
-    pub async fn start(
-        caller_calls: app::CallOptions,
-        callee_calls: app::CallOptions,
-        approval_keys: [Option<ed25519_dalek::VerifyingKey>; 2],
-        fee_policy: konsensus_core::traits::lightning::RoutingFeePolicy,
+    /// Stop the callee's node and start it again with the same identity and
+    /// wallet. `data_dir: None` keeps its data directory (a normal restart);
+    /// `Some(dir)` starts it on an empty one, as a restore from the recovery
+    /// words does: same identity, no stored sessions, contacts or pairing.
+    pub(super) async fn restart_callee(
+        self,
+        calls: app::CallOptions,
+        owner_approval_key: Option<ed25519_dalek::VerifyingKey>,
+        data_dir: Option<&std::path::Path>,
     ) -> Self {
-        Self::start_ordered(caller_calls, callee_calls, approval_keys, fee_policy, false).await
+        self.restart(false, calls, owner_approval_key, data_dir).await
     }
 
-    async fn start_ordered(
+    /// [`Self::restart_callee`] for the caller (the payer).
+    pub(super) async fn restart_caller(
+        self,
+        calls: app::CallOptions,
+        owner_approval_key: Option<ed25519_dalek::VerifyingKey>,
+        data_dir: Option<&std::path::Path>,
+    ) -> Self {
+        self.restart(true, calls, owner_approval_key, data_dir).await
+    }
+
+    async fn restart(
+        self,
+        caller_side: bool,
+        calls: app::CallOptions,
+        owner_approval_key: Option<ed25519_dalek::VerifyingKey>,
+        data_dir: Option<&std::path::Path>,
+    ) -> Self {
+        let Self { caller, callee, a, b, mut callee_dir, mut caller_dir, _dirs, _chain } = self;
+        let side = usize::from(!caller_side);
+        let mut nodes = [Some(caller), Some(callee)];
+        let node = nodes[side].take().expect("node");
+        let (wallet, kept) = if caller_side { (a.clone(), &mut caller_dir) } else { (b.clone(), &mut callee_dir) };
+        let identity = node.state.identity.clone();
+        node.stop().await;
+        let dir = data_dir.map_or(kept.clone(), std::path::Path::to_path_buf);
+        let started = app::App::start_with_options(
+            &dir,
+            &_chain,
+            wallet,
+            Some(app::Options {
+                identity,
+                chain_url: _chain.api_url.clone(),
+                calls: Some(calls),
+                readiness_gated: false,
+                owner_approval_key,
+                chain: None,
+            }),
+        )
+        .await;
+        *kept = dir;
+        nodes[side] = Some(started);
+        let [caller, callee] = nodes.map(|node| node.expect("node"));
+        Self { caller, callee, a, b, callee_dir, caller_dir, _dirs, _chain }
+    }
+
+    /// A paid-call pair. `caller_higher` pins the NodeId order: `Some(true)`
+    /// gives the caller the higher NodeId, `Some(false)` the lower; `None` leaves it random.
+    pub(super) async fn start_ordered(
         caller_calls: app::CallOptions,
         callee_calls: app::CallOptions,
         approval_keys: [Option<ed25519_dalek::VerifyingKey>; 2],
         fee_policy: konsensus_core::traits::lightning::RoutingFeePolicy,
-        caller_higher: bool,
+        caller_higher: Option<bool>,
     ) -> Self {
         let chain = infra::Chain::start().await;
         let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
@@ -184,7 +237,12 @@ impl Pair {
                 .node_id()
         };
         // Who holds the lower NodeId decides who runs X3DH.
-        let (first, second) = if caller_higher && identity(0).as_bytes() < identity(1).as_bytes() {
+        let swap = match caller_higher {
+            Some(true) => identity(0).as_bytes() < identity(1).as_bytes(),
+            Some(false) => identity(0).as_bytes() > identity(1).as_bytes(),
+            None => false,
+        };
+        let (first, second) = if swap {
             (1, 0)
         } else {
             (0, 1)
@@ -274,6 +332,8 @@ impl Pair {
             callee,
             a,
             b,
+            callee_dir: dirs[second].path().to_path_buf(),
+            caller_dir: dirs[first].path().to_path_buf(),
             _dirs: dirs,
             _chain: chain,
         }
@@ -303,6 +363,7 @@ async fn lane(max_minutes: u16, caller_higher: bool) -> Lane {
         b,
         _dirs,
         _chain,
+        ..
     } = Pair::start_ordered(
         app::CallOptions {
             block_msat: 7_001,
@@ -318,7 +379,7 @@ async fn lane(max_minutes: u16, caller_higher: bool) -> Lane {
         },
         [None; 2],
         three_node::direct_channel_fee_policy(),
-        caller_higher,
+        caller_higher.then_some(true),
     )
     .await;
     let aid = *caller.state.identity.node_id();

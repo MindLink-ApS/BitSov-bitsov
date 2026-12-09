@@ -396,6 +396,9 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                     // is promoted. In Whitelist mode `privileged` is always true, so
                     // this is byte-identical to pre-M1b.
                     ControlEvent::PeerConnected { peer_id, privileged } => {
+                        // Offers counted on the previous connection prove nothing
+                        // about this one.
+                        offer_witness.forget(&peer_id);
                         if !privileged {
                             repair_wake.notify_one();
                             debug!(peer = %peer_id, "PriceOpen: unprivileged peer connected — withholding prekey/onboarding until payment");
@@ -787,10 +790,8 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                     last_negotiation.clear();
                 }
                 offer_witness.prune(std::time::Instant::now());
-                if offer_witness.len() > MAX_COOLDOWN_ENTRIES {
-                    warn!(len = offer_witness.len(), cap = MAX_COOLDOWN_ENTRIES, "offer witness exceeded cap, clearing");
-                    offer_witness.clear();
-                }
+                // The witness bounds itself (`MAX_OFFER_WITNESS_PEERS`); never
+                // cleared here, so the once-a-minute limit holds under a burst.
                 if connections_checked.len() > MAX_COOLDOWN_ENTRIES {
                     connections_checked.clear();
                 }
@@ -1054,18 +1055,6 @@ async fn handle_prekey_offer(
     connection: &konsensus_message::ConnectionContext,
     received_at: std::time::Instant,
 ) {
-    // Rate-limit session re-negotiation per peer.
-    if let Some(last) = last_negotiation.get(peer_id) {
-        if last.elapsed() < SESSION_NEGOTIATION_COOLDOWN {
-            warn!(
-                peer = %peer_id,
-                "session re-negotiation throttled (cooldown {}s)",
-                SESSION_NEGOTIATION_COOLDOWN.as_secs()
-            );
-            return;
-        }
-    }
-
     // Deterministic tiebreaker: lower NodeId initiates X3DH
     if our_node_id.as_bytes() >= peer_id.as_bytes() {
         debug!(
@@ -1107,15 +1096,53 @@ async fn handle_prekey_offer(
 
     // A bundle says nothing about whether it is fresh, and a healthy session must
     // not be put at risk by one stale frame. So act at once only with no session, or
-    // one marked or still unconfirmed. Otherwise ask for a second offer on this
-    // connection: a peer that needs a new session offers on every self-heal tick.
+    // one marked or still unconfirmed. A healthy one is replaced only on proof, on
+    // this connection, that the peer lost it: two offers at least
+    // [`OFFER_PROOF_SPACING`] apart, with nothing showing the session in between
+    // (a message from the peer read under it, or its confirmation). A peer that
+    // holds the session offers once, on connect; one that lost it offers on every
+    // self-heal tick.
+    //
+    // Offers are counted before the negotiation cooldown below, so the connect
+    // offer counts. Such a peer is otherwise stuck: a payer restored from its
+    // recovery words pays admission, then waits for a session only this side can
+    // start. At most one healthy session per peer is replaced this way in
+    // [`FORCED_REKEY_INTERVAL`], and the replacement takes over only on the
+    // peer's SessionAck. Ages count from when the frame came off its connection.
     let healthy = session_manager.has_session(peer_id).await
         && !session_manager.needs_renegotiation(peer_id).await
         && !session_manager.awaiting_confirmation(peer_id).await;
-    // Both ages count from when the frame came off its connection: an offer that sat in
-    // the queue while the connection grew old is still the offer it was.
-    if healthy && !offer_witness.second_spaced_offer(peer_id, connection.generation, received_at) {
-        debug!(peer = %peer_id, "prekey offer not acted on; the session is healthy");
+    if healthy {
+        let offered_twice = match offer_witness.second_spaced_offer(peer_id, connection.generation, received_at) {
+            Some(first) if session_manager.progressed_since(peer_id, first).await => {
+                offer_witness.restart(peer_id, connection.generation, received_at);
+                false
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if !offered_twice {
+            debug!(peer = %peer_id, "prekey offer not acted on; the session is healthy");
+            return;
+        }
+        if !offer_witness.may_force(peer_id, received_at) {
+            debug!(peer = %peer_id, "prekey offer not acted on; a healthy session was replaced recently");
+            return;
+        }
+        if !throttled(peer_id, last_negotiation) {
+            if !offer_witness.forced(peer_id, received_at) {
+                debug!(peer = %peer_id, "prekey offer not acted on; too many peers to track replacements for");
+                return;
+            }
+            info!(peer = %peer_id, "the peer offered twice on this connection; it lost its session, replacing ours");
+        }
+    }
+    if throttled(peer_id, last_negotiation) {
+        warn!(
+            peer = %peer_id,
+            "session re-negotiation throttled (cooldown {}s)",
+            SESSION_NEGOTIATION_COOLDOWN.as_secs()
+        );
         return;
     }
     offer_witness.forget(peer_id);
@@ -1168,51 +1195,86 @@ fn key_is_the_hello_key(hex_key: &str, connection: &konsensus_message::Connectio
 }
 
 
-/// Offers seen for peers whose session looks healthy. See [`Self::second_spaced_offer`].
+/// Whether a session negotiation with `peer` started within the cooldown.
+fn throttled(peer: &NodeId, last_negotiation: &std::collections::HashMap<NodeId, tokio::time::Instant>) -> bool {
+    last_negotiation.get(peer).is_some_and(|last| last.elapsed() < SESSION_NEGOTIATION_COOLDOWN)
+}
+
+/// Least time between two offers on one connection that together show the peer
+/// lost its session. A peer that holds it offers once, on connect.
+const OFFER_PROOF_SPACING: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A healthy session with one peer is replaced on proof of loss at most once
+/// in this time.
+const FORCED_REKEY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Most peers the offer witness tracks, in each of its maps. One entry per
+/// peer; a peer with no slot is never counted or replaced (fails closed:
+/// its healthy session stays).
+const MAX_OFFER_WITNESS_PEERS: usize = 1024;
+
+/// Offers seen for peers whose session looks healthy, and when one of those
+/// sessions was last replaced. See [`Self::second_spaced_offer`].
 #[derive(Default)]
 struct OfferWitness {
     /// peer -> (the connection the offer came on, when it was counted)
     first: std::collections::HashMap<NodeId, (std::time::Instant, std::time::Instant)>,
+    /// peer -> when a healthy session with it was last replaced on proof of loss
+    forced: std::collections::HashMap<NodeId, std::time::Instant>,
 }
 
 impl OfferWitness {
-    /// Whether this offer is the second on `connection`, at least one self-heal tick
-    /// after the first and within [`OFFER_WITNESS_WINDOW`] of it. An offer on a
-    /// connection younger than the negotiation cooldown does not count: both sides
-    /// offer on connect, and that offer plus one stale frame must not add up.
-    fn second_spaced_offer(&mut self, peer: &NodeId, connection: std::time::Instant, now: std::time::Instant) -> bool {
-        if now.saturating_duration_since(connection) < SESSION_NEGOTIATION_COOLDOWN {
-            return false;
-        }
-        match self.first.get(peer) {
-            Some((seen_on, first)) if *seen_on == connection => {
-                let spacing = now.saturating_duration_since(*first);
-                if spacing < SESSION_SELF_HEAL_INTERVAL {
-                    return false;
-                }
-                if spacing <= OFFER_WITNESS_WINDOW {
-                    self.first.remove(peer);
-                    return true;
-                }
+    /// Count an offer on `connection`. When it is at least [`OFFER_PROOF_SPACING`]
+    /// after the first counted on the same connection, and within
+    /// [`OFFER_WITNESS_WINDOW`] of it, returns when that first one was. The first
+    /// is kept until [`Self::forget`] or [`Self::restart`].
+    fn second_spaced_offer(
+        &mut self,
+        peer: &NodeId,
+        connection: std::time::Instant,
+        now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        if let Some((seen_on, first)) = self.first.get(peer) {
+            let spacing = now.saturating_duration_since(*first);
+            if *seen_on == connection && spacing <= OFFER_WITNESS_WINDOW {
+                return (spacing >= OFFER_PROOF_SPACING).then_some(*first);
             }
-            _ => {}
         }
         // A peer that is not already recorded does not get a slot once the map is
         // full, so the burst cannot grow it. Missing a slot only keeps a healthy
         // session in place.
-        if self.first.len() >= MAX_COOLDOWN_ENTRIES && !self.first.contains_key(peer) {
-            return false;
+        if self.first.len() >= MAX_OFFER_WITNESS_PEERS && !self.first.contains_key(peer) {
+            return None;
         }
         self.first.insert(*peer, (connection, now));
-        false
+        None
     }
 
+    /// Count this offer as the first on `connection`, dropping any earlier one.
+    fn restart(&mut self, peer: &NodeId, connection: std::time::Instant, now: std::time::Instant) {
+        self.first.insert(*peer, (connection, now));
+    }
+
+    /// Whether a healthy session with `peer` may be replaced on proof of loss now.
+    fn may_force(&self, peer: &NodeId, now: std::time::Instant) -> bool {
+        self.forced.get(peer).is_none_or(|at| now.saturating_duration_since(*at) >= FORCED_REKEY_INTERVAL)
+    }
+
+    /// Record that a healthy session with `peer` is replaced on proof of loss
+    /// now. False, and nothing recorded, when the map is full: the caller then
+    /// leaves the session alone, so the once-a-minute limit always holds.
+    #[must_use]
+    fn forced(&mut self, peer: &NodeId, now: std::time::Instant) -> bool {
+        if self.forced.len() >= MAX_OFFER_WITNESS_PEERS && !self.forced.contains_key(peer) {
+            return false;
+        }
+        self.forced.insert(*peer, now);
+        true
+    }
+
+    #[cfg(test)]
     fn len(&self) -> usize {
-        self.first.len()
-    }
-
-    fn clear(&mut self) {
-        self.first.clear();
+        self.first.len().max(self.forced.len())
     }
 
     fn forget(&mut self, peer: &NodeId) {
@@ -1221,6 +1283,7 @@ impl OfferWitness {
 
     fn prune(&mut self, now: std::time::Instant) {
         self.first.retain(|_, (_, first)| now.saturating_duration_since(*first) <= OFFER_WITNESS_WINDOW);
+        self.forced.retain(|_, at| now.saturating_duration_since(*at) < FORCED_REKEY_INTERVAL);
     }
 }
 

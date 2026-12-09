@@ -2375,6 +2375,45 @@ async fn p2_replacement_after_classification_readmits_once_and_delivers() {
     net.stop();
 }
 
+// ── A payer that lost its session, a payee that kept its half ────────────
+
+/// The payer loses its E2EE session (restored from its recovery words, or
+/// dropped) while the payee keeps its half. The payee has the lower node id,
+/// so it is the one that acts on the payer's prekey offer. The payer offers on
+/// every self-heal tick; the payee acts on its second offer on the connection,
+/// counted from the first even inside the negotiation cooldown, so the paid
+/// first contact is delivered within the send's wait, with one admission and
+/// one message. Before, the payee waited for two offers a full tick apart once
+/// the connection was past the cooldown, and the send failed after paying.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_payee_initiator_acts_on_a_payer_that_lost_its_session() {
+    let mut net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::Plain, Wallet::Plain).await;
+    let (payer, payee) = (net.payer.id, net.payee.id);
+    assert!(payee.as_bytes() < payer.as_bytes(), "the payee initiates");
+    let (status, body) = net.payer.compose(&payee, "first").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    net.payee.delivered_once("first").await;
+
+    // A restore takes longer than the negotiation cooldown.
+    tokio::time::sleep(crate::session_handler::SESSION_NEGOTIATION_COOLDOWN + Duration::from_secs(1)).await;
+    assert!(net.payer.sessions.remove_session(&payee).await);
+    net.flap().await;
+    assert!(net.payee.sessions.has_session(&payer).await, "the payee still holds its half");
+
+    let started = std::time::Instant::now();
+    let (status, body) = net.payer.compose(&payee, "after the payer lost its session").await;
+    let took = started.elapsed();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(took < Duration::from_secs(25), "delivered within the send's wait: {took:?}");
+    net.payee.delivered_once("after the payer lost its session").await;
+    assert_eq!(
+        net.payer.paid_out().await,
+        vec![CHAT_MSAT; 4],
+        "one admission and one message per first contact"
+    );
+    net.stop();
+}
+
 #[path = "browse_two_node.rs"]
 mod browse_two_node;
 

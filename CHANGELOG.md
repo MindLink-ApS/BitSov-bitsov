@@ -5,6 +5,17 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- A payer that lost its E2EE session (restored from its recovery words, or
+  dropped) no longer gets `502 payment_settled_send_incomplete` on its first
+  paid message to a contact whose node holds the other half and has the lower
+  node id. That contact replaced a session it still held only after two offers
+  a full self-heal tick apart, past the negotiation cooldown, so the send
+  failed after the admission was paid and a retry about a minute later
+  delivered it. Now two valid prekey offers on one connection, at least 2 s
+  apart, with nothing showing the session in between, count as proof the peer
+  lost it; the connect offer counts. The message is delivered within the send,
+  with the admission paid once. A healthy session is replaced this way at most
+  once a minute per peer, and an offer ignored as healthy starts nothing.
 - Files, calendar invites and updates, and RSVPs are paid at the recipient's
   price, never this node's own tariff. As for chat, the recipient is asked
   when no fresh price is held. A file or RSVP with no answer is refused
