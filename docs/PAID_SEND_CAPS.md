@@ -38,6 +38,14 @@ still sent and paid. A payment that fails for one attendee, or a paid envelope
 that cannot be stored, also fails that attendee alone: `failures` gives the
 reason and whether money moved (`refused`, `settled`, or `unknown`: do not
 retry). An invite or update never returns an error after a payment.
+`failures` has one entry per `failed_for` attendee, matching the attendee at
+the same position. For each `failures[].payment` value, a client should tell
+the owner:
+
+- `refused`: nothing was paid for this attendee; sending to them again is safe.
+- `settled`: paid, not delivered: do not send again; redelivery comes later. `amount_msat` is what was paid.
+- `unknown`: the payment is not yet known: do not retry. `amount_msat` is the price that may have been paid.
+
 A node answers a price query only from a contact it has listed or that paid
 admission on the current connection, so after a reconnect, chat to an unlisted
 price-open contact is refused this way until that contact lists the sender. A
