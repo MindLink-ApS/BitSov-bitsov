@@ -1209,3 +1209,340 @@ async fn calendar_redelivery_and_update_race_never_duplicate_payments_or_deliver
         assert_eq!(fx.wallet.list_payments(100).await.unwrap().len(), 4);
     }
 }
+
+// Exercise the real readmission ledger and two distinct invoice payments.
+mod admission_split {
+    use super::*;
+    use konsensus_api::state::{InvoiceRequestOutcome, InvoiceResponseData, InvoiceResponseError};
+    use konsensus_core::{
+        traits::{
+            lightning::{Invoice, LightningError, PaymentDetails},
+            transport::{MessageTransport, TransportError},
+        },
+        UkmEnvelope,
+    };
+    use konsensus_lightning::shared_mock::SharedMockProvider;
+    use std::{
+        collections::HashMap,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    // Authenticated-peer transport fixture. Only the invoice exchange/admission delivery
+    // is stubbed: the real API, real settlement ledger, and SQLite failures are exercised.
+    struct ReadmitTransport {
+        peer: NodeId,
+        payee: Arc<SharedMockProvider>,
+        pending: Arc<
+            tokio::sync::Mutex<
+                HashMap<String, tokio::sync::oneshot::Sender<InvoiceRequestOutcome>>,
+            >,
+        >,
+        admitted: AtomicBool,
+        proofs: AtomicUsize,
+        refusals: AtomicUsize,
+        before_admission_dispatch:
+            Option<(Arc<SqliteStorage>, Arc<common::PeerWriteGate>, AtomicBool)>,
+    }
+    #[async_trait::async_trait]
+    impl MessageTransport for ReadmitTransport {
+        async fn send(&self, peer: &NodeId, env: &UkmEnvelope) -> Result<(), TransportError> {
+            assert_eq!(*peer, self.peer);
+            assert_eq!(env.ciphertext, b"konsensus:admission:v1");
+            self.proofs.fetch_add(1, Ordering::SeqCst);
+            self.admitted.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn recv(&self) -> Result<UkmEnvelope, TransportError> {
+            futures::future::pending().await
+        }
+        async fn connect(&self, _: &NodeId, _: &str) -> Result<(), TransportError> {
+            Ok(())
+        }
+        async fn disconnect(&self, _: &NodeId) -> Result<(), TransportError> {
+            Ok(())
+        }
+        async fn is_connected(&self, peer: &NodeId) -> bool {
+            *peer == self.peer
+        }
+        async fn connected_since(&self, peer: &NodeId) -> Option<std::time::Instant> {
+            if let Some((db, gate, armed)) = &self.before_admission_dispatch {
+                if armed.load(Ordering::SeqCst) {
+                    let unknown: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM calendar_deliveries WHERE admission_state = 'unknown'")
+                        .fetch_one(db.pool()).await.unwrap();
+                    if unknown > 0 && armed.swap(false, Ordering::SeqCst) {
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                    }
+                }
+            }
+            // One live connection, established before this test's first payment.
+            static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            self.is_connected(peer)
+                .await
+                .then(|| *SINCE.get_or_init(std::time::Instant::now))
+        }
+        async fn connected_peers(&self) -> Vec<NodeId> {
+            vec![self.peer]
+        }
+        async fn send_raw_frame(&self, peer: &NodeId, bytes: &[u8]) -> Result<(), TransportError> {
+            let konsensus_message::wire::Frame::RequestInvoice {
+                request_id,
+                amount_msat,
+                purpose,
+            } = konsensus_message::wire::Frame::from_bytes(bytes).unwrap()
+            else {
+                panic!("unexpected frame");
+            };
+            assert!(*peer == self.peer);
+            let admission = purpose.starts_with("konsensus:admission:");
+            let result =
+                if *peer == self.peer && !admission && !self.admitted.load(Ordering::SeqCst) {
+                    self.refusals.fetch_add(1, Ordering::SeqCst);
+                    Err(InvoiceResponseError {
+                        recipient: self.peer,
+                        reason: konsensus_api::invoice_refusal::ADMISSION_REQUIRED.into(),
+                    })
+                } else {
+                    let description = if admission {
+                        format!("konsensus:{request_id}:message=1000")
+                    } else {
+                        "calendar".into()
+                    };
+                    // Shorter TTL stays inside request-bound 60s admission lifetime.
+                    let invoice = self
+                        .payee
+                        .create_invoice(amount_msat, &description, 55)
+                        .await
+                        .unwrap();
+                    Ok(InvoiceResponseData {
+                        recipient: *peer,
+                        bolt11: invoice.bolt11,
+                        payment_hash: invoice.payment_hash,
+                    })
+                };
+            self.pending
+                .lock()
+                .await
+                .remove(&request_id)
+                .unwrap()
+                .send(result)
+                .unwrap();
+            Ok(())
+        }
+    }
+
+    struct AdmissionWallet {
+        inner: Arc<SharedMockProvider>,
+        calls: AtomicUsize,
+        lose_admission: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl LightningProvider for AdmissionWallet {
+        async fn create_invoice(
+            &self,
+            amount: u64,
+            description: &str,
+            expiry: u32,
+        ) -> Result<Invoice, LightningError> {
+            self.inner.create_invoice(amount, description, expiry).await
+        }
+        async fn pay_invoice_with_fee_limit(
+            &self,
+            invoice: &str,
+            _: u64,
+        ) -> Result<PaymentDetails, LightningError> {
+            self.pay_invoice(invoice).await
+        }
+        async fn pay_invoice(&self, invoice: &str) -> Result<PaymentDetails, LightningError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) != 0 {
+                return Err(LightningError::PaymentNotDispatched(
+                    "message not dispatched".into(),
+                ));
+            }
+            let paid = self.inner.pay_invoice(invoice).await?;
+            if self.lose_admission {
+                Err(LightningError::Connection("admission response lost".into()))
+            } else {
+                Ok(paid)
+            }
+        }
+        async fn get_payment_status(&self, hash: &str) -> Result<PaymentDetails, LightningError> {
+            self.inner.get_payment_status(hash).await
+        }
+        async fn get_balance_msat(&self) -> Result<u64, LightningError> {
+            self.inner.get_balance_msat().await
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    async fn exercise(lose_admission: bool, cancel_admission: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("payments.sqlite");
+        let payer = Arc::new(SharedMockProvider::new(&ledger, "payer", 10000).unwrap());
+        let payee = Arc::new(SharedMockProvider::new(&ledger, "payee", 0).unwrap());
+        let wallet = Arc::new(AdmissionWallet {
+            inner: payer.clone(),
+            calls: AtomicUsize::new(0),
+            lose_admission,
+        });
+        let db = Arc::new(SqliteStorage::in_memory().await.unwrap());
+        let mut state = common::test_state_with_lightning(wallet.clone());
+        let (_, identity) = NodeIdentity::generate().unwrap();
+        let peer = *identity.node_id();
+        let gate = Arc::new(common::PeerWriteGate::default());
+        let transport = Arc::new(ReadmitTransport {
+            peer,
+            payee,
+            pending: state.invoice_requests.clone(),
+            admitted: AtomicBool::new(false),
+            proofs: AtomicUsize::new(0),
+            refusals: AtomicUsize::new(0),
+            before_admission_dispatch: cancel_admission
+                .then(|| (db.clone(), gate.clone(), AtomicBool::new(true))),
+        });
+        let mutable = Arc::get_mut(&mut state).unwrap();
+        mutable.storage = db.clone();
+        mutable.transport = transport;
+        let target = konsensus_crypto::SessionManager::new(Arc::new(identity));
+        state
+            .session_manager
+            .initiate_session(&peer, &target.prekey_bundle().await)
+            .await
+            .unwrap();
+        common::contact_price_table(&state, peer).await;
+        let request = common::test_router(state.clone()).oneshot(Request::builder()
+            .method("POST").uri("/api/v1/calendar/events")
+            .header("authorization", common::auth_header(&state)).header("content-type", "application/json")
+            .body(Body::from(json!({"title":"split admission", "start":1000, "end":2000, "attendees":[peer.to_hex()]}).to_string())).unwrap());
+        let task = tokio::spawn(request);
+        if cancel_admission {
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+                .await
+                .unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            let id: String = sqlx::query_scalar("SELECT event_id FROM calendar_deliveries")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let row = db
+                        .list_calendar_deliveries(&id)
+                        .await
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                    if row.admission_state == "refused" {
+                        assert_eq!(row.admission_msat, 0);
+                        assert_eq!(row.payment, "unknown", "admission rollback must not change the message intent");
+                        assert_eq!(row.amount_msat, 0);
+                        assert!(row.payment_hash.is_none());
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("never-polled admission must be refused after cancellation");
+            assert_eq!(wallet.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(payer.get_balance_msat().await.unwrap(), 10000);
+            return;
+        }
+        let response = task.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let created: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 16384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let id = created["event_id"].as_str().unwrap();
+        assert_eq!(payer.get_balance_msat().await.unwrap(), 9000);
+        let row = db
+            .list_calendar_deliveries(id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            row.payment, "refused",
+            "admission settlement must not settle the message"
+        );
+        assert_eq!(row.amount_msat, 0);
+        assert_eq!(
+            row.admission_state,
+            if lose_admission { "unknown" } else { "settled" }
+        );
+        assert_eq!(row.admission_msat, 1000);
+        assert!(row.admission_hash.is_some());
+        for _ in 0..2 {
+            let response = common::test_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/calendar/events/{id}/redeliver"))
+                        .header("authorization", common::auth_header(&state))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let redelivered: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 16384)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(redelivered["original_paid_msat"], 1000);
+            assert_eq!(redelivered["amount_msat"], 0);
+            assert_eq!(redelivered["failed_for"], json!([peer.to_hex()]));
+            assert_eq!(redelivered["failures"][0]["original_paid_msat"], 1000);
+            let row = db
+                .list_calendar_deliveries(id)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(
+                row.payment, "refused",
+                "a settled admission hash cannot settle an unpaid message"
+            );
+            assert_eq!(row.amount_msat, 0);
+            assert!(row.payment_hash.is_none());
+            assert!(row.message_id.is_none());
+            assert_eq!(row.admission_state, "settled");
+            assert_eq!(row.admission_msat, 1000);
+            assert_eq!(
+                payer
+                    .get_payment_status(row.admission_hash.as_deref().unwrap())
+                    .await
+                    .unwrap()
+                    .status,
+                konsensus_core::traits::lightning::PaymentStatus::Settled
+            );
+        }
+        assert_eq!(
+            wallet.calls.load(Ordering::SeqCst),
+            if lose_admission { 1 } else { 2 }
+        );
+        assert_eq!(payer.get_balance_msat().await.unwrap(), 9000);
+    }
+
+    #[tokio::test]
+    async fn calendar_admission_settled_message_not_dispatched_keeps_separate_states() {
+        exercise(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn calendar_lost_admission_response_reconciles_without_settling_unpaid_message() {
+        exercise(true, false).await;
+    }
+    #[tokio::test]
+    async fn calendar_cancel_before_admission_wallet_poll_refuses_only_admission_intent() {
+        exercise(false, true).await;
+    }
+}

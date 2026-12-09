@@ -357,7 +357,29 @@ async fn reconcile_calendar_deliveries(
     let mut deliveries = state.storage.list_calendar_deliveries(event_id).await
         .map_err(|e| ApiError::Storage(e.to_string()))?;
     let mut settled = HashSet::new();
-    for delivery in deliveries.iter_mut().filter(|row| row.payment == "unknown") {
+    for delivery in &mut deliveries {
+        if delivery.admission_state == "unknown" {
+            if let Some(hash) = delivery.admission_hash.as_deref() {
+                if let Ok(details) = state.lightning.get_payment_status(hash).await {
+                    // A status response must identify this admission, never the message.
+                    if details.payment_hash == hash && details.amount_msat == delivery.admission_msat
+                        && details.direction == konsensus_core::traits::lightning::PaymentDirection::Outgoing
+                    {
+                        match details.status {
+                            PaymentStatus::Settled => delivery.admission_state = "settled".into(),
+                            PaymentStatus::Failed | PaymentStatus::Expired => {
+                                delivery.admission_state = "refused".into();
+                                delivery.admission_msat = 0;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            state.storage.store_calendar_delivery(delivery).await
+                .map_err(|e| ApiError::Storage(e.to_string()))?;
+        }
+        if delivery.payment != "unknown" { continue; }
         let outcome = match delivery.payment_hash.as_deref() {
             Some(hash) => match state.lightning.get_payment_status(hash).await {
                 Ok(details) => match details.status {
@@ -399,6 +421,9 @@ async fn prepare_calendar_delivery(
         recipient: peer.to_hex(),
         payment: "unknown".into(),
         payment_hash: None,
+        admission_hash: None,
+        admission_state: "none".into(),
+        admission_msat: 0,
         amount_msat: 0,
         message_id: None,
         delivered: false,
@@ -434,8 +459,12 @@ async fn prepare_calendar_delivery(
         Ok(paid) => paid,
         Err(error) => {
             let mut failure = AttendeeFailure::from_payment_error(peer, price_msat, &error);
-            delivery.payment = failure.payment.to_owned();
-            delivery.amount_msat = failure.amount_msat;
+            // The public error reports all principal (including admission).
+            // The journal's message state comes only from message dispatch.
+            if delivery.payment == "unknown" && !delivery.dispatching && delivery.payment_hash.is_none() {
+                delivery.payment = "refused".into();
+                delivery.amount_msat = 0;
+            }
             if let Err(e) = state.storage.store_calendar_delivery(&delivery).await {
                 // The original unknown intent remains and prevents another charge.
                 failure.reason.push_str(&format!(
@@ -458,7 +487,7 @@ async fn prepare_calendar_delivery(
         konsensus_core::Signature::from_ed25519(&state.identity.sign(&envelope.signable_bytes()));
     delivery.payment = "settled".into();
     delivery.dispatching = false;
-    delivery.amount_msat = settled_msat;
+    delivery.amount_msat = amount_msat;
     delivery.message_id = Some(envelope.id.to_hex());
     // Save the binding BEFORE the message write: recovery can distinguish a
     // missing envelope from a paid, saved one without ever asking the wallet.
@@ -909,7 +938,7 @@ async fn create_event(
                 continue;
             }
         };
-        let settled_msat = delivery.amount_msat;
+        let settled_msat = delivery.amount_msat.saturating_add(delivery.admission_msat);
         let msg_id_hex = envelope.id.to_hex();
 
         match dispatch_calendar_delivery(&state, peer_id, &envelope, delivery).await {
@@ -1076,7 +1105,7 @@ async fn update_event(
         .collect();
 
     let blocked: HashMap<_, _> = previous_deliveries.iter()
-        .filter(|delivery| delivery.payment == "unknown" || reconciled_settled.contains(&delivery.id))
+        .filter(|delivery| delivery.payment == "unknown" || delivery.admission_state == "unknown" || reconciled_settled.contains(&delivery.id))
         .map(|delivery| (delivery.recipient.as_str(), delivery)).collect();
 
     let mut max_routing_fee_msat: u64 = 0;
@@ -1092,7 +1121,7 @@ async fn update_event(
         if let Some(previous) = blocked.get(peer_id.to_hex().as_str()) {
             failed_for.push(peer_id.to_hex());
             failures.push(if previous.payment == "settled" {
-                AttendeeFailure::settled(peer_id, previous.amount_msat,
+                AttendeeFailure::settled(peer_id, previous.amount_msat.saturating_add(previous.admission_msat),
                     "Previous payment reconciled as settled; use redelivery for its saved envelope; no new payment dispatched")
             } else {
                 AttendeeFailure::refused(peer_id,
@@ -1161,7 +1190,7 @@ async fn update_event(
                 continue;
             }
         };
-        let settled_msat = delivery.amount_msat;
+        let settled_msat = delivery.amount_msat.saturating_add(delivery.admission_msat);
         let msg_id_hex = envelope.id.to_hex();
 
         match dispatch_calendar_delivery(&state, peer_id, &envelope, delivery).await {
@@ -1234,7 +1263,9 @@ async fn redeliver_event(
     // attempt order even when a retry renews its dispatch timestamp.
     let mut latest_recipients = HashSet::new();
     for delivery in deliveries.into_iter().rev() {
-        if delivery.payment != "settled" || !latest_recipients.insert(delivery.recipient.clone()) {
+        if (delivery.payment != "settled" && delivery.admission_state != "settled")
+            || !latest_recipients.insert(delivery.recipient.clone())
+        {
             continue;
         }
         if delivery.delivered {
@@ -1242,14 +1273,21 @@ async fn redeliver_event(
         }
         let peer = NodeId::from_hex(&delivery.recipient)
             .map_err(|e| ApiError::Internal(format!("saved calendar recipient: {e}")))?;
-        response.original_paid_msat = Some(response.original_paid_msat.unwrap_or(0)
-            .saturating_add(delivery.amount_msat));
+        let previously_paid = delivery.admission_msat.saturating_add(
+            if delivery.payment == "settled" { delivery.amount_msat } else { 0 });
+        response.original_paid_msat = Some(response.original_paid_msat.unwrap_or(0).saturating_add(previously_paid));
+        if delivery.payment != "settled" {
+            response.failed_for.push(peer.to_hex());
+            response.failures.push(AttendeeFailure::previously_paid(&peer, previously_paid,
+                "Admission settled but the message payment is not settled; no saved message was redelivered and no new payment made"));
+            continue;
+        }
         if delivery.dispatching
             && chrono::Utc::now().timestamp_millis().saturating_sub(delivery.created_at_ms)
                 < CALENDAR_DISPATCH_RETRY_AFTER_MS
         {
             response.failed_for.push(peer.to_hex());
-            response.failures.push(AttendeeFailure::previously_paid(&peer, delivery.amount_msat,
+            response.failures.push(AttendeeFailure::previously_paid(&peer, delivery.amount_msat.saturating_add(delivery.admission_msat),
                 "Saved envelope dispatch outcome is unknown; needs owner reconciliation; no new payment made"));
             continue;
         }
@@ -1289,7 +1327,7 @@ async fn redeliver_event(
             response.failed_for.push(peer.to_hex());
             response.failures.push(AttendeeFailure::previously_paid(
                 &peer,
-                delivery.amount_msat,
+                delivery.amount_msat.saturating_add(delivery.admission_msat),
                 error.to_string(),
             ));
         }

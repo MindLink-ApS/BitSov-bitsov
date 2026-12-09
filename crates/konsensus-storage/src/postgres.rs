@@ -3591,21 +3591,24 @@ impl Storage for PostgresStorage {
     async fn store_calendar_delivery(&self, record: &crate::CalendarDeliveryRecord) -> Result<(), StorageError> {
         let amount = i64::try_from(record.amount_msat)
             .map_err(|_| StorageError::Conversion("calendar payment amount overflows i64".into()))?;
-        sqlx::query("INSERT INTO calendar_deliveries (id, event_id, recipient, payment, payment_hash, amount_msat, message_id, delivered, dispatching, created_at_ms, attempt_order)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, (SELECT COALESCE(MAX(attempt_order), 0) + 1 FROM calendar_deliveries WHERE event_id = $2)) ON CONFLICT(id) DO UPDATE SET
+        let admission = i64::try_from(record.admission_msat)
+            .map_err(|_| StorageError::Conversion("calendar admission amount overflows i64".into()))?;
+        sqlx::query("INSERT INTO calendar_deliveries (id, event_id, recipient, payment, payment_hash, amount_msat, message_id, delivered, dispatching, created_at_ms, admission_hash, admission_state, admission_msat, attempt_order)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, (SELECT COALESCE(MAX(attempt_order), 0) + 1 FROM calendar_deliveries WHERE event_id = $2)) ON CONFLICT(id) DO UPDATE SET
             payment = excluded.payment, payment_hash = excluded.payment_hash, amount_msat = excluded.amount_msat, message_id = excluded.message_id,
+            admission_hash = excluded.admission_hash, admission_state = excluded.admission_state, admission_msat = excluded.admission_msat,
             created_at_ms = excluded.created_at_ms,
             delivered = (calendar_deliveries.delivered OR excluded.delivered),
             dispatching = (excluded.dispatching AND NOT calendar_deliveries.delivered)")
             .bind(&record.id).bind(&record.event_id).bind(&record.recipient).bind(&record.payment)
-            .bind(&record.payment_hash).bind(amount).bind(&record.message_id).bind(record.delivered).bind(record.dispatching).bind(record.created_at_ms)
+            .bind(&record.payment_hash).bind(amount).bind(&record.message_id).bind(record.delivered).bind(record.dispatching).bind(record.created_at_ms).bind(&record.admission_hash).bind(&record.admission_state).bind(admission)
             .execute(&self.pool).await?;
         Ok(())
     }
 
     async fn list_calendar_deliveries(&self, event_id: &str) -> Result<Vec<crate::CalendarDeliveryRecord>, StorageError> {
-        Ok(sqlx::query_as("SELECT id, event_id, recipient, payment, payment_hash, amount_msat, message_id, delivered, dispatching, created_at_ms, attempt_order
-            FROM calendar_deliveries WHERE event_id = $1 ORDER BY attempt_order")
+        Ok(sqlx::query_as("SELECT id, event_id, recipient, payment, payment_hash, amount_msat, message_id, delivered, dispatching, created_at_ms, admission_hash, admission_state, admission_msat, attempt_order
+            FROM calendar_deliveries WHERE event_id = $1 ORDER BY attempt_order, id")
             .bind(event_id).fetch_all(&self.pool).await?)
     }
 
@@ -4526,6 +4529,9 @@ mod migration_recovery_tests {
             ("delivery-a", "event-a", "peer-a", "unknown", 123)
         );
         assert!(delivery.payment_hash.is_none());
+        assert!(delivery.admission_hash.is_none());
+        assert_eq!(delivery.admission_state, "none");
+        assert_eq!(delivery.admission_msat, 0);
         assert!(delivery.message_id.is_none());
         assert!(!delivery.delivered);
         assert!(!delivery.dispatching);
@@ -4534,11 +4540,17 @@ mod migration_recovery_tests {
         checkpoint.payment_hash = Some("wallet-operation-reference".into());
         checkpoint.dispatching = true;
         checkpoint.created_at_ms = 1234;
+        checkpoint.admission_hash = Some("admission-hash".into());
+        checkpoint.admission_state = "settled".into();
+        checkpoint.admission_msat = 1000;
         db.store_calendar_delivery(&checkpoint).await.unwrap();
         let rows = db.list_calendar_deliveries("event-a").await.unwrap();
         assert_eq!(rows[0].payment_hash.as_deref(), Some("wallet-operation-reference"));
         assert!(rows[0].dispatching);
         assert_eq!(rows[0].created_at_ms, 1234);
+        assert_eq!(rows[0].admission_hash.as_deref(), Some("admission-hash"));
+        assert_eq!(rows[0].admission_state, "settled");
+        assert_eq!(rows[0].admission_msat, 1000);
         db.pool.close().await;
         sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
             .execute(&admin)

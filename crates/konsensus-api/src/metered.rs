@@ -506,12 +506,19 @@ pub struct Debit {
 
 /// A live cancellation can prove non-dispatch; a crash or a lost wallet reply
 /// cannot. Keep the durable fence unless the wallet future was never polled.
-struct CalendarDispatchRollback {
+pub(crate) struct CalendarDispatchRollback {
     storage: Arc<dyn konsensus_storage::Storage>,
     event_id: String,
     delivery_id: String,
     polled: Arc<AtomicBool>,
+    admission_hash: Option<String>,
     armed: bool,
+}
+
+impl CalendarDispatchRollback {
+    pub(crate) fn wallet_polled(&self) {
+        self.polled.store(true, Ordering::Release);
+    }
 }
 
 impl Drop for CalendarDispatchRollback {
@@ -522,6 +529,7 @@ impl Drop for CalendarDispatchRollback {
         let storage = self.storage.clone();
         let event_id = self.event_id.clone();
         let delivery_id = self.delivery_id.clone();
+        let admission_hash = self.admission_hash.clone();
         tokio::spawn(async move {
             let result: Result<(), ApiError> = async {
                 let lock = crate::handlers::calendar::calendar_write_lock(&event_id);
@@ -531,11 +539,17 @@ impl Drop for CalendarDispatchRollback {
                 let Some(mut delivery) = rows.into_iter().find(|row| row.id == delivery_id) else {
                     return Ok(());
                 };
-                if delivery.payment != "unknown" { return Ok(()); }
-                delivery.payment = "refused".into();
-                delivery.payment_hash = None;
-                delivery.dispatching = false;
-                delivery.amount_msat = 0;
+                if let Some(hash) = admission_hash {
+                    if delivery.admission_state != "unknown" || delivery.admission_hash.as_deref() != Some(&hash) { return Ok(()); }
+                    delivery.admission_state = "refused".into();
+                    delivery.admission_msat = 0;
+                } else {
+                    if delivery.payment != "unknown" { return Ok(()); }
+                    delivery.payment = "refused".into();
+                    delivery.payment_hash = None;
+                    delivery.dispatching = false;
+                    delivery.amount_msat = 0;
+                }
                 storage.store_calendar_delivery(&delivery).await
                     .map_err(|e| ApiError::Storage(e.to_string()))
             }.await;
@@ -557,6 +571,49 @@ impl Debit {
             Some(delivery) => Some(delivery.lock().await.clone()),
             None => None,
         }
+    }
+
+    /// Covers cancellation or failed preparation before the admission wallet
+    /// is polled, including an intent write whose acknowledgement is lost.
+    pub(crate) async fn calendar_admission_rollback(&self, state: &AppState, hash: &str) -> Option<CalendarDispatchRollback> {
+        let delivery = self.calendar_delivery().await?;
+        Some(CalendarDispatchRollback {
+            storage: state.storage.clone(),
+            event_id: delivery.event_id,
+            delivery_id: delivery.id,
+            polled: Arc::new(AtomicBool::new(false)),
+            admission_hash: Some(hash.to_owned()),
+            armed: true,
+        })
+    }
+
+    /// Admission belongs to this delivery only when this attempt dispatches it.
+    /// A recovered admission from an older attempt must not be attributed twice.
+    pub(crate) async fn record_calendar_admission(&self, state: &AppState, hash: &str, outcome: &str, amount: u64) -> Result<(), ApiError> {
+        let Some(calendar) = &self.calendar_delivery else { return Ok(()); };
+        let mut delivery = calendar.lock().await;
+        if outcome != "unknown" && delivery.admission_hash.as_deref() != Some(hash) { return Ok(()); }
+        delivery.admission_hash = Some(hash.to_owned());
+        delivery.admission_state = outcome.to_owned();
+        delivery.admission_msat = if outcome == "refused" { 0 } else { amount };
+        state.storage.store_calendar_delivery(&delivery).await
+            .map_err(|e| ApiError::PaymentUnresolved(format!("calendar admission journal failed: {e}")))
+    }
+
+    pub(crate) async fn record_calendar_message(&self, state: &AppState, details: &konsensus_core::traits::lightning::PaymentDetails) -> Result<(), ApiError> {
+        use konsensus_core::traits::lightning::PaymentStatus;
+        let Some(calendar) = &self.calendar_delivery else { return Ok(()); };
+        let mut delivery = calendar.lock().await;
+        if !details.payment_hash.is_empty() { delivery.payment_hash = Some(details.payment_hash.clone()); }
+        delivery.payment = match details.status {
+            PaymentStatus::Settled => "settled",
+            PaymentStatus::Failed | PaymentStatus::Expired => "refused",
+            _ => "unknown",
+        }.into();
+        delivery.dispatching = delivery.payment == "unknown";
+        if delivery.payment == "refused" { delivery.amount_msat = 0; }
+        state.storage.store_calendar_delivery(&delivery).await
+            .map_err(|e| ApiError::PaymentUnresolved(format!("calendar message journal failed: {e}")))
     }
 
     pub(crate) fn with_operation(mut self, operation: crate::handlers::messages::operations::Operation) -> Self {
@@ -619,6 +676,7 @@ impl Debit {
             event_id: delivery.event_id.clone(),
             delivery_id: delivery.id.clone(),
             polled: Arc::new(AtomicBool::new(false)),
+            admission_hash: None,
             armed: true,
         });
         if let Some(delivery) = calendar.as_mut() {
