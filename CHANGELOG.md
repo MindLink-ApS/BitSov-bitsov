@@ -8,11 +8,15 @@ also live on the corresponding GitHub pre-release pages.
 - Add `docs/VERIFY-A-RELEASE.md`, a step-by-step guide for someone outside the
   project to check a node release: the signature and checksums, the signed tag,
   and a rebuild from source compared byte for byte with the published binary.
-  `scripts/rebuild-compare.sh <SHA256SUMS> <target>` rebuilds one target with
-  the release recipe from a clean checkout and prints `MATCH` or `MISMATCH`;
-  `scripts/test-rebuild-compare.sh` runs offline in CI and also checks that
-  every file, flag, fingerprint and target the guide names agrees with the
-  scripts.
+  The checking scripts run from a main-branch checkout and the source is a
+  separate clone of the tag, so the guide also works for releases older than
+  it. `scripts/rebuild-compare.sh --source <tag-checkout> <SHA256SUMS>
+  <target>` builds with the tag's own recipe and prints `MATCH` or `MISMATCH`;
+  it refuses a checkout with local changes, a HEAD that is not exactly one tag,
+  and a binary already present in the ignored `target/`.
+  `scripts/test-rebuild-compare.sh` (offline) and
+  `scripts/test-verify-guide-tag.sh` (against the real `v0.3.0-rc26` tag) run
+  in CI.
 - On a box that reads its password from a file or descriptor with `[pairing]
   unattended_device_approvals = true`, the enrolled owner devices are now the
   approval root, not the password: every owner device added or removed after

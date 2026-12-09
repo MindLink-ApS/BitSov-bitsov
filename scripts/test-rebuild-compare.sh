@@ -76,14 +76,49 @@ run 2 --built "$WORK/bin" "$WORK/link" aarch64-apple-darwin
 run 2 --built "$WORK/missing" "$WORK/SHA256SUMS" aarch64-apple-darwin
 ok 'a symlinked list or a missing binary is refused'
 
-# Build path: a throwaway repository with the real script and a stub recipe.
-R="$WORK/repo"
+# A missing hasher is named; either sha256sum (Linux) or shasum (macOS) works.
+# PATH holds only cut and a wrapper, so the system hashers are out of reach.
+REAL_SHASUM=$(command -v shasum || true)
+REAL_SHA256SUM=$(command -v sha256sum || true)
+REAL_CUT=$(command -v cut)
+for tool in sha256sum shasum none; do
+  P="$WORK/path-$tool"
+  mkdir "$P"
+  ln -s "$REAL_CUT" "$P/cut"
+  case "$tool" in
+    sha256sum)
+      if [ -n "$REAL_SHA256SUM" ]; then inner="\"$REAL_SHA256SUM\" \"\$@\""
+      else inner="shift; \"$REAL_SHASUM\" -a 256 \"\$@\""; fi
+      ;;
+    shasum)
+      if [ -n "$REAL_SHASUM" ]; then inner="\"$REAL_SHASUM\" \"\$@\""
+      else inner="shift 2; \"$REAL_SHA256SUM\" \"\$@\""; fi
+      ;;
+  esac
+  if [ "$tool" != none ]; then
+    printf '#!%s\necho used >> "%s/used-%s"\n%s\n' "$BASH" "$WORK" "$tool" "$inner" > "$P/$tool"
+    chmod +x "$P/$tool"
+  fi
+done
+sums "$H  bitsov-darwin-aarch64"
+for tool in sha256sum shasum; do
+  PATH="$WORK/path-$tool" "$BASH" "$SCRIPT" --built "$WORK/bin" "$WORK/SHA256SUMS" aarch64-apple-darwin >"$WORK/out" 2>&1 \
+    || { cat "$WORK/out" >&2; fail "no MATCH with only $tool"; }
+  [ -s "$WORK/used-$tool" ] || fail "$tool was not used"
+done
+got=0
+PATH="$WORK/path-none" "$BASH" "$SCRIPT" --built "$WORK/bin" "$WORK/SHA256SUMS" aarch64-apple-darwin >"$WORK/out" 2>&1 || got=$?
+[ "$got" -eq 2 ] && grep -q 'need sha256sum or shasum' "$WORK/out" || fail 'missing hasher not refused'
+ok 'sha256sum or shasum is used, whichever exists; neither is refused'
+
+# Source path: the script runs from a tools folder, the release source is a
+# separate tagged repository with its own stub recipe.
+R="$WORK/src"
 mkdir -p "$R/scripts"
-cp "$SCRIPT" "$R/scripts/rebuild-compare.sh"
 cat > "$R/scripts/release-build.sh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
-echo "stub build $1" >&2
+echo "stub build $1 in $PWD" >&2
 mkdir -p "target/$1/release"
 bin=konsensus
 case "$1" in *-windows-msvc) bin=konsensus.exe ;; esac
@@ -93,20 +128,61 @@ printf 'target/\n' > "$R/.gitignore"
 git -C "$R" init -q
 git -C "$R" add -A
 git -C "$R" -c user.name=t -c user.email=t@example.invalid commit -qm init
+TOOLS="$WORK/tools"
+mkdir "$TOOLS"
+src() { # src <expected-exit> <args...>: runs from the tools folder
+  local want=$1 got=0
+  shift
+  (cd "$TOOLS" && bash "$SCRIPT" "$@") >"$WORK/out" 2>&1 || got=$?
+  [ "$got" -eq "$want" ] || { cat "$WORK/out" >&2; fail "exit $got, expected $want: $*"; }
+}
 sums "$H  bitsov-darwin-aarch64" "$H  bitsov-windows-x86_64"
-(cd "$R" && bash scripts/rebuild-compare.sh "$WORK/SHA256SUMS" aarch64-apple-darwin) >"$WORK/out" 2>&1 \
-  || { cat "$WORK/out" >&2; fail 'clean build path did not match'; }
-grep -q 'stub build aarch64-apple-darwin' "$WORK/out" || fail 'recipe was not run'
-grep -q "$(git -C "$R" rev-parse HEAD)" "$WORK/out" || fail 'commit not printed'
-(cd "$R" && bash scripts/rebuild-compare.sh "$WORK/SHA256SUMS" x86_64-pc-windows-msvc) >"$WORK/out" 2>&1 \
-  || { cat "$WORK/out" >&2; fail 'windows binary name'; }
-ok 'a clean checkout runs the release recipe and compares its output'
+
+src 2 "$WORK/SHA256SUMS" aarch64-apple-darwin
+grep -q -- '--source' "$WORK/out" || fail 'missing --source not explained'
+ok 'without --built a source checkout is required'
+
+src 2 --source "$R" "$WORK/SHA256SUMS" aarch64-apple-darwin
+grep -q 'not a release tag' "$WORK/out" || fail 'untagged HEAD not refused'
+[ ! -d "$R/target" ] || fail 'untagged checkout was built'
+git -C "$R" tag v9.9.9-test
+git -C "$R" tag v9.9.9-other
+src 2 --source "$R" "$WORK/SHA256SUMS" aarch64-apple-darwin
+grep -q 'several tags' "$WORK/out" || fail 'two tags not refused'
+git -C "$R" tag -d v9.9.9-other >/dev/null
+ok 'HEAD must carry exactly one tag'
+
+src 0 --source "$R" "$WORK/SHA256SUMS" aarch64-apple-darwin
+grep -q "stub build aarch64-apple-darwin in $R" "$WORK/out" || grep -q "stub build aarch64-apple-darwin in $(cd "$R" && pwd -P)" "$WORK/out" \
+  || fail 'the tag checkout recipe did not run in the tag checkout'
+grep -q "tag=v9.9.9-test commit=$(git -C "$R" rev-parse HEAD)" "$WORK/out" || fail 'tag and commit not printed'
+[ ! -e "$TOOLS/target" ] || fail 'built in the tools folder'
+ok "a clean tagged checkout runs the tag's own recipe and compares its output"
+
+src 2 --source "$R" "$WORK/SHA256SUMS" aarch64-apple-darwin
+grep -q 'exists before the build' "$WORK/out" || fail 'leftover output not refused'
+rm -rf "$R/target"
+mkdir -p "$R/target/x86_64-pc-windows-msvc/release"
+printf 'release binary\n' > "$R/target/x86_64-pc-windows-msvc/release/konsensus.exe"
+git -C "$R" status --porcelain | grep -q . && fail 'planted output is not ignored, test is void'
+src 2 --source "$R" "$WORK/SHA256SUMS" x86_64-pc-windows-msvc
+grep -q 'exists before the build' "$WORK/out" || fail 'planted ignored output not refused'
+rm -rf "$R/target"
+mkdir -p "$R/target/aarch64-apple-darwin/release"
+ln -s "$WORK/bin" "$R/target/aarch64-apple-darwin/release/konsensus"
+src 2 --source "$R" "$WORK/SHA256SUMS" aarch64-apple-darwin
+rm -rf "$R/target"
+src 0 --source "$R" "$WORK/SHA256SUMS" x86_64-pc-windows-msvc
+rm -rf "$R/target"
+ok 'a binary already in the ignored target folder is refused, never compared with itself'
+
+src 1 --source "$R" --built "$WORK/other" "$WORK/SHA256SUMS" aarch64-apple-darwin
+grep -q 'tag=v9.9.9-test' "$WORK/out" || fail '--built with --source skipped the tag check'
+[ ! -d "$R/target" ] || fail '--built ran a build'
+ok '--built with --source checks the tag and skips the build'
 
 printf 'local edit\n' > "$R/untracked"
-rm -rf "$R/target"
-got=0
-(cd "$R" && bash scripts/rebuild-compare.sh "$WORK/SHA256SUMS" aarch64-apple-darwin) >"$WORK/out" 2>&1 || got=$?
-[ "$got" -eq 2 ] || fail "dirty checkout exit $got"
+src 2 --source "$R" "$WORK/SHA256SUMS" aarch64-apple-darwin
 grep -q 'local changes' "$WORK/out" || fail 'dirty checkout not named'
 [ ! -d "$R/target" ] || fail 'dirty checkout was built'
 ok 'a checkout with local changes is refused before building'
@@ -140,12 +216,32 @@ ok 'every file, flag and output line the guide relies on exists'
 
 # The guide reads the Rust version from the tag; it never hardcodes one.
 if grep -nE '\b1\.[0-9]{2}\.[0-9]+\b' "$DOC"; then fail 'guide hardcodes a Rust version'; fi
-grep -qF '"$(cat scripts/release-toolchain)"' "$DOC" || fail 'guide does not read scripts/release-toolchain'
-ok 'guide takes the Rust version from scripts/release-toolchain'
+grep -qF '"$(cat ../bitsov-src/scripts/release-toolchain)"' "$DOC" || fail "guide does not read the tag's scripts/release-toolchain"
+grep -qF 'rebuild-compare.sh --source ../bitsov-src' "$DOC" || fail 'guide does not rebuild from the tag checkout'
+grep -qF 'git clone --branch <tag>' "$DOC" || fail 'guide does not clone the tag separately'
+ok "guide builds the tag's source with the tag's Rust version, scripts from main"
 
 table=$(awk -F'`' '/^\| `[a-z0-9_]+-[a-z0-9_-]+` \| `bitsov-/ {print $2 " " $4}' "$DOC")
 want=$(eval "$(arrays "$SCRIPT")"; for i in "${!TARGETS[@]}"; do echo "${TARGETS[$i]} ${ASSETS[$i]}"; done)
 [ "$table" = "$want" ] || { printf 'guide:\n%s\nscript:\n%s\n' "$table" "$want" >&2; fail 'guide target table differs'; }
 ok 'guide target table equals the release targets'
+
+# The download loop fetches exactly the files verify-release.sh requires.
+eval "$(arrays "$SCRIPT")"
+got_assets=$(sed -n 's/^for a in \(.*\); do$/\1/p' "$DOC")
+[ "$got_assets" = "${ASSETS[*]}" ] || fail "guide downloads other binaries: $got_assets"
+extra=$(sed -n 's/^for f in \(bitsov-darwin.*\); do$/\1/p' "$DOC")
+[ "$extra" = 'bitsov-darwin-aarch64.toolchain.txt bitsov-darwin-x86_64.toolchain.txt SHA256SUMS SHA256SUMS.asc' ] \
+  || fail "guide downloads other extra files: $extra"
+grep -qF 'for f in "$a" "$a.sha256" "$a.sbom.spdx.json"; do' "$DOC" || fail 'guide skips per-binary files'
+(
+  # shellcheck disable=SC1091
+  source "$HERE/verify-release.sh"
+  load_allowed_names
+  want=$(for a in "${ASSETS[@]}"; do printf '%s\n' "$a" "$a.sha256" "$a.sbom.spdx.json"; done
+    printf '%s\n' bitsov-darwin-aarch64.toolchain.txt bitsov-darwin-x86_64.toolchain.txt)
+  [ "$(printf '%s\n' "${ALLOWED[@]}" | sort)" = "$(printf '%s\n' "$want" | sort)" ] || exit 1
+) || fail "guide download list differs from verify-release.sh's allowed files"
+ok 'guide downloads exactly the files verify-release.sh requires'
 
 echo "rebuild-compare tests: $pass passed"

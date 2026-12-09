@@ -13,24 +13,31 @@ versions the release pins. If you stop after check 2, you have checked our
 signature but are still trusting our build machines. Check 3 is what removes
 that trust.
 
+You use two checkouts of the repository:
+
+- `bitsov-tools`, the main branch. The checking scripts come from here, so
+  they work for releases older than the scripts themselves.
+- `bitsov-src`, the release tag. This is the source you check and rebuild.
+  Its own build recipe and pins are used, never the main branch's.
+
 Throughout, `<tag>` is the release you are checking, for example
-`v0.3.0-rc26`.
+`v0.3.0-rc26`, and `<target-triple>` is the platform (step 6).
 
 ## What you need
 
-- `git`, `gpg` (GnuPG 2.2 or newer), `shasum` (macOS) or `sha256sum` (Linux).
-- To download: a browser, or the GitHub CLI `gh`.
-- For check 3: `rustup`, and for a macOS binary the pinned Xcode (step 5).
+- `git`, `gpg` (GnuPG 2.2 or newer), and `sha256sum` (Linux) or `shasum`
+  (macOS).
+- `curl`, or a browser, to download.
+- For check 3: `rustup`, and for a macOS binary the pinned Xcode (step 6).
 
-## 1. Get the source and the release key
+## 1. Get the checking scripts and the release key
 
 ```sh
-git clone https://github.com/MindLink-ApS/BitSov-bitsov.git
-cd BitSov-bitsov
-git checkout <tag>
+git clone https://github.com/MindLink-ApS/BitSov-bitsov.git bitsov-tools
+cd bitsov-tools
 ```
 
-The release key is `RELEASE_KEY.asc` in the repository root. Its primary
+The release key is `RELEASE_KEY.asc` in this checkout. Its primary
 fingerprint must be:
 
 ```
@@ -43,25 +50,48 @@ Check it without touching your own keyring:
 gpg --show-keys --with-colons RELEASE_KEY.asc | awk -F: '$1 == "fpr" {print $10; exit}'
 ```
 
-The line it prints must equal the fingerprint above. Compare it with the
-fingerprint in `SECURITY.md` and with one that reached you some other way
-(not this repository): someone who can change the repository could change
-both the key and this page.
+The line it prints must equal the fingerprint above. Someone who can change
+the repository could change both the key and this page, so also compare the
+fingerprint with one that reached you outside this repository:
 
-## 2. Download every file of the release
+- `SECURITY.md` in this repository (same source, so it only catches mistakes);
+- **second channel: not published yet.** The project will publish the
+  fingerprint outside GitHub and link it here. Until then, ask a maintainer for
+  it over a channel you already trust.
 
-Download all assets of the release into a new, empty folder, for example
-`dl/`. With the GitHub CLI:
+## 2. Get the release source
+
+Next to `bitsov-tools`, not inside it:
 
 ```sh
-gh release download <tag> -R MindLink-ApS/BitSov-bitsov -D dl
+cd ..
+git clone --branch <tag> https://github.com/MindLink-ApS/BitSov-bitsov.git bitsov-src
+cd bitsov-tools
+```
+
+## 3. Download every file of the release
+
+Download all files of the release into a new, empty folder `dl/` inside
+`bitsov-tools`. Each file has a fixed public address, so `curl` needs no
+account:
+
+```sh
+mkdir dl
+base=https://github.com/MindLink-ApS/BitSov-bitsov/releases/download/<tag>
+for a in bitsov-darwin-aarch64 bitsov-darwin-x86_64 bitsov-linux-aarch64 bitsov-linux-x86_64 bitsov-windows-x86_64; do
+  for f in "$a" "$a.sha256" "$a.sbom.spdx.json"; do curl -fsSL -o "dl/$f" "$base/$f"; done
+done
+for f in bitsov-darwin-aarch64.toolchain.txt bitsov-darwin-x86_64.toolchain.txt SHA256SUMS SHA256SUMS.asc; do
+  curl -fsSL -o "dl/$f" "$base/$f"
+done
 ```
 
 Or open the release page in a browser and save every file into `dl/`. You
 need all of them: the check refuses a folder with only your own platform's
-binary.
+binary. A release still marked as a draft is not public, and these addresses
+do not work for it; you cannot check it until it is published.
 
-## 3. Check the signature and every checksum
+## 4. Check the signature and every checksum
 
 ```sh
 bash scripts/verify-release.sh dl RELEASE_KEY.asc
@@ -73,7 +103,7 @@ reads the fingerprint itself, so a different key is refused), that
 hash matches. It works offline and never imports into your own keyring.
 
 On success the last line is `verify-release: sealed <path>`. That folder holds
-checked copies of every file. Use the `SHA256SUMS` in that folder for step 5,
+checked copies of every file. Use the `SHA256SUMS` in that folder for step 6,
 and install from that folder if you install. Remove it when you are done:
 
 ```sh
@@ -82,48 +112,33 @@ bash scripts/verify-release.sh --cleanup <path>
 
 Any other ending means stop: do not use the files.
 
-## 4. Check the tag
+## 5. Check the tag
 
-The download check does not cover the source. Check that the tag you checked
-out is signed by the same key, in a throwaway GnuPG home:
+The download check does not cover the source. Check that the tag you cloned
+is signed by the same key, in a throwaway GnuPG home:
 
 ```sh
 (
   export GNUPGHOME="$(mktemp -d)"
   gpg --quiet --import RELEASE_KEY.asc
-  git verify-tag --raw <tag> 2>&1 | grep VALIDSIG
+  git -C ../bitsov-src verify-tag --raw <tag> 2>&1 | grep VALIDSIG
   rm -rf "$GNUPGHOME"
 )
 ```
 
 The `VALIDSIG` line must end with
-`B299274C200301714DC6F51A7C2D6F8AC842EF6E`. Then check that your checkout is
-that tag and nothing else:
+`B299274C200301714DC6F51A7C2D6F8AC842EF6E`.
 
-```sh
-git describe --exact-match --tags HEAD
-git status --porcelain
-```
+## 6. Rebuild and compare
 
-The first prints `<tag>`; the second prints nothing.
-
-## 5. Rebuild and compare
-
-The release binaries are built by `scripts/release-build.sh`. The tag pins
-everything that script needs:
+The release binaries are built by the tag's `scripts/release-build.sh`. The
+tag pins everything that script needs:
 
 | File in the tag | Pins |
 |---|---|
 | `scripts/release-toolchain` | the exact Rust version |
 | `scripts/release-macos-toolchain.sh` | Xcode version and build, macOS SDK, Apple clang (macOS targets only) |
 | `Cargo.lock` | every dependency version and checksum |
-
-Install the pinned Rust version and your target:
-
-```sh
-rustup toolchain install "$(cat scripts/release-toolchain)" --profile minimal
-rustup target add --toolchain "$(cat scripts/release-toolchain)" <target-triple>
-```
 
 Pick the target for the binary you want to check:
 
@@ -135,22 +150,32 @@ Pick the target for the binary you want to check:
 | `x86_64-unknown-linux-gnu` | `bitsov-linux-x86_64` | Linux x86_64 |
 | `x86_64-pc-windows-msvc` | `bitsov-windows-x86_64` | Windows with matching MSVC tools |
 
+Install the tag's Rust version and your target:
+
+```sh
+rustup toolchain install "$(cat ../bitsov-src/scripts/release-toolchain)" --profile minimal
+rustup target add --toolchain "$(cat ../bitsov-src/scripts/release-toolchain)" <target-triple>
+```
+
 For a macOS target, check your Xcode before the long build. This stops at
 once and names what differs:
 
 ```sh
-bash scripts/release-build.sh --check-toolchain <target-triple>
+(cd ../bitsov-src && bash scripts/release-build.sh --check-toolchain <target-triple>)
 ```
 
-Then rebuild and compare with the checked `SHA256SUMS` from step 3:
+Then rebuild and compare with the checked `SHA256SUMS` from step 4:
 
 ```sh
-bash scripts/rebuild-compare.sh <sealed-path>/SHA256SUMS <target-triple>
+bash scripts/rebuild-compare.sh --source ../bitsov-src <sealed-path>/SHA256SUMS <target-triple>
 ```
 
-It refuses a checkout with local changes, builds with the release recipe and
-prints both hashes. The last line is `rebuild-compare: MATCH` when your
-binary is byte for byte the one we published.
+It refuses a source checkout with local changes, one whose HEAD is not a
+release tag, and one that already holds a built binary. It builds with the
+tag's recipe and prints the tag, the commit and both hashes. The last line is
+`rebuild-compare: MATCH` when your binary is byte for byte the one we
+published. A second run needs a fresh `bitsov-src` (or remove its `target/`
+folder first).
 
 If you built the binary some other way, compare it without rebuilding:
 
