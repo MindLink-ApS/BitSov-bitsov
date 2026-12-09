@@ -29,6 +29,8 @@ const TIP: u64 = 850_000;
 struct Wallet {
     inner: common::CountingLightning,
     keysent_msat: AtomicU64,
+    /// A keysend to this Lightning key fails (no route), and nothing moves.
+    fail_to: std::sync::Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -55,6 +57,9 @@ impl LightningProvider for Wallet {
         self.inner.get_balance_msat().await
     }
     async fn keysend_with_fee_limit(&self, dest: &str, amount: u64, memo: Option<&str>, cap: u64) -> Result<PaymentDetails, LightningError> {
+        if self.fail_to.lock().unwrap().as_deref() == Some(dest) {
+            return Err(LightningError::PaymentFailed("no route".into()));
+        }
         self.keysent_msat.fetch_add(amount, Ordering::SeqCst);
         self.inner.keysend_with_fee_limit(dest, amount, memo, cap).await
     }
@@ -525,4 +530,56 @@ async fn an_offline_attendee_fails_alone_in_an_invite_and_an_update() {
     assert_eq!(update["failed_for"], serde_json::json!([offline.to_hex()]), "{update}");
     assert_eq!(wallet.inner.money(), 4, "exactly two more payments");
     assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 4 * PEER_PRICE_MSAT);
+}
+
+/// A payment to the middle attendee fails (no route): that attendee fails
+/// alone, `refused` with nothing paid, and the other two are paid and sent.
+/// The request returns 200 with both receipts, never an error after a payment.
+#[tokio::test]
+async fn a_failed_payment_to_one_attendee_fails_it_alone() {
+    let wallet = Arc::new(Wallet::default());
+    let base = common::test_state_with_lightning(wallet.clone());
+    let mut attendees = Vec::new();
+    for n in 0..3 {
+        let identity = konsensus_core::NodeIdentity::from_mnemonic(
+            "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
+            &format!("paid-attendee-{n}"),
+        )
+        .unwrap();
+        let peer = *identity.node_id();
+        let peer_sm = konsensus_crypto::SessionManager::new(Arc::new(identity));
+        base.session_manager.initiate_session(&peer, &peer_sm.prekey_bundle().await).await.unwrap();
+        let key = format!("02{}", format!("{:02x}", 0xa0 + n).repeat(32));
+        base.peer_ln_pubkeys.lock().await.insert(peer, konsensus_api::state::PeerLightningKey::Verified(key));
+        attendees.push(peer);
+    }
+    let (first, failing, last) = (attendees[0], attendees[1], attendees[2]);
+    *wallet.fail_to.lock().unwrap() = Some(format!("02{}", "a1".repeat(32)));
+    let stub = Arc::new(common::ConnectedStubTransport::new(attendees.clone(), base.invoice_requests.clone()));
+    let state = Arc::new(AppState { transport: stub.clone(), ..(*base).clone() });
+    for peer in &attendees {
+        state.peer_prices.update_kind_price(*peer, konsensus_core::kind::KIND_CALENDAR_EVENT, PEER_PRICE_MSAT, TIP).await;
+    }
+
+    let hex: Vec<String> = attendees.iter().map(NodeId::to_hex).collect();
+    let (status, invite) = call(
+        &state,
+        "POST",
+        "/api/v1/calendar/events",
+        serde_json::json!({
+            "title": "Standup", "start": 1_700_000_000_000u64, "end": 1_700_003_600_000u64,
+            "tz": "UTC", "attendees": hex,
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{invite}");
+    assert_eq!(invite["delivered_to"], serde_json::json!([first.to_hex(), last.to_hex()]), "{invite}");
+    assert_eq!(invite["failed_for"], serde_json::json!([failing.to_hex()]), "{invite}");
+    assert_eq!(invite["failures"][0]["recipient"], failing.to_hex(), "{invite}");
+    assert_eq!(invite["failures"][0]["payment"], "refused", "{invite}");
+    assert_eq!(invite["failures"][0]["amount_msat"], 0, "{invite}");
+    assert_eq!(invite["amount_msat"], 2 * PEER_PRICE_MSAT, "{invite}");
+    assert_eq!(wallet.inner.money(), 2, "exactly two payments");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 2 * PEER_PRICE_MSAT);
+    assert_eq!(stub.sent_envelopes.lock().unwrap().len(), 2, "no envelope for the unpaid attendee");
 }

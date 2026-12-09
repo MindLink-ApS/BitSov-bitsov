@@ -170,12 +170,25 @@ async fn file_and_calendar_queue_failures_report_settlement_and_preserve_reconci
                 10000 - spent,
                 "{action} {failure}: {json}"
             );
-            assert_eq!(
-                status,
-                StatusCode::BAD_GATEWAY,
-                "{action} {failure}: {json}"
-            );
-            assert_eq!(json["code"], "payment_settled_send_incomplete");
+            let reason = if action == "file" || action == "rsvp" {
+                // A single send: the settled-but-incomplete error.
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_GATEWAY,
+                    "{action} {failure}: {json}"
+                );
+                assert_eq!(json["code"], "payment_settled_send_incomplete");
+                json["error"].as_str().unwrap().to_string()
+            } else {
+                // An invite or update: the attendee fails alone, settled; the
+                // action returns every receipt instead of an error a retry
+                // would pay again.
+                assert_eq!(status, StatusCode::OK, "{action} {failure}: {json}");
+                assert_eq!(json["failed_for"], serde_json::json!([peer.to_hex()]), "{json}");
+                assert_eq!(json["failures"][0]["payment"], "settled", "{json}");
+                assert_eq!(json["failures"][0]["amount_msat"], 1000, "{json}");
+                json["failures"][0]["reason"].as_str().unwrap().to_string()
+            };
             assert_eq!(json["amount_msat"], spent);
             assert_eq!(json["max_routing_fee_msat"], if fanout { 10000 } else { 5000 });
             assert_eq!(
@@ -189,11 +202,8 @@ async fn file_and_calendar_queue_failures_report_settlement_and_preserve_reconci
             assert_eq!(stored.len(), 1);
             let envelope = &stored[0];
             assert!(
-                json["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains(&envelope.id.to_hex()),
-                "the error identifies the saved paid envelope for reconciliation"
+                reason.contains(&envelope.id.to_hex()),
+                "the result identifies the saved paid envelope for reconciliation: {reason}"
             );
             sqlx::query("DROP TRIGGER fail_prepare")
                 .execute(db.pool())

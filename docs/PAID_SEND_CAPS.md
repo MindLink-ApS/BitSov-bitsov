@@ -34,7 +34,10 @@ nothing paid; an offline contact keeps the 400 "Recipient is offline" refusal.
 File sends and RSVPs are priced and refused the same way. In a calendar invite
 or update, an attendee that cannot be priced (no answer, or offline with no
 price held) is listed in `failed_for`, unpaid, and the other attendees are
-still sent and paid.
+still sent and paid. A payment that fails for one attendee, or a paid envelope
+that cannot be stored, also fails that attendee alone: `failures` gives the
+reason and whether money moved (`refused`, `settled`, or `unknown`: do not
+retry). An invite or update never returns an error after a payment.
 A node answers a price query only from a contact it has listed or that paid
 admission on the current connection, so after a reconnect, chat to an unlisted
 price-open contact is refused this way until that contact lists the sender. A
