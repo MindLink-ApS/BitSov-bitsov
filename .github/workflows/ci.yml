@@ -114,6 +114,8 @@ jobs:
           sudo localedef -i en_US -f UTF-8 en_US.UTF-8
       - name: Exercise the release-signing command offline
         run: bash scripts/test-release-sign.sh
+      - name: Check the stranger's rebuild comparison offline
+        run: bash scripts/test-rebuild-compare.sh
 
   docs-consistency:
     name: Docs Consistency
