@@ -1062,7 +1062,9 @@ pub trait Storage: Send + Sync {
         Err(StorageError::Unsupported("calendar delivery recovery".into()))
     }
 
-    /// All attempts, including missing-envelope settlements and unknown payments.
+    /// All attempts in immutable insertion order (oldest first), including
+    /// missing-envelope settlements and unknown payments. Dispatch retries
+    /// must not change this order.
     async fn list_calendar_deliveries(&self, _event_id: &str) -> Result<Vec<crate::CalendarDeliveryRecord>, StorageError> {
         Err(StorageError::Unsupported("calendar delivery recovery".into()))
     }

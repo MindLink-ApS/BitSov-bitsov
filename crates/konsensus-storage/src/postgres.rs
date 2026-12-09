@@ -3591,20 +3591,21 @@ impl Storage for PostgresStorage {
     async fn store_calendar_delivery(&self, record: &crate::CalendarDeliveryRecord) -> Result<(), StorageError> {
         let amount = i64::try_from(record.amount_msat)
             .map_err(|_| StorageError::Conversion("calendar payment amount overflows i64".into()))?;
-        sqlx::query("INSERT INTO calendar_deliveries (id, event_id, recipient, payment, amount_msat, message_id, delivered, dispatching, created_at_ms)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT(id) DO UPDATE SET
-            payment = excluded.payment, amount_msat = excluded.amount_msat, message_id = excluded.message_id,
+        sqlx::query("INSERT INTO calendar_deliveries (id, event_id, recipient, payment, payment_hash, amount_msat, message_id, delivered, dispatching, created_at_ms, attempt_order)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, (SELECT COALESCE(MAX(attempt_order), 0) + 1 FROM calendar_deliveries WHERE event_id = $2)) ON CONFLICT(id) DO UPDATE SET
+            payment = excluded.payment, payment_hash = excluded.payment_hash, amount_msat = excluded.amount_msat, message_id = excluded.message_id,
+            created_at_ms = excluded.created_at_ms,
             delivered = (calendar_deliveries.delivered OR excluded.delivered),
             dispatching = (excluded.dispatching AND NOT calendar_deliveries.delivered)")
             .bind(&record.id).bind(&record.event_id).bind(&record.recipient).bind(&record.payment)
-            .bind(amount).bind(&record.message_id).bind(record.delivered).bind(record.dispatching).bind(record.created_at_ms)
+            .bind(&record.payment_hash).bind(amount).bind(&record.message_id).bind(record.delivered).bind(record.dispatching).bind(record.created_at_ms)
             .execute(&self.pool).await?;
         Ok(())
     }
 
     async fn list_calendar_deliveries(&self, event_id: &str) -> Result<Vec<crate::CalendarDeliveryRecord>, StorageError> {
-        Ok(sqlx::query_as("SELECT id, event_id, recipient, payment, amount_msat, message_id, delivered, dispatching, created_at_ms
-            FROM calendar_deliveries WHERE event_id = $1 ORDER BY created_at_ms, id")
+        Ok(sqlx::query_as("SELECT id, event_id, recipient, payment, payment_hash, amount_msat, message_id, delivered, dispatching, created_at_ms, attempt_order
+            FROM calendar_deliveries WHERE event_id = $1 ORDER BY attempt_order")
             .bind(event_id).fetch_all(&self.pool).await?)
     }
 
@@ -4524,10 +4525,20 @@ mod migration_recovery_tests {
             ),
             ("delivery-a", "event-a", "peer-a", "unknown", 123)
         );
+        assert!(delivery.payment_hash.is_none());
         assert!(delivery.message_id.is_none());
         assert!(!delivery.delivered);
         assert!(!delivery.dispatching);
         assert_eq!(delivery.created_at_ms, 0);
+        let mut checkpoint = delivery.clone();
+        checkpoint.payment_hash = Some("wallet-operation-reference".into());
+        checkpoint.dispatching = true;
+        checkpoint.created_at_ms = 1234;
+        db.store_calendar_delivery(&checkpoint).await.unwrap();
+        let rows = db.list_calendar_deliveries("event-a").await.unwrap();
+        assert_eq!(rows[0].payment_hash.as_deref(), Some("wallet-operation-reference"));
+        assert!(rows[0].dispatching);
+        assert_eq!(rows[0].created_at_ms, 1234);
         db.pool.close().await;
         sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
             .execute(&admin)

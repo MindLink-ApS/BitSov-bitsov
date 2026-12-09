@@ -529,9 +529,16 @@ pub async fn create_payment_proof(
 pub(crate) async fn create_payment_proof_with_fee_report(
     state: &AppState, price_msat: u64, peer_id: &NodeId,
 ) -> Result<(([u8; 32], [u8; 32], u64), u64, u64), ApiError> {
+    create_payment_proof_with_debit(state, price_msat, peer_id, &Debit::unmetered()).await
+}
+
+/// The calendar journal uses the same dispatch boundary as other paid sends.
+pub(crate) async fn create_payment_proof_with_debit(
+    state: &AppState, price_msat: u64, peer_id: &NodeId, debit: &Debit,
+) -> Result<(([u8; 32], [u8; 32], u64), u64, u64), ApiError> {
     let mut charge = FirstContactCharge::default();
     let readmission = Readmission::for_cap(None);
-    let result = create_metered_payment_proof(state, price_msat, peer_id, &Debit::unmetered(), &readmission, None, &mut charge, None).await;
+    let result = create_metered_payment_proof(state, price_msat, peer_id, debit, &readmission, None, &mut charge, None).await;
     let message_msat = charge.message_authorized.unwrap_or(super::caps::payable(price_msat));
     let fee = state.lightning.routing_fee_policy().ceiling(message_msat, None);
     let ceiling = fee.saturating_add(readmission.fee_ceiling_msat());

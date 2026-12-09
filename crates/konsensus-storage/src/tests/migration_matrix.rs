@@ -185,10 +185,23 @@ async fn upgrade_from_043_preserves_calendar_events_without_backfilling_deliveri
         ),
         ("delivery-a", "event-a", "peer-a", "unknown", 123)
     );
+    assert!(delivery.payment_hash.is_none());
     assert!(delivery.message_id.is_none());
     assert!(!delivery.delivered);
     assert!(!delivery.dispatching);
     assert_eq!(delivery.created_at_ms, 0);
+    let mut checkpoint = delivery.clone();
+    checkpoint.payment_hash = Some("wallet-operation-reference".into());
+    checkpoint.dispatching = true;
+    checkpoint.created_at_ms = 1234;
+    db.store_calendar_delivery(&checkpoint).await.unwrap();
+    let rows = db.list_calendar_deliveries("event-a").await.unwrap();
+    assert_eq!(
+        rows[0].payment_hash.as_deref(),
+        Some("wallet-operation-reference")
+    );
+    assert!(rows[0].dispatching);
+    assert_eq!(rows[0].created_at_ms, 1234);
     db.pool().close().await;
 }
 
@@ -332,5 +345,41 @@ async fn each_failed_migration_preserves_previous_schema_rows_and_ledger() {
             .unwrap();
         assert_eq!(ledger(retried.pool()).await.len(), migrations.len());
         retried.pool().close().await;
+    }
+}
+
+#[tokio::test]
+async fn calendar_delivery_attempt_order_ignores_dispatch_timestamps() {
+    let db = SqliteStorage::in_memory().await.unwrap();
+    sqlx::query("INSERT INTO calendar_events (id, organizer, title, start_ms, end_ms, tz, attendees_json) VALUES ('ordered', 'organizer', 'Ordering', 1000, 2000, 'UTC', '[]')")
+        .execute(db.pool()).await.unwrap();
+    let mut first = crate::CalendarDeliveryRecord {
+        id: "z-first".into(),
+        event_id: "ordered".into(),
+        recipient: "peer".into(),
+        payment: "settled".into(),
+        payment_hash: None,
+        amount_msat: 1000,
+        message_id: Some("first-envelope".into()),
+        delivered: false,
+        dispatching: false,
+        created_at_ms: 2000,
+        attempt_order: 0,
+    };
+    db.store_calendar_delivery(&first).await.unwrap();
+    let mut second = first.clone();
+    second.id = "a-second".into();
+    second.message_id = Some("second-envelope".into());
+    second.created_at_ms = 1000;
+    db.store_calendar_delivery(&second).await.unwrap();
+    for timestamp in [1000, 3000] {
+        first.created_at_ms = timestamp;
+        first.dispatching = true;
+        db.store_calendar_delivery(&first).await.unwrap();
+        let rows = db.list_calendar_deliveries("ordered").await.unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["z-first", "a-second"]
+        );
     }
 }
