@@ -759,7 +759,7 @@ async fn books(pair: &paid_call::Pair, sent: &[Sent], label: &str) -> usize {
 /// N5: a payee that restarts normally, then one restored from its recovery
 /// words (same identity, no stored sessions), each receiving paid chats from a
 /// payer that still holds its session. Prints the books for every message;
-/// asserts only what the base must already do.
+/// asserts that money follows delivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real Bitcoin Core + electrs; scripts/regress/two_node_app_grant_e2e.sh"]
 async fn payee_restart_and_restore_books() {
@@ -774,7 +774,7 @@ async fn payee_restart_and_restore_books() {
     sessions(&pair, "after normal restart").await;
     sent.push(send(&pair, "after normal restart").await);
     tokio::time::sleep(Duration::from_secs(5)).await;
-    books(&pair, &sent, "after normal restart").await;
+    assert_eq!(books(&pair, &sent, "after normal restart").await, 2, "a normal restart keeps both halves");
 
     // A restore: same identity, an empty data directory.
     let restored = tempfile::tempdir().unwrap();
@@ -799,6 +799,67 @@ async fn payee_restart_and_restore_books() {
         .map(|(_, m)| m).sum();
     let delivered = books(&pair, &sent[first..], "final").await;
     println!("RESTART SUMMARY restore: sends={} delivered={delivered} A_paid_total={paid}", sent.len() - first);
+    assert!(delivered >= 1, "the first message after the restore arrives once the session is repaired");
+    assert_eq!(paid, 1_000 * delivered as u64, "A pays exactly for what was delivered");
     stop(pair).await;
     drop(restored);
+}
+
+/// A paid first contact after the payer lost its session while the payee kept
+/// its (now stale) half: dropped in place, or the payer restored from its
+/// recovery words. The payee offers a fresh prekey on the admission proof, so
+/// the message arrives within the admission window and admission is paid once.
+async fn payer_lost_session(restore: bool) {
+    let label = if restore { "payer restore" } else { "payer drop" };
+    let calls = || app::CallOptions { block_msat: 7_000, max_minutes: 3, offer_msat: PRICE, chat_msat: 1_000 };
+    let mut pair = pair(3, BUDGET).await;
+    let mut sent = vec![send(&pair, "baseline").await];
+    assert_eq!(books(&pair, &sent, "baseline").await, 1);
+    let restored = tempfile::tempdir().unwrap();
+    let aid = *pair.caller.state.identity.node_id();
+    let bid = *pair.callee.state.identity.node_id();
+    if restore {
+        pair = pair.restart_caller(calls(), None, Some(restored.path())).await;
+        three_node::connect(&pair.caller, &pair.callee, "payer restore reconnect").await;
+    } else {
+        assert!(pair.caller.state.session_manager.remove_session(&bid).await);
+    }
+    sessions(&pair, label).await;
+    assert!(!pair.caller.state.session_manager.has_session(&bid).await, "the payer has no session");
+    assert!(pair.callee.state.session_manager.can_send(&aid).await, "the payee still holds its half");
+    let before: Vec<_> = settled(&pair.a, PaymentDirection::Outgoing).await;
+    let op = uuid::Uuid::new_v4().to_string();
+    let started = std::time::Instant::now();
+    let (status, body) = pair
+        .caller
+        .post(
+            "/api/v1/messages/compose",
+            json!({"operation_id": op, "recipient": bid.to_hex(), "kind": 0, "plaintext": label, "max_total_msat": 50_000}),
+            false,
+        )
+        .await;
+    let took = started.elapsed();
+    println!("RESTART {label}: {status} in {took:?} {body}");
+    let new: Vec<_> = settled(&pair.a, PaymentDirection::Outgoing).await.into_iter().filter(|p| !before.contains(p)).collect();
+    println!("RESTART {label}: new outgoing payments {:?}", new.iter().map(|(h, m)| (&h[..16], *m)).collect::<Vec<_>>());
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(took < Duration::from_secs(25), "delivered within the admission window: {took:?}");
+    assert_eq!(new.len(), 2, "exactly one admission and one message: {new:?}");
+    let hash = body["payment_hash"].as_str().unwrap().to_owned();
+    sent.push(Sent { label: label.into(), op, hash: Some(hash), status, body });
+    assert_eq!(books(&pair, &sent[1..], label).await, 1);
+    stop(pair).await;
+    drop(restored);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real Bitcoin Core + electrs; scripts/regress/two_node_app_grant_e2e.sh"]
+async fn payer_drop_first_contact_heals_with_one_admission() {
+    payer_lost_session(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real Bitcoin Core + electrs; scripts/regress/two_node_app_grant_e2e.sh"]
+async fn payer_restore_first_contact_heals_with_one_admission() {
+    payer_lost_session(true).await;
 }

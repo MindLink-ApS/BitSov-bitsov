@@ -153,6 +153,7 @@ pub(super) struct Pair {
     pub a: Arc<LdkProvider>,
     pub b: Arc<LdkProvider>,
     callee_dir: std::path::PathBuf,
+    caller_dir: std::path::PathBuf,
     _dirs: [tempfile::TempDir; 2],
     _chain: infra::Chain,
 }
@@ -168,14 +169,38 @@ impl Pair {
         owner_approval_key: Option<ed25519_dalek::VerifyingKey>,
         data_dir: Option<&std::path::Path>,
     ) -> Self {
-        let Self { caller, callee, a, b, callee_dir, _dirs, _chain } = self;
-        let identity = callee.state.identity.clone();
-        callee.stop().await;
-        let dir = data_dir.map_or(callee_dir.clone(), std::path::Path::to_path_buf);
-        let callee = app::App::start_with_options(
+        self.restart(false, calls, owner_approval_key, data_dir).await
+    }
+
+    /// [`Self::restart_callee`] for the caller (the payer).
+    pub(super) async fn restart_caller(
+        self,
+        calls: app::CallOptions,
+        owner_approval_key: Option<ed25519_dalek::VerifyingKey>,
+        data_dir: Option<&std::path::Path>,
+    ) -> Self {
+        self.restart(true, calls, owner_approval_key, data_dir).await
+    }
+
+    async fn restart(
+        self,
+        caller_side: bool,
+        calls: app::CallOptions,
+        owner_approval_key: Option<ed25519_dalek::VerifyingKey>,
+        data_dir: Option<&std::path::Path>,
+    ) -> Self {
+        let Self { caller, callee, a, b, mut callee_dir, mut caller_dir, _dirs, _chain } = self;
+        let side = usize::from(!caller_side);
+        let mut nodes = [Some(caller), Some(callee)];
+        let node = nodes[side].take().expect("node");
+        let (wallet, kept) = if caller_side { (a.clone(), &mut caller_dir) } else { (b.clone(), &mut callee_dir) };
+        let identity = node.state.identity.clone();
+        node.stop().await;
+        let dir = data_dir.map_or(kept.clone(), std::path::Path::to_path_buf);
+        let started = app::App::start_with_options(
             &dir,
             &_chain,
-            b.clone(),
+            wallet,
             Some(app::Options {
                 identity,
                 chain_url: _chain.api_url.clone(),
@@ -186,7 +211,10 @@ impl Pair {
             }),
         )
         .await;
-        Self { caller, callee, a, b, callee_dir: dir, _dirs, _chain }
+        *kept = dir;
+        nodes[side] = Some(started);
+        let [caller, callee] = nodes.map(|node| node.expect("node"));
+        Self { caller, callee, a, b, callee_dir, caller_dir, _dirs, _chain }
     }
 
     pub async fn start(
@@ -307,6 +335,7 @@ impl Pair {
             a,
             b,
             callee_dir: dirs[second].path().to_path_buf(),
+            caller_dir: dirs[first].path().to_path_buf(),
             _dirs: dirs,
             _chain: chain,
         }

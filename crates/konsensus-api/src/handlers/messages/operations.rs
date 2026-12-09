@@ -547,7 +547,7 @@ impl Operation {
                     p.status == PaymentStatus::Settled && p.amount_msat == proof.amount_msat
                 }))
         {
-            return Err(ApiError::PaymentProofUnavailable {
+            return Err(ApiError::PaymentProofUnavailable { admission: None,
                 amount_msat: data.expected_msat,
                 reason: "settled operation proof identity mismatch".into(),
             });
@@ -791,7 +791,7 @@ async fn call_payment_failed(state: &AppState, id: &str, error: Option<&ApiError
             ApiError::Reasoned { reason, .. } if *reason == super::caps::CALL_DIRECT_CHANNEL_LOST
                 || *reason == super::caps::CALL_ABOVE_PAYMENT_LIMIT => true,
             ApiError::Operation { source, .. } | ApiError::RoutingFee { source, .. }
-                | ApiError::Reasoned { source, .. } => price_changed(source),
+                | ApiError::Reasoned { source, .. } | ApiError::Amount { source, .. } => price_changed(source),
             ApiError::BudgetExceeded(crate::spend_budget::BudgetRefusal::CallPriceChanged) => true,
             _ => false,
         }
@@ -810,7 +810,7 @@ fn unpaid_hangup_ended(error: &ApiError) -> bool {
         ApiError::Reasoned { reason, .. }
             if *reason == super::caps::CALL_ENDED || *reason == super::caps::CALL_HANGUP_UNANSWERED => true,
         ApiError::Operation { source, .. } | ApiError::RoutingFee { source, .. }
-            | ApiError::Reasoned { source, .. } => unpaid_hangup_ended(source),
+            | ApiError::Reasoned { source, .. } | ApiError::Amount { source, .. } => unpaid_hangup_ended(source),
         _ => false,
     }
 }
@@ -818,7 +818,7 @@ fn unpaid_hangup_ended(error: &ApiError) -> bool {
 fn call_price_changed(error: &ApiError) -> bool {
     match error {
         ApiError::Operation { source, .. } | ApiError::RoutingFee { source, .. }
-            | ApiError::Reasoned { source, .. } => call_price_changed(source),
+            | ApiError::Reasoned { source, .. } | ApiError::Amount { source, .. } => call_price_changed(source),
         ApiError::BudgetExceeded(crate::spend_budget::BudgetRefusal::CallPriceChanged) => true,
         _ => false,
     }

@@ -575,13 +575,13 @@ async fn send_file_inner(
         .storage
         .store_message(&envelope)
         .await
-        .map_err(|e| ApiError::PaymentProofUnavailable { amount_msat, reason: format!("file payment settled but storing message failed: {e}") })?;
+        .map_err(|e| ApiError::PaymentProofUnavailable { admission: None, amount_msat, reason: format!("file payment settled but storing message failed: {e}") })?;
 
     // Update file record with message_id (best effort)
     // We don't have an update_file method, but the association is recorded
     // in the audit log below.
 
-    state.storage.prepare_delivery(&envelope.id, &peer_id).await.map_err(|e| ApiError::PaymentProofUnavailable {
+    state.storage.prepare_delivery(&envelope.id, &peer_id).await.map_err(|e| ApiError::PaymentProofUnavailable { admission: None,
         amount_msat,
         reason: format!("file payment settled; saved envelope {} requires delivery reconciliation: {e}", envelope.id.to_hex()),
     })?;
@@ -591,7 +591,7 @@ async fn send_file_inner(
             .transport
             .send(&peer_id, &envelope)
             .await
-            .map_err(|e| ApiError::PaymentProofUnavailable { amount_msat, reason: format!("file payment settled but delivery failed: {e}") })?;
+            .map_err(|e| ApiError::PaymentProofUnavailable { admission: None, amount_msat, reason: format!("file payment settled but delivery failed: {e}") })?;
         true
     } else {
         false
