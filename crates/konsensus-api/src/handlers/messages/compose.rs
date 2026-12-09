@@ -1549,11 +1549,12 @@ const ADMISSION_ENVELOPE_MARKER: &[u8] = b"konsensus:admission:v1";
 
 /// Re-derive the admission price (in msat) for a first-contact payment.
 ///
-/// The amount is taken from **our own view of pricing** — the peer's announced
-/// `KIND_CHAT` price if we have a fresh cached table, otherwise our own
-/// `PricingEngine` — and floored at [`MIN_INVOICE_AMOUNT_MSAT`]. It is **never**
-/// taken from caller input: a stranger must not be able to name their own
-/// admission price (Principle 2, no free lane). Kept as a pure function so the
+/// The amount is only what this node *asks* the target to invoice: the
+/// peer's announced `KIND_CHAT` price if we have a fresh cached table,
+/// otherwise our own tariff, floored at [`MIN_INVOICE_AMOUNT_MSAT`]. It never
+/// sets what is paid: the target refuses this legacy admission purpose, and
+/// the stateless admission quote is minted at the target's own price. It is
+/// **never** taken from caller input (Principle 2, no free lane). Kept as a pure function so the
 /// derivation + floor invariant is unit-testable without a full `AppState`.
 fn derive_admission_msat(peer_announced_price_msat: Option<u64>, own_price_msat: u64) -> u64 {
     peer_announced_price_msat

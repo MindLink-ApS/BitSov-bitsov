@@ -5,6 +5,13 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- A held message (`deliver_when_reachable`) to a contact whose price this
+  node does not know is no longer refused at compose by this node's own
+  tariff. It is held, and the contact's fresh quote at delivery is the cap
+  check, as before: over the cap, it is abandoned unpaid.
+- `GET /api/v1/pricing/peers/:id/call` adds `signal_quoted`: `false` when
+  `signal_msat` is only this node's tariff (the callee gave no price), an
+  estimate. A paid signal is priced by the callee when it is sent either way.
 - A node now answers a `PriceQuery`, and accepts the price answer, from a
   peer it already holds an E2EE session with, even on a fresh unpaid
   connection. After a reconnect, paid chat to such a contact is priced again

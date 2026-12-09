@@ -380,6 +380,10 @@ impl LightningProvider for LnbitsProvider {
             .await
             .map_err(|e| LightningError::Backend(format!("parse response: {e}")))?;
 
+        // Stays `PaymentFailed` (unresolved to callers), never
+        // `PaymentNotDispatched`: LNbits answered 2xx to the pay request, so the
+        // payment may have gone out. A wrong "not dispatched" lets compose
+        // retry by invoice and pay twice; "unresolved" only blocks a retry.
         let payment_hash = resp
             .payment_hash()
             .ok_or_else(|| LightningError::PaymentFailed("no payment_hash in response".into()))?

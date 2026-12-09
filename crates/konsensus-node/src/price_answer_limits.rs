@@ -11,6 +11,13 @@
 //! otherwise use the whole shared budget. Every peer is answered up to
 //! [`FAIR_FLOOR`] times a window whatever the global count; the global cap
 //! only refuses a peer that already got that many.
+//!
+//! Worst case per second: every tracked peer gets its floor, and the global
+//! budget goes on top, so at most `FAIR_FLOOR * MAX_PEERS + GLOBAL_BURST` =
+//! 2 × 1,024 + 256 = 2,304 answers. Each answer is at most two stored price
+//! sends (a full table, then the response), so at most about 4,600 stored
+//! sends a second. Only peers we hold an E2EE session with are answered, so
+//! reaching that takes over a thousand paid contacts querying at once.
 use std::{collections::HashMap, time::Duration};
 
 use konsensus_core::types::NodeId;

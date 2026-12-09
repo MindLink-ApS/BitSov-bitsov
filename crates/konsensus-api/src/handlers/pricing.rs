@@ -308,6 +308,10 @@ pub struct PeerCallPriceResponse {
     pub peer_id: String,
     pub offer_msat: u64,
     pub signal_msat: u64,
+    /// `true`: `signal_msat` is the peer's own fresh price. `false`: the peer
+    /// gave none, and `signal_msat` is only this node's tariff, an estimate.
+    /// A paid signal is priced by the peer when it is sent, either way.
+    pub signal_quoted: bool,
 }
 
 /// `GET /api/v1/pricing/peers/:id/call` — the peer's live call price.
@@ -320,11 +324,11 @@ async fn get_peer_call_pricing(
     let offer_msat = crate::calls::peer_call_price(&state, &peer).await?;
     let height = crate::error::chain_tip(&state).await?;
     let answer = konsensus_core::kind::KIND_CALL_ANSWER;
-    let signal_msat = match state.peer_prices.get_fresh_discounted_peer_price(&peer, answer, height, std::time::Duration::from_secs(3600)).await {
-        Some(p) => p,
-        None => state.pricing.get_price_msat(answer).await.map_err(crate::error::pricing_error)?,
+    let (signal_msat, signal_quoted) = match state.peer_prices.get_fresh_discounted_peer_price(&peer, answer, height, std::time::Duration::from_secs(3600)).await {
+        Some(p) => (p, true),
+        None => (state.pricing.get_price_msat(answer).await.map_err(crate::error::pricing_error)?, false),
     };
-    Ok(Json(PeerCallPriceResponse { peer_id: peer.to_hex(), offer_msat, signal_msat }))
+    Ok(Json(PeerCallPriceResponse { peer_id: peer.to_hex(), offer_msat, signal_msat, signal_quoted }))
 }
 
 pub fn routes() -> Router<Arc<AppState>> {

@@ -218,13 +218,17 @@ async fn admit(
     }
     // Only the principal is checked here: the routing-fee ceiling depends on
     // the channel at delivery (a direct channel to an offline contact is
-    // inactive now), and delivery enforces the full all-in cap.
-    let known = match state.peer_prices.get_discounted_peer_price(&peer, req.kind).await {
-        Some(price) => price,
-        None => state.pricing.get_price_msat(req.kind).await.map_err(crate::error::pricing_error)?,
-    };
-    let price = super::super::caps::payable(known);
-    if terms.max_recipient_msat.is_some_and(|cap| price > cap) || price > terms.max_total_msat {
+    // inactive now), and delivery enforces the full all-in cap. Only the
+    // contact's own last price is checked, never this node's tariff: with
+    // none known, delivery's fresh quote (`deliver`) is the only check, and
+    // a quote over a cap abandons the message unpaid.
+    let over_cap = state
+        .peer_prices
+        .get_discounted_peer_price(&peer, req.kind)
+        .await
+        .map(super::super::caps::payable)
+        .filter(|&price| terms.max_recipient_msat.is_some_and(|cap| price > cap) || price > terms.max_total_msat);
+    if let Some(price) = over_cap {
         return Err(ApiError::PriceCapExceeded(format!(
             "the contact's last known price {price} msat exceeds the consented cap; nothing was held or paid"
         )));
