@@ -2494,7 +2494,8 @@ async fn a_session_peer_answers_a_price_query_after_a_reconnect() {
 }
 
 /// A node we hold no session with gets no price answer on an unpaid
-/// connection, and its unsolicited price answer is not cached.
+/// connection, and its unsolicited price answer and price table are not
+/// cached (nor its trust discount).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_without_a_session_gets_no_price_answer() {
     let net = pair(Shape::CardOnly, Order::PayerLower, Wallet::Plain, Wallet::Plain).await;
@@ -2513,6 +2514,17 @@ async fn a_node_without_a_session_gets_no_price_answer() {
     z.send_frame(&payer, &Frame::PriceResponse { kind: 0, price_msat: 1, block_height: 1 })
         .await
         .unwrap();
+    z.send_frame(
+        &payer,
+        &Frame::PriceTable {
+            prices: HashMap::from([("communication".into(), 1)]),
+            block_height: 1,
+            valid_blocks: 10,
+            trust_discount: 0.5,
+        },
+    )
+    .await
+    .unwrap();
 
     let back = received(&z, Duration::from_secs(3)).await;
     assert!(
@@ -2522,12 +2534,57 @@ async fn a_node_without_a_session_gets_no_price_answer() {
         )),
         "the payer told a stranger its price: {back:?}"
     );
-    wait_until("both frames refused", Duration::from_secs(5), || async {
-        refused_delta(&before, &net.payer.refused(), PrePaymentReason::PriceBeforePayment) == 2
+    wait_until("all three frames refused", Duration::from_secs(5), || async {
+        refused_delta(&before, &net.payer.refused(), PrePaymentReason::PriceBeforePayment) == 3
     })
     .await;
-    assert!(net.payer.peer_prices.get_peer_price(&z_id, 0).await.is_none());
+    assert!(net.payer.peer_prices.get_peer_entry(&z_id).await.is_none(), "nothing cached for Z");
     assert!(net.payer.peer_prices.kind_answered_at(&z_id, 0).await.is_none());
+    assert_eq!(net.payer.peer_prices.get_trust_discount(&z_id).await, 0.0);
+    net.stop();
+}
+
+/// A peer we hold an E2EE session with is answered on an unpaid connection,
+/// but only up to the per-peer answer limit: each answer is a stored price
+/// send, so a burst of queries cannot drive writes without bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_peers_price_queries_are_answered_up_to_the_limit() {
+    let net = pair(Shape::CardOnly, Order::PayerLower, Wallet::Plain, Wallet::Plain).await;
+    let payer = net.payer.id;
+    let (z_identity, z) = stranger();
+    let z_id = *z_identity.node_id();
+    // The session a paid first contact would leave at both ends.
+    let z_sessions = SessionManager::new(Arc::clone(&z_identity));
+    let init = z_sessions
+        .initiate_session(&payer, &net.payer.sessions.prekey_bundle().await)
+        .await
+        .unwrap();
+    net.payer.sessions.accept_session(&z_id, &init).await.unwrap();
+    assert!(net.payer.sessions.has_session(&z_id).await);
+    z.connect(&payer, &net.payer.addr()).await.unwrap();
+    wait_until("the payer sees Z", Duration::from_secs(5), || async {
+        net.payer.transport.is_connected(&z_id).await
+    })
+    .await;
+    assert!(!net.payer.privileged(&z_id).await, "an unpaid connection");
+
+    // Three windows' worth, sent at once. The exact per-window count is the
+    // limiter's unit test; here a burst straddling one window boundary may
+    // get two windows' worth, never all of it.
+    let burst = crate::price_answer_limits::PEER_BURST * 3;
+    for _ in 0..burst {
+        z.send_frame(&payer, &Frame::PriceQuery { kind: 0 }).await.unwrap();
+    }
+    let back = received(&z, Duration::from_secs(3)).await;
+    let answers = back
+        .iter()
+        .filter(|e| matches!(e, ControlEvent::PriceResponseReceived { kind: 0, .. }))
+        .count();
+    assert!(answers > 0, "a session peer is answered: {back:?}");
+    assert!(
+        answers <= crate::price_answer_limits::PEER_BURST * 2,
+        "{answers} answers to {burst} queries in one burst"
+    );
     net.stop();
 }
 

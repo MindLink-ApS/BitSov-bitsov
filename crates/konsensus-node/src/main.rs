@@ -18,6 +18,7 @@ mod endpoints;
 mod guarded_lightning;
 mod housekeeping;
 mod invoice_refusals;
+mod price_answer_limits;
 mod lightning_health;
 #[cfg(test)]
 #[path = "tests/fixtures/flaky_session_store.rs"]

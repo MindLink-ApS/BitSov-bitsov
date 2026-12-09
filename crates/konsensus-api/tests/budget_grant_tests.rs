@@ -946,7 +946,30 @@ async fn compose_unknown_stays_reserved_and_refusal_before_dispatch_is_released(
 
 #[tokio::test]
 async fn room_fanout_is_one_debited_call_and_refused_members_are_released() {
-    let fx = fixture().await;
+    let mut fx = fixture().await;
+    // A second reachable member, so the per-call max is checked against the
+    // sum of two payable members, not against each one.
+    let identity = konsensus_core::NodeIdentity::from_mnemonic(
+        "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
+        "room-second",
+    )
+    .unwrap();
+    let second = *identity.node_id();
+    let second_sm = konsensus_crypto::SessionManager::new(Arc::new(identity));
+    fx.state
+        .session_manager
+        .initiate_session(&second, &second_sm.prekey_bundle().await)
+        .await
+        .unwrap();
+    fx.state.peer_ln_pubkeys.lock().await.insert(
+        second,
+        konsensus_api::state::PeerLightningKey::Verified(PEER_LN.into()),
+    );
+    fx.state = Arc::new(AppState {
+        transport: Arc::new(ConnectedStubTransport::answering(vec![fx.peer, second], &fx.state)),
+        ..(*fx.state).clone()
+    });
+    contact_price_table(&fx.state, second).await;
     let owner = auth_header(&fx.state);
     let owner = owner.trim_start_matches("Bearer ");
     let (_, room) = fx
@@ -959,7 +982,7 @@ async fn room_fanout_is_one_debited_call_and_refused_members_are_released() {
         .await;
     let id = room["id"].as_str().unwrap().to_string();
     let other = "bb".repeat(32);
-    for member in [fx.peer.to_hex(), other.clone()] {
+    for member in [fx.peer.to_hex(), second.to_hex(), other.clone()] {
         let (status, _) = fx
             .call(
                 "POST",
@@ -973,11 +996,12 @@ async fn room_fanout_is_one_debited_call_and_refused_members_are_released() {
     let body = json!({"recipient": id, "is_room": true, "kind": 100, "plaintext": "room"});
 
     // The whole fan-out is one call against the grant, checked before any
-    // member is paid. The member without a session is certain to be refused,
-    // so only the reachable member's 1,000 counts: a 999 per-call max
-    // refuses the room and no member is paid.
+    // member is paid: the two reachable members' 1,000 each sum to 2,000,
+    // so a 1,999 per-call max (enough for either alone) refuses the room
+    // and no member is paid. The member without a session is certain to be
+    // refused, so it counts 0.
     let token = fx
-        .grant(None, GrantTerms::new(10_000).per_call(999))
+        .grant(None, GrantTerms::new(10_000).per_call(1_999))
         .await;
     let (status, err) = fx
         .call(
@@ -990,11 +1014,11 @@ async fn room_fanout_is_one_debited_call_and_refused_members_are_released() {
     assert_budget_exceeded(status, &err, "per_call");
     assert_eq!(fx.wallet.money(), 0);
 
-    // POSITIVE CONTROL: a per-call max of exactly the reachable member's
-    // price is enough; it settles, and the member without a session is
-    // refused without being debited.
+    // POSITIVE CONTROL: a per-call max of exactly the sum is enough; both
+    // reachable members settle, and the member without a session is refused
+    // without being debited.
     let token = fx
-        .grant(None, GrantTerms::new(10_000).per_call(1_000))
+        .grant(None, GrantTerms::new(10_000).per_call(2_000))
         .await;
     let (status, receipt) = fx
         .call("POST", "/api/v1/messages/compose", Some(body), Some(&token))
@@ -1004,8 +1028,8 @@ async fn room_fanout_is_one_debited_call_and_refused_members_are_released() {
     assert!(rows
         .iter()
         .any(|r| r["recipient"] == other && r["status"] == "refused"));
-    assert_eq!(fx.wallet.money(), 1);
-    assert_eq!(fx.used(), 1_000, "only the settled member stays debited");
+    assert_eq!(fx.wallet.money(), 2);
+    assert_eq!(fx.used(), 2_000, "only the settled members stay debited");
 }
 
 #[tokio::test]

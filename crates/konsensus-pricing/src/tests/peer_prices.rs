@@ -761,3 +761,19 @@ async fn per_kind_answers_per_peer_are_bounded() {
     // A kind over the bound is not stored, so it is asked again.
     assert_eq!(cache.get_peer_price(&peer, 1_000 + MAX_KIND_ANSWERS_PER_PEER as u16 + 5).await, None);
 }
+
+/// A non-finite discount reaching `update` (the wire refuses it first:
+/// `Frame::validate`) is stored as no discount: full tariff, never the floor
+/// and never the maximum discount (`clamp` would turn +inf into 0.5).
+#[tokio::test]
+async fn a_stored_non_finite_discount_prices_at_the_full_tariff() {
+    for discount in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let cache = PeerPriceCache::new();
+        let peer = test_node_id(1);
+        let mut prices = HashMap::new();
+        prices.insert("communication".to_string(), 3_000);
+        cache.update(peer, prices, 886_000, 144, discount).await;
+        assert_eq!(cache.get_discounted_peer_price(&peer, 0).await, Some(3_000), "discount {discount}");
+        assert_eq!(cache.get_trust_discount(&peer).await, 0.0, "discount {discount}");
+    }
+}
