@@ -174,6 +174,8 @@ impl SqliteStorage {
             }
             None => Migrator::new(EmbeddedMigrations).await?,
         };
+        // Versions need not be contiguous (043 -> 045); sqlx still validates
+        // recorded versions and checksums against the migration list.
         migrator.run(&self.pool).await?;
         Ok(())
     }
@@ -253,6 +255,7 @@ const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
     (41, "call offer binding", include_str!("../migrations/041_call_offer_binding.sql")),
     (42, "call free reply receipts", include_str!("../migrations/042_call_free_reply_receipts.sql")),
     (43, "outbox held", include_str!("../migrations/043_outbox_held.sql")),
+    (45, "calendar deliveries", include_str!("../migrations/045_calendar_deliveries.sql")),
 ];
 
 /// Migration version numbers compiled into this binary, in ascending order.
@@ -1410,6 +1413,7 @@ impl Storage for SqliteStorage {
         let changed = sqlx::query("DELETE FROM pending_deliveries WHERE message_id = ? AND recipient_id = ? AND dispatched = 1 AND state != 'failed_paid' AND EXISTS (SELECT 1 FROM messages WHERE id = pending_deliveries.message_id AND sender = ?)").bind(id.to_hex()).bind(peer.to_hex()).bind(sender.to_hex())
             .execute(&mut *tx).await?.rows_affected() == 1;
             if changed {
+            sqlx::query("UPDATE calendar_deliveries SET delivered = TRUE, dispatching = FALSE WHERE message_id = ? AND recipient = ?").bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?;
             sqlx::query("UPDATE outbox_operations SET state = 'acked', version = version + 1, updated_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000 WHERE message_id = ? AND recipient = ? AND state IN ('paid', 'sent', 'rejected_retryable')").bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?;
         }
         tx.commit().await?;
@@ -1421,6 +1425,7 @@ impl Storage for SqliteStorage {
         let changed = sqlx::query("DELETE FROM pending_deliveries WHERE message_id = ? AND recipient_id = ? AND dispatched = 1 AND state != 'failed_paid' AND EXISTS (SELECT 1 FROM messages WHERE id = pending_deliveries.message_id AND sender = ? AND payment_hash = ?)").bind(id.to_hex()).bind(peer.to_hex()).bind(sender.to_hex()).bind(hex::encode(hash))
             .execute(&mut *tx).await?.rows_affected() == 1;
             if changed {
+            sqlx::query("UPDATE calendar_deliveries SET delivered = TRUE, dispatching = FALSE WHERE message_id = ? AND recipient = ?").bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?;
             sqlx::query("UPDATE outbox_operations SET state = 'acked', version = version + 1, updated_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000 WHERE message_id = ? AND recipient = ? AND state IN ('paid', 'sent', 'rejected_retryable')").bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?;
         }
         tx.commit().await?;
@@ -3357,6 +3362,26 @@ impl Storage for SqliteStorage {
             })
         })
         .transpose()
+    }
+
+    async fn store_calendar_delivery(&self, record: &crate::CalendarDeliveryRecord) -> Result<(), StorageError> {
+        let amount = i64::try_from(record.amount_msat)
+            .map_err(|_| StorageError::Conversion("calendar payment amount overflows i64".into()))?;
+        sqlx::query("INSERT INTO calendar_deliveries (id, event_id, recipient, payment, amount_msat, message_id, delivered, dispatching, created_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+            payment = excluded.payment, amount_msat = excluded.amount_msat, message_id = excluded.message_id,
+            delivered = (calendar_deliveries.delivered OR excluded.delivered),
+            dispatching = (excluded.dispatching AND NOT calendar_deliveries.delivered)")
+            .bind(&record.id).bind(&record.event_id).bind(&record.recipient).bind(&record.payment)
+            .bind(amount).bind(&record.message_id).bind(record.delivered).bind(record.dispatching).bind(record.created_at_ms)
+            .execute(&self.pool).await?;
+        Ok(())
+    }
+
+    async fn list_calendar_deliveries(&self, event_id: &str) -> Result<Vec<crate::CalendarDeliveryRecord>, StorageError> {
+        Ok(sqlx::query_as("SELECT id, event_id, recipient, payment, amount_msat, message_id, delivered, dispatching, created_at_ms
+            FROM calendar_deliveries WHERE event_id = ? ORDER BY created_at_ms, id")
+            .bind(event_id).fetch_all(&self.pool).await?)
     }
 
     async fn store_calendar_event(&self, record: &CalendarEventRecord) -> Result<(), StorageError> {

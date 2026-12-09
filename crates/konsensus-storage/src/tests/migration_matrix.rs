@@ -1,5 +1,5 @@
 use super::{EmbeddedMigrations, SqliteStorage};
-use crate::StorageError;
+use crate::{Storage, StorageError};
 use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
@@ -106,9 +106,96 @@ async fn every_released_prefix_upgrades_to_the_complete_schema() {
 }
 
 #[tokio::test]
+async fn upgrade_from_043_preserves_calendar_events_without_backfilling_deliveries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("calendar-043.sqlite");
+    let pool = connect(&path).await;
+    let count = EmbeddedMigrations::migrations()
+        .iter()
+        .take_while(|migration| migration.version <= 43)
+        .count();
+    prefix(count).run(&pool).await.unwrap();
+    let before_ledger = ledger(&pool).await;
+    assert_eq!(before_ledger.last().map(|row| row.0), Some(43));
+    sqlx::raw_sql(
+        "INSERT INTO calendar_events
+         (id, message_id, organizer, title, description, start_ms, end_ms, tz, location,
+          attendees_json, recurrence_json, color, created_at, parent_id) VALUES
+         ('event-a', 'message-a', 'organizer-a', 'Planning', 'Agenda', 1000, 2000,
+          'Europe/Copenhagen', 'Room A', '[\"peer-a\"]', '{\"freq\":\"daily\"}', '#123456',
+          '2026-12-01T10:00:00Z', NULL),
+         ('event-b', NULL, 'organizer-b', 'Follow-up', NULL, 3000, 4000, 'UTC', NULL,
+          '[]', NULL, NULL, '2026-12-02T10:00:00Z', 'event-a')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let old = SqliteStorage { pool };
+    let mut before_events = Vec::new();
+    for id in ["event-a", "event-b"] {
+        before_events.push(
+            serde_json::to_value(old.get_calendar_event(id).await.unwrap().unwrap()).unwrap(),
+        );
+    }
+    old.pool().close().await;
+
+    let db = SqliteStorage::open_with_migrations_dir(path.to_str().unwrap(), None)
+        .await
+        .expect("upgrade from 043 across the unused 044 slot");
+    let after_ledger = ledger(db.pool()).await;
+    assert_eq!(&after_ledger[..before_ledger.len()], &before_ledger);
+    assert_eq!(
+        after_ledger[before_ledger.len()..]
+            .iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>(),
+        vec![45]
+    );
+    for (id, expected) in ["event-a", "event-b"].into_iter().zip(before_events) {
+        assert_eq!(
+            serde_json::to_value(db.get_calendar_event(id).await.unwrap().unwrap()).unwrap(),
+            expected
+        );
+    }
+    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM calendar_events")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(events, 2);
+    let deliveries: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM calendar_deliveries")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        deliveries, 0,
+        "old events must not manufacture delivery attempts"
+    );
+    sqlx::query("INSERT INTO calendar_deliveries (id, event_id, recipient, payment, amount_msat) VALUES ('delivery-a', 'event-a', 'peer-a', 'unknown', 123)")
+        .execute(db.pool()).await.unwrap();
+    let deliveries = db.list_calendar_deliveries("event-a").await.unwrap();
+    assert_eq!(deliveries.len(), 1);
+    let delivery = &deliveries[0];
+    assert_eq!(
+        (
+            delivery.id.as_str(),
+            delivery.event_id.as_str(),
+            delivery.recipient.as_str(),
+            delivery.payment.as_str(),
+            delivery.amount_msat
+        ),
+        ("delivery-a", "event-a", "peer-a", "unknown", 123)
+    );
+    assert!(delivery.message_id.is_none());
+    assert!(!delivery.delivered);
+    assert!(!delivery.dispatching);
+    assert_eq!(delivery.created_at_ms, 0);
+    db.pool().close().await;
+}
+
+#[tokio::test]
 async fn unknown_gap_and_future_versions_are_refused_without_pending_changes() {
     let dir = tempfile::tempdir().unwrap();
-    // The unused historical slot and two newer-version boundaries.
+    // Two unused slots and a future version are still refused if recorded.
     for version in [34_i64, 44, i64::MAX] {
         for applied in [1, EmbeddedMigrations::migrations().len()] {
             let path = dir

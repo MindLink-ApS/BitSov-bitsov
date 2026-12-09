@@ -23,7 +23,7 @@ use konsensus_core::payloads::calendar::{
 };
 use konsensus_core::types::{NodeId, Recipient};
 use konsensus_crypto::ratchet_message_to_bytes;
-use konsensus_storage::{CalendarEventRecord, RsvpRecord};
+use konsensus_storage::{CalendarDeliveryRecord, CalendarEventRecord, RsvpRecord};
 
 use crate::audit::events;
 use crate::error::ApiError;
@@ -279,7 +279,7 @@ impl AttendeeFailure {
     }
 }
 
-/// Response for create / update operations.
+/// Response for create / update / redelivery operations.
 #[derive(Serialize)]
 pub struct EventActionResponse {
     pub max_routing_fee_msat: u64,
@@ -305,6 +305,171 @@ pub struct RsvpActionResponse {
     pub message_id: String,
     pub delivered: bool,
     pub amount_msat: u64,
+}
+
+// Serialize writes/retries of one event, without holding locks for unrelated
+// events. Weak entries let the lock map shrink after requests finish.
+type CalendarWriteLocks =
+    std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>;
+static CALENDAR_WRITE_LOCKS: std::sync::OnceLock<CalendarWriteLocks> = std::sync::OnceLock::new();
+
+fn calendar_write_lock(event_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = CALENDAR_WRITE_LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(event_id).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(event_id.to_owned(), Arc::downgrade(&lock));
+    lock
+}
+
+/// The message store owns the envelope/proof. This small, separate payment
+/// journal survives a store_message failure and fences interrupted payments.
+async fn prepare_calendar_delivery(
+    state: &AppState,
+    event_id: &str,
+    peer: &NodeId,
+    kind: u16,
+    ciphertext: Vec<u8>,
+    price_msat: u64,
+    max_routing_fee_msat: &mut u64,
+) -> Result<(konsensus_core::UkmEnvelope, CalendarDeliveryRecord), AttendeeFailure> {
+    let mut delivery = CalendarDeliveryRecord {
+        id: Uuid::new_v4().to_string(),
+        event_id: event_id.to_owned(),
+        recipient: peer.to_hex(),
+        payment: "unknown".into(),
+        amount_msat: 0,
+        message_id: None,
+        delivered: false,
+        dispatching: false,
+        created_at_ms: chrono::Utc::now().timestamp_millis(),
+    };
+    // Fail closed before money can move. A cancelled request leaves unknown.
+    state
+        .storage
+        .store_calendar_delivery(&delivery)
+        .await
+        .map_err(|e| {
+            AttendeeFailure::refused(
+                peer,
+                format!("payment not dispatched; cannot save calendar payment intent: {e}"),
+            )
+        })?;
+
+    let paid = create_payment_proof_with_fee_report(state, price_msat, peer).await;
+    let fee = match &paid {
+        Ok((_, fee, _)) => *fee,
+        Err(ApiError::RoutingFee {
+            max_routing_fee_msat,
+            ..
+        }) => *max_routing_fee_msat,
+        Err(_) => 0,
+    };
+    *max_routing_fee_msat = max_routing_fee_msat.saturating_add(fee);
+    let ((payment_hash, preimage, amount_msat), _, settled_msat) = match paid {
+        Ok(paid) => paid,
+        Err(error) => {
+            let mut failure = AttendeeFailure::from_payment_error(peer, price_msat, &error);
+            delivery.payment = failure.payment.to_owned();
+            delivery.amount_msat = failure.amount_msat;
+            if let Err(e) = state.storage.store_calendar_delivery(&delivery).await {
+                // The original unknown intent remains and prevents another charge.
+                failure.reason.push_str(&format!(
+                    "; payment journal requires owner reconciliation: {e}"
+                ));
+            }
+            return Err(failure);
+        }
+    };
+    let proof = konsensus_core::PaymentProof::new(payment_hash, preimage, amount_msat);
+    let mut envelope = konsensus_core::UkmEnvelopeBuilder::new(
+        kind,
+        *state.identity.node_id(),
+        Recipient::Node(*peer),
+        ciphertext,
+        proof,
+    )
+    .build();
+    envelope.signature =
+        konsensus_core::Signature::from_ed25519(&state.identity.sign(&envelope.signable_bytes()));
+    delivery.payment = "settled".into();
+    delivery.amount_msat = settled_msat;
+    delivery.message_id = Some(envelope.id.to_hex());
+    // Save the binding BEFORE the message write: recovery can distinguish a
+    // missing envelope from a paid, saved one without ever asking the wallet.
+    state
+        .storage
+        .store_calendar_delivery(&delivery)
+        .await
+        .map_err(|e| {
+            AttendeeFailure::settled(
+                peer,
+                settled_msat,
+                format!("payment settled but the payment journal needs owner reconciliation: {e}"),
+            )
+        })?;
+    state.storage.store_message(&envelope).await.map_err(|e| {
+        AttendeeFailure::settled(
+            peer,
+            settled_msat,
+            format!("payment settled but the envelope was not stored: {e}"),
+        )
+    })?;
+    state
+        .storage
+        .prepare_delivery(&envelope.id, peer)
+        .await
+        .map_err(|e| {
+            AttendeeFailure::settled(
+                peer,
+                settled_msat,
+                format!(
+                    "payment settled; saved envelope {} requires delivery reconciliation: {e}",
+                    envelope.id.to_hex()
+                ),
+            )
+        })?;
+    Ok((envelope, delivery))
+}
+
+/// Persist dispatch intent before transport. If cancellation or a failed
+/// status write leaves the result uncertain, redelivery requires reconciliation
+/// instead of sending a possibly already delivered envelope again.
+async fn dispatch_calendar_delivery(
+    state: &AppState,
+    peer: &NodeId,
+    envelope: &konsensus_core::UkmEnvelope,
+    mut delivery: CalendarDeliveryRecord,
+) -> Result<bool, ApiError> {
+    if !state.transport.is_connected(peer).await {
+        return Ok(false);
+    }
+    delivery.dispatching = true;
+    state
+        .storage
+        .store_calendar_delivery(&delivery)
+        .await
+        .map_err(|e| ApiError::Storage(e.to_string()))?;
+    let sent = state.transport.send(peer, envelope).await;
+    delivery.dispatching = false;
+    delivery.delivered = sent.is_ok();
+    state
+        .storage
+        .store_calendar_delivery(&delivery)
+        .await
+        .map_err(|e| ApiError::Storage(e.to_string()))?;
+    match sent {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            tracing::warn!(%peer, %error, "calendar delivery failed, retaining saved envelope");
+            Ok(false)
+        }
+    }
 }
 
 // ── Recurrence bridge ────────────────────────────────────────────────────
@@ -537,6 +702,8 @@ async fn create_event(
     }
 
     let event_id = Uuid::new_v4().to_string();
+    let write_lock = calendar_write_lock(&event_id);
+    let _write_guard = write_lock.lock().await;
     let organizer = auth.node_id.clone();
 
     // Parse attendee node IDs
@@ -669,21 +836,11 @@ async fn create_event(
         };
         let ciphertext = ratchet_message_to_bytes(&ratchet_msg);
 
-        let paid = create_payment_proof_with_fee_report(&state, price_msat, peer_id).await;
-        let fee_ceiling = match &paid {
-            Ok((_, fee, _)) => *fee,
-            Err(ApiError::RoutingFee { max_routing_fee_msat, .. }) => *max_routing_fee_msat,
-            Err(_) => 0,
-        };
-        max_routing_fee_msat = max_routing_fee_msat.saturating_add(fee_ceiling);
-        // A payment error fails this attendee alone, with what moved: earlier
-        // attendees are paid, and an error here would make a retry pay them
-        // again.
-        let ((payment_hash, preimage, amount_msat), _, settled_msat) = match paid {
-            Ok(paid) => paid,
-            Err(error) => {
-                tracing::warn!(peer = %peer_id, %error, "attendee not paid, skipping");
-                let failure = AttendeeFailure::from_payment_error(peer_id, price_msat, &error);
+        let (envelope, delivery) = match prepare_calendar_delivery(
+            &state, &event_id, peer_id, KIND_CALENDAR_EVENT, ciphertext, price_msat, &mut max_routing_fee_msat,
+        ).await {
+            Ok(prepared) => prepared,
+            Err(failure) => {
                 if failure.payment == "settled" {
                     total_msat = total_msat.saturating_add(failure.amount_msat);
                 }
@@ -692,50 +849,19 @@ async fn create_event(
                 continue;
             }
         };
-        let proof = konsensus_core::PaymentProof::new(payment_hash, preimage, amount_msat);
-
-        let sender = *state.identity.node_id();
-        let recipient = Recipient::Node(*peer_id);
-        let mut envelope = konsensus_core::UkmEnvelopeBuilder::new(
-            KIND_CALENDAR_EVENT,
-            sender,
-            recipient,
-            ciphertext,
-            proof,
-        )
-        .build();
-        let sig = state.identity.sign(&envelope.signable_bytes());
-        envelope.signature = konsensus_core::Signature::from_ed25519(&sig);
-
-        // Paid from here on: a failure is this attendee's, settled.
-        if let Err(e) = state.storage.store_message(&envelope).await {
-            tracing::warn!(peer = %peer_id, error = %e, "paid calendar envelope not stored");
-            total_msat = total_msat.saturating_add(settled_msat);
-            failed_for.push(peer_id.to_hex());
-            failures.push(AttendeeFailure::settled(peer_id, settled_msat, format!("payment settled but the envelope was not stored: {e}")));
-            continue;
-        }
-
+        let settled_msat = delivery.amount_msat;
         let msg_id_hex = envelope.id.to_hex();
 
-        if let Err(e) = state.storage.prepare_delivery(&envelope.id, peer_id).await {
-            tracing::warn!(peer = %peer_id, error = %e, "paid calendar envelope not prepared for delivery");
-            total_msat = total_msat.saturating_add(settled_msat);
-            failed_for.push(peer_id.to_hex());
-            failures.push(AttendeeFailure::settled(peer_id, settled_msat, format!(
-                "payment settled; saved envelope {msg_id_hex} requires delivery reconciliation: {e}"
-            )));
-            continue;
-        }
-        if state.transport.is_connected(peer_id).await {
-            if let Err(e) = state.transport.send(peer_id, &envelope).await {
-                tracing::warn!(peer = %peer_id, error = %e, "calendar event delivery failed, queuing");
-                queued_for.push(peer_id.to_hex());
-            } else {
-                delivered_to.push(peer_id.to_hex());
+        match dispatch_calendar_delivery(&state, peer_id, &envelope, delivery).await {
+            Ok(true) => delivered_to.push(peer_id.to_hex()),
+            Ok(false) => queued_for.push(peer_id.to_hex()),
+            Err(error) => {
+                total_msat = total_msat.saturating_add(settled_msat);
+                failed_for.push(peer_id.to_hex());
+                failures.push(AttendeeFailure::settled(peer_id, settled_msat, format!(
+                    "envelope dispatch status needs owner reconciliation: {error}")));
+                continue;
             }
-        } else {
-            queued_for.push(peer_id.to_hex());
         }
 
         total_msat = total_msat.saturating_add(settled_msat);
@@ -784,6 +910,8 @@ async fn update_event(
 ) -> Result<Json<EventActionResponse>, ApiError> {
     // Refuse before persisting an unsent update or advancing attendee ratchets.
     crate::error::require_money_ready(&state).await?;
+    let write_lock = calendar_write_lock(&event_id);
+    let _write_guard = write_lock.lock().await;
     let existing = state
         .storage
         .get_calendar_event(&event_id)
@@ -884,6 +1012,12 @@ async fn update_event(
         .filter_map(|a| NodeId::from_hex(a).ok())
         .collect();
 
+    let previous_deliveries = state.storage.list_calendar_deliveries(&event_id).await
+        .map_err(|e| ApiError::Storage(e.to_string()))?;
+    let unknown: HashSet<_> = previous_deliveries.iter()
+        .filter(|delivery| delivery.payment == "unknown")
+        .map(|delivery| delivery.recipient.as_str()).collect();
+
     let mut max_routing_fee_msat: u64 = 0;
     let result = async {
     let mut delivered_to = Vec::new();
@@ -894,6 +1028,13 @@ async fn update_event(
     let mut last_message_id: Option<String> = None;
 
     for peer_id in &peer_ids {
+        if unknown.contains(peer_id.to_hex().as_str()) {
+            failed_for.push(peer_id.to_hex());
+            failures.push(AttendeeFailure::refused(peer_id,
+                "Previous payment outcome for this event is unknown; no new payment dispatched; owner reconciliation required"));
+            continue;
+        }
+
         let payload = CalendarEventPayload {
             event_id: event_id.clone(),
             title: title.clone(),
@@ -941,21 +1082,11 @@ async fn update_event(
         };
         let ciphertext = ratchet_message_to_bytes(&ratchet_msg);
 
-        let paid = create_payment_proof_with_fee_report(&state, price_msat, peer_id).await;
-        let fee_ceiling = match &paid {
-            Ok((_, fee, _)) => *fee,
-            Err(ApiError::RoutingFee { max_routing_fee_msat, .. }) => *max_routing_fee_msat,
-            Err(_) => 0,
-        };
-        max_routing_fee_msat = max_routing_fee_msat.saturating_add(fee_ceiling);
-        // A payment error fails this attendee alone, with what moved: earlier
-        // attendees are paid, and an error here would make a retry pay them
-        // again.
-        let ((payment_hash, preimage, amount_msat), _, settled_msat) = match paid {
-            Ok(paid) => paid,
-            Err(error) => {
-                tracing::warn!(peer = %peer_id, %error, "attendee not paid, skipping");
-                let failure = AttendeeFailure::from_payment_error(peer_id, price_msat, &error);
+        let (envelope, delivery) = match prepare_calendar_delivery(
+            &state, &event_id, peer_id, KIND_CALENDAR_UPDATE, ciphertext, price_msat, &mut max_routing_fee_msat,
+        ).await {
+            Ok(prepared) => prepared,
+            Err(failure) => {
                 if failure.payment == "settled" {
                     total_msat = total_msat.saturating_add(failure.amount_msat);
                 }
@@ -964,50 +1095,19 @@ async fn update_event(
                 continue;
             }
         };
-        let proof = konsensus_core::PaymentProof::new(payment_hash, preimage, amount_msat);
-
-        let sender = *state.identity.node_id();
-        let recipient = Recipient::Node(*peer_id);
-        let mut envelope = konsensus_core::UkmEnvelopeBuilder::new(
-            KIND_CALENDAR_UPDATE,
-            sender,
-            recipient,
-            ciphertext,
-            proof,
-        )
-        .build();
-        let sig = state.identity.sign(&envelope.signable_bytes());
-        envelope.signature = konsensus_core::Signature::from_ed25519(&sig);
-
-        // Paid from here on: a failure is this attendee's, settled.
-        if let Err(e) = state.storage.store_message(&envelope).await {
-            tracing::warn!(peer = %peer_id, error = %e, "paid calendar envelope not stored");
-            total_msat = total_msat.saturating_add(settled_msat);
-            failed_for.push(peer_id.to_hex());
-            failures.push(AttendeeFailure::settled(peer_id, settled_msat, format!("payment settled but the envelope was not stored: {e}")));
-            continue;
-        }
-
+        let settled_msat = delivery.amount_msat;
         let msg_id_hex = envelope.id.to_hex();
 
-        if let Err(e) = state.storage.prepare_delivery(&envelope.id, peer_id).await {
-            tracing::warn!(peer = %peer_id, error = %e, "paid calendar envelope not prepared for delivery");
-            total_msat = total_msat.saturating_add(settled_msat);
-            failed_for.push(peer_id.to_hex());
-            failures.push(AttendeeFailure::settled(peer_id, settled_msat, format!(
-                "payment settled; saved envelope {msg_id_hex} requires delivery reconciliation: {e}"
-            )));
-            continue;
-        }
-        if state.transport.is_connected(peer_id).await {
-            if let Err(e) = state.transport.send(peer_id, &envelope).await {
-                tracing::warn!(peer = %peer_id, error = %e, "update delivery failed, queuing");
-                queued_for.push(peer_id.to_hex());
-            } else {
-                delivered_to.push(peer_id.to_hex());
+        match dispatch_calendar_delivery(&state, peer_id, &envelope, delivery).await {
+            Ok(true) => delivered_to.push(peer_id.to_hex()),
+            Ok(false) => queued_for.push(peer_id.to_hex()),
+            Err(error) => {
+                total_msat = total_msat.saturating_add(settled_msat);
+                failed_for.push(peer_id.to_hex());
+                failures.push(AttendeeFailure::settled(peer_id, settled_msat, format!(
+                    "envelope dispatch status needs owner reconciliation: {error}")));
+                continue;
             }
-        } else {
-            queued_for.push(peer_id.to_hex());
         }
 
         total_msat = total_msat.saturating_add(settled_msat);
@@ -1028,12 +1128,106 @@ async fn update_event(
     result.map_err(|error: ApiError| error.with_routing_fee(max_routing_fee_msat))
 }
 
+/// `POST /api/v1/calendar/events/:id/redeliver` — retry saved, paid envelopes.
+/// No pricing, encryption, or wallet calls: payment proofs are reused verbatim.
+async fn redeliver_event(
+    auth: ScopedAuth<Admin>,
+    _spend: ScopedAuth<Spend>,
+    State(state): State<Arc<AppState>>,
+    Path(event_id): Path<String>,
+) -> Result<Json<EventActionResponse>, ApiError> {
+    let write_lock = calendar_write_lock(&event_id);
+    let _write_guard = write_lock.lock().await;
+    let existing = state
+        .storage
+        .get_calendar_event(&event_id)
+        .await
+        .map_err(|e| ApiError::Storage(e.to_string()))?
+        .ok_or_else(|| ApiError::NotFound(format!("event {event_id} not found")))?;
+    if existing.organizer != auth.node_id {
+        return Err(ApiError::Unauthorized(
+            "only the organizer can redeliver an event".into(),
+        ));
+    }
+    let deliveries = state
+        .storage
+        .list_calendar_deliveries(&event_id)
+        .await
+        .map_err(|e| ApiError::Storage(e.to_string()))?;
+    let mut response = EventActionResponse {
+        max_routing_fee_msat: 0,
+        event_id,
+        message_id: None,
+        delivered_to: Vec::new(),
+        queued_for: Vec::new(),
+        failed_for: Vec::new(),
+        failures: Vec::new(),
+        amount_msat: 0, // This action never moves money.
+    };
+    for delivery in deliveries {
+        if delivery.payment != "settled" || delivery.delivered {
+            continue;
+        }
+        let peer = NodeId::from_hex(&delivery.recipient)
+            .map_err(|e| ApiError::Internal(format!("saved calendar recipient: {e}")))?;
+        if delivery.dispatching {
+            response.failed_for.push(peer.to_hex());
+            response.failures.push(AttendeeFailure::settled(&peer, delivery.amount_msat,
+                "Saved envelope dispatch outcome is unknown; needs owner reconciliation; no new payment made"));
+            continue;
+        }
+        let result = async {
+            let envelope = match delivery.message_id.as_deref() {
+                Some(id) => {
+                    let id = konsensus_core::MessageId::from_hex(id)
+                        .map_err(|e| ApiError::Internal(format!("saved calendar message ID: {e}")))?;
+                    state.storage.get_message(&id).await
+                        .map_err(|e| ApiError::Storage(e.to_string()))?
+                }
+                None => None,
+            };
+            let Some(envelope) = envelope else {
+                return Err(ApiError::BadRequest(
+                    "Paid with no saved envelope or proof; needs owner reconciliation; no new payment made".into()));
+            };
+            // Fail closed on a corrupt binding, rather than send another peer's
+            // saved message or an envelope from a different sender/kind.
+            if envelope.sender != *state.identity.node_id()
+                || envelope.recipient != Recipient::Node(peer)
+                || !matches!(envelope.kind, KIND_CALENDAR_EVENT | KIND_CALENDAR_UPDATE)
+            {
+                return Err(ApiError::Internal("saved calendar envelope binding needs owner reconciliation".into()));
+            }
+            state.storage.prepare_delivery(&envelope.id, &peer).await
+                .map_err(|e| ApiError::Storage(e.to_string()))?;
+            response.message_id = Some(envelope.id.to_hex());
+            if dispatch_calendar_delivery(&state, &peer, &envelope, delivery.clone()).await? {
+                response.delivered_to.push(peer.to_hex());
+            } else {
+                response.queued_for.push(peer.to_hex());
+            }
+            Ok::<_, ApiError>(())
+        }.await;
+        if let Err(error) = result {
+            response.failed_for.push(peer.to_hex());
+            response.failures.push(AttendeeFailure::settled(
+                &peer,
+                delivery.amount_msat,
+                error.to_string(),
+            ));
+        }
+    }
+    Ok(Json(response))
+}
+
 /// `DELETE /api/v1/calendar/events/:id` — delete a local event record.
 async fn delete_event(
     auth: ScopedAuth<Admin>,
     State(state): State<Arc<AppState>>,
     Path(event_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let write_lock = calendar_write_lock(&event_id);
+    let _write_guard = write_lock.lock().await;
     let existing = state
         .storage
         .get_calendar_event(&event_id)
@@ -1200,6 +1394,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/v1/calendar/events/:id",
             put(update_event).delete(delete_event),
         )
+        .route("/api/v1/calendar/events/:id/redeliver", post(redeliver_event))
         .route("/api/v1/calendar/events/:id/rsvp", post(create_rsvp))
 }
 

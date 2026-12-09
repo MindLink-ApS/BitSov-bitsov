@@ -1055,6 +1055,18 @@ pub trait Storage: Send + Sync {
 
     // ── Calendar ────────────────────────────────────────────────────────
 
+    /// Persist a payment intent before dispatch or its outcome afterwards.
+    /// Backends must reject a second unknown intent for the same event/peer,
+    /// and never clear a delivery acknowledgement when updating the outcome.
+    async fn store_calendar_delivery(&self, _record: &crate::CalendarDeliveryRecord) -> Result<(), StorageError> {
+        Err(StorageError::Unsupported("calendar delivery recovery".into()))
+    }
+
+    /// All attempts, including missing-envelope settlements and unknown payments.
+    async fn list_calendar_deliveries(&self, _event_id: &str) -> Result<Vec<crate::CalendarDeliveryRecord>, StorageError> {
+        Err(StorageError::Unsupported("calendar delivery recovery".into()))
+    }
+
     /// Insert or update a calendar event record (upsert by `id`).
     async fn store_calendar_event(
         &self,
