@@ -75,9 +75,8 @@ pub(crate) fn check_opt_in(state: &AppState, req: &ComposeRequest) -> Result<(),
     Ok(())
 }
 
-fn admission_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(Default::default)
+fn admission_lock(state: &AppState) -> &tokio::sync::Mutex<()> {
+    &state.message_runtime.held_admission
 }
 
 /// A hold whose row was written but whose message was never sealed (a write
@@ -200,15 +199,15 @@ pub(super) async fn compose(
 /// the consented caps, and the held queue, before any row exists. The
 /// returned guard is the admission lock; the caller keeps it until the row
 /// is saved `held`, so the queue it checked cannot be overfilled.
-async fn admit(
+async fn admit<'a>(
     auth: &MeteredSpend,
-    state: &AppState,
+    state: &'a AppState,
     req: &ComposeRequest,
     peer: NodeId,
     id: String,
     digest: String,
     terms: &HeldTerms,
-) -> Result<(OutboxOperation, tokio::sync::MutexGuard<'static, ()>), ApiError> {
+) -> Result<(OutboxOperation, tokio::sync::MutexGuard<'a, ()>), ApiError> {
     let f1 = || ApiError::BadRequest(F1_REFUSAL.into()).with_reason("held_needs_prior_admission");
     if !state.storage.has_settled_delivery_to(&peer.to_hex()).await.map_err(storage)?
         || !state.session_manager.can_send(&peer).await
@@ -229,7 +228,7 @@ async fn admit(
             "the contact's last known price {price} msat exceeds the consented cap; nothing was held or paid"
         )));
     }
-    let admitted = admission_lock().lock().await;
+    let admitted = admission_lock(state).lock().await;
     if state.storage.count_held_operations(Some(&peer.to_hex())).await.map_err(storage)? >= HELD_PER_PEER
         || state.storage.count_held_operations(None).await.map_err(storage)? >= HELD_PER_NODE
     {
@@ -639,4 +638,23 @@ async fn payment_failed(state: &AppState, operation: &Operation, error: ApiError
     op.last_error = Some(error.to_string());
     encode(&mut op, &data)?;
     save(state, &mut op).await
+}
+
+#[cfg(test)]
+mod node_state_isolation_tests {
+    use super::*;
+    use crate::test_common::independent_test_state as test_state;
+
+    #[tokio::test]
+    async fn held_queue_admission_is_isolated_between_app_states() {
+        let a = test_state();
+        let b = test_state();
+        let _held = admission_lock(&a).lock().await;
+        let a_clone = (*a).clone();
+        assert!(admission_lock(&a_clone).try_lock().is_err());
+        assert!(
+            admission_lock(&b).try_lock().is_ok(),
+            "A's held queue admission must not block B's queue"
+        );
+    }
 }
