@@ -221,6 +221,50 @@ async fn calendar_update_skips_unknown_payment_but_continues_other_attendees() {
 }
 
 #[tokio::test]
+async fn calendar_update_blocks_unknown_admission_with_terminal_message_payment() {
+    for payment in ["refused", "settled"] {
+        let fx = Fixture::new().await;
+        let created = fx.create().await;
+        let id = created["event_id"].as_str().unwrap();
+        let peer = fx.peers[0];
+        sqlx::query("UPDATE calendar_deliveries SET payment = ?, admission_state = 'unknown', admission_hash = 'unanswerable-admission', admission_msat = 1000 WHERE event_id = ? AND recipient = ?")
+            .bind(payment).bind(id).bind(peer.to_hex()).execute(fx.db.pool()).await.unwrap();
+        let payments = fx.wallet.list_payments(100).await.unwrap().len();
+        let sent = fx.transport.sent_envelopes.lock().unwrap().len();
+        for _ in 0..2 {
+            let result = fx
+                .request(
+                    "PUT",
+                    &format!("/api/v1/calendar/events/{id}"),
+                    json!({"title":"admission fenced"}),
+                )
+                .await;
+            assert_eq!(result["failed_for"], json!([peer.to_hex()]));
+            assert_eq!(result["delivered_to"], json!([fx.peers[1].to_hex()]));
+        }
+        assert_eq!(
+            fx.wallet.list_payments(100).await.unwrap().len(),
+            payments + 2
+        );
+        assert!(fx.transport.sent_envelopes.lock().unwrap()[sent..]
+            .iter()
+            .all(|(recipient, _)| *recipient != peer));
+        let rows = fx.db.list_calendar_deliveries(id).await.unwrap();
+        let blocked: Vec<_> = rows
+            .iter()
+            .filter(|row| row.recipient == peer.to_hex())
+            .collect();
+        assert_eq!(
+            blocked.len(),
+            1,
+            "blocked attendee must not gain a new intent"
+        );
+        assert_eq!(blocked[0].payment, payment);
+        assert_eq!(blocked[0].admission_state, "unknown");
+    }
+}
+
+#[tokio::test]
 async fn calendar_redelivery_reuses_paid_envelope_after_send_fault() {
     let fx = Fixture::new().await;
     let peer = fx.peers[0];
@@ -1334,6 +1378,7 @@ mod admission_split {
         inner: Arc<SharedMockProvider>,
         calls: AtomicUsize,
         lose_admission: bool,
+        status_fee_msat: u64,
     }
 
     #[async_trait::async_trait]
@@ -1367,7 +1412,9 @@ mod admission_split {
             }
         }
         async fn get_payment_status(&self, hash: &str) -> Result<PaymentDetails, LightningError> {
-            self.inner.get_payment_status(hash).await
+            let mut details = self.inner.get_payment_status(hash).await?;
+            details.amount_msat += self.status_fee_msat;
+            Ok(details)
         }
         async fn get_balance_msat(&self) -> Result<u64, LightningError> {
             self.inner.get_balance_msat().await
@@ -1377,7 +1424,7 @@ mod admission_split {
         }
     }
 
-    async fn exercise(lose_admission: bool, cancel_admission: bool) {
+    async fn exercise(lose_admission: bool, cancel_admission: bool, status_fee_msat: u64) {
         let dir = tempfile::tempdir().unwrap();
         let ledger = dir.path().join("payments.sqlite");
         let payer = Arc::new(SharedMockProvider::new(&ledger, "payer", 10000).unwrap());
@@ -1386,6 +1433,7 @@ mod admission_split {
             inner: payer.clone(),
             calls: AtomicUsize::new(0),
             lose_admission,
+            status_fee_msat,
         });
         let db = Arc::new(SqliteStorage::in_memory().await.unwrap());
         let mut state = common::test_state_with_lightning(wallet.clone());
@@ -1516,6 +1564,12 @@ mod admission_split {
             assert!(row.message_id.is_none());
             assert_eq!(row.admission_state, "settled");
             assert_eq!(row.admission_msat, 1000);
+            assert!(
+                db.list_calendar_deliveries(id).await.unwrap().iter().all(
+                    |row| row.payment != "unknown" && row.admission_state != "unknown"
+                ),
+                "reconciled admission must leave no payment fence"
+            );
             assert_eq!(
                 payer
                     .get_payment_status(row.admission_hash.as_deref().unwrap())
@@ -1534,15 +1588,20 @@ mod admission_split {
 
     #[tokio::test]
     async fn calendar_admission_settled_message_not_dispatched_keeps_separate_states() {
-        exercise(false, false).await;
+        exercise(false, false, 0).await;
     }
 
     #[tokio::test]
     async fn calendar_lost_admission_response_reconciles_without_settling_unpaid_message() {
-        exercise(true, false).await;
+        exercise(true, false, 0).await;
+    }
+
+    #[tokio::test]
+    async fn calendar_reconciles_admission_amount_plus_fee_without_new_payment_or_fence() {
+        exercise(true, false, 25).await;
     }
     #[tokio::test]
     async fn calendar_cancel_before_admission_wallet_poll_refuses_only_admission_intent() {
-        exercise(false, true).await;
+        exercise(false, true, 0).await;
     }
 }

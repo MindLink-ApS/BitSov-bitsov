@@ -358,6 +358,53 @@ async fn each_failed_migration_preserves_previous_schema_rows_and_ledger() {
 }
 
 #[tokio::test]
+async fn calendar_delivery_unknown_admission_uniquely_fences_terminal_message_payment() {
+    for payment in ["refused", "settled"] {
+        let db = SqliteStorage::in_memory().await.unwrap();
+        sqlx::query("INSERT INTO calendar_events (id, organizer, title, start_ms, end_ms, tz, attendees_json) VALUES ('fenced', 'organizer', 'Admission fence', 1000, 2000, 'UTC', '[]')")
+            .execute(db.pool()).await.unwrap();
+        let mut first = crate::CalendarDeliveryRecord {
+            id: "first".into(),
+            event_id: "fenced".into(),
+            recipient: "peer".into(),
+            payment: payment.into(),
+            payment_hash: None,
+            admission_hash: Some("admission-hash".into()),
+            admission_state: "unknown".into(),
+            admission_msat: 1000,
+            amount_msat: if payment == "settled" { 1000 } else { 0 },
+            message_id: None,
+            delivered: false,
+            dispatching: false,
+            created_at_ms: 0,
+            attempt_order: 0,
+        };
+        db.store_calendar_delivery(&first).await.unwrap();
+        for message_unknown in [false, true] {
+            let mut second = first.clone();
+            second.id = "second".into();
+            if message_unknown {
+                second.payment = "unknown".into();
+                second.admission_state = "none".into();
+                second.admission_hash = None;
+                second.admission_msat = 0;
+            }
+            let error = db.store_calendar_delivery(&second).await.unwrap_err();
+            assert!(matches!(error, StorageError::Database(sqlx::Error::Database(ref cause))
+                if cause.is_unique_violation()), "{error}");
+            assert_eq!(db.list_calendar_deliveries("fenced").await.unwrap().len(), 1);
+        }
+        // Resolving the admission releases the index fence for a fresh intent.
+        first.admission_state = "settled".into();
+        db.store_calendar_delivery(&first).await.unwrap();
+        first.id = "second".into();
+        first.payment = "unknown".into();
+        db.store_calendar_delivery(&first).await.unwrap();
+        assert_eq!(db.list_calendar_deliveries("fenced").await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn calendar_delivery_attempt_order_ignores_dispatch_timestamps() {
     let db = SqliteStorage::in_memory().await.unwrap();
     sqlx::query("INSERT INTO calendar_events (id, organizer, title, start_ms, end_ms, tz, attendees_json) VALUES ('ordered', 'organizer', 'Ordering', 1000, 2000, 'UTC', '[]')")
