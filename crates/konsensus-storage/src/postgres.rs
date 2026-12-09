@@ -5831,7 +5831,8 @@ mod schema_parity_tests {
     #[tokio::test]
     #[ignore = "requires BITSOV_TEST_POSTGRES_URL pointing to a disposable PostgreSQL server"]
     async fn postgres_refuses_to_delete_duplicate_invite_nonces() {
-        let (admin, name, db) = database_without(&[33]).await;
+        // Migration 045 references calendar_events, which migration 033 creates.
+        let (admin, name, db) = database_without(&[33, 45]).await;
         let result = async {
             sqlx::query(
                 "INSERT INTO invites_issued (id, invitee_pubkey, expiry_unix, nonce, state, created_at)
@@ -5861,7 +5862,8 @@ mod schema_parity_tests {
     #[tokio::test]
     #[ignore = "requires BITSOV_TEST_POSTGRES_URL pointing to a disposable PostgreSQL server"]
     async fn postgres_refuses_to_delete_extra_onboarding_rows() {
-        let (admin, name, db) = database_without(&[33]).await;
+        // Migration 045 references calendar_events, which migration 033 creates.
+        let (admin, name, db) = database_without(&[33, 45]).await;
         let result = async {
             sqlx::query(
                 "INSERT INTO onboarding_state (id, current_step) VALUES (2, 'paste-invite')",
