@@ -27,7 +27,8 @@ pub struct SettledAdmission {
     pub admission_msat: u64,
     /// Whether the message itself was also paid.
     pub message_paid: bool,
-    /// The recipient's message price still to pay on a retry, if known.
+    /// The recipient's message price still to pay on a retry, if known; 0 once
+    /// the message was paid (even if its proof was not usable).
     pub message_due_msat: Option<u64>,
 }
 

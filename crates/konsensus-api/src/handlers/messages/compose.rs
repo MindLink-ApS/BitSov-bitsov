@@ -2429,11 +2429,17 @@ impl FirstContactCharge {
     }
     /// The structured part of a settled-but-undelivered first contact.
     fn settled_admission(&self) -> Option<crate::error::SettledAdmission> {
+        self.settled_admission_with(self.message_settled)
+    }
+
+    /// [`Self::settled_admission`] with `message_settled` msat of the message
+    /// paid: once it is, nothing is due for it.
+    fn settled_admission_with(&self, message_settled: u64) -> Option<crate::error::SettledAdmission> {
         let admission_msat = self.settled_msat.saturating_add(self.prior_settled_msat);
-        (admission_msat > 0).then(|| crate::error::SettledAdmission {
+        (admission_msat > 0).then_some(crate::error::SettledAdmission {
             admission_msat,
-            message_paid: self.message_settled > 0,
-            message_due_msat: (self.message_settled == 0).then_some(self.message_price).flatten(),
+            message_paid: message_settled > 0,
+            message_due_msat: if message_settled > 0 { Some(0) } else { self.message_price },
         })
     }
     pub(crate) fn error(&self, error: ApiError) -> ApiError {
@@ -2456,7 +2462,18 @@ impl FirstContactCharge {
         }
         match error {
             ApiError::PaymentUnresolved(reason) => ApiError::PaymentUnresolved(format!("admission settled for {} msat; message outcome unknown: {reason}", self.settled_msat)),
-            ApiError::PaymentProofUnavailable { amount_msat, reason, .. } => ApiError::PaymentProofUnavailable { admission: self.settled_admission(), amount_msat: self.settled_msat.saturating_add(amount_msat), reason },
+            // Straight from the wallet (no admission summary yet), this is the
+            // message payment: it settled, only its proof is missing or
+            // malformed. It is paid, so the retry must not be told to pay it.
+            ApiError::PaymentProofUnavailable { admission, amount_msat, reason } => ApiError::PaymentProofUnavailable {
+                admission: if admission.is_none() {
+                    self.settled_admission_with(self.message_settled.max(amount_msat))
+                } else {
+                    self.settled_admission()
+                },
+                amount_msat: self.settled_msat.saturating_add(amount_msat),
+                reason,
+            },
             other => ApiError::PaymentProofUnavailable { admission: self.settled_admission(), amount_msat: self.settled_msat + self.message_settled, reason: format!("payment settled but send did not complete (prior admission: {} msat; current call: {} msat): {other}", self.prior_settled_msat, self.settled_msat + self.message_settled) },
         }
     }
@@ -5438,6 +5455,28 @@ mod admission_tests {
         let refusal = ApiError::Conflict("unknown".into()).with_reason(REASON_PEER_PRICE_UNKNOWN);
         assert!(matches!(resumed.error(refusal), ApiError::Reasoned { reason, .. } if reason == REASON_PEER_PRICE_UNKNOWN),
             "an unknown price after a resumed admission pays nothing and says so");
+    }
+
+    /// After admission settled, a message payment that settled with a missing
+    /// or malformed preimage is paid: the 502 says so and asks for nothing more.
+    #[test]
+    fn a_message_settled_without_a_usable_proof_is_reported_paid() {
+        for reason in ["payment succeeded but no preimage returned", "malformed proof from settled invoice payment",
+            "keysend settled but no preimage returned", "malformed proof from settled keysend"] {
+            let charge = FirstContactCharge { settled_msat: 3000, message_price: Some(2001), ..Default::default() };
+            let ApiError::PaymentProofUnavailable { admission: Some(admission), amount_msat, .. } =
+                charge.error(ApiError::PaymentProofUnavailable { admission: None, amount_msat: 2001, reason: reason.into() })
+            else { panic!("a settled send error: {reason}") };
+            assert_eq!(amount_msat, 5001, "admission plus the settled message: {reason}");
+            assert_eq!(admission, crate::error::SettledAdmission { admission_msat: 3000, message_paid: true, message_due_msat: Some(0) }, "{reason}");
+        }
+        // A summary already built upstream is kept as it is.
+        let charge = FirstContactCharge { settled_msat: 3000, message_price: Some(2001), ..Default::default() };
+        let upstream = crate::error::SettledAdmission { admission_msat: 3000, message_paid: false, message_due_msat: Some(2001) };
+        let ApiError::PaymentProofUnavailable { admission: Some(admission), .. } =
+            charge.error(ApiError::PaymentProofUnavailable { admission: Some(upstream), amount_msat: 0, reason: "session".into() })
+        else { panic!("a settled send error") };
+        assert!(!admission.message_paid);
     }
 
     #[test]
