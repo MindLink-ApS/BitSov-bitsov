@@ -39,6 +39,7 @@ sums "$O  bitsov-darwin-aarch64.sha256" "$H  bitsov-darwin-aarch64" "$O  bitsov-
 run 0 --built "$WORK/bin" "$WORK/SHA256SUMS" aarch64-apple-darwin
 grep -qx 'rebuild-compare: MATCH' "$WORK/out" || fail 'no MATCH line'
 grep -q "published $H" "$WORK/out" || fail 'published hash not printed'
+grep -q 'tag=none commit=prebuilt$' "$WORK/out" || fail '--built alone must print commit=prebuilt'
 ok 'equal hashes print MATCH and exit 0'
 
 run 1 --built "$WORK/other" "$WORK/SHA256SUMS" aarch64-apple-darwin
@@ -177,7 +178,9 @@ rm -rf "$R/target"
 ok 'a binary already in the ignored target folder is refused, never compared with itself'
 
 src 1 --source "$R" --built "$WORK/other" "$WORK/SHA256SUMS" aarch64-apple-darwin
-grep -q 'tag=v9.9.9-test' "$WORK/out" || fail '--built with --source skipped the tag check'
+grep -q 'tag=v9.9.9-test commit=prebuilt$' "$WORK/out" || fail '--built with --source must print commit=prebuilt'
+grep -q "source    $(git -C "$R" rev-parse HEAD) (checked, not built here)" "$WORK/out" || fail 'checked source commit not shown'
+grep -q "commit=$(git -C "$R" rev-parse HEAD)" "$WORK/out" && fail '--built output reads like a tag rebuild'
 [ ! -d "$R/target" ] || fail '--built ran a build'
 ok '--built with --source checks the tag and skips the build'
 

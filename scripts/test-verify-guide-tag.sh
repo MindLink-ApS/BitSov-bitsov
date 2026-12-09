@@ -83,7 +83,8 @@ for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu
   (cd "$TOOLS" && bash scripts/rebuild-compare.sh --source "$SRC" --built "$WORK/other" "$FIX/SHA256SUMS" "$target") \
     >"$WORK/out" 2>&1 || got=$?
   [ "$got" -eq 1 ] || { cat "$WORK/out" >&2; fail "$target exit $got, expected a mismatch"; }
-  grep -q "tag=$TAG commit=$COMMIT" "$WORK/out" || fail "$target: tag or commit not named"
+  grep -q "tag=$TAG commit=prebuilt$" "$WORK/out" || fail "$target: --built must print commit=prebuilt"
+  grep -q "source    $COMMIT (checked, not built here)" "$WORK/out" || fail "$target: checked commit not named"
 done
 grep -q "published $DARWIN_AARCH64" <(cd "$TOOLS" && bash scripts/rebuild-compare.sh --source "$SRC" \
   --built "$WORK/other" "$FIX/SHA256SUMS" aarch64-apple-darwin 2>&1 || true) \

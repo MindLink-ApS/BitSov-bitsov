@@ -87,8 +87,13 @@ while IFS= read -r line || [ -n "$line" ]; do
 done < "$SUMS"
 [ "$count" -eq 1 ] || die "SHA256SUMS names $ASSET $count times, expected once"
 
+# commit= names what was built. A binary passed with --built was not built
+# here, so it is always "prebuilt", even when --source checked a tag: such
+# output must never read like a rebuild of the tag.
+PREBUILT=false
+[ -z "$BUILT" ] || PREBUILT=true
 TAG=none
-COMMIT=prebuilt
+SOURCE_COMMIT=none
 if [ -n "$SOURCE" ]; then
   [ -d "$SOURCE" ] || die "no source checkout at $SOURCE"
   ROOT=$(git -C "$SOURCE" rev-parse --show-toplevel) || die "not a git checkout: $SOURCE"
@@ -98,7 +103,7 @@ if [ -n "$SOURCE" ]; then
   [ -n "$tags" ] || die "HEAD of $ROOT is not a release tag; check out the tag you are verifying"
   [ "$(printf '%s\n' "$tags" | wc -l | tr -d ' ')" -eq 1 ] || die "HEAD of $ROOT carries several tags: $(echo $tags)"
   TAG=$tags
-  COMMIT=$(git -C "$ROOT" rev-parse HEAD)
+  SOURCE_COMMIT=$(git -C "$ROOT" rev-parse HEAD)
   [ -f "$ROOT/scripts/release-build.sh" ] || die "$TAG has no scripts/release-build.sh"
   if [ -z "$BUILT" ]; then
     bin=konsensus
@@ -111,9 +116,12 @@ if [ -n "$SOURCE" ]; then
 fi
 [ -f "$BUILT" ] || die "no binary at $BUILT"
 
+COMMIT=$SOURCE_COMMIT
+"$PREBUILT" && COMMIT=prebuilt
 built=$(sha256 "$BUILT")
-printf 'rebuild-compare %s %s tag=%s commit=%s\n  built     %s\n  published %s\n' \
-  "$TARGET" "$ASSET" "$TAG" "$COMMIT" "$built" "$published"
+printf 'rebuild-compare %s %s tag=%s commit=%s\n' "$TARGET" "$ASSET" "$TAG" "$COMMIT"
+"$PREBUILT" && printf '  source    %s (checked, not built here)\n' "$SOURCE_COMMIT"
+printf '  built     %s\n  published %s\n' "$built" "$published"
 if [ "$built" = "$published" ]; then
   echo 'rebuild-compare: MATCH'
 else
