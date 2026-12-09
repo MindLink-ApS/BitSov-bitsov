@@ -90,16 +90,35 @@ impl Connection {
     /// Both endpoints select the lower NodeId as initiator when opposite
     /// directions collide. A sole connection is accepted in either direction.
     /// Rejected candidates never publish a reader or PeerConnected event.
-    pub(super) async fn register(self: &Arc<Self>, local: &NodeId, peer: &NodeId, peers: &PeerMap) -> bool {
+    /// Returns the registered privilege, or None if the candidate is rejected.
+    pub(super) async fn register(
+        self: &Arc<Self>,
+        local: &NodeId,
+        peer: &NodeId,
+        peers: &PeerMap,
+        whitelist: &SharedWhitelist,
+    ) -> Option<bool> {
+        // Admission can finish after the handshake's privilege snapshot. Hold
+        // the whitelist through insertion so admission either precedes this
+        // check or finds the registered connection and promotes it itself.
+        let whitelist = whitelist.read().await;
+        let privileged = {
+            let mut state = self.lock().await;
+            if whitelist.contains(peer) {
+                state.privileged = true;
+            }
+            state.privileged
+        };
         let mut peers = peers.write().await;
         if let Some(old) = peers.get(peer) {
             if !old.is_closed() && prefer_existing_direction(local, peer, old.outbound, self.outbound) {
                 self.close();
-                return false;
+                return None;
             }
         }
         if let Some(old) = peers.insert(*peer, Arc::clone(self)) { old.close(); }
-        true
+        drop(whitelist);
+        Some(privileged)
     }
 
     pub(super) async fn lock(&self) -> tokio::sync::MutexGuard<'_, PeerConnection> {
@@ -174,6 +193,75 @@ fn prefer_existing_direction(local: &NodeId, peer: &NodeId, old_outbound: bool, 
 #[cfg(test)]
 mod duplicate_direction_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn registration_observes_owner_admission_after_handshake() {
+        for outbound in [false, true] {
+            let identity = Arc::new(NodeIdentity::generate().unwrap().1);
+            let peer = *NodeIdentity::generate().unwrap().1.node_id();
+            let transport = NoiseTransport::new(
+                identity.clone(),
+                TransportConfig {
+                    listen_addr: "127.0.0.1:0".parse().unwrap(),
+                    admission_mode: ReachabilityMode::PriceOpen,
+                    capabilities: vec![Capability::X3dh],
+                    ..Default::default()
+                },
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (client, accepted) = tokio::join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept()
+            );
+            let (_reader, writer) = client.unwrap().into_split();
+            let (_server, addr) = accepted.unwrap();
+            let now = Instant::now();
+            // The handshake saw no owner admission. Pause before registration,
+            // so add_to_whitelist cannot find this connection to promote it.
+            let conn = Connection::new(
+                PeerConnection {
+                    advertised_trust_discount: None,
+                    source_ip: addr.ip(),
+                    privileged: false,
+                    noise: NoiseSession::initiator(identity.x25519_secret_bytes()).unwrap(),
+                    writer,
+                    tier: SovereigntyTier::T1,
+                    capabilities: vec![Capability::X3dh],
+                    connected_at: now,
+                    last_recv: now,
+                    pending_ping: None,
+                    invalid_frame_level: 0.0,
+                    invalid_frame_last_leak: now,
+                    bytes_received: 0,
+                    memory_budget_window_start: now,
+                },
+                peer,
+                transport.peers.clone(),
+                outbound,
+            )
+            .unwrap();
+            transport.add_to_whitelist(&peer).await;
+            assert!(transport.connected_peers().await.is_empty());
+            assert_eq!(
+                conn.register(
+                    identity.node_id(),
+                    &peer,
+                    &transport.peers,
+                    &transport.whitelist,
+                )
+                .await,
+                Some(true),
+                "registration returned stale privilege (outbound={outbound})"
+            );
+            assert_eq!(
+                transport.connected_privileged_peers().await,
+                vec![peer],
+                "owner admission was lost during registration (outbound={outbound})"
+            );
+            assert_eq!(transport.connected_since(&peer).await, Some(now));
+            transport.shutdown();
+        }
+    }
 
     #[test]
     fn crossed_registrations_choose_the_same_socket_in_either_order() {
