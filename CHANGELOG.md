@@ -10,6 +10,15 @@ also live on the corresponding GitHub pre-release pages.
   connection. After a reconnect, paid chat to such a contact is priced again
   instead of being refused as `peer_price_unknown`. A node with no session
   still gets no answer. The answer reveals only this node's own tariff.
+  Answers are limited to 16 a second per peer and 256 in all, but every
+  peer gets its first 2 answers a second whatever the total, so busy peers
+  cannot starve a contact. An asker with no answer asks once more at half
+  the wait; with still no answer it refuses its send with nothing paid. A
+  contact the owner removes keeps its session, and so its price answers,
+  until the session is dropped.
+- A cached peer trust discount that is not a finite number is stored as no
+  discount (full price), instead of passing through as NaN or becoming the
+  maximum discount. The wire already refuses such a price table.
 - A paid message to a contact is no longer priced at this node's own tariff
   when no fresh price from the contact is held. Compose now asks the contact
   for its price and pays that; with no answer it refuses with HTTP 409

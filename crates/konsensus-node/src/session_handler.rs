@@ -208,8 +208,12 @@ async fn restore_paid_session_repairs(
 
 /// Price frames from a peer we already hold an E2EE session with count as
 /// from a paid contact, even on a fresh, unpaid connection. Such a session is
-/// only ever built after a paid admission (session frames before payment are
-/// refused below), and the Noise handshake authenticates the peer's node id.
+/// only ever built after a paid first contact in either direction: the payee
+/// holds it with the node that paid it, and the payer with the node it paid
+/// (session frames before payment are refused below). The Noise handshake
+/// authenticates the peer's node id. A contact the owner removes keeps its
+/// session, and so keeps exchanging prices (only tariffs) until the session
+/// is dropped.
 /// Without this, a contact that has not listed us could not learn our price
 /// after a reconnect, and its paid sends would be refused as
 /// `peer_price_unknown`. Answering reveals only our own tariff, to a node
@@ -374,6 +378,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
         std::collections::HashMap::new();
     let mut last_admission_refusal = crate::invoice_refusals::RefusalLimits::default();
     let mut porch_refusals = crate::invoice_refusals::RefusalLimits::default();
+    let mut price_answers = crate::price_answer_limits::PriceAnswerLimits::default();
     let mut porch_quotes = std::collections::HashMap::<NodeId, (tokio::time::Instant, u32)>::new();
     let mut exchange_quotes = std::collections::HashMap::<NodeId, tokio::time::Instant>::new();
     let exchange_nonces = konsensus_storage::StorageNonceAdapter::new(storage.clone());
@@ -565,6 +570,11 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
 
                     ControlEvent::PriceQueryReceived { peer_id, kind, privileged } => {
                         if !privileged {
+                            continue;
+                        }
+                        // Each answer is a stored price send: bound it per peer.
+                        if !price_answers.permit(&peer_id, tokio::time::Instant::now()) {
+                            debug!(peer = %peer_id, kind, "price query over the per-peer answer limit; not answered");
                             continue;
                         }
                         handle_price_query(&peer_id, kind, &pricing, &chain, &transport, storage.as_ref(), min_admission_cost_msat).await;

@@ -177,8 +177,14 @@ impl PeerPriceCache {
         if block_height == 0 || entries.get(&peer_id).is_some_and(|old| self.keep_cached_price(old, block_height, valid_blocks)) {
             return;
         }
-        // Clamp trust_discount to valid range [0.0, MAX_TRUST_DISCOUNT]
-        let clamped_discount = trust_discount.clamp(0.0, MAX_TRUST_DISCOUNT);
+        // Clamp trust_discount to valid range [0.0, MAX_TRUST_DISCOUNT]. A
+        // non-finite value is no discount: `clamp` passes NaN through and
+        // turns +inf into the maximum discount.
+        let clamped_discount = if trust_discount.is_finite() {
+            trust_discount.clamp(0.0, MAX_TRUST_DISCOUNT)
+        } else {
+            0.0
+        };
         let entry = PeerPriceEntry {
             prices,
             block_height,

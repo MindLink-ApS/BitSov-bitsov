@@ -1501,9 +1501,19 @@ pub(crate) async fn ask_peer_price(
         }
     }
     tokio::time::timeout(PRICE_QUERY_TIMEOUT, async {
+        // The sender asks once more at half the wait: an answerer may drop a
+        // query over its answer limit, or the frame may be lost. Any answer at
+        // or after the first ask counts.
+        let mut resend = send.then(|| now + PRICE_QUERY_TIMEOUT / 2);
         loop {
             if state.peer_prices.kind_answered_at(peer, kind).await.is_some_and(|at| at >= asked) {
                 return Ok(());
+            }
+            if resend.is_some_and(|at| Instant::now() >= at) {
+                resend = None;
+                if let Ok(frame) = (konsensus_message::Frame::PriceQuery { kind }).to_bytes() {
+                    let _ = state.transport.send_raw_frame(peer, &frame).await;
+                }
             }
             if !send && !still_asked() {
                 // The query we were sharing was never sent (and no newer one was).
