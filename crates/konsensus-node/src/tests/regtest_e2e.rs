@@ -23,6 +23,9 @@ mod paid_call;
 #[path = "regtest/app_grant.rs"]
 mod app_grant;
 #[cfg(unix)]
+#[path = "regtest/ai_peer_service.rs"]
+mod ai_peer_service;
+#[cfg(unix)]
 #[path = "regtest/catalogue.rs"]
 mod catalogue;
 
