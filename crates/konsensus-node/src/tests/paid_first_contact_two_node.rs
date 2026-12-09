@@ -653,6 +653,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         call_media: None,
         recovery_dir: None,
         gossip_validator: None,
+        message_runtime: Default::default(),
         file_staging: Default::default(),
     });
 

@@ -250,6 +250,7 @@ async fn start_sender(
         call_media: None,
         recovery_dir: None,
         gossip_validator: None,
+        message_runtime: Default::default(),
         file_staging: Default::default(),
     });
 

@@ -1,0 +1,329 @@
+//! One catalogue offer read over a real direct channel, with bilateral receipts.
+use super::*;
+use axum::http::StatusCode;
+use konsensus_core::traits::lightning::PaymentDetails;
+use konsensus_core::MessageTransport;
+use sha2::{Digest, Sha256};
+
+const PRICE: u64 = 1_000;
+
+struct Books {
+    payments: [usize; 2],
+    hashes: [std::collections::BTreeSet<String>; 2],
+    capacity: [u64; 2],
+    used: [u64; 2],
+}
+
+impl Books {
+    async fn snapshot(wallets: [&LdkProvider; 2], apps: [&app::App; 2]) -> Self {
+        let mut hashes = [
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        ];
+        let mut payments = [0; 2];
+        for (index, wallet) in wallets.iter().enumerate() {
+            let records = wallet.list_payments(100).await.unwrap();
+            payments[index] = records.len();
+            hashes[index] = records.into_iter().map(|p| p.payment_hash).collect();
+        }
+        Self {
+            payments,
+            hashes,
+            capacity: wallets.map(|w| capacity(w.node())),
+            used: apps.map(|a| a.used()),
+        }
+    }
+
+    async fn reconcile(&self, wallets: [&LdkProvider; 2], apps: [&app::App; 2], amount: u64) {
+        let expected = [self.capacity[0] - amount, self.capacity[1] + amount];
+        wait("exact catalogue channel deltas", || async {
+            wallets.map(|w| capacity(w.node())) == expected
+        })
+        .await;
+        assert_eq!(
+            apps.map(|a| a.used()),
+            [self.used[0] + amount, self.used[1]]
+        );
+        for (index, wallet) in wallets.iter().enumerate() {
+            let payments = wallet.list_payments(100).await.unwrap();
+            assert_eq!(
+                payments.len(),
+                self.payments[index] + usize::from(amount > 0)
+            );
+            if amount == 0 {
+                assert_eq!(
+                    payments
+                        .iter()
+                        .map(|p| p.payment_hash.clone())
+                        .collect::<std::collections::BTreeSet<_>>(),
+                    self.hashes[index]
+                );
+            }
+            let (status, grant) = apps[index].get("/api/v1/pair/grant", false).await;
+            assert_eq!(status, StatusCode::OK, "{grant}");
+            assert_eq!(
+                grant["grant"]["used_msat"],
+                self.used[index] + if index == 0 { amount } else { 0 }
+            );
+        }
+    }
+}
+
+async fn receipt(wallet: &LdkProvider, hash: &str, direction: PaymentDirection) -> PaymentDetails {
+    settle(wallet, hash).await;
+    let payment = wallet.get_payment_status(hash).await.unwrap();
+    assert_eq!(payment.payment_hash, hash);
+    assert_eq!(payment.status, PaymentStatus::Settled);
+    assert_eq!(payment.direction, direction);
+    assert_eq!(payment.amount_msat, PRICE);
+    let preimage =
+        hex::decode(payment.preimage.as_ref().expect("settled receipt preimage")).unwrap();
+    assert_eq!(hex::encode(Sha256::digest(preimage)), hash);
+    payment
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires regtest fixtures; scripts/regress/two_node_catalogue_e2e.sh"]
+async fn offer_paid_once() {
+    let chain = infra::Chain::start().await;
+    let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+    let configs = dirs
+        .each_ref()
+        .map(|d| infra::lightning_config(d.path(), &chain.url));
+    // Only a direct channel exists. Authorize no routing fees, including
+    // first contact before the peer's payment key has been learned.
+    let a = Arc::new(
+        LdkProvider::new(configs[0].clone())
+            .await
+            .unwrap()
+            .with_routing_fee_policy(konsensus_core::traits::lightning::RoutingFeePolicy {
+                minimum_msat: 0,
+                proportional_millionths: 0,
+                maximum_msat: 0,
+            }),
+    );
+    let b = Arc::new(LdkProvider::new(configs[1].clone()).await.unwrap());
+    chain.fund(a.node()).await;
+    chain.fund(b.node()).await;
+    a.open_channel(
+        &b.node().node_id().to_string(),
+        configs[1].listening_address.as_ref().unwrap(),
+        1_000_000,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    chain.confirm_channel(a.node(), b.node(), &[]).await;
+    // Clear the receiver's channel reserve before measuring exact deltas.
+    let liquidity = b
+        .create_invoice(50_000_000, "catalogue channel liquidity", 600)
+        .await
+        .unwrap();
+    a.pay_invoice_with_fee_limit(&liquidity.bolt11, 0)
+        .await
+        .unwrap();
+    settle(&a, &liquidity.payment_hash).await;
+    settle(&b, &liquidity.payment_hash).await;
+    wait("catalogue wallets ready", || async {
+        a.money_ready().await && b.money_ready().await && capacity(b.node()) > 10_000_000
+    })
+    .await;
+
+    let contact_capacity = [capacity(a.node()), capacity(b.node())];
+    let contact_payments = [
+        a.list_payments(100).await.unwrap().len(),
+        b.list_payments(100).await.unwrap().len(),
+    ];
+    let mut buyer = app::App::start(dirs[0].path(), &chain, a.clone()).await;
+    let mut seller = app::App::start_with_content(
+        dirs[1].path(),
+        &chain,
+        b.clone(),
+        dirs[1].path().join("pages"),
+    )
+    .await;
+    assert!(buyer.state.content_dir.is_none());
+    let buyer_id = *buyer.state.identity.node_id();
+    let seller_id = *seller.state.identity.node_id();
+    let peer = seller_id.to_hex();
+    let artifact_hash = hex::encode(Sha256::digest(b"demo artifact v1\n"));
+    let offer = format!("# Demo offer\n\nname: demo\nversion: 1.0.0\nsource: https://example.org/demo\nSPDX licence: MIT\nartifact sha256: {artifact_hash}\nseller node id: {peer}\nprice_msat: {PRICE}\n");
+    let (status, written) = seller
+        .put(
+            "/api/v1/content/pages/offer-demo.md",
+            json!({"content": offer}),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{written}");
+    let (status, listed) = seller.get("/api/v1/content/pages", true).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(
+        listed["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["path"] == "/offer-demo.md"),
+        "{listed}"
+    );
+    let (status, page) = seller
+        .get("/api/v1/content/pages/offer-demo.md", true)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["content"], offer);
+
+    buyer
+        .transport
+        .connect(
+            &seller_id,
+            &seller.transport.listen_addr().unwrap().to_string(),
+        )
+        .await
+        .unwrap();
+    wait("catalogue unprivileged connection", || {
+        seller.transport.is_connected(&buyer_id)
+    })
+    .await;
+    assert!(seller
+        .transport
+        .connected_privileged_peers()
+        .await
+        .is_empty());
+    assert!(!buyer.state.session_manager.has_session(&seller_id).await);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (status, contact_quote) = buyer
+        .post(
+            "/api/v1/messages/first-contact/quote",
+            json!({"recipient": peer}),
+            false,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{contact_quote}");
+    assert_eq!(contact_quote["admission_msat"], 2_001);
+    assert_eq!(contact_quote["total_msat"], 4_002);
+    let grant = buyer.service.grant_view_for(&buyer.client).unwrap();
+    let (status, granted) = buyer
+        .post(
+            "/api/v1/pair/first-contact-grant",
+            json!({
+                "client_id": buyer.client, "grant_op_id": grant.op_id, "recipient": peer,
+                "max_total_msat": contact_quote["total_msat"], "contact_budget_msat": 100_000
+            }),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{granted}");
+    let (status, contact) = buyer
+        .post(
+            "/api/v1/messages/compose",
+            json!({
+                "recipient": peer, "kind": 0, "plaintext": "hello catalogue seller",
+                "max_routing_fee_msat": 0, "max_total_msat": contact_quote["total_msat"]
+            }),
+            false,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{contact}");
+    assert_eq!(contact["delivered"], true, "{contact}");
+    recv_from(&mut seller, &buyer_id, 0).await;
+    // Admission and the first message are separate settled payments, excluded
+    // from the offer receipt and channel snapshots below.
+    for (index, wallet) in [&a, &b].into_iter().enumerate() {
+        let payments = wallet.list_payments(100).await.unwrap();
+        assert_eq!(
+            payments.len(),
+            contact_payments[index] + 2,
+            "two new first-contact payments: {payments:?}"
+        );
+        for payment in payments.iter().filter(|p| !p.payment_hash.is_empty()) {
+            settle(wallet, &payment.payment_hash).await;
+        }
+    }
+    assert_eq!(buyer.used(), 4_002);
+    wait("catalogue first contact committed", || async {
+        [capacity(a.node()), capacity(b.node())]
+            == [contact_capacity[0] - 4_002, contact_capacity[1] + 4_002]
+    })
+    .await;
+    println!("CATALOGUE PASS paid_first_contact admission_msat=2001 message_msat=2001");
+
+    let before = Books::snapshot([&a, &b], [&buyer, &seller]).await;
+    let (status, quote) = buyer
+        .post(
+            "/api/v1/browse/quote",
+            json!({
+                "node_id": peer, "path": "/offer-demo.md", "max_routing_fee_msat": 0
+            }),
+            false,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{quote}");
+    assert_eq!(quote["status"], "Ok", "{quote}");
+    assert_eq!(quote["amount_msat"], PRICE);
+    assert_eq!(quote["max_total_msat"], PRICE);
+    assert!(quote.get("body").is_none());
+    before.reconcile([&a, &b], [&buyer, &seller], 0).await;
+
+    let (status, fetched) = buyer
+        .post(
+            "/api/v1/browse/fetch",
+            json!({
+                "node_id": peer, "path": "/offer-demo.md", "max_routing_fee_msat": 0,
+                "max_total_msat": quote["max_total_msat"]
+            }),
+            false,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "paid offer read: {fetched}");
+    assert_eq!(fetched["status"], "Ok");
+    assert_eq!(fetched["body"], offer);
+    assert_eq!(fetched["amount_msat"], quote["amount_msat"]);
+    let request = recv_from(&mut seller, &buyer_id, 500).await;
+    let reply = recv_from(&mut buyer, &seller_id, 501).await;
+    assert_eq!(request.envelope.id.to_hex(), fetched["message_id"]);
+    assert_eq!(request.envelope.payment_proof.amount_msat, PRICE);
+    assert!(reply.envelope.references.contains(&request.envelope.id));
+    assert_eq!(reply.envelope.payment_proof.amount_msat, 0);
+    assert_eq!(
+        reply.envelope.payment_proof.payment_hash,
+        request.envelope.payment_proof.payment_hash
+    );
+    let hash = hex::encode(request.envelope.payment_proof.payment_hash);
+    let outgoing = receipt(&a, &hash, PaymentDirection::Outgoing).await;
+    let incoming = receipt(&b, &hash, PaymentDirection::Incoming).await;
+    assert_eq!(outgoing.preimage, incoming.preimage);
+    assert_eq!(
+        outgoing.preimage.as_deref(),
+        Some(hex::encode(reply.envelope.payment_proof.preimage).as_str())
+    );
+    assert_eq!(outgoing.fee_msat, Some(0));
+    for (index, wallet) in [&a, &b].into_iter().enumerate() {
+        let payments = wallet.list_payments(100).await.unwrap();
+        let new: Vec<_> = payments
+            .iter()
+            .filter(|p| !before.hashes[index].contains(&p.payment_hash))
+            .collect();
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert_eq!(new[0].payment_hash, hash);
+    }
+    before.reconcile([&a, &b], [&buyer, &seller], PRICE).await;
+    println!("CATALOGUE PASS offer_paid_once amount_msat={PRICE} buyer_payments=1 seller_payments=1 routing_fee_msat=0");
+    println!("CATALOGUE PASS receipts_verified payment_hash={hash}");
+    println!("CATALOGUE PASS exact_deltas buyer_msat=-1000 seller_msat=1000 grant_used_msat=1000");
+
+    let after = Books::snapshot([&a, &b], [&buyer, &seller]).await;
+    let (status, missing) = buyer.post("/api/v1/browse/fetch", json!({
+        "node_id": peer, "path": "/missing.md", "max_routing_fee_msat": 0, "max_total_msat": PRICE
+    }), false).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    assert_eq!(missing["reason"], "porch_not_found");
+    after.reconcile([&a, &b], [&buyer, &seller], 0).await;
+    println!(
+        "CATALOGUE PASS missing_page_refused new_payments=0 grant_used_msat=0 channel_delta_msat=0"
+    );
+    buyer.stop().await;
+    seller.stop().await;
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
