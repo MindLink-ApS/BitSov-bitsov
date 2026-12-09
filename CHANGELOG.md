@@ -15,8 +15,8 @@ also live on the corresponding GitHub pre-release pages.
   it refuses a checkout with local changes, a HEAD that is not exactly one tag,
   and a binary already present in the ignored `target/`.
   `scripts/test-rebuild-compare.sh` (offline) and
-  `scripts/test-verify-guide-tag.sh` (against the real `v0.3.0-rc26` tag) run
-  in CI.
+  `scripts/test-verify-guide-tag.sh` (against the real `v0.3.0-rc25` and
+  `v0.3.0-rc26` tags) run in CI.
 - On a box that reads its password from a file or descriptor with `[pairing]
   unattended_device_approvals = true`, the enrolled owner devices are now the
   approval root, not the password: every owner device added or removed after

@@ -292,7 +292,7 @@ the signing host or accepted with `--accept-unverified-target`.
 
 Run `bash scripts/test-release-sign.sh`, `bash scripts/test-verify-release.sh`
 `bash scripts/test-rebuild-compare.sh` and `bash scripts/test-verify-guide-tag.sh`
-(clones the `v0.3.0-rc26` tag).
+(clones the `v0.3.0-rc25` and `v0.3.0-rc26` tags).
 The signer test isolates `HOME`, `GNUPGHOME` and Git configuration, generates a
 disposable signing key, uses a local Git origin and simulates GitHub/large Rust
 builds. A private test copy substitutes only the throwaway fingerprint; the

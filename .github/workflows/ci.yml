@@ -118,7 +118,7 @@ jobs:
         run: bash scripts/test-rebuild-compare.sh
 
   verify-guide-tag:
-    name: Release Guide Against v0.3.0-rc26
+    name: Release Guide Against rc25 and rc26
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
