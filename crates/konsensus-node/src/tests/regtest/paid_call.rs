@@ -152,11 +152,43 @@ pub(super) struct Pair {
     pub callee: app::App,
     pub a: Arc<LdkProvider>,
     pub b: Arc<LdkProvider>,
+    callee_dir: std::path::PathBuf,
     _dirs: [tempfile::TempDir; 2],
     _chain: infra::Chain,
 }
 
 impl Pair {
+    /// Stop the callee's node and start it again with the same identity and
+    /// wallet. `data_dir: None` keeps its data directory (a normal restart);
+    /// `Some(dir)` starts it on an empty one, as a restore from the recovery
+    /// words does: same identity, no stored sessions, contacts or pairing.
+    pub(super) async fn restart_callee(
+        self,
+        calls: app::CallOptions,
+        owner_approval_key: Option<ed25519_dalek::VerifyingKey>,
+        data_dir: Option<&std::path::Path>,
+    ) -> Self {
+        let Self { caller, callee, a, b, callee_dir, _dirs, _chain } = self;
+        let identity = callee.state.identity.clone();
+        callee.stop().await;
+        let dir = data_dir.map_or(callee_dir.clone(), std::path::Path::to_path_buf);
+        let callee = app::App::start_with_options(
+            &dir,
+            &_chain,
+            b.clone(),
+            Some(app::Options {
+                identity,
+                chain_url: _chain.api_url.clone(),
+                calls: Some(calls),
+                readiness_gated: false,
+                owner_approval_key,
+                chain: None,
+            }),
+        )
+        .await;
+        Self { caller, callee, a, b, callee_dir: dir, _dirs, _chain }
+    }
+
     pub async fn start(
         caller_calls: app::CallOptions,
         callee_calls: app::CallOptions,
@@ -274,6 +306,7 @@ impl Pair {
             callee,
             a,
             b,
+            callee_dir: dirs[second].path().to_path_buf(),
             _dirs: dirs,
             _chain: chain,
         }
@@ -303,6 +336,7 @@ async fn lane(max_minutes: u16, caller_higher: bool) -> Lane {
         b,
         _dirs,
         _chain,
+        ..
     } = Pair::start_ordered(
         app::CallOptions {
             block_msat: 7_001,
