@@ -42,6 +42,9 @@ use konsensus_core::lightning_binding::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComposeRequest {
+    /// Signed offer principal; public compose bodies cannot supply this ceiling.
+    #[serde(skip)]
+    pub(crate) principal_ceiling_msat: Option<u64>,
     /// Client-generated UUIDv4; omitted ids are generated and returned by the node.
     #[serde(default)]
     pub operation_id: Option<String>,
@@ -4055,7 +4058,16 @@ pub(super) async fn compose_peer(
         let mut price_msat = if free_reply {
             0
         } else if req.kind == konsensus_core::kind::KIND_PAGE_REQUEST {
-            crate::handlers::browse::page_price(&state, peer_id, &req.plaintext, req.max_routing_fee_msat, &mut tip).await?
+            let price_msat = crate::handlers::browse::page_price(&state, peer_id, &req.plaintext, req.max_routing_fee_msat, &mut tip).await?;
+            // Every unpaid operation retry quotes here again. Page requests
+            // forbid admission/readmission below, so no later reprice can
+            // bypass this principal check or spend the routing allowance.
+            if let Some(ceiling) = req.principal_ceiling_msat.filter(|ceiling| price_msat > *ceiling) {
+                return Err(ApiError::PriceCapExceeded(format!(
+                    "live porch tariff {price_msat} msat exceeds signed price {ceiling} msat; nothing was paid"
+                )));
+            }
+            price_msat
         } else {
             quoted_price(&state, &peer_id, req.kind, &mut tip).await?
         };
@@ -5827,3 +5839,8 @@ mod peer_not_ready_tests {
         assert!(matches!(error, ApiError::Lightning(_)));
     }
 }
+
+#[cfg(test)]
+// Kept outside handlers/: the scope scanner reads every fn there as a route.
+#[path = "../../compose_principal_tests.rs"]
+mod principal_tests;

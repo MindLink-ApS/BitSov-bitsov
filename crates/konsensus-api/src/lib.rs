@@ -429,6 +429,15 @@ pub async fn serve(
     Ok(())
 }
 
+// Share the API fixtures with handler unit tests without linking a second
+// copy of the API's types through the integration-test self dependency.
+#[cfg(test)]
+extern crate self as konsensus_api;
+
+#[cfg(test)]
+#[path = "../tests/common/owner_console.rs"]
+mod owner_console;
+
 #[cfg(test)]
 mod tests {
     use super::*;

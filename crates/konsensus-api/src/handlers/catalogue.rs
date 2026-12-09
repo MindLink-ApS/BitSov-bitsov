@@ -107,6 +107,14 @@ async fn publish_offer(
         };
         ApiError::BadRequest(error.to_string()).with_reason(reason)
     })?;
+    let tariff = super::front_door::porch_page_price(state.pricing.as_ref(), &state.gate).await?;
+    if offer.price_msat < tariff {
+        return Err(ApiError::BadRequest(format!(
+            "offer price {} msat is below the current porch tariff {tariff} msat",
+            offer.price_msat
+        ))
+        .with_reason("offer_price_below_tariff"));
+    }
     let bytes = offer
         .signed_canonical_bytes()
         .map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -176,14 +184,15 @@ where
     {
         return Err(invalid("offer price exceeds max_total_msat"));
     }
-    if held.is_some_and(|card| card.node_id != req.offer.seller) {
+    if held.is_some_and(|card| !card.node_id.eq_ignore_ascii_case(&req.offer.seller)) {
         return Err(invalid("cached card node_id does not match offer seller"));
     }
     let signed = req.offer.signed_canonical_bytes().map_err(invalid)?;
     let offer_id = req.offer.offer_id().map_err(invalid)?;
     // Reuse browse/compose's routing policy for the signed principal; a caller's
-    // fee cap may tighten, never widen, it. The live quote must fit this total before
-    // paying; browse/compose's price_cap_exceeded error and any reason pass through.
+    // fee cap may tighten, never widen, it. Bound the principal separately so
+    // a lower routing fee cannot subsidize a tariff above the signed price.
+    // Browse/compose's price_cap_exceeded error and any reason pass through.
     let routing_ceiling = routing_policy.ceiling(req.offer.price_msat, req.max_routing_fee_msat);
     let signed_cap = req
         .offer
@@ -194,6 +203,7 @@ where
         .max_total_msat
         .map_or(signed_cap, |cap| cap.min(signed_cap));
     let Json(fetched) = read(FetchRequest {
+        principal_ceiling_msat: Some(req.offer.price_msat),
         node_id: req.offer.seller.clone(),
         path: req.offer.path.clone(),
         max_total_msat: Some(total_cap),
@@ -289,6 +299,7 @@ mod tests {
                 counter.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(fetch.max_total_msat, Some(expected));
                 assert_eq!(fetch.max_routing_fee_msat, routing);
+                assert_eq!(fetch.principal_ceiling_msat, Some(1_000));
                 Err(ApiError::PriceCapExceeded("quote above cap".into())
                     .with_reason("quote_above_cap"))
             })

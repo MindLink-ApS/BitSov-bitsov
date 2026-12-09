@@ -169,7 +169,7 @@ async fn expiry_network_caps_and_malformed_offers_never_spend() {
 }
 
 #[tokio::test]
-async fn cached_card_impersonation_and_seller_representation_mismatch_never_spend() {
+async fn cached_card_refuses_impersonation_but_accepts_seller_hex_case() {
     let (state, wallet, _dir) = fixture();
     let victim = SigningKey::from_bytes(&[7; 32]);
     let card = FrontDoorCard::issue_with_key(
@@ -210,14 +210,25 @@ async fn cached_card_impersonation_and_seller_representation_mismatch_never_spen
     assert_eq!(forged.seller, card.node_id);
     resign(&mut forged, &SigningKey::from_bytes(&[8; 32]));
     refused(&state, &wallet, json!({"offer": forged})).await;
-    // Same public key with a different spelling: canonical lookup must still
-    // find the held card, and exact seller/card equality must refuse it.
+    // Same public key with a different spelling must pass the held-card check.
     let mut mismatch = offer();
     mismatch.seller = mismatch.seller.to_ascii_uppercase();
     assert_ne!(mismatch.seller, card.node_id);
     resign(&mut mismatch, &victim);
     mismatch.verify(now(), "regtest").unwrap();
-    refused(&state, &wallet, json!({"offer": mismatch})).await;
+    let (status, reply) = call(
+        &state,
+        "/api/v1/catalogue/buy",
+        json!({"offer": mismatch}),
+        vec![Scope::Spend],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(
+        reply["reason"], "porch_unreachable",
+        "valid seller reaches browse"
+    );
+    assert_eq!((wallet.money(), wallet.invoices()), (0, 0));
     assert_eq!(
         state.front_door.known.lock().await.get(&card.node_id),
         Some(&card)
@@ -324,6 +335,74 @@ async fn valid_offer_reaches_browse_preflight_and_routes_require_their_scopes() 
             StatusCode::FORBIDDEN,
             "{route}"
         );
+    }
+    assert_eq!((wallet.money(), wallet.invoices()), (0, 0));
+}
+
+#[tokio::test]
+async fn publish_refuses_price_below_current_page_tariff_and_gate_floor() {
+    let (base, wallet, _dir) = fixture();
+    for (tariff, floor, required) in [(2_000, 1, 2_000), (1_000, 3_000, 3_000)] {
+        let state = Arc::new(AppState {
+            pricing: Arc::new(konsensus_pricing::StaticPricingEngine::new(
+                konsensus_pricing::StaticPricingConfig {
+                    web_content_msat: tariff,
+                    ..Default::default()
+                },
+            )),
+            gate: Arc::new(konsensus_core::PaymentGate::with_config(
+                konsensus_core::gate::GateConfig {
+                    min_admission_cost_msat: floor,
+                    ..Default::default()
+                },
+            )),
+            ..(*base).clone()
+        });
+        let mut body = publish_body();
+        body["price_msat"] = json!(required);
+        let (status, published) = call(
+            &state,
+            "/api/v1/catalogue/offers",
+            body.clone(),
+            vec![Scope::Admin],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{published}");
+        let path = state.content_dir.as_ref().unwrap().join("offer-demo.txt");
+        let saved = std::fs::read(&path).unwrap();
+        body["price_msat"] = json!(required - 1);
+        let (status, refused) =
+            call(&state, "/api/v1/catalogue/offers", body, vec![Scope::Admin]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["reason"], "offer_price_below_tariff");
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert_eq!((wallet.money(), wallet.invoices()), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn public_bodies_reject_internal_principal_ceiling() {
+    let (state, wallet, _dir) = fixture();
+    for (route, mut body) in [
+        (
+            "/api/v1/browse/fetch",
+            json!({"node_id": offer().seller, "path": "/offer-demo.txt"}),
+        ),
+        (
+            "/api/v1/messages/compose",
+            json!({"recipient": offer().seller, "kind": 500, "plaintext": "page"}),
+        ),
+    ] {
+        for value in [json!(1_000), Value::Null] {
+            body["principal_ceiling_msat"] = value;
+            let (status, reply) = call(&state, route, body.clone(), vec![Scope::Spend]).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{route}: {reply}");
+            assert!(reply.to_string().contains("unknown field"), "{reply}");
+            assert!(
+                reply.to_string().contains("principal_ceiling_msat"),
+                "{reply}"
+            );
+        }
     }
     assert_eq!((wallet.money(), wallet.invoices()), (0, 0));
 }

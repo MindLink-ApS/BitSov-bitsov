@@ -1,10 +1,9 @@
 //! N-2DEV contract tests. Real P-256 signatures and durable pairing state.
 use super::*;
-#[path = "../../tests/common/owner_console.rs"]
-mod owner_console;
 use super::device::{
     key_id_for, owner_approval_message, registration_message, sas_registration_message,
 };
+use crate::owner_console;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 
 fn key() -> EcdsaKeyPair {

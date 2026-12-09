@@ -45,6 +45,9 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FetchRequest {
+    /// Signed offer principal, set only by the internal catalogue buy flow.
+    #[serde(skip)]
+    pub(crate) principal_ceiling_msat: Option<u64>,
     pub node_id: String,
     pub path: String,
     #[serde(default)]
@@ -239,6 +242,7 @@ pub(crate) async fn fetch_for(
         auth,
         Arc::clone(&state),
         ComposeRequest {
+            principal_ceiling_msat: req.principal_ceiling_msat,
             operation_id: None,
             wait_ack_ms: None,
             max_routing_fee_msat: req.max_routing_fee_msat,
