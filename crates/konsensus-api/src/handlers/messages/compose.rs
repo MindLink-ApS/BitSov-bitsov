@@ -170,6 +170,13 @@ async fn peer_price(state: &AppState, peer: &NodeId, kind: u16, height: u64, fir
             "Recipient is offline. The message was not sent; try again when they are online.".into(),
         ));
     }
+    // A contact restored without sessions answers no price query on the
+    // unpaid connection, but its own signed quote for this connection (asked
+    // through the first-contact quote) carries its message price: use that.
+    // Re-admission then pays that very quote (`readmit_then_pay`).
+    if let Some(price) = cached_signed_message_price(state, peer, kind).await {
+        return Ok(price);
+    }
     let unknown = || {
         ApiError::Conflict(
             "their node did not tell us its current price for this message, so nothing was paid; \
@@ -179,6 +186,19 @@ async fn peer_price(state: &AppState, peer: &NodeId, kind: u16, height: u64, fir
         .with_reason(REASON_PEER_PRICE_UNKNOWN)
     };
     crate::calls::ask_peer_price(state, peer, kind, Some(height), &unknown).await
+}
+
+/// The message price in the peer's own signed admission quote, held for the
+/// live connection and still valid. Chat only: the quote prices a chat. The
+/// quote is validated again and stays cached for the payment.
+async fn cached_signed_message_price(state: &AppState, peer: &NodeId, kind: u16) -> Option<u64> {
+    if kind != konsensus_core::kind::KIND_CHAT {
+        return None;
+    }
+    let generation = state.transport.connected_since(peer).await;
+    generation?;
+    let (request_id, response) = peek_cached_quote(peer, generation)?;
+    validate_admission_invoice(state, peer, &request_id, &response).await.ok().map(|quote| quote.message_price)
 }
 
 /// A paid send whose recipient's price is not known here: nothing was paid.
