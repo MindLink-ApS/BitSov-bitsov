@@ -5,6 +5,13 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- Files, calendar invites and updates, and RSVPs are paid at the recipient's
+  price, never this node's own tariff. As for chat, the recipient is asked
+  when no fresh price is held. A file or RSVP with no answer is refused
+  `409 peer_price_unknown` with nothing paid. In an invite or update, an
+  attendee who does not answer is listed in `failed_for`, unpaid, and the
+  others are still sent. The price is asked before the session ratchet
+  advances. A missing file is still `404`, whatever the recipient's state.
 - A paid message to a contact is no longer priced at this node's own tariff
   when no fresh price from the contact is held. Compose now asks the contact
   for its price and pays that; with no answer it refuses with HTTP 409

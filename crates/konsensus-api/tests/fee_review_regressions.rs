@@ -56,6 +56,7 @@ async fn paid_file_delivery_error_reports_fee_ceiling() {
     let before = wallet.get_balance_msat().await.unwrap();
     let mut state = test_state_with_lightning(wallet.clone());
     let peer = setup_e2ee_session(&state.session_manager).await;
+    contact_price_table(&state, peer).await;
     Arc::get_mut(&mut state).unwrap().transport = Arc::new(FailingDelivery(peer, false));
     state.peer_ln_pubkeys.lock().await.insert(
         peer,
@@ -82,6 +83,7 @@ async fn file_deadline_preserves_the_authorized_fee_ceiling() {
     let before = wallet.get_balance_msat().await.unwrap();
     let mut state = test_state_with_lightning(wallet.clone());
     let peer = setup_e2ee_session(&state.session_manager).await;
+    contact_price_table(&state, peer).await;
     Arc::get_mut(&mut state).unwrap().transport = Arc::new(FailingDelivery(peer, true));
     state.peer_ln_pubkeys.lock().await.insert(
         peer,
@@ -123,8 +125,10 @@ async fn calendar_fanout_and_rsvp_report_aggregate_authorized_ceiling() {
     let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new().with_routing_fee_msat(400));
     let mut state = test_state_with_lightning(wallet.clone());
     let peer = setup_e2ee_session(&state.session_manager).await;
+    contact_price_table(&state, peer).await;
     let other = setup_e2ee_session_with_mnemonic(&state.session_manager,
         "legal winner thank year wave sausage worth useful legal winner thank yellow").await;
+    contact_price_table(&state, other).await;
     let requests = state.invoice_requests.clone();
     Arc::get_mut(&mut state).unwrap().transport = Arc::new(ConnectedStubTransport::new(vec![peer, other], requests));
     for id in [peer, other] { state.peer_ln_pubkeys.lock().await.insert(id, konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "aa".repeat(32)))); }

@@ -31,6 +31,9 @@ keysend settles before that gate runs. Without a fresh price table from the
 contact, compose asks it (`PriceQuery`) and pays its answer. With no answer it
 refuses with HTTP 409 `reason: peer_price_unknown`, `state: released`, and
 nothing paid; an offline contact keeps the 400 "Recipient is offline" refusal.
+File sends and RSVPs are priced and refused the same way. In a calendar invite
+or update, an attendee with no answer is listed in `failed_for`, unpaid, and
+the other attendees are still sent.
 A node answers a price query only from a contact it has listed or that paid
 admission on the current connection, so after a reconnect, chat to an unlisted
 price-open contact is refused this way until that contact lists the sender. A

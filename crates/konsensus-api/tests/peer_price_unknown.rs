@@ -315,3 +315,150 @@ async fn chat_then_longform_each_pay_their_own_tariff() {
     use konsensus_core::kind::{KIND_CHAT, KIND_LONGFORM};
     consecutive_kinds_pay_their_own_tariffs((KIND_CHAT, CHAT_MSAT), (KIND_LONGFORM, LONGFORM_MSAT)).await;
 }
+
+// Files and calendar items go only over an existing session, and are priced
+// by their recipient the same way.
+
+async fn call(state: &Arc<AppState>, method: &str, uri: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", common::auth_header(state))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = common::test_router(state.clone()).oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), 65_536).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+}
+
+fn queries_for(stub: &common::ConnectedStubTransport, kind: u16) -> usize {
+    stub.raw_frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| matches!(Frame::from_bytes(f), Ok(Frame::PriceQuery { kind: k }) if k == kind))
+        .count()
+}
+
+/// The recipient answers its first query for `kind` with `PEER_PRICE_MSAT`.
+fn answer(state: &Arc<AppState>, stub: &Arc<common::ConnectedStubTransport>, peer: NodeId, kind: u16) {
+    let (prices, answering) = (state.peer_prices.clone(), stub.clone());
+    tokio::spawn(async move {
+        while queries_for(&answering, kind) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        prices.update_kind_price(peer, kind, PEER_PRICE_MSAT, TIP).await;
+    });
+}
+
+async fn stored_file(state: &Arc<AppState>) -> String {
+    let (status, file) = call(
+        state,
+        "POST",
+        "/api/v1/files",
+        serde_json::json!({"filename": "hi.txt", "mime_type": "text/plain", "data_b64": "aGk="}),
+    )
+    .await;
+    assert_eq!(status, 200, "{file}");
+    file["file_id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_file_pays_the_recipients_price() {
+    let (state, stub, wallet, peer) = contact().await;
+    let id = stored_file(&state).await;
+    answer(&state, &stub, peer, konsensus_core::kind::KIND_FILE_REF);
+    let (status, body) =
+        call(&state, "POST", &format!("/api/v1/files/{id}/send"), serde_json::json!({"recipient": peer.to_hex()})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(wallet.inner.money(), 1, "one payment");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), PEER_PRICE_MSAT, "the recipient's price, not this node's");
+}
+
+#[tokio::test]
+async fn a_file_to_a_silent_recipient_pays_nothing() {
+    let (state, stub, wallet, peer) = contact().await;
+    let id = stored_file(&state).await;
+    let (status, body) =
+        call(&state, "POST", &format!("/api/v1/files/{id}/send"), serde_json::json!({"recipient": peer.to_hex()})).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["reason"], "peer_price_unknown", "{body}");
+    assert!(queries_for(&stub, konsensus_core::kind::KIND_FILE_REF) >= 1, "the recipient was asked");
+    assert_eq!(wallet.inner.money(), 0);
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 0);
+    assert!(stub.sent_envelopes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_rsvp_pays_the_organizers_price() {
+    let (state, stub, wallet, organizer) = contact().await;
+    answer(&state, &stub, organizer, konsensus_core::kind::KIND_RSVP);
+    let (status, body) = call(
+        &state,
+        "POST",
+        "/api/v1/calendar/events/evt-1/rsvp",
+        serde_json::json!({"response": "accepted", "organizer": organizer.to_hex()}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), PEER_PRICE_MSAT);
+}
+
+#[tokio::test]
+async fn an_rsvp_to_a_silent_organizer_pays_nothing() {
+    let (state, stub, wallet, organizer) = contact().await;
+    let (status, body) = call(
+        &state,
+        "POST",
+        "/api/v1/calendar/events/evt-1/rsvp",
+        serde_json::json!({"response": "accepted", "organizer": organizer.to_hex()}),
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["reason"], "peer_price_unknown", "{body}");
+    assert_eq!(wallet.inner.money(), 0);
+    assert!(stub.sent_envelopes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_invite_pays_the_attendees_price() {
+    let (state, stub, wallet, peer) = contact().await;
+    answer(&state, &stub, peer, konsensus_core::kind::KIND_CALENDAR_EVENT);
+    let (status, body) = call(
+        &state,
+        "POST",
+        "/api/v1/calendar/events",
+        serde_json::json!({
+            "title": "Standup", "start": 1_700_000_000_000u64, "end": 1_700_003_600_000u64,
+            "tz": "UTC", "attendees": [peer.to_hex()],
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["failed_for"], serde_json::json!([]), "{body}");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), PEER_PRICE_MSAT);
+}
+
+/// A silent attendee fails alone: no payment, no envelope, and the event is
+/// still created.
+#[tokio::test]
+async fn an_invite_to_a_silent_attendee_fails_that_attendee_unpaid() {
+    let (state, stub, wallet, peer) = contact().await;
+    let (status, body) = call(
+        &state,
+        "POST",
+        "/api/v1/calendar/events",
+        serde_json::json!({
+            "title": "Standup", "start": 1_700_000_000_000u64, "end": 1_700_003_600_000u64,
+            "tz": "UTC", "attendees": [peer.to_hex()],
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["failed_for"], serde_json::json!([peer.to_hex()]), "{body}");
+    assert_eq!(body["amount_msat"], 0, "{body}");
+    assert_eq!(wallet.inner.money(), 0);
+    assert!(stub.sent_envelopes.lock().unwrap().is_empty());
+}

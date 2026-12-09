@@ -248,7 +248,8 @@ pub struct EventActionResponse {
     pub message_id: Option<String>,
     pub delivered_to: Vec<String>,
     pub queued_for: Vec<String>,
-    /// Attendees whose encryption failed; no payment or delivery was attempted.
+    /// Attendees whose price was unknown (they did not answer a price query)
+    /// or whose encryption failed; no payment or delivery was attempted.
     pub failed_for: Vec<String>,
     pub amount_msat: u64,
 }
@@ -590,6 +591,22 @@ async fn create_event(
         let payload_bytes = serde_json::to_vec(&payload)
             .map_err(|e| ApiError::Internal(format!("payload serialization: {e}")))?;
 
+        // The attendee's price, asked before the ratchet advances. With no
+        // session the encrypt below skips it; an unknown price fails only
+        // this attendee, unpaid (409 peer_price_unknown for a single send).
+        let price_msat = if state.session_manager.has_session(peer_id).await {
+            match super::messages::session_peer_price(&state, peer_id, KIND_CALENDAR_EVENT).await {
+                Ok(price) => price,
+                Err(ApiError::Reasoned { reason: super::messages::REASON_PEER_PRICE_UNKNOWN, .. }) => {
+                    tracing::warn!(peer = %peer_id, "attendee price unknown, skipping");
+                    failed_for.push(peer_id.to_hex());
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            0
+        };
         let ratchet_msg = match state.session_manager.encrypt(peer_id, &payload_bytes).await {
             Ok(msg) => msg,
             Err(e) => {
@@ -605,12 +622,6 @@ async fn create_event(
             }
         };
         let ciphertext = ratchet_message_to_bytes(&ratchet_msg);
-
-        let price_msat = state
-            .pricing
-            .get_price_msat(KIND_CALENDAR_EVENT)
-            .await
-            .map_err(crate::error::pricing_error)?;
 
         let paid = create_payment_proof_with_fee_report(&state, price_msat, peer_id).await;
         let fee_ceiling = match &paid {
@@ -827,6 +838,22 @@ async fn update_event(
         let payload_bytes = serde_json::to_vec(&payload)
             .map_err(|e| ApiError::Internal(format!("payload serialization: {e}")))?;
 
+        // The attendee's price, asked before the ratchet advances. With no
+        // session the encrypt below skips it; an unknown price fails only
+        // this attendee, unpaid (409 peer_price_unknown for a single send).
+        let price_msat = if state.session_manager.has_session(peer_id).await {
+            match super::messages::session_peer_price(&state, peer_id, KIND_CALENDAR_UPDATE).await {
+                Ok(price) => price,
+                Err(ApiError::Reasoned { reason: super::messages::REASON_PEER_PRICE_UNKNOWN, .. }) => {
+                    tracing::warn!(peer = %peer_id, "attendee price unknown, skipping");
+                    failed_for.push(peer_id.to_hex());
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            0
+        };
         let ratchet_msg = match state.session_manager.encrypt(peer_id, &payload_bytes).await {
             Ok(msg) => msg,
             Err(e) => {
@@ -839,11 +866,6 @@ async fn update_event(
         };
         let ciphertext = ratchet_message_to_bytes(&ratchet_msg);
 
-        let price_msat = state
-            .pricing
-            .get_price_msat(KIND_CALENDAR_UPDATE)
-            .await
-            .map_err(crate::error::pricing_error)?;
         let paid = create_payment_proof_with_fee_report(&state, price_msat, peer_id).await;
         let fee_ceiling = match &paid {
             Ok((_, fee, _)) => *fee,
@@ -974,6 +996,9 @@ async fn create_rsvp(
     let payload_bytes = serde_json::to_vec(&payload)
         .map_err(|e| ApiError::Internal(format!("payload serialization: {e}")))?;
 
+    // The organizer's price, asked before the ratchet advances.
+    let price_msat = super::messages::session_peer_price(&state, &organizer_id, KIND_RSVP).await?;
+
     // E2EE encrypt
     let ratchet_msg = state
         .session_manager
@@ -986,11 +1011,6 @@ async fn create_rsvp(
         })?;
     let ciphertext = ratchet_message_to_bytes(&ratchet_msg);
 
-    let price_msat = state
-        .pricing
-        .get_price_msat(KIND_RSVP)
-        .await
-        .map_err(crate::error::pricing_error)?;
     let ((payment_hash, preimage, amount_msat), max_routing_fee_msat, settled_msat) =
         create_payment_proof_with_fee_report(&state, price_msat, &organizer_id).await?;
     let result = async {

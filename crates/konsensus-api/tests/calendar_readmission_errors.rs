@@ -162,6 +162,9 @@ async fn calendar_readmission_queue_error_reports_all_settled_principal() {
                 .initiate_session(&earlier_peer, &earlier_target.prekey_bundle().await)
                 .await
                 .unwrap();
+            // The attendees' prices, as their tables on connect give them.
+            common::contact_price_table(&state, peer).await;
+            common::contact_price_table(&state, earlier_peer).await;
             let attendees = if fanout {
                 vec![earlier_peer.to_hex(), peer.to_hex()]
             } else {

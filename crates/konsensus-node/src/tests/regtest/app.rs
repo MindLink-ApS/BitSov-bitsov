@@ -232,7 +232,8 @@ impl App {
         Self::start_inner(dir, chain, wallet, options, None).await
     }
 
-    /// A legacy-setup node whose own chat tariff is `chat_msat`.
+    /// A legacy-setup node whose own chat, file and calendar tariffs are
+    /// `chat_msat`.
     pub async fn start_priced(
         dir: &std::path::Path,
         chain: &infra::Chain,
@@ -362,6 +363,8 @@ impl App {
                     call_block_msat: calls.map_or(10_000, |c| c.block_msat),
                     // Tests choose offer and block tariffs independently.
                     call_msat: calls.map_or(10_000, |c| c.offer_msat),
+                    file_ref_msat: chat_msat.unwrap_or(konsensus_pricing::StaticPricingConfig::default().file_ref_msat),
+                    calendar_msat: chat_msat.unwrap_or(konsensus_pricing::StaticPricingConfig::default().calendar_msat),
                     ..Default::default()
                 },
             )),

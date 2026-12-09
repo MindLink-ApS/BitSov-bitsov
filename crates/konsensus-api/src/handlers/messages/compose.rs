@@ -230,6 +230,16 @@ async fn quoted_price(state: &AppState, peer: &NodeId, kind: u16, tip: &mut Opti
     Ok(super::caps::payable(price))
 }
 
+/// The price to pay a peer we hold a session with for `kind`, as
+/// [`quoted_price`] gives it for an established conversation: the peer's
+/// fresh price, else its answer to a `PriceQuery`, else `409
+/// peer_price_unknown` with nothing paid (an offline peer gets 400). Never
+/// this node's own tariff, unless that is zero. For sends that only go over
+/// an existing session (files, calendar).
+pub(crate) async fn session_peer_price(state: &AppState, peer: &NodeId, kind: u16) -> Result<u64, ApiError> {
+    quoted_price(state, peer, kind, &mut None, false).await
+}
+
 /// Maximum plaintext message size: 1 MiB.
 const MAX_PLAINTEXT_LEN: usize = 1024 * 1024;
 

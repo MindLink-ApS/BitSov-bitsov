@@ -737,6 +737,7 @@ async fn capped_file_reconnect_refuses_readmission_before_pay() {
         admission_requests: AtomicUsize::new(0),
     });
     Arc::get_mut(&mut state).unwrap().transport = transport.clone();
+    common::contact_price_table(&state, peer).await;
     let token = auth::create_token(
         &state.identity.node_id().to_hex(),
         &state.jwt_secret,
