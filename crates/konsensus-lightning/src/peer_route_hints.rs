@@ -21,6 +21,12 @@
 //! send is registered is kept briefly and applied on registration. Such
 //! outcomes are only kept while a hinted send is being dispatched; outcomes
 //! of other payments are not ours and are not stored.
+//!
+//! A send that also carried hints built from contacts' shared channels
+//! cannot tell whose hop failed, so its failure never drops these
+//! payee-signed hints: it only withholds the contact hints from later sends
+//! of that generation. If the payee's own hints then fail alone, they are
+//! forgotten as usual.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -41,10 +47,12 @@ pub(crate) const MAX_EARLY_OUTCOMES: usize = 1024;
 
 #[derive(Default)]
 struct Inner {
-    hints: HashMap<PublicKey, (Vec<RouteHint>, u64)>,
-    /// Payment hash of a hinted keysend in flight → its payee and the hint
-    /// generation it used.
-    pending: HashMap<[u8; 32], (PublicKey, u64)>,
+    /// Payee → its signed hints, their generation, and whether contact-built
+    /// hints are withheld from sends of that generation.
+    hints: HashMap<PublicKey, (Vec<RouteHint>, u64, bool)>,
+    /// Payment hash of a hinted keysend in flight → its payee, the hint
+    /// generation it used and the contact-built hints it carried.
+    pending: HashMap<[u8; 32], (PublicKey, u64, Vec<RouteHint>)>,
     /// Recent terminal outcomes (hash, failed) of payments not registered yet.
     early: VecDeque<([u8; 32], bool)>,
     /// Hashes whose terminal outcome was already applied (oldest dropped). A
@@ -54,6 +62,28 @@ struct Inner {
     /// only kept while this is non-zero and cleared when it drops to zero.
     dispatching: usize,
     seq: u64,
+}
+
+/// A tracked hinted keysend that failed.
+#[derive(Debug, PartialEq)]
+pub(crate) struct FailedSend {
+    pub(crate) payee: PublicKey,
+    /// Contact-built hints the send carried (empty when it carried none).
+    pub(crate) contact: Vec<RouteHint>,
+    /// The send also carried the payee's own invoice hints, so every contact
+    /// hint in it ended in a channel the payee signed.
+    pub(crate) payee_signed: bool,
+}
+
+impl FailedSend {
+    fn new(payee: PublicKey, generation: u64, contact: Vec<RouteHint>) -> Self {
+        // Generation 0 is never a learned one: the send had no invoice hints.
+        Self {
+            payee,
+            contact,
+            payee_signed: generation != 0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -88,13 +118,13 @@ impl PeerRouteHints {
             if let Some(oldest) = inner
                 .hints
                 .iter()
-                .min_by_key(|(_, (_, s))| *s)
+                .min_by_key(|(_, (_, s, _))| *s)
                 .map(|(k, _)| *k)
             {
                 inner.hints.remove(&oldest);
             }
         }
-        inner.hints.insert(payee, (kept, seq));
+        inner.hints.insert(payee, (kept, seq, false));
     }
 
     /// Hints for a keysend to `payee`; empty when none are known.
@@ -104,11 +134,19 @@ impl PeerRouteHints {
     }
 
     /// Hints for a keysend to `payee` and their generation.
+    #[cfg(test)]
     pub(crate) fn snapshot(&self, payee: &PublicKey) -> Option<(Vec<RouteHint>, u64)> {
+        self.send_snapshot(payee).map(|(h, g, _)| (h, g))
+    }
+
+    /// Hints for a keysend to `payee`, their generation, and whether
+    /// contact-built hints are withheld from it.
+    pub(crate) fn send_snapshot(&self, payee: &PublicKey) -> Option<(Vec<RouteHint>, u64, bool)> {
         self.lock().hints.get(payee).cloned()
     }
 
     /// Forget `payee`'s hints if they are still the generation a send used.
+    #[cfg(test)]
     pub(crate) fn forget(&self, payee: &PublicKey, generation: u64) {
         Self::forget_locked(&mut self.lock(), payee, generation);
     }
@@ -117,9 +155,29 @@ impl PeerRouteHints {
         if inner
             .hints
             .get(payee)
-            .is_some_and(|(_, g)| *g == generation)
+            .is_some_and(|(_, g, _)| *g == generation)
         {
             inner.hints.remove(payee);
+        }
+    }
+
+    /// A send to `payee` with hints of `generation` failed or was refused.
+    /// When it also carried contact-built hints, the payee's own hints are
+    /// kept and contact hints are withheld from later sends of that
+    /// generation; otherwise the payee's hints are forgotten.
+    pub(crate) fn failed(&self, payee: &PublicKey, generation: u64, carried_contact: bool) {
+        Self::failed_locked(&mut self.lock(), payee, generation, carried_contact);
+    }
+
+    fn failed_locked(inner: &mut Inner, payee: &PublicKey, generation: u64, carried_contact: bool) {
+        if !carried_contact {
+            Self::forget_locked(inner, payee, generation);
+            return;
+        }
+        if let Some((_, g, withheld)) = inner.hints.get_mut(payee) {
+            if *g == generation {
+                *withheld = true;
+            }
         }
     }
 
@@ -131,9 +189,27 @@ impl PeerRouteHints {
         DispatchGuard { store: self }
     }
 
-    /// Remember a dispatched hinted keysend until it settles or fails. An
-    /// outcome that already arrived is applied now instead.
-    pub(crate) fn track(&self, payment_hash: [u8; 32], payee: PublicKey, generation: u64) {
+    /// [`Self::track_carrying`] for a send without contact-built hints.
+    #[cfg(test)]
+    pub(crate) fn track(
+        &self,
+        payment_hash: [u8; 32],
+        payee: PublicKey,
+        generation: u64,
+    ) -> Option<FailedSend> {
+        self.track_carrying(payment_hash, payee, generation, Vec::new())
+    }
+
+    /// Remember a dispatched hinted keysend, and the contact-built hints it
+    /// carried, until it settles or fails. An outcome that already arrived is
+    /// applied now instead and returned when it was a failure.
+    pub(crate) fn track_carrying(
+        &self,
+        payment_hash: [u8; 32],
+        payee: PublicKey,
+        generation: u64,
+        contact: Vec<RouteHint>,
+    ) -> Option<FailedSend> {
         let mut inner = self.lock();
         let early = inner
             .early
@@ -144,27 +220,30 @@ impl PeerRouteHints {
         // is found the send is tracked and waits for its event as usual.
         if let Some((_, failed)) = early {
             if failed {
-                Self::forget_locked(&mut inner, &payee, generation);
+                Self::failed_locked(&mut inner, &payee, generation, !contact.is_empty());
             }
             Self::mark_done(&mut inner, payment_hash);
-            return;
+            return failed.then(|| FailedSend::new(payee, generation, contact));
         }
         if inner.pending.len() < MAX_PENDING || inner.pending.contains_key(&payment_hash) {
-            inner.pending.insert(payment_hash, (payee, generation));
+            inner.pending.insert(payment_hash, (payee, generation, contact));
         }
+        None
     }
 
     /// Terminal outcome of an outgoing payment. A failed hinted keysend drops
-    /// its payee's hints of the generation it used; a successful one keeps
-    /// them. An outcome for a send not registered yet is kept for `track`.
-    pub(crate) fn settled(&self, payment_hash: &[u8; 32], failed: bool) {
+    /// its payee's hints of the generation it used (see [`Self::failed`]); a
+    /// successful one keeps them. An outcome for a send not registered yet is
+    /// kept for `track`. Returns a tracked send that failed.
+    pub(crate) fn settled(&self, payment_hash: &[u8; 32], failed: bool) -> Option<FailedSend> {
         let mut inner = self.lock();
         match inner.pending.remove(payment_hash) {
-            Some((payee, generation)) => {
+            Some((payee, generation, contact)) => {
                 if failed {
-                    Self::forget_locked(&mut inner, &payee, generation);
+                    Self::failed_locked(&mut inner, &payee, generation, !contact.is_empty());
                 }
                 Self::mark_done(&mut inner, *payment_hash);
+                failed.then(|| FailedSend::new(payee, generation, contact))
             }
             None => {
                 // With no hinted send dispatching this is some other
@@ -174,12 +253,13 @@ impl PeerRouteHints {
                     || inner.done.contains(payment_hash)
                     || inner.early.iter().any(|(h, _)| h == payment_hash)
                 {
-                    return;
+                    return None;
                 }
                 if inner.early.len() >= MAX_EARLY_OUTCOMES {
                     inner.early.pop_front();
                 }
                 inner.early.push_back((*payment_hash, failed));
+                None
             }
         }
     }

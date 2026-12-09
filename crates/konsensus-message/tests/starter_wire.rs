@@ -148,18 +148,21 @@ fn starter_and_lightning_info_strings_reject_one_byte_past_the_cap() {
         ln_pubkey: "k".repeat(MAX_LN_PUBKEY_BYTES),
         ln_addr: Some("a".repeat(MAX_LN_ADDR_BYTES - ":9735".len()) + ":9735"),
         identity_sig: vec![],
+        route_hops: Vec::new(),
     };
     assert!(decodes(&info));
     let over_key = Frame::LightningInfo {
         ln_pubkey: "k".repeat(MAX_LN_PUBKEY_BYTES + 1),
         ln_addr: None,
         identity_sig: vec![],
+        route_hops: Vec::new(),
     };
     assert!(!decodes(&over_key));
     let over_addr = Frame::LightningInfo {
         ln_pubkey: pubkey,
         ln_addr: Some("a".repeat(MAX_LN_ADDR_BYTES + 1)),
         identity_sig: vec![],
+        route_hops: Vec::new(),
     };
     assert!(!decodes(&over_addr));
 }
@@ -181,6 +184,7 @@ fn starter_status_null_strings_and_lightning_info_without_addr_still_decode() {
         ln_pubkey: "02".repeat(33),
         ln_addr: None,
         identity_sig: vec![],
+        route_hops: Vec::new(),
     };
     let decoded = Frame::from_bytes(&info.to_bytes().unwrap()).unwrap();
     assert!(matches!(
@@ -233,6 +237,7 @@ fn lightning_address_accepts_maximum_dns_hostname_and_five_digit_port() {
         ln_pubkey: "02".repeat(33),
         ln_addr: Some(addr),
         identity_sig: vec![],
+        route_hops: Vec::new(),
     }));
 }
 
@@ -296,4 +301,68 @@ fn frame_depth_guard_counts_containers_but_not_escaped_string_contents() {
     let value = "\"\\[{]}".repeat(256);
     let json = serde_json::json!({"LightningInfo": {"ln_pubkey": "02", "ignored": value}});
     assert!(Frame::from_bytes(&serde_json::to_vec(&json).unwrap()).is_ok());
+}
+
+fn route_hop(scid: u64) -> konsensus_core::traits::lightning::RouteHop {
+    konsensus_core::traits::lightning::RouteHop {
+        src: "03".repeat(33),
+        scid,
+        fee_base_msat: 10,
+        fee_ppm: 1_000,
+        cltv_expiry_delta: 72,
+        htlc_minimum_msat: Some(1),
+        htlc_maximum_msat: None,
+    }
+}
+
+#[test]
+fn lightning_info_route_hops_round_trip_and_stay_off_the_wire_when_empty() {
+    use konsensus_message::wire::MAX_ROUTE_HOPS;
+    let hops: Vec<_> = (1..=MAX_ROUTE_HOPS as u64).map(route_hop).collect();
+    let info = Frame::LightningInfo {
+        ln_pubkey: "02".repeat(33),
+        ln_addr: None,
+        identity_sig: vec![],
+        route_hops: hops.clone(),
+    };
+    match Frame::from_bytes(&info.to_bytes().unwrap()).unwrap() {
+        Frame::LightningInfo { route_hops, .. } => assert_eq!(route_hops, hops),
+        other => panic!("unexpected {other:?}"),
+    }
+    // An empty list is not serialized, so older peers see the old frame.
+    let empty = Frame::LightningInfo {
+        ln_pubkey: "02".repeat(33),
+        ln_addr: None,
+        identity_sig: vec![],
+        route_hops: Vec::new(),
+    };
+    let bytes = empty.to_bytes().unwrap();
+    assert!(!String::from_utf8(bytes.clone()).unwrap().contains("route_hops"));
+    // A frame from an older peer (no field) decodes with no hops.
+    match Frame::from_bytes(&bytes).unwrap() {
+        Frame::LightningInfo { route_hops, .. } => assert!(route_hops.is_empty()),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn lightning_info_route_hops_are_bounded_at_decode() {
+    use konsensus_message::wire::MAX_ROUTE_HOPS;
+    let too_many = Frame::LightningInfo {
+        ln_pubkey: "02".repeat(33),
+        ln_addr: None,
+        identity_sig: vec![],
+        route_hops: (0..=MAX_ROUTE_HOPS as u64).map(route_hop).collect(),
+    };
+    assert!(!decodes(&too_many));
+    let long_key = Frame::LightningInfo {
+        ln_pubkey: "02".repeat(33),
+        ln_addr: None,
+        identity_sig: vec![],
+        route_hops: vec![konsensus_core::traits::lightning::RouteHop {
+            src: "k".repeat(MAX_LN_PUBKEY_BYTES + 1),
+            ..route_hop(1)
+        }],
+    };
+    assert!(!decodes(&long_key));
 }

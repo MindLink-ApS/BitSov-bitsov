@@ -554,6 +554,9 @@ pub struct LdkProvider {
     /// Private last hops of payees, learned from invoices this node paid, so
     /// a later keysend can reach a payee behind an unannounced channel.
     route_hints: Arc<crate::peer_route_hints::PeerRouteHints>,
+    /// Private channels into settled contacts, as they shared them, used to
+    /// build multi-hop hints to payees behind several unannounced channels.
+    contact_hops: Arc<crate::contact_hops::ContactHops>,
 }
 
 impl std::fmt::Debug for LdkProvider {
@@ -1092,6 +1095,7 @@ impl LdkProvider {
         let (inbound_tx, _) = broadcast::channel(INBOUND_BROADCAST_CAPACITY);
         let (outgoing_tx, _) = broadcast::channel(OUTGOING_BROADCAST_CAPACITY);
         let route_hints: Arc<crate::peer_route_hints::PeerRouteHints> = Default::default();
+        let contact_hops: Arc<crate::contact_hops::ContactHops> = Default::default();
         Self::spawn_event_drainer(
             Arc::clone(&node),
             Arc::clone(&drainer_shutdown),
@@ -1100,6 +1104,7 @@ impl LdkProvider {
             outgoing_tx.clone(),
             config.lsps2_service.clone(),
             Arc::clone(&route_hints),
+            Arc::clone(&contact_hops),
         );
         Self::spawn_scb_timer(Arc::clone(&drainer_shutdown), scb_producer);
 
@@ -1172,6 +1177,7 @@ impl LdkProvider {
             invoice_expiries,
             network_watch: Some(network_watch),
             route_hints,
+            contact_hops,
         };
         // Reconcile durable reservations against the selected chain source on
         // startup, then retry periodically. Source failure never unlocks coins.
@@ -1225,7 +1231,25 @@ impl LdkProvider {
             invoice_expiry_path: None,
             network_watch: None,
             route_hints: Default::default(),
+            contact_hops: Default::default(),
         }
+    }
+
+    /// Multi-hop hints to `dest` over channels our settled contacts shared,
+    /// starting at one of our ready channel peers.
+    fn contact_route_hints(
+        &self,
+        dest: &bitcoin::secp256k1::PublicKey,
+    ) -> crate::contact_hops::ContactHints {
+        let first_hop_peers: Vec<_> = self
+            .node
+            .list_channels()
+            .iter()
+            .filter(|c| c.is_usable)
+            .map(|c| c.counterparty_node_id)
+            .collect();
+        self.contact_hops
+            .build(dest, &self.node.node_id(), &first_hop_peers)
     }
 
     fn remember_invoice_expiry(&self, hash: &str, expires_at: u64) -> Result<(), LightningError> {
@@ -1312,6 +1336,7 @@ impl LdkProvider {
     /// AFTER the event has been accepted into the channel, so a crash
     /// between accept and handled-mark would re-deliver the event on
     /// next start.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_event_drainer(
         node: Arc<LdkNode>,
         shutdown: Arc<AtomicBool>,
@@ -1320,6 +1345,7 @@ impl LdkProvider {
         outgoing_tx: broadcast::Sender<String>,
         lsps2_service: crate::lsps2_service::Lsps2ServiceConfig,
         route_hints: Arc<crate::peer_route_hints::PeerRouteHints>,
+        contact_hops: Arc<crate::contact_hops::ContactHops>,
     ) {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<ldk_node::Event>(64);
 
@@ -1382,7 +1408,13 @@ impl LdkProvider {
             while let Some(event) = rx.recv().await {
                 Self::log_event(&event);
                 if let Some((hash, failed)) = outgoing_terminal_hash(&event) {
-                    route_hints.settled(&hash, failed);
+                    // Only the contact hops a failed send carried are blamed;
+                    // a send that carried none leaves the contact store alone.
+                    if let Some(f) = route_hints.settled(&hash, failed) {
+                        if !f.contact.is_empty() {
+                            contact_hops.send_failed(&f.payee, &f.contact, f.payee_signed);
+                        }
+                    }
                 }
                 if let Some(hash) = outgoing_update_hash(&event) {
                     // Err only means no settlement poll is waiting right now.
@@ -2186,6 +2218,8 @@ impl LightningProvider for LdkProvider {
             pubkey,
             max_fee_msat,
             &self.route_hints,
+            &self.contact_hops,
+            self.contact_route_hints(&pubkey),
             |amount, dest, route, hints| {
                 self.node
                     .spontaneous_payment()
@@ -2244,6 +2278,8 @@ impl LightningProvider for LdkProvider {
             pubkey,
             self.routing_fee_policy.ceiling(amount_msat, None),
             &self.route_hints,
+            &self.contact_hops,
+            self.contact_route_hints(&pubkey),
             |amount, dest, route, hints| {
                 self.node
                     .spontaneous_payment()
@@ -2327,6 +2363,22 @@ impl LightningProvider for LdkProvider {
         // `status().is_running` directly); that is a more sensitive operational gate
         // and is left for separate review rather than widened here.
         Some(self.node.node_id().to_string())
+    }
+
+    async fn inbound_route_hops(&self) -> Vec<konsensus_core::traits::lightning::RouteHop> {
+        inbound_route_hops(&self.node.list_channels())
+    }
+
+    async fn learn_contact_route_hops(
+        &self,
+        contact_id: &str,
+        contact_ln_pubkey: &str,
+        hops: &[konsensus_core::traits::lightning::RouteHop],
+    ) {
+        match contact_ln_pubkey.parse::<bitcoin::secp256k1::PublicKey>() {
+            Ok(contact) => self.contact_hops.learn(contact_id, contact, hops),
+            Err(e) => tracing::debug!(error = %e, "ignoring route hops for a malformed contact key"),
+        }
     }
 
     async fn get_funding_address(&self) -> Option<String> {
@@ -3574,11 +3626,20 @@ fn dispatch_invoice_with_fee_limit<T>(
 /// Hints never widen the fee limit. A hinted send is tracked so a failure
 /// forgets the hints; a refusal before dispatch forgets them at once, so the
 /// caller's invoice fallback fetches fresh ones.
+///
+/// Contact-built hints (#687) only follow the payee's own: next to invoice
+/// hints, third-party hints are never added and owner-built ones only when
+/// they end in a channel the payee signed. A failed or refused send that
+/// carried contact hints keeps the payee's own hints (it cannot tell whose
+/// hop failed), withholds contact hints from later sends of that generation,
+/// and tells the contact store which contact hops it carried.
 fn dispatch_keysend_with_fee_limit<E>(
     amount: u64,
     dest: bitcoin::secp256k1::PublicKey,
     max_fee_msat: u64,
     hints: &crate::peer_route_hints::PeerRouteHints,
+    contacts: &crate::contact_hops::ContactHops,
+    contact_hints: crate::contact_hops::ContactHints,
     send: impl FnOnce(
         u64,
         bitcoin::secp256k1::PublicKey,
@@ -3586,21 +3647,74 @@ fn dispatch_keysend_with_fee_limit<E>(
         Vec<ldk_node::lightning::routing::router::RouteHint>,
     ) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E>,
 ) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E> {
-    let (route_hints, generation) = hints.snapshot(&dest).unwrap_or_default();
-    let hinted = !route_hints.is_empty();
+    let (learned, generation, withheld) = hints.send_snapshot(&dest).unwrap_or_default();
+    let contact_hints = if withheld {
+        Vec::new()
+    } else {
+        crate::contact_hops::admissible(&learned, contact_hints)
+    };
+    // Contact-built hops are added after the payee's own learned hints. Only
+    // the ones that made it past the cap and are not an invoice hint already
+    // are carried as contact hops, and only those are tracked and blamed.
+    let had_learned = !learned.is_empty();
+    let (route_hints, contact_hints) = crate::contact_hops::merge_carrying(learned, contact_hints);
+    // Generation 0 is never a learned one, so a send with contact hints only
+    // is tracked for its outcome without touching learned hints.
+    let hinted = had_learned || !contact_hints.is_empty();
     // Held until the send is registered, so an outcome consumed before then
     // is kept for `track`; outcomes of other payments are not.
     let _dispatching = hinted.then(|| hints.begin_dispatch());
     let result = send(amount, dest, Some(routing_fee_parameters(max_fee_msat)), route_hints);
     if hinted {
         // A terminal event consumed before this point is reconciled by
-        // `track`; failures forget only the generation this send used.
-        match &result {
-            Ok(id) => hints.track(id.0, dest, generation),
-            Err(_) => hints.forget(&dest, generation),
+        // `track_carrying`; failures touch only the generation this send used.
+        let failed = match &result {
+            Ok(id) => hints.track_carrying(id.0, dest, generation, contact_hints),
+            Err(_) => {
+                hints.failed(&dest, generation, !contact_hints.is_empty());
+                Some(crate::peer_route_hints::FailedSend {
+                    payee: dest,
+                    contact: contact_hints,
+                    payee_signed: generation != 0,
+                })
+            }
+        };
+        if let Some(f) = failed.filter(|f| !f.contact.is_empty()) {
+            contacts.send_failed(&f.payee, &f.contact, f.payee_signed);
         }
     }
     result
+}
+
+/// Private channels into this node, described exactly as LDK's own invoice
+/// hints describe them (`lightning::ln::invoice_utils`): the counterparty
+/// forwards to us over our inbound SCID (alias, else the real one) at its own
+/// forwarding fee. Channels without the counterparty's forwarding info yet are
+/// skipped, and so are channels whose counterparty is offline: a contact would
+/// otherwise dispatch a payment over a hop that cannot forward and see it stay
+/// in flight instead of a clean "no route". Sorted and capped so an unchanged
+/// channel set gives the same list.
+fn inbound_route_hops(
+    channels: &[ldk_node::ChannelDetails],
+) -> Vec<konsensus_core::traits::lightning::RouteHop> {
+    let mut hops: Vec<_> = channels
+        .iter()
+        .filter(|c| c.is_channel_ready && c.is_usable && !c.is_announced)
+        .filter_map(|c| {
+            Some(konsensus_core::traits::lightning::RouteHop {
+                src: c.counterparty_node_id.to_string(),
+                scid: c.inbound_scid_alias.or(c.short_channel_id)?,
+                fee_base_msat: c.counterparty_forwarding_info_fee_base_msat?,
+                fee_ppm: c.counterparty_forwarding_info_fee_proportional_millionths?,
+                cltv_expiry_delta: c.counterparty_forwarding_info_cltv_expiry_delta?,
+                htlc_minimum_msat: Some(c.inbound_htlc_minimum_msat),
+                htlc_maximum_msat: c.inbound_htlc_maximum_msat,
+            })
+        })
+        .collect();
+    hops.sort_by(|a, b| (&a.src, a.scid).cmp(&(&b.src, b.scid)));
+    hops.truncate(crate::contact_hops::MAX_HOPS_PER_CONTACT);
+    hops
 }
 
 /// File a paid invoice's private last hops under the key that signed it.
