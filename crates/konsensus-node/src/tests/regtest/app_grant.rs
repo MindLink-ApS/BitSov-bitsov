@@ -711,8 +711,13 @@ async fn stored_at_callee(pair: &paid_call::Pair) -> Vec<String> {
 }
 
 async fn send(pair: &paid_call::Pair, label: &str) -> Sent {
+    send_op(pair, label, uuid::Uuid::new_v4().to_string()).await
+}
+
+/// Send `label` under operation `op`: a retry of a released operation reuses
+/// its id, so it can never pay twice.
+async fn send_op(pair: &paid_call::Pair, label: &str, op: String) -> Sent {
     let bid = pair.callee.state.identity.node_id();
-    let op = uuid::Uuid::new_v4().to_string();
     let (status, body) = pair
         .caller
         .post(
@@ -736,6 +741,11 @@ async fn sessions(pair: &paid_call::Pair, label: &str) {
         pair.callee.state.session_manager.has_session(aid).await,
         pair.callee.state.session_manager.can_send(aid).await,
     );
+}
+
+/// Refused before any payment while A's session recovery hands over: retry it.
+fn released_for_handover(sent: &Sent) -> bool {
+    sent.body["reason"] == "session_handover" && sent.body["state"] == "released" && sent.hash.is_none()
 }
 
 /// Per message: what A paid, what B settled, whether B holds the envelope
@@ -784,15 +794,51 @@ async fn payee_restart_and_restore_books() {
     assert_eq!(books(&pair, &sent, "after normal restart").await, 2, "a normal restart keeps both halves");
 
     // A restore: same identity, an empty data directory.
+    let paid_before: std::collections::HashSet<String> =
+        settled(&pair.a, PaymentDirection::Outgoing).await.into_iter().map(|(h, _)| h).collect();
     let restored = tempfile::tempdir().unwrap();
     pair = pair.restart_callee(calls(), None, Some(restored.path())).await;
     three_node::connect(&pair.caller, &pair.callee, "restore reconnect").await;
     sessions(&pair, "after restore").await;
     let first = sent.len();
+    let mut handover_since = None;
     for n in 1..=3 {
-        sent.push(send(&pair, &format!("after restore {n}")).await);
+        let s = send(&pair, &format!("after restore {n}")).await;
+        if released_for_handover(&s) {
+            handover_since.get_or_insert_with(std::time::Instant::now);
+        }
+        sent.push(s);
         sessions(&pair, &format!("after restore send {n}")).await;
     }
+    // A send refused while the session recovery hands over paid nothing and is
+    // retryable. Each refusal also counts against the grant's consecutive-
+    // failure pause, so wait for the handover without sending (polling both
+    // halves, at most 60 s), then retry each refused send once under its own
+    // operation id: a released operation is attempted again, never replayed.
+    let retry_deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let aid = *pair.caller.state.identity.node_id();
+    let bid = *pair.callee.state.identity.node_id();
+    while handover_since.is_some() && std::time::Instant::now() < retry_deadline {
+        let repaired = !pair.caller.state.session_manager.needs_renegotiation(&bid).await
+            && pair.callee.state.session_manager.has_session(&aid).await;
+        if repaired {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let handover_ms = handover_since.map_or(0, |t| t.elapsed().as_millis());
+    let mut retries = 0;
+    for s in sent.iter_mut().skip(first) {
+        if released_for_handover(s) {
+            retries += 1;
+            let (label, op) = (s.label.clone(), s.op.clone());
+            *s = send_op(&pair, &label, op).await;
+        }
+    }
+    let still_released = sent[first..].iter().filter(|s| released_for_handover(s)).count();
+    println!(
+        "RESTART HANDOVER took_ms={handover_ms} retries={retries} still_released={still_released}",
+    );
     for tick in 0..18 {
         tokio::time::sleep(Duration::from_secs(10)).await;
         sessions(&pair, &format!("restore +{}s", (tick + 1) * 10)).await;
@@ -806,8 +852,13 @@ async fn payee_restart_and_restore_books() {
         .map(|(_, m)| m).sum();
     let delivered = books(&pair, &sent[first..], "final").await;
     println!("RESTART SUMMARY restore: sends={} delivered={delivered} A_paid_total={paid}", sent.len() - first);
-    assert!(delivered >= 1, "the first message after the restore arrives once the session is repaired");
-    assert_eq!(paid, 1_000 * delivered as u64, "A pays exactly for what was delivered");
+    assert_eq!(delivered, 3, "every message after the restore arrives once the handover is done");
+    assert_eq!(paid, 3_000, "A pays exactly for what was delivered");
+    let new_hashes: Vec<String> = settled(&pair.a, PaymentDirection::Outgoing).await.into_iter()
+        .map(|(h, _)| h).filter(|h| !paid_before.contains(h)).collect();
+    assert_eq!(new_hashes.len(), 3, "one payment per message, no extra payment hash: {new_hashes:?}");
+    assert!(new_hashes.iter().all(|h| sent[first..].iter().any(|s| s.hash.as_deref() == Some(h.as_str()))),
+        "every payment after the restore belongs to one of its sends: {new_hashes:?}");
     stop(pair).await;
     drop(restored);
 }
