@@ -287,6 +287,26 @@ async fn resumed_in_flight_admission_never_pays_the_quoted_message_above_the_cap
     assert_eq!(p.spent().await, 2_000, "nothing more paid under a 1500 cap");
 }
 
+/// D7 limit 5 on a resumed admission: the contact announced 1,000 above its
+/// signed quote after the admission went out, so the message is priced at the
+/// announcement. A cap that covers only the signed price pays nothing more; a
+/// cap that covers the announcement pays it. Never the old signed price.
+#[tokio::test]
+async fn resumed_in_flight_admission_pays_a_higher_announcement_or_nothing() {
+    let p = Probe::new(false).await;
+    p.wallet.lose_next.store(true, Ordering::SeqCst);
+    let (status, body) = p.compose("admission outcome lost", 4_000).await;
+    assert!(status.is_server_error(), "{status} {body}");
+    assert_eq!(p.spent().await, 2_000);
+    p.fx.state.peer_prices.update_kind_price(p.contact.peer, 0, 3_000, 850_000).await;
+    let (status, body) = p.compose("covers the signed price only", 2_500).await;
+    assert!(status.is_client_error(), "refused before the message: {status} {body}");
+    assert_eq!(p.spent().await, 2_000, "nothing more paid; never the old signed 2,000");
+    let (status, body) = p.compose("covers the announcement", 10_000).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(p.spent().await, 5_000, "admission once plus the announced 3,000");
+}
+
 #[tokio::test]
 async fn grant_reservation_refusal_reports_no_admission_fee_ceiling() {
     // Cap fits (admission+message+fees), but the grant's per-call max does not.

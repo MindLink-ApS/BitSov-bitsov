@@ -2527,10 +2527,9 @@ async fn signed_message_price(
         return Ok(None);
     }
     let quote = match super::admission_journal::load(state, peer)? {
-        // An entry journaled before the signed expiry was recorded carries only
-        // its (kind, price): the ledger's life (checked below) bounds it alone.
-        Some(attempt) => attempt.message_quote.map(|q| (q.kind, q.message_msat, q.expires_at_unix))
-            .or(attempt.quote.map(|(kind, price)| (kind, price, u64::MAX))),
+        // An entry journaled before the signed expiry was recorded carries no
+        // expiry: it is treated as expired, never as valid forever.
+        Some(attempt) => attempt.message_quote.map(|q| (q.kind, q.message_msat, q.expires_at_unix)),
         None if state.data_dir.is_none() => {
             lock_admission_ledger().message_quotes.get(peer).map(|q| (q.kind, q.message_msat, q.expires_at_unix))
         }
@@ -3199,8 +3198,12 @@ async fn first_contact_admission_at(
     }
     // Before this call re-sends anything: the live connection is the one the
     // settled admission's proof already went out on.
+    // On every branch below (a covered, settled, in-flight or unknown
+    // admission alike) the message is priced at the higher of the signed price
+    // and a fresh announced one (D7), and every caller checks its cap on that.
     if let Some(price) = signed_message_price(state, peer_id, kind, QuoteGeneration::Delivering).await? {
-        charge.message_price = Some(price);
+        let tip = crate::error::observe_tip(state).await?;
+        charge.message_price = Some(signed_or_announced(state, peer_id, kind, &tip, price).await);
     }
     let prior = lock_admission_ledger().prior_admission(peer_id, Instant::now());
     match prior {

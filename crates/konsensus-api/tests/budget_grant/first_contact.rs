@@ -99,9 +99,13 @@ async fn both_legs_resolve_one_aggregate_reservation() {
 fn journal(fx: &Fx, reservation: &konsensus_api::spend_budget::Reservation, hash: &str) {
     let dir = fx.tmp.path().join("admission-attempts");
     std::fs::create_dir_all(&dir).unwrap();
+    // The journal as written today: the signed message price carries its
+    // expiry. A journal from before that (only `quote`) is treated as expired.
+    let expires = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 55;
     std::fs::write(dir.join(fx.peer.to_hex()), serde_json::to_vec(&json!({
         "payment_hash": hash, "amount_msat": 2000, "quote":[0,2000], "envelope":null,
-        "original_reservation": reservation, "message_may_have_dispatched":false
+        "original_reservation": reservation, "message_may_have_dispatched":false,
+        "message_quote": {"request_id": "prior", "kind": 0, "message_msat": 2000, "expires_at_unix": expires, "operation_id": null},
     })).unwrap()).unwrap();
 }
 
