@@ -2817,6 +2817,12 @@ async fn three_hop_line(recover: bool) {
         {
             if j - i == 3 {
                 let d = apps[j].state.identity.node_id();
+                let a = apps[i].state.identity.node_id();
+                // A session can already form while the line is set up; drop
+                // both halves so the compose is a fresh, sessionless first
+                // contact paid by D's admission invoice.
+                apps[i].state.session_manager.remove_session(d).await;
+                apps[j].state.session_manager.remove_session(a).await;
                 let sessionless = !apps[i].state.session_manager.has_session(d).await;
                 println!("FIRST CONTACT A--D sessionless={sessionless}");
                 assert!(sessionless, "A--D must be a sessionless first contact");
