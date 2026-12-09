@@ -6265,35 +6265,36 @@ async fn a_stale_offer_across_a_responder_restart_does_not_touch_the_session() {
     assert_session_works(&low, &low_mgr, &high, &restored, "after a responder restart").await;
 }
 
-/// The rule for replacing a healthy session: a second offer on the same connection,
-/// a tick or more after the first and not long after it. Connect offers don't count.
+/// The rule for replacing a healthy session on offers alone: a second offer on the
+/// same connection, at least two seconds after the first and not long after it. The
+/// connect offer counts as the first.
 #[test]
-fn offer_witness_needs_two_spaced_offers_on_one_connection() {
+fn offer_witness_needs_two_offers_two_seconds_apart_on_one_connection() {
     use std::time::Duration;
     let peer = test_peer_id();
     let connection = std::time::Instant::now();
     let at = |secs: u64| connection + Duration::from_secs(secs);
     let mut witness = OfferWitness::default();
 
-    assert!(!witness.second_spaced_offer(&peer, connection, at(1)), "a connect offer");
-    assert!(!witness.second_spaced_offer(&peer, connection, at(9)), "still a connect offer");
-    assert!(!witness.second_spaced_offer(&peer, connection, at(10)), "the first that counts");
-    assert!(!witness.second_spaced_offer(&peer, connection, at(24)), "under a tick apart");
-    assert!(witness.second_spaced_offer(&peer, connection, at(25)), "a tick apart");
-    assert!(!witness.second_spaced_offer(&peer, connection, at(26)), "counting starts over");
+    assert_eq!(witness.second_spaced_offer(&peer, connection, at(0)), None, "the connect offer counts as the first");
+    assert_eq!(witness.second_spaced_offer(&peer, connection, at(1)), None, "under two seconds apart");
+    assert_eq!(witness.second_spaced_offer(&peer, connection, at(2)), Some(at(0)), "two seconds apart");
+    assert_eq!(witness.second_spaced_offer(&peer, connection, at(3)), Some(at(0)), "kept until acted on");
+    witness.forget(&peer);
+    assert_eq!(witness.second_spaced_offer(&peer, connection, at(4)), None, "counting starts over");
 
     // Too far apart: the old one has expired and this one counts as the first.
     let mut witness = OfferWitness::default();
-    assert!(!witness.second_spaced_offer(&peer, connection, at(100)));
-    assert!(!witness.second_spaced_offer(&peer, connection, at(146)), "expired");
-    assert!(witness.second_spaced_offer(&peer, connection, at(161)));
+    assert_eq!(witness.second_spaced_offer(&peer, connection, at(100)), None);
+    assert_eq!(witness.second_spaced_offer(&peer, connection, at(146)), None, "expired");
+    assert_eq!(witness.second_spaced_offer(&peer, connection, at(148)), Some(at(146)));
 
     // A new connection starts over.
     let mut witness = OfferWitness::default();
-    assert!(!witness.second_spaced_offer(&peer, connection, at(100)));
+    assert_eq!(witness.second_spaced_offer(&peer, connection, at(100)), None);
     let next = at(110);
-    assert!(!witness.second_spaced_offer(&peer, next, next + Duration::from_secs(10)));
-    assert!(!witness.second_spaced_offer(&peer, connection, at(125)), "not the old connection's second");
+    assert_eq!(witness.second_spaced_offer(&peer, next, at(112)), None, "the first on the new connection");
+    assert_eq!(witness.second_spaced_offer(&peer, connection, at(115)), None, "not the old connection's second");
 }
 
 /// A burst of distinct peers cannot grow the witness past the cooldown-map cap.
@@ -6304,26 +6305,27 @@ fn offer_witness_stops_at_the_cap() {
     let connection = std::time::Instant::now() - Duration::from_secs(30);
     let now = std::time::Instant::now();
     let mut witness = OfferWitness::default();
-    for n in 0..MAX_COOLDOWN_ENTRIES {
+    for n in 0..MAX_OFFER_WITNESS_PEERS {
         let mut bytes = [0u8; 32];
         bytes[..4].copy_from_slice(&(n as u32).to_be_bytes());
         let peer = NodeId::from_bytes(bytes);
-        assert!(!witness.second_spaced_offer(&peer, connection, now), "first offer is recorded");
+        assert_eq!(witness.second_spaced_offer(&peer, connection, now), None, "first offer is recorded");
     }
-    assert_eq!(witness.len(), MAX_COOLDOWN_ENTRIES);
+    assert_eq!(witness.len(), MAX_OFFER_WITNESS_PEERS);
     let extra = NodeId::from_bytes([0xff; 32]);
-    assert!(!witness.second_spaced_offer(&extra, connection, now), "no new slot past the cap");
-    assert_eq!(witness.len(), MAX_COOLDOWN_ENTRIES, "the map does not grow");
+    assert_eq!(witness.second_spaced_offer(&extra, connection, now), None, "no new slot past the cap");
+    assert_eq!(witness.len(), MAX_OFFER_WITNESS_PEERS, "the map does not grow");
     let first = NodeId::from_bytes({
         let mut bytes = [0u8; 32];
         bytes[..4].copy_from_slice(&0u32.to_be_bytes());
         bytes
     });
-    assert!(
-        witness.second_spaced_offer(&first, connection, now + SESSION_SELF_HEAL_INTERVAL),
+    assert_eq!(
+        witness.second_spaced_offer(&first, connection, now + OFFER_PROOF_SPACING),
+        Some(now),
         "a recorded peer still completes the pair"
     );
-    assert_eq!(witness.len(), MAX_COOLDOWN_ENTRIES - 1);
+    assert_eq!(witness.len(), MAX_OFFER_WITNESS_PEERS);
 }
 
 /// An offer counts on the connection it came on, whatever the transport holds by now:
@@ -6343,6 +6345,209 @@ async fn an_offer_counts_on_the_connection_it_came_on() {
         &mut witness, &connection, std::time::Instant::now(),
     ).await;
     assert_eq!(witness.first.get(high.node_id()).map(|(seen_on, _)| *seen_on), Some(connection.generation));
+}
+
+/// The lower id's handling of one offer from `high` that came off `connection` at
+/// `received_at`: whether it started a negotiation.
+#[allow(clippy::too_many_arguments)]
+async fn offer_acted_on(
+    low: &NodeIdentity,
+    low_mgr: &SessionManager,
+    high: &NodeIdentity,
+    high_mgr: &SessionManager,
+    witness: &mut OfferWitness,
+    negotiations: &mut std::collections::HashMap<NodeId, tokio::time::Instant>,
+    connection: &konsensus_message::ConnectionContext,
+    received_at: std::time::Instant,
+) -> bool {
+    let storage: Arc<dyn Storage> = Arc::new(konsensus_storage::SqliteStorage::in_memory().await.unwrap());
+    let before = negotiations.get(high.node_id()).copied();
+    handle_prekey_offer(
+        high.node_id(), serde_json::to_value(high_mgr.prekey_bundle().await).unwrap(), *low.node_id(), low_mgr,
+        &storage, &make_gossip_test_transport(), &make_gossip_audit_log(), negotiations,
+        witness, connection, received_at,
+    ).await;
+    negotiations.get(high.node_id()).copied() != before
+}
+
+/// A peer that lost its session offers on every self-heal tick. Two offers two
+/// seconds apart on one connection replace a healthy session, even when the first
+/// came inside the negotiation cooldown: it is counted before the cooldown returns.
+#[tokio::test]
+async fn two_offers_two_seconds_apart_replace_a_healthy_session() {
+    let (low, low_mgr, high, high_mgr) = established_pair().await;
+    assert!(low_mgr.confirm_session(high.node_id()).await);
+    let connection = connection_of(&high);
+    let (mut witness, mut negotiations) = (OfferWitness::default(), std::collections::HashMap::new());
+    let first = std::time::Instant::now();
+    negotiations.insert(*high.node_id(), tokio::time::Instant::now());
+    assert!(
+        !offer_acted_on(&low, &low_mgr, &high, &high_mgr, &mut witness, &mut negotiations, &connection, first).await,
+        "inside the cooldown nothing starts"
+    );
+    negotiations.clear();
+    assert!(
+        offer_acted_on(&low, &low_mgr, &high, &high_mgr, &mut witness, &mut negotiations, &connection,
+            first + OFFER_PROOF_SPACING).await,
+        "the second offer replaces the session"
+    );
+}
+
+/// A second offer after the session showed itself (a message from the peer read
+/// under it) is not proof: it counts as a new first.
+#[tokio::test]
+async fn an_offer_after_the_session_showed_itself_starts_counting_again() {
+    let (low, low_mgr, high, high_mgr) = established_pair().await;
+    assert!(low_mgr.confirm_session(high.node_id()).await);
+    let connection = connection_of(&high);
+    let (mut witness, mut negotiations) = (OfferWitness::default(), std::collections::HashMap::new());
+    let first = std::time::Instant::now();
+    assert!(!offer_acted_on(&low, &low_mgr, &high, &high_mgr, &mut witness, &mut negotiations, &connection, first).await);
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let message = high_mgr.encrypt(low.node_id(), b"still here").await.unwrap();
+    low_mgr.decrypt(high.node_id(), &message).await.unwrap();
+    assert!(
+        !offer_acted_on(&low, &low_mgr, &high, &high_mgr, &mut witness, &mut negotiations, &connection,
+            first + OFFER_PROOF_SPACING).await,
+        "the peer showed the session between the two offers"
+    );
+}
+
+/// A peer that floods offers every two seconds for five minutes, with the
+/// negotiation cooldown never in the way, replaces a healthy session at most once a
+/// minute.
+#[tokio::test]
+async fn an_offer_flood_replaces_a_healthy_session_at_most_once_a_minute() {
+    let (low, low_mgr, high, high_mgr) = established_pair().await;
+    assert!(low_mgr.confirm_session(high.node_id()).await);
+    let connection = connection_of(&high);
+    let (mut witness, mut negotiations) = (OfferWitness::default(), std::collections::HashMap::new());
+    let start = std::time::Instant::now();
+    let mut replaced = 0;
+    for n in 0..150u64 {
+        negotiations.clear();
+        let at = start + std::time::Duration::from_secs(2 * n);
+        if offer_acted_on(&low, &low_mgr, &high, &high_mgr, &mut witness, &mut negotiations, &connection, at).await {
+            replaced += 1;
+        }
+    }
+    assert!((1..=5).contains(&replaced), "replaced {replaced} times in five minutes");
+}
+
+/// An offer not acted on because the session is healthy stamps nothing: no
+/// negotiation time, no replacement; only the witness counts it.
+#[tokio::test]
+async fn an_offer_ignored_as_healthy_stamps_only_the_witness() {
+    let (low, low_mgr, high, high_mgr) = established_pair().await;
+    assert!(low_mgr.confirm_session(high.node_id()).await);
+    let connection = connection_of(&high);
+    let (mut witness, mut negotiations) = (OfferWitness::default(), std::collections::HashMap::new());
+    let at = std::time::Instant::now();
+    assert!(!offer_acted_on(&low, &low_mgr, &high, &high_mgr, &mut witness, &mut negotiations, &connection, at).await);
+    assert!(negotiations.is_empty(), "no negotiation time");
+    assert!(witness.forced.is_empty(), "no replacement recorded");
+    assert_eq!(witness.first.get(high.node_id()), Some(&(connection.generation, at)), "counted once");
+}
+
+/// Without a healthy session (none yet, or one still unconfirmed after a
+/// negotiation) offers act at once, but never inside the negotiation cooldown:
+/// an offer every second for a minute starts at most six negotiations. The
+/// minute is simulated: before each offer, the last negotiation time is set
+/// back by the simulated seconds since it started.
+#[tokio::test]
+async fn offers_without_a_healthy_session_keep_the_negotiation_cooldown() {
+    let low_identity = identity_from_mnemonic(
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+    );
+    let high_identity = identity_from_mnemonic("zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong");
+    let (low, high) = if low_identity.node_id().as_bytes() < high_identity.node_id().as_bytes() {
+        (low_identity, high_identity)
+    } else {
+        (high_identity, low_identity)
+    };
+    let (low_mgr, high_mgr) = (SessionManager::new(Arc::clone(&low)), SessionManager::new(Arc::clone(&high)));
+    let connection = connection_of(&high);
+    let (mut witness, mut negotiations) = (OfferWitness::default(), std::collections::HashMap::new());
+    let start = std::time::Instant::now();
+    // The second (of the simulated minute) the last negotiation started in.
+    let mut last_started: Option<u64> = None;
+    let mut started = 0;
+    for n in 0..60u64 {
+        if let Some(at) = last_started {
+            negotiations.insert(*high.node_id(), tokio::time::Instant::now() - Duration::from_secs(n - at));
+        }
+        if offer_acted_on(&low, &low_mgr, &high, &high_mgr, &mut witness, &mut negotiations, &connection,
+            start + Duration::from_secs(n)).await
+        {
+            started += 1;
+            last_started = Some(n);
+        }
+    }
+    assert!((2..=6).contains(&started), "started {started} negotiations in a minute");
+    assert!(witness.forced.is_empty(), "nothing healthy was replaced");
+}
+
+/// A replacement on proof of loss stamps the negotiation time and the
+/// once-a-minute limit.
+#[tokio::test]
+async fn a_forced_replacement_stamps_the_cooldown_and_the_minute_limit() {
+    let (low, low_mgr, high, high_mgr) = established_pair().await;
+    assert!(low_mgr.confirm_session(high.node_id()).await);
+    let connection = connection_of(&high);
+    let (mut witness, mut negotiations) = (OfferWitness::default(), std::collections::HashMap::new());
+    let first = std::time::Instant::now();
+    assert!(!offer_acted_on(&low, &low_mgr, &high, &high_mgr, &mut witness, &mut negotiations, &connection, first).await);
+    let second = first + OFFER_PROOF_SPACING;
+    assert!(offer_acted_on(&low, &low_mgr, &high, &high_mgr, &mut witness, &mut negotiations, &connection, second).await);
+    assert!(negotiations.contains_key(high.node_id()), "negotiation time stamped");
+    assert_eq!(witness.forced.get(high.node_id()), Some(&second), "minute limit stamped");
+    assert!(!witness.may_force(high.node_id(), second + FORCED_REKEY_INTERVAL - Duration::from_secs(1)));
+    assert!(witness.may_force(high.node_id(), second + FORCED_REKEY_INTERVAL));
+}
+
+/// An offer that fails the bundle checks is not counted: it cannot be the
+/// first of two.
+#[tokio::test]
+async fn a_malformed_offer_is_not_counted() {
+    let (low, low_mgr, high, high_mgr) = established_pair().await;
+    assert!(low_mgr.confirm_session(high.node_id()).await);
+    let storage: Arc<dyn Storage> = Arc::new(konsensus_storage::SqliteStorage::in_memory().await.unwrap());
+    let connection = connection_of(&high);
+    let (mut witness, mut negotiations) = (OfferWitness::default(), std::collections::HashMap::new());
+    let first = std::time::Instant::now();
+    let mut bundle = serde_json::to_value(high_mgr.prekey_bundle().await).unwrap();
+    bundle["node_id"] = serde_json::Value::String(low.node_id().to_hex());
+    handle_prekey_offer(
+        high.node_id(), bundle, *low.node_id(), &low_mgr, &storage, &make_gossip_test_transport(),
+        &make_gossip_audit_log(), &mut negotiations, &mut witness, &connection, first,
+    ).await;
+    handle_prekey_offer(
+        high.node_id(), serde_json::json!({"not": "a bundle"}), *low.node_id(), &low_mgr, &storage,
+        &make_gossip_test_transport(), &make_gossip_audit_log(), &mut negotiations, &mut witness, &connection, first,
+    ).await;
+    assert!(witness.first.is_empty(), "neither was counted");
+    assert!(
+        !offer_acted_on(&low, &low_mgr, &high, &high_mgr, &mut witness, &mut negotiations, &connection,
+            first + OFFER_PROOF_SPACING).await,
+        "a valid offer after them is the first"
+    );
+}
+
+/// With the replacement map full, a peer that has no slot is not replaced:
+/// the limit fails closed.
+#[test]
+fn a_full_replacement_map_replaces_nothing_new() {
+    let now = std::time::Instant::now();
+    let mut witness = OfferWitness::default();
+    for n in 0..MAX_OFFER_WITNESS_PEERS {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&(n as u32).to_be_bytes());
+        assert!(witness.forced(&NodeId::from_bytes(bytes), now));
+    }
+    assert!(!witness.forced(&NodeId::from_bytes([0xff; 32]), now), "no slot, no replacement");
+    assert_eq!(witness.forced.len(), MAX_OFFER_WITNESS_PEERS);
+    witness.prune(now + FORCED_REKEY_INTERVAL);
+    assert!(witness.forced.is_empty(), "slots free after a minute");
 }
 
 /// A well-formed SessionInit whose keys the initiator does not share costs nothing:

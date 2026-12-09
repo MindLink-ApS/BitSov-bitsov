@@ -793,6 +793,14 @@ impl SessionManager {
         }
     }
 
+    /// Whether the session with `peer_id` was installed, confirmed, or read a
+    /// message from the peer at or after `since`: something after that point
+    /// shows the peer holds it. A session loaded from storage counts from the
+    /// load. `false` with no session.
+    pub async fn progressed_since(&self, peer_id: &NodeId, since: std::time::Instant) -> bool {
+        self.sessions.read().await.get(peer_id).is_some_and(|session| session.progressed_at >= since)
+    }
+
     /// Mark recovery requested before `boundary` without invalidating a session
     /// installed, confirmed or proven readable since then. The comparison and
     /// mark share one write lock, so a queued rejection cannot race recovery. No session
