@@ -675,14 +675,29 @@ async fn block_price_queries_are_kind_specific_and_never_use_sender_tariff() {
         vec![peer],
         state.invoice_requests.clone(),
     ));
-    std::sync::Arc::get_mut(&mut state).unwrap().transport = transport;
+    std::sync::Arc::get_mut(&mut state).unwrap().transport = transport.clone();
+    // Both answers arrive after the kind-404 query is sent: the kind-400 one
+    // first, which must not satisfy it, then the kind-404 one.
     let answer = async {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !transport.raw_frames.lock().unwrap().iter().any(|bytes| {
+                matches!(
+                    konsensus_message::wire::Frame::from_bytes(bytes),
+                    Ok(konsensus_message::wire::Frame::PriceQuery { kind: 404 })
+                )
+            }) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the block price is asked before the peer answers");
         state
             .peer_prices
             .update_kind_price(peer, 400, 77_000, 850_000)
             .await;
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Longer than the quote's 50 ms poll, so it sees the kind-400 answer
+        // alone. Only the order matters for the result, not this delay.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         state
             .peer_prices
             .update_kind_price(peer, 404, 23_000, 850_000)

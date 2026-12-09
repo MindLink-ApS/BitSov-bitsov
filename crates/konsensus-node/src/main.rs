@@ -3816,6 +3816,10 @@ mod gate_while_not_ready_tests;
 mod shutdown_tests;
 
 #[cfg(test)]
+#[path = "tests/log_capture.rs"]
+mod log_capture;
+
+#[cfg(test)]
 mod network_notice_tests {
     use super::*;
 

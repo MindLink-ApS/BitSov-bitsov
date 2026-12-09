@@ -9,6 +9,9 @@ mod common;
 mod owner_console;
 use owner_console::OwnerConsole;
 
+#[path = "common/scoped_trace.rs"]
+mod scoped_trace;
+
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -283,6 +286,7 @@ async fn tunnel_registration_console_approval_then_locked_restart_unlocks() {
     }
     use tracing::instrument::WithSubscriber;
 
+    scoped_trace::preserve_scoped_interest();
     let log = tempfile::NamedTempFile::new().unwrap();
     let writer = log.reopen().unwrap();
     let subscriber = tracing_subscriber::fmt()

@@ -29,7 +29,8 @@ impl tracing::Subscriber for InterestFallback {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-fn preserve_scoped_interest() {
+/// Call before installing a scoped (thread-local or per-future) subscriber.
+pub fn preserve_scoped_interest() {
     // Keep a second registrar alive so an initial hit on an uncaptured thread
     // cannot cache Interest::never for all threads. Leave the global default
     // available to tests that capture tasks running on other runtime threads.

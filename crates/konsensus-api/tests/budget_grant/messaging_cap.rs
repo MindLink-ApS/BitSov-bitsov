@@ -205,6 +205,7 @@ async fn messaging_quotes_above_six_sats_never_pay_and_six_sats_pays() {
         return;
     }
     use tracing::instrument::WithSubscriber;
+    crate::scoped_trace::preserve_scoped_interest();
     let log = tempfile::NamedTempFile::new().unwrap();
     let writer = log.reopen().unwrap();
     let subscriber = tracing_subscriber::fmt()

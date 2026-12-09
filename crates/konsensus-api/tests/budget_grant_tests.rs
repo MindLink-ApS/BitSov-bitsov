@@ -17,6 +17,9 @@ mod common;
 mod owner_console;
 use owner_console::OwnerConsole;
 
+#[path = "common/scoped_trace.rs"]
+mod scoped_trace;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
