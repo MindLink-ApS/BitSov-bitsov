@@ -36,7 +36,7 @@ pending.write_text(json.dumps(dict(cargo=os.getpid(), supervisor=os.getppid(),
 pending.rename(probe)
 mode = os.environ['PROBE_MODE']
 if mode == 'success':
-    print('running 1 test', flush=True)
+    print('running 1 test\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out', flush=True)
     sys.exit(0)
 if mode == 'failure':
     sys.exit(17)
@@ -204,7 +204,7 @@ class GhostGate(unittest.TestCase):
             with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
                 cargo = directory / "cargo"
-                cargo.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$PROBE\"\necho 'running 1 test'\n")
+                cargo.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$PROBE\"\necho 'running 1 test'\necho 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n")
                 cargo.chmod(0o755)
                 probe = directory / "args"
                 env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}",
@@ -232,7 +232,7 @@ class GhostGate(unittest.TestCase):
 import json, os, sys
 with open(os.environ['PROBE'], 'a') as probe:
     probe.write(json.dumps(sys.argv[1:]) + '\\n')
-print('running 1 test', flush=True)
+print('running 1 test\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out', flush=True)
 main_exit = int(os.environ['MAIN_EXIT'])
 sys.exit(main_exit or (int(os.environ['GHOST_EXIT']) if '--skip' not in sys.argv else 0))
 """)
@@ -254,10 +254,13 @@ sys.exit(main_exit or (int(os.environ['GHOST_EXIT']) if '--skip' not in sys.argv
                                  not enabled)
 
 
-class TestSelection(unittest.TestCase):
-    """A run proves only the tests it started, at the revision it names."""
+PASSED = "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
 
-    def run_runner(self, output, cargo_exit=0, **extra):
+
+class TestSelection(unittest.TestCase):
+    """A run proves only the tests that passed, at the revision it names."""
+
+    def run_runner(self, output, cargo_exit=0, runner=RUNNER, **extra):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         directory = Path(temporary.name)
@@ -272,55 +275,86 @@ class TestSelection(unittest.TestCase):
         env.pop("REGTEST_EXACT", None)
         env.pop("REGTEST_LOG_DIR", None)
         env.update({key: value.replace("{dir}", str(directory)) for key, value in extra.items()})
-        result = subprocess.run(["bash", str(RUNNER)], env=env,
+        result = subprocess.run(["bash", str(runner)], env=env,
                                 capture_output=True, text=True, timeout=15)
         return result, probe.read_text().splitlines(), directory
 
-    def test_no_test_started_fails(self):
-        for output in ("", "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1350 filtered out\n"):
+    def test_no_test_passed_fails(self):
+        for output in ("",
+                       "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1350 filtered out\n",
+                       "running 1 test\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n"):
             with self.subTest(output=output):
                 result, _, _ = self.run_runner(output)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("REGTEST-E2E FAIL: no test ran for filter", result.stdout)
+                self.assertIn("REGTEST-E2E FAIL: no test passed for filter", result.stdout)
 
-    def test_started_tests_pass_and_failures_propagate(self):
-        for output, cargo_exit, expected in (("running 0 tests\nrunning 2 tests\n", 0, 0),
-                                             ("running 1 test\n", 0, 0),
-                                             ("running 1 test\n", 101, 101),
-                                             ("", 101, 101)):
+    def test_passed_tests_pass_and_failures_propagate(self):
+        for output, cargo_exit, expected in (
+                ("test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out\n" + PASSED, 0, 0),
+                (PASSED, 0, 0),
+                (PASSED, 101, 101),
+                ("", 101, 101)):
             with self.subTest(output=output, cargo_exit=cargo_exit):
                 result, _, _ = self.run_runner(output, cargo_exit)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
-                self.assertNotIn("no test ran", result.stdout)
+                self.assertNotIn("no test passed", result.stdout)
 
     def test_revision_comes_first(self):
-        result, _, _ = self.run_runner("running 1 test\n")
+        result, _, _ = self.run_runner(PASSED)
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=RUNNER.parent,
                               capture_output=True, text=True).stdout.strip()
         first = result.stdout.splitlines()[0]
         self.assertTrue(first.startswith(f"Revision: {head}"), result.stdout)
 
+    def test_untracked_files_mark_the_revision_dirty(self):
+        """In a scratch repository holding only the runner."""
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            runner = repo / "scripts" / "regress" / "regtest_e2e.sh"
+            runner.parent.mkdir(parents=True)
+            shutil.copy(RUNNER, runner)
+            git = lambda *args: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                                               cwd=repo, check=True, capture_output=True)
+            git("init", "-q")
+            git("add", ".")
+            git("commit", "-q", "-m", "runner")
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                                  capture_output=True, text=True).stdout.strip()
+            for path, dirty in (("target/debug/build.out", False), ("scratch.txt", True)):
+                with self.subTest(path=path):
+                    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                    (repo / path).write_text("x")
+                    result, _, _ = self.run_runner(PASSED, runner=runner)
+                    self.assertEqual(result.stdout.splitlines()[0],
+                                     f"Revision: {head}" + ("-dirty" if dirty else ""), result.stdout)
+
     def test_exact_only_when_asked(self):
         for exact in (False, True):
             with self.subTest(exact=exact):
                 extra = {"REGTEST_EXACT": "1"} if exact else {}
-                result, args, _ = self.run_runner("running 1 test\n", **extra)
+                result, args, _ = self.run_runner(PASSED, **extra)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual("--exact" in args, exact)
                 if exact:
                     self.assertGreater(args.index("--exact"), args.index("--"))
 
-    def test_log_named_by_filter_and_revision(self):
-        result, _, directory = self.run_runner("running 1 test\nTHREE-HOP LINE PASS\n",
-                                               REGTEST_LOG_DIR="{dir}")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        revision = result.stdout.splitlines()[0].removeprefix("Revision: ")
-        log = directory / f"regtest_e2e_real_ldk_regtest_three_hop_line-{revision}.log"
-        self.assertTrue(log.exists(), sorted(p.name for p in directory.iterdir()))
-        text = log.read_text()
-        self.assertTrue(text.startswith(f"Revision: {revision}\n"), text)
-        self.assertIn("THREE-HOP LINE PASS", text)
-
+    def test_each_run_keeps_its_own_log(self):
+        logs = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, logs)
+        revisions = []
+        for run in (1, 2, 3):
+            result, _, _ = self.run_runner(PASSED + f"THREE-HOP LINE PASS run={run}\n",
+                                           REGTEST_LOG_DIR=str(logs))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            revisions.append(result.stdout.splitlines()[0].removeprefix("Revision: "))
+        self.assertEqual(len(set(revisions)), 1)
+        names = sorted(p.name for p in logs.iterdir())
+        self.assertEqual(names, [f"regtest_e2e_real_ldk_regtest_three_hop_line-{revisions[0]}-run{run}.log"
+                                 for run in (1, 2, 3)])
+        for run in (1, 2, 3):
+            text = (logs / names[run - 1]).read_text()
+            self.assertTrue(text.startswith(f"Revision: {revisions[0]}\n"), text)
+            self.assertIn(f"THREE-HOP LINE PASS run={run}", text)
 
 if __name__ == "__main__":
     unittest.main()

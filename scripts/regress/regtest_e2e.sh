@@ -24,7 +24,9 @@ if [[ ! -x "$BITCOIND_EXE" || ! -x "$ELECTRS_EXE" ]]; then
 fi
 # The revision under test comes first, so every log names what it proves.
 REGTEST_REVISION="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-if [[ "$REGTEST_REVISION" != unknown && -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+# Modified or untracked files (build output under target/ aside) mean the run
+# is not of that revision alone.
+if [[ "$REGTEST_REVISION" != unknown && -n "$(git status --porcelain -- . ':(exclude)target' 2>/dev/null)" ]]; then
   REGTEST_REVISION="$REGTEST_REVISION-dirty"
 fi
 export REGTEST_REVISION
@@ -48,22 +50,22 @@ root = None
 child = None
 pending_signal = None
 log = None
-# Tests Cargo reported starting, summed over every test binary it ran.
-started = 0
-RUNNING = re.compile(r"^running (\d+) tests?$")
+# Tests Cargo reported passed, summed over every test binary it ran.
+passed = 0
+RESULT = re.compile(r"^test result: \w+\. (\d+) passed;")
 
 def relay(stream):
-    """Copy Cargo's output through, to the log too, counting tests started."""
-    global started
+    """Copy Cargo's output through, to the log too, counting tests passed."""
+    global passed
     for line in iter(stream.readline, b""):
         sys.stdout.buffer.write(line)
         sys.stdout.buffer.flush()
         if log is not None:
             log.write(line)
             log.flush()
-        match = RUNNING.match(line.decode(errors="replace").strip())
+        match = RESULT.match(line.decode(errors="replace").strip())
         if match:
-            started += int(match.group(1))
+            passed += int(match.group(1))
 
 def interrupted(signum, _frame):
     global pending_signal
@@ -99,8 +101,15 @@ try:
         log_dir = env.get("REGTEST_LOG_DIR")
         if log_dir:
             name = re.sub(r"[^A-Za-z0-9_.-]+", "_", selected).strip("_") or "regtest"
-            path = os.path.join(log_dir, f"{name}-{env.get('REGTEST_REVISION', 'unknown')}.log")
-            log = open(path, "wb")
+            # Each run of one revision gets its own numbered log; an existing
+            # log is never overwritten.
+            run = 1
+            while log is None:
+                path = os.path.join(log_dir, f"{name}-{env.get('REGTEST_REVISION', 'unknown')}-run{run}.log")
+                try:
+                    log = open(path, "xb")
+                except FileExistsError:
+                    run += 1
             log.write(f"Revision: {env.get('REGTEST_REVISION', 'unknown')}\n".encode())
             print(f"Log: {path}", flush=True)
         ghost = "regtest_e2e::three_node::ghost_unfunded_channel_requires_pr200"
@@ -120,9 +129,10 @@ try:
         if result == 0 and build_only:
             print("SKIP three-node paid E2E: compiled; BITCOIND_EXE and/or ELECTRS_EXE unavailable offline. No daemons started.", flush=True)
             raise SystemExit(77)
-        if result == 0 and started == 0:
-            # A filter that matches nothing must not read as a pass.
-            message = f"REGTEST-E2E FAIL: no test ran for filter {selected!r}"
+        if result == 0 and passed == 0:
+            # A filter that matches nothing, or only tests that did not run,
+            # must not read as a pass.
+            message = f"REGTEST-E2E FAIL: no test passed for filter {selected!r}"
             print(message, flush=True)
             if log is not None:
                 log.write(f"{message}\n".encode())
