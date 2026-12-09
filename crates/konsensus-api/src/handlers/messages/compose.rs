@@ -2465,6 +2465,12 @@ impl FirstContactCharge {
             // Straight from the wallet (no admission summary yet), this is the
             // message payment: it settled, only its proof is missing or
             // malformed. It is paid, so the retry must not be told to pay it.
+            // Guard: only the message payment may reach this arm with
+            // `admission: None`. Admission-side failures surface as
+            // PaymentUnresolved, a refusal or a plain error (see
+            // `first_contact_admission_at`); one sent here would claim the
+            // message paid. Pinned by
+            // admission_side_errors_never_report_the_message_paid.
             ApiError::PaymentProofUnavailable { admission, amount_msat, reason } => ApiError::PaymentProofUnavailable {
                 admission: if admission.is_none() {
                     self.settled_admission_with(self.message_settled.max(amount_msat))
@@ -5477,6 +5483,39 @@ mod admission_tests {
             charge.error(ApiError::PaymentProofUnavailable { admission: Some(upstream), amount_msat: 0, reason: "session".into() })
         else { panic!("a settled send error") };
         assert!(!admission.message_paid);
+    }
+
+    /// Admission settled, the message not paid: no admission-side error may
+    /// come out saying the message was paid.
+    #[test]
+    fn admission_side_errors_never_report_the_message_paid() {
+        let errors = || vec![
+            ApiError::PaymentUnresolved("admission pending".into()),
+            ApiError::NotDispatched("no route".into()),
+            ApiError::NotReady,
+            ApiError::Internal("session did not establish".into()),
+            ApiError::BudgetExceeded(crate::spend_budget::BudgetRefusal::NoGrant),
+            ApiError::PriceCapExceeded("cap".into()),
+            ApiError::Conflict("unknown".into()).with_reason(REASON_PEER_PRICE_UNKNOWN),
+        ];
+        let charges = [
+            FirstContactCharge { reserved_msat: 3000, settled_msat: 3000, message_price: Some(2001), ..Default::default() },
+            FirstContactCharge { prior_settled_msat: 3000, message_price: Some(2001), ..Default::default() },
+            // Still in flight: the unresolved class wins.
+            FirstContactCharge { reserved_msat: 6000, settled_msat: 3000, message_price: Some(2001), ..Default::default() },
+        ];
+        let mut summarized = 0;
+        for charge in &charges {
+            for error in errors() {
+                let shown = format!("{error:?}");
+                if let ApiError::PaymentProofUnavailable { admission: Some(admission), .. } = charge.error(error) {
+                    summarized += 1;
+                    assert!(!admission.message_paid, "{shown}");
+                    assert_eq!(admission.message_due_msat, Some(2001), "{shown}");
+                }
+            }
+        }
+        assert!(summarized >= 4, "settled admissions must yield settled-send summaries, got {summarized}");
     }
 
     #[test]
