@@ -71,3 +71,53 @@ pub enum CalendarAdmission {
     /// withdrew meanwhile is never acknowledged.
     Opaque,
 }
+
+/// One outgoing calendar payment attempt. Envelopes and their original proofs
+/// live in the message store; this binding survives a failed message write.
+#[derive(Debug, Clone)]
+pub struct CalendarDeliveryRecord {
+    pub id: String,
+    pub event_id: String,
+    pub recipient: String,
+    /// `unknown` is persisted BEFORE dispatch and blocks subsequent payments.
+    pub payment: String,
+    /// Wallet payment hash or operation reference, saved before settlement polling.
+    pub payment_hash: Option<String>,
+    pub amount_msat: u64,
+    pub message_id: Option<String>,
+    pub delivered: bool,
+    /// While payment is unknown, the wallet may have been called. Once settled,
+    /// the saved envelope may have been sent without a durable result.
+    pub dispatching: bool,
+    /// Intent creation or most recent envelope dispatch, Unix milliseconds.
+    pub created_at_ms: i64,
+    /// Storage-assigned immutable, strictly increasing insertion order within
+    /// the event. Ignored on writes.
+    pub attempt_order: i64,
+}
+
+macro_rules! calendar_delivery_from_row {
+    ($row:ty) => {
+        impl sqlx::FromRow<'_, $row> for CalendarDeliveryRecord {
+            fn from_row(row: &$row) -> Result<Self, sqlx::Error> {
+                use sqlx::Row;
+                let amount: i64 = row.try_get("amount_msat")?;
+                Ok(Self {
+                    id: row.try_get("id")?,
+                    event_id: row.try_get("event_id")?,
+                    recipient: row.try_get("recipient")?,
+                    payment: row.try_get("payment")?,
+                    payment_hash: row.try_get("payment_hash")?,
+                    amount_msat: u64::try_from(amount).map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
+                    message_id: row.try_get("message_id")?,
+                    delivered: row.try_get("delivered")?,
+                    dispatching: row.try_get("dispatching")?,
+                    created_at_ms: row.try_get("created_at_ms")?,
+                    attempt_order: row.try_get("attempt_order")?,
+                })
+            }
+        }
+    };
+}
+calendar_delivery_from_row!(sqlx::sqlite::SqliteRow);
+calendar_delivery_from_row!(sqlx::postgres::PgRow);

@@ -14,6 +14,7 @@
 //! metered; the #80 caps still bound what it asked for.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::Poll;
 
@@ -481,6 +482,7 @@ impl ComposeSpend {
 /// mid-payment. Resolve explicitly to release or settle.
 #[must_use = "resolve each charge once its outcome is known; dropping keeps it reserved"]
 pub struct Debit {
+    calendar_delivery: Option<tokio::sync::Mutex<konsensus_storage::CalendarDeliveryRecord>>,
     operation: Option<crate::handlers::messages::operations::Operation>,
     held: Option<(Arc<PairingService>, Reservation)>,
     max_routing_fee_msat: Option<u64>,
@@ -502,7 +504,61 @@ pub struct Debit {
     call_reserved_msat: std::sync::Mutex<u64>,
 }
 
+/// A live cancellation can prove non-dispatch; a crash or a lost wallet reply
+/// cannot. Keep the durable fence unless the wallet future was never polled.
+struct CalendarDispatchRollback {
+    storage: Arc<dyn konsensus_storage::Storage>,
+    event_id: String,
+    delivery_id: String,
+    polled: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for CalendarDispatchRollback {
+    fn drop(&mut self) {
+        if !self.armed || self.polled.load(Ordering::Acquire) {
+            return;
+        }
+        let storage = self.storage.clone();
+        let event_id = self.event_id.clone();
+        let delivery_id = self.delivery_id.clone();
+        tokio::spawn(async move {
+            let result: Result<(), ApiError> = async {
+                let lock = crate::handlers::calendar::calendar_write_lock(&event_id);
+                let _guard = lock.lock().await;
+                let rows = storage.list_calendar_deliveries(&event_id).await
+                    .map_err(|e| ApiError::Storage(e.to_string()))?;
+                let Some(mut delivery) = rows.into_iter().find(|row| row.id == delivery_id) else {
+                    return Ok(());
+                };
+                if delivery.payment != "unknown" { return Ok(()); }
+                delivery.payment = "refused".into();
+                delivery.payment_hash = None;
+                delivery.dispatching = false;
+                delivery.amount_msat = 0;
+                storage.store_calendar_delivery(&delivery).await
+                    .map_err(|e| ApiError::Storage(e.to_string()))
+            }.await;
+            if let Err(error) = result {
+                tracing::warn!(%error, "unsubmitted calendar payment rollback failed");
+            }
+        });
+    }
+}
+
 impl Debit {
+    pub(crate) fn with_calendar_delivery(mut self, delivery: konsensus_storage::CalendarDeliveryRecord) -> Self {
+        self.calendar_delivery = Some(tokio::sync::Mutex::new(delivery));
+        self
+    }
+
+    pub(crate) async fn calendar_delivery(&self) -> Option<konsensus_storage::CalendarDeliveryRecord> {
+        match &self.calendar_delivery {
+            Some(delivery) => Some(delivery.lock().await.clone()),
+            None => None,
+        }
+    }
+
     pub(crate) fn with_operation(mut self, operation: crate::handlers::messages::operations::Operation) -> Self {
         self.operation = Some(operation); self
     }
@@ -554,10 +610,53 @@ impl Debit {
 
     pub(crate) async fn dispatch_message<F>(&self, state: &AppState, hash: Option<String>, amount: u64, tip: &crate::error::ObservedTip, future: F) -> Result<F::Output, ApiError>
     where F: Future<Output=Result<konsensus_core::traits::lightning::PaymentDetails, konsensus_core::traits::lightning::LightningError>> {
-        match &self.operation {
-            Some(op) => op.dispatch(self, hash, amount, tip, future).await,
-            None => self.dispatch_message_payment(state, tip, future).await,
+        let mut calendar = match &self.calendar_delivery {
+            Some(delivery) => Some(delivery.lock().await),
+            None => None,
+        };
+        let mut rollback = calendar.as_ref().map(|delivery| CalendarDispatchRollback {
+            storage: state.storage.clone(),
+            event_id: delivery.event_id.clone(),
+            delivery_id: delivery.id.clone(),
+            polled: Arc::new(AtomicBool::new(false)),
+            armed: true,
+        });
+        if let Some(delivery) = calendar.as_mut() {
+            // The invoice hash is known before dispatch; keysend returns its
+            // reference afterwards. Cancellation in between must stay fenced.
+            delivery.payment_hash = hash.clone();
+            delivery.amount_msat = amount;
+            delivery.dispatching = true;
+            state.storage.store_calendar_delivery(delivery).await
+                .map_err(|e| ApiError::Storage(e.to_string()))?;
         }
+        let polled = rollback.as_ref().map(|guard| guard.polled.clone());
+        let wallet = async move {
+            if let Some(polled) = polled { polled.store(true, Ordering::Release); }
+            future.await
+        };
+        let result = match &self.operation {
+            Some(op) => op.dispatch(self, hash, amount, tip, wallet).await,
+            None => self.dispatch_message_payment(state, tip, wallet).await,
+        };
+        if let Some(delivery) = calendar.as_mut() {
+            match &result {
+                Ok(Ok(details)) if !details.payment_hash.is_empty() => {
+                    delivery.payment_hash = Some(details.payment_hash.clone());
+                }
+                Ok(Err(konsensus_core::traits::lightning::LightningError::NotReady
+                    | konsensus_core::traits::lightning::LightningError::PaymentNotDispatched(_)))
+                | Err(ApiError::BudgetExceeded(_) | ApiError::ChainNotReady) => {
+                    delivery.dispatching = false;
+                    delivery.payment_hash = None;
+                }
+                _ => {} // A lost response provides no evidence of non-dispatch.
+            }
+            state.storage.store_calendar_delivery(delivery).await.map_err(|e|
+                ApiError::PaymentUnresolved(format!("calendar payment dispatched but journal failed: {e}")))?;
+        }
+        if let Some(rollback) = rollback.as_mut() { rollback.armed = false; }
+        result
     }
 
     /// Called after dispatch intent is durable. Fresh call validation and spend
@@ -626,12 +725,12 @@ impl Debit {
 
     /// Owner-only paths have no grant to revalidate.
     pub(crate) fn unmetered() -> Self {
-        Self { operation: None, max_routing_fee_msat: None, direct: false, call_block: None, call_offer: None, call_hangup: None, call_spend: None, call_payment: None, fees: Default::default(), held: None, call_reserved_msat: std::sync::Mutex::new(0) }
+        Self { calendar_delivery: None, operation: None, max_routing_fee_msat: None, direct: false, call_block: None, call_offer: None, call_hangup: None, call_spend: None, call_payment: None, fees: Default::default(), held: None, call_reserved_msat: std::sync::Mutex::new(0) }
     }
 
     fn reserved(service: Arc<PairingService>, reservation: Reservation) -> Self {
         let total = reservation.charges.iter().map(|c| c.amount_msat).sum();
-        Self { operation: None, max_routing_fee_msat: None, direct: false, call_block: None, call_offer: None, call_hangup: None, call_spend: None, call_payment: None, fees: Default::default(), held: Some((service, reservation)), call_reserved_msat: std::sync::Mutex::new(total) }
+        Self { calendar_delivery: None, operation: None, max_routing_fee_msat: None, direct: false, call_block: None, call_offer: None, call_hangup: None, call_spend: None, call_payment: None, fees: Default::default(), held: Some((service, reservation)), call_reserved_msat: std::sync::Mutex::new(total) }
     }
 
     /// Whether this debit is held against a budget grant.

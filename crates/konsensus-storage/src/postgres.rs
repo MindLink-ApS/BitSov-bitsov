@@ -180,6 +180,8 @@ impl PostgresStorage {
     /// A version recorded by a newer binary is refused before any statement
     /// runs. SQLite already fails that case with `VersionMissing`.
     async fn apply_pending_migrations(&self, applied: &[i32]) -> Result<(), StorageError> {
+        // Gaps such as 043 -> 045 are allowed: only recorded unknown versions
+        // are refused, then each unapplied entry in the migration list runs.
         Self::refuse_future_schema(applied)?;
         for (version, name, sql) in Self::pg_migrations() {
             if applied.contains(&version) {
@@ -536,6 +538,7 @@ impl PostgresStorage {
     (41, "call offer binding", include_str!("../migrations/041_call_offer_binding.sql")),
     (42, "call free reply receipts", include_str!("../migrations/042_call_free_reply_receipts.sql")),
     (43, "outbox held", include_str!("../migrations/postgres/043_outbox_held.sql")),
+    (45, "calendar deliveries", include_str!("../migrations/postgres/045_calendar_deliveries.sql")),
         ]
     }
 
@@ -1590,6 +1593,7 @@ impl Storage for PostgresStorage {
         let changed = sqlx::query("DELETE FROM pending_deliveries WHERE message_id = $1 AND recipient_id = $2 AND dispatched = 1 AND state != 'failed_paid' AND EXISTS (SELECT 1 FROM messages WHERE id = pending_deliveries.message_id AND sender = $3)").bind(id.to_hex()).bind(peer.to_hex()).bind(sender.to_hex())
             .execute(&mut *tx).await?.rows_affected() == 1;
             if changed {
+            sqlx::query("UPDATE calendar_deliveries SET delivered = TRUE, dispatching = FALSE WHERE message_id = $1 AND recipient = $2").bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?;
             sqlx::query("UPDATE outbox_operations SET state = 'acked', version = version + 1, updated_at = CAST(EXTRACT(EPOCH FROM NOW()) * 1000 AS BIGINT) WHERE message_id = $1 AND recipient = $2 AND state IN ('paid', 'sent', 'rejected_retryable')").bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?;
         }
         tx.commit().await?;
@@ -1601,6 +1605,7 @@ impl Storage for PostgresStorage {
         let changed = sqlx::query("DELETE FROM pending_deliveries WHERE message_id = $1 AND recipient_id = $2 AND dispatched = 1 AND state != 'failed_paid' AND EXISTS (SELECT 1 FROM messages WHERE id = pending_deliveries.message_id AND sender = $3 AND payment_hash = $4)").bind(id.to_hex()).bind(peer.to_hex()).bind(sender.to_hex()).bind(hex::encode(hash))
             .execute(&mut *tx).await?.rows_affected() == 1;
             if changed {
+            sqlx::query("UPDATE calendar_deliveries SET delivered = TRUE, dispatching = FALSE WHERE message_id = $1 AND recipient = $2").bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?;
             sqlx::query("UPDATE outbox_operations SET state = 'acked', version = version + 1, updated_at = CAST(EXTRACT(EPOCH FROM NOW()) * 1000 AS BIGINT) WHERE message_id = $1 AND recipient = $2 AND state IN ('paid', 'sent', 'rejected_retryable')").bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?;
         }
         tx.commit().await?;
@@ -3583,6 +3588,27 @@ impl Storage for PostgresStorage {
         .transpose()
     }
 
+    async fn store_calendar_delivery(&self, record: &crate::CalendarDeliveryRecord) -> Result<(), StorageError> {
+        let amount = i64::try_from(record.amount_msat)
+            .map_err(|_| StorageError::Conversion("calendar payment amount overflows i64".into()))?;
+        sqlx::query("INSERT INTO calendar_deliveries (id, event_id, recipient, payment, payment_hash, amount_msat, message_id, delivered, dispatching, created_at_ms, attempt_order)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, (SELECT COALESCE(MAX(attempt_order), 0) + 1 FROM calendar_deliveries WHERE event_id = $2)) ON CONFLICT(id) DO UPDATE SET
+            payment = excluded.payment, payment_hash = excluded.payment_hash, amount_msat = excluded.amount_msat, message_id = excluded.message_id,
+            created_at_ms = excluded.created_at_ms,
+            delivered = (calendar_deliveries.delivered OR excluded.delivered),
+            dispatching = (excluded.dispatching AND NOT calendar_deliveries.delivered)")
+            .bind(&record.id).bind(&record.event_id).bind(&record.recipient).bind(&record.payment)
+            .bind(&record.payment_hash).bind(amount).bind(&record.message_id).bind(record.delivered).bind(record.dispatching).bind(record.created_at_ms)
+            .execute(&self.pool).await?;
+        Ok(())
+    }
+
+    async fn list_calendar_deliveries(&self, event_id: &str) -> Result<Vec<crate::CalendarDeliveryRecord>, StorageError> {
+        Ok(sqlx::query_as("SELECT id, event_id, recipient, payment, payment_hash, amount_msat, message_id, delivered, dispatching, created_at_ms, attempt_order
+            FROM calendar_deliveries WHERE event_id = $1 ORDER BY attempt_order")
+            .bind(event_id).fetch_all(&self.pool).await?)
+    }
+
     async fn store_calendar_event(&self, record: &CalendarEventRecord) -> Result<(), StorageError> {
         sqlx::query(
             "INSERT INTO calendar_events
@@ -4326,6 +4352,13 @@ mod migration_recovery_tests {
     use super::*;
 
     #[test]
+    fn postgres_accepts_the_043_to_045_gap() {
+        for applied in [vec![], vec![43], vec![43, 45]] {
+            assert!(PostgresStorage::refuse_future_schema(&applied).is_ok());
+        }
+    }
+
+    #[test]
     fn postgres_refuses_a_schema_newer_than_this_binary() {
         let known: Vec<i32> = PostgresStorage::pg_migrations()
             .iter()
@@ -4382,6 +4415,136 @@ mod migration_recovery_tests {
             }
             other => panic!("expected FutureSchema, got {other}"),
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires BITSOV_TEST_POSTGRES_URL pointing to a disposable PostgreSQL server"]
+    async fn upgrade_from_043_preserves_calendar_events_without_backfilling_deliveries() {
+        let url = std::env::var("BITSOV_TEST_POSTGRES_URL").unwrap();
+        let admin = PgPool::connect(&url).await.unwrap();
+        let name = format!("calendar_upgrade_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let db_url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
+        let pool = PgPool::connect(&db_url).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE _konsensus_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (version, description, sql) in PostgresStorage::pg_migrations()
+            .into_iter()
+            .filter(|(v, _, _)| *v <= 43)
+        {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO _konsensus_migrations VALUES ($1, $2)")
+                .bind(version)
+                .bind(description)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let before_ledger: Vec<(i32, String)> =
+            sqlx::query_as("SELECT version, name FROM _konsensus_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(before_ledger.last().map(|row| row.0), Some(43));
+        sqlx::raw_sql(
+            "INSERT INTO calendar_events
+             (id, message_id, organizer, title, description, start_ms, end_ms, tz, location,
+              attendees_json, recurrence_json, color, created_at, parent_id) VALUES
+             ('event-a', 'message-a', 'organizer-a', 'Planning', 'Agenda', 1000, 2000,
+              'Europe/Copenhagen', 'Room A', '[\"peer-a\"]', '{\"freq\":\"daily\"}', '#123456',
+              '2026-12-01T10:00:00Z', NULL),
+             ('event-b', NULL, 'organizer-b', 'Follow-up', NULL, 3000, 4000, 'UTC', NULL,
+              '[]', NULL, NULL, '2026-12-02T10:00:00Z', 'event-a')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let old = PostgresStorage { pool };
+        let mut before_events = Vec::new();
+        for id in ["event-a", "event-b"] {
+            before_events.push(
+                serde_json::to_value(old.get_calendar_event(id).await.unwrap().unwrap()).unwrap(),
+            );
+        }
+        old.pool.close().await;
+
+        let db = PostgresStorage::connect(&db_url)
+            .await
+            .expect("upgrade from 043 across the unused 044 slot");
+        let after_ledger: Vec<(i32, String)> =
+            sqlx::query_as("SELECT version, name FROM _konsensus_migrations ORDER BY version")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(&after_ledger[..before_ledger.len()], &before_ledger);
+        assert_eq!(
+            after_ledger[before_ledger.len()..]
+                .iter()
+                .map(|row| row.0)
+                .collect::<Vec<_>>(),
+            vec![45]
+        );
+        for (id, expected) in ["event-a", "event-b"].into_iter().zip(before_events) {
+            assert_eq!(
+                serde_json::to_value(db.get_calendar_event(id).await.unwrap().unwrap()).unwrap(),
+                expected
+            );
+        }
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM calendar_events")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(events, 2);
+        let deliveries: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM calendar_deliveries")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            deliveries, 0,
+            "old events must not manufacture delivery attempts"
+        );
+        sqlx::query("INSERT INTO calendar_deliveries (id, event_id, recipient, payment, amount_msat) VALUES ('delivery-a', 'event-a', 'peer-a', 'unknown', 123)")
+            .execute(&db.pool).await.unwrap();
+        let deliveries = db.list_calendar_deliveries("event-a").await.unwrap();
+        assert_eq!(deliveries.len(), 1);
+        let delivery = &deliveries[0];
+        assert_eq!(
+            (
+                delivery.id.as_str(),
+                delivery.event_id.as_str(),
+                delivery.recipient.as_str(),
+                delivery.payment.as_str(),
+                delivery.amount_msat
+            ),
+            ("delivery-a", "event-a", "peer-a", "unknown", 123)
+        );
+        assert!(delivery.payment_hash.is_none());
+        assert!(delivery.message_id.is_none());
+        assert!(!delivery.delivered);
+        assert!(!delivery.dispatching);
+        assert_eq!(delivery.created_at_ms, 0);
+        let mut checkpoint = delivery.clone();
+        checkpoint.payment_hash = Some("wallet-operation-reference".into());
+        checkpoint.dispatching = true;
+        checkpoint.created_at_ms = 1234;
+        db.store_calendar_delivery(&checkpoint).await.unwrap();
+        let rows = db.list_calendar_deliveries("event-a").await.unwrap();
+        assert_eq!(rows[0].payment_hash.as_deref(), Some("wallet-operation-reference"));
+        assert!(rows[0].dispatching);
+        assert_eq!(rows[0].created_at_ms, 1234);
+        db.pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
     }
 
     #[tokio::test]
@@ -4924,7 +5087,7 @@ mod schema_parity_tests {
             .collect();
         assert_eq!(
             versions,
-            (1..=43).filter(|v| !matches!(v, 7..=9 | 34)).collect::<Vec<_>>()
+            (1..=45).filter(|v| !matches!(v, 7..=9 | 34 | 44)).collect::<Vec<_>>()
         );
         let sql = include_str!("../migrations/postgres/033_calendar_and_schema_parity.sql");
         assert!(

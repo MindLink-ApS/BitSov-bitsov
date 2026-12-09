@@ -160,11 +160,11 @@ async fn upgrade_from_042_keeps_every_outbox_row_and_checksum() {
     assert_eq!(heads.len(), states.len());
     pool.close().await;
 
-    let db = SqliteStorage::open(db_path.to_str().unwrap()).await.expect("upgrade to 043");
+    let db = SqliteStorage::open(db_path.to_str().unwrap()).await.expect("upgrade to latest schema");
     let after: Vec<(i64, Vec<u8>)> = sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
         .fetch_all(db.pool()).await.unwrap();
     assert_eq!(&after[..before.len()], &before[..], "applied checksums are unchanged");
-    assert_eq!(after.last().map(|(v, _)| *v), Some(43));
+    assert_eq!(after[before.len()..].iter().map(|(v, _)| *v).collect::<Vec<_>>(), vec![43, 45]);
     let upgraded_heads: Vec<Head> = sqlx::query_as(HEAD).fetch_all(db.pool()).await.unwrap();
     let upgraded_tails: Vec<Tail> = sqlx::query_as(TAIL).fetch_all(db.pool()).await.unwrap();
     assert_eq!(upgraded_heads, heads, "every outbox row survives byte for byte");

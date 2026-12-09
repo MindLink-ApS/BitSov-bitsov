@@ -1312,6 +1312,14 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
 
     // ── Calendar and fiat (pass-through — queried in SQL, stored plaintext) ─
 
+    async fn store_calendar_delivery(&self, record: &crate::CalendarDeliveryRecord) -> Result<(), StorageError> {
+        self.inner.store_calendar_delivery(record).await
+    }
+
+    async fn list_calendar_deliveries(&self, event_id: &str) -> Result<Vec<crate::CalendarDeliveryRecord>, StorageError> {
+        self.inner.list_calendar_deliveries(event_id).await
+    }
+
     async fn store_calendar_event(&self, record: &CalendarEventRecord) -> Result<(), StorageError> {
         self.inner.store_calendar_event(record).await
     }

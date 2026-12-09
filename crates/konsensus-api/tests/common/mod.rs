@@ -87,6 +87,7 @@ pub struct MemStorage {
     /// The channel-open / send-onchain / direct-payment operation ledger.
     operations: Mutex<HashMap<String, konsensus_storage::ChannelOpenOperation>>,
     calendar: Mutex<HashMap<String, konsensus_storage::calendar::CalendarEventRecord>>,
+    calendar_deliveries: Mutex<HashMap<String, konsensus_storage::CalendarDeliveryRecord>>,
     messages: Mutex<HashMap<String, UkmEnvelope>>,
     /// AES-GCM-encrypted plaintext blobs keyed by message id hex (mirrors prod).
     message_plaintext: Mutex<HashMap<String, Vec<u8>>>,
@@ -144,6 +145,7 @@ impl MemStorage {
             outbox: Mutex::new(HashMap::new()),
             operations: Mutex::new(HashMap::new()),
             calendar: Mutex::new(HashMap::new()),
+            calendar_deliveries: Mutex::new(HashMap::new()),
             messages: Mutex::new(HashMap::new()),
             message_plaintext: Mutex::new(HashMap::new()),
             rooms: Mutex::new(HashMap::new()),
@@ -499,6 +501,44 @@ impl Storage for MemStorage {
         }
         self.store_message(env).await?;
         Ok(true)
+    }
+
+    async fn store_calendar_delivery(
+        &self,
+        record: &konsensus_storage::CalendarDeliveryRecord,
+    ) -> Result<(), StorageError> {
+        let mut rows = self.calendar_deliveries.lock().unwrap();
+        if record.payment == "unknown"
+            && rows.values().any(|r| {
+                r.id != record.id
+                    && r.event_id == record.event_id
+                    && r.recipient == record.recipient
+                    && r.payment == "unknown"
+            })
+        {
+            return Err(StorageError::Duplicate("unknown calendar payment".into()));
+        }
+        let mut record = record.clone();
+        record.delivered |= rows.get(&record.id).is_some_and(|r| r.delivered);
+        record.dispatching &= !record.delivered;
+        rows.insert(record.id.clone(), record);
+        Ok(())
+    }
+
+    async fn list_calendar_deliveries(
+        &self,
+        event_id: &str,
+    ) -> Result<Vec<konsensus_storage::CalendarDeliveryRecord>, StorageError> {
+        let mut rows: Vec<_> = self
+            .calendar_deliveries
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| r.event_id == event_id)
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| (&a.created_at_ms, &a.id).cmp(&(&b.created_at_ms, &b.id)));
+        Ok(rows)
     }
 
     async fn store_calendar_event(
@@ -1896,6 +1936,10 @@ type InvoiceResponder =
     dyn Fn(String, u64) -> Option<konsensus_api::state::InvoiceResponseData> + Send + Sync;
 
 pub struct ConnectedStubTransport {
+    /// Fail envelope dispatch after pricing/payment succeeded.
+    pub fail_envelope_for: std::sync::Mutex<Vec<NodeId>>,
+    /// Park after the next envelope was handed to the peer.
+    pub envelope_sent_gate: std::sync::Mutex<Option<Arc<PeerWriteGate>>>,
     pub connected: std::sync::Mutex<std::collections::HashSet<NodeId>>,
     pub sent_envelopes: std::sync::Mutex<Vec<(NodeId, UkmEnvelope)>>,
     /// Invoice request fulfiller: when send_raw_frame receives a
@@ -1959,6 +2003,8 @@ impl ConnectedStubTransport {
     ) -> Self {
         Self {
             connected: std::sync::Mutex::new(connected_peers.into_iter().collect()),
+            fail_envelope_for: std::sync::Mutex::new(Vec::new()),
+            envelope_sent_gate: std::sync::Mutex::new(None),
             sent_envelopes: std::sync::Mutex::new(Vec::new()),
             invoice_responder: None,
             invoice_requests,
@@ -2035,6 +2081,9 @@ impl ConnectedStubTransport {
 #[async_trait]
 impl MessageTransport for ConnectedStubTransport {
     async fn send(&self, peer: &NodeId, envelope: &UkmEnvelope) -> Result<(), TransportError> {
+        if self.fail_envelope_for.lock().unwrap().contains(peer) {
+            return Err(TransportError::NotConnected(peer.to_hex()));
+        }
         if !self.connected.lock().unwrap().contains(peer) {
             return Err(TransportError::NotConnected(peer.to_hex()));
         }
@@ -2042,6 +2091,10 @@ impl MessageTransport for ConnectedStubTransport {
             .lock()
             .unwrap()
             .push((*peer, envelope.clone()));
+        let gate = self.envelope_sent_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.run().await.map_err(|e| TransportError::NotConnected(e.to_string()))?;
+        }
         Ok(())
     }
 
