@@ -31,6 +31,10 @@ use tracing::{debug, warn};
 /// This incentivizes reliable behavior: successful deliveries increase weight, earning discounts.
 pub const MAX_TRUST_DISCOUNT: f64 = 0.5;
 
+/// How long a peer's full price table holds by wall clock (its blocks may end
+/// it sooner). Its admission floor holds as long.
+pub const MAX_TABLE_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
 /// Non-discountable recipient gate metadata carried alongside category prices.
 pub const ADMISSION_FLOOR_KEY: &str = "min_admission_cost_msat";
 
@@ -162,9 +166,13 @@ impl PeerPriceEntry {
     /// and holds only while the table does. A kind answered on its own is
     /// therefore also stale when the table that gave a floor has expired: the
     /// floor is not known any more, and reading it as 0 could underpay.
+    /// "Expired" is the table's own expiry (its blocks, or
+    /// [`MAX_TABLE_AGE`]), never `max_age`: a caller that wants a recent
+    /// answer (a call quote asks for one under a minute old) still gets it
+    /// while the table that gave the floor is valid.
     pub fn is_stale_for_kind(&self, kind: u16, current_block_height: u64, max_age: std::time::Duration) -> bool {
         self.validity_for_kind(kind).is_stale(current_block_height, max_age)
-            || (self.prices.contains_key(ADMISSION_FLOOR_KEY) && self.is_stale(current_block_height, max_age))
+            || (self.prices.contains_key(ADMISSION_FLOOR_KEY) && self.is_stale(current_block_height, MAX_TABLE_AGE))
     }
 }
 
@@ -214,7 +222,7 @@ impl PeerPriceCache {
         };
         valid_blocks > 0
             && height.saturating_add(valid_blocks as u64) < tip
-            && !old.is_stale(tip, std::time::Duration::from_secs(3600))
+            && !old.is_stale(tip, MAX_TABLE_AGE)
     }
 
     /// Store or update a peer's price table.

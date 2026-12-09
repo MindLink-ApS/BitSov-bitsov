@@ -254,7 +254,7 @@ async fn list_peer_pricing(
     // Without a tip, no table's block validity can be checked: list them all
     // as stale rather than compare against height 0.
     let block_height = state.chain.get_block_height().await.ok().filter(|h| *h > 0);
-    let max_age = std::time::Duration::from_secs(3600);
+    let max_age = konsensus_pricing::peer_prices::MAX_TABLE_AGE;
     let entries = state.peer_prices.all_entries().await;
 
     let mut responses: Vec<PeerPriceResponse> = entries
@@ -285,7 +285,7 @@ async fn get_peer_pricing(
         .map_err(|e| ApiError::BadRequest(format!("invalid peer ID: {e}")))?;
 
     let block_height = state.chain.get_block_height().await.ok().filter(|h| *h > 0);
-    let max_age = std::time::Duration::from_secs(3600);
+    let max_age = konsensus_pricing::peer_prices::MAX_TABLE_AGE;
 
     let entry = state
         .peer_prices
