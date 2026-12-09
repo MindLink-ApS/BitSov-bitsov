@@ -388,6 +388,7 @@ async fn peer_price_entry_get_price_all_categories() {
 
     let entry = PeerPriceEntry {
         prices,
+        kind_validity: Default::default(),
         block_height: 886_000,
         valid_blocks: 144,
         received_at: std::time::Instant::now(),
@@ -411,6 +412,7 @@ async fn peer_price_entry_missing_category_returns_none() {
 
     let entry = PeerPriceEntry {
         prices,
+        kind_validity: Default::default(),
         block_height: 886_000,
         valid_blocks: 144,
         received_at: std::time::Instant::now(),
@@ -425,6 +427,7 @@ async fn peer_price_entry_missing_category_returns_none() {
 fn peer_price_entry_staleness_block_height_boundary() {
     let entry = PeerPriceEntry {
         prices: HashMap::new(),
+        kind_validity: Default::default(),
         block_height: 1000,
         valid_blocks: 100,
         received_at: std::time::Instant::now(),
@@ -444,6 +447,7 @@ fn peer_price_entry_staleness_block_height_boundary() {
 fn peer_price_entry_staleness_overflow_protection() {
     let entry = PeerPriceEntry {
         prices: HashMap::new(),
+        kind_validity: Default::default(),
         block_height: u64::MAX - 10,
         valid_blocks: 100,
         received_at: std::time::Instant::now(),

@@ -5,6 +5,15 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- A contact's price for one kind is paid only while that price itself is
+  fresh. Before, a price answer for one kind reset the age of the contact's
+  whole cached table, so an expired answer for another kind (or an expired
+  table) looked fresh again and could be paid below the contact's current
+  price. Each kind answered on its own now keeps its own height and age; an
+  expired one is asked again, never priced at its category. A kind answered
+  on its own is not priced while the table that gave the contact's admission
+  floor has expired. `/api/v1/pricing/peers` reports the full table's height
+  and age, as before.
 - A node now answers a `PriceQuery`, and accepts the price answer, from a
   peer it already holds an E2EE session with, even on a fresh unpaid
   connection. After a reconnect, paid chat to such a contact is priced again

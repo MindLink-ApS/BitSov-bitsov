@@ -179,6 +179,7 @@ mod tests {
                     prices.insert(ADMISSION_FLOOR_KEY.into(), admission);
                     let entry = PeerPriceEntry {
                         prices,
+                        kind_validity: Default::default(),
                         block_height: 1,
                         valid_blocks: 144,
                         received_at: Instant::now(),

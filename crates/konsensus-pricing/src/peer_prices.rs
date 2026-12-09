@@ -34,17 +34,57 @@ pub const MAX_TRUST_DISCOUNT: f64 = 0.5;
 /// Non-discountable recipient gate metadata carried alongside category prices.
 pub const ADMISSION_FLOOR_KEY: &str = "min_admission_cost_msat";
 
+/// When a price was set and for how long it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PriceValidity {
+    /// Block height at which the price was computed.
+    pub block_height: u64,
+    /// How many blocks the price is valid for (0 = until replaced).
+    pub valid_blocks: u32,
+    /// When we received it (for local staleness checks).
+    pub received_at: Instant,
+}
+
+impl PriceValidity {
+    /// Whether a price with this validity is stale at `current_block_height`:
+    /// set at no known height, received more than `max_age` ago, or past
+    /// `block_height + valid_blocks` (a `valid_blocks` of 0 never expires by
+    /// height).
+    pub fn is_stale(&self, current_block_height: u64, max_age: std::time::Duration) -> bool {
+        if self.block_height == 0 {
+            return true;
+        }
+        // Wall-clock staleness: guard against chain provider being down
+        if self.received_at.elapsed() > max_age {
+            return true;
+        }
+        // Block-height staleness: 0 means "valid until replaced"
+        if self.valid_blocks > 0 {
+            let expiry_height = self.block_height.saturating_add(self.valid_blocks as u64);
+            if current_block_height > expiry_height {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// A cached price table from a peer.
 #[derive(Debug, Clone)]
 pub struct PeerPriceEntry {
     /// Prices per kind category name → millisatoshis.
     pub prices: HashMap<String, u64>,
-    /// Block height at which these prices were computed.
+    /// Block height at which the table was computed. A key answered on its
+    /// own (`kind:<n>` from a PriceResponse) has its own, in `kind_validity`.
     pub block_height: u64,
-    /// How many blocks this table is valid for (0 = until replaced).
+    /// How many blocks the table is valid for (0 = until replaced).
     pub valid_blocks: u32,
-    /// When we received this table (for local staleness checks).
+    /// When we received the table (for local staleness checks).
     pub received_at: Instant,
+    /// The validity of each `kind:<n>` key set by a PriceResponse rather than
+    /// by the table. An answer for one kind says nothing about the freshness
+    /// of any other key, so it never moves the table's validity.
+    pub kind_validity: HashMap<String, PriceValidity>,
     /// Plasticity trust discount offered by this peer (0.0 to MAX_TRUST_DISCOUNT).
     ///
     /// Set by the peer based on our synaptic weight in their routing table.
@@ -86,6 +126,18 @@ impl PeerPriceEntry {
         })
     }
 
+    /// The table's validity (not that of keys answered on their own).
+    pub fn validity(&self) -> PriceValidity {
+        PriceValidity { block_height: self.block_height, valid_blocks: self.valid_blocks, received_at: self.received_at }
+    }
+
+    /// The validity of the key that prices `kind` (see
+    /// [`Self::get_price_for_kind`]): a `kind:<n>` answered on its own has its
+    /// own; a key from the table has the table's.
+    pub fn validity_for_kind(&self, kind: u16) -> PriceValidity {
+        self.kind_validity.get(&kind_key(kind)).copied().unwrap_or_else(|| self.validity())
+    }
+
     /// Check whether this price table is stale relative to a given block height.
     ///
     /// A table is stale if `valid_blocks > 0` and the current block height
@@ -94,22 +146,25 @@ impl PeerPriceEntry {
     ///
     /// Also considers wall-clock time: tables older than `max_age` are stale
     /// regardless of block height (guards against chain provider outages).
+    ///
+    /// This is the table's age. A price for one kind is checked with
+    /// [`Self::is_stale_for_kind`].
     pub fn is_stale(&self, current_block_height: u64, max_age: std::time::Duration) -> bool {
-        if self.block_height == 0 {
-            return true;
-        }
-        // Wall-clock staleness: guard against chain provider being down
-        if self.received_at.elapsed() > max_age {
-            return true;
-        }
-        // Block-height staleness: 0 means "valid until replaced"
-        if self.valid_blocks > 0 {
-            let expiry_height = self.block_height.saturating_add(self.valid_blocks as u64);
-            if current_block_height > expiry_height {
-                return true;
-            }
-        }
-        false
+        self.validity().is_stale(current_block_height, max_age)
+    }
+
+    /// Whether the price for `kind` is stale: checked against the validity of
+    /// the key that prices it, never another key's. An expired `kind:<n>`
+    /// answer is stale even when the table still prices its category: the
+    /// kind is asked again, never priced at the category.
+    ///
+    /// The admission floor (`ADMISSION_FLOOR_KEY`) comes only with the table
+    /// and holds only while the table does. A kind answered on its own is
+    /// therefore also stale when the table that gave a floor has expired: the
+    /// floor is not known any more, and reading it as 0 could underpay.
+    pub fn is_stale_for_kind(&self, kind: u16, current_block_height: u64, max_age: std::time::Duration) -> bool {
+        self.validity_for_kind(kind).is_stale(current_block_height, max_age)
+            || (self.prices.contains_key(ADMISSION_FLOOR_KEY) && self.is_stale(current_block_height, max_age))
     }
 }
 
@@ -122,8 +177,8 @@ pub struct PeerPriceCache {
     /// Latest local tip supplied by a freshness reader, never a peer's claim.
     current_height: AtomicU64,
     /// When each peer last answered a `PriceQuery` for each kind. The entry's
-    /// own `received_at` moves with any table or kind update, so it cannot
-    /// tell whether *this* kind was answered.
+    /// own `received_at` is the table's, so it cannot tell whether *this* kind
+    /// was answered.
     kind_answers: RwLock<HashMap<(NodeId, u16), Instant>>,
     /// Unique per cache for the life of the process (see [`Self::id`]).
     id: u64,
@@ -149,7 +204,7 @@ impl PeerPriceCache {
         self.id
     }
 
-    fn keep_cached_price(&self, old: &PeerPriceEntry, height: u64, valid_blocks: u32) -> bool {
+    fn keep_cached_price(&self, old: &PriceValidity, height: u64, valid_blocks: u32) -> bool {
         // An expired entry cannot pin a peer after a tip correction/reorg.
         // Before the first local read, the previous table's tip is the best
         // available comparison point. Neither path extends its receipt time.
@@ -174,7 +229,7 @@ impl PeerPriceCache {
         let mut entries = self.entries.write().await;
         // Never replace a usable table with an unknown/expired tip, or
         // refresh its wall-clock validity merely because a peer is retrying.
-        if block_height == 0 || entries.get(&peer_id).is_some_and(|old| self.keep_cached_price(old, block_height, valid_blocks)) {
+        if block_height == 0 || entries.get(&peer_id).is_some_and(|old| self.keep_cached_price(&old.validity(), block_height, valid_blocks)) {
             return;
         }
         // Clamp trust_discount to valid range [0.0, MAX_TRUST_DISCOUNT]. A
@@ -190,6 +245,7 @@ impl PeerPriceCache {
             block_height,
             valid_blocks,
             received_at: Instant::now(),
+            kind_validity: HashMap::new(),
             trust_discount: clamped_discount,
         };
         debug!(
@@ -251,13 +307,15 @@ impl PeerPriceCache {
         }
         let entries = self.entries.read().await;
         let entry = entries.get(peer_id)?;
-        if entry.is_stale(current_block_height, max_age) {
+        let validity = entry.validity_for_kind(kind);
+        if entry.is_stale_for_kind(kind, current_block_height, max_age) {
             warn!(
                 peer = %peer_id,
-                table_height = entry.block_height,
+                kind,
+                price_height = validity.block_height,
                 current_height = current_block_height,
-                age_secs = entry.received_at.elapsed().as_secs(),
-                "peer price table is stale, falling back to own pricing"
+                age_secs = validity.received_at.elapsed().as_secs(),
+                "peer price is stale, falling back to own pricing"
             );
             return None;
         }
@@ -286,13 +344,15 @@ impl PeerPriceCache {
         }
         let entries = self.entries.read().await;
         let entry = entries.get(peer_id)?;
-        if entry.is_stale(current_block_height, max_age) {
+        let validity = entry.validity_for_kind(kind);
+        if entry.is_stale_for_kind(kind, current_block_height, max_age) {
             warn!(
                 peer = %peer_id,
-                table_height = entry.block_height,
+                kind,
+                price_height = validity.block_height,
                 current_height = current_block_height,
-                age_secs = entry.received_at.elapsed().as_secs(),
-                "peer price table is stale, falling back to own pricing"
+                age_secs = validity.received_at.elapsed().as_secs(),
+                "peer price is stale, falling back to own pricing"
             );
             return None;
         }
@@ -318,6 +378,9 @@ impl PeerPriceCache {
     /// a cached price table, its category prices are kept. If no table exists
     /// yet, this creates an entry with just this one price. A later full
     /// table replaces the entry, per-kind answers included.
+    ///
+    /// The answer's validity is this key's alone: it never makes the table, or
+    /// an earlier answer for another kind, look fresh.
     pub async fn update_kind_price(
         &self,
         peer_id: NodeId,
@@ -332,7 +395,7 @@ impl PeerPriceCache {
         let known_tip = self.current_height.load(Ordering::Relaxed);
         if block_height == 0
             || block_height.saturating_add(valid_blocks as u64) < known_tip
-            || entries.get(&peer_id).is_some_and(|old| self.keep_cached_price(old, block_height, valid_blocks))
+            || entries.get(&peer_id).is_some_and(|old| self.keep_cached_price(&old.validity_for_kind(kind), block_height, valid_blocks))
         {
             return;
         }
@@ -345,9 +408,13 @@ impl PeerPriceCache {
             {
                 return;
             }
+            // Only this key's validity: the table's, and every other key's,
+            // stay as they were.
             entry.prices.insert(category_name.clone(), price_msat);
-            entry.block_height = block_height;
-            entry.received_at = Instant::now();
+            entry.kind_validity.insert(
+                category_name.clone(),
+                PriceValidity { block_height, valid_blocks, received_at: Instant::now() },
+            );
             debug!(
                 peer = %peer_id,
                 category = %category_name,
@@ -356,15 +423,17 @@ impl PeerPriceCache {
                 "updated per-kind peer price"
             );
         } else {
+            let validity = PriceValidity { block_height, valid_blocks, received_at: Instant::now() };
             let mut prices = HashMap::new();
-            prices.insert(category_name, price_msat);
+            prices.insert(category_name.clone(), price_msat);
             entries.insert(
                 peer_id,
                 PeerPriceEntry {
                     prices,
                     block_height,
                     valid_blocks, // Bound single-kind answers until a full table arrives.
-                    received_at: Instant::now(),
+                    received_at: validity.received_at,
+                    kind_validity: HashMap::from([(category_name, validity)]),
                     trust_discount: 0.0, // Unknown — will be set by next full PriceTable
                 },
             );

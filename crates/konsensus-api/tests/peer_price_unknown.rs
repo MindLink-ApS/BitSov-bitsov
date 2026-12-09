@@ -169,6 +169,26 @@ async fn a_fresh_price_table_is_paid_without_asking() {
     assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), PEER_PRICE_MSAT);
 }
 
+/// An expired answer for one kind stays expired when the recipient answers
+/// for another kind: it is not a price. Compose asks again and, with no
+/// answer, refuses, paying nothing, instead of paying the old answer.
+#[tokio::test]
+async fn an_expired_kind_answer_is_not_made_fresh_by_another_kinds_answer() {
+    let (state, stub, wallet, peer) = contact().await;
+    // Long-form answered long ago (valid until 849,144), below today's price.
+    state.peer_prices.update_kind_price(peer, 1, 1_000, TIP - 1_000).await;
+    // Chat answered now.
+    state.peer_prices.update_kind_price(peer, 0, PEER_PRICE_MSAT, TIP).await;
+    let (status, body) = compose(&state, &peer).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["reason"], "peer_price_unknown", "{body}");
+    assert_eq!(price_queries(&stub), 2, "long-form was asked, then once more");
+    assert_eq!(wallet.inner.money(), 0, "no payment was dispatched");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 0);
+    assert_eq!(wallet.inner.invoices(), 0);
+    assert!(stub.sent_envelopes.lock().unwrap().is_empty(), "nothing was sent");
+}
+
 /// A recipient whose tariff for everything is [`PEER_PRICE_MSAT`].
 struct RecipientTariff;
 
