@@ -333,7 +333,15 @@ impl Devices {
     fn take_ack(&self, id: &MessageId, peer: &NodeId, notices: &mut Vec<(NodeId, Frame)>) {
         if let Some(tracked) = self.invites.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id) {
             if std::mem::take(&mut tracked.ack_pending) {
-                notices.push((*peer, Frame::MessageAck { id: *id, duplicate: false, paid_until_ms: None }));
+                notices.push((
+                    *peer,
+                    Frame::MessageAck {
+                        id: *id,
+                        duplicate: false,
+                        paid_until_ms: None,
+                        relay: None,
+                    },
+                ));
             }
         }
     }
@@ -446,7 +454,7 @@ impl Devices {
                 };
                 let row = store.call_get(&invite.peer, &invite.call_id).await?;
                 if invite.ack_pending {
-                    notices.push((invite.peer, Frame::MessageAck { id, duplicate: false, paid_until_ms: None }));
+                    notices.push((invite.peer, Frame::MessageAck { id, duplicate: false, paid_until_ms: None, relay: None }));
                     if let Some(tracked) = self.invites.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
                         tracked.ack_pending = false;
                     }

@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [features]
 mdns = ["dep:mdns-sd"]
-regtest-e2e = ["dep:corepc-node"]
+regtest-e2e = ["dep:corepc-node", "konsensus-api/test-support"]
 
 [dependencies]
 konsensus-recovery = { path = "../konsensus-recovery" }

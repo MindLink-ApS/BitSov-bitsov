@@ -253,6 +253,7 @@ const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
     (41, "call offer binding", include_str!("../migrations/041_call_offer_binding.sql")),
     (42, "call free reply receipts", include_str!("../migrations/042_call_free_reply_receipts.sql")),
     (43, "outbox held", include_str!("../migrations/043_outbox_held.sql")),
+    (44, "relay client", include_str!("../migrations/044_relay_client.sql")),
 ];
 
 /// Migration version numbers compiled into this binary, in ascending order.
@@ -1086,6 +1087,13 @@ impl Storage for SqliteStorage {
     async fn list_held_operations(&self) -> Result<Vec<crate::OutboxOperation>, StorageError> {
         Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations INDEXED BY outbox_operations_held WHERE state = 'held' ORDER BY held_until").fetch_all(&self.pool).await?)
     }
+    async fn relay_paid_not_confirmed_total(&self) -> Result<u64, StorageError> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM relay_unconfirmed")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count.max(0) as u64)
+    }
+
     async fn count_held_operations(&self, recipient: Option<&str>) -> Result<u64, StorageError> {
         let count: i64 = match recipient {
             Some(recipient) => sqlx::query_scalar("SELECT COUNT(*) FROM outbox_operations WHERE state = 'held' AND recipient = ?").bind(recipient).fetch_one(&self.pool).await?,
@@ -1410,7 +1418,7 @@ impl Storage for SqliteStorage {
         let changed = sqlx::query("DELETE FROM pending_deliveries WHERE message_id = ? AND recipient_id = ? AND dispatched = 1 AND state != 'failed_paid' AND EXISTS (SELECT 1 FROM messages WHERE id = pending_deliveries.message_id AND sender = ?)").bind(id.to_hex()).bind(peer.to_hex()).bind(sender.to_hex())
             .execute(&mut *tx).await?.rows_affected() == 1;
             if changed {
-            sqlx::query("UPDATE outbox_operations SET state = 'acked', version = version + 1, updated_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000 WHERE message_id = ? AND recipient = ? AND state IN ('paid', 'sent', 'rejected_retryable')").bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?;
+            sqlx::query("UPDATE outbox_operations SET state = 'acked', version = version + 1, updated_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000 WHERE message_id = ? AND recipient = ? AND state IN ('paid', 'sent', 'rejected_retryable', 'deposited', 'paid_not_confirmed')").bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?;
         }
         tx.commit().await?;
         Ok(changed)
@@ -1421,7 +1429,7 @@ impl Storage for SqliteStorage {
         let changed = sqlx::query("DELETE FROM pending_deliveries WHERE message_id = ? AND recipient_id = ? AND dispatched = 1 AND state != 'failed_paid' AND EXISTS (SELECT 1 FROM messages WHERE id = pending_deliveries.message_id AND sender = ? AND payment_hash = ?)").bind(id.to_hex()).bind(peer.to_hex()).bind(sender.to_hex()).bind(hex::encode(hash))
             .execute(&mut *tx).await?.rows_affected() == 1;
             if changed {
-            sqlx::query("UPDATE outbox_operations SET state = 'acked', version = version + 1, updated_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000 WHERE message_id = ? AND recipient = ? AND state IN ('paid', 'sent', 'rejected_retryable')").bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?;
+            sqlx::query("UPDATE outbox_operations SET state = 'acked', version = version + 1, updated_at = CAST(strftime('%s', 'now') AS BIGINT) * 1000 WHERE message_id = ? AND recipient = ? AND state IN ('paid', 'sent', 'rejected_retryable', 'deposited', 'paid_not_confirmed')").bind(id.to_hex()).bind(peer.to_hex()).execute(&mut *tx).await?;
         }
         tx.commit().await?;
         Ok(changed)

@@ -22,6 +22,7 @@ pub mod sponsor;
 pub mod invite;
 pub mod kind;
 pub mod lightning_binding;
+pub mod relay_client;
 pub mod payloads;
 pub mod profile;
 pub mod tower;

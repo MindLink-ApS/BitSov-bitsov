@@ -138,6 +138,9 @@ pub const KIND_RELAY_DRAIN: u16 = 603;
 /// Relay unregister: a node tells the relay to stop holding for it (604).
 pub const KIND_RELAY_UNREGISTER: u16 = 604;
 
+/// Fetch a recipient-signed binding status from a relay.
+pub const KIND_RELAY_STATUS: u16 = 605;
+
 // ── Application Extension (1000+) ──────────────────────────────────────
 
 /// Start of application extension space. Kinds >= 1000 are user-defined.

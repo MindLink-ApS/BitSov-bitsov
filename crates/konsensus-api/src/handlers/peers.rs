@@ -374,6 +374,9 @@ async fn remove_peer(
         .await
         .map_err(|e| ApiError::Storage(e.to_string()))?;
     registry.remove(&node_id);
+    state.session_manager.relay_client.with_state(|client| {
+        client.pointers.remove(&node_id);
+    });
 
     // Remove from transport whitelist and disconnect (Principle 3).
     state.transport.remove_from_whitelist(&node_id).await;

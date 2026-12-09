@@ -37,6 +37,7 @@ async fn dispatch(eng: &RelayEngine, env: &UkmEnvelope) -> Vec<(NodeId, Frame)> 
 
 fn register_body(binding_id: Vec<u8>, root: Vec<u8>) -> Vec<u8> {
     serde_json::to_vec(&RegisterBody {
+        status: None,
         binding_id,
         quota_bytes: 100_000,
         ttl_max_secs: 3600,
@@ -508,7 +509,7 @@ fn inner_envelope(sender: NodeId, recipient: NodeId) -> UkmEnvelope {
 }
 
 fn drain_body(max: usize) -> Vec<u8> {
-    serde_json::to_vec(&DrainBody { max }).unwrap()
+    serde_json::to_vec(&DrainBody { max, status: None }).unwrap()
 }
 
 async fn deposit_envelope(eng: &RelayEngine, depositor: NodeId, recipient: NodeId, inner: &UkmEnvelope) {
@@ -820,6 +821,7 @@ async fn relay_deposit_and_held_mail_use_standalone_envelope_admission() {
     let (engine, store) = setup();
     let recipient = node(2);
     let registration = serde_json::to_vec(&RegisterBody {
+        status: None,
         binding_id: vec![0; 16],
         quota_bytes: 10_000_000,
         ttl_max_secs: 3600,
@@ -921,4 +923,88 @@ fn relay_payload_field_bounds_reject_before_materializing_large_arrays() {
         );
     }
     assert!(wire_json::from_str::<DrainBody>(r#"{"max":64}"#).is_ok());
+}
+
+#[tokio::test]
+async fn relay_status_is_owner_only_and_newest_wins() {
+    use konsensus_core::{
+        identity::NodeIdentity,
+        relay_client::{BindingStatus, RelayPointer},
+    };
+    let eng = RelayEngine::new(
+        Arc::new(InMemoryRelayStore::new()),
+        RelayPolicy::inert_default(),
+    );
+    let owner = NodeIdentity::from_seed(&[18; 64]).unwrap();
+    let peer = *owner.node_id();
+    let pointer = RelayPointer::sign(&owner, relay_node(), [2; 16]);
+    let status = BindingStatus::sign(&owner, &pointer, 3600, 100_000, 0, 100);
+    let body = serde_json::json!({"binding_id": vec![2; 16], "quota_bytes":100_000,
+        "ttl_max_secs":3600,"depositor_whitelist_root":vec![0;32],"created_at":1,"status":status});
+    assert!(is_ack(
+        &dispatch(
+            &eng,
+            &ctrl(
+                kind::KIND_RELAY_REGISTER,
+                peer,
+                serde_json::to_vec(&body).unwrap()
+            )
+        )
+        .await,
+        peer
+    ));
+    let query =
+        serde_json::to_vec(&serde_json::json!({"binding_recipient":peer,"binding_id":vec![2;16]}))
+            .unwrap();
+    let response = dispatch(&eng, &ctrl(kind::KIND_RELAY_STATUS, node(3), query.clone())).await;
+    assert!(
+        matches!(&response[..], [(_, Frame::MessageAck { relay: Some(reply), .. })] if reply.status.as_ref() == Some(&status))
+    );
+    let newer = BindingStatus::sign(&owner, &pointer, 3600, 100_000, 123, 200);
+    let drain = |status: &BindingStatus| {
+        serde_json::to_vec(&serde_json::json!({"max":64,"status":status})).unwrap()
+    };
+    assert!(is_ack(
+        &dispatch(&eng, &ctrl(kind::KIND_RELAY_DRAIN, peer, drain(&newer))).await,
+        peer
+    ));
+    assert!(is_ack(
+        &dispatch(&eng, &ctrl(kind::KIND_RELAY_DRAIN, peer, drain(&status))).await,
+        peer
+    ));
+    let response = dispatch(&eng, &ctrl(kind::KIND_RELAY_STATUS, node(3), query)).await;
+    assert!(
+        matches!(&response[..], [(_, Frame::MessageAck { relay: Some(reply), .. })] if reply.status.as_ref() == Some(&newer))
+    );
+    let denied = dispatch(&eng, &ctrl(kind::KIND_RELAY_DRAIN, node(3), drain(&newer))).await;
+    assert!(matches!(&denied[..], [(_, Frame::MessageReject { .. })]));
+}
+
+#[tokio::test]
+async fn relay_registration_with_status_recovers_a_lost_ack_without_resetting_binding() {
+    use konsensus_core::{
+        identity::NodeIdentity,
+        relay_client::{BindingStatus, RelayPointer},
+    };
+    let (engine, store) = setup();
+    let owner = NodeIdentity::from_seed(&[19; 64]).unwrap();
+    let peer = *owner.node_id();
+    let pointer = RelayPointer::sign(&owner, relay_node(), [2; 16]);
+    let status = BindingStatus::sign(&owner, &pointer, 3600, 100_000, 0, 100);
+    let body = serde_json::to_vec(
+        &serde_json::json!({"binding_id":vec![2;16],"quota_bytes":100_000,
+        "ttl_max_secs":3600,"depositor_whitelist_root":vec![0;32],"created_at":1,"status":status}),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        assert!(is_ack(
+            &dispatch(
+                &engine,
+                &ctrl(kind::KIND_RELAY_REGISTER, peer, body.clone())
+            )
+            .await,
+            peer
+        ));
+    }
+    assert_eq!(store.binding_count().await, 1);
 }

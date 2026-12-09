@@ -123,6 +123,9 @@ pub struct ComposeResponse {
     /// Deadline (unix ms) of a sender-held operation; absent for other sends.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held_until: Option<i64>,
+    /// Storage deadline for a relayed operation, in Unix milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deposited_until: Option<i64>,
 }
 
 /// One room recipient's payment result. Unknown is never retry permission.
@@ -507,9 +510,16 @@ pub(crate) struct Readmission {
     /// re-admission quote that prices it at zero is refused before admission
     /// is paid, so no admission is ever settled for a message left unsent.
     paid_message_only: bool,
+    relay_delivery: bool,
 }
 
 impl Readmission {
+    pub(crate) fn for_relay() -> Self {
+        Self {
+            relay_delivery: true,
+            ..Self::default()
+        }
+    }
     pub(crate) fn fee_paid_msat(&self) -> Option<u64> {
         if self.paid_msat().is_none() { Some(0) } else { *self.fee_paid_msat.lock().unwrap_or_else(|e| e.into_inner()) }
     }
@@ -575,7 +585,7 @@ pub(crate) async fn create_metered_payment_proof(
     tracing::debug!(peer = %peer_id, tip = tip.height(), "paying a peer against the chain tip");
 
     // Peer must be connected to receive the invoice request.
-    if !state.transport.is_connected(peer_id).await {
+    if !state.transport.is_connected(peer_id).await && !readmission.relay_delivery {
         return Err(ApiError::BadRequest(
             "Recipient is offline. The message was not sent; try again when they are online.".into(),
         ));
@@ -631,6 +641,11 @@ pub(crate) async fn create_metered_payment_proof(
         }
     }
 
+    if readmission.relay_delivery {
+        return Err(ApiError::NotDispatched(
+            "relay delivery requires the contact's proven keysend destination".into(),
+        ));
+    }
     // Invoice-request fallback (only reached when keysend was not dispatched).
     match create_payment_proof_via_invoice(state, payment_amount_msat, peer_id, debit, kind, None, tip).await {
         Err(e) if is_admission_refusal(&e) => {
@@ -3845,7 +3860,7 @@ pub(super) async fn compose_message_with_policy(
                 operation_id: None, state: "untracked".into(), accepted: false, payment_hash: None, retry_allowed: false,
                 fee_paid_msat: None,
                 max_routing_fee_msat: 0, member_outcomes: Some(skipped), message_id: String::new(),
-                delivered: false, amount_msat: 0, readmission_msat: None, held_until: None,
+                delivered: false, amount_msat: 0, readmission_msat: None, held_until: None, deposited_until: None,
             }));
         }
         let debit_prices = prices.iter().map(|(peer, price)|
@@ -3981,6 +3996,7 @@ pub(super) async fn compose_message_with_policy(
             amount_msat: total_amount_msat,
             readmission_msat: readmission.paid_msat(),
             held_until: None,
+            deposited_until: None,
         }));
     }
     // A room-bound chat to one member: checked before any quote or payment.
@@ -4012,6 +4028,11 @@ pub(super) async fn compose_peer(
     references: Vec<MessageId>, operation: super::operations::Operation,
     policy: ComposePolicy,
 ) -> Result<Json<ComposeResponse>, ApiError> {
+    let peer = NodeId::from_hex(&req.recipient)
+        .map_err(|e| ApiError::BadRequest(format!("invalid recipient: {e}")))?;
+    if let Some(pointer) = super::relay::select(&state, &req, &peer).await? {
+        return super::relay::compose(auth, state, req, references, operation, pointer).await;
+    }
     let policy = if req.kind == konsensus_core::kind::KIND_PAGE_REQUEST {
         ComposePolicy { allow_initial_admission: false, allow_readmission: false }
     } else { policy };
@@ -4594,7 +4615,7 @@ pub(super) async fn compose_peer(
             delivered,
             amount_msat: admission.settled_msat.saturating_sub(admission.readmission_msat) + amount_msat,
             readmission_msat: readmission.paid_msat(),
-            held_until: None,
+            held_until: None, deposited_until: None,
         }))
         }.await;
         // Told apart here: `admission.error` turns this into the settled class below,

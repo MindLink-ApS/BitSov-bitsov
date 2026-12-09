@@ -72,7 +72,7 @@ async fn device_delivery_starts_once_and_historical_fetch_cannot_ring_a_new_call
     let row = db.call_get(&old.sender, CALL).await.unwrap().unwrap();
     assert_eq!((row.phase, row.deadline_ms), (Phase::Ringing, 71_000));
     assert!(
-        matches!(&devices.sweep(&db, 16_000).await.unwrap()[..], [(_, konsensus_message::Frame::MessageAck { id, duplicate: false, paid_until_ms: None })] if *id == old.id)
+        matches!(&devices.sweep(&db, 16_000).await.unwrap()[..], [(_, konsensus_message::Frame::MessageAck { id, duplicate: false, paid_until_ms: None, relay: None })] if *id == old.id)
     );
     assert!(devices.sweep(&db, 16_100).await.unwrap().is_empty());
     assert_eq!(row.at(71_000).unwrap().phase, Phase::Ended);

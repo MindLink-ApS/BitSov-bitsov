@@ -157,6 +157,7 @@ pub enum ControlEvent {
 
     /// Peer acknowledged receipt of a message.
     MessageAcked {
+        relay: Option<konsensus_core::relay_client::RelayReply>,
         paid_until_ms: Option<u64>,
         /// Recipient had already durably accepted the paid envelope.
         duplicate: bool,
@@ -358,6 +359,7 @@ pub enum ControlEvent {
     },
 
     LightningInfoReceived {
+        relay_pointer: Option<konsensus_core::relay_client::RelayPointer>,
         /// The peer who shared their Lightning pubkey.
         peer_id: NodeId,
         /// Compressed Lightning node public key (hex, 66 chars).
@@ -721,7 +723,8 @@ struct TransportCtx {
     whitelist: SharedWhitelist,
     peers: PeerMap,
     banned_peers: BanMap,
-    incoming_tx: mpsc::Sender<UkmEnvelope>,
+    incoming_tx: mpsc::Sender<konsensus_core::traits::transport::ReceivedEnvelope>,
+    relay_client: Arc<konsensus_core::relay_client::RelayClient>,
     control_tx: mpsc::Sender<ControlEvent>,
     call_media_tx: mpsc::Sender<QueuedCallMedia>,
     media_ingress: Arc<media_ingress::MediaIngress>,
@@ -735,6 +738,7 @@ struct TransportCtx {
 /// message delivery. Enforces Principle 3 (Closed Mesh) via whitelist checks
 /// during the federation handshake.
 pub struct NoiseTransport {
+    relay_client: Arc<konsensus_core::relay_client::RelayClient>,
     /// Our node identity (provides X25519 + Ed25519 keys).
     identity: Arc<NodeIdentity>,
     /// Transport configuration.
@@ -746,9 +750,9 @@ pub struct NoiseTransport {
     /// Temporarily banned peers (exceeded frame validation budget).
     banned_peers: BanMap,
     /// Channel for incoming envelopes from all peer reader tasks.
-    incoming_tx: mpsc::Sender<UkmEnvelope>,
+    incoming_tx: mpsc::Sender<konsensus_core::traits::transport::ReceivedEnvelope>,
     /// Receiver for incoming envelopes (consumed by `recv()`).
-    incoming_rx: Mutex<mpsc::Receiver<UkmEnvelope>>,
+    incoming_rx: Mutex<mpsc::Receiver<konsensus_core::traits::transport::ReceivedEnvelope>>,
     /// Channel for control events (session frames, connection lifecycle).
     control_tx: mpsc::Sender<ControlEvent>,
     /// Receiver for control events (consumed by `recv_control()`).
@@ -775,6 +779,10 @@ pub struct NoiseTransport {
 }
 
 impl NoiseTransport {
+    pub fn relay_client(&self) -> Arc<konsensus_core::relay_client::RelayClient> {
+        self.relay_client.clone()
+    }
+
     /// Create a new transport (does not start listening yet — call `start_listener`).
     ///
     /// The whitelist is seeded from `config.whitelist` and can be updated at
@@ -789,6 +797,7 @@ impl NoiseTransport {
         let (actual_listen_addr, actual_listen_addr_rx) = tokio::sync::watch::channel(None);
 
         Self {
+            relay_client: Arc::default(),
             identity,
             config,
             whitelist: Arc::new(RwLock::new(initial_whitelist)),
@@ -941,6 +950,10 @@ async fn write_envelope(conn: &Connection, envelope: &UkmEnvelope) -> Result<(),
 
 #[async_trait]
 impl MessageTransport for NoiseTransport {
+    fn relay_client_enabled(&self) -> bool {
+        self.relay_client.enabled()
+    }
+
     #[instrument(skip(self, envelope), fields(peer = %peer))]
     async fn send(&self, peer: &NodeId, envelope: &UkmEnvelope) -> Result<(), TransportError> {
         // L0d (2026-04-30): clone the `Arc<Mutex<PeerConnection>>` inside a
@@ -963,8 +976,16 @@ impl MessageTransport for NoiseTransport {
     }
 
     async fn recv(&self) -> Result<UkmEnvelope, TransportError> {
-        let mut rx = self.incoming_rx.lock().await;
-        rx.recv()
+        Ok(self.recv_with_source().await?.envelope)
+    }
+
+    async fn recv_with_source(
+        &self,
+    ) -> Result<konsensus_core::traits::transport::ReceivedEnvelope, TransportError> {
+        self.incoming_rx
+            .lock()
+            .await
+            .recv()
             .await
             .ok_or_else(|| TransportError::Other("transport shut down".into()))
     }
@@ -1003,6 +1024,7 @@ impl MessageTransport for NoiseTransport {
             peers: Arc::clone(&self.peers),
             banned_peers: Arc::clone(&self.banned_peers),
             incoming_tx: self.incoming_tx.clone(),
+            relay_client: self.relay_client.clone(),
             control_tx: self.control_tx.clone(),
             call_media_tx: self.call_media_tx.clone(),
             media_ingress: Arc::clone(&self.media_ingress),
@@ -1155,6 +1177,24 @@ impl MessageTransport for NoiseTransport {
             let mut state = conn.lock().await;
             if conn.mark_privileged(&mut state) {
                 info!(peer = %peer, "whitelisted a live connection: privileged without a reconnect");
+                // The original unprivileged PeerConnected withheld onboarding.
+                // Run the same announcement path now that the owner admitted it.
+                // Queue outside both the connection lock and the caller's registry
+                // lock: the dispatcher may need either before it can drain events.
+                let control_tx = self.control_tx.clone();
+                let peer_id = *peer;
+                drop(state);
+                tokio::spawn(async move {
+                    if let Err(error) = control_tx
+                        .send(ControlEvent::PeerConnected {
+                            peer_id,
+                            privileged: true,
+                        })
+                        .await
+                    {
+                        warn!(peer = %peer_id, %error, "failed to announce live peer admission");
+                    }
+                });
             }
         }
     }
@@ -2098,7 +2138,12 @@ mod tests {
             b"test",
             &konsensus_core::types::Nonce::generate(),
         );
-        let ack = Frame::MessageAck { id: test_id, duplicate: false, paid_until_ms: None };
+        let ack = Frame::MessageAck {
+            id: test_id,
+            duplicate: false,
+            paid_until_ms: None,
+            relay: None,
+        };
         transport_b.send_frame(&node_a_id, &ack).await.unwrap();
 
         let event = tokio::time::timeout(
@@ -2792,7 +2837,7 @@ mod tests {
             (Frame::SessionInit { init_data: serde_json::json!({}) }, true),
             (Frame::SessionAck, true),
             (Frame::RatchetInit { payload: vec![1, 2, 3] }, true),
-            (Frame::MessageAck { id: konsensus_core::types::MessageId::from_bytes([1u8; 32]), duplicate: false, paid_until_ms: None }, true),
+            (Frame::MessageAck { id: konsensus_core::types::MessageId::from_bytes([1u8; 32]), duplicate: false, paid_until_ms: None, relay: None }, true),
             (Frame::MessageReject { id: konsensus_core::types::MessageId::from_bytes([2u8; 32]), reason: "r".into() }, true),
             (
                 Frame::PriceTable {
@@ -2815,6 +2860,7 @@ mod tests {
                     identity_sig: vec![],
                     ln_key_sig: String::new(),
                     route_hops: Vec::new(),
+                    relay_pointer: None,
                 },
                 false,
             ),

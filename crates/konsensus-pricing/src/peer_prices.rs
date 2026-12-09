@@ -563,6 +563,7 @@ pub async fn build_price_table(
         KindCategory::Collaboration,
         KindCategory::RealTimeSignaling,
         KindCategory::WebContent,
+        KindCategory::Storage,
         KindCategory::Control,
         KindCategory::AppExtension,
     ];

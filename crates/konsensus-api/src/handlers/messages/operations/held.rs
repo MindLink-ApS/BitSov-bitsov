@@ -75,6 +75,36 @@ pub(crate) fn check_opt_in(state: &AppState, req: &ComposeRequest) -> Result<(),
     Ok(())
 }
 
+pub(super) async fn can_hold(
+    auth: &MeteredSpend,
+    state: &AppState,
+    req: &ComposeRequest,
+    peer: &NodeId,
+) -> Result<bool, ApiError> {
+    if auth.is_metered()
+        || req.max_total_msat.is_none()
+        || !state.session_manager.can_send(peer).await
+        || !state
+            .storage
+            .has_settled_delivery_to(&peer.to_hex())
+            .await
+            .map_err(storage)?
+    {
+        return Ok(false);
+    }
+    let node_count = state
+        .storage
+        .count_held_operations(None)
+        .await
+        .map_err(storage)?;
+    let peer_count = state
+        .storage
+        .count_held_operations(Some(&peer.to_hex()))
+        .await
+        .map_err(storage)?;
+    Ok(node_count < HELD_PER_NODE && peer_count < HELD_PER_PEER)
+}
+
 fn admission_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(Default::default)

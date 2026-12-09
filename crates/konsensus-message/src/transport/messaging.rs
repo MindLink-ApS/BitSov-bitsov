@@ -474,7 +474,7 @@ pub(super) fn spawn_reader_task(
     ctx: super::TransportCtx,
 ) {
     tokio::spawn(async move {
-        let super::TransportCtx { peers, banned_peers, incoming_tx, control_tx, call_media_tx, media_ingress, mut shutdown, .. } = ctx;
+        let super::TransportCtx { peers, banned_peers, incoming_tx, relay_client, control_tx, call_media_tx, media_ingress, mut shutdown, .. } = ctx;
         if *shutdown.borrow() { conn.remove(&peer_id, &peers).await; return; }
         // Keep the read future alive across ping ticks: cancelling/restarting a
         // partial length-prefixed read would corrupt framing and reset its deadline.
@@ -612,7 +612,9 @@ pub(super) fn spawn_reader_task(
             match frame {
                 Frame::Message(envelope) => {
                     debug!(peer = %peer_id, msg_id = %envelope.id, "received envelope");
-                    if incoming_tx.send(*envelope).await.is_err() {
+                    let arrived_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
+                    let relay_max_age_ms = relay_client.with_state(|s| s.receive_age(&peer_id, conn.connected_at, envelope.id, arrived_ms));
+                    if incoming_tx.send(konsensus_core::traits::transport::ReceivedEnvelope { envelope: *envelope, peer: peer_id, generation: Some(conn.connected_at), relay_max_age_ms }).await.is_err() {
                         debug!(peer = %peer_id, "incoming channel closed, stopping reader");
                         break;
                     }
@@ -639,10 +641,15 @@ pub(super) fn spawn_reader_task(
                     info!(peer = %peer_id, reason = %sanitized_peer_reason(&reason), "peer disconnected gracefully");
                     break;
                 }
-                Frame::MessageAck { id, duplicate, paid_until_ms } => {
+                Frame::MessageAck { id, duplicate, paid_until_ms, relay } => {
+                    if relay_client.enabled() {
+                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
+                        relay_client.complete(&peer_id, &id, Ok(relay.clone().unwrap_or_default()), now);
+                    }
                     debug!(peer = %peer_id, msg_id = %id, "received message ack");
                     if let Err(e) = control_tx
                         .send(ControlEvent::MessageAcked {
+                            relay,
                             paid_until_ms,
                             duplicate,
                             peer_id,
@@ -791,6 +798,7 @@ pub(super) fn spawn_reader_task(
                     identity_sig,
                     ln_key_sig,
                     route_hops,
+                    relay_pointer,
                 } => {
                     debug!(
                         peer = %peer_id,
@@ -800,6 +808,7 @@ pub(super) fn spawn_reader_task(
                     );
                     if let Err(e) = control_tx
                         .send(ControlEvent::LightningInfoReceived {
+                            relay_pointer,
                             peer_id,
                             ln_pubkey,
                             ln_addr,

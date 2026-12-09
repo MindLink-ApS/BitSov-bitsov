@@ -347,7 +347,12 @@ async fn duplicate_reply(
             Err(e) => { warn!(error = %e, "call receipt unavailable for duplicate invite"); return None; }
         }
     }
-    Some(Frame::MessageAck { id: envelope.id, duplicate: true, paid_until_ms })
+    Some(Frame::MessageAck {
+        id: envelope.id,
+        duplicate: true,
+        paid_until_ms,
+        relay: None,
+    })
 }
 
 /// Reply to a call offer the general age limit refused. A known exact offer
@@ -422,9 +427,12 @@ pub(crate) async fn run(deps: MsgHandlerDeps) {
 
     loop {
         tokio::select! {
-            result = transport_for_recv.recv() => {
+            result = transport_for_recv.recv_with_source() => {
                 match result {
-                    Ok(envelope) => {
+                    Ok(received) => {
+                        let envelope = received.envelope;
+                        let relay_age = session_mgr_for_recv.relay_client.enabled().then_some(received.relay_max_age_ms).flatten();
+                        let relay_gate = relay_age.map(|age| gate_for_recv.with_message_age(age));
                         // PRINCIPLE 2: Every incoming message MUST pass the payment gate.
                         // Fail-closed: any verification failure = message rejected.
                         let arrived_ms = konsensus_api::calls::now_ms();
@@ -475,7 +483,7 @@ pub(crate) async fn run(deps: MsgHandlerDeps) {
                             &envelope,
                             audit_for_recv.membrane(),
                             peer_registry_for_recv.as_ref(),
-                            gate_for_recv.as_ref(),
+                            relay_gate.as_ref().unwrap_or(gate_for_recv.as_ref()),
                             receipts,
                             pricing_for_recv.as_ref(),
                             Some(verify_lightning.as_ref()),
@@ -519,6 +527,12 @@ pub(crate) async fn run(deps: MsgHandlerDeps) {
                         }
 
                         if matches!(gate_result, Ok((_, true))) {
+                            if relay_age.is_some() {
+                                session_mgr_for_recv.relay_client.with_state(|client| {
+                                    if !client.accepted.contains(&msg_id) { client.accepted.push(msg_id); }
+                                    if !client.pending_acks.contains(&(sender, msg_id)) { client.pending_acks.push((sender, msg_id)); }
+                                });
+                            }
                             let paid_until_ms = if envelope.kind == konsensus_core::kind::KIND_CALL_BLOCK {
                                 match konsensus_api::calls::block_grant(storage_for_recv.as_ref(), &plaintext_cipher, &sender, &msg_id).await {
                                     Ok(grant) => grant,
@@ -1267,8 +1281,14 @@ pub(crate) async fn run(deps: MsgHandlerDeps) {
                         // device delivery or the 15-second wait, without stalling
                         // this receive loop or a paired device's request.
                         if wait_for_device { continue; }
+                        if relay_age.is_some() {
+                            session_mgr_for_recv.relay_client.with_state(|client| {
+                                    if !client.accepted.contains(&msg_id) { client.accepted.push(msg_id); }
+                                    if !client.pending_acks.contains(&(sender, msg_id)) { client.pending_acks.push((sender, msg_id)); }
+                                });
+                        }
                         // Send MessageAck back to sender
-                        let ack = Frame::MessageAck { id: msg_id, duplicate: false, paid_until_ms };
+                        let ack = Frame::MessageAck { id: msg_id, duplicate: false, paid_until_ms, relay: None };
                         if let Err(e) = transport_for_ack.send_frame(&sender, &ack).await {
                             warn!(peer = %sender, error = %e, "failed to send MessageAck");
                         }

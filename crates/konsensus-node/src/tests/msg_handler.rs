@@ -4384,8 +4384,8 @@ async fn invite_resend_during_device_wait_defers_ack_until_fetch() {
 
     devices.fetched(&db, &env, || arrived + 100).await.unwrap();
     let notices = devices.sweep(&db, arrived + 100).await.unwrap();
-    assert!(matches!(&notices[..], [(peer, Frame::MessageAck { id, duplicate: false, paid_until_ms: None })] if *peer == env.sender && *id == env.id));
-    assert!(matches!(duplicate_reply(&db, &env, None).await, Some(Frame::MessageAck { id, duplicate: true, paid_until_ms: None }) if id == env.id));
+    assert!(matches!(&notices[..], [(peer, Frame::MessageAck { id, duplicate: false, paid_until_ms: None, relay: None })] if *peer == env.sender && *id == env.id));
+    assert!(matches!(duplicate_reply(&db, &env, None).await, Some(Frame::MessageAck { id, duplicate: true, paid_until_ms: None, relay: None }) if id == env.id));
     assert_eq!(db.get_messages_for_recipient(&env.recipient, 10, None).await.unwrap().len(), 1);
     assert!(devices.sweep(&db, arrived + 15_000).await.unwrap().is_empty());
 }
@@ -7392,7 +7392,7 @@ async fn recovery_reconnect_verified_keysend_deferral_opens_only_session_control
         (Frame::SessionInit { init_data: serde_json::json!({}) }, true),
         (Frame::SessionAck, true),
         (Frame::RatchetInit { payload: vec![1, 2, 3] }, true),
-        (Frame::MessageAck { id: env.id, duplicate: false, paid_until_ms: None }, false),
+        (Frame::MessageAck { id: env.id, duplicate: false, paid_until_ms: None, relay: None }, false),
         (Frame::MessageReject { id: env.id, reason: "storage error".into() }, false),
         (Frame::PriceQuery { kind: 0 }, false),
         (Frame::PriceResponse { kind: 0, price_msat: 1000, block_height: 1 }, false),
@@ -7407,6 +7407,7 @@ async fn recovery_reconnect_verified_keysend_deferral_opens_only_session_control
                 identity_sig: vec![],
                 ln_key_sig: String::new(),
                 route_hops: Vec::new(),
+                relay_pointer: None,
             },
             false,
         ),
@@ -7555,13 +7556,19 @@ async fn unpaid_repair_wait_keeps_control_loop_live(hold_connection: bool) {
         let frame = if n % 2 == 0 {
             Frame::MessageReject { id, reason: "session_handover: unbound".into() }
         } else {
-            Frame::MessageAck { id, duplicate: false, paid_until_ms: None }
+            Frame::MessageAck {
+                id,
+                duplicate: false,
+                paid_until_ms: None,
+                relay: None,
+            }
         };
         net.source.send_frame(net.bob.node_id(), &frame).await.unwrap();
     }
     if let Some((env, _)) = &pending {
         net.source.send_frame(net.bob.node_id(), &Frame::MessageAck {
             id: env.id, duplicate: false, paid_until_ms: None,
+            relay: None,
         }).await.unwrap();
     }
     let healthy = Arc::new(NoiseTransport::new(
@@ -7600,6 +7607,7 @@ async fn unpaid_repair_wait_keeps_control_loop_live(hold_connection: bool) {
             net.target.clone(), net.db.clone(), net.wallet.clone(), net._dir.path().join("retry-session.jsonl"), shutdown_rx).await;
         net.source.send_frame(net.bob.node_id(), &Frame::MessageAck {
             id: env.id, duplicate: true, paid_until_ms: None,
+            relay: None,
         }).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
@@ -7660,6 +7668,7 @@ async fn recovery_reconnect_queued_rejection_keeps_a_newer_session_usable() {
     // rejection and still completes the original paid operation without repay.
     net.source.send_frame(net.bob.node_id(), &Frame::MessageAck {
         id: env.id, duplicate: false, paid_until_ms: None,
+        relay: None,
     }).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while net.db.get_outbox_operation(&operation).await.unwrap().unwrap().state != "acked" { tokio::task::yield_now().await; }

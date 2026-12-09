@@ -421,3 +421,162 @@ but cannot impersonate, decrypt, or moderate.
    exposes the opaque token, not the FCM/APNS bridge
 
 Each is marked in the body. None changes the Five Principles or trait surface.
+
+## Experimental paid client
+
+The current client uses paid UKMs over the existing message carrier, with no
+new frame variants. It is experimental, behind a flag, off by default.
+`[relay] client_enabled = true` enables recipient pulls and sender fallback;
+startup refuses every network except signet and regtest, including an
+owner-approved mainnet configuration. `client_relay` optionally selects the
+hex node id of a settled contact to hold this node's mail. The recipient
+requests a one-hour, one-megabyte binding. A relay server independently requires
+`[relay] enabled = true` and advertises `Custom("relay_status_v1")`.
+
+| Kind | Body | Response |
+|---|---|---|
+| 600 REGISTER | `binding_id`, `quota_bytes`, `ttl_max_secs`, `depositor_whitelist_root`, `created_at`, optional `status` | MessageAck or MessageReject |
+| 601 DEPOSIT | `binding_recipient`, `inner_envelope_bytes`, `inner_kind`, `ttl_secs` | MessageAck or MessageReject |
+| 602 ACK | `message_ids` | MessageAck or MessageReject |
+| 603 DRAIN | `max`, optional `status` | Count acknowledgment followed by the unchanged held Message envelopes |
+| 605 STATUS | `binding_recipient`, `binding_id` | MessageAck with `relay.status`, or MessageReject with `relay_no_status` |
+
+Every request is an ordinary signed, paid UKM addressed to the relay. The
+payment gate verifies settlement, recipient binding and single use before
+control dispatch. Only the authenticated sender can register, drain, update
+status or delete its own held messages. A status may be fetched by a paying
+sender. Older bodies without `status` retain their existing response format.
+All absent optional acknowledgment and announcement fields are omitted on wire.
+
+The recipient signs a long-lived pointer over
+`bitsov-relay-pointer/v1 || recipient[32] || relay[32] || binding_id[16]`.
+It publishes that pointer in the optional `relay_pointer` field of LightningInfo
+on the same settled-contact channel used for Lightning keys and route hints.
+The receiver verifies the identity signature, replaces the contact's previous
+pointer, and removes it when the contact is removed. A pointer grants no
+freshness; the sender must fetch a signed status from the selected relay.
+
+### Binding status signing format
+
+The status JSON contains `recipient`, `relay`, `binding_id`, `ttl_max_secs`,
+`quota_bytes`, `held_bytes`, `issued_at` and `signature`. Node ids are the raw
+32-byte Ed25519 public keys. `binding_id` is exactly 16 bytes. The signature is
+64 bytes, signed by the recipient's identity key over the following **138 bytes**:
+
+| Offset | Width | Bytes |
+|---|---:|---|
+| 0 | 30 | ASCII `bitsov-relay-binding-status/v1`, without a terminator |
+| 30 | 32 | Recipient node id |
+| 62 | 32 | Relay node id |
+| 94 | 16 | Binding id |
+| 110 | 4 | TTL ceiling, unsigned big-endian seconds |
+| 114 | 8 | Quota, unsigned big-endian bytes |
+| 122 | 8 | Held-byte snapshot, unsigned big-endian bytes |
+| 130 | 8 | Issue time, unsigned big-endian Unix seconds |
+
+The relay accepts the status only from the binding owner, with a matching relay,
+binding id, TTL and quota, and a valid signature. It replaces its stored status
+only when `issued_at` increases. The recipient refreshes the status on register
+and every drain, including startup, reconnect and at least every ten minutes.
+The held-byte figure is a snapshot from its last drain.
+
+Before paying the recipient, the sender requires the client flag, a failed
+direct connect attempt, a verified pointer, the relay's status capability, a
+valid recipient signature, matching recipient/relay/binding, an issue time no
+more than thirty minutes old or five minutes ahead, TTL between thirty minutes
+and twenty-four hours, and enough remaining quota for the serialized envelope.
+An eligible sender-held request takes priority. The quote lists the message,
+STATUS and DEPOSIT prices, routing ceilings and the maximum with two deposit
+retries. Since the pointer carries no TTL, the read-only quote uses a full-day
+storage ceiling; compose narrows it after verifying the fetched status.
+The read-only `POST /api/v1/messages/relay/quote` accepts `recipient`, `kind`,
+`size_bytes` (an upper estimate of the serialized inner envelope size), and an
+optional `max_routing_fee_msat`. It returns `message_price_msat`,
+`status_price_msat`, `deposit_price_msat`, `total_msat` and
+`max_with_retries_msat`. Compose fetches and verifies the paid status before
+authorizing the recipient payment.
+The owner's total and recipient ceilings cover the complete operation; grant
+budgets also cover each relay payment.
+
+### Status golden vector
+
+Test-only Ed25519 seed: `2a` repeated 32 times.
+Recipient public key:
+`197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61`.
+Relay id: `09` repeated 32 times. Binding id: `03` repeated 16 times.
+TTL: 3600. Quota: 100000. Held: 500. Issue time: 10000.
+
+Exact signing bytes, hex:
+
+```text
+626974736f762d72656c61792d62696e64696e672d7374617475732f7631197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d6109090909090909090909090909090909090909090909090909090909090909090303030303030303030303030303030300000e1000000000000186a000000000000001f40000000000002710
+```
+
+Exact Ed25519 signature, hex:
+
+```text
+3ec730c0edd6f783549ced915f826c725ffe7d4d253026ebfa0255deec9c39fbcb4158dbcf92f4fc33189baafd2785cbb497e4d944f3c555a59c06f71c0f5407
+```
+
+### Pull windows and replay protection
+
+A DRAIN carrying status receives an initial MessageAck whose optional `relay`
+object contains `item_count` and `held_bytes`. It names that DRAIN UKM id. The
+recipient's window is restricted to that id, its registered relay and the exact
+authenticated transport connection on which it requested the drain. A zero
+count closes it immediately; otherwise it closes after that many distinct
+arrivals. A sixty-second inactivity deadline is extended with each arrival,
+so an active queue can take longer than sixty seconds. No closing acknowledgment
+is needed after a nonempty batch. Legacy drains remain unchanged.
+
+Only those arrivals use the binding's TTL for message-age verification. Direct
+messages, other connections and unsolicited envelopes keep the five-minute
+limit. Signature, settlement, future-time, decryption and replay checks remain
+mandatory. Accepted ids are acknowledged to the relay with kind 602. Delivery
+acknowledgments wait for a direct session to the original sender.
+
+Nonce cleanup retains `max(3600, longest binding TTL + 300)` seconds. After a
+binding closes, its longer retention remains until its TTL has passed. Binding,
+pointer and delayed-ack metadata survive recipient restart. Payment receipts
+are durable and have no expiry; pruning nonces never makes a settled payment
+spendable again.
+
+### Deposits, expiry and paid loss
+
+The sender pays the recipient first, then deposits the same sealed envelope.
+The envelope carries the settled payment preimage, so exposing it to a relay
+before recipient settlement would let an intermediate payment hop steal it.
+The recipient is never paid twice for an operation. Deposit attempts are
+journaled, capped at three total, and reuse the exact inner envelope and message
+id. A duplicate deposit is refused even after deletion acknowledgment, until
+its original TTL passes.
+
+A successful deposit records `deposited` and `deposited_until`. Without the
+recipient's own delivery acknowledgment, expiry records `paid_not_confirmed`
+and increments the durable `relay_paid_not_confirmed_total` status counter.
+Neither a transport write nor a relay acknowledgment means delivered. A relay
+that withholds mail can cause this paid loss. A stale-but-valid quota snapshot
+can also permit recipient payment followed by a quota refusal; bounded deposit
+retries do not eliminate that second residual loss. No recipient repayment is
+automatic. Pay-on-delivery is required before mainnet use.
+
+### Durable relay schema extension
+
+An operator using the durable relay database must add these tables before
+starting this server build. The node checks for the schema and never creates
+or silently substitutes a missing durable store.
+
+```sql
+CREATE TABLE relay_client_status (
+    recipient BLOB PRIMARY KEY,
+    binding_id BLOB NOT NULL,
+    issued_at INTEGER NOT NULL,
+    status BLOB NOT NULL
+) STRICT;
+CREATE TABLE relay_client_deposits (
+    recipient BLOB NOT NULL,
+    message_id BLOB NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (recipient, message_id)
+) STRICT;
+```

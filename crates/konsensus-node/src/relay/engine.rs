@@ -264,6 +264,50 @@ impl RelayEngine {
             .map_err(RelayOpError::Store)
     }
 
+    pub(crate) async fn accept_status(
+        &self,
+        sender: NodeId,
+        relay: &NodeId,
+        status: &konsensus_core::relay_client::BindingStatus,
+    ) -> Result<(), &'static str> {
+        if status.recipient != sender || status.relay != *relay || !status.verify() {
+            return Err("relay_invalid_status");
+        }
+        let binding = self
+            .store
+            .get_binding(&sender)
+            .await
+            .ok_or("relay_no_binding")?;
+        if status.binding_id != binding.binding_id
+            || status.quota_bytes != binding.quota_bytes
+            || status.ttl_max_secs != binding.ttl_max_secs
+            || status.held_bytes > status.quota_bytes
+            || status.ttl_max_secs > konsensus_core::relay_client::MAX_TTL_SECS
+        {
+            return Err("relay_wrong_binding");
+        }
+        self.store
+            .put_status(status)
+            .await
+            .map_err(|_| "relay_status_storage")
+    }
+    pub(crate) async fn status(
+        &self,
+        recipient: &NodeId,
+        binding_id: &[u8; 16],
+    ) -> Option<konsensus_core::relay_client::BindingStatus> {
+        self.store
+            .get_status(recipient)
+            .await
+            .filter(|s| s.binding_id == *binding_id)
+    }
+    pub(crate) async fn held_bytes(&self, recipient: &NodeId) -> u64 {
+        self.store
+            .get_binding(recipient)
+            .await
+            .map_or(0, |b| b.held_bytes)
+    }
+
     /// Current number of live bindings (for metrics / the global cap).
     pub(crate) async fn binding_count(&self) -> usize {
         self.store.binding_count().await

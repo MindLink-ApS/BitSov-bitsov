@@ -27,9 +27,16 @@ use std::{
 };
 
 pub(crate) mod held;
+pub(crate) mod relay;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Recovery {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    relay_control: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay: Option<relay::RelayDelivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_reply: Option<konsensus_core::relay_client::RelayReply>,
     /// Caps consented to by a `deliver_when_reachable` compose (`held`).
     #[serde(default)]
     held: Option<held::HeldTerms>,
@@ -127,7 +134,9 @@ fn recovery(op: &OutboxOperation) -> Result<Recovery, ApiError> {
     serde_json::from_slice(&op.recovery).map_err(storage)
 }
 fn encode(op: &mut OutboxOperation, data: &Recovery) -> Result<(), ApiError> {
-    op.accounting_pending = data.reservation.is_some()
+    op.accounting_pending = (data.relay.is_some()
+        && !matches!(op.state.as_str(), "acked" | "paid_not_confirmed"))
+        || data.reservation.is_some()
         || data.admission_reservation.is_some()
         || data.admission_pending
         || !data.budget_resolutions.is_empty()
@@ -612,18 +621,34 @@ fn response(backend: &str, op: &OutboxOperation, delivered: bool) -> Result<Comp
         state: op.state.clone(),
         accepted: op.state == "acked",
         payment_hash: op.payment_hash.clone(),
-        retry_allowed: !data.call_price_changed && matches!(
+        retry_allowed: !data.call_price_changed && data.relay.as_ref().is_none_or(|r| r.attempts < 3) && matches!(
             op.state.as_str(),
             "prepared" | "released" | "paid" | "sent" | "rejected_retryable"
         ),
-        max_routing_fee_msat: data.fee_ceiling_msat,
-        fee_paid_msat: reported_fee_paid_msat(backend, op, &data),
+        max_routing_fee_msat: data.fee_ceiling_msat.saturating_add(data.relay.as_ref().map_or(0, |r| r.relay_fee_ceiling_msat)),
+        fee_paid_msat: if data.relay.is_some() { None } else { reported_fee_paid_msat(backend, op, &data) },
         member_outcomes: None,
         message_id: op.message_id.clone().unwrap_or_default(),
-        delivered,
-        amount_msat: (op.settled_msat as u64).saturating_add(data.admission_msat),
+        delivered: if data.relay.is_some() {
+            op.state == "acked"
+        } else {
+            delivered
+        },
+        amount_msat: (op.settled_msat as u64)
+            .saturating_add(data.admission_msat)
+            .saturating_add(data.relay.as_ref().map_or(0, |r| r.relay_paid_msat)),
         readmission_msat: (op.readmission_msat > 0).then_some(op.readmission_msat as u64),
         held_until: op.held_until,
+        deposited_until: data
+            .relay
+            .as_ref()
+            .filter(|_| {
+                matches!(
+                    op.state.as_str(),
+                    "deposited" | "paid_not_confirmed" | "acked"
+                )
+            })
+            .map(|r| r.deposited_until),
     })
 }
 fn contextual(error: ApiError, op: &OutboxOperation) -> ApiError {
@@ -851,7 +876,8 @@ async fn compose_locked(
     // as a hold, whatever this retry asks or the contact's link.
     let existing = state.storage.get_outbox_operation(&id).await.map_err(storage)?;
     if existing.as_ref().is_some_and(|op| held::unsealed(op, &digest))
-        || (existing.is_none() && req.deliver_when_reachable && !state.transport.is_connected(&peer).await)
+        || (existing.is_none() && req.deliver_when_reachable && !state.transport.is_connected(&peer).await
+            && (!state.session_manager.relay_client.enabled() || held::can_hold(&auth, &state, &req, &peer).await?))
     {
         return held::compose(auth, state, req, references, peer, id, digest, existing).await;
     }
@@ -896,7 +922,7 @@ async fn compose_locked(
             held::rehold_if_unpaid(&state, &mut op).await?;
         }
         if op.state == "held" {
-            return Ok(Json(response(&state.lightning_backend, &op, false)?));
+            return Ok(Json(response_for_state(&state, &op, false).await?));
         }
         if op.state == "expired_unpaid" {
             return Err(contextual(ApiError::OperationConflict("operation_expired_unpaid"), &op));
@@ -925,10 +951,19 @@ async fn compose_locked(
         if definite_call_payment_failure(&op) {
             return Err(contextual(ApiError::Lightning("call payment failed; start a new call".into()), &op));
         }
+        if recovery(&op)?.relay.is_some()
+            && !matches!(
+                op.state.as_str(),
+                "prepared" | "released" | "paying" | "payment_unknown"
+            )
+        {
+            relay::resume(&state, &mut op, Some(&auth)).await?;
+            return relay_response(&state, &op).await;
+        }
         match op.state.as_str() {
-            "acked" => return Ok(Json(response(&state.lightning_backend, &op, true)?)),
+            "acked" => return Ok(Json(response_for_state(&state, &op, true).await?)),
             // Recovery above may have put a held message back on hold.
-            "held" => return Ok(Json(response(&state.lightning_backend, &op, false)?)),
+            "held" => return Ok(Json(response_for_state(&state, &op, false).await?)),
             "paid" | "sent" | "rejected_retryable" => {
                 let delivered = resend(&state, &op, Some(req.plaintext.as_bytes())).await?;
                 return wait_response(&state, &id, req.wait_ack_ms, delivered).await;
@@ -1065,7 +1100,59 @@ async fn reencrypt_paid_envelope(
     Ok(replacement)
 }
 
+/// Control requests have their own bounded sender and must not enter generic retries.
+pub fn relay_control_owns_retry(op: &OutboxOperation) -> Result<bool, ApiError> {
+    #[derive(Deserialize)]
+    struct Flag {
+        #[serde(default)]
+        relay_control: bool,
+    }
+    serde_json::from_slice::<Flag>(&op.recovery)
+        .map(|data| data.relay_control)
+        .map_err(storage)
+}
+
+async fn response_for_state(
+    state: &AppState,
+    op: &OutboxOperation,
+    delivered: bool,
+) -> Result<ComposeResponse, ApiError> {
+    let mut snapshot = op.clone();
+    let mut data = recovery(op)?;
+    if let Some(relay) = &mut data.relay {
+        let mut ids = vec![format!("{}:relay-status", op.operation_id)];
+        ids.extend(
+            (0..relay.attempts)
+                .map(|attempt| format!("{}:relay-deposit:{attempt}", op.operation_id)),
+        );
+        let mut settled = 0u64;
+        for id in ids {
+            if let Some(child) = state
+                .storage
+                .get_outbox_operation(&id)
+                .await
+                .map_err(storage)?
+            {
+                settled = settled.saturating_add(child.settled_msat.max(0) as u64);
+            }
+        }
+        relay.relay_paid_msat = settled;
+        encode(&mut snapshot, &data)?;
+    }
+    response(&state.lightning_backend, &snapshot, delivered)
+}
+
+pub(crate) async fn relay_response(
+    state: &AppState,
+    op: &OutboxOperation,
+) -> Result<Json<ComposeResponse>, ApiError> {
+    Ok(Json(
+        response_for_state(state, op, op.state == "acked").await?,
+    ))
+}
+
 async fn resend(state: &AppState, op: &OutboxOperation, retry_plaintext: Option<&[u8]>) -> Result<bool, ApiError> {
+    if recovery(op)?.relay.is_some() { return Ok(op.state == "acked"); }
     let mut op = op.clone();
     let mut id = MessageId::from_hex(
         op.message_id
@@ -1201,7 +1288,7 @@ async fn wait_response(
             )
             || tokio::time::Instant::now() >= deadline
         {
-            return Ok(Json(response(&state.lightning_backend, &op, delivered)?));
+            return Ok(Json(response_for_state(state, &op, delivered).await?));
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -1221,7 +1308,7 @@ pub(super) async fn abandon_operation(
     encode(&mut op, &Recovery { caller: caller(&auth), ..Default::default() })?;
     if state.storage.insert_outbox_operation(&op).await.map_err(storage)? {
         crate::calls::release_abandoned(state.storage.as_ref(), &id).await.map_err(storage)?;
-        return Ok((StatusCode::OK, Json(response(&state.lightning_backend, &op, false)?)));
+        return Ok((StatusCode::OK, Json(response_for_state(&state, &op, false).await?)));
     }
     op = state.storage.get_outbox_operation(&id).await.map_err(storage)?
         .ok_or_else(|| storage("missing operation"))?;
@@ -1243,16 +1330,24 @@ pub(super) async fn abandon_operation(
         op.updated_at = chrono::Utc::now().timestamp_millis();
         if state.storage.update_outbox_operation(&op).await.map_err(storage)? {
             crate::calls::release_abandoned(state.storage.as_ref(), &id).await.map_err(storage)?;
-            return Ok((StatusCode::OK, Json(response(&state.lightning_backend, &op, false)?)));
+            return Ok((StatusCode::OK, Json(response_for_state(&state, &op, false).await?)));
         }
         // A different process may have claimed the row. Its current receipt
         // must keep the caller's spending fence in place.
         op = state.storage.get_outbox_operation(&id).await.map_err(storage)?
             .ok_or_else(|| storage("missing operation"))?;
     }
-    Ok((StatusCode::CONFLICT, Json(response(
-        &state.lightning_backend, &op, op.last_sent_at.is_some() || op.state == "acked",
-    )?)))
+    Ok((
+        StatusCode::CONFLICT,
+        Json(
+            response_for_state(
+                &state,
+                &op,
+                op.last_sent_at.is_some() || op.state == "acked",
+            )
+            .await?,
+        ),
+    ))
 }
 
 pub(super) async fn get_operation(
@@ -1271,11 +1366,14 @@ pub(super) async fn get_operation(
         .await
         .map_err(storage)?
         .ok_or_else(|| ApiError::NotFound("operation not found".into()))?;
-    Ok(Json(response(
-        &state.lightning_backend,
-        &op,
-        op.last_sent_at.is_some() || op.state == "acked",
-    )?))
+    Ok(Json(
+        response_for_state(
+            &state,
+            &op,
+            op.last_sent_at.is_some() || op.state == "acked",
+        )
+        .await?,
+    ))
 }
 
 /// Checkpoint the original operation before another compose clears its peer
@@ -1430,6 +1528,9 @@ pub(crate) fn free_reply_recoverable(op: &OutboxOperation) -> bool {
 async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), ApiError> {
     recover_budget(state, op).await?;
     let mut data = recovery(op)?;
+    if data.relay_control && matches!(op.state.as_str(), "acked" | "failed_paid") {
+        return Ok(());
+    }
     // Settlement evidence is monotonic even while proof retrieval is incomplete.
     if let Some(details) = data.settlement.as_ref().filter(|d| settlement_matches(op, &data, d)) {
         op.settled_msat = i64::try_from(details.amount_msat).map_err(storage)?;
@@ -1803,7 +1904,11 @@ pub async fn reconcile_operations(state: &Arc<AppState>) -> Result<(), ApiError>
                     held::restore_plaintext(state, &op, &data, &id).await;
                 }
             }
-            if op.state == "paid" || handover_deferred(&op) {
+            if recovery(&op)?.relay_control {
+                relay::stop_control(state, &mut op).await?;
+            } else if recovery(&op)?.relay.is_some() {
+                relay::resume(state, &mut op, None).await?;
+            } else if op.state == "paid" || handover_deferred(&op) {
                 recover_paid(state, &mut op).await?;
             }
             Ok(())
@@ -2027,6 +2132,9 @@ async fn compact_terminal_operations(
             }
             let compacted_fee_paid_msat = reported_fee_paid_msat(&state.lightning_backend, &op, &data);
             let receipt = Recovery {
+                relay_control: data.relay_control,
+                relay_reply: data.relay_reply,
+                relay: data.relay,
                 call_price_changed: data.call_price_changed,
                 call_cleanup_done: data.call_cleanup_done,
                 ldk_fee_evidence: data.ldk_fee_evidence,

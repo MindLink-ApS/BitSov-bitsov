@@ -2464,6 +2464,9 @@ async fn unprivileged_non_admission_invoice_request_is_refused_not_issued() {
 
 // ── Price query handler tests ──────────────────────────────
 
+#[path = "relay_prices.rs"]
+mod relay_prices;
+
 #[tokio::test]
 async fn unprivileged_price_table_does_not_update_peer_price_cache() {
     let peer_id = test_peer_id();
@@ -3138,6 +3141,7 @@ fn demo_pre_payment_frames_count_without_retaining_strangers() {
                     connection: Arc::new(no_hello_connection()),
                 },
                 ControlEvent::MessageAcked {
+                    relay: None,
                     paid_until_ms: None,
                     duplicate: false,
                     peer_id,
@@ -3188,6 +3192,7 @@ fn demo_pre_payment_frames_count_without_retaining_strangers() {
                     privileged,
                 },
                 ControlEvent::LightningInfoReceived {
+                    relay_pointer: None,
                     peer_id,
                     ln_pubkey: "private-ln-key".into(),
                     ln_addr: Some("192.0.2.123:9735".into()),
@@ -4019,6 +4024,7 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
         .unwrap();
     match event {
         ControlEvent::LightningInfoReceived {
+            relay_pointer: None,
             ln_pubkey,
             identity_sig,
             ..

@@ -1372,6 +1372,13 @@ pub struct RelayConfig {
     #[serde(default)]
     pub enabled: bool,
 
+    /// Experimental paid relay fallback; available on signet and regtest only.
+    #[serde(default)]
+    pub client_enabled: bool,
+    /// Settled contact serving this node's recipient binding (hex node id).
+    #[serde(default)]
+    pub client_relay: Option<String>,
+
     /// Path to the durable relay SQLite DB (P8.1 / design SEAM-C). Ignored unless
     /// `enabled = true`.
     ///
@@ -1942,6 +1949,7 @@ impl NodeConfig {
     /// Start-time network policy: refuse an unapproved mainnet, then a known
     /// server URL on another network. Reads no file and contacts no source.
     pub(crate) fn validate_bitcoin_network(&self) -> anyhow::Result<()> {
+        self.validate_relay_client()?;
         self.refuse_unapproved_mainnet()?;
         self.refuse_known_chain_url_on_another_network()
     }
@@ -2051,7 +2059,20 @@ impl NodeConfig {
         );
     }
 
+    pub(crate) fn validate_relay_client(&self) -> anyhow::Result<()> {
+        if self.relay.client_enabled {
+            anyhow::ensure!(matches!(self.lightning.bitcoin_network().as_deref(), Some("signet" | "regtest")),
+                "relay client is experimental and requires signet or regtest; mainnet is unavailable");
+            if let Some(relay) = &self.relay.client_relay {
+                konsensus_core::NodeId::from_hex(relay)
+                    .map_err(|_| anyhow::anyhow!("relay client_relay must be a node id"))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        self.validate_relay_client()?;
         // `[network].tier` is what peers see; it must not contradict `tier`.
         let expected_tier = self.tier.to_sovereignty_tier();
         if self.network.tier != expected_tier {
