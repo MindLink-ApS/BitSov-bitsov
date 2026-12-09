@@ -485,6 +485,7 @@ async fn file_cap_refusal_emits_one_event_without_payment() {
     let lightning = Arc::new(CountingLightning::default());
     let state = test_state_with_lightning(lightning.clone());
     let peer = NodeId::from_bytes([0x33; 32]);
+    contact_price_table(&state, peer).await;
     let file = konsensus_storage::FileRecord {
         id: "test-file".into(),
         filename: "hi.txt".into(),

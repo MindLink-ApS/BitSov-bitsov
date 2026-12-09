@@ -162,6 +162,9 @@ async fn calendar_readmission_queue_error_reports_all_settled_principal() {
                 .initiate_session(&earlier_peer, &earlier_target.prekey_bundle().await)
                 .await
                 .unwrap();
+            // The attendees' prices, as their tables on connect give them.
+            common::contact_price_table(&state, peer).await;
+            common::contact_price_table(&state, earlier_peer).await;
             let attendees = if fanout {
                 vec![earlier_peer.to_hex(), peer.to_hex()]
             } else {
@@ -234,12 +237,25 @@ async fn calendar_readmission_queue_error_reports_all_settled_principal() {
                 actual_principal, spent,
                 "admission plus calendar payment settled"
             );
-            assert_eq!(status, StatusCode::BAD_GATEWAY, "{json}");
-            assert_eq!(json["code"], "payment_settled_send_incomplete");
-            // Error accounting includes both settled payments, without inflating the message proof.
+            let envelope_reason = if action == "rsvp" {
+                // A single send: the settled-but-incomplete error.
+                assert_eq!(status, StatusCode::BAD_GATEWAY, "{json}");
+                assert_eq!(json["code"], "payment_settled_send_incomplete");
+                json["error"].as_str().unwrap().to_string()
+            } else {
+                // An invite or update: this attendee fails alone, settled, and
+                // the action returns every receipt instead of an error a retry
+                // would pay again.
+                assert_eq!(status, StatusCode::OK, "{json}");
+                assert_eq!(json["failed_for"], serde_json::json!([peer.to_hex()]), "{json}");
+                assert_eq!(json["failures"][0]["payment"], "settled", "{json}");
+                assert_eq!(json["failures"][0]["amount_msat"], 2000, "admission plus message: {json}");
+                json["failures"][0]["reason"].as_str().unwrap().to_string()
+            };
+            // Accounting includes both settled payments, without inflating the message proof.
             assert_eq!(
                 json["amount_msat"], spent,
-                "calendar error includes paid admission: {json}"
+                "calendar result includes paid admission: {json}"
             );
             if let Some(fee) = json.get("max_routing_fee_msat") {
                 assert_eq!(
@@ -257,10 +273,7 @@ async fn calendar_readmission_queue_error_reports_all_settled_principal() {
                 envelopes[0].payment_proof.amount_msat, 1000,
                 "admission cannot inflate the message proof"
             );
-            assert!(json["error"]
-                .as_str()
-                .unwrap()
-                .contains(&envelopes[0].id.to_hex()));
+            assert!(envelope_reason.contains(&envelopes[0].id.to_hex()), "{envelope_reason}");
             sqlx::raw_sql("DROP TRIGGER fail_prepare")
                 .execute(db.pool())
                 .await

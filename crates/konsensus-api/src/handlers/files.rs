@@ -488,12 +488,13 @@ async fn send_file_inner(
         .map_err(|e| ApiError::BadRequest(format!("invalid recipient: {e}")))?;
     let recipient = Recipient::Node(peer_id);
 
-    // Pricing for file transfer
-    let price_msat = state
-        .pricing
-        .get_price_msat(KIND_FILE_REF)
-        .await
-        .map_err(crate::error::pricing_error)?;
+    // A missing file is 404 whatever the recipient's state: check it before
+    // asking the recipient for its price (the bytes are not kept across that).
+    drop(load_file(&state, &auth, &file_id).await?);
+
+    // The recipient's price for a file, never ours: a keysend below its price
+    // settles and is then refused. Unknown → 409 peer_price_unknown, unpaid.
+    let price_msat = super::messages::session_peer_price(&state, &peer_id, KIND_FILE_REF).await?;
 
     let all_in = super::messages::caps::check_payment(&state, super::messages::caps::payable(price_msat), req.max_routing_fee_msat, req.max_total_msat)?;
     *ceiling.lock().unwrap_or_else(|e| e.into_inner()) = Some(all_in - super::messages::caps::payable(price_msat));

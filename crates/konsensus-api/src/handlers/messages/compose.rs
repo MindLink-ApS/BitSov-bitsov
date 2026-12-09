@@ -230,6 +230,16 @@ async fn quoted_price(state: &AppState, peer: &NodeId, kind: u16, tip: &mut Opti
     Ok(super::caps::payable(price))
 }
 
+/// The price to pay a peer we hold a session with for `kind`, as
+/// [`quoted_price`] gives it for an established conversation: the peer's
+/// fresh price, else its answer to a `PriceQuery`, else `409
+/// peer_price_unknown` with nothing paid (an offline peer gets 400). Never
+/// this node's own tariff, unless that is zero. For sends that only go over
+/// an existing session (files, calendar).
+pub(crate) async fn session_peer_price(state: &AppState, peer: &NodeId, kind: u16) -> Result<u64, ApiError> {
+    quoted_price(state, peer, kind, &mut None, false).await
+}
+
 /// Maximum plaintext message size: 1 MiB.
 const MAX_PLAINTEXT_LEN: usize = 1024 * 1024;
 
@@ -3668,13 +3678,13 @@ async fn compose_room_member(
                     "skipping room member: payment proof unavailable (offline?)"
                 );
                 state.audit_log.membrane().outbound_refused(&e, Some(&Recipient::Node(member)), Some(ctx.kind), None);
-                return match e {
+                return match e.payment_state() {
                     ApiError::PaymentUnresolved(_) if admission.readmission_blocks_message => {
                         ctx.debit.settled(&member.to_hex(), admission.settled_msat.saturating_sub(admission.readmission_msat));
                         RoomMemberOutcome::stopped(member, "unknown", 0, "Admission outcome unresolved; message was not dispatched; do not retry".into())
                     },
                     ApiError::PaymentUnresolved(_) => RoomMemberOutcome::stopped(member, "unknown", price_msat, "Payment outcome unresolved; do not retry".into()),
-                    ApiError::PaymentProofUnavailable { amount_msat, reason } => RoomMemberOutcome::stopped(member, "settled", amount_msat.saturating_sub(admission.readmission_msat), reason),
+                    ApiError::PaymentProofUnavailable { amount_msat, reason } => RoomMemberOutcome::stopped(member, "settled", amount_msat.saturating_sub(admission.readmission_msat), reason.clone()),
                     _ => RoomMemberOutcome::stopped(member, "refused", 0, "Payment was not dispatched or was confirmed failed".into()),
                 };
             }

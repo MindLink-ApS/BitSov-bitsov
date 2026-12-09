@@ -235,6 +235,7 @@ async fn paying_node() -> (Arc<AppState>, Arc<CountingLightning>, String) {
     let ln = Arc::new(CountingLightning::default());
     let mut state = test_state_with_lightning(Arc::clone(&ln) as Arc<_>);
     let peer_id = setup_e2ee_session(&state.session_manager).await;
+    common::contact_price_table(&state, peer_id).await;
     let invoice_requests = state.invoice_requests.clone();
     Arc::get_mut(&mut state).unwrap().transport =
         Arc::new(ConnectedStubTransport::new(vec![peer_id], invoice_requests));
