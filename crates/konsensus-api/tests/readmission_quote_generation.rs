@@ -251,6 +251,23 @@ async fn an_unknown_price_after_a_reconnect_is_refused_before_any_quote() {
     assert_eq!(net.spent().await, 0, "nothing was paid");
 }
 
+/// The same contact, restored without sessions, after the owner asked for its
+/// signed quote: the send is priced from that quote and pays it once
+/// (admission + message), with no second quote.
+#[tokio::test]
+async fn an_unknown_price_is_taken_from_the_contacts_signed_quote() {
+    let net = net_with(false).await;
+    let quote = serde_json::json!({"recipient": net.contact.peer.to_hex()});
+    let (status, body) = net.post("/api/v1/messages/first-contact/quote", quote).await;
+    assert_eq!(status, 200, "{body}");
+    let (admission, message) = (body["admission_msat"].as_u64().unwrap(), body["message_msat"].as_u64().unwrap());
+    let (status, body) = net.compose(&uuid::Uuid::new_v4().to_string(), 4_000).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!((body["amount_msat"].as_u64(), body["readmission_msat"].as_u64()), (Some(message), Some(admission)), "{body}");
+    assert_eq!(net.spent().await, admission + message, "admission and message, once each");
+    assert_eq!(net.contact.quotes.load(Ordering::SeqCst), 1, "the quote the owner saw is the one paid");
+}
+
 #[tokio::test]
 async fn reconnect_during_readmission_quote_response_pays_nothing() {
     let net = net().await;
