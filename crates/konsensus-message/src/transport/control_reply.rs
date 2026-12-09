@@ -102,6 +102,25 @@ impl Connection {
         true
     }
 
+    /// Privilege is decided from the whitelist during the handshake, before
+    /// registration, and `add_to_whitelist` promotes only a registered
+    /// connection. A peer whitelisted in that gap stayed unprivileged on this
+    /// side while the other side held a privileged, live link and never
+    /// redialed. Call right after a successful [`Self::register`]:
+    /// `add_to_whitelist` writes the whitelist before it looks up `peers`, and
+    /// this reads the whitelist after the connection is in `peers`, so one of
+    /// the two always sees the other. `peer` is the handshake-authenticated node
+    /// id; only the owner's whitelist can promote it.
+    pub(super) async fn privileged_after_register(&self, peer: &NodeId, whitelist: &SharedWhitelist) -> bool {
+        let listed = whitelist.read().await.contains(peer);
+        let mut state = self.lock().await;
+        if listed && !state.privileged {
+            state.privileged = true;
+            info!(peer = %peer, "peer whitelisted during its handshake: registered privileged");
+        }
+        state.privileged
+    }
+
     pub(super) async fn lock(&self) -> tokio::sync::MutexGuard<'_, PeerConnection> {
         self.state.lock().await
     }
