@@ -61,6 +61,13 @@
 //!   binding, the `spend` scope, the owner subject and an admitted call.
 //!   Functionally gated; see `call_media.rs`.
 
+// Reuse the integration fixtures for tests of private message state helpers.
+#[cfg(test)]
+extern crate self as konsensus_api;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+pub(crate) mod test_common;
+
 pub mod audit;
 pub mod auth;
 pub mod auth_challenge;

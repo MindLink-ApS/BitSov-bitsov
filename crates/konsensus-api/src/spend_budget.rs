@@ -696,7 +696,19 @@ impl GrantBudget {
 
     /// Called only after consuming a durable pending recipient, exactly once.
     pub(crate) fn record_outcome(&mut self, reserved: u64, actual: u64, now: i64) {
+        self.record_resolution(reserved, actual, now, false);
+    }
+
+    /// [`Self::record_outcome`], told whether the release was a refusal
+    /// proven to have paid nothing (refused before dispatch, no payment hash).
+    /// Such a refusal is not a failed payment: it neither counts toward the
+    /// consecutive-failure pause nor resets it. A retry after "retry shortly"
+    /// must not pause the grant. Failed and unknown payments still count.
+    pub(crate) fn record_resolution(&mut self, reserved: u64, actual: u64, now: i64, refused_unpaid: bool) {
         if reserved == 0 && actual == 0 {
+            return;
+        }
+        if actual == 0 && refused_unpaid {
             return;
         }
         if actual == 0 {
@@ -1539,6 +1551,34 @@ mod breaker_boundaries {
             amount_msat: msat,
         }]
     }
+    fn default_budget() -> GrantBudget {
+        GrantBudget::from_terms(&GrantTerms::new(10_000_000))
+    }
+
+    #[test]
+    fn refusals_that_paid_nothing_never_pause_the_grant() {
+        let mut b = default_budget();
+        for _ in 0..10 {
+            b.record_resolution(1_000, 0, 100, true);
+        }
+        assert!(!b.breaker_state.paused, "ten handover refusals do not pause");
+        assert_eq!(b.breaker_status(100).consecutive_failures, 0);
+    }
+
+    #[test]
+    fn a_refusal_between_failures_neither_counts_nor_resets() {
+        let mut b = default_budget();
+        b.record_outcome(1_000, 0, 100);
+        b.record_resolution(1_000, 0, 101, true);
+        b.record_outcome(1_000, 0, 102);
+        assert_eq!(b.breaker_status(102).consecutive_failures, 2);
+        // Real failures still pause at the limit.
+        for now in 103..106 {
+            b.record_outcome(1_000, 0, now);
+        }
+        assert!(b.breaker_state.paused, "five real failures pause");
+    }
+
     #[test]
     fn rolling_limits_count_fanout_and_do_not_refund_failed_attempts() {
         let mut b = budget();

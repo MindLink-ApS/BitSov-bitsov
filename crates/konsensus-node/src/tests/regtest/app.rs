@@ -450,6 +450,7 @@ impl App {
                 .map(|m| m as Arc<dyn konsensus_api::call_media::CallMediaPort>),
             recovery_dir: None,
             gossip_validator: None,
+            message_runtime: Default::default(),
             file_staging: Default::default(),
         });
 
