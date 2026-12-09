@@ -74,13 +74,17 @@ pub struct PeerPriceResponse {
     pub peer_id: String,
     /// Prices per kind category in millisatoshis.
     pub prices: HashMap<String, u64>,
-    /// Block height at which prices were computed.
+    /// Block height at which the full price table was computed. A `kind:<n>`
+    /// price answered on its own (PriceResponse) has its own height, not this
+    /// one, and is paid only while that answer is fresh.
     pub block_height: u64,
-    /// How many blocks this table is valid for (0 = until replaced).
+    /// How many blocks the full table is valid for (0 = until replaced).
     pub valid_blocks: u32,
-    /// Seconds since this table was received.
+    /// Seconds since the full table was received (not a per-kind answer).
     pub age_secs: u64,
-    /// Whether this table is considered stale (block height or wall-clock).
+    /// Whether the full table is considered stale (block height or
+    /// wall-clock). A per-kind answer can be fresh while the table is stale,
+    /// and the other way round.
     pub stale: bool,
 }
 
@@ -250,7 +254,7 @@ async fn list_peer_pricing(
     // Without a tip, no table's block validity can be checked: list them all
     // as stale rather than compare against height 0.
     let block_height = state.chain.get_block_height().await.ok().filter(|h| *h > 0);
-    let max_age = std::time::Duration::from_secs(3600);
+    let max_age = konsensus_pricing::peer_prices::MAX_TABLE_AGE;
     let entries = state.peer_prices.all_entries().await;
 
     let mut responses: Vec<PeerPriceResponse> = entries
@@ -281,7 +285,7 @@ async fn get_peer_pricing(
         .map_err(|e| ApiError::BadRequest(format!("invalid peer ID: {e}")))?;
 
     let block_height = state.chain.get_block_height().await.ok().filter(|h| *h > 0);
-    let max_age = std::time::Duration::from_secs(3600);
+    let max_age = konsensus_pricing::peer_prices::MAX_TABLE_AGE;
 
     let entry = state
         .peer_prices

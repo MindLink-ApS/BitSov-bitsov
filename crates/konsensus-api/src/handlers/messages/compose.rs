@@ -258,7 +258,7 @@ const MAX_SEND_TIMESTAMPS: usize = 10_000;
 
 /// Maximum age for cached peer prices. If a peer's announced price table
 /// is older than this, fall back to our own pricing engine.
-pub(super) const MAX_PRICE_AGE: Duration = Duration::from_secs(3600);
+pub(super) const MAX_PRICE_AGE: Duration = konsensus_pricing::peer_prices::MAX_TABLE_AGE;
 
 /// Maximum number of members a single room compose may fan out to.
 ///

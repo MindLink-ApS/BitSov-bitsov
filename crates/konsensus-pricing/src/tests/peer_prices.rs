@@ -133,6 +133,7 @@ fn entry_staleness_wall_clock() {
         valid_blocks: 0,
         // Use Instant::now() — it's always "just received"
         received_at: Instant::now(),
+        kind_validity: Default::default(),
         trust_discount: 0.0,
     };
     // With a very long max_age, not stale
@@ -201,9 +202,14 @@ async fn update_kind_price_updates_existing_entry() {
     assert_eq!(cache.get_peer_price(&peer, 0).await, Some(25));
     // Files should be unchanged
     assert_eq!(cache.get_peer_price(&peer, 200).await, Some(100));
-    // Block height should be updated
+    // The answer has its own height; the table, and every kind it prices,
+    // keeps the table's.
     let entry = cache.get_peer_entry(&peer).await.unwrap();
-    assert_eq!(entry.block_height, 886_050);
+    assert_eq!(entry.block_height, 886_000);
+    assert_eq!(entry.validity_for_kind(0).block_height, 886_050);
+    for kind in [1, 200] {
+        assert_eq!(entry.validity_for_kind(kind).block_height, 886_000, "kind {kind}");
+    }
 }
 
 #[tokio::test]
@@ -775,5 +781,140 @@ async fn a_stored_non_finite_discount_prices_at_the_full_tariff() {
         cache.update(peer, prices, 886_000, 144, discount).await;
         assert_eq!(cache.get_discounted_peer_price(&peer, 0).await, Some(3_000), "discount {discount}");
         assert_eq!(cache.get_trust_discount(&peer).await, 0.0, "discount {discount}");
+    }
+}
+
+// ── Each price is as fresh as its own key ──────────────────────────
+
+/// An answer for one kind never makes an earlier, expired answer for another
+/// kind fresh: the expired one is not a price, so it is asked again.
+#[tokio::test]
+async fn a_fresh_kind_answer_never_makes_an_expired_sibling_fresh() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(1);
+    let max_age = std::time::Duration::from_secs(3600);
+    cache.update_kind_price(peer, 1, 1_000, 850_000).await;
+    cache.entries.write().await.get_mut(&peer).unwrap().kind_validity.get_mut(&kind_key(1)).unwrap().received_at =
+        Instant::now() - std::time::Duration::from_secs(3601);
+    assert_eq!(cache.get_fresh_peer_price(&peer, 1, 850_000, max_age).await, None, "expired by age");
+    cache.update_kind_price(peer, 0, 2_000, 850_000).await;
+    assert_eq!(cache.get_fresh_peer_price(&peer, 0, 850_000, max_age).await, Some(2_000));
+    assert_eq!(cache.get_fresh_peer_price(&peer, 1, 850_000, max_age).await, None, "kind 1 is still expired");
+    assert_eq!(cache.get_fresh_discounted_peer_price(&peer, 1, 850_000, max_age).await, None);
+
+    // The same by height: kind 1 answered at a height that has since expired.
+    let cache = PeerPriceCache::new();
+    cache.update_kind_price(peer, 1, 1_000, 849_000).await;
+    cache.update_kind_price(peer, 0, 2_000, 850_000).await;
+    assert_eq!(cache.get_fresh_peer_price(&peer, 0, 850_000, max_age).await, Some(2_000));
+    assert_eq!(cache.get_fresh_peer_price(&peer, 1, 850_000, max_age).await, None, "kind 1 expired at 849,144");
+}
+
+/// A kind answer never makes an expired table fresh for the kinds it prices.
+#[tokio::test]
+async fn a_kind_answer_never_makes_an_expired_table_fresh() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(1);
+    let max_age = std::time::Duration::from_secs(3600);
+    cache.update(peer, HashMap::from([("communication".into(), 1_000), ("files_media".into(), 100)]), 849_000, 144, 0.0).await;
+    cache.update_kind_price(peer, 0, 2_000, 850_000).await;
+    assert_eq!(cache.get_fresh_peer_price(&peer, 0, 850_000, max_age).await, Some(2_000));
+    assert_eq!(cache.get_fresh_peer_price(&peer, 1, 850_000, max_age).await, None, "long-form: the table expired");
+    assert_eq!(cache.get_fresh_peer_price(&peer, 200, 850_000, max_age).await, None, "files: the table expired");
+}
+
+/// A full table sets every key: answers held before it are replaced with it.
+#[tokio::test]
+async fn a_full_table_sets_every_key() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(1);
+    let max_age = std::time::Duration::from_secs(3600);
+    cache.update_kind_price(peer, 1, 1_000, 850_000).await;
+    cache.update(peer, HashMap::from([("communication".into(), 3_000)]), 850_010, 144, 0.0).await;
+    let entry = cache.get_peer_entry(&peer).await.unwrap();
+    assert!(entry.kind_validity.is_empty());
+    assert_eq!(entry.validity_for_kind(1).block_height, 850_010);
+    assert_eq!(cache.get_fresh_peer_price(&peer, 1, 850_010, max_age).await, Some(3_000));
+}
+
+/// An expired answer for a kind is not a price: the kind is asked again, never
+/// priced at the table's category, even with the table still fresh.
+#[tokio::test]
+async fn an_expired_kind_answer_never_falls_back_to_the_category() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(1);
+    let max_age = std::time::Duration::from_secs(3600);
+    cache.update(peer, HashMap::from([("communication".into(), 1_000)]), 850_000, 0, 0.0).await;
+    cache.update_kind_price(peer, 1, 9_000, 850_000).await;
+    assert_eq!(cache.get_fresh_peer_price(&peer, 1, 850_000, max_age).await, Some(9_000));
+    cache.entries.write().await.get_mut(&peer).unwrap().kind_validity.get_mut(&kind_key(1)).unwrap().received_at =
+        Instant::now() - std::time::Duration::from_secs(3601);
+    assert_eq!(cache.get_fresh_peer_price(&peer, 1, 850_000, max_age).await, None, "not the category's 1,000");
+    assert_eq!(cache.get_fresh_discounted_peer_price(&peer, 1, 850_000, max_age).await, None);
+    assert_eq!(cache.get_fresh_peer_price(&peer, 0, 850_000, max_age).await, Some(1_000), "chat keeps the table");
+}
+
+/// The admission floor holds only while its table does. A fresh answer for a
+/// kind, with the table that gave a floor expired, is no price: the floor is
+/// never read as 0.
+#[tokio::test]
+async fn a_fresh_kind_answer_with_an_expired_floor_is_no_price() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(1);
+    let max_age = std::time::Duration::from_secs(3600);
+    cache.update(peer, HashMap::from([("communication".into(), 1_000), (ADMISSION_FLOOR_KEY.into(), 5_000)]), 850_000, 144, 0.5).await;
+    cache.update_kind_price(peer, 1, 2_000, 850_100).await;
+    assert_eq!(cache.get_fresh_discounted_peer_price(&peer, 1, 850_100, max_age).await, Some(5_000), "floored while the table holds");
+    // The table expires (850,144); the answer (850,100 + 144) does not.
+    assert_eq!(cache.get_fresh_discounted_peer_price(&peer, 1, 850_200, max_age).await, None);
+    assert_eq!(cache.get_fresh_peer_price(&peer, 1, 850_200, max_age).await, None);
+    // With no floor ever given, the fresh answer alone is the price.
+    let cache = PeerPriceCache::new();
+    cache.update(peer, HashMap::from([("communication".into(), 1_000)]), 850_000, 144, 0.0).await;
+    cache.update_kind_price(peer, 1, 2_000, 850_100).await;
+    assert_eq!(cache.get_fresh_discounted_peer_price(&peer, 1, 850_200, max_age).await, Some(2_000));
+}
+
+/// Set back when the full table of `peer` was received.
+async fn age_table(cache: &PeerPriceCache, peer: &NodeId, secs: u64) {
+    cache.entries.write().await.get_mut(peer).unwrap().received_at = Instant::now() - std::time::Duration::from_secs(secs);
+}
+
+/// A caller that wants a recent answer (a call quote, or a paid minute's
+/// renewal: under a minute old) gets a fresh answer while the table that gave
+/// the floor is still valid, however long ago that table came, for a zero and
+/// a positive floor alike: the floor holds as long as the table
+/// ([`MAX_TABLE_AGE`] or its blocks), never as long as the caller's answer
+/// age. Past either, a kind answered on its own is no price, never floor 0.
+#[tokio::test]
+async fn a_recent_answer_is_priced_while_the_floors_table_holds() {
+    use konsensus_core::kind::{KIND_CALL_BLOCK, KIND_CALL_INVITE};
+    let minute = std::time::Duration::from_secs(60);
+    let peer = test_node_id(1);
+    for floor in [0, 5_000] {
+        for kind in [KIND_CALL_INVITE, KIND_CALL_BLOCK] {
+            let cache = PeerPriceCache::new();
+            let table = || HashMap::from([("communication".into(), 1_000), (ADMISSION_FLOOR_KEY.into(), floor)]);
+            cache.update(peer, table(), 850_000, 144, 0.25).await;
+            age_table(&cache, &peer, 61).await;
+            cache.update_kind_price(peer, kind, 2_000, 850_000).await;
+            let expected = cache.get_discounted_peer_price(&peer, kind).await.unwrap();
+            assert!(expected >= floor);
+            let fresh = cache.get_fresh_discounted_peer_price(&peer, kind, 850_000, minute).await;
+            assert_eq!(fresh, Some(expected), "floor {floor}, kind {kind}: a 60 s answer on a 61 s table");
+            assert_eq!(cache.get_fresh_peer_price(&peer, kind, 850_000, minute).await, Some(2_000));
+            // The table itself is older than the caller wants: its own kinds are not priced.
+            assert_eq!(cache.get_fresh_peer_price(&peer, 0, 850_000, minute).await, None);
+            // Past the table's own age: no price.
+            age_table(&cache, &peer, MAX_TABLE_AGE.as_secs() + 1).await;
+            assert_eq!(cache.get_fresh_discounted_peer_price(&peer, kind, 850_000, minute).await, None, "floor {floor}, kind {kind}: 3,601 s");
+            // Past the table's height (850,144), with the answer still valid: no price.
+            let answer_tip = 850_145;
+            let cache2 = PeerPriceCache::new();
+            cache2.update(peer, table(), 850_000, 144, 0.25).await;
+            cache2.update_kind_price(peer, kind, 2_000, 850_100).await;
+            assert!(cache2.get_fresh_discounted_peer_price(&peer, kind, 850_144, minute).await.is_some());
+            assert_eq!(cache2.get_fresh_discounted_peer_price(&peer, kind, answer_tip, minute).await, None, "floor {floor}, kind {kind}: table height expired");
+        }
     }
 }
