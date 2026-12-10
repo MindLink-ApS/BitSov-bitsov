@@ -128,9 +128,45 @@ async fn publish_offer(
     // Issuance has checked the flat .txt porch path before any filesystem write.
     std::fs::create_dir_all(dir)
         .map_err(|e| ApiError::Internal(format!("failed to create content directory: {e}")))?;
-    std::fs::write(dir.join(&offer.path[1..]), bytes)
+    write_atomically(&dir.join(&offer.path[1..]), &bytes)
         .map_err(|e| ApiError::Internal(format!("failed to write offer: {e}")))?;
     Ok(Json(PublishResponse { offer, offer_id }))
+}
+
+/// Write a temporary file in the target's directory, then rename it over the
+/// target, so a concurrent porch read sees the old offer or the new one, never
+/// a partial file. The temporary name ends in `.tmp`, which the porch never
+/// serves, and the file is removed if any step fails.
+fn write_atomically(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = target
+        .parent()
+        .ok_or_else(|| std::io::Error::other("offer path has no parent directory"))?;
+    let name = target
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("offer path has no file name"))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp = dir.join(format!(
+        ".{}.{}.{nanos}.tmp",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 async fn buy(
@@ -187,7 +223,7 @@ where
     if held.is_some_and(|card| !card.node_id.eq_ignore_ascii_case(&req.offer.seller)) {
         return Err(invalid("cached card node_id does not match offer seller"));
     }
-    let signed = req.offer.signed_canonical_bytes().map_err(invalid)?;
+    let signed = req.offer.identity_bytes().map_err(invalid)?;
     let offer_id = req.offer.offer_id().map_err(invalid)?;
     // Reuse browse/compose's routing policy for the signed principal; a caller's
     // fee cap may tighten, never widen, it. Bound the principal separately so
@@ -218,7 +254,7 @@ where
     } else {
         match CatalogueOffer::parse(&fetched.body).and_then(|served| {
             served.verify_signature()?;
-            served.signed_canonical_bytes()
+            served.identity_bytes()
         }) {
             Ok(bytes) if bytes == signed => None,
             Ok(_) => Some("served offer differs from presented signed offer".into()),
@@ -416,6 +452,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hex_case_flips_never_reach_paid_read() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let resign = |offer: &mut CatalogueOffer| {
+            let mut bytes = konsensus_core::catalogue_offer::DOMAIN_V1.to_vec();
+            bytes.extend_from_slice(&offer.canonical_json().unwrap());
+            offer.sig = hex::encode(key.sign(blake3::hash(&bytes).as_bytes()).to_bytes());
+        };
+        let mut sig = offer();
+        sig.sig = sig.sig.to_ascii_uppercase();
+        let mut seller = offer();
+        seller.seller = seller.seller.to_ascii_uppercase();
+        resign(&mut seller);
+        let mut sha = offer();
+        sha.artifact_sha256 = sha.artifact_sha256.to_ascii_uppercase();
+        resign(&mut sha);
+        for flipped in [sig, seller, sha] {
+            let paid_reads = AtomicUsize::new(0);
+            let mut req = request();
+            req.offer = flipped;
+            let result = buy_offer(
+                req,
+                NOW,
+                "regtest",
+                None,
+                RoutingFeePolicy::default(),
+                |_| async {
+                    paid_reads.fetch_add(1, Ordering::SeqCst);
+                    Err(ApiError::Internal("unexpected paid read".into()))
+                },
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(ApiError::Reasoned {
+                    reason: "offer_invalid",
+                    ..
+                })
+            ));
+            assert_eq!(paid_reads.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn offer_write_replaces_whole_file_and_leaves_no_temporary() {
+        let dir = std::env::temp_dir().join(format!(
+            "catalogue-write-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("offer-demo.txt");
+        let listing = || {
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        write_atomically(&target, b"first").unwrap();
+        write_atomically(&target, b"second offer").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second offer");
+        assert_eq!(listing(), ["offer-demo.txt"]);
+        // A failed rename (the target is a non-empty directory) keeps what was
+        // there and removes the temporary file.
+        let blocked = dir.join("blocked.txt");
+        std::fs::create_dir_all(blocked.join("inside")).unwrap();
+        assert!(write_atomically(&blocked, b"never").is_err());
+        assert!(blocked.join("inside").is_dir());
+        assert_eq!(listing(), ["blocked.txt", "offer-demo.txt"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn post_read_comparisons_keep_payment_evidence_and_caps() {
         let original = offer();
         let mut changed = original.clone();
@@ -430,6 +541,8 @@ mod tests {
         changed.verify_signature().unwrap();
         let mut invalid_sig = original.clone();
         invalid_sig.sig = "00".repeat(64);
+        let mut upper_sig = original.clone();
+        upper_sig.sig = upper_sig.sig.to_ascii_uppercase();
         for (status, body, valid) in [
             (
                 PageStatus::Ok,
@@ -444,6 +557,11 @@ mod tests {
             (
                 PageStatus::Ok,
                 serde_json::to_string(&invalid_sig).unwrap(),
+                false,
+            ),
+            (
+                PageStatus::Ok,
+                serde_json::to_string(&upper_sig).unwrap(),
                 false,
             ),
             (PageStatus::Ok, "not an offer".into(), false),

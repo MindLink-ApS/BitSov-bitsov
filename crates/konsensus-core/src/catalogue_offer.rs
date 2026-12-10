@@ -186,14 +186,24 @@ impl CatalogueOffer {
         Ok(*blake3::hash(&bytes).as_bytes())
     }
 
-    /// Canonical signed document, including `sig`, for identity and comparison.
+    /// The signed document as published and served (JSON including `sig`).
     pub fn signed_canonical_bytes(&self) -> Result<Vec<u8>, CatalogueOfferError> {
         serde_json::to_vec(self).map_err(|e| CatalogueOfferError::Malformed(e.to_string()))
     }
 
+    /// Identity of a signed offer: the canonical body followed by the decoded
+    /// signature bytes. Never the raw `sig` string, so no spelling of the
+    /// signature can give one signed offer two identities.
+    pub fn identity_bytes(&self) -> Result<Vec<u8>, CatalogueOfferError> {
+        let sig = decode_fixed::<64>(&self.sig).ok_or(CatalogueOfferError::InvalidSignature)?;
+        let mut bytes = self.canonical_json()?;
+        bytes.extend_from_slice(&sig);
+        Ok(bytes)
+    }
+
     pub fn offer_id(&self) -> Result<String, CatalogueOfferError> {
         Ok(hex::encode(
-            blake3::hash(&self.signed_canonical_bytes()?).as_bytes(),
+            blake3::hash(&self.identity_bytes()?).as_bytes(),
         ))
     }
 
@@ -225,6 +235,9 @@ impl CatalogueOffer {
         }
         if !is_https_url(&self.source) {
             return Err(CatalogueOfferError::InvalidField("source"));
+        }
+        if decode_fixed::<32>(&self.seller).is_none() {
+            return Err(CatalogueOfferError::InvalidKey);
         }
         if decode_fixed::<32>(&self.artifact_sha256).is_none() {
             return Err(CatalogueOfferError::InvalidField("artifact_sha256"));
@@ -275,12 +288,18 @@ impl CatalogueOffer {
             .map_err(|e| CatalogueOfferError::Malformed(e.to_string()))?;
         offer.ensure_size()?;
         offer.check_shape()?;
+        decode_fixed::<64>(&offer.sig).ok_or(CatalogueOfferError::InvalidSignature)?;
         Ok(offer)
     }
 }
 
+/// Lowercase hex only: one byte string has exactly one accepted spelling.
 fn decode_fixed<const N: usize>(value: &str) -> Option<[u8; N]> {
-    if value.len() != N * 2 {
+    if value.len() != N * 2
+        || !value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return None;
     }
     let mut bytes = [0; N];
@@ -379,10 +398,16 @@ mod tests {
         assert_eq!(parsed, offer);
         assert_eq!(parsed.offer_id().unwrap(), offer.offer_id().unwrap());
         assert_eq!(offer.seller, identity.node_id().to_hex());
+        let mut identity_bytes = offer.canonical_json().unwrap();
+        identity_bytes.extend_from_slice(&hex::decode(&offer.sig).unwrap());
+        assert_eq!(offer.identity_bytes().unwrap(), identity_bytes);
         assert_eq!(
             offer.offer_id().unwrap(),
-            hex::encode(blake3::hash(&offer.signed_canonical_bytes().unwrap()).as_bytes())
+            hex::encode(blake3::hash(&identity_bytes).as_bytes())
         );
+        // Compact and pretty documents carry one identity.
+        let compact = CatalogueOffer::parse(&serde_json::to_string(&offer).unwrap()).unwrap();
+        assert_eq!(compact.offer_id().unwrap(), offer.offer_id().unwrap());
         let mut changed = offer.clone();
         changed.sig = "00".repeat(64);
         assert_ne!(changed.offer_id().unwrap(), offer.offer_id().unwrap());
@@ -556,5 +581,43 @@ mod tests {
         let mut f = fields();
         f.artifact_sha256 = "zz".repeat(32);
         assert!(CatalogueOffer::issue_with_key(&SigningKey::from_bytes(&[7; 32]), f).is_err());
+    }
+
+    #[test]
+    fn uppercase_hex_in_sig_seller_or_artifact_is_refused_at_parse() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let mut sig = offer();
+        sig.sig = sig.sig.to_ascii_uppercase();
+        let mut seller = offer();
+        seller.seller = seller.seller.to_ascii_uppercase();
+        resign(&mut seller, &key);
+        let mut sha = offer();
+        sha.artifact_sha256 = sha.artifact_sha256.to_ascii_uppercase();
+        resign(&mut sha, &key);
+        for (flipped, error) in [
+            (sig, CatalogueOfferError::InvalidSignature),
+            (seller, CatalogueOfferError::InvalidKey),
+            (sha, CatalogueOfferError::InvalidField("artifact_sha256")),
+        ] {
+            let text = serde_json::to_string(&flipped).unwrap();
+            assert_eq!(CatalogueOffer::parse(&text).unwrap_err(), error);
+            assert_eq!(flipped.verify(NOW + 1, "regtest").unwrap_err(), error);
+        }
+        // One flipped letter is enough.
+        let mut one = offer();
+        let at = one.sig.find(|c: char| c.is_ascii_alphabetic()).unwrap();
+        let upper = one.sig[at..=at].to_ascii_uppercase();
+        one.sig.replace_range(at..=at, &upper);
+        assert_eq!(one.offer_id(), Err(CatalogueOfferError::InvalidSignature));
+        assert_eq!(
+            CatalogueOffer::parse(&serde_json::to_string(&one).unwrap()),
+            Err(CatalogueOfferError::InvalidSignature)
+        );
+        let mut f = fields();
+        f.artifact_sha256 = "AB".repeat(32);
+        assert_eq!(
+            CatalogueOffer::issue_with_key(&key, f).unwrap_err(),
+            CatalogueOfferError::InvalidField("artifact_sha256")
+        );
     }
 }

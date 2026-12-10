@@ -169,7 +169,7 @@ async fn expiry_network_caps_and_malformed_offers_never_spend() {
 }
 
 #[tokio::test]
-async fn cached_card_refuses_impersonation_but_accepts_seller_hex_case() {
+async fn cached_card_refuses_impersonation_and_seller_hex_case() {
     let (state, wallet, _dir) = fixture();
     let victim = SigningKey::from_bytes(&[7; 32]);
     let card = FrontDoorCard::issue_with_key(
@@ -210,24 +210,19 @@ async fn cached_card_refuses_impersonation_but_accepts_seller_hex_case() {
     assert_eq!(forged.seller, card.node_id);
     resign(&mut forged, &SigningKey::from_bytes(&[8; 32]));
     refused(&state, &wallet, json!({"offer": forged})).await;
-    // Same public key with a different spelling must pass the held-card check.
-    let mut mismatch = offer();
-    mismatch.seller = mismatch.seller.to_ascii_uppercase();
-    assert_ne!(mismatch.seller, card.node_id);
-    resign(&mut mismatch, &victim);
-    mismatch.verify(now(), "regtest").unwrap();
-    let (status, reply) = call(
-        &state,
-        "/api/v1/catalogue/buy",
-        json!({"offer": mismatch}),
-        vec![Scope::Spend],
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
-    assert_eq!(
-        reply["reason"], "porch_unreachable",
-        "valid seller reaches browse"
-    );
+    // The same public key spelled in uppercase is not a valid offer: only
+    // lowercase hex is accepted, so it is refused before any payment.
+    let mut upper = offer();
+    upper.seller = upper.seller.to_ascii_uppercase();
+    assert_ne!(upper.seller, card.node_id);
+    resign(&mut upper, &victim);
+    assert!(upper.verify(now(), "regtest").is_err());
+    refused(&state, &wallet, json!({"offer": upper})).await;
+    for field in ["sig", "artifact_sha256"] {
+        let mut flipped = serde_json::to_value(offer()).unwrap();
+        flipped[field] = json!(flipped[field].as_str().unwrap().to_ascii_uppercase());
+        refused(&state, &wallet, json!({"offer": flipped})).await;
+    }
     assert_eq!((wallet.money(), wallet.invoices()), (0, 0));
     assert_eq!(
         state.front_door.known.lock().await.get(&card.node_id),
