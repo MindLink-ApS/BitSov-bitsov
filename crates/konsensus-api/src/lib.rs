@@ -343,9 +343,6 @@ fn parse_cors_allowed_origins(raw: &str) -> Vec<HeaderValue> {
         .collect()
 }
 
-/// Start the API server.
-///
-/// Listens on the given address and serves until the shutdown signal fires.
 /// How often outbox recovery runs.
 pub const OPERATION_RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -376,6 +373,9 @@ pub fn spawn_operation_recovery(
     sweeps
 }
 
+/// Start the API server.
+///
+/// Listens on the given address and serves until the shutdown signal fires.
 pub async fn serve(
     addr: SocketAddr,
     state: Arc<AppState>,
