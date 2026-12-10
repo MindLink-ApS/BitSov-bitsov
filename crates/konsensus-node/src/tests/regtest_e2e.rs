@@ -25,6 +25,7 @@ mod app_grant;
 #[cfg(unix)]
 #[path = "regtest/peer_price.rs"]
 mod peer_price;
+#[cfg(unix)]
 #[path = "regtest/ai_peer_service.rs"]
 mod ai_peer_service;
 #[cfg(unix)]
@@ -43,6 +44,32 @@ where
     })
     .await
     .unwrap_or_else(|_| panic!("timeout: {label}"));
+}
+
+/// The hashes of every outgoing payment `wallet` holds now.
+async fn outgoing_hashes(wallet: &LdkProvider) -> std::collections::HashSet<String> {
+    wallet
+        .list_payments(500)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.direction == PaymentDirection::Outgoing)
+        .map(|p| p.payment_hash)
+        .collect()
+}
+
+/// For each outgoing payment `wallet` made since `before`, the contact hint
+/// hops the contact invoice path added to it (none for a plain invoice or a
+/// keysend).
+async fn contact_hops_added_since(wallet: &LdkProvider, before: &std::collections::HashSet<String>) -> Vec<usize> {
+    wallet
+        .list_payments(500)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.direction == PaymentDirection::Outgoing && !before.contains(&p.payment_hash))
+        .filter_map(|p| wallet.contact_invoice_hops_added(&p.payment_hash))
+        .collect()
 }
 
 async fn settle(a: &LdkProvider, hash: &str) {
@@ -2918,6 +2945,7 @@ async fn three_hop_line_with(recover: bool, stranger: bool) {
                 )
                 .await;
             assert_eq!(status, StatusCode::OK, "first-contact grant {i}->{j}: {body}");
+            let outgoing_before = outgoing_hashes(&wallets[i]).await;
             if stranger && j - i == 3 {
                 let d = *right[0].state.identity.node_id();
                 let proven = left[i].state.proven_ln_key(&d).await;
@@ -2936,11 +2964,30 @@ async fn three_hop_line_with(recover: bool, stranger: bool) {
                 assert_eq!(status, StatusCode::OK, "{body}");
                 assert_eq!(body["delivered"], true, "{body}");
                 assert_eq!(body["accepted"], true, "{body}");
+                // Paid by D's invoice over C's share: at least one contact hop
+                // was added to the invoice's own hints.
+                let added = contact_hops_added_since(&wallets[i], &outgoing_before).await;
+                println!("STRANGER FIRST CONTACT INVOICE hops_added={added:?}");
+                assert!(
+                    added.iter().any(|&n| n >= 1),
+                    "the stranger's first contact was not an invoice paid with contact hops: {added:?}"
+                );
                 return;
             }
             left[i]
                 .compose(&mut right[0], "settled contact fixture")
                 .await;
+            if j - i == 3 {
+                // The sessionless first contact must have been paid by D's
+                // invoice with contact hops added: delivery over three hops
+                // alone would also pass a keysend that carried the hops.
+                let added = contact_hops_added_since(&wallets[i], &outgoing_before).await;
+                println!("FIRST CONTACT INVOICE hops_added={added:?}");
+                assert!(
+                    added.iter().any(|&n| n >= 1),
+                    "A--D first contact was not an invoice paid with contact hops: {added:?}"
+                );
+            }
             right[0]
                 .compose(&mut left[i], "settled contact fixture reply")
                 .await;
