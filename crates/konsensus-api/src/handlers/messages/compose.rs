@@ -6067,6 +6067,7 @@ mod node_state_isolation_tests {
             recipient: peer,
             bolt11: "A's quote".into(),
             payment_hash: "A's payment".into(),
+            payee_binding: None,
         };
         cache_quote(
             &a,
@@ -6093,6 +6094,7 @@ mod node_state_isolation_tests {
                 recipient: peer,
                 bolt11: "B's quote".into(),
                 payment_hash: "B's payment".into(),
+                payee_binding: None,
             },
             now_unix() + 60,
             None,
