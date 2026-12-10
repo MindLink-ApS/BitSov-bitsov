@@ -36,6 +36,21 @@ pub const FUNDING_FEE_CAP_EXCEEDED: &str = "funding_fee_cap_exceeded";
 pub const CHANNEL_CAPACITY_EXCEEDED: &str = "CHANNEL_CAPACITY_EXCEEDED";
 pub const TOTAL_CHANNEL_CAPACITY_EXCEEDED: &str = "TOTAL_CHANNEL_CAPACITY_EXCEEDED";
 
+/// A private channel INTO the sharing node's proven Lightning key. The
+/// destination is implicit: a share cannot describe third-party channels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteHop {
+    pub src: String,
+    pub scid: u64,
+    pub fee_base_msat: u32,
+    pub fee_ppm: u32,
+    pub cltv_expiry_delta: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub htlc_minimum_msat: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub htlc_maximum_msat: Option<u64>,
+}
+
 /// Routing-fee authorization, independent of the recipient's principal price.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1031,6 +1046,22 @@ pub trait LightningProvider: Send + Sync {
     /// (e.g., LNbits is a wallet abstraction, not a full node).
     async fn get_node_pubkey(&self) -> Option<String> {
         None
+    }
+
+    /// Usable private channels into our own key; shared only with settled contacts.
+    async fn inbound_route_hops(&self) -> Vec<RouteHop> {
+        Vec::new()
+    }
+
+    /// Replace this settled identity's inbound channels. The caller must pass
+    /// AppState::proven_ln_key, never a merely identity-signed key. None clears
+    /// anything previously learned from this identity, including on proof loss.
+    async fn learn_contact_route_hops(
+        &self,
+        _identity: &crate::types::NodeId,
+        _proven_key: Option<&str>,
+        _hops: &[RouteHop],
+    ) {
     }
 
     /// Get a new on-chain Bitcoin address for funding this node's wallet.

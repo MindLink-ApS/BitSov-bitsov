@@ -136,11 +136,147 @@ async fn lightning_info_stores_identity_signed_pubkey() {
     let sig = lightning_binding::sign(&identity, &valid_ln_pubkey()).unwrap();
 
     let verified =
-        handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &sig, &pubkeys).await;
+        handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &sig, "", &pubkeys, &Default::default()).await;
 
     assert_eq!(verified.as_deref(), Some(valid_ln_pubkey().as_str()));
     let map = pubkeys.lock().await;
     assert_eq!(map[&peer_id], PeerLightningKey::Verified(valid_ln_pubkey()));
+}
+
+/// A Lightning key pair for key proofs: (secret, compressed hex pubkey).
+fn proving_ln_key(secret: u8) -> (bitcoin::secp256k1::SecretKey, String) {
+    let sk = bitcoin::secp256k1::SecretKey::from_slice(&[secret; 32]).unwrap();
+    let pk = bitcoin::secp256k1::PublicKey::from_secret_key(&bitcoin::secp256k1::Secp256k1::new(), &sk);
+    (sk, pk.to_string())
+}
+
+/// `key`'s proof that it names `named`.
+fn key_proof_for(sk: &bitcoin::secp256k1::SecretKey, named: &NodeId, key: &str) -> String {
+    key_proof::sign(sk, named, key).unwrap()
+}
+
+type PeerLnProofs = Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>>;
+
+/// Announce `key` from `identity` with `proof`; the key recorded as proven, if any.
+async fn announce_proven(identity: &NodeIdentity, key: &str, proof: &str, pubkeys: &PeerLnKeys, proofs: &PeerLnProofs) -> Option<String> {
+    let sig = lightning_binding::sign(identity, key).unwrap();
+    let verified = handle_lightning_info_received(identity.node_id(), key, &sig, proof, pubkeys, proofs).await;
+    assert_eq!(verified.as_deref(), Some(key), "the identity binding is accepted whatever the proof");
+    proofs.lock().await.get(identity.node_id()).cloned()
+}
+
+#[tokio::test]
+async fn lightning_info_with_a_key_proof_for_this_identity_is_recorded_as_proven() {
+    let (identity, peer_id) = signing_peer();
+    let (sk, key) = proving_ln_key(0x21);
+    let (pubkeys, proofs) = (empty_peer_ln_keys(), PeerLnProofs::default());
+    let proof = key_proof_for(&sk, &peer_id, &key);
+    assert_eq!(announce_proven(&identity, &key, &proof, &pubkeys, &proofs).await, Some(key.clone()));
+    assert_eq!(pubkeys.lock().await[&peer_id], PeerLightningKey::Verified(key));
+}
+
+#[tokio::test]
+async fn lightning_info_without_a_key_proof_is_bound_but_not_proven() {
+    let (identity, _) = signing_peer();
+    let (_, key) = proving_ln_key(0x22);
+    let (pubkeys, proofs) = (empty_peer_ln_keys(), PeerLnProofs::default());
+    assert_eq!(announce_proven(&identity, &key, "", &pubkeys, &proofs).await, None);
+}
+
+/// The key's holder named another identity: the announcing identity may claim
+/// the key (its binding verifies) but is not recorded as its proven holder.
+#[tokio::test]
+async fn lightning_info_with_a_key_proof_naming_another_identity_is_not_proven() {
+    let (identity, _) = signing_peer();
+    let (_, other) = signing_peer();
+    let (sk, key) = proving_ln_key(0x23);
+    let (pubkeys, proofs) = (empty_peer_ln_keys(), PeerLnProofs::default());
+    let proof = key_proof_for(&sk, &other, &key);
+    assert_eq!(announce_proven(&identity, &key, &proof, &pubkeys, &proofs).await, None);
+}
+
+/// An identity that claims a victim's Lightning key and replays the victim's
+/// own proof gets no proof; the victim's proof stands for the victim only.
+#[tokio::test]
+async fn lightning_info_replaying_another_identitys_key_proof_is_not_proven() {
+    let (victim, victim_id) = signing_peer();
+    let (attacker, attacker_id) = signing_peer();
+    let (sk, key) = proving_ln_key(0x24);
+    let (pubkeys, proofs) = (empty_peer_ln_keys(), PeerLnProofs::default());
+    let victims_proof = key_proof_for(&sk, &victim_id, &key);
+    assert_eq!(announce_proven(&victim, &key, &victims_proof, &pubkeys, &proofs).await, Some(key.clone()));
+    assert_eq!(announce_proven(&attacker, &key, &victims_proof, &pubkeys, &proofs).await, None);
+    let proofs = proofs.lock().await;
+    assert_eq!(proofs.get(&victim_id), Some(&key), "the victim's proof is untouched");
+    assert!(!proofs.contains_key(&attacker_id));
+}
+
+/// A proof by another Lightning key, or a proof of another key, is not this
+/// key's proof.
+#[tokio::test]
+async fn lightning_info_with_a_proof_by_or_for_another_key_is_not_proven() {
+    let (identity, peer_id) = signing_peer();
+    let (other_sk, other_key) = proving_ln_key(0x25);
+    let (_, key) = proving_ln_key(0x26);
+    let (pubkeys, proofs) = (empty_peer_ln_keys(), PeerLnProofs::default());
+    let by_other_key = key_proof_for(&other_sk, &peer_id, &key);
+    assert_eq!(announce_proven(&identity, &key, &by_other_key, &pubkeys, &proofs).await, None);
+    let of_other_key = key_proof_for(&other_sk, &peer_id, &other_key);
+    assert_eq!(announce_proven(&identity, &key, &of_other_key, &pubkeys, &proofs).await, None);
+}
+
+/// A later announcement of another key without that key's proof drops the
+/// earlier proof, and an unpayable one (unsigned, bad binding, malformed key)
+/// drops it too.
+#[tokio::test]
+async fn a_key_change_or_an_unpayable_announcement_drops_the_earlier_proof() {
+    let (identity, peer_id) = signing_peer();
+    let (sk, key) = proving_ln_key(0x27);
+    let (_, rotated) = proving_ln_key(0x28);
+    let (pubkeys, proofs) = (empty_peer_ln_keys(), PeerLnProofs::default());
+    let proof = key_proof_for(&sk, &peer_id, &key);
+    assert!(announce_proven(&identity, &key, &proof, &pubkeys, &proofs).await.is_some());
+    // Rotated to another key with the old key's proof: not proven.
+    assert_eq!(announce_proven(&identity, &rotated, &proof, &pubkeys, &proofs).await, None);
+    for unpayable in [(key.as_str(), Vec::new()), (key.as_str(), vec![0u8; 64]), ("02abcdef", lightning_binding::sign(&identity, &key).unwrap())] {
+        assert!(announce_proven(&identity, &key, &proof, &pubkeys, &proofs).await.is_some());
+        handle_lightning_info_received(&peer_id, unpayable.0, &unpayable.1, &proof, &pubkeys, &proofs).await;
+        assert_eq!(pubkeys.lock().await[&peer_id], PeerLightningKey::Unsigned);
+        assert!(!proofs.lock().await.contains_key(&peer_id), "an unpayable announcement leaves no proof");
+    }
+    // A key change with no proof at all drops it too.
+    assert!(announce_proven(&identity, &key, &proof, &pubkeys, &proofs).await.is_some());
+    assert_eq!(announce_proven(&identity, &rotated, "", &pubkeys, &proofs).await, None);
+}
+
+/// The same proven key announced again without a proof, or with one that does
+/// not verify, keeps the proof: one failed signature on the holder's side
+/// (its 1 s route hop refresh) must not unprove the key.
+#[tokio::test]
+async fn an_unproven_announcement_of_the_same_proven_key_keeps_the_proof() {
+    let (identity, peer_id) = signing_peer();
+    let (sk, key) = proving_ln_key(0x2b);
+    let (_, other) = signing_peer();
+    let (pubkeys, proofs) = (empty_peer_ln_keys(), PeerLnProofs::default());
+    let proof = key_proof_for(&sk, &peer_id, &key);
+    assert_eq!(announce_proven(&identity, &key, &proof, &pubkeys, &proofs).await, Some(key.clone()));
+    assert_eq!(announce_proven(&identity, &key, "", &pubkeys, &proofs).await, Some(key.clone()), "no proof");
+    let naming_other = key_proof_for(&sk, &other, &key);
+    assert_eq!(announce_proven(&identity, &key, &naming_other, &pubkeys, &proofs).await, Some(key.clone()), "a proof that does not verify");
+    assert_eq!(pubkeys.lock().await[&peer_id], PeerLightningKey::Verified(key));
+}
+
+/// We send our backend's signature as our proof only when it verifies for
+/// the key we advertise.
+#[test]
+fn our_key_proof_is_sent_only_when_it_verifies_for_our_key() {
+    let (_, node_id) = signing_peer();
+    let (sk, key) = proving_ln_key(0x29);
+    let (other_sk, _) = proving_ln_key(0x2a);
+    let good = key_proof_for(&sk, &node_id, &key);
+    assert_eq!(checked_key_proof(&node_id, &key, Some(good.clone())), good);
+    assert_eq!(checked_key_proof(&node_id, &key, Some(key_proof_for(&other_sk, &node_id, &key))), "");
+    assert_eq!(checked_key_proof(&node_id, &key, None), "");
 }
 
 #[tokio::test]
@@ -151,7 +287,7 @@ async fn lightning_info_unsigned_is_recorded_but_never_verified() {
     let pubkeys = empty_peer_ln_keys();
 
     let verified =
-        handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &[], &pubkeys).await;
+        handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &[], "", &pubkeys, &Default::default()).await;
 
     assert!(verified.is_none());
     assert_eq!(pubkeys.lock().await[&peer_id], PeerLightningKey::Unsigned);
@@ -163,9 +299,9 @@ async fn lightning_info_unsigned_replaces_earlier_verified_binding() {
     let (identity, peer_id) = signing_peer();
     let pubkeys = empty_peer_ln_keys();
     let sig = lightning_binding::sign(&identity, &valid_ln_pubkey()).unwrap();
-    handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &sig, &pubkeys).await;
+    handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &sig, "", &pubkeys, &Default::default()).await;
 
-    handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &[], &pubkeys).await;
+    handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &[], "", &pubkeys, &Default::default()).await;
 
     assert_eq!(pubkeys.lock().await[&peer_id], PeerLightningKey::Unsigned);
 }
@@ -178,7 +314,7 @@ async fn lightning_info_rejects_tampered_signature() {
     sig[3] ^= 0x80;
 
     let verified =
-        handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &sig, &pubkeys).await;
+        handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &sig, "", &pubkeys, &Default::default()).await;
 
     assert!(verified.is_none());
     assert_eq!(
@@ -197,7 +333,7 @@ async fn lightning_info_rejects_signature_for_a_different_key() {
     let sig = lightning_binding::sign(&identity, other).unwrap();
 
     let verified =
-        handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &sig, &pubkeys).await;
+        handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &sig, "", &pubkeys, &Default::default()).await;
 
     assert!(verified.is_none());
     assert_eq!(
@@ -216,7 +352,7 @@ async fn lightning_info_rejects_signature_by_another_identity() {
     let sig = lightning_binding::sign(&other_identity, &valid_ln_pubkey()).unwrap();
 
     let verified =
-        handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &sig, &pubkeys).await;
+        handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &sig, "", &pubkeys, &Default::default()).await;
 
     assert!(verified.is_none());
     assert_eq!(
@@ -231,12 +367,12 @@ async fn lightning_info_bad_signature_replaces_previous_binding_with_unsigned() 
     let (identity, peer_id) = signing_peer();
     let pubkeys = empty_peer_ln_keys();
     let sig = lightning_binding::sign(&identity, &valid_ln_pubkey()).unwrap();
-    handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &sig, &pubkeys).await;
+    handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &sig, "", &pubkeys, &Default::default()).await;
 
     let other = "03abcdef1234567890abcdef1234567890abcdef1234567890abcdef12345678ab";
     let mut bad = lightning_binding::sign(&identity, other).unwrap();
     bad[0] ^= 0x01;
-    handle_lightning_info_received(&peer_id, other, &bad, &pubkeys).await;
+    handle_lightning_info_received(&peer_id, other, &bad, "", &pubkeys, &Default::default()).await;
 
     // The peer's own session announced a key we cannot accept: it no longer
     // stands behind the verified one, so neither key is paid.
@@ -249,7 +385,7 @@ async fn lightning_info_rejects_short_pubkey() {
     let pubkeys = empty_peer_ln_keys();
     let sig = lightning_binding::sign(&identity, &valid_ln_pubkey()).unwrap();
 
-    handle_lightning_info_received(&peer_id, "02abcdef", &sig, &pubkeys).await;
+    handle_lightning_info_received(&peer_id, "02abcdef", &sig, "", &pubkeys, &Default::default()).await;
 
     assert_eq!(
         pubkeys.lock().await.get(&peer_id),
@@ -266,7 +402,7 @@ async fn lightning_info_rejects_wrong_prefix() {
 
     // Starts with 04 (uncompressed) — invalid.
     let bad_pk = "04abcdef1234567890abcdef1234567890abcdef1234567890abcdef12345678ab";
-    handle_lightning_info_received(&peer_id, bad_pk, &sig, &pubkeys).await;
+    handle_lightning_info_received(&peer_id, bad_pk, &sig, "", &pubkeys, &Default::default()).await;
 
     assert_eq!(
         pubkeys.lock().await.get(&peer_id),
@@ -283,7 +419,7 @@ async fn lightning_info_rejects_invalid_hex() {
 
     // Correct length but contains non-hex character 'zz'.
     let bad_pk = "02abcdef1234567890abcdef1234567890abcdef1234567890abcdef123456zzab";
-    handle_lightning_info_received(&peer_id, bad_pk, &sig, &pubkeys).await;
+    handle_lightning_info_received(&peer_id, bad_pk, &sig, "", &pubkeys, &Default::default()).await;
 
     assert_eq!(
         pubkeys.lock().await.get(&peer_id),
@@ -298,7 +434,7 @@ async fn lightning_info_malformed_unsigned_key_is_recorded_unpayable() {
     let peer_id = test_peer_id();
     let pubkeys = empty_peer_ln_keys();
 
-    handle_lightning_info_received(&peer_id, "02abcdef", &[], &pubkeys).await;
+    handle_lightning_info_received(&peer_id, "02abcdef", &[], "", &pubkeys, &Default::default()).await;
 
     assert_eq!(
         pubkeys.lock().await.get(&peer_id),
@@ -316,7 +452,7 @@ async fn lightning_info_rotation_with_new_signature_updates_binding() {
     let pk2 = "03abcdef1234567890abcdef1234567890abcdef1234567890abcdef12345678ab";
 
     let sig1 = lightning_binding::sign(&identity, pk1).unwrap();
-    handle_lightning_info_received(&peer_id, pk1, &sig1, &pubkeys).await;
+    handle_lightning_info_received(&peer_id, pk1, &sig1, "", &pubkeys, &Default::default()).await;
     assert_eq!(
         pubkeys.lock().await[&peer_id],
         PeerLightningKey::Verified(pk1.into())
@@ -324,7 +460,7 @@ async fn lightning_info_rotation_with_new_signature_updates_binding() {
 
     // Peer moves to a new Lightning node and signs the new key: binding follows.
     let sig2 = lightning_binding::sign(&identity, pk2).unwrap();
-    handle_lightning_info_received(&peer_id, pk2, &sig2, &pubkeys).await;
+    handle_lightning_info_received(&peer_id, pk2, &sig2, "", &pubkeys, &Default::default()).await;
     assert_eq!(
         pubkeys.lock().await[&peer_id],
         PeerLightningKey::Verified(pk2.into())
@@ -332,7 +468,7 @@ async fn lightning_info_rotation_with_new_signature_updates_binding() {
 
     // The old signature does not vouch for the new key (mismatch): the peer's
     // latest announcement is not accepted, so it is not paid at either key.
-    handle_lightning_info_received(&peer_id, pk2, &sig1, &pubkeys).await;
+    handle_lightning_info_received(&peer_id, pk2, &sig1, "", &pubkeys, &Default::default()).await;
     assert_eq!(pubkeys.lock().await[&peer_id], PeerLightningKey::Unsigned);
 
     // Policy: the latest announcement that verifies wins. A complete earlier
@@ -341,7 +477,7 @@ async fn lightning_info_rotation_with_new_signature_updates_binding() {
     // over the peer's own authenticated session, so this is the peer moving
     // back, not a third party rolling it back; the binding carries no
     // freshness and claims none.
-    handle_lightning_info_received(&peer_id, pk1, &sig1, &pubkeys).await;
+    handle_lightning_info_received(&peer_id, pk1, &sig1, "", &pubkeys, &Default::default()).await;
     assert_eq!(
         pubkeys.lock().await[&peer_id],
         PeerLightningKey::Verified(pk1.into())
@@ -355,7 +491,7 @@ async fn lightning_info_stores_canonical_lowercase_key() {
     let upper = valid_ln_pubkey().to_ascii_uppercase();
     let sig = lightning_binding::sign(&identity, &upper).unwrap();
 
-    let verified = handle_lightning_info_received(&peer_id, &upper, &sig, &pubkeys).await;
+    let verified = handle_lightning_info_received(&peer_id, &upper, &sig, "", &pubkeys, &Default::default()).await;
 
     assert_eq!(verified.as_deref(), Some(valid_ln_pubkey().as_str()));
 }
@@ -2624,6 +2760,7 @@ async fn stranger_quote_over_noise_creates_no_application_state() {
         mock_lightning: true,
         invoice_requests: Default::default(),
         peer_ln_pubkeys: Default::default(),
+        peer_ln_key_proofs: Default::default(),
         ws_broadcast: ws,
         ws_delivery_tx: delivery,
         pending_tx: pending,
@@ -3076,6 +3213,8 @@ fn demo_pre_payment_frames_count_without_retaining_strangers() {
                     ln_pubkey: "private-ln-key".into(),
                     ln_addr: Some("192.0.2.123:9735".into()),
                     identity_sig: vec![],
+                    ln_key_sig: String::new(),
+                    route_hops: Vec::new(),
                     privileged,
                 },
                 ControlEvent::PeerExchangeRequested {
@@ -3871,14 +4010,51 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
         stranger.recv_control().await,
         Some(ControlEvent::PeerConnected { .. })
     ));
-    let lightning: Arc<dyn LightningProvider> = Arc::new(
+    // A wallet with private inbound channels that cannot prove its key: the
+    // announcement still goes out, without any route hops.
+    struct HopsWithoutProof(Arc<dyn LightningProvider>);
+    #[async_trait::async_trait]
+    impl LightningProvider for HopsWithoutProof {
+        async fn create_invoice(&self, a: u64, d: &str, e: u32) -> Result<konsensus_core::traits::lightning::Invoice, konsensus_core::traits::lightning::LightningError> {
+            self.0.create_invoice(a, d, e).await
+        }
+        async fn pay_invoice(&self, b: &str) -> Result<konsensus_core::traits::lightning::PaymentDetails, konsensus_core::traits::lightning::LightningError> {
+            self.0.pay_invoice(b).await
+        }
+        async fn get_payment_status(&self, h: &str) -> Result<konsensus_core::traits::lightning::PaymentDetails, konsensus_core::traits::lightning::LightningError> {
+            self.0.get_payment_status(h).await
+        }
+        async fn get_balance_msat(&self) -> Result<u64, konsensus_core::traits::lightning::LightningError> {
+            self.0.get_balance_msat().await
+        }
+        async fn is_available(&self) -> bool {
+            self.0.is_available().await
+        }
+        async fn get_node_pubkey(&self) -> Option<String> {
+            self.0.get_node_pubkey().await
+        }
+        async fn inbound_route_hops(&self) -> Vec<konsensus_core::traits::lightning::RouteHop> {
+            vec![konsensus_core::traits::lightning::RouteHop {
+                src: self.0.get_node_pubkey().await.unwrap(),
+                scid: 42,
+                fee_base_msat: 1,
+                fee_ppm: 1,
+                cltv_expiry_delta: 40,
+                htlc_minimum_msat: None,
+                htlc_maximum_msat: None,
+            }]
+        }
+    }
+    let lightning: Arc<dyn LightningProvider> = Arc::new(HopsWithoutProof(Arc::new(
         konsensus_lightning::shared_mock::SharedMockProvider::new(
             &dir.path().join("ledger.sqlite"),
             "recovered",
             0,
         )
         .unwrap(),
-    );
+    )));
+    assert!(!lightning.inbound_route_hops().await.is_empty());
+    let sent = route_hop_share::SentElsewhere::default();
     let expected = lightning.get_node_pubkey().await.unwrap();
     let storage: Arc<dyn Storage> =
         Arc::new(konsensus_storage::SqliteStorage::in_memory().await.unwrap());
@@ -3893,6 +4069,7 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
         &storage,
         &ws,
         *b.node_id(),
+        &sent,
     )
     .await;
     let event = tokio::time::timeout(Duration::from_secs(2), source.recv_control())
@@ -3903,9 +4080,25 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
         ControlEvent::LightningInfoReceived {
             ln_pubkey,
             identity_sig,
+            ln_key_sig,
+            route_hops,
             ..
         } => {
             assert_eq!(ln_pubkey, expected);
+            assert!(ln_key_sig.is_empty(), "this wallet cannot prove its key");
+            assert!(route_hops.is_empty(), "no route hops without the key proof");
+            let generation = target
+                .privileged_connections()
+                .await
+                .into_iter()
+                .find(|(peer, _)| peer == a.node_id())
+                .unwrap()
+                .1;
+            assert_eq!(
+                sent.take(),
+                vec![((*a.node_id(), generation), vec![])],
+                "the hop watcher learns the peer now holds none"
+            );
             // The announcement is bound to our identity so the peer can pay it.
             lightning_binding::verify(b.node_id(), &ln_pubkey, &identity_sig).unwrap();
         }
@@ -3920,6 +4113,7 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
         &storage,
         &ws,
         *b.node_id(),
+        &sent,
     )
     .await;
     assert!(
@@ -4820,6 +5014,7 @@ async fn starter_full_or_closed_queue_disconnects_noise_peer_with_counted_reason
             mock_lightning: true,
             invoice_requests: Default::default(),
             peer_ln_pubkeys: Default::default(),
+            peer_ln_key_proofs: Default::default(),
             ws_broadcast: ws,
             ws_delivery_tx: delivery,
             pending_tx: pending,
@@ -7994,20 +8189,20 @@ async fn a_rejected_key_replaces_a_verified_binding_and_never_leaves_it_absent()
     let pubkeys = empty_peer_ln_keys();
     let mut bad = lightning_binding::sign(&identity, &valid_ln_pubkey()).unwrap();
     bad[0] ^= 0x01;
-    handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &bad, &pubkeys).await;
+    handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &bad, "", &pubkeys, &Default::default()).await;
     assert_eq!(pubkeys.lock().await.get(&peer_id), Some(&PeerLightningKey::Unsigned));
     // A valid binding afterwards is accepted and verified.
     let good = lightning_binding::sign(&identity, &valid_ln_pubkey()).unwrap();
-    let verified = handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &good, &pubkeys).await;
+    let verified = handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &good, "", &pubkeys, &Default::default()).await;
     assert!(verified.is_some());
     assert!(matches!(pubkeys.lock().await.get(&peer_id), Some(PeerLightningKey::Verified(_))));
     // A later bad binding replaces the verified key with an unpayable entry.
-    handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &bad, &pubkeys).await;
+    handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &bad, "", &pubkeys, &Default::default()).await;
     assert_eq!(pubkeys.lock().await.get(&peer_id), Some(&PeerLightningKey::Unsigned));
     // So does a malformed key after a fresh verified binding.
-    handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &good, &pubkeys).await;
+    handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &good, "", &pubkeys, &Default::default()).await;
     assert!(matches!(pubkeys.lock().await.get(&peer_id), Some(PeerLightningKey::Verified(_))));
-    handle_lightning_info_received(&peer_id, "02abcdef", &good, &pubkeys).await;
+    handle_lightning_info_received(&peer_id, "02abcdef", &good, "", &pubkeys, &Default::default()).await;
     assert_eq!(pubkeys.lock().await.get(&peer_id), Some(&PeerLightningKey::Unsigned));
 }
 
@@ -8022,14 +8217,14 @@ async fn a_peer_announcing_its_own_malformed_key_unsigned_is_no_longer_paid_at_i
     // The receiving side held a verified key for this peer.
     let pubkeys = empty_peer_ln_keys();
     let good = lightning_binding::sign(&identity, &valid_ln_pubkey()).unwrap();
-    handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &good, &pubkeys).await;
+    handle_lightning_info_received(&peer_id, &valid_ln_pubkey(), &good, "", &pubkeys, &Default::default()).await;
     assert_eq!(
         pubkeys.lock().await.get(&peer_id),
         Some(&PeerLightningKey::Verified(valid_ln_pubkey()))
     );
 
     // The unsigned announcement of the malformed key ends payment at the old key.
-    assert!(handle_lightning_info_received(&peer_id, malformed, &sig, &pubkeys).await.is_none());
+    assert!(handle_lightning_info_received(&peer_id, malformed, &sig, "", &pubkeys, &Default::default()).await.is_none());
     assert_eq!(pubkeys.lock().await.get(&peer_id), Some(&PeerLightningKey::Unsigned));
 }
 
@@ -8222,5 +8417,108 @@ async fn call_hangup_invoice_keeps_the_hangup_price_bounds_and_needs_a_session()
     assert_eq!(
         storage.call_block_invoice_count(&peer, id, calls::HANGUP_INVOICE_SEQ).await.unwrap(),
         calls::MAX_CALL_BLOCK_INVOICES,
+    );
+}
+
+#[tokio::test]
+async fn contact_hops_require_the_lightning_keys_proof_and_clear_on_key_change() {
+    use konsensus_core::traits::lightning::{Invoice, PaymentDetails, RouteHop};
+    #[derive(Default)]
+    struct Hops(std::sync::Mutex<std::collections::HashMap<NodeId, Vec<RouteHop>>>);
+    #[async_trait::async_trait]
+    impl LightningProvider for Hops {
+        async fn create_invoice(&self, _: u64, _: &str, _: u32) -> Result<Invoice, LightningError> {
+            unreachable!()
+        }
+        async fn pay_invoice(&self, _: &str) -> Result<PaymentDetails, LightningError> {
+            unreachable!()
+        }
+        async fn get_payment_status(&self, _: &str) -> Result<PaymentDetails, LightningError> {
+            unreachable!()
+        }
+        async fn get_balance_msat(&self) -> Result<u64, LightningError> {
+            Ok(0)
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn learn_contact_route_hops(
+            &self,
+            peer: &NodeId,
+            proven: Option<&str>,
+            hops: &[RouteHop],
+        ) {
+            let mut store = self.0.lock().unwrap();
+            if proven.is_some() && !hops.is_empty() {
+                store.insert(*peer, hops.to_vec());
+            } else {
+                store.remove(peer);
+            }
+        }
+    }
+    let owner = NodeIdentity::generate().unwrap().1;
+    let x = NodeIdentity::generate().unwrap().1;
+    let other = NodeIdentity::generate().unwrap().1;
+    let (sk, key) = proving_ln_key(41);
+    let (wrong_sk, _) = proving_ln_key(42);
+    let owner_proof = key_proof::sign(&sk, owner.node_id(), &key).unwrap();
+    let (keys, proofs) = (empty_peer_ln_keys(), PeerLnProofs::default());
+    let store = Arc::new(Hops::default());
+    let lightning: Arc<dyn LightningProvider> = store.clone();
+    let hops = vec![RouteHop {
+        src: proving_ln_key(43).1,
+        scid: 42,
+        fee_base_msat: 0,
+        fee_ppm: 0,
+        cltv_expiry_delta: 72,
+        htlc_minimum_msat: None,
+        htlc_maximum_msat: None,
+    }];
+    let sig = lightning_binding::sign(&owner, &key).unwrap();
+    handle_lightning_info_received(owner.node_id(), &key, &sig, &owner_proof, &keys, &proofs).await;
+    learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
+    assert_eq!(store.0.lock().unwrap().get(owner.node_id()), Some(&hops));
+    // X signs the victim's key with X's identity: this is a binding, never proof.
+    let sig = lightning_binding::sign(&x, &key).unwrap();
+    for proof in [
+        String::new(),
+        owner_proof.clone(),
+        key_proof::sign(&wrong_sk, x.node_id(), &key).unwrap(),
+        key_proof::sign(&sk, other.node_id(), &key).unwrap(),
+    ] {
+        handle_lightning_info_received(x.node_id(), &key, &sig, &proof, &keys, &proofs).await;
+        learn_contact_route_hops(x.node_id(), &hops, &keys, &proofs, &lightning).await;
+        assert_eq!(store.0.lock().unwrap().len(), 1);
+        assert_eq!(store.0.lock().unwrap().get(owner.node_id()), Some(&hops));
+    }
+    for _ in 0..50 {
+        learn_contact_route_hops(x.node_id(), &[], &keys, &proofs, &lightning).await;
+        assert_eq!(store.0.lock().unwrap().len(), 1);
+    }
+    // The proven owner withdraws its list; X still cannot add one for the key.
+    learn_contact_route_hops(owner.node_id(), &[], &keys, &proofs, &lightning).await;
+    learn_contact_route_hops(x.node_id(), &hops, &keys, &proofs, &lightning).await;
+    assert!(store.0.lock().unwrap().is_empty());
+    learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
+    // The same key again without a proof (one failed signature on the owner's
+    // side) keeps the proof, but that frame's hops withdraw and never add.
+    let sig = lightning_binding::sign(&owner, &key).unwrap();
+    let verified = handle_lightning_info_received(owner.node_id(), &key, &sig, "", &keys, &proofs).await;
+    learn_announced_route_hops(owner.node_id(), verified.as_deref(), "", &hops, &keys, &proofs, &lightning).await;
+    assert!(store.0.lock().unwrap().is_empty(), "an unproven frame's hops withdraw");
+    assert_eq!(proofs.lock().await.get(owner.node_id()), Some(&key), "same key: proof kept");
+    // The next proven frame shares again.
+    let verified = handle_lightning_info_received(owner.node_id(), &key, &sig, &owner_proof, &keys, &proofs).await;
+    learn_announced_route_hops(owner.node_id(), verified.as_deref(), &owner_proof, &hops, &keys, &proofs, &lightning).await;
+    assert_eq!(store.0.lock().unwrap().get(owner.node_id()), Some(&hops), "proven frame adds hops");
+    // A rotated key without its proof is unproven: old and new hops are cleared.
+    learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
+    let (_, rotated) = proving_ln_key(44);
+    let sig = lightning_binding::sign(&owner, &rotated).unwrap();
+    handle_lightning_info_received(owner.node_id(), &rotated, &sig, "", &keys, &proofs).await;
+    learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
+    assert!(
+        store.0.lock().unwrap().is_empty(),
+        "a key change without its proof withdraws old hops"
     );
 }

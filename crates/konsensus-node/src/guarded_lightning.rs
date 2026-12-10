@@ -356,6 +356,20 @@ impl LightningProvider for GuardedLightning {
     async fn cancel_hodl_invoice(&self, payment_hash: &str) -> Result<(), LightningError> {
         self.inner.cancel_hodl_invoice(payment_hash).await
     }
+    async fn inbound_route_hops(&self) -> Vec<konsensus_core::traits::lightning::RouteHop> {
+        self.inner.inbound_route_hops().await
+    }
+    async fn learn_contact_route_hops(
+        &self,
+        identity: &konsensus_core::types::NodeId,
+        proven: Option<&str>,
+        hops: &[konsensus_core::traits::lightning::RouteHop],
+    ) {
+        self.inner
+            .learn_contact_route_hops(identity, proven, hops)
+            .await;
+    }
+
     async fn get_node_pubkey(&self) -> Option<String> {
         self.inner.get_node_pubkey().await
     }

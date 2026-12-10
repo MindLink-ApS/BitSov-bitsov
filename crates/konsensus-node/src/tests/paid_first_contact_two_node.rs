@@ -578,6 +578,8 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
     let invoice_requests = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let send_timestamps = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let peer_ln_pubkeys = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    // One map, shared by the app state and the session handler (as in main).
+    let peer_ln_key_proofs: Arc<_> = Default::default();
     let (shutdown, shutdown_rx) = watch::channel(false);
     let pause = Arc::new(PauseAfterMark::default());
     // Porch: the published card and `data_dir/pages` (browse_two_node).
@@ -640,6 +642,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         data_dir: Some(data_dir.clone()),
         backup_dir: None,
         peer_ln_pubkeys: Arc::clone(&peer_ln_pubkeys),
+        peer_ln_key_proofs: Arc::clone(&peer_ln_key_proofs),
         lightning_backend: "shared_mock".into(),
         chain_backend: "mock".into(),
         introduction: Default::default(),
@@ -715,6 +718,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         mock_lightning: true,
         invoice_requests,
         peer_ln_pubkeys: Arc::clone(&peer_ln_pubkeys),
+        peer_ln_key_proofs: Arc::clone(&peer_ln_key_proofs),
         ws_broadcast,
         ws_delivery_tx,
         pending_tx,
@@ -1442,6 +1446,8 @@ async fn m8_paid_payee_gets_no_peer_exchange_lightning_or_gossip() {
                 ln_pubkey: "02".repeat(33),
                 ln_addr: None,
                 identity_sig: vec![],
+                ln_key_sig: String::new(),
+                route_hops: Vec::new(),
             },
         )
         .await

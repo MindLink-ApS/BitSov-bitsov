@@ -20,6 +20,7 @@ use tracing::{debug, error, info, warn};
 use konsensus_core::admission_quote;
 use konsensus_core::identity::NodeIdentity;
 use konsensus_core::lightning_binding::{self, PeerLightningKey};
+use konsensus_lightning::key_proof;
 use konsensus_core::kind::KindCategory;
 use konsensus_core::payloads::call as calls;
 use konsensus_core::traits::chain::ChainProvider;
@@ -79,6 +80,8 @@ pub(crate) struct SessionHandlerDeps {
     >,
     pub peer_ln_pubkeys:
         Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>>,
+    /// Proven Lightning keys by peer (`AppState::peer_ln_key_proofs`).
+    pub peer_ln_key_proofs: Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>>,
     pub ws_broadcast: broadcast::Sender<Arc<konsensus_api::state::WsMessage>>,
     pub ws_delivery_tx: broadcast::Sender<Arc<WsDeliveryStatus>>,
     pub pending_tx: tokio::sync::mpsc::Sender<NodeId>,
@@ -92,6 +95,9 @@ pub(crate) struct SessionHandlerDeps {
 /// PrekeyOffer/SessionInit flooding. A whitelisted peer could otherwise
 /// force expensive X3DH computations + storage churn with no rate limit.
 pub(crate) const SESSION_NEGOTIATION_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[path = "route_hop_share.rs"]
+mod route_hop_share;
 
 /// Periodic self-heal cadence for connected peers that have Noise transport
 /// but no bidirectional E2EE sending chain yet.
@@ -281,6 +287,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
         mock_lightning,
         invoice_requests,
         peer_ln_pubkeys,
+        peer_ln_key_proofs,
         ws_broadcast,
         ws_delivery_tx,
         pending_tx,
@@ -363,6 +370,15 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
     // Periodic E2EE self-heal. Transport supervision can reconnect peers after
     // restart/flap without a fresh application message; this loop makes the
     // session membrane repair itself without operator intervention.
+    let hops_sent_elsewhere = route_hop_share::SentElsewhere::default();
+    let _route_hop_watch = route_hop_share::spawn(
+        identity.clone(),
+        transport.clone(),
+        lightning.clone(),
+        lightning_addr.clone(),
+        hops_sent_elsewhere.clone(),
+        shutdown_rx.clone(),
+    );
     let mut lightning_was_ready = lightning.money_ready().await;
     let mut session_self_heal_interval = tokio::time::interval(SESSION_SELF_HEAL_INTERVAL);
     session_self_heal_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -410,6 +426,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                             our_node_id,
                             mock_lightning,
                             min_admission_cost_msat,
+                            &hops_sent_elsewhere,
                         ).await;
                     }
 
@@ -685,7 +702,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                             }
                         }
                     }
-                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, privileged } => {
+                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, ln_key_sig, route_hops, privileged } => {
                         if !privileged {
                             continue;
                         }
@@ -695,7 +712,10 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                         // refuses it out loud; it never reaches the inviter
                         // record or the auto-channel opener.
                         let verified = handle_lightning_info_received(
-                            &peer_id, &ln_pubkey, &identity_sig, &peer_ln_pubkeys,
+                            &peer_id, &ln_pubkey, &identity_sig, &ln_key_sig, &peer_ln_pubkeys, &peer_ln_key_proofs,
+                        ).await;
+                        learn_announced_route_hops(
+                            &peer_id, verified.as_deref(), &ln_key_sig, &route_hops, &peer_ln_pubkeys, &peer_ln_key_proofs, &lightning,
                         ).await;
                         if let Some(ln_pubkey) = verified {
                             match funding_poll::record_inviter_lightning_info(
@@ -835,9 +855,10 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                 let mut checked = std::mem::take(&mut connections_checked);
                 let mut ready = lightning_was_ready;
                 let identity = identity.clone();
+                let hops_sent_elsewhere = hops_sent_elsewhere.clone();
                 session_maintenance.spawn(async move {
                     refresh_recovered_lightning(&mut ready, &identity, &transport, &lightning, &lightning_addr,
-                        &storage, &ws_delivery_tx, our_node_id).await;
+                        &storage, &ws_delivery_tx, our_node_id, &hops_sent_elsewhere).await;
                     heal_connected_e2ee_sessions(&session_manager, &transport).await;
                     check_connected_e2ee_sessions(&session_manager, &transport, &negotiation, &mut checked).await;
                     (ready, checked)
@@ -863,6 +884,7 @@ async fn refresh_recovered_lightning(
     storage: &Arc<dyn konsensus_storage::Storage>,
     ws_delivery_tx: &broadcast::Sender<Arc<WsDeliveryStatus>>,
     our_node_id: NodeId,
+    hops_sent_elsewhere: &route_hop_share::SentElsewhere,
 ) {
     let ready = lightning.money_ready().await;
     if ready && !*was_ready {
@@ -876,6 +898,7 @@ async fn refresh_recovered_lightning(
                 storage,
                 ws_delivery_tx,
                 our_node_id,
+                hops_sent_elsewhere,
             )
             .await;
         }
@@ -897,6 +920,28 @@ fn sign_lightning_info(identity: &NodeIdentity, ln_pubkey: &str) -> Vec<u8> {
     }
 }
 
+/// Have our Lightning node key name our identity
+/// (`konsensus_lightning::key_proof`). Empty when the backend cannot sign or
+/// signs with another key than the one we advertise: peers then record our
+/// key as bound but not proven, exactly as for a node that predates proofs.
+async fn prove_lightning_key(node_id: &NodeId, ln_pubkey: &str, lightning: &Arc<dyn LightningProvider>) -> String {
+    let Ok(message) = key_proof::signable_bytes(node_id, ln_pubkey) else { return String::new() };
+    checked_key_proof(node_id, ln_pubkey, lightning.sign_message(&message).await.ok())
+}
+
+/// The backend's signature as our key proof, only if it verifies for the key
+/// we advertise; else none.
+fn checked_key_proof(node_id: &NodeId, ln_pubkey: &str, signed: Option<String>) -> String {
+    match signed {
+        Some(proof) if key_proof::verify(node_id, ln_pubkey, &proof) => proof,
+        Some(_) => {
+            warn!("Lightning backend signed with another key than the one it advertises; sending no key proof");
+            String::new()
+        }
+        None => String::new(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_lightning_info(
     peer_id: &NodeId,
@@ -907,18 +952,46 @@ async fn send_lightning_info(
     storage: &Arc<dyn konsensus_storage::Storage>,
     ws_delivery_tx: &broadcast::Sender<Arc<WsDeliveryStatus>>,
     our_node_id: NodeId,
+    hops_sent_elsewhere: &route_hop_share::SentElsewhere,
 ) {
     // Send our Lightning pubkey if available (enables keysend payments from peer).
     if let Some(ln_pubkey) = lightning.get_node_pubkey().await {
         let identity_sig = sign_lightning_info(identity, &ln_pubkey);
+        let ln_key_sig = prove_lightning_key(identity.node_id(), &ln_pubkey, lightning).await;
+        // Route hops only ever go out with our key proof.
+        let route_hops = if ln_key_sig.is_empty() {
+            vec![]
+        } else {
+            lightning.inbound_route_hops().await
+        };
         let ln_frame = Frame::LightningInfo {
             ln_pubkey,
             ln_addr: lightning_addr.clone(),
             identity_sig,
+            ln_key_sig,
+            route_hops: route_hops.clone(),
         };
-        if let Err(e) = transport.send_frame(peer_id, &ln_frame).await {
+        let Some((_, generation)) = transport
+            .privileged_connections()
+            .await
+            .into_iter()
+            .find(|(peer, _)| peer == peer_id)
+        else {
+            return;
+        };
+        if let Err(e) = transport
+            .share_lightning_info_within(
+                peer_id,
+                generation,
+                &ln_frame,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+        {
             warn!(peer = %peer_id, error = %e, "failed to send Lightning info");
         } else {
+            // The peer now holds exactly these hops from us (none without a proof).
+            hops_sent_elsewhere.record(*peer_id, generation, route_hops);
             if let Err(e) = funding_poll::emit_progress_step(
                 storage.as_ref(),
                 ws_delivery_tx,
@@ -960,6 +1033,7 @@ async fn handle_peer_connected(
     our_node_id: NodeId,
     mock_lightning: bool,
     min_admission_cost_msat: u64,
+    hops_sent_elsewhere: &route_hop_share::SentElsewhere,
 ) {
     info!(peer = %peer_id, "peer connected, sending prekey offer + price table");
 
@@ -1032,6 +1106,7 @@ async fn handle_peer_connected(
         storage,
         ws_delivery_tx,
         our_node_id,
+        hops_sent_elsewhere,
     )
     .await;
 
@@ -2854,11 +2929,22 @@ fn is_routable_peer_addr(addr: &std::net::SocketAddr) -> bool {
 /// [`PeerLightningKey::Unsigned`] too, replacing any earlier entry, a verified
 /// one included: the announcement comes from the peer's own authenticated
 /// session, so it means the peer no longer stands behind the earlier key.
+///
+/// The key is recorded as proven (`peer_ln_key_proofs`) only when its binding
+/// verified and `ln_key_sig` is that key's proof naming this peer
+/// (`konsensus_lightning::key_proof`). A bound announcement of another key
+/// without its proof removes the earlier proof, and so does an unpayable one.
+/// A bound announcement of the SAME, already proven key without a (valid)
+/// proof keeps it: the holder's wallet may fail one signature (the 1 s route
+/// hop refresh signs again), and that must not unprove a key it proved. The
+/// proof does not change what is paid.
 async fn handle_lightning_info_received(
     peer_id: &NodeId,
     ln_pubkey: &str,
     identity_sig: &[u8],
+    ln_key_sig: &str,
     peer_ln_pubkeys: &Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>>,
+    peer_ln_key_proofs: &Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>>,
 ) -> Option<String> {
     // Validate compressed pubkey format: 66 hex chars, starts with 02 or 03.
     if let Err(e) = lightning_binding::canonical_ln_pubkey(ln_pubkey) {
@@ -2868,7 +2954,7 @@ async fn handle_lightning_info_received(
             error = %e,
             "received invalid Lightning pubkey; it will not be paid until the peer advertises a valid one"
         );
-        record_unpayable(peer_id, peer_ln_pubkeys).await;
+        record_unpayable(peer_id, peer_ln_pubkeys, peer_ln_key_proofs).await;
         return None;
     }
 
@@ -2877,18 +2963,30 @@ async fn handle_lightning_info_received(
             peer = %peer_id,
             "peer advertised a Lightning key without an identity signature; it will not be paid until the peer updates"
         );
-        record_unpayable(peer_id, peer_ln_pubkeys).await;
+        record_unpayable(peer_id, peer_ln_pubkeys, peer_ln_key_proofs).await;
         return None;
     }
 
     match lightning_binding::verify(peer_id, ln_pubkey, identity_sig) {
         Ok(key) => {
-            peer_ln_pubkeys
-                .lock()
-                .await
-                .insert(*peer_id, PeerLightningKey::Verified(key.clone()));
+            let proven = key_proof::verify(peer_id, &key, ln_key_sig);
+            if !proven && !ln_key_sig.is_empty() {
+                warn!(peer = %peer_id, "Lightning key proof does not verify; the key is not recorded as proven");
+            }
+            // Both maps under the key map's lock, then the proof map's, so a
+            // reader never sees a proof for another key than the verified one.
+            let mut keys = peer_ln_pubkeys.lock().await;
+            let mut proofs = peer_ln_key_proofs.lock().await;
+            keys.insert(*peer_id, PeerLightningKey::Verified(key.clone()));
+            if proven {
+                proofs.insert(*peer_id, key.clone());
+            } else if proofs.get(peer_id).is_some_and(|held| *held != key) {
+                // A proof covers only the key it was made for.
+                proofs.remove(peer_id);
+            }
             debug!(
                 peer = %peer_id,
+                proven,
                 "stored identity-bound peer Lightning key for keysend"
             );
             Some(key)
@@ -2899,7 +2997,7 @@ async fn handle_lightning_info_received(
                 error = %e,
                 "rejected Lightning key binding; refusing to pay this peer until it advertises a valid one"
             );
-            record_unpayable(peer_id, peer_ln_pubkeys).await;
+            record_unpayable(peer_id, peer_ln_pubkeys, peer_ln_key_proofs).await;
             None
         }
     }
@@ -2907,18 +3005,19 @@ async fn handle_lightning_info_received(
 
 /// A peer whose latest Lightning announcement we could not accept is not paid.
 /// Record `Unsigned` (every payment path refuses it), replacing any earlier
-/// entry. A verified key is not kept: only the peer's own authenticated session
-/// sends these frames, and its latest one says it no longer stands behind that
-/// key. Leaving the entry absent would mean the unbound invoice path, which is
-/// only for peers that never advertise a key.
+/// entry, and drop any proof. A verified key is not kept: only the peer's own
+/// authenticated session sends these frames, and its latest one says it no
+/// longer stands behind that key. Leaving the entry absent would mean the
+/// unbound invoice path, which is only for peers that never advertise a key.
 async fn record_unpayable(
     peer_id: &NodeId,
     peer_ln_pubkeys: &Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>>,
+    peer_ln_key_proofs: &Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>>,
 ) {
-    peer_ln_pubkeys
-        .lock()
-        .await
-        .insert(*peer_id, PeerLightningKey::Unsigned);
+    let mut keys = peer_ln_pubkeys.lock().await;
+    let mut proofs = peer_ln_key_proofs.lock().await;
+    keys.insert(*peer_id, PeerLightningKey::Unsigned);
+    proofs.remove(peer_id);
 }
 
 /// Allowed legacy free-gossip kinds.
@@ -3488,3 +3587,36 @@ mod session_race_two_node;
 #[cfg(test)]
 #[path = "tests/sim_many_nodes.rs"]
 mod sim_many_nodes;
+
+/// Hops travel only with the announcing frame's own key proof. A frame that
+/// keeps an earlier proof (same key, no valid proof this time) withdraws the
+/// peer's hops and never adds any: its list is taken as empty.
+async fn learn_announced_route_hops(
+    peer: &NodeId,
+    verified: Option<&str>,
+    ln_key_sig: &str,
+    hops: &[konsensus_core::traits::lightning::RouteHop],
+    keys: &tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>,
+    proofs: &tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>,
+    lightning: &Arc<dyn LightningProvider>,
+) {
+    let carried = verified.is_some_and(|key| key_proof::verify(peer, key, ln_key_sig));
+    let hops = if carried { hops } else { &[] };
+    learn_contact_route_hops(peer, hops, keys, proofs, lightning).await;
+}
+
+/// Every hop ends implicitly at this peer's proven key. Without a proven key
+/// (never proven, or proven for another key) this identity's old share is
+/// cleared even when its identity binding still verifies.
+async fn learn_contact_route_hops(
+    peer: &NodeId,
+    hops: &[konsensus_core::traits::lightning::RouteHop],
+    keys: &tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>,
+    proofs: &tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>,
+    lightning: &Arc<dyn LightningProvider>,
+) {
+    let proven = konsensus_api::state::proven_ln_key(peer, keys, proofs).await;
+    lightning
+        .learn_contact_route_hops(peer, proven.as_deref(), hops)
+        .await;
+}
