@@ -251,6 +251,7 @@ fn build_router_with_options(
         .merge(handlers::introduction::routes())
         .merge(handlers::front_door::routes())
         .merge(handlers::browse::routes())
+        .merge(handlers::catalogue::routes())
         .merge(handlers::sponsor::routes())
         .merge(handlers::onboarding::routes())
         .merge(handlers::starter_hub::routes())
@@ -434,6 +435,12 @@ pub async fn serve(
 
     Ok(())
 }
+
+// The owner console fixture for handler unit tests (the crate's self
+// alias and `test_common` are declared at the top of this file).
+#[cfg(test)]
+#[path = "../tests/common/owner_console.rs"]
+mod owner_console;
 
 #[cfg(test)]
 mod tests {
