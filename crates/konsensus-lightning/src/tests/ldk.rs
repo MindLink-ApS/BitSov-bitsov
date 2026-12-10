@@ -3026,6 +3026,9 @@ mod bolt11_contact_hops {
         let contacts = c_share_only(&[(5, 53)]);
         let invoice = stranger_invoice(9, Some((5, 59, 1000)));
         assert!(anchored_dispatch(&invoice, 10_000, &contacts).is_none(), "plain send only");
+        // And the plain invoice alone has no route: not dispatched.
+        let own = params(&invoice, Some(routing_fee_parameters(10_000)), Vec::new());
+        assert!(route(&graph(), &own).is_err());
     }
 
     #[test]
