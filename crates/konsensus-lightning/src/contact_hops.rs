@@ -1,8 +1,11 @@
 //! Bounded routes over private channels shared by proven, settled contacts.
 //! Each stored hop ends at its sharer's proven key. No ownership inference or
-//! third-party fallback is needed. A failure withdraws only carried generations.
+//! third-party fallback is needed. A failure cools down only carried generations:
+//! the entry stays and is skipped until its backoff ends, so one failed payment
+//! does not black out a contact's route until the next reconnect.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use bitcoin::secp256k1::PublicKey;
 use konsensus_core::{traits::lightning::RouteHop, types::NodeId};
@@ -14,7 +17,24 @@ pub const MAX_HOPS_PER_CONTACT: usize = 16;
 const MAX_FRONTIER: usize = 64;
 const MAX_SEARCH_EDGES: usize = 8_192;
 const MAX_PENDING: usize = 1024;
+/// First cooldown after a carried share's payment fails; doubles per failure.
+const COOLDOWN_BASE: Duration = Duration::from_secs(30);
+const COOLDOWN_MAX: Duration = Duration::from_secs(600);
+/// Bound on cooldown records. A full map drops expired records, then the one
+/// expiring soonest: losing a record only ends that cooldown early.
+const MAX_COOLING: usize = 1024;
 type Share = (NodeId, u64);
+/// A cooldown applies to one sharer's generation toward ONE payee: a failure
+/// toward D1 must not hide the same share from a payment to D2, or a contact
+/// that fails its own HTLCs (or claims another node's channel) could starve
+/// everyone else's routes.
+type CoolKey = (PublicKey, NodeId, u64);
+#[derive(Clone, Copy)]
+struct Cooling {
+    /// Consecutive failed payments to this payee that carried the share.
+    failures: u32,
+    until: Instant,
+}
 
 struct Entry {
     key: PublicKey,
@@ -25,7 +45,8 @@ struct Entry {
 struct Inner {
     entries: HashMap<NodeId, Entry>,
     generation: u64,
-    pending: HashMap<[u8; 32], Vec<Share>>,
+    cooling: HashMap<CoolKey, Cooling>,
+    pending: HashMap<[u8; 32], (PublicKey, Vec<Share>)>,
     early: VecDeque<([u8; 32], bool)>,
     done: VecDeque<[u8; 32]>,
     dispatching: usize,
@@ -65,6 +86,18 @@ impl ContactHops {
     #[cfg(feature = "regtest-e2e")]
     pub(crate) fn generation_of(&self, identity: &NodeId) -> Option<u64> {
         self.lock().entries.get(identity).map(|e| e.generation)
+    }
+
+    /// Whether `identity`'s current share is cooling toward `payee`.
+    #[cfg(feature = "regtest-e2e")]
+    pub(crate) fn cooling_toward(&self, payee: &PublicKey, identity: &NodeId) -> bool {
+        let inner = self.lock();
+        inner.entries.get(identity).is_some_and(|e| {
+            inner
+                .cooling
+                .get(&(*payee, *identity, e.generation))
+                .is_some_and(|c| c.until > Instant::now())
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -148,7 +181,17 @@ impl ContactHops {
         let mut graph: HashMap<PublicKey, Vec<(RouteHintHop, Share)>> = HashMap::new();
         {
             let inner = self.lock();
-            let mut entries: Vec<_> = inner.entries.iter().collect();
+            let now = Instant::now();
+            let mut entries: Vec<_> = inner
+                .entries
+                .iter()
+                .filter(|(id, e)| {
+                    inner
+                        .cooling
+                        .get(&(*payee, **id, e.generation))
+                        .is_none_or(|c| c.until <= now)
+                })
+                .collect();
             entries.sort_by_key(|(id, _)| *id.as_bytes());
             for (id, entry) in entries {
                 for hop in &entry.hops {
@@ -212,20 +255,26 @@ impl ContactHops {
                     };
                     longer.hops.extend(path.hops.iter().cloned());
                     longer.shares.extend(path.shares.iter().copied());
+                    // A channel peer ends a hint, and the path also keeps
+                    // expanding: our channel to that peer may be inbound-only,
+                    // so a longer path through another channel peer must still
+                    // be offered (A-C inbound-only, A-B funded: B->C->D).
                     if first_peers.contains(&src) {
-                        let hint = RouteHint(longer.hops);
-                        if !result.hints.contains(&hint) {
-                            if result.hints.len() == crate::peer_route_hints::MAX_HINTS_PER_PAYEE {
-                                continue;
+                        let hint = RouteHint(longer.hops.clone());
+                        let room = result.hints.contains(&hint)
+                            || result.hints.len() < crate::peer_route_hints::MAX_HINTS_PER_PAYEE;
+                        if room {
+                            if !result.hints.contains(&hint) {
+                                result.hints.push(hint);
                             }
-                            result.hints.push(hint);
-                        }
-                        for share in longer.shares {
-                            if !result.carried.contains(&share) {
-                                result.carried.push(share);
+                            for share in &longer.shares {
+                                if !result.carried.contains(share) {
+                                    result.carried.push(*share);
+                                }
                             }
                         }
-                    } else if depth + 1 < crate::peer_route_hints::MAX_HOPS_PER_HINT {
+                    }
+                    if depth + 1 < crate::peer_route_hints::MAX_HOPS_PER_HINT {
                         next.push(longer);
                         // Bound the frontier while building it, including parallel
                         // channels. Filter HTLC bounds before comparing path fees.
@@ -243,15 +292,44 @@ impl ContactHops {
         result
     }
 
-    fn fail(inner: &mut Inner, shares: &[Share]) {
+    /// Cool down toward this payee only, never evict: the carried shares
+    /// include every hint built, not only the path that failed, and the sharer
+    /// re-sends only when its hops change. An evicted working route would stay
+    /// gone until reconnect.
+    fn fail(inner: &mut Inner, payee: &PublicKey, shares: &[Share]) {
+        let now = Instant::now();
         for (id, generation) in shares {
-            if inner
-                .entries
-                .get(id)
-                .is_some_and(|e| e.generation == *generation)
-            {
-                inner.entries.remove(id);
+            if !inner.entries.get(id).is_some_and(|e| e.generation == *generation) {
+                continue;
             }
+            let key = (*payee, *id, *generation);
+            let failures = inner
+                .cooling
+                .get(&key)
+                .map_or(0, |c| c.failures)
+                .saturating_add(1);
+            if !inner.cooling.contains_key(&key) && inner.cooling.len() >= MAX_COOLING {
+                inner.cooling.retain(|_, c| c.until > now);
+                if inner.cooling.len() >= MAX_COOLING {
+                    if let Some(soonest) = inner
+                        .cooling
+                        .iter()
+                        .min_by_key(|(_, c)| c.until)
+                        .map(|(k, _)| *k)
+                    {
+                        inner.cooling.remove(&soonest);
+                    }
+                }
+            }
+            let backoff = COOLDOWN_BASE
+                .saturating_mul(1u32 << (failures - 1).min(5))
+                .min(COOLDOWN_MAX);
+            inner.cooling.insert(key, Cooling { failures, until: now + backoff });
+        }
+    }
+    fn succeed(inner: &mut Inner, payee: &PublicKey, shares: &[Share]) {
+        for (id, generation) in shares {
+            inner.cooling.remove(&(*payee, *id, *generation));
         }
     }
     pub(crate) fn begin_dispatch(&self) -> Option<DispatchGuard<'_>> {
@@ -263,7 +341,7 @@ impl ContactHops {
         Some(DispatchGuard(self))
     }
     /// Called only after dispatch succeeded, with only shares actually carried.
-    pub(crate) fn track(&self, hash: [u8; 32], carried: Vec<Share>) {
+    pub(crate) fn track(&self, hash: [u8; 32], payee: PublicKey, carried: Vec<Share>) {
         if carried.is_empty() {
             return;
         }
@@ -271,18 +349,22 @@ impl ContactHops {
         if let Some(i) = inner.early.iter().position(|(h, _)| *h == hash) {
             let (_, failed) = inner.early.remove(i).unwrap();
             if failed {
-                Self::fail(&mut inner, &carried);
+                Self::fail(&mut inner, &payee, &carried);
+            } else {
+                Self::succeed(&mut inner, &payee, &carried);
             }
             Self::done(&mut inner, hash);
         } else if inner.pending.len() < MAX_PENDING {
-            inner.pending.insert(hash, carried);
+            inner.pending.insert(hash, (payee, carried));
         }
     }
     pub(crate) fn settled(&self, hash: &[u8; 32], failed: bool) {
         let mut inner = self.lock();
-        if let Some(carried) = inner.pending.remove(hash) {
+        if let Some((payee, carried)) = inner.pending.remove(hash) {
             if failed {
-                Self::fail(&mut inner, &carried);
+                Self::fail(&mut inner, &payee, &carried);
+            } else {
+                Self::succeed(&mut inner, &payee, &carried);
             }
             Self::done(&mut inner, *hash);
         } else if inner.dispatching > 0
@@ -337,6 +419,23 @@ mod tests {
     }
     fn search(s: &ContactHops, dest: u8, invoice: Vec<RouteHint>, amount: u64) -> BuiltHints {
         s.hints_to(&key(dest), &key(1), &[key(2)], amount, invoice)
+    }
+    /// Whether contact `sharer`'s current generation is cooling toward `payee`.
+    fn cooling(s: &ContactHops, payee: u8, sharer: u8) -> bool {
+        let inner = s.lock();
+        let generation = inner.entries[&id(sharer)].generation;
+        inner
+            .cooling
+            .get(&(key(payee), id(sharer), generation))
+            .is_some_and(|c| c.until > Instant::now())
+    }
+    /// Pay `dest` once over the contact hints and settle it as `failed`.
+    fn pay(s: &ContactHops, dest: u8, hash: u8, failed: bool) -> BuiltHints {
+        let _guard = s.begin_dispatch().unwrap();
+        let built = search(s, dest, vec![], 1000);
+        s.track([hash; 32], key(dest), built.carried.clone());
+        s.settled(&[hash; 32], failed);
+        built
     }
     fn line() -> ContactHops {
         let s = ContactHops::default();
@@ -414,7 +513,7 @@ mod tests {
             assert_eq!(got.hints.len(), 2);
             assert_eq!(got.hints[1].0[1], invoice[0].0[0]);
             let _guard = s.begin_dispatch().unwrap();
-            s.track([1; 32], got.carried);
+            s.track([1; 32], key(4), got.carried);
             s.settled(&[1; 32], true);
             assert_eq!(search(&s, 4, invoice.clone(), 1000).hints, invoice);
         }
@@ -425,7 +524,7 @@ mod tests {
         let invoice = vec![RouteHint(vec![to_hint_hop(&key(4), &hop(3, 34)).unwrap()])];
         let before = search(&s, 4, invoice.clone(), 1000).hints;
         let _guard = s.begin_dispatch().unwrap();
-        s.track([2; 32], vec![]);
+        s.track([2; 32], key(4), vec![]);
         s.settled(&[2; 32], true);
         assert_eq!(search(&s, 4, invoice, 1000).hints, before);
     }
@@ -436,12 +535,12 @@ mod tests {
         let used = search(&s, 4, vec![], 1000).carried;
         s.settled(&[1; 32], true);
         s.learn(id(4), Some(key(4)), &[hop(3, 34)]);
-        s.track([1; 32], used);
-        assert!(!s.lock().entries.contains_key(&id(3)));
+        s.track([1; 32], key(4), used);
         assert!(
-            s.lock().entries.contains_key(&id(4)),
-            "fresh share survives old failure"
+            cooling(&s, 4, 3),
+            "the failed generation cools down instead of being evicted"
         );
+        assert!(!cooling(&s, 4, 4), "fresh share survives old failure");
     }
     #[test]
     fn amount_pruning_keeps_the_usable_parallel_channel_and_includes_downstream_fees() {
@@ -510,5 +609,110 @@ mod tests {
             got.hints[1].0[0].fees.base_msat, 10,
             "B->D's same source/SCID must not replace B->C's policy"
         );
+    }
+    #[test]
+    fn one_failure_cools_down_a_working_contact_instead_of_evicting_it() {
+        let s = line();
+        let _guard = s.begin_dispatch().unwrap();
+        let first = search(&s, 4, vec![], 1000);
+        assert_eq!(first.hints.len(), 1);
+        s.track([7; 32], key(4), first.carried);
+        s.settled(&[7; 32], true);
+        assert!(search(&s, 4, vec![], 1000).hints.is_empty(), "skipped while cooling");
+        assert!(s.lock().entries.contains_key(&id(3)) && s.lock().entries.contains_key(&id(4)));
+        for c in s.lock().cooling.values_mut() {
+            c.until = Instant::now() - Duration::from_secs(1);
+        }
+        let again = search(&s, 4, vec![], 1000);
+        assert_eq!(again.hints, first.hints, "the route returns without a reconnect");
+        s.track([8; 32], key(4), again.carried);
+        s.settled(&[8; 32], false);
+        assert!(s.lock().cooling.is_empty(), "a success clears the cooldown");
+    }
+    #[test]
+    fn an_inbound_only_first_peer_still_yields_the_longer_path() {
+        // We are 1. Channel peers 2 (funded) and 3 (inbound-only). Shares:
+        // 2->3 from contact 3, 3->4 from contact 4. Payee 4.
+        let s = line();
+        let got = s.hints_to(&key(4), &key(1), &[key(2), key(3)], 1000, vec![]);
+        let srcs: Vec<Vec<PublicKey>> = got
+            .hints
+            .iter()
+            .map(|h| h.0.iter().map(|hop| hop.src_node_id).collect())
+            .collect();
+        assert!(srcs.contains(&vec![key(3)]), "the short hint stays");
+        assert!(srcs.contains(&vec![key(2), key(3)]), "and 2->3->4 is offered too");
+    }
+    /// We are 1, channel peer 2. Contact 3 shares 2->3; contacts 4 and 5 each
+    /// share a channel from 3. Payees D1 = 4 and D2 = 5 both need 2->3.
+    fn fork() -> ContactHops {
+        let s = line();
+        s.learn(id(5), Some(key(5)), &[hop(3, 35)]);
+        s
+    }
+    #[test]
+    fn a_failure_toward_one_payee_leaves_the_shared_hop_for_another() {
+        let s = fork();
+        let to_d2 = search(&s, 5, vec![], 1000).hints;
+        assert_eq!(to_d2.len(), 1);
+        pay(&s, 4, 1, true);
+        assert!(search(&s, 4, vec![], 1000).hints.is_empty(), "D1 cools");
+        assert!(cooling(&s, 4, 3) && !cooling(&s, 5, 3));
+        assert_eq!(search(&s, 5, vec![], 1000).hints, to_d2, "D2 keeps B->C");
+    }
+    #[test]
+    fn a_contact_failing_its_own_payments_cannot_starve_other_payees() {
+        // M = 6 shares a channel it claims runs from 3 (unverifiable) and
+        // fails every HTLC sent to it.
+        let s = fork();
+        s.learn(id(6), Some(key(6)), &[hop(3, 36)]);
+        let (to_d1, to_d2) = (search(&s, 4, vec![], 1000).hints, search(&s, 5, vec![], 1000).hints);
+        for round in 0..10u8 {
+            for c in s.lock().cooling.values_mut() {
+                c.until = Instant::now() - Duration::from_secs(1);
+            }
+            assert!(!pay(&s, 6, 100 + round, true).carried.is_empty());
+        }
+        assert_eq!(search(&s, 4, vec![], 1000).hints, to_d1);
+        assert_eq!(search(&s, 5, vec![], 1000).hints, to_d2);
+        assert!(s.lock().cooling.keys().all(|(payee, _, _)| *payee == key(6)));
+    }
+    #[test]
+    fn expiry_and_success_clear_only_that_payee() {
+        let s = fork();
+        let to_d1 = pay(&s, 4, 1, true).hints;
+        let to_d2 = pay(&s, 5, 2, true);
+        assert!(search(&s, 4, vec![], 1000).hints.is_empty());
+        assert!(search(&s, 5, vec![], 1000).hints.is_empty());
+        for ((payee, _, _), c) in s.lock().cooling.iter_mut() {
+            if *payee == key(4) {
+                c.until = Instant::now() - Duration::from_secs(1);
+            }
+        }
+        assert_eq!(search(&s, 4, vec![], 1000).hints, to_d1, "D1's cooldown expired");
+        assert!(search(&s, 5, vec![], 1000).hints.is_empty(), "D2 still cooling");
+        {
+            let _guard = s.begin_dispatch().unwrap();
+            s.track([3; 32], key(5), to_d2.carried.clone());
+            s.settled(&[3; 32], false);
+        }
+        assert_eq!(search(&s, 5, vec![], 1000).hints, to_d2.hints, "success cleared D2");
+        assert!(s.lock().cooling.keys().all(|(payee, _, _)| *payee == key(4)), "D1's expired record is untouched by D2's success");
+    }
+    #[test]
+    fn cooldown_records_stay_bounded() {
+        let s = line();
+        let generation = s.lock().entries[&id(3)].generation;
+        for i in 0..(MAX_COOLING as u32 + 50) {
+            let mut secret = [7u8; 32];
+            secret[..4].copy_from_slice(&i.to_be_bytes());
+            let payee = PublicKey::from_secret_key(
+                &bitcoin::secp256k1::Secp256k1::new(),
+                &bitcoin::secp256k1::SecretKey::from_slice(&secret).unwrap(),
+            );
+            ContactHops::fail(&mut s.lock(), &payee, &[(id(3), generation)]);
+            assert!(s.lock().cooling.len() <= MAX_COOLING);
+        }
+        assert_eq!(s.lock().cooling.len(), MAX_COOLING);
     }
 }

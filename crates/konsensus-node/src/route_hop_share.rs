@@ -19,8 +19,19 @@ const SEND_DEADLINE: Duration = Duration::from_secs(2);
 /// how long such a contact stays unreachable over private hops, at the cost of
 /// at most one extra frame per contact per interval. Changes go out at once.
 pub(super) const RESHARE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// How often a contact that got our hops without a key proof is offered them
+/// again with one, while the topology is unchanged (at most the re-share
+/// interval).
+const PROOF_RETRY: Duration = Duration::from_secs(60);
+/// What a contact last received: these hops, with or without a key proof.
+#[derive(Debug, Clone, PartialEq)]
+struct Sent {
+    hops: Vec<RouteHop>,
+    proven: bool,
+    at: tokio::time::Instant,
+}
 /// What each live contact last accepted, and when.
-type Shared = HashMap<(NodeId, Instant), (Vec<RouteHop>, tokio::time::Instant)>;
+type Shared = HashMap<(NodeId, Instant), Sent>;
 #[async_trait::async_trait]
 trait Publisher: Send + Sync {
     async fn contacts(&self) -> Vec<(NodeId, Instant)>;
@@ -49,10 +60,16 @@ async fn refresh<P: Publisher + ?Sized>(
     let contacts = transport.contacts().await;
     shared.retain(|peer, _| contacts.contains(peer));
     let hops = lightning.inbound_route_hops().await;
+    // Unproven hops are never sent, so an unproven record only waits for a
+    // proof: retried every PROOF_RETRY (capped by the re-share interval),
+    // not every tick.
     let pending: Vec<_> = contacts
         .into_iter()
         .filter(|peer| match shared.get(peer) {
-            Some((sent, at)) => *sent != hops || at.elapsed() >= reshare,
+            Some(sent) => {
+                let wait = if sent.proven { reshare } else { PROOF_RETRY.min(reshare) };
+                sent.hops != hops || sent.at.elapsed() >= wait
+            }
             None => true,
         })
         .collect();
@@ -62,16 +79,19 @@ async fn refresh<P: Publisher + ?Sized>(
     let Some(ln_pubkey) = lightning.get_node_pubkey().await else {
         return;
     };
+    let ln_key_sig = prove_lightning_key(identity.node_id(), &ln_pubkey, lightning).await;
+    // A receiver drops hops that come without a key proof, so none are sent:
+    // the empty list withdraws whatever it held from us.
+    let proven = !ln_key_sig.is_empty();
     let frame = Frame::LightningInfo {
         identity_sig: sign_lightning_info(identity, &ln_pubkey),
-        ln_key_sig: prove_lightning_key(identity.node_id(), &ln_pubkey, lightning).await,
+        ln_key_sig,
         ln_pubkey,
         ln_addr: addr.clone(),
-        route_hops: hops.clone(),
+        route_hops: if proven { hops.clone() } else { vec![] },
     };
-    let proven =
-        matches!(&frame, Frame::LightningInfo { ln_key_sig, .. } if !ln_key_sig.is_empty());
     let frame = &frame;
+    let now = tokio::time::Instant::now();
     let sends = pending.iter().map(|(peer, generation)| async move {
         tokio::time::timeout(SEND_DEADLINE, transport.publish(peer, *generation, frame))
             .await
@@ -79,13 +99,15 @@ async fn refresh<P: Publisher + ?Sized>(
     });
     for (peer, delivered) in pending.iter().zip(futures::future::join_all(sends).await) {
         if delivered {
-            // An empty list successfully withdraws every old hop even when
-            // signing is unsupported. Nonempty unproven lists must retry.
-            if proven || hops.is_empty() {
-                shared.insert(*peer, (hops.clone(), tokio::time::Instant::now()));
-            } else {
-                shared.remove(peer);
-            }
+            // An empty topology needs no proof: nothing is left to retry.
+            shared.insert(
+                *peer,
+                Sent {
+                    hops: hops.clone(),
+                    proven: proven || hops.is_empty(),
+                    at: now,
+                },
+            );
         }
     }
 }
@@ -341,10 +363,22 @@ mod tests {
             RESHARE_INTERVAL,
         )
         .await;
-        assert!(
-            shared.is_empty(),
-            "unproven delivery is not a successful hop share"
+        assert_eq!(
+            *rx.frames.lock().unwrap(),
+            vec![(contact.0, vec![])],
+            "no hops go out without a key proof"
         );
+        assert!(!shared[&contact].proven);
+        refresh(
+            &mut shared,
+            &identity,
+            &rx,
+            &lightning,
+            &None,
+            RESHARE_INTERVAL,
+        )
+        .await;
+        assert_eq!(rx.frames.lock().unwrap().len(), 1, "the 2nd tick sends nothing");
         wallet.fail_sign.store(false, Ordering::SeqCst);
         refresh(
             &mut shared,
@@ -355,8 +389,21 @@ mod tests {
             RESHARE_INTERVAL,
         )
         .await;
-        assert_eq!(rx.frames.lock().unwrap().len(), 2);
-        assert!(shared.contains_key(&contact));
+        assert_eq!(rx.frames.lock().unwrap().len(), 1, "a proof is retried only after PROOF_RETRY");
+        shared.get_mut(&contact).unwrap().at -= PROOF_RETRY;
+        refresh(
+            &mut shared,
+            &identity,
+            &rx,
+            &lightning,
+            &None,
+            RESHARE_INTERVAL,
+        )
+        .await;
+        let frames = rx.frames.lock().unwrap().clone();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1].1, *wallet.hops.lock().unwrap(), "proven hops after the retry");
+        assert!(shared[&contact].proven);
     }
     #[tokio::test]
     async fn unproven_update_invalidates_old_success_even_if_topology_returns() {
@@ -399,10 +446,12 @@ mod tests {
             RESHARE_INTERVAL,
         )
         .await;
-        assert!(
-            shared.is_empty(),
-            "delivered missing proof withdrew the receiver's old share"
+        assert_eq!(
+            rx.frames.lock().unwrap()[1].1,
+            vec![],
+            "an unproven update withdraws the receiver's old share"
         );
+        assert!(!shared[&contact].proven);
         wallet.hops.lock().unwrap().clear();
         wallet.fail_sign.store(false, Ordering::SeqCst);
         refresh(
@@ -524,7 +573,7 @@ mod tests {
         assert_eq!(rx.frames.lock().unwrap().len(), 2);
     }
     #[tokio::test(start_paused = true)]
-    async fn an_unproven_list_keeps_retrying_inside_the_interval() {
+    async fn an_unproven_list_goes_out_empty_once_and_the_proof_is_retried_per_interval() {
         let identity = NodeIdentity::generate().unwrap().1;
         let wallet = Arc::new(Wallet::default());
         *wallet.hops.lock().unwrap() = vec![hop(42)];
@@ -536,17 +585,21 @@ mod tests {
             attempts: AtomicUsize::new(1),
             frames: Mutex::new(vec![]),
         };
-        let every = Duration::from_secs(60);
+        let every = Duration::from_secs(10 * 60);
         let mut shared = Shared::new();
-        for sent in 1..=3 {
+        for _ in 0..3 {
             refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
-            assert_eq!(rx.frames.lock().unwrap().len(), sent);
-            assert!(shared.is_empty(), "an unproven share never counts as sent");
+            assert_eq!(*rx.frames.lock().unwrap(), vec![(contact.0, vec![])], "sent empty, once");
+            assert!(!shared[&contact].proven);
         }
         wallet.fail_sign.store(false, Ordering::SeqCst);
+        tokio::time::advance(PROOF_RETRY - Duration::from_secs(1)).await;
+        refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
+        assert_eq!(rx.frames.lock().unwrap().len(), 1, "not before PROOF_RETRY");
+        tokio::time::advance(Duration::from_secs(1)).await;
         refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
         refresh(&mut shared, &identity, &rx, &lightning, &None, every).await;
-        assert_eq!(rx.frames.lock().unwrap().len(), 4);
-        assert!(shared.contains_key(&contact));
+        assert_eq!(rx.frames.lock().unwrap()[1..], [(contact.0, vec![hop(42)])], "proven hops, once");
+        assert!(shared[&contact].proven);
     }
 }
