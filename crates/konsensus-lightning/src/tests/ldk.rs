@@ -2735,3 +2735,411 @@ fn saturated_tracking_never_dispatches_untracked_contact_hops() {
         "every admitted hinted send retains failure tracking"
     );
 }
+
+/// First contact over three private hops: A pays D's invoice, A–B is the only
+/// channel A's router knows, B–C is private and only C's proven share names
+/// it, C–D is private and D's invoice signs it. Before chaining, the parameters
+/// handed to LDK hold D's hint alone and no route exists.
+mod bolt11_contact_hops {
+    use super::*;
+    use bitcoin::constants::ChainHash;
+    use bitcoin::hashes::{sha256, Hash};
+    use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+    use bitcoin::Network;
+    use konsensus_core::{traits::lightning::RouteHop, types::NodeId};
+    use ldk_node::payment::Bolt11Payment;
+    use lightning::ln::channelmanager::PaymentId;
+    use lightning::ln::msgs::UnsignedChannelUpdate;
+    use lightning::routing::gossip::{NetworkGraph, NodeId as GraphNode};
+    use lightning::routing::router::{
+        find_route, Payee, RouteHint, RouteHintHop, RouteParameters, RouteParametersConfig,
+    };
+    use lightning::routing::scoring::FixedPenaltyScorer;
+    use lightning::types::features::ChannelFeatures;
+    use lightning::types::routing::RoutingFees;
+    use lightning::util::test_utils::TestLogger;
+    use lightning_invoice::{Bolt11Invoice, Currency, InvoiceBuilder, PaymentSecret};
+    use std::sync::Arc;
+
+    const AMOUNT: u64 = 50_000;
+
+    fn secret(n: u8) -> SecretKey {
+        SecretKey::from_slice(&[n; 32]).unwrap()
+    }
+    fn key(n: u8) -> PublicKey {
+        PublicKey::from_secret_key(&Secp256k1::new(), &secret(n))
+    }
+    // A=1, B=2, C=3, D=4, E=5 (a stranger).
+    fn invoice_from(payee: u8, final_cltv: u64) -> Bolt11Invoice {
+        let secp = Secp256k1::new();
+        InvoiceBuilder::new(Currency::Regtest)
+            .description("first contact".into())
+            .payment_hash(sha256::Hash::hash(&[payee; 32]))
+            .payment_secret(PaymentSecret([9; 32]))
+            .current_timestamp()
+            .min_final_cltv_expiry_delta(final_cltv)
+            .amount_milli_satoshis(AMOUNT)
+            .private_route(RouteHint(vec![RouteHintHop {
+                src_node_id: key(3),
+                short_channel_id: 34,
+                fees: RoutingFees { base_msat: 1000, proportional_millionths: 0 },
+                cltv_expiry_delta: 40,
+                htlc_minimum_msat: None,
+                htlc_maximum_msat: None,
+            }]))
+            .build_signed(|h| secp.sign_ecdsa_recoverable(h, &secret(payee)))
+            .unwrap()
+    }
+    /// The proven shares: C's private channel from B, D's from C.
+    fn contacts() -> crate::contact_hops::ContactHops {
+        let contacts = crate::contact_hops::ContactHops::default();
+        for (contact, src, scid) in [(3, 2, 23), (4, 3, 34)] {
+            contacts.learn(
+                NodeId::from_bytes([contact; 32]),
+                Some(key(contact)),
+                &[RouteHop {
+                    src: key(src).to_string(),
+                    scid,
+                    fee_base_msat: 1000,
+                    fee_ppm: 0,
+                    cltv_expiry_delta: 40,
+                    htlc_minimum_msat: None,
+                    htlc_maximum_msat: None,
+                }],
+            );
+        }
+        contacts
+    }
+    /// A's graph: only the public A–B channel.
+    fn graph() -> NetworkGraph<Arc<TestLogger>> {
+        let graph = NetworkGraph::new(Network::Regtest, Arc::new(TestLogger::new()));
+        let (a, b) = (GraphNode::from_pubkey(&key(1)), GraphNode::from_pubkey(&key(2)));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        graph
+            .add_channel_from_partial_announcement(12, Some(1_000_000), now, ChannelFeatures::empty(), a.min(b), a.max(b))
+            .unwrap();
+        for direction in [0, 1] {
+            graph
+                .update_channel_unsigned(&UnsignedChannelUpdate {
+                    chain_hash: ChainHash::using_genesis_block(Network::Regtest),
+                    short_channel_id: 12,
+                    timestamp: now as u32,
+                    message_flags: 1,
+                    channel_flags: direction,
+                    cltv_expiry_delta: 40,
+                    htlc_minimum_msat: 1,
+                    htlc_maximum_msat: 1_000_000_000,
+                    fee_base_msat: 1000,
+                    fee_proportional_millionths: 0,
+                    excess_data: Vec::new(),
+                })
+                .unwrap();
+        }
+        graph
+    }
+    fn route(graph: &NetworkGraph<Arc<TestLogger>>, params: &RouteParameters) -> Result<u64, String> {
+        find_route(
+            &key(1),
+            params,
+            graph,
+            None,
+            Arc::new(TestLogger::new()),
+            &FixedPenaltyScorer::with_penalty(0),
+            &(),
+            &[7; 32],
+        )
+        .map(|route| route.get_total_fees())
+        .map_err(|e| e.to_string())
+    }
+    /// The extra hints the contact dispatch hands LDK, or None when it uses
+    /// the plain invoice send.
+    fn dispatched(
+        invoice: &Bolt11Invoice,
+        max_fee: u64,
+        contacts: &crate::contact_hops::ContactHops,
+        paying_contact: bool,
+    ) -> Option<(Option<RouteParametersConfig>, Vec<RouteHint>)> {
+        let peers = [key(2)];
+        let mut seen = None;
+        let sent: Result<PaymentId, ()> = dispatch_contact_invoice_with_fee_limit(
+            invoice,
+            max_fee,
+            paying_contact.then(|| (contacts, key(1), &peers[..])),
+            |_| false,
+            |_, route, extra| {
+                seen = Some((route, extra));
+                Ok(PaymentId([1; 32]))
+            },
+            |_, _| Ok(PaymentId([1; 32])),
+        );
+        assert!(sent.is_ok());
+        seen
+    }
+    /// (hints, payee, final CLTV delta, features) of clear-payee parameters.
+    fn payee(
+        params: &RouteParameters,
+    ) -> (Vec<RouteHint>, PublicKey, u32, Option<lightning::types::features::Bolt11InvoiceFeatures>) {
+        match &params.payment_params.payee {
+            Payee::Clear { route_hints, node_id, features, final_cltv_expiry_delta } => {
+                (route_hints.clone(), *node_id, *final_cltv_expiry_delta, features.clone())
+            }
+            Payee::Blinded { .. } => panic!("a bolt11 payee is clear"),
+        }
+    }
+    fn params(invoice: &Bolt11Invoice, route: Option<RouteParametersConfig>, extra: Vec<RouteHint>) -> RouteParameters {
+        Bolt11Payment::route_params_with_extra_hints(invoice, route.unwrap(), extra).unwrap()
+    }
+
+    #[test]
+    fn bolt11_chains_contact_hops() {
+        let invoice = invoice_from(4, 18);
+        let graph = graph();
+        let max_fee = 10_000;
+        // Without chaining: the invoice's own parameters find no route.
+        let own = params(&invoice, Some(routing_fee_parameters(max_fee)), Vec::new());
+        assert_eq!(payee(&own).0, invoice.route_hints());
+        assert!(route(&graph, &own).is_err(), "the invoice alone reaches D");
+        // With chaining: D's signed hint stays, C's share is appended, A pays
+        // D over A–B–C–D within the same ceiling.
+        let contacts = contacts();
+        let (route_cfg, extra) = dispatched(&invoice, max_fee, &contacts, true).expect("hinted send");
+        assert_eq!(route_cfg.unwrap().max_total_routing_fee_msat, Some(max_fee));
+        assert!(!extra.is_empty());
+        assert!(extra.iter().all(|hint| !invoice.route_hints().contains(hint)));
+        let chained = params(&invoice, route_cfg, extra.clone());
+        let hints = payee(&chained).0;
+        assert_eq!(&hints[..1], &invoice.route_hints()[..], "invoice hints first and unchanged");
+        assert_eq!(&hints[1..], &extra[..]);
+        assert_eq!(chained.final_value_msat, AMOUNT);
+        assert_eq!(chained.max_total_routing_fee_msat, Some(max_fee));
+        assert_eq!(route(&graph, &chained), Ok(2000), "A–B–C–D: B and C each charge 1000");
+    }
+
+    /// A stranger's invoice: payee `payee`, with an optional signed hint from
+    /// `hint_src` into it at `hint_fee` base msat.
+    fn stranger_invoice(payee: u8, hint: Option<(u8, u64, u32)>) -> Bolt11Invoice {
+        let secp = Secp256k1::new();
+        let builder = InvoiceBuilder::new(Currency::Regtest)
+            .description("first contact".into())
+            .payment_hash(sha256::Hash::hash(&[payee; 32]))
+            .payment_secret(PaymentSecret([9; 32]))
+            .current_timestamp()
+            .min_final_cltv_expiry_delta(18)
+            .amount_milli_satoshis(AMOUNT);
+        let builder = match hint {
+            Some((src, scid, fee)) => builder.private_route(RouteHint(vec![RouteHintHop {
+                src_node_id: key(src),
+                short_channel_id: scid,
+                fees: RoutingFees { base_msat: fee, proportional_millionths: 0 },
+                cltv_expiry_delta: 40,
+                htlc_minimum_msat: None,
+                htlc_maximum_msat: None,
+            }])),
+            None => builder,
+        };
+        builder.build_signed(|h| secp.sign_ecdsa_recoverable(h, &secret(payee))).unwrap()
+    }
+    /// Only C's share (B->C): the payee D is no contact of ours.
+    fn c_share_only(extra: &[(u8, u64)]) -> crate::contact_hops::ContactHops {
+        let contacts = crate::contact_hops::ContactHops::default();
+        let mut hops: Vec<RouteHop> = [(2u8, 23u64)]
+            .iter()
+            .chain(extra)
+            .map(|&(src, scid)| RouteHop {
+                src: key(src).to_string(),
+                scid,
+                fee_base_msat: 1000,
+                fee_ppm: 0,
+                cltv_expiry_delta: 40,
+                htlc_minimum_msat: None,
+                htlc_maximum_msat: None,
+            })
+            .collect();
+        hops.reverse();
+        contacts.learn(NodeId::from_bytes([3; 32]), Some(key(3)), &hops);
+        contacts
+    }
+    /// What an anchored (unbound payee) dispatch hands LDK: Some((route
+    /// config, extra hints)) for a hinted send, None for the plain send.
+    fn anchored_dispatch(
+        invoice: &Bolt11Invoice,
+        max_fee: u64,
+        contacts: &crate::contact_hops::ContactHops,
+    ) -> Option<(Option<RouteParametersConfig>, Vec<RouteHint>)> {
+        let peers = [key(2)];
+        let mut seen = None;
+        let sent: Result<PaymentId, ()> = dispatch_hinted_invoice_with_fee_limit(
+            invoice,
+            max_fee,
+            Some((contacts, key(1), &peers[..])),
+            true,
+            |_| false,
+            |_, route, extra| {
+                seen = Some((route, extra));
+                Ok(PaymentId([1; 32]))
+            },
+            |_, _| Ok(PaymentId([2; 32])),
+        );
+        assert!(sent.is_ok());
+        seen
+    }
+
+    #[test]
+    fn bolt11_stranger_invoice_without_a_hint_into_the_graph_is_not_routed_over_contact_hops() {
+        let graph = graph();
+        let contacts = c_share_only(&[]);
+        // An unrelated payee, no hint: no free search toward its key.
+        let invoice = stranger_invoice(9, None);
+        assert!(anchored_dispatch(&invoice, 10_000, &contacts).is_none(), "plain send only");
+        let own = params(&invoice, Some(routing_fee_parameters(10_000)), Vec::new());
+        assert!(route(&graph, &own).is_err(), "and the plain invoice has no route");
+        // D's own key, no hint: still nothing toward it.
+        let invoice = stranger_invoice(4, None);
+        assert!(anchored_dispatch(&invoice, 10_000, &contacts).is_none());
+    }
+
+    #[test]
+    fn bolt11_stranger_invoice_with_a_hint_from_a_sharer_is_paid_over_that_share() {
+        let graph = graph();
+        let contacts = c_share_only(&[]);
+        // D is a stranger: its invoice's signed C->D hint, C's share B->C.
+        let invoice = stranger_invoice(4, Some((3, 34, 1000)));
+        let (route_cfg, extra) = anchored_dispatch(&invoice, 10_000, &contacts).expect("hinted send");
+        assert_eq!(route_cfg.unwrap().max_total_routing_fee_msat, Some(10_000));
+        assert_eq!(
+            extra.iter().map(|h| h.0.iter().map(|hop| hop.short_channel_id).collect::<Vec<_>>()).collect::<Vec<_>>(),
+            vec![vec![23, 34]],
+            "C's share, then D's signed hint",
+        );
+        let chained = params(&invoice, route_cfg, extra);
+        assert_eq!(chained.final_value_msat, AMOUNT);
+        assert_eq!(route(&graph, &chained), Ok(2000), "A-B-C-D within the ceiling");
+    }
+
+    #[test]
+    fn bolt11_stranger_hint_from_a_node_inside_a_share_is_not_anchored() {
+        // Node 5 forwards inside C's share (5->C) but is no sharer: a hint the
+        // stranger starts there gets no contact hops.
+        let contacts = c_share_only(&[(5, 53)]);
+        let invoice = stranger_invoice(9, Some((5, 59, 1000)));
+        assert!(anchored_dispatch(&invoice, 10_000, &contacts).is_none(), "plain send only");
+        // And the plain invoice alone has no route: not dispatched.
+        let own = params(&invoice, Some(routing_fee_parameters(10_000)), Vec::new());
+        assert!(route(&graph(), &own).is_err());
+    }
+
+    #[test]
+    fn bolt11_stranger_hint_fee_above_the_ceiling_is_refused_before_anything_is_paid() {
+        let graph = graph();
+        let contacts = c_share_only(&[]);
+        // The stranger sets its hint's fee: 50_000 msat over C->D.
+        let invoice = stranger_invoice(4, Some((3, 34, 50_000)));
+        let (route_cfg, extra) = anchored_dispatch(&invoice, 10_000, &contacts).expect("hinted send");
+        assert_eq!(route_cfg.unwrap().max_total_routing_fee_msat, Some(10_000));
+        assert!(
+            route(&graph, &params(&invoice, route_cfg, extra.clone())).is_err(),
+            "the ceiling bounds the whole route, the payee-set hint fee included"
+        );
+        // At a ceiling that covers it, the same route is found.
+        assert_eq!(
+            route(&graph, &params(&invoice, Some(routing_fee_parameters(51_000)), extra)),
+            Ok(51_000)
+        );
+    }
+
+    #[test]
+    fn bolt11_chained_route_above_the_fee_cap_is_refused() {
+        let invoice = invoice_from(4, 18);
+        let graph = graph();
+        let contacts = contacts();
+        // The chained route costs 2000 msat: one msat less is refused before
+        // anything is sent, by the same ceiling the plain path uses.
+        let (route_cfg, extra) = dispatched(&invoice, 1999, &contacts, true).expect("hinted send");
+        assert_eq!(route_cfg.unwrap().max_total_routing_fee_msat, Some(1999));
+        assert!(route(&graph, &params(&invoice, route_cfg, extra)).is_err());
+        let (route_cfg, extra) = dispatched(&invoice, 2000, &contacts, true).expect("hinted send");
+        assert_eq!(route(&graph, &params(&invoice, route_cfg, extra)), Ok(2000));
+        // A refusal before dispatch falls back once to the invoice's own
+        // hints, which also cannot route: nothing is sent and no share is
+        // tracked against a payment.
+        let mut plain = 0;
+        let refused: Result<PaymentId, &str> = dispatch_contact_invoice_with_fee_limit(
+            &invoice,
+            1999,
+            Some((&contacts, key(1), &[key(2)])),
+            |e| *e == "route not found",
+            |_, _, _| Err("route not found"),
+            |_, route| {
+                plain += 1;
+                assert_eq!(route.unwrap().max_total_routing_fee_msat, Some(1999));
+                Err("route not found")
+            },
+        );
+        assert_eq!(refused, Err("route not found"));
+        assert_eq!(plain, 1, "one retry with the invoice's own hints");
+    }
+
+    #[test]
+    fn bolt11_hinted_send_failure_after_dispatch_is_not_retried() {
+        let invoice = invoice_from(4, 18);
+        let contacts = contacts();
+        let sent: Result<PaymentId, &str> = dispatch_contact_invoice_with_fee_limit(
+            &invoice,
+            10_000,
+            Some((&contacts, key(1), &[key(2)])),
+            |e| *e == "route not found",
+            |_, _, _| Err("duplicate"),
+            |_, _| panic!("a non-refusal error must not be paid again"),
+        );
+        assert_eq!(sent, Err("duplicate"));
+    }
+
+    #[test]
+    fn bolt11_keeps_the_invoice_final_cltv_and_expiry() {
+        let invoice = invoice_from(4, 80);
+        let contacts = contacts();
+        let (route_cfg, extra) = dispatched(&invoice, 10_000, &contacts, true).expect("hinted send");
+        let chained = params(&invoice, route_cfg, extra);
+        let plain = params(&invoice, Some(routing_fee_parameters(10_000)), Vec::new());
+        let (_, node, final_cltv, features) = payee(&chained);
+        let (_, plain_node, plain_cltv, plain_features) = payee(&plain);
+        assert_eq!((node, final_cltv), (key(4), 80));
+        assert_eq!((plain_node, plain_cltv), (key(4), 80));
+        assert_eq!(features, plain_features, "the invoice's MPP features");
+        assert_eq!(chained.payment_params.expiry_time, plain.payment_params.expiry_time);
+        assert!(chained.payment_params.expiry_time.is_some());
+        assert_eq!(chained.payment_params.max_total_cltv_expiry_delta, plain.payment_params.max_total_cltv_expiry_delta);
+        let graph = graph();
+        let route = find_route(
+            &key(1),
+            &chained,
+            &graph,
+            None,
+            Arc::new(TestLogger::new()),
+            &FixedPenaltyScorer::with_penalty(0),
+            &(),
+            &[7; 32],
+        )
+        .unwrap();
+        let last = route.paths[0].hops.last().unwrap();
+        assert_eq!(last.pubkey, key(4));
+        // LDK may add a shadow offset on top, never less than the invoice's.
+        assert!(last.cltv_expiry_delta >= 80, "D's final CLTV is the invoice's");
+    }
+
+    #[test]
+    fn bolt11_adds_no_contact_hops_unless_paying_that_contact() {
+        let contacts = contacts();
+        // Not the contact being paid (a pasted, wallet, LSP or hub invoice):
+        // the plain send, with no shares.
+        assert!(dispatched(&invoice_from(4, 18), 10_000, &contacts, false).is_none());
+        // The payee check the provider applies before passing contacts.
+        let invoice = invoice_from(4, 18);
+        assert!(invoice_is_from(&invoice, &key(4).to_string()));
+        assert!(!invoice_is_from(&invoice, &key(5).to_string()));
+        assert!(!invoice_is_from(&invoice, "not a key"));
+    }
+}

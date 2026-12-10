@@ -633,11 +633,14 @@ impl LdkProvider {
             .is_ok_and(|payee| self.contact_hops.cooling_toward(&payee, contact))
     }
 
+    /// `contact`: the verified Lightning key of the BitSov contact being paid.
+    /// Only when it is the invoice's payee are proven contact hops added.
     async fn pay_invoice_routed(
         &self,
         bolt11: &str,
         max_fee_msat: u64,
         fresh_hash: bool,
+        hops: Hops<'_>,
     ) -> Result<PaymentDetails, LightningError> {
         let invoice: ldk_node::lightning_invoice::Bolt11Invoice = bolt11
             .parse()
@@ -665,11 +668,33 @@ impl LdkProvider {
                 "capped payments require a fresh invoice hash".into(),
             ));
         }
-        let payment_id =
-            dispatch_invoice_with_fee_limit(&invoice, max_fee_msat, |invoice, route| {
-                self.node.bolt11_payment().send(invoice, route)
-            })
-            .map_err(|e| classify_dispatch_error(e, &self.payment_capable))?;
+        let peers = self.usable_channel_peers();
+        let (contacts, anchored) = match hops {
+            Hops::Invoice => (None, false),
+            Hops::Contact(key) => (
+                invoice_is_from(&invoice, key)
+                    .then(|| (&*self.contact_hops, self.node.node_id(), peers.as_slice())),
+                false,
+            ),
+            Hops::Anchored => (
+                Some((&*self.contact_hops, self.node.node_id(), peers.as_slice())),
+                true,
+            ),
+        };
+        let payment_id = dispatch_hinted_invoice_with_fee_limit(
+            &invoice,
+            max_fee_msat,
+            contacts,
+            anchored,
+            |e| matches!(e, ldk_node::NodeError::PaymentSendingFailed),
+            |invoice, route, extra| {
+                self.node
+                    .bolt11_payment()
+                    .send_with_extra_route_hints(invoice, route, extra)
+            },
+            |invoice, route| self.node.bolt11_payment().send(invoice, route),
+        )
+        .map_err(|e| classify_dispatch_error(e, &self.payment_capable))?;
         learn_invoice_route_hints(&self.route_hints, &invoice);
 
         // Successful send — ensure the capability flag is set
@@ -2086,8 +2111,13 @@ impl LightningProvider for LdkProvider {
         let amount = invoice
             .amount_milli_satoshis()
             .ok_or_else(|| LightningError::PaymentNotDispatched("amountless invoice".into()))?;
-        self.pay_invoice_routed(bolt11, self.routing_fee_policy.ceiling(amount, None), false)
-            .await
+        self.pay_invoice_routed(
+            bolt11,
+            self.routing_fee_policy.ceiling(amount, None),
+            false,
+            Hops::Invoice,
+        )
+        .await
     }
 
     async fn pay_invoice_with_fee_limit(
@@ -2095,7 +2125,26 @@ impl LightningProvider for LdkProvider {
         bolt11: &str,
         max_fee_msat: u64,
     ) -> Result<PaymentDetails, LightningError> {
-        self.pay_invoice_routed(bolt11, max_fee_msat, true).await
+        self.pay_invoice_routed(bolt11, max_fee_msat, true, Hops::Invoice).await
+    }
+
+    async fn pay_contact_invoice_with_fee_limit(
+        &self,
+        bolt11: &str,
+        max_fee_msat: u64,
+        contact_ln_pubkey: &str,
+    ) -> Result<PaymentDetails, LightningError> {
+        self.pay_invoice_routed(bolt11, max_fee_msat, true, Hops::Contact(contact_ln_pubkey))
+            .await
+    }
+
+    async fn pay_anchored_invoice_with_fee_limit(
+        &self,
+        bolt11: &str,
+        max_fee_msat: u64,
+    ) -> Result<PaymentDetails, LightningError> {
+        self.pay_invoice_routed(bolt11, max_fee_msat, true, Hops::Anchored)
+            .await
     }
 
     #[instrument(skip(self), fields(payment_hash))]
@@ -3627,6 +3676,116 @@ fn dispatch_invoice_with_fee_limit<T>(
     ) -> T,
 ) -> T {
     send(invoice, Some(routing_fee_parameters(max_fee_msat)))
+}
+/// Whether `invoice` is payable to the Lightning key `key` (hex).
+/// Which contact hops an invoice payment may add to the invoice's own hints.
+#[derive(Clone, Copy)]
+enum Hops<'a> {
+    /// None: the invoice's own hints only.
+    Invoice,
+    /// Toward the payee, when it is this verified contact key.
+    Contact(&'a str),
+    /// Only into the invoice's own hints that start at a sharer
+    /// ([`crate::contact_hops::ContactHops::anchored_hints_to`]).
+    Anchored,
+}
+fn invoice_is_from(invoice: &ldk_node::lightning_invoice::Bolt11Invoice, key: &str) -> bool {
+    key.parse::<bitcoin::secp256k1::PublicKey>()
+        .is_ok_and(|key| key == invoice.recover_payee_pub_key())
+}
+/// A contact's own invoice: its hints plus any proven contact hops that reach
+/// its payee, which the caller has checked is the contact being paid. Payee,
+/// amount, hash and the fee ceiling are the invoice dispatch's. A hinted send
+/// refused before dispatch is retried once with the invoice's own hints, so a
+/// stale or false share cannot block a payment the invoice alone can route.
+/// Carried shares are tracked like keysend's, so a failed payment cools them
+/// toward this invoice's payee.
+#[cfg(test)]
+fn dispatch_contact_invoice_with_fee_limit<E>(
+    invoice: &ldk_node::lightning_invoice::Bolt11Invoice,
+    max_fee_msat: u64,
+    contacts: Option<(
+        &crate::contact_hops::ContactHops,
+        bitcoin::secp256k1::PublicKey,
+        &[bitcoin::secp256k1::PublicKey],
+    )>,
+    refused_before_dispatch: impl Fn(&E) -> bool,
+    send_hinted: impl FnOnce(
+        &ldk_node::lightning_invoice::Bolt11Invoice,
+        Option<ldk_node::lightning::routing::router::RouteParametersConfig>,
+        Vec<ldk_node::lightning::routing::router::RouteHint>,
+    ) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E>,
+    send: impl FnOnce(
+        &ldk_node::lightning_invoice::Bolt11Invoice,
+        Option<ldk_node::lightning::routing::router::RouteParametersConfig>,
+    ) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E>,
+) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E> {
+    dispatch_hinted_invoice_with_fee_limit(
+        invoice,
+        max_fee_msat,
+        contacts,
+        false,
+        refused_before_dispatch,
+        send_hinted,
+        send,
+    )
+}
+/// [`dispatch_contact_invoice_with_fee_limit`], or with `anchored` the hops of
+/// [`crate::contact_hops::ContactHops::anchored_hints_to`] for a payee that is
+/// no verified contact. The fee ceiling bounds the whole route, the invoice's
+/// own (payee-set) hint fees included.
+fn dispatch_hinted_invoice_with_fee_limit<E>(
+    invoice: &ldk_node::lightning_invoice::Bolt11Invoice,
+    max_fee_msat: u64,
+    contacts: Option<(
+        &crate::contact_hops::ContactHops,
+        bitcoin::secp256k1::PublicKey,
+        &[bitcoin::secp256k1::PublicKey],
+    )>,
+    anchored: bool,
+    refused_before_dispatch: impl Fn(&E) -> bool,
+    send_hinted: impl FnOnce(
+        &ldk_node::lightning_invoice::Bolt11Invoice,
+        Option<ldk_node::lightning::routing::router::RouteParametersConfig>,
+        Vec<ldk_node::lightning::routing::router::RouteHint>,
+    ) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E>,
+    send: impl FnOnce(
+        &ldk_node::lightning_invoice::Bolt11Invoice,
+        Option<ldk_node::lightning::routing::router::RouteParametersConfig>,
+    ) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E>,
+) -> Result<ldk_node::lightning::ln::channelmanager::PaymentId, E> {
+    if let Some((store, us, peers)) = contacts {
+        let own = invoice.route_hints();
+        let amount = invoice.amount_milli_satoshis().unwrap_or(0);
+        let payee = invoice.recover_payee_pub_key();
+        let built = if anchored {
+            store.anchored_hints_to(&payee, &us, peers, amount, own.clone())
+        } else {
+            store.hints_to(&payee, &us, peers, amount, own.clone())
+        };
+        let extra: Vec<_> = built
+            .hints
+            .into_iter()
+            .filter(|hint| !own.contains(hint))
+            .collect();
+        if !extra.is_empty() && !built.carried.is_empty() {
+            if let Some(_dispatching) = store.begin_dispatch() {
+                match send_hinted(invoice, Some(routing_fee_parameters(max_fee_msat)), extra) {
+                    Ok(id) => {
+                        store.track(id.0, payee, built.carried);
+                        return Ok(id);
+                    }
+                    Err(e) if refused_before_dispatch(&e) => {
+                        debug!("contact hops refused before dispatch; paying with the invoice's own hints");
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                debug!("contact hop dispatch limit reached; paying with the invoice's own hints");
+            }
+        }
+    }
+    dispatch_invoice_with_fee_limit(invoice, max_fee_msat, send)
 }
 /// Keysend with invoice hints and any proven contact hops. Invoice failures
 /// forget only the generation used, including refusals before dispatch. Contact

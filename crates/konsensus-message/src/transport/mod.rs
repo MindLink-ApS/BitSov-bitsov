@@ -1152,8 +1152,7 @@ impl MessageTransport for NoiseTransport {
         drop(wl);
         let conn = self.peers.read().await.get(peer).map(Arc::clone);
         if let Some(conn) = conn {
-            let mut state = conn.lock().await;
-            if conn.mark_privileged(&mut state) {
+            if conn.promote(peer, &self.control_tx).await {
                 info!(peer = %peer, "whitelisted a live connection: privileged without a reconnect");
             }
         }
@@ -1164,6 +1163,11 @@ impl MessageTransport for NoiseTransport {
         let mut wl = self.whitelist.write().await;
         if wl.remove(peer) {
             info!(peer = %peer.to_hex(), "removed peer from transport whitelist");
+        }
+        drop(wl);
+        let conn = self.peers.read().await.get(peer).map(Arc::clone);
+        if let Some(conn) = conn {
+            conn.drop_held_lightning_info().await;
         }
     }
 
@@ -4526,6 +4530,8 @@ mod reply_tests;
 mod idle_regressions;
 #[cfg(test)]
 mod whitelist_race;
+#[cfg(test)]
+mod held_lightning_info;
 
 #[cfg(test)]
 mod connection_context_tests {

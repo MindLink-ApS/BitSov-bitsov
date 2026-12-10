@@ -2646,7 +2646,21 @@ async fn real_ldk_regtest_three_hop_line_recovers() {
     three_hop_line(true).await;
 }
 
+/// The same line, but A is a stranger to D: D never admitted A as a contact,
+/// so no privileged A--D session forms and D never sends A its key proof.
+/// A's paid first contact to D is the only way in, and it is paid over C's
+/// share into the hint D's own invoice signs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
+async fn real_ldk_regtest_three_hop_first_contact_from_a_stranger() {
+    three_hop_line_with(false, true).await;
+}
+
 async fn three_hop_line(recover: bool) {
+    three_hop_line_with(recover, false).await;
+}
+
+async fn three_hop_line_with(recover: bool, stranger: bool) {
     use axum::http::StatusCode;
     use konsensus_core::{
         lightning_binding,
@@ -2769,7 +2783,8 @@ async fn three_hop_line(recover: bool) {
     // measured path uses only privileged, mutually settled contacts below.
     for i in 0..4 {
         for j in 0..4 {
-            if i == j {
+            // A stranger: D never admits A as a contact.
+            if i == j || (stranger && i == 3 && j == 0) {
                 continue;
             }
             let (status, body) = apps[i].post("/api/v1/peers", json!({
@@ -2792,25 +2807,19 @@ async fn three_hop_line(recover: bool) {
         }
     }
     // Two waits, so a timeout names which one failed.
-    wait("every node has its 3 contacts connected and privileged", || async {
-        for app in &apps {
-            if app.transport.connected_privileged_peers().await.len() != 3 {
-                return false;
-            }
-        }
-        true
-    })
-    .await;
-    wait("all four nodes exchange proven Lightning keys", || async {
+    // The directed links this line needs: every pair, except A--D in either
+    // direction when A is a stranger to D (D never admits A; A may still list
+    // D, which proves nothing either way).
+    let needed = |i: usize, j: usize| i != j && !(stranger && i + j == 3 && (i == 0 || j == 0));
+    const NAME: [&str; 4] = ["A", "B", "C", "D"];
+    // Two waits, so a timeout names which one failed. Each needed link is
+    // checked by identity, not by count: a count can be met by a link that is
+    // not needed while a needed one is still missing.
+    wait("every needed contact link is connected and privileged", || async {
         for i in 0..4 {
-            for j in 0..4 {
-                if i != j
-                    && apps[i]
-                        .state
-                        .proven_ln_key(apps[j].state.identity.node_id())
-                        .await
-                        != Some(nodes[j].node_id().to_string())
-                {
+            let privileged = apps[i].transport.connected_privileged_peers().await;
+            for (j, other) in apps.iter().enumerate() {
+                if needed(i, j) && !privileged.contains(other.state.identity.node_id()) {
                     return false;
                 }
             }
@@ -2818,18 +2827,67 @@ async fn three_hop_line(recover: bool) {
         true
     })
     .await;
+    // Same 60 s as `wait`, but a timeout names every missing proof, as
+    // (holder, sharer, whether that link is privileged at the holder now,
+    // whether the sharer lists the holder among the links it shares with).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut missing = Vec::new();
+        for i in 0..4 {
+            for (j, other) in apps.iter().enumerate() {
+                if needed(i, j)
+                    && apps[i]
+                        .state
+                        .proven_ln_key(other.state.identity.node_id())
+                        .await
+                        != Some(nodes[j].node_id().to_string())
+                {
+                    let privileged = apps[i]
+                        .transport
+                        .connected_privileged_peers()
+                        .await
+                        .contains(other.state.identity.node_id());
+                    // Whether the sharer would send to the holder at all.
+                    let shared_to = other
+                        .transport
+                        .privileged_connections()
+                        .await
+                        .iter()
+                        .any(|(peer, _)| peer == apps[i].state.identity.node_id());
+                    missing.push((NAME[i], NAME[j], privileged, shared_to));
+                }
+            }
+        }
+        if missing.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout: all four nodes exchange proven Lightning keys; missing (holder, sharer, privileged at holder, holder in sharer's privileged_connections): {missing:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     // Settle every directed contact on the real messaging path before taking
     // the baseline. This also waits for each pair's E2EE session and hop share.
-    for i in 0..4 {
-        for j in i + 1..4 {
+    // A--D goes first, before any session to D can form: the first contact to
+    // a payee three private hops away is paid by its admission invoice, with
+    // the hops its proven contacts shared chained onto the invoice's hints.
+    let mut pairs: Vec<(usize, usize)> =
+        (0..4).flat_map(|i| (i + 1..4).map(move |j| (i, j))).collect();
+    pairs.sort_by_key(|&(i, j)| j - i != 3);
+    for (i, j) in pairs {
+        {
             if j - i == 3 {
-                // A first-contact admission to D, three private hops away, is
-                // not dispatched today; settle A--D on its own E2EE session.
-                let d = *apps[j].state.identity.node_id();
-                wait("A--D session before the three-hop contact", || async {
-                    apps[i].state.session_manager.has_session(&d).await
-                })
-                .await;
+                let d = apps[j].state.identity.node_id();
+                let a = apps[i].state.identity.node_id();
+                // A session can already form while the line is set up; drop
+                // both halves so the compose is a fresh, sessionless first
+                // contact paid by D's admission invoice.
+                apps[i].state.session_manager.remove_session(d).await;
+                apps[j].state.session_manager.remove_session(a).await;
+                let sessionless = !apps[i].state.session_manager.has_session(d).await;
+                println!("FIRST CONTACT A--D sessionless={sessionless}");
+                assert!(sessionless, "A--D must be a sessionless first contact");
             }
             let (left, right) = apps.split_at_mut(j);
             // The first message to a new contact is a paid first contact:
@@ -2858,6 +2916,26 @@ async fn three_hop_line(recover: bool) {
                 )
                 .await;
             assert_eq!(status, StatusCode::OK, "first-contact grant {i}->{j}: {body}");
+            if stranger && j - i == 3 {
+                let d = *right[0].state.identity.node_id();
+                let proven = left[i].state.proven_ln_key(&d).await;
+                println!("STRANGER A--D proven_ln_key(D) at A = {proven:?}");
+                assert_eq!(proven, None, "A holds no verified binding for D: a stranger");
+                let (status, body) = left[i]
+                    .post(
+                        "/api/v1/messages/compose",
+                        json!({"recipient": peer, "kind": 0, "plaintext": "first contact from a stranger"}),
+                        false,
+                    )
+                    .await;
+                println!("STRANGER FIRST CONTACT status={status} body={body}");
+                // D's admission invoice carries its C->D hint, which starts at
+                // C, a sharer: A reaches it over C's share (B->C) and pays.
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["delivered"], true, "{body}");
+                assert_eq!(body["accepted"], true, "{body}");
+                return;
+            }
             left[i]
                 .compose(&mut right[0], "settled contact fixture")
                 .await;
