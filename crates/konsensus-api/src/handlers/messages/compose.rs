@@ -597,6 +597,10 @@ pub(crate) async fn create_metered_payment_proof(
     // unbound node. Refuse out loud until the contact updates.
     let peer_ln_pubkey = match state.peer_ln_pubkeys.lock().await.get(peer_id) {
         Some(PeerLightningKey::Verified(key)) => Some(key.clone()),
+        // A key learned only from an invoice binding is paid by invoice: the
+        // contact may not privilege us, and keysend would skip the admission
+        // and re-admission checks it makes before issuing an invoice.
+        Some(PeerLightningKey::InvoiceBound(_)) => None,
         Some(PeerLightningKey::Unsigned) => {
             return Err(ApiError::PeerNotReady {
                 reason: REASON_CONTACT_MUST_UPDATE,
@@ -1095,7 +1099,7 @@ fn keysend_destination_allowed(
         Some(PeerLightningKey::Verified(key)) if key == destination => Ok(()),
         Some(PeerLightningKey::Verified(_)) => Err(REASON_DESTINATION_MISMATCH),
         Some(PeerLightningKey::Unsigned) => Err(REASON_CONTACT_MUST_UPDATE),
-        None => Err(REASON_NO_BINDING),
+        Some(PeerLightningKey::InvoiceBound(_)) | None => Err(REASON_NO_BINDING),
     }
 }
 
@@ -1156,6 +1160,15 @@ mod keysend_destination_tests {
         assert_eq!(
             reason(keysend_destination_allowed(Some(&binding), &key("03"))),
             Some(REASON_DESTINATION_MISMATCH)
+        );
+    }
+
+    #[test]
+    fn invoice_bound_key_never_allows_a_keysend_even_to_itself() {
+        let binding = PeerLightningKey::InvoiceBound(key("02"));
+        assert_eq!(
+            reason(keysend_destination_allowed(Some(&binding), &key("02"))),
+            Some(REASON_NO_BINDING)
         );
     }
 
@@ -1240,14 +1253,17 @@ async fn bind_invoice_payee(
     if !invoice_payee_is(invoice, &key) {
         return Err(INVOICE_PAYEE_MISMATCH);
     }
+    // Recorded as `InvoiceBound`: good for paying invoices, never for keysend.
+    // A `LightningInfo` key equal to this one keeps its keysend standing.
     match bindings.get(peer_id) {
-        Some(PeerLightningKey::Verified(stored)) if stored.eq_ignore_ascii_case(&key) => {}
-        Some(PeerLightningKey::Verified(stored)) => {
+        Some(PeerLightningKey::Verified(stored) | PeerLightningKey::InvoiceBound(stored))
+            if stored.eq_ignore_ascii_case(&key) => {}
+        Some(PeerLightningKey::Verified(stored) | PeerLightningKey::InvoiceBound(stored)) => {
             tracing::info!(peer = %peer_id, old = %stored, new = %key, "contact's Lightning key rotated by a signed invoice binding");
-            bindings.insert(*peer_id, PeerLightningKey::Verified(key));
+            bindings.insert(*peer_id, PeerLightningKey::InvoiceBound(key));
         }
         Some(PeerLightningKey::Unsigned) | None => {
-            bindings.insert(*peer_id, PeerLightningKey::Verified(key));
+            bindings.insert(*peer_id, PeerLightningKey::InvoiceBound(key));
         }
     }
     Ok(())
@@ -1286,8 +1302,9 @@ fn invoice_payee_allowed(
     allow_unbound: bool,
 ) -> Result<(), &'static str> {
     match binding {
-        Some(PeerLightningKey::Verified(key)) if invoice_payee_is(invoice, key) => Ok(()),
-        Some(PeerLightningKey::Verified(_)) => Err(INVOICE_PAYEE_MISMATCH),
+        Some(PeerLightningKey::Verified(key) | PeerLightningKey::InvoiceBound(key))
+            if invoice_payee_is(invoice, key) => Ok(()),
+        Some(PeerLightningKey::Verified(_) | PeerLightningKey::InvoiceBound(_)) => Err(INVOICE_PAYEE_MISMATCH),
         Some(PeerLightningKey::Unsigned) => Err(REASON_CONTACT_MUST_UPDATE),
         None if allow_unbound => Ok(()),
         None => Err(REASON_CONTACT_MUST_UPDATE),
@@ -1346,6 +1363,14 @@ mod invoice_payee_tests {
             assert_eq!(
                 invoice_payee_allowed(Some(&PeerLightningKey::Unsigned), &invoice, allow_unbound),
                 Err(REASON_CONTACT_MUST_UPDATE)
+            );
+            assert_eq!(
+                invoice_payee_allowed(Some(&PeerLightningKey::InvoiceBound(payee.clone())), &invoice, allow_unbound),
+                Ok(())
+            );
+            assert_eq!(
+                invoice_payee_allowed(Some(&PeerLightningKey::InvoiceBound(other.clone())), &invoice, allow_unbound),
+                Err(INVOICE_PAYEE_MISMATCH)
             );
         }
     }

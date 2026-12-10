@@ -10,11 +10,14 @@ also live on the corresponding GitHub pre-release pages.
   call block, call hangup) carries an optional `payee_binding` (the same
   signature as `LightningInfo`). The payer verifies it against the contact it
   is paying, requires the invoice to pay that key and records it as the
-  contact's verified key (a different signed key replaces an older one, logged
-  as a rotation). An invoice without a binding is paid only to a verified key
+  contact's invoice-bound key (a different signed key replaces an older one,
+  logged as a rotation). An invoice-bound key is used only to check later
+  invoices: keysend still targets only a key from `LightningInfo`, which a
+  node sends only to peers it privileges, so a contact's admission checks are
+  never skipped. An invoice without a binding is paid only to a signed key
   already on record; otherwise it is refused with 503 and the existing
-  "contact must update" reason, and nothing is paid, which until now let a contact name any payee, first contact
-  included. New switch `[payments] allow_unbound_invoice_payee` (off by
+  "contact must update" reason, and nothing is paid. Until now a contact
+  could name any payee, first contact included. New switch `[payments] allow_unbound_invoice_payee` (off by
   default) pays such invoices from contacts that have not updated yet, with a
   warning and a count per payment; it never lets an invalid binding, another
   connection's answer or a different payee through. The owner decides when the

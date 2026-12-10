@@ -66,17 +66,31 @@ pub enum BindingError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerLightningKey {
     /// The identity key signed this compressed Lightning pubkey (lowercase
-    /// hex). Keysend may target it.
+    /// hex) in a `LightningInfo` frame, which a node sends only to sessions it
+    /// privileges. Keysend may target it.
     Verified(String),
+    /// The identity key signed this compressed Lightning pubkey in the payee
+    /// binding of one of its invoices. Invoices paying this key are accepted;
+    /// keysend and held delivery never target it, because the peer may not
+    /// privilege us and keysend would skip its admission gates.
+    InvoiceBound(String),
     /// The peer advertised a key without an identity signature. Never paid.
     Unsigned,
 }
 
 impl PeerLightningKey {
-    /// The verified key, if any.
+    /// The key keysend may target: only one from `LightningInfo`.
     pub fn verified(&self) -> Option<&str> {
         match self {
             PeerLightningKey::Verified(key) => Some(key),
+            PeerLightningKey::InvoiceBound(_) | PeerLightningKey::Unsigned => None,
+        }
+    }
+
+    /// The identity-signed key an invoice must pay, from either source.
+    pub fn payee_key(&self) -> Option<&str> {
+        match self {
+            PeerLightningKey::Verified(key) | PeerLightningKey::InvoiceBound(key) => Some(key),
             PeerLightningKey::Unsigned => None,
         }
     }

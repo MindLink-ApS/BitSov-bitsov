@@ -1396,10 +1396,11 @@ async fn m8_paid_payee_gets_no_peer_exchange_lightning_or_gossip() {
     net.payee.delivered_once("hello").await;
     assert!(net.payer.paid_on_connection(&payee).await);
     // The paid invoices carried the payee's signed binding, which the payer
-    // recorded. The unprivileged frames below must leave it unchanged.
+    // recorded as invoice-bound (never keysent to). The unprivileged frames
+    // below must leave it unchanged.
     let bound = net.payer.peer_ln_pubkeys.lock().await.get(&payee).cloned();
     assert!(
-        matches!(&bound, Some(konsensus_core::lightning_binding::PeerLightningKey::Verified(_))),
+        matches!(&bound, Some(konsensus_core::lightning_binding::PeerLightningKey::InvoiceBound(_))),
         "{bound:?}"
     );
 

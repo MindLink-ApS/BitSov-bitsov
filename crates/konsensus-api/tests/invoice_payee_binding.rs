@@ -287,7 +287,7 @@ async fn answer_from_another_carrier_with_its_own_valid_binding_is_refused() {
 }
 
 /// A contact's own invoice with its valid binding is paid by default and the
-/// key is recorded as verified.
+/// key is recorded as invoice-bound.
 #[tokio::test]
 async fn bound_invoice_is_paid_and_recorded_with_switch_off() {
     let fx = fixture(Answer::OwnBound, false, "contact");
@@ -295,12 +295,43 @@ async fn bound_invoice_is_paid_and_recorded_with_switch_off() {
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(fx.paid().await, (PRICE_MSAT, PRICE_MSAT, 0));
     let key = payee_key(&fx.contact_wallet.create_invoice(1_000, "key", 60).await.unwrap().bolt11);
-    assert_eq!(fx.stored().await, Some(PeerLightningKey::Verified(key)));
+    assert_eq!(fx.stored().await, Some(PeerLightningKey::InvoiceBound(key)));
     assert_eq!(fx.counts(), InvoicePayeeCounts::default());
 }
 
+/// A key learned only from invoice bindings is never keysent to: keysend
+/// would skip the admission and re-admission checks the contact makes before
+/// issuing an invoice. Every later payment asks for an invoice again.
+#[tokio::test]
+async fn an_invoice_learned_key_is_paid_by_invoice_never_by_keysend() {
+    let fx = fixture(Answer::OwnBound, false, "contact");
+    let key = payee_key(&fx.contact_wallet.create_invoice(1_000, "key", 60).await.unwrap().bolt11);
+    for round in 1..=3u64 {
+        let result = create_payment_proof(&fx.state, PRICE_MSAT, &fx.contact).await;
+        assert!(result.is_ok(), "round {round}: {result:?}");
+        assert_eq!(fx.paid().await, (round * PRICE_MSAT, round * PRICE_MSAT, 0));
+        assert_eq!(fx.stored().await, Some(PeerLightningKey::InvoiceBound(key.clone())));
+    }
+    assert_eq!(fx.payer.keysend_attempts(), 0, "keysend must never target an invoice-learned key");
+}
+
+/// Control for the test above: a key from `LightningInfo` is still tried by
+/// keysend first, and a matching invoice binding keeps it keysend-eligible.
+#[tokio::test]
+async fn a_lightning_info_key_is_still_tried_by_keysend_first() {
+    let fx = fixture(Answer::OwnBound, false, "contact");
+    let key = payee_key(&fx.contact_wallet.create_invoice(1_000, "key", 60).await.unwrap().bolt11);
+    fx.state.peer_ln_pubkeys.lock().await.insert(fx.contact, PeerLightningKey::Verified(key.clone()));
+    let result = create_payment_proof(&fx.state, PRICE_MSAT, &fx.contact).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(fx.payer.keysend_attempts(), 1);
+    assert_eq!(fx.paid().await, (PRICE_MSAT, PRICE_MSAT, 0));
+    assert_eq!(fx.stored().await, Some(PeerLightningKey::Verified(key)));
+}
+
 /// Test 3: stored Verified(k1); an invoice paying k2 with the contact's valid
-/// binding of k2 is paid to k2, and k2 replaces k1.
+/// binding of k2 is paid to k2, and k2 replaces k1 (invoice-bound: keysend
+/// waits for the contact's next `LightningInfo`).
 #[tokio::test]
 async fn valid_binding_rotates_a_stored_key() {
     let fx = fixture(Answer::OwnBound, false, "contact-k2");
@@ -313,7 +344,7 @@ async fn valid_binding_rotates_a_stored_key() {
     let result = create_payment_proof(&fx.state, PRICE_MSAT, &fx.contact).await;
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(fx.paid().await, (PRICE_MSAT, PRICE_MSAT, 0));
-    assert_eq!(fx.stored().await, Some(PeerLightningKey::Verified(k2)));
+    assert_eq!(fx.stored().await, Some(PeerLightningKey::InvoiceBound(k2)));
 }
 
 /// A contact recorded `Unsigned` (an older `LightningInfo`) is still refused
@@ -403,7 +434,7 @@ async fn first_contact_with_bound_invoices_is_paid_and_records_the_key() {
     assert_eq!(PAYER_MSAT - payer.get_balance_msat().await.unwrap(), 4000);
     assert_eq!(contact_wallet.get_balance_msat().await.unwrap(), 4000);
     let key = payee_key(&contact_wallet.create_invoice(1_000, "key", 60).await.unwrap().bolt11);
-    assert_eq!(state.peer_ln_pubkeys.lock().await.get(&peer), Some(&PeerLightningKey::Verified(key)));
+    assert_eq!(state.peer_ln_pubkeys.lock().await.get(&peer), Some(&PeerLightningKey::InvoiceBound(key)));
     assert_eq!(state.audit_log.membrane().invoice_payee_counts(), InvoicePayeeCounts::default());
 }
 
