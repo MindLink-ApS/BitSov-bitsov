@@ -229,17 +229,27 @@ impl App {
         wallet: Arc<LdkProvider>,
         options: Option<Options>,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, options, None).await
+        Self::start_configured(dir, chain, wallet, options, None, None).await
     }
 
     /// Opt in to the production Porch handlers without changing legacy fixtures.
+    /// An optional web-content tariff overrides only the pricing configuration.
     pub async fn start_with_content(
         dir: &std::path::Path,
         chain: &infra::Chain,
         wallet: Arc<LdkProvider>,
         content_dir: std::path::PathBuf,
+        web_content_msat: Option<u64>,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, None, Some(content_dir)).await
+        Self::start_configured(
+            dir,
+            chain,
+            wallet,
+            None,
+            Some(content_dir),
+            web_content_msat,
+        )
+        .await
     }
 
     async fn start_configured(
@@ -248,6 +258,7 @@ impl App {
         wallet: Arc<LdkProvider>,
         options: Option<Options>,
         content_dir: Option<std::path::PathBuf>,
+        web_content_msat: Option<u64>,
     ) -> Self {
         let content_server = content_dir.as_ref().map(|dir| {
             Arc::new(
@@ -373,6 +384,9 @@ impl App {
                     call_block_msat: calls.map_or(10_000, |c| c.block_msat),
                     // Tests choose offer and block tariffs independently.
                     call_msat: calls.map_or(10_000, |c| c.offer_msat),
+                    web_content_msat: web_content_msat.unwrap_or_else(|| {
+                        konsensus_pricing::StaticPricingConfig::default().web_content_msat
+                    }),
                     ..Default::default()
                 },
             )),
