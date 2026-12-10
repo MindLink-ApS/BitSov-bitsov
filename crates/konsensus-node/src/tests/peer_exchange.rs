@@ -359,6 +359,7 @@ async fn worker(
             mock_lightning: false,
             invoice_requests: Default::default(),
             peer_ln_pubkeys: Default::default(),
+            peer_ln_key_proofs: Default::default(),
             ws_broadcast: ws,
             ws_delivery_tx: delivery,
             pending_tx: pending,

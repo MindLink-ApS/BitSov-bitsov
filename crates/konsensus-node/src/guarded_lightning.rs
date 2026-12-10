@@ -267,6 +267,27 @@ impl LightningProvider for GuardedLightning {
             .pay_invoice_with_fee_limit(bolt11, max_fee_msat)
             .await
     }
+    async fn pay_contact_invoice_with_fee_limit(
+        &self,
+        bolt11: &str,
+        max_fee_msat: u64,
+        contact_ln_pubkey: &str,
+    ) -> Result<PaymentDetails, LightningError> {
+        self.disk.check()?;
+        self.inner
+            .pay_contact_invoice_with_fee_limit(bolt11, max_fee_msat, contact_ln_pubkey)
+            .await
+    }
+    async fn pay_anchored_invoice_with_fee_limit(
+        &self,
+        bolt11: &str,
+        max_fee_msat: u64,
+    ) -> Result<PaymentDetails, LightningError> {
+        self.disk.check()?;
+        self.inner
+            .pay_anchored_invoice_with_fee_limit(bolt11, max_fee_msat)
+            .await
+    }
     async fn get_payment_status(
         &self,
         payment_hash: &str,
@@ -356,6 +377,20 @@ impl LightningProvider for GuardedLightning {
     async fn cancel_hodl_invoice(&self, payment_hash: &str) -> Result<(), LightningError> {
         self.inner.cancel_hodl_invoice(payment_hash).await
     }
+    async fn inbound_route_hops(&self) -> Vec<konsensus_core::traits::lightning::RouteHop> {
+        self.inner.inbound_route_hops().await
+    }
+    async fn learn_contact_route_hops(
+        &self,
+        identity: &konsensus_core::types::NodeId,
+        proven: Option<&str>,
+        hops: &[konsensus_core::traits::lightning::RouteHop],
+    ) {
+        self.inner
+            .learn_contact_route_hops(identity, proven, hops)
+            .await;
+    }
+
     async fn get_node_pubkey(&self) -> Option<String> {
         self.inner.get_node_pubkey().await
     }

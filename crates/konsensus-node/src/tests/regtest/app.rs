@@ -229,7 +229,7 @@ impl App {
         wallet: Arc<LdkProvider>,
         options: Option<Options>,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, options, None, None).await
+        Self::start_configured(dir, chain, wallet, options, None, None, None).await
     }
 
     /// Opt in to the production Porch handlers without changing legacy fixtures.
@@ -248,8 +248,20 @@ impl App {
             None,
             Some(content_dir),
             web_content_msat,
+            None,
         )
         .await
+    }
+
+    /// As [`App::start`], re-sharing unchanged route hops every `every`
+    /// instead of the production interval.
+    pub async fn start_with_route_hop_reshare(
+        dir: &std::path::Path,
+        chain: &infra::Chain,
+        wallet: Arc<LdkProvider>,
+        every: Duration,
+    ) -> Self {
+        Self::start_configured(dir, chain, wallet, None, None, None, Some(every)).await
     }
 
     async fn start_configured(
@@ -259,6 +271,7 @@ impl App {
         options: Option<Options>,
         content_dir: Option<std::path::PathBuf>,
         web_content_msat: Option<u64>,
+        reshare: Option<Duration>,
     ) -> Self {
         let content_server = content_dir.as_ref().map(|dir| {
             Arc::new(
@@ -429,6 +442,7 @@ impl App {
             data_dir: Some(dir.to_path_buf()),
             backup_dir: None,
             peer_ln_pubkeys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            peer_ln_key_proofs: Default::default(),
             lightning_backend: "ldk".into(),
             chain_backend: if owned_chain.is_some() { "bitcoind" } else { "esplora" }.into(),
             // A dialable loopback endpoint on regtest, so a front-door card
@@ -467,7 +481,7 @@ impl App {
         let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
         let (pending_tx, _pending_rx) = tokio::sync::mpsc::channel(64);
         let (auto_channel_tx, _auto_channel_rx) = tokio::sync::mpsc::channel(64);
-        let session = tokio::spawn(crate::session_handler::run(
+        let session = tokio::spawn(crate::session_handler::run_with_route_hop_reshare(
             crate::session_handler::SessionHandlerDeps {
                 call_hangup_invoice: false,
                 content_server: content_server.clone(),
@@ -495,6 +509,7 @@ impl App {
                 mock_lightning: false,
                 invoice_requests: state.invoice_requests.clone(),
                 peer_ln_pubkeys: state.peer_ln_pubkeys.clone(),
+                peer_ln_key_proofs: state.peer_ln_key_proofs.clone(),
                 ws_broadcast: state.ws_broadcast.clone(),
                 ws_delivery_tx: state.ws_delivery_broadcast.clone(),
                 pending_tx,
@@ -503,6 +518,7 @@ impl App {
                 auto_channel_tx,
                 shutdown_rx: shutdown_rx.clone(),
             },
+            reshare,
         ));
         let messages = tokio::spawn(crate::msg_handler::run(
             crate::msg_handler::MsgHandlerDeps {

@@ -946,6 +946,7 @@ async fn room_fanout_charges_single_discounted_price_per_member() {
         data_dir: None,
         backup_dir: None,
         peer_ln_pubkeys: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        peer_ln_key_proofs: Default::default(),
         lightning_backend: "mock".into(),
         chain_backend: "mock".into(),
         introduction: Default::default(),

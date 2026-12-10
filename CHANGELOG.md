@@ -22,6 +22,7 @@ also live on the corresponding GitHub pre-release pages.
   warning and a count per payment; it never lets an invalid binding, another
   connection's answer or a different payee through. The owner decides when the
   switch is removed. `GET /api/v1/membrane` adds `invoice_payee` counts.
+- Route paid messages over private channel hops shared by settled contacts whose Lightning keys prove their identities, with bounded search and per-contact retries.
 - Add `docs/VERIFY-A-RELEASE.md`, a step-by-step guide for someone outside the
   project to check a node release: the signature and checksums, the signed tag,
   and a rebuild from source compared byte for byte with the published binary.
@@ -83,6 +84,17 @@ also live on the corresponding GitHub pre-release pages.
   (`max_hold_msat`); a call covers at most 240 minutes in all. A refused
   renewal changes nothing, and the call ends at its paid boundary with
   `duration_cap` as before. No migration and no wire change.
+- `LightningInfo` carries an optional Lightning key proof (`ln_key_sig`):
+  the Lightning node key's own signature, in the Lightning signed-message
+  format, over `bitsov-lightning-key-proof/v1\0 || identity node id ||
+  Lightning key (lowercase hex)`. Where the existing identity signature says
+  the identity claims the key, the proof says the key's holder names that
+  identity, so no other identity can reuse it. A node with the embedded (LDK)
+  backend sends it; others send none. On receipt the key is recorded as
+  proven for that peer only when both signatures verify for the same key, and
+  any later announcement without a valid proof removes it. Nothing reads it
+  yet: what is paid, and how, is unchanged. Nodes that predate it ignore the
+  field. No migration: proofs are kept in memory only.
 - Fresh Full `init` and `restore` start on the owner's own chain tip: `[chain]
   backend = "bitcoind"` on loopback with the Core RPC port and cookie path of
   the chosen `--network` (signet `38332` and `signet/.cookie`, regtest

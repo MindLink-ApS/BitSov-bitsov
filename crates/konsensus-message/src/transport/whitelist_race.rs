@@ -75,6 +75,10 @@ async fn whitelisting_during_inbound_handshake_registers_privileged() {
     assert!(connected_event(&b, aid).await, "B announced A as a stranger");
     wait_connected(&b, &aid).await;
     assert!(b.connected_privileged_peers().await.contains(&aid), "B holds A unprivileged");
+    assert!(
+        b.privileged_connections().await.iter().any(|(peer, _)| *peer == aid),
+        "and shares with A: the flag privileged_connections reads agrees"
+    );
     a.shutdown();
     b.shutdown();
 }
@@ -112,6 +116,10 @@ async fn whitelisting_during_outbound_handshake_registers_privileged() {
 
     assert!(connected_event(&a, bid).await, "A announced B as a stranger");
     assert!(a.connected_privileged_peers().await.contains(&bid), "A holds B unprivileged");
+    assert!(
+        a.privileged_connections().await.iter().any(|(peer, _)| *peer == bid),
+        "and shares with B: the flag privileged_connections reads agrees"
+    );
     a.shutdown();
     b.shutdown();
 }
