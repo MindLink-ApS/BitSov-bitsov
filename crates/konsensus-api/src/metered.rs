@@ -763,6 +763,17 @@ impl Debit {
         self.released_with_outcome(recipient, false);
     }
 
+    /// Nothing was paid to `recipient`: the send was refused before any
+    /// payment was dispatched (no payment hash). Released without counting as
+    /// a failed payment toward the grant's consecutive-failure pause.
+    pub(crate) fn refused_unpaid(&self, recipient: &str) {
+        if let Some((service, reservation)) = &self.held {
+            if let Err(error) = service.try_resolve_spend_resolution(reservation, recipient, 0, false, true) {
+                tracing::warn!(%error, "spend release deferred; reservation retained");
+            }
+        }
+    }
+
     pub(crate) fn released_with_outcome(&self, recipient: &str, payment_failed: bool) {
         if let Some((service, reservation)) = &self.held {
             if let Err(error) = service.try_resolve_spend_outcome(reservation, recipient, 0, payment_failed) {
