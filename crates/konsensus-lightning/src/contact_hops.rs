@@ -39,10 +39,13 @@ type Share = (NodeId, u64);
 /// own HTLCs (or claims another node's channel) could starve everyone else's
 /// routes.
 type CoolKey = (PublicKey, NodeId);
+type Pending = (PublicKey, Vec<Share>, Vec<NodeId>);
 #[derive(Clone, Copy)]
 struct Cooling {
-    /// Consecutive failed payments to this payee that carried this sharer,
-    /// across its generations. Cleared only by a success.
+    /// Failed payments to this payee that carried this sharer, across its
+    /// generations. A success carries no path, so it clears only sharers that
+    /// had no failure when it was sent: an honest route's success cannot wash
+    /// out the failures of contacts carried alongside it.
     failures: u32,
     /// The generation that last failed. It is skipped until `until`; a new
     /// generation (changed hops) is offered at once, behind unfailed sharers.
@@ -60,7 +63,9 @@ struct Inner {
     entries: HashMap<NodeId, Entry>,
     generation: u64,
     cooling: HashMap<CoolKey, Cooling>,
-    pending: HashMap<[u8; 32], (PublicKey, Vec<Share>)>,
+    /// Payee, carried shares, and the sharers among them that had already
+    /// failed toward the payee when the payment was dispatched.
+    pending: HashMap<[u8; 32], Pending>,
     early: VecDeque<([u8; 32], bool)>,
     done: VecDeque<[u8; 32]>,
     dispatching: usize,
@@ -132,13 +137,17 @@ impl ContactHops {
             return;
         }
         if inner.entries.len() >= MAX_CONTACTS && !inner.entries.contains_key(&identity) {
-            if let Some(oldest) = inner
+            // Make room from a contact that has failed toward some payee, else
+            // from the newest share: long-standing contacts are not pushed out
+            // by a run of new identities.
+            let failed: HashSet<NodeId> = inner.cooling.keys().map(|(_, id)| *id).collect();
+            if let Some(victim) = inner
                 .entries
                 .iter()
-                .min_by_key(|(_, e)| e.generation)
+                .max_by_key(|(id, e)| (failed.contains(*id), e.generation))
                 .map(|(id, _)| *id)
             {
-                inner.entries.remove(&oldest);
+                inner.entries.remove(&victim);
             }
         }
         inner.generation += 1;
@@ -410,10 +419,20 @@ impl ContactHops {
             );
         }
     }
-    fn succeed(inner: &mut Inner, payee: &PublicKey, shares: &[Share]) {
+    fn succeed(inner: &mut Inner, payee: &PublicKey, shares: &[Share], failed_before: &[NodeId]) {
         for (id, _) in shares {
-            inner.cooling.remove(&(*payee, *id));
+            if !failed_before.contains(id) {
+                inner.cooling.remove(&(*payee, *id));
+            }
         }
+    }
+    /// Carried sharers that have already failed toward `payee`.
+    fn failed_before(inner: &Inner, payee: &PublicKey, shares: &[Share]) -> Vec<NodeId> {
+        shares
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| inner.cooling.contains_key(&(*payee, *id)))
+            .collect()
     }
     pub(crate) fn begin_dispatch(&self) -> Option<DispatchGuard<'_>> {
         let mut inner = self.lock();
@@ -429,25 +448,26 @@ impl ContactHops {
             return;
         }
         let mut inner = self.lock();
+        let failed_before = Self::failed_before(&inner, &payee, &carried);
         if let Some(i) = inner.early.iter().position(|(h, _)| *h == hash) {
             let (_, failed) = inner.early.remove(i).unwrap();
             if failed {
                 Self::fail(&mut inner, &payee, &carried);
             } else {
-                Self::succeed(&mut inner, &payee, &carried);
+                Self::succeed(&mut inner, &payee, &carried, &failed_before);
             }
             Self::done(&mut inner, hash);
         } else if inner.pending.len() < MAX_PENDING {
-            inner.pending.insert(hash, (payee, carried));
+            inner.pending.insert(hash, (payee, carried, failed_before));
         }
     }
     pub(crate) fn settled(&self, hash: &[u8; 32], failed: bool) {
         let mut inner = self.lock();
-        if let Some((payee, carried)) = inner.pending.remove(hash) {
+        if let Some((payee, carried, failed_before)) = inner.pending.remove(hash) {
             if failed {
                 Self::fail(&mut inner, &payee, &carried);
             } else {
-                Self::succeed(&mut inner, &payee, &carried);
+                Self::succeed(&mut inner, &payee, &carried, &failed_before);
             }
             Self::done(&mut inner, *hash);
         } else if inner.dispatching > 0
@@ -710,7 +730,12 @@ mod tests {
         assert_eq!(again.hints, first.hints, "the route returns without a reconnect");
         s.track([8; 32], key(4), again.carried);
         s.settled(&[8; 32], false);
-        assert!(s.lock().cooling.is_empty(), "a success clears the cooldown");
+        assert_eq!(
+            s.lock().cooling[&(key(4), id(3))].failures,
+            1,
+            "a success does not forgive a failure recorded before it was sent"
+        );
+        assert_eq!(search(&s, 4, vec![], 1000).hints, first.hints, "and the route stays offered");
     }
     #[test]
     fn an_inbound_only_first_peer_still_yields_the_longer_path() {
@@ -779,8 +804,14 @@ mod tests {
             s.track([3; 32], key(5), to_d2.carried.clone());
             s.settled(&[3; 32], false);
         }
-        assert_eq!(search(&s, 5, vec![], 1000).hints, to_d2.hints, "success cleared D2");
-        assert!(s.lock().cooling.keys().all(|(payee, _)| *payee == key(4)), "D1's expired record is untouched by D2's success");
+        assert!(
+            search(&s, 5, vec![], 1000).hints.is_empty(),
+            "a success does not lift a failure recorded before it was sent"
+        );
+        assert!(
+            s.lock().cooling.contains_key(&(key(4), id(3))),
+            "D1's expired record is untouched by D2's success"
+        );
     }
     fn free(src: u8, scid: u64) -> RouteHop {
         RouteHop { fee_base_msat: 0, fee_ppm: 0, ..hop(src, scid) }
@@ -890,6 +921,65 @@ mod tests {
         }
         let paths = node_paths(&search(&s, 4, vec![], 1000).hints);
         assert_eq!(paths.first(), Some(&honest), "{paths:?}");
+    }
+    #[test]
+    fn an_honest_success_does_not_wash_out_the_sybils_carried_with_it() {
+        // Nine free sybils and one honest route to 4. The first payment is
+        // filled by eight sybils and fails. The second puts the honest route
+        // and the unfailed ninth sybil first and succeeds; it carried failed
+        // sybils too, and they must stay failed.
+        let s = sybil_line(6..=14);
+        let honest = vec![key(2), key(3)];
+        let first = pay(&s, 4, 1, true);
+        assert!(!node_paths(&first.hints).contains(&honest));
+        for c in s.lock().cooling.values_mut() {
+            c.until = Instant::now() - Duration::from_secs(1);
+        }
+        let failed: Vec<NodeId> = s.lock().cooling.keys().map(|(_, id)| *id).collect();
+        assert_eq!(failed.len(), 8);
+        let second = pay(&s, 4, 2, false);
+        assert!(node_paths(&second.hints).contains(&honest));
+        assert!(second.carried.iter().any(|(id, _)| failed.contains(id)), "failed sybils rode along");
+        for id in &failed {
+            assert!(s.lock().cooling.contains_key(&(key(4), *id)), "still failed after the success");
+        }
+        let third = search(&s, 4, vec![], 1000);
+        let paths = node_paths(&third.hints);
+        let at = paths.iter().position(|p| *p == honest).expect("honest route offered");
+        for path in &paths[..at] {
+            let sharer = path.iter().find(|n| **n != key(2)).unwrap();
+            assert!(
+                !failed.iter().any(|id| *id == id_of(sharer)),
+                "only unfailed contacts rank ahead of the honest route: {paths:?}"
+            );
+        }
+    }
+    /// The test identity whose proven key is `key`.
+    fn id_of(k: &PublicKey) -> NodeId {
+        (1..=20u8).find(|n| key(*n) == *k).map(id).unwrap()
+    }
+    #[test]
+    fn a_full_table_evicts_a_failed_or_the_newest_share_not_the_oldest() {
+        let s = ContactHops::default();
+        let ident = |i: u16| {
+            let mut b = [0u8; 32];
+            b[..2].copy_from_slice(&(i + 1).to_be_bytes());
+            NodeId::from_bytes(b)
+        };
+        for i in 0..MAX_CONTACTS as u16 {
+            s.learn(ident(i), Some(key(3)), &[hop(2, 1 + u64::from(i))]);
+        }
+        let newest = ident(MAX_CONTACTS as u16 - 1);
+        s.learn(ident(1000), Some(key(3)), &[hop(2, 5000)]);
+        assert!(s.lock().entries.contains_key(&ident(0)), "the oldest stable share stays");
+        assert!(!s.lock().entries.contains_key(&newest), "the newest share made room");
+        let middle = ident(7);
+        let generation = s.lock().entries[&middle].generation;
+        ContactHops::fail(&mut s.lock(), &key(9), &[(middle, generation)]);
+        s.learn(ident(1001), Some(key(3)), &[hop(2, 5001)]);
+        assert!(!s.lock().entries.contains_key(&middle), "a failed contact made room first");
+        assert!(s.lock().entries.contains_key(&ident(1000)));
+        assert_eq!(s.lock().entries.len(), MAX_CONTACTS);
     }
     #[test]
     fn cooldown_records_stay_bounded() {
