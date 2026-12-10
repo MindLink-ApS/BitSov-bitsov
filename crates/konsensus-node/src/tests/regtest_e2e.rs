@@ -2646,7 +2646,21 @@ async fn real_ldk_regtest_three_hop_line_recovers() {
     three_hop_line(true).await;
 }
 
+/// The same line, but A is a stranger to D: D never admitted A as a contact,
+/// so no privileged A--D session forms and D never sends A its key proof.
+/// A's paid first contact to D is the only way in, and it is paid over C's
+/// share into the hint D's own invoice signs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
+async fn real_ldk_regtest_three_hop_first_contact_from_a_stranger() {
+    three_hop_line_with(false, true).await;
+}
+
 async fn three_hop_line(recover: bool) {
+    three_hop_line_with(recover, false).await;
+}
+
+async fn three_hop_line_with(recover: bool, stranger: bool) {
     use axum::http::StatusCode;
     use konsensus_core::{
         lightning_binding,
@@ -2769,7 +2783,8 @@ async fn three_hop_line(recover: bool) {
     // measured path uses only privileged, mutually settled contacts below.
     for i in 0..4 {
         for j in 0..4 {
-            if i == j {
+            // A stranger: D never admits A as a contact.
+            if i == j || (stranger && i == 3 && j == 0) {
                 continue;
             }
             let (status, body) = apps[i].post("/api/v1/peers", json!({
@@ -2793,8 +2808,11 @@ async fn three_hop_line(recover: bool) {
     }
     // Two waits, so a timeout names which one failed.
     wait("every node has its 3 contacts connected and privileged", || async {
-        for app in &apps {
-            if app.transport.connected_privileged_peers().await.len() != 3 {
+        for (k, app) in apps.iter().enumerate() {
+            let privileged = app.transport.connected_privileged_peers().await.len();
+            // With a stranger, the A--D link need not be privileged.
+            let enough = if stranger && (k == 0 || k == 3) { privileged >= 2 } else { privileged == 3 };
+            if !enough {
                 return false;
             }
         }
@@ -2805,6 +2823,7 @@ async fn three_hop_line(recover: bool) {
         for i in 0..4 {
             for j in 0..4 {
                 if i != j
+                    && !(stranger && i + j == 3 && (i == 0 || j == 0))
                     && apps[i]
                         .state
                         .proven_ln_key(apps[j].state.identity.node_id())
@@ -2867,6 +2886,26 @@ async fn three_hop_line(recover: bool) {
                 )
                 .await;
             assert_eq!(status, StatusCode::OK, "first-contact grant {i}->{j}: {body}");
+            if stranger && j - i == 3 {
+                let d = *right[0].state.identity.node_id();
+                let proven = left[i].state.proven_ln_key(&d).await;
+                println!("STRANGER A--D proven_ln_key(D) at A = {proven:?}");
+                assert_eq!(proven, None, "A holds no verified binding for D: a stranger");
+                let (status, body) = left[i]
+                    .post(
+                        "/api/v1/messages/compose",
+                        json!({"recipient": peer, "kind": 0, "plaintext": "first contact from a stranger"}),
+                        false,
+                    )
+                    .await;
+                println!("STRANGER FIRST CONTACT status={status} body={body}");
+                // D's admission invoice carries its C->D hint, which starts at
+                // C, a sharer: A reaches it over C's share (B->C) and pays.
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["delivered"], true, "{body}");
+                assert_eq!(body["accepted"], true, "{body}");
+                return;
+            }
             left[i]
                 .compose(&mut right[0], "settled contact fixture")
                 .await;
