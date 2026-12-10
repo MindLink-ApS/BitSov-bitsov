@@ -2034,6 +2034,7 @@ async fn start_node_services<'a>(
             as Arc<dyn konsensus_core::traits::transport::MessageTransport>,
         session_manager,
         jwt_secret,
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         cors_enabled: config.api.cors_enabled,
@@ -2070,6 +2071,7 @@ async fn start_node_services<'a>(
         ))),
         send_timestamps: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         peer_ln_pubkeys: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        peer_ln_key_proofs: Default::default(),
         invoice_requests: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         data_dir: Some(data_dir.clone()),
         backup_dir: Some(std::path::PathBuf::from(&config.backup.scb_dir)),
@@ -2398,6 +2400,7 @@ async fn start_node_services<'a>(
         mock_lightning: config.lightning.is_mock(),
         invoice_requests: Arc::clone(&api_state.invoice_requests),
         peer_ln_pubkeys: Arc::clone(&api_state.peer_ln_pubkeys),
+        peer_ln_key_proofs: Arc::clone(&api_state.peer_ln_key_proofs),
         ws_broadcast: api_state.ws_broadcast.clone(),
         ws_delivery_tx,
         pending_tx,
@@ -2482,6 +2485,7 @@ async fn start_node_services<'a>(
     let (api_fatal_tx, api_fatal_rx) = tokio::sync::oneshot::channel::<String>();
     let send_timestamps_for_cleanup = Arc::clone(&api_state.send_timestamps);
     let peer_ln_pubkeys_for_cleanup = Arc::clone(&api_state.peer_ln_pubkeys);
+    let peer_ln_key_proofs_for_cleanup = Arc::clone(&api_state.peer_ln_key_proofs);
     let invoice_requests_for_cleanup = Arc::clone(&api_state.invoice_requests);
     let call_devices_for_cleanup = Arc::clone(&api_state.call_devices);
 
@@ -2540,6 +2544,7 @@ async fn start_node_services<'a>(
 
     let peer_ln_cleanup_handle = tokio::spawn(housekeeping::run_peer_ln_pubkeys_cleanup(
         peer_ln_pubkeys_for_cleanup,
+        peer_ln_key_proofs_for_cleanup,
         Arc::clone(node.transport()),
         node.shutdown_rx(),
     ));

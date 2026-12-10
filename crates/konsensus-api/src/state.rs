@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -63,11 +63,26 @@ pub struct WsDeliveryStatus {
     pub reason: Option<String>,
 }
 
+/// Volatile message state owned by one node. AppState clones share this state;
+/// independently constructed nodes and restarted nodes start with empty caches.
+#[derive(Default)]
+pub struct MessageRuntime {
+    pub(crate) admission_ledger: Mutex<crate::handlers::messages::AdmissionLedger>,
+    pub(crate) admission_locks: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) eager_offers: Mutex<konsensus_message::EagerOfferLimiter>,
+    pub(crate) admission_quotes: Mutex<HashMap<NodeId, crate::handlers::messages::CachedQuote>>,
+    pub(crate) operation_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    pub(crate) resend_paces: Mutex<HashMap<String, crate::handlers::messages::operations::Pace>>,
+    pub(crate) held_admission: tokio::sync::Mutex<()>,
+}
+
 /// Shared state for the API server.
 ///
 /// All fields are `Arc`-wrapped so cloning is cheap (required by Axum).
 #[derive(Clone)]
 pub struct AppState {
+    /// Per-node admission, quote, operation and held-delivery coordination.
+    pub message_runtime: Arc<MessageRuntime>,
     pub starter: crate::handlers::starter_channel::StarterSettings,
     /// The node's cryptographic identity.
     pub identity: Arc<NodeIdentity>,
@@ -235,6 +250,17 @@ pub struct AppState {
     /// invoice-request round-trip.
     pub peer_ln_pubkeys: Arc<tokio::sync::Mutex<HashMap<NodeId, PeerLightningKey>>>,
 
+    /// Lightning keys whose holder proved it names the peer's identity
+    /// (`konsensus_lightning::key_proof`), by peer identity.
+    ///
+    /// Written only together with `peer_ln_pubkeys`, under its lock and
+    /// then this one (always in that order): an entry is the key of the
+    /// peer's latest announcement whose identity binding and key proof both
+    /// verified, and every other announcement removes it. Paying a contact
+    /// does not read it. Read through [`AppState::proven_ln_key`], which
+    /// returns a key only while it is also the peer's verified key.
+    pub peer_ln_key_proofs: Arc<tokio::sync::Mutex<HashMap<NodeId, String>>>,
+
     /// Lightning backend name (e.g. "lnbits", "mock", "void").
     ///
     /// Used by the health endpoint to communicate the active Lightning
@@ -329,6 +355,13 @@ pub struct InvoiceResponseData {
 }
 
 impl AppState {
+    /// The peer's Lightning key, only if it is the peer's verified key and
+    /// its holder proved it names this peer's identity. `None` for a peer
+    /// that sent no proof, a proof that did not verify, or no verified key.
+    pub async fn proven_ln_key(&self, peer: &NodeId) -> Option<String> {
+        proven_ln_key(peer, &self.peer_ln_pubkeys, &self.peer_ln_key_proofs).await
+    }
+
     /// Build the whitelist as a HashSet for the payment gate.
     ///
     /// Clones the registry's internally cached whitelist set (kept in sync on
@@ -337,5 +370,23 @@ impl AppState {
     /// `PeerRegistry::whitelist_set` to avoid even this clone (see HARD-11).
     pub async fn whitelist_set(&self) -> HashSet<NodeId> {
         self.peer_registry.read().await.whitelist_set().clone()
+    }
+}
+
+/// Shared proof check for the session dispatcher and AppState. Lock order is
+/// always verified keys, then proofs, matching announcement updates.
+pub async fn proven_ln_key(
+    peer: &NodeId,
+    keys: &tokio::sync::Mutex<HashMap<NodeId, PeerLightningKey>>,
+    proofs: &tokio::sync::Mutex<HashMap<NodeId, String>>,
+) -> Option<String> {
+    let keys = keys.lock().await;
+    let proofs = proofs.lock().await;
+    match (
+        keys.get(peer).and_then(PeerLightningKey::verified),
+        proofs.get(peer),
+    ) {
+        (Some(verified), Some(proven)) if verified == proven => Some(proven.clone()),
+        _ => None,
     }
 }

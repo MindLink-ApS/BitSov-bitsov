@@ -33,6 +33,7 @@ async fn owner_router(identity: Arc<NodeIdentity>) -> axum::Router {
     let state = Arc::new(konsensus_api::AppState {
         call_hangup_invoice: false,
         starter: Default::default(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         identity: Arc::clone(&identity),
         storage: Arc::new(konsensus_storage::SqliteStorage::in_memory().await.unwrap()),
@@ -70,6 +71,7 @@ async fn owner_router(identity: Arc<NodeIdentity>) -> axum::Router {
         data_dir: None,
         backup_dir: None,
         peer_ln_pubkeys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        peer_ln_key_proofs: Default::default(),
         lightning_backend: "mock".into(),
         chain_backend: "mock".into(),
         introduction: Default::default(),

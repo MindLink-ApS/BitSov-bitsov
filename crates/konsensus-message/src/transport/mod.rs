@@ -369,6 +369,11 @@ pub enum ControlEvent {
         /// the session handler then records the key as unsigned and the
         /// payer refuses keysend to it.
         identity_sig: Vec<u8>,
+        /// The Lightning node key's signature naming `peer_id` as its holder's
+        /// identity (`konsensus_lightning::key_proof`). Empty from peers that
+        /// do not prove their key; the binding above is unaffected by it.
+        ln_key_sig: String,
+        route_hops: Vec<konsensus_core::traits::lightning::RouteHop>,
         /// M1b: privileged tag stamped from `conn.privileged` by the reader.
         /// `false` => the session handler DROPS this frame so a stranger cannot
         /// drive the durable onboarding write or queue an auto-channel open
@@ -1147,9 +1152,7 @@ impl MessageTransport for NoiseTransport {
         drop(wl);
         let conn = self.peers.read().await.get(peer).map(Arc::clone);
         if let Some(conn) = conn {
-            let mut conn = conn.lock().await;
-            if !conn.privileged {
-                conn.privileged = true;
+            if conn.promote(peer, &self.control_tx).await {
                 info!(peer = %peer, "whitelisted a live connection: privileged without a reconnect");
             }
         }
@@ -1160,6 +1163,11 @@ impl MessageTransport for NoiseTransport {
         let mut wl = self.whitelist.write().await;
         if wl.remove(peer) {
             info!(peer = %peer.to_hex(), "removed peer from transport whitelist");
+        }
+        drop(wl);
+        let conn = self.peers.read().await.get(peer).map(Arc::clone);
+        if let Some(conn) = conn {
+            conn.drop_held_lightning_info().await;
         }
     }
 
@@ -1208,7 +1216,7 @@ mod tests {
          zoo zoo zoo zoo zoo zoo zoo zoo \
          zoo zoo zoo zoo zoo zoo zoo vote";
 
-    const TEST_MNEMONIC_C: &str =
+    pub(super) const TEST_MNEMONIC_C: &str =
         "letter advice cage absurd amount doctor acoustic avoid letter advice \
          cage absurd amount doctor acoustic avoid letter advice cage absurd \
          amount doctor acoustic bless";
@@ -2809,6 +2817,8 @@ mod tests {
                     ln_pubkey: "02".repeat(33),
                     ln_addr: None,
                     identity_sig: vec![],
+                    ln_key_sig: String::new(),
+                    route_hops: Vec::new(),
                 },
                 false,
             ),
@@ -4518,6 +4528,10 @@ mod reply_tests;
 
 #[cfg(test)]
 mod idle_regressions;
+#[cfg(test)]
+mod whitelist_race;
+#[cfg(test)]
+mod held_lightning_info;
 
 #[cfg(test)]
 mod connection_context_tests {

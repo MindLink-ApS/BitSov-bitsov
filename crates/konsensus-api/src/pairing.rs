@@ -4545,6 +4545,20 @@ impl PairingService {
         actual_msat: u64,
         payment_failed: bool,
     ) -> Result<(), PairingError> {
+        self.try_resolve_spend_resolution(reservation, recipient, actual_msat, payment_failed, false)
+    }
+
+    /// [`Self::try_resolve_spend_outcome`]; `refused_unpaid`: released
+    /// because the send was refused before any payment was dispatched, which
+    /// does not count toward the consecutive-failure pause.
+    pub(crate) fn try_resolve_spend_resolution(
+        &self,
+        reservation: &Reservation,
+        recipient: &str,
+        actual_msat: u64,
+        payment_failed: bool,
+        refused_unpaid: bool,
+    ) -> Result<(), PairingError> {
         let mut inner = self.lock();
         let mut found = inner
             .file
@@ -4609,7 +4623,7 @@ impl PairingService {
         }
         if !budget.resolve_call_draw(&reservation.id, recipient, reserved, actual_msat, payment_failed) {
             budget.resolve(recipient, reserved, actual_msat);
-            budget.record_outcome(reserved, actual_msat, chrono::Utc::now().timestamp());
+            budget.record_resolution(reserved, actual_msat, chrono::Utc::now().timestamp(), refused_unpaid);
         }
         if let Err(e) = self.persist(&mut inner.file) {
             // A failed write leaves the in-memory file as it was, so the

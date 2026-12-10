@@ -36,6 +36,21 @@ pub const FUNDING_FEE_CAP_EXCEEDED: &str = "funding_fee_cap_exceeded";
 pub const CHANNEL_CAPACITY_EXCEEDED: &str = "CHANNEL_CAPACITY_EXCEEDED";
 pub const TOTAL_CHANNEL_CAPACITY_EXCEEDED: &str = "TOTAL_CHANNEL_CAPACITY_EXCEEDED";
 
+/// A private channel INTO the sharing node's proven Lightning key. The
+/// destination is implicit: a share cannot describe third-party channels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteHop {
+    pub src: String,
+    pub scid: u64,
+    pub fee_base_msat: u32,
+    pub fee_ppm: u32,
+    pub cltv_expiry_delta: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub htlc_minimum_msat: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub htlc_maximum_msat: Option<u64>,
+}
+
 /// Routing-fee authorization, independent of the recipient's principal price.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -724,6 +739,36 @@ pub trait LightningProvider: Send + Sync {
         ))
     }
 
+    /// [`Self::pay_invoice_with_fee_limit`] for an invoice from the BitSov
+    /// contact being paid, whose verified Lightning key is `contact_ln_pubkey`.
+    /// Only when that key is the invoice's payee may a backend add route hops
+    /// the contact's proven peers shared, so a payee behind more than one
+    /// private channel is reachable. Payee, amount, hash and the fee ceiling
+    /// are unchanged. Backends without contact hops pay as the plain call.
+    async fn pay_contact_invoice_with_fee_limit(
+        &self,
+        bolt11: &str,
+        max_fee_msat: u64,
+        _contact_ln_pubkey: &str,
+    ) -> Result<PaymentDetails, LightningError> {
+        self.pay_invoice_with_fee_limit(bolt11, max_fee_msat).await
+    }
+
+    /// [`Self::pay_invoice_with_fee_limit`] for an invoice whose payee is no
+    /// verified contact (a stranger's admission invoice). A backend may add
+    /// route hops its proven contacts shared ONLY in front of the invoice's
+    /// own route hints that start at one of those contacts, never toward the
+    /// payee's key itself. Payee, amount, hash and the fee ceiling (which
+    /// bounds the whole route) are unchanged. Backends without contact hops
+    /// pay as the plain call.
+    async fn pay_anchored_invoice_with_fee_limit(
+        &self,
+        bolt11: &str,
+        max_fee_msat: u64,
+    ) -> Result<PaymentDetails, LightningError> {
+        self.pay_invoice_with_fee_limit(bolt11, max_fee_msat).await
+    }
+
     /// Check the status of a payment by its payment hash.
     async fn get_payment_status(
         &self,
@@ -1031,6 +1076,22 @@ pub trait LightningProvider: Send + Sync {
     /// (e.g., LNbits is a wallet abstraction, not a full node).
     async fn get_node_pubkey(&self) -> Option<String> {
         None
+    }
+
+    /// Usable private channels into our own key; shared only with settled contacts.
+    async fn inbound_route_hops(&self) -> Vec<RouteHop> {
+        Vec::new()
+    }
+
+    /// Replace this settled identity's inbound channels. The caller must pass
+    /// AppState::proven_ln_key, never a merely identity-signed key. None clears
+    /// anything previously learned from this identity, including on proof loss.
+    async fn learn_contact_route_hops(
+        &self,
+        _identity: &crate::types::NodeId,
+        _proven_key: Option<&str>,
+        _hops: &[RouteHop],
+    ) {
     }
 
     /// Get a new on-chain Bitcoin address for funding this node's wallet.

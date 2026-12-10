@@ -944,6 +944,38 @@ async fn compose_unknown_stays_reserved_and_refusal_before_dispatch_is_released(
     assert_eq!(fx.used(), 1_000, "refused before dispatch: released");
 }
 
+/// A session handover refuses a paired compose before anything is paid
+/// (`not_dispatched`, reason `session_handover`, "retry shortly"). An app that
+/// retries must not pause its own grant: six refusals, one more than the
+/// default pause threshold, leave the failure count at 0, and the next send
+/// once the session is back is paid.
+#[tokio::test]
+async fn session_handover_refusals_never_pause_the_grant() {
+    let fx = fixture().await;
+    let token = fx.grant(None, GrantTerms::new(100_000)).await;
+    fx.state
+        .session_manager
+        .mark_needs_renegotiation(&fx.peer)
+        .await;
+    for _ in 0..6 {
+        let (status, body) = fx.compose(&token).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["reason"], "session_handover", "{body}");
+    }
+    assert_eq!(fx.wallet.money(), 0, "nothing was paid");
+    assert_eq!(fx.used(), 0, "every refusal released its reservation");
+    let breakers = &fx.service.grant_views()[0].breakers;
+    assert_eq!(breakers.consecutive_failures, 0, "{breakers:?}");
+    assert!(!breakers.paused, "{breakers:?}");
+
+    // Positive control: the same grant pays once the session is back.
+    fx.state.session_manager.remove_session(&fx.peer).await;
+    setup_e2ee_session(&fx.state.session_manager).await;
+    let (status, body) = fx.compose(&token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fx.wallet.money(), 1);
+}
+
 #[tokio::test]
 async fn room_fanout_is_one_debited_call_and_refused_members_are_released() {
     let fx = fixture().await;

@@ -297,6 +297,7 @@ async fn start_sender(
     let state = Arc::new(konsensus_api::AppState {
         call_hangup_invoice: false,
         starter: Default::default(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         identity: Arc::clone(identity),
         storage: storage().await,
@@ -335,6 +336,7 @@ async fn start_sender(
         data_dir: None,
         backup_dir: None,
         peer_ln_pubkeys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        peer_ln_key_proofs: Default::default(),
         lightning_backend: "mock".into(),
         chain_backend: "mock".into(),
         introduction: Default::default(),

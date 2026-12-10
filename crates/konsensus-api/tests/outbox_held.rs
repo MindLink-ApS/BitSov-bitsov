@@ -1386,6 +1386,20 @@ async fn a_failed_write_after_sealing_leaves_a_row_a_retry_completes() {
 /// Leaves `op` as a hold whose row was written but whose message was never
 /// sealed: every write of a `held` row fails once, then works again.
 async fn unsealed_hold(fx: &Fixture, op: &str, text: &str, max_total: u64) -> OutboxOperation {
+    // Diagnostics for a rare CI failure (the row ended `held` with a message
+    // id although compose reported failure): every committed update of a row
+    // is logged with the time and whether the refusals were installed, and
+    // markers record when compose returned and when the refusals were removed.
+    for audit in [
+        "CREATE TABLE IF NOT EXISTS held_audit (seq INTEGER PRIMARY KEY, at TEXT NOT NULL, event TEXT NOT NULL, \
+         operation_id TEXT, old_state TEXT, new_state TEXT, new_version INTEGER, refusals INTEGER)",
+        "CREATE TRIGGER IF NOT EXISTS held_audit_update AFTER UPDATE ON outbox_operations BEGIN \
+         INSERT INTO held_audit (at, event, operation_id, old_state, new_state, new_version, refusals) VALUES \
+         (strftime('%Y-%m-%d %H:%M:%f', 'now'), 'update', NEW.operation_id, OLD.state, NEW.state, NEW.version, \
+         (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'refuse_held_%')); END",
+    ] {
+        sqlx::query(audit).execute(fx.db.pool()).await.unwrap();
+    }
     for trigger in [
         "CREATE TRIGGER refuse_held_insert BEFORE INSERT ON outbox_operations WHEN NEW.state = 'held' \
          BEGIN SELECT RAISE(ABORT, 'storage full'); END",
@@ -1395,14 +1409,42 @@ async fn unsealed_hold(fx: &Fixture, op: &str, text: &str, max_total: u64) -> Ou
         sqlx::query(trigger).execute(fx.db.pool()).await.unwrap();
     }
     let (status, body) = fx.compose(op, text, true, max_total).await;
+    audit_mark(fx, "compose_returned").await;
     assert!(!status.is_success(), "the hold could not be recorded: {status} {body}");
+    // The row as the caller is told about it, read while the refusal is
+    // still in force: a write that lands after the caller's error would
+    // show up as a later change of this row.
+    let before = fx.row(op).await.expect("the row is written before the ratchet step");
+    assert_eq!(before.state, "prepared",
+        "compose {status} {body}; row before the triggers are dropped: {before:?}; audit {}", audit_log(fx).await);
+    assert!(before.message_id.is_none(), "compose {status} {body}; {before:?}; audit {}", audit_log(fx).await);
     for trigger in ["refuse_held_insert", "refuse_held_update"] {
         sqlx::query(&format!("DROP TRIGGER {trigger}")).execute(fx.db.pool()).await.unwrap();
     }
+    audit_mark(fx, "refusals_dropped").await;
     let row = fx.row(op).await.expect("the row is written before the ratchet step");
+    assert_eq!(
+        (row.state.as_str(), row.version, row.updated_at),
+        (before.state.as_str(), before.version, before.updated_at),
+        "the row changed after compose returned {status} {body}: before {before:?}, after {row:?}; audit {}",
+        audit_log(fx).await
+    );
     assert_eq!(row.state, "prepared", "{row:?}");
     assert!(row.message_id.is_none() && row.payment_hash.is_none(), "{row:?}");
     row
+}
+
+async fn audit_mark(fx: &Fixture, event: &str) {
+    sqlx::query("INSERT INTO held_audit (at, event, refusals) VALUES (strftime('%Y-%m-%d %H:%M:%f', 'now'), ?, \
+        (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'refuse_held_%'))")
+        .bind(event).execute(fx.db.pool()).await.unwrap();
+}
+
+async fn audit_log(fx: &Fixture) -> String {
+    let rows: Vec<(i64, String, String, Option<String>, Option<String>, Option<i64>, i64)> = sqlx::query_as(
+        "SELECT seq, at, event, old_state, new_state, new_version, refusals FROM held_audit ORDER BY seq",
+    ).fetch_all(fx.db.pool()).await.unwrap();
+    format!("{rows:?}")
 }
 
 /// A retry that only finishes an unsealed hold is not a new hold. The gates
