@@ -1,8 +1,11 @@
 //! Bounded routes over private channels shared by proven, settled contacts.
 //! Each stored hop ends at its sharer's proven key. No ownership inference or
-//! third-party fallback is needed. A failure withdraws only carried generations.
+//! third-party fallback is needed. A failure cools down only carried generations:
+//! the entry stays and is skipped until its backoff ends, so one failed payment
+//! does not black out a contact's route until the next reconnect.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use bitcoin::secp256k1::PublicKey;
 use konsensus_core::{traits::lightning::RouteHop, types::NodeId};
@@ -14,12 +17,19 @@ pub const MAX_HOPS_PER_CONTACT: usize = 16;
 const MAX_FRONTIER: usize = 64;
 const MAX_SEARCH_EDGES: usize = 8_192;
 const MAX_PENDING: usize = 1024;
+/// First cooldown after a carried share's payment fails; doubles per failure.
+const COOLDOWN_BASE: Duration = Duration::from_secs(30);
+const COOLDOWN_MAX: Duration = Duration::from_secs(600);
 type Share = (NodeId, u64);
 
 struct Entry {
     key: PublicKey,
     hops: Vec<RouteHintHop>,
     generation: u64,
+    /// Consecutive failed payments that carried this generation.
+    failures: u32,
+    /// Skipped by `hints_to` until then. A success or a new share clears it.
+    cooling_until: Option<Instant>,
 }
 #[derive(Default)]
 struct Inner {
@@ -105,6 +115,8 @@ impl ContactHops {
                 key,
                 hops,
                 generation,
+                failures: 0,
+                cooling_until: None,
             },
         );
     }
@@ -142,7 +154,12 @@ impl ContactHops {
         let mut graph: HashMap<PublicKey, Vec<(RouteHintHop, Share)>> = HashMap::new();
         {
             let inner = self.lock();
-            let mut entries: Vec<_> = inner.entries.iter().collect();
+            let now = Instant::now();
+            let mut entries: Vec<_> = inner
+                .entries
+                .iter()
+                .filter(|(_, e)| e.cooling_until.is_none_or(|until| until <= now))
+                .collect();
             entries.sort_by_key(|(id, _)| *id.as_bytes());
             for (id, entry) in entries {
                 for hop in &entry.hops {
@@ -206,20 +223,26 @@ impl ContactHops {
                     };
                     longer.hops.extend(path.hops.iter().cloned());
                     longer.shares.extend(path.shares.iter().copied());
+                    // A channel peer ends a hint, and the path also keeps
+                    // expanding: our channel to that peer may be inbound-only,
+                    // so a longer path through another channel peer must still
+                    // be offered (A-C inbound-only, A-B funded: B->C->D).
                     if first_peers.contains(&src) {
-                        let hint = RouteHint(longer.hops);
-                        if !result.hints.contains(&hint) {
-                            if result.hints.len() == crate::peer_route_hints::MAX_HINTS_PER_PAYEE {
-                                continue;
+                        let hint = RouteHint(longer.hops.clone());
+                        let room = result.hints.contains(&hint)
+                            || result.hints.len() < crate::peer_route_hints::MAX_HINTS_PER_PAYEE;
+                        if room {
+                            if !result.hints.contains(&hint) {
+                                result.hints.push(hint);
                             }
-                            result.hints.push(hint);
-                        }
-                        for share in longer.shares {
-                            if !result.carried.contains(&share) {
-                                result.carried.push(share);
+                            for share in &longer.shares {
+                                if !result.carried.contains(share) {
+                                    result.carried.push(*share);
+                                }
                             }
                         }
-                    } else if depth + 1 < crate::peer_route_hints::MAX_HOPS_PER_HINT {
+                    }
+                    if depth + 1 < crate::peer_route_hints::MAX_HOPS_PER_HINT {
                         next.push(longer);
                         // Bound the frontier while building it, including parallel
                         // channels. Filter HTLC bounds before comparing path fees.
@@ -237,14 +260,34 @@ impl ContactHops {
         result
     }
 
+    /// Cool down, never evict: the carried shares include every hint built,
+    /// not only the path that failed, and the sharer re-sends only when its
+    /// hops change. An evicted working route would stay gone until reconnect.
     fn fail(inner: &mut Inner, shares: &[Share]) {
+        let now = Instant::now();
         for (id, generation) in shares {
-            if inner
+            if let Some(entry) = inner
                 .entries
-                .get(id)
-                .is_some_and(|e| e.generation == *generation)
+                .get_mut(id)
+                .filter(|e| e.generation == *generation)
             {
-                inner.entries.remove(id);
+                entry.failures = entry.failures.saturating_add(1);
+                let backoff = COOLDOWN_BASE
+                    .saturating_mul(1u32 << (entry.failures - 1).min(5))
+                    .min(COOLDOWN_MAX);
+                entry.cooling_until = Some(now + backoff);
+            }
+        }
+    }
+    fn succeed(inner: &mut Inner, shares: &[Share]) {
+        for (id, generation) in shares {
+            if let Some(entry) = inner
+                .entries
+                .get_mut(id)
+                .filter(|e| e.generation == *generation)
+            {
+                entry.failures = 0;
+                entry.cooling_until = None;
             }
         }
     }
@@ -266,6 +309,8 @@ impl ContactHops {
             let (_, failed) = inner.early.remove(i).unwrap();
             if failed {
                 Self::fail(&mut inner, &carried);
+            } else {
+                Self::succeed(&mut inner, &carried);
             }
             Self::done(&mut inner, hash);
         } else if inner.pending.len() < MAX_PENDING {
@@ -277,6 +322,8 @@ impl ContactHops {
         if let Some(carried) = inner.pending.remove(hash) {
             if failed {
                 Self::fail(&mut inner, &carried);
+            } else {
+                Self::succeed(&mut inner, &carried);
             }
             Self::done(&mut inner, *hash);
         } else if inner.dispatching > 0
@@ -431,9 +478,12 @@ mod tests {
         s.settled(&[1; 32], true);
         s.learn(id(4), Some(key(4)), &[hop(3, 34)]);
         s.track([1; 32], used);
-        assert!(!s.lock().entries.contains_key(&id(3)));
         assert!(
-            s.lock().entries.contains_key(&id(4)),
+            s.lock().entries[&id(3)].cooling_until.is_some(),
+            "the failed generation cools down instead of being evicted"
+        );
+        assert!(
+            s.lock().entries[&id(4)].cooling_until.is_none(),
             "fresh share survives old failure"
         );
     }
@@ -504,5 +554,38 @@ mod tests {
             got.hints[1].0[0].fees.base_msat, 10,
             "B->D's same source/SCID must not replace B->C's policy"
         );
+    }
+    #[test]
+    fn one_failure_cools_down_a_working_contact_instead_of_evicting_it() {
+        let s = line();
+        let _guard = s.begin_dispatch().unwrap();
+        let first = search(&s, 4, vec![], 1000);
+        assert_eq!(first.hints.len(), 1);
+        s.track([7; 32], first.carried);
+        s.settled(&[7; 32], true);
+        assert!(search(&s, 4, vec![], 1000).hints.is_empty(), "skipped while cooling");
+        assert!(s.lock().entries.contains_key(&id(3)) && s.lock().entries.contains_key(&id(4)));
+        for entry in s.lock().entries.values_mut() {
+            entry.cooling_until = Some(Instant::now() - Duration::from_secs(1));
+        }
+        let again = search(&s, 4, vec![], 1000);
+        assert_eq!(again.hints, first.hints, "the route returns without a reconnect");
+        s.track([8; 32], again.carried);
+        s.settled(&[8; 32], false);
+        assert!(s.lock().entries.values().all(|e| e.failures == 0 && e.cooling_until.is_none()));
+    }
+    #[test]
+    fn an_inbound_only_first_peer_still_yields_the_longer_path() {
+        // We are 1. Channel peers 2 (funded) and 3 (inbound-only). Shares:
+        // 2->3 from contact 3, 3->4 from contact 4. Payee 4.
+        let s = line();
+        let got = s.hints_to(&key(4), &key(1), &[key(2), key(3)], 1000, vec![]);
+        let srcs: Vec<Vec<PublicKey>> = got
+            .hints
+            .iter()
+            .map(|h| h.0.iter().map(|hop| hop.src_node_id).collect())
+            .collect();
+        assert!(srcs.contains(&vec![key(3)]), "the short hint stays");
+        assert!(srcs.contains(&vec![key(2), key(3)]), "and 2->3->4 is offered too");
     }
 }
