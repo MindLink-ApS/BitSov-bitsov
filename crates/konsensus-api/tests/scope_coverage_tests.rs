@@ -24,6 +24,8 @@ const SPEND: &[&str] = &[
     "send_file",
     "send_message",
     "compose_message",
+    "fetch",
+    "buy",
 ];
 
 /// Key material and identity replacement — what loopback presence must never reach.
@@ -38,6 +40,7 @@ const ADMIN: &[&str] = &[
     "connect_peer",
     "publish_gossip",
     "write_page",
+    "publish_offer",
     "delete_page",
 ];
 
