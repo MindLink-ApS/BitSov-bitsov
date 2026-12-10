@@ -395,10 +395,14 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                     // (ciphertext is up, P4) but stay silent until the peer pays and
                     // is promoted. In Whitelist mode `privileged` is always true, so
                     // this is byte-identical to pre-M1b.
-                    ControlEvent::PeerConnected { peer_id, privileged } => {
+                    ControlEvent::PeerConnected { peer_id, privileged, connected_at } => {
                         if !privileged {
                             repair_wake.notify_one();
                             debug!(peer = %peer_id, "PriceOpen: unprivileged peer connected — withholding prekey/onboarding until payment");
+                            continue;
+                        }
+                        if !announces_current_connection(transport.as_ref(), &peer_id, connected_at).await {
+                            debug!(peer = %peer_id, "privileged PeerConnected for an older connection: not onboarding the current one");
                             continue;
                         }
                         handle_peer_connected(
@@ -942,6 +946,18 @@ async fn send_lightning_info(
 }
 
 // ── Individual event handlers ─────────────────────────────────────────────
+
+/// A privileged `PeerConnected` onboards only the connection it announced. An
+/// announcement queued for a connection that has since been replaced (a redial
+/// after a removal starts a new, unprivileged connection) must not hand the new
+/// connection a free prekey, price table or Lightning info.
+async fn announces_current_connection(
+    transport: &NoiseTransport,
+    peer: &NodeId,
+    connected_at: std::time::Instant,
+) -> bool {
+    transport.connected_since(peer).await == Some(connected_at)
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_peer_connected(

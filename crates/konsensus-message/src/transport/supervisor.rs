@@ -177,6 +177,8 @@ impl NoiseTransport {
             call_media_tx: self.call_media_tx.clone(),
             media_ingress: Arc::clone(&self.media_ingress),
             cookie_keyring: Arc::clone(&self.cookie_keyring),
+            #[cfg(test)]
+            after_register: Arc::clone(&self.after_register),
             shutdown: self.shutdown.subscribe(),
         };
         let mut shutdown = self.shutdown.subscribe();

@@ -538,7 +538,7 @@ pub(super) async fn connect_to_peer(
 
     let now = Instant::now();
     let conn = super::Connection::new(PeerConnection {
-        advertised_trust_discount: None,
+        advertised_trust_discount: None, admission_announced: false,
         source_ip: addr.ip(),
         privileged,
         noise,
@@ -557,7 +557,10 @@ pub(super) async fn connect_to_peer(
     if !conn.register(ctx.identity.node_id(), &peer_node_id, &ctx.peers).await {
         return Ok(());
     }
-    let privileged = conn.privileged_after_register(&peer_node_id, &ctx.whitelist).await;
+    #[cfg(test)]
+    drop(ctx.after_register.lock().await);
+    let announce = conn.privileged_after_register(&peer_node_id, &ctx.whitelist).await;
+    let connected_at = conn.connected_at;
 
     spawn_reader_task(
         peer_node_id,
@@ -569,15 +572,19 @@ pub(super) async fn connect_to_peer(
     // Notify application layer of new peer connection. M1b: carry the privilege
     // tag (our own whitelist, re-read after registration) so the session handler does NOT
     // volunteer X3DH/onboarding to a stranger we dialed in PriceOpen until they pay.
-    if let Err(e) = ctx
-        .control_tx
-        .send(ControlEvent::PeerConnected {
-            peer_id: peer_node_id,
-            privileged,
-        })
-        .await
-    {
-        warn!(peer = %peer_node_id, error = %e, "failed to send PeerConnected control event");
+    // A live admission that already announced this connection is not repeated.
+    if let super::control_reply::Announce::Connected { privileged } = announce {
+        if let Err(e) = ctx
+            .control_tx
+            .send(ControlEvent::PeerConnected {
+                peer_id: peer_node_id,
+                privileged,
+                connected_at,
+            })
+            .await
+        {
+            warn!(peer = %peer_node_id, error = %e, "failed to send PeerConnected control event");
+        }
     }
 
     info!(peer = %peer_node_id, "peer connected and authenticated");

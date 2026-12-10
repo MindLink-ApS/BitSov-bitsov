@@ -261,7 +261,7 @@ async fn unwritable_media_drops_before_encryption_and_preserves_signalling() {
     let now = Instant::now();
     let conn = Connection::new(
         PeerConnection {
-            advertised_trust_discount: None,
+            advertised_trust_discount: None, admission_announced: false,
             source_ip: addr.ip(),
             privileged: true,
             noise: sender,

@@ -99,6 +99,10 @@ pub enum ControlEvent {
         /// a stranger connects `false`; the session handler then refrains from
         /// volunteering X3DH/onboarding until the peer pays (promote-on-paid).
         privileged: bool,
+        /// When the announced connection finished its handshake. A privileged
+        /// announcement onboards only that connection: the session handler
+        /// ignores it once `connected_since` names a newer one.
+        connected_at: Instant,
     },
 
     /// Peer offered their prekey bundle for X3DH session establishment.
@@ -659,6 +663,10 @@ struct PeerConnection {
     /// and `NoiseTransport::promote_to_privileged` flips it to `true` once the
     /// message-plane PaymentGate accepts a settled payment from this peer.
     privileged: bool,
+    /// Whether a privileged `PeerConnected` was sent for this connection. Set
+    /// by whoever announces it (the handshake or a live admission) under this
+    /// lock, so onboarding is announced once per connection.
+    admission_announced: bool,
     /// Last price-table discount successfully published on this connection.
     advertised_trust_discount: Option<f64>,
     /// The Noise session for encrypt/decrypt.
@@ -722,6 +730,10 @@ struct TransportCtx {
     media_ingress: Arc<media_ingress::MediaIngress>,
     /// Shared pre-Noise cookie secret, consulted when admission requires a cookie.
     cookie_keyring: Arc<cookie::CookieKeyring>,
+    /// Test-only pause between a handshake's registration and its privilege
+    /// recheck, to run an admission in that gap.
+    #[cfg(test)]
+    after_register: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Noise_XX encrypted TCP transport.
@@ -767,6 +779,8 @@ pub struct NoiseTransport {
     /// Per-node secret for the pre-Noise anti-DoS cookie (doorway hardening #2).
     /// Random at start, never persisted; used in adaptive and required modes.
     cookie_keyring: Arc<cookie::CookieKeyring>,
+    #[cfg(test)]
+    after_register: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl NoiseTransport {
@@ -803,6 +817,8 @@ impl NoiseTransport {
             actual_listen_addr,
             actual_listen_addr_rx,
             cookie_keyring: Arc::new(cookie::CookieKeyring::random()),
+            #[cfg(test)]
+            after_register: Arc::default(),
         }
     }
 }
@@ -1002,6 +1018,8 @@ impl MessageTransport for NoiseTransport {
             call_media_tx: self.call_media_tx.clone(),
             media_ingress: Arc::clone(&self.media_ingress),
             cookie_keyring: Arc::clone(&self.cookie_keyring),
+            #[cfg(test)]
+            after_register: Arc::clone(&self.after_register),
         };
         handshake::connect_to_peer(peer, &socket_addr, &ctx).await?;
         // Remember only an owner-supplied, successfully authenticated dial target.
@@ -1147,10 +1165,30 @@ impl MessageTransport for NoiseTransport {
         drop(wl);
         let conn = self.peers.read().await.get(peer).map(Arc::clone);
         if let Some(conn) = conn {
-            let mut conn = conn.lock().await;
-            if !conn.privileged {
-                conn.privileged = true;
+            let mut state = conn.lock().await;
+            if !conn.is_closed() && !state.privileged {
+                state.privileged = true;
+                state.admission_announced = true;
                 info!(peer = %peer, "whitelisted a live connection: privileged without a reconnect");
+                // The unprivileged PeerConnected withheld onboarding. Announce
+                // admission after releasing the transport locks, without making
+                // the caller wait for a dispatcher that may need its registry lock.
+                drop(state);
+                let control_tx = self.control_tx.clone();
+                let peer_id = *peer;
+                let connected_at = conn.connected_at;
+                tokio::spawn(async move {
+                    if let Err(error) = control_tx
+                        .send(ControlEvent::PeerConnected {
+                            peer_id,
+                            privileged: true,
+                            connected_at,
+                        })
+                        .await
+                    {
+                        warn!(peer = %peer_id, %error, "failed to announce live peer admission");
+                    }
+                });
             }
         }
     }
@@ -3037,6 +3075,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn whitelisting_a_live_peer_announces_admission_once() {
+        let id_a = make_identity(TEST_MNEMONIC_A);
+        let id_b = make_identity(TEST_MNEMONIC_B);
+        let (node_a_id, node_b_id) = (*id_a.node_id(), *id_b.node_id());
+        let open = || TransportConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            admission_mode: ReachabilityMode::PriceOpen,
+            ..Default::default()
+        };
+        let transport_b = NoiseTransport::new(id_b, open());
+        transport_b.start_listener().await.unwrap();
+        let transport_a = NoiseTransport::new(id_a, open());
+        transport_a
+            .connect(&node_b_id, &transport_b.listen_addr().unwrap().to_string())
+            .await
+            .unwrap();
+        let initial = tokio::time::timeout(Duration::from_secs(5), transport_b.recv_control())
+            .await
+            .expect("initial connection event")
+            .unwrap();
+        assert!(matches!(
+            initial,
+            ControlEvent::PeerConnected { peer_id, privileged: false, .. } if peer_id == node_a_id
+        ));
+        let conn = Arc::clone(transport_b.peers.read().await.get(&node_a_id).unwrap());
+
+        // A full dispatcher queue must not block admission or retain its locks.
+        let queued = transport_b.control_tx.capacity();
+        for _ in 0..queued {
+            transport_b
+                .control_tx
+                .try_send(ControlEvent::PeerConnected {
+                    peer_id: node_b_id,
+                    privileged: false,
+                    connected_at: Instant::now(),
+                })
+                .unwrap();
+        }
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            transport_b.add_to_whitelist(&node_a_id),
+        )
+        .await
+        .expect("admission must return while the control queue is full");
+        tokio::task::yield_now().await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let _whitelist = transport_b.whitelist.write().await;
+            let _peers = transport_b.peers.write().await;
+            assert!(conn.lock().await.privileged);
+        })
+        .await
+        .expect("queued admission must release whitelist, peers and connection locks");
+
+        // Repeated admission, even after whitelist removal, must not reannounce
+        // a connection that is already privileged.
+        transport_b.add_to_whitelist(&node_a_id).await;
+        transport_b.remove_from_whitelist(&node_a_id).await;
+        transport_b.add_to_whitelist(&node_a_id).await;
+        for _ in 0..queued {
+            let filler = tokio::time::timeout(Duration::from_secs(1), transport_b.recv_control())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                filler,
+                ControlEvent::PeerConnected { peer_id, privileged: false, .. } if peer_id == node_b_id
+            ));
+        }
+        let admitted = tokio::time::timeout(Duration::from_secs(1), transport_b.recv_control())
+            .await
+            .expect("live admission must announce privileged PeerConnected")
+            .unwrap();
+        assert!(matches!(
+            admitted,
+            ControlEvent::PeerConnected { peer_id, privileged: true, connected_at }
+                if peer_id == node_a_id && connected_at == conn.connected_at
+        ), "the admission names the live connection it promoted");
+        assert_eq!(
+            transport_b.connected_since(&node_a_id).await,
+            Some(conn.connected_at)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), transport_b.recv_control())
+                .await
+                .is_err(),
+            "an already privileged connection must not announce admission again"
+        );
+
+        transport_a.shutdown();
+        transport_b.shutdown();
+    }
+
+    #[tokio::test]
     async fn connected_privileged_peers_excludes_unprivileged_until_promoted() {
         // P2 regression (no prekey before settlement): the E2EE self-heal loop must
         // iterate `connected_privileged_peers`, NOT `connected_peers`, so an unpaid
@@ -4440,7 +4571,7 @@ mod cancelled_noise_write_tests {
         let peer = NodeId::from_bytes([44; 32]);
         let now = Instant::now();
         let conn = Connection::new(PeerConnection {
-            advertised_trust_discount: None, source_ip: addr.ip(), privileged: true,
+            advertised_trust_discount: None, admission_announced: false, source_ip: addr.ip(), privileged: true,
             noise: sender, writer, tier: SovereigntyTier::T1, capabilities: vec![],
             connected_at: now, last_recv: now, pending_ping: None,
             invalid_frame_level: 0.0, invalid_frame_last_leak: now,

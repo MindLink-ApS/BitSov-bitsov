@@ -31,7 +31,7 @@ async fn connected_event(t: &NoiseTransport, peer: NodeId) -> bool {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match rx.recv().await {
-                Some(ControlEvent::PeerConnected { peer_id, privileged }) if peer_id == peer => {
+                Some(ControlEvent::PeerConnected { peer_id, privileged, .. }) if peer_id == peer => {
                     return privileged
                 }
                 Some(_) => continue,
@@ -112,6 +112,38 @@ async fn whitelisting_during_outbound_handshake_registers_privileged() {
 
     assert!(connected_event(&a, bid).await, "A announced B as a stranger");
     assert!(a.connected_privileged_peers().await.contains(&bid), "A holds B unprivileged");
+    a.shutdown();
+    b.shutdown();
+}
+
+/// The owner admits A after B registered A's connection but before B's
+/// handshake rechecks the whitelist. The admission promotes the live
+/// connection and announces it; the handshake must not announce it again, or
+/// B would onboard A twice (prekey, prices, Lightning info).
+#[tokio::test]
+async fn admission_between_registration_and_recheck_is_announced_once() {
+    let (aid, bid, cid) = ids();
+    let a = transport(TEST_MNEMONIC_A, vec![bid]);
+    let b = transport(TEST_MNEMONIC_B, vec![cid]);
+    b.start_listener().await.unwrap();
+    let paused = b.after_register.lock().await;
+
+    a.connect(&bid, &b.listen_addr().unwrap().to_string()).await.unwrap();
+    wait_connected(&b, &aid).await;
+    b.add_to_whitelist(&aid).await;
+    drop(paused);
+
+    let mut rx = b.control_rx.lock().await;
+    let mut announced = Vec::new();
+    while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+        if let ControlEvent::PeerConnected { peer_id, privileged, .. } = event {
+            if peer_id == aid {
+                announced.push(privileged);
+            }
+        }
+    }
+    assert_eq!(announced, [true], "A is announced once, as privileged");
+    assert!(b.connected_privileged_peers().await.contains(&aid));
     a.shutdown();
     b.shutdown();
 }

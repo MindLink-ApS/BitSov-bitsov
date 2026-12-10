@@ -3134,7 +3134,8 @@ fn demo_pre_payment_frames_count_without_retaining_strangers() {
         !refuse_unpaid_control(
             &ControlEvent::PeerConnected {
                 peer_id: test_peer_id(),
-                privileged: false
+                privileged: false,
+                connected_at: std::time::Instant::now(),
             },
             &membrane
         ),
@@ -8224,3 +8225,54 @@ async fn call_hangup_invoice_keeps_the_hangup_price_bounds_and_needs_a_session()
         calls::MAX_CALL_BLOCK_INVOICES,
     );
 }
+
+/// A privileged announcement queued for a connection that has since been
+/// replaced must not onboard the new one: a redial after a removal is a new,
+/// unprivileged connection, and onboarding it would hand out a free prekey.
+#[tokio::test]
+async fn a_privileged_announcement_onboards_only_the_connection_it_names() {
+    use konsensus_message::{ReachabilityMode, TransportConfig};
+    let open = || TransportConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        admission_mode: ReachabilityMode::PriceOpen,
+        ..Default::default()
+    };
+    let (id_a, id_b) = (
+        Arc::new(NodeIdentity::generate().unwrap().1),
+        Arc::new(NodeIdentity::generate().unwrap().1),
+    );
+    let (a_id, b_id) = (*id_a.node_id(), *id_b.node_id());
+    let a = NoiseTransport::new(id_a, open());
+    let b = NoiseTransport::new(id_b, open());
+    b.start_listener().await.unwrap();
+    let addr = b.listen_addr().unwrap().to_string();
+    a.connect(&b_id, &addr).await.unwrap();
+    let first = b.connected_since(&a_id).await.expect("first connection");
+    assert!(announces_current_connection(&b, &a_id, first).await);
+
+    b.disconnect(&a_id).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    a.connect(&b_id, &addr).await.unwrap();
+    let second = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match b.connected_since(&a_id).await {
+                Some(at) if at != first => return at,
+                _ => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .expect("the redial registers a new connection");
+    assert!(
+        !announces_current_connection(&b, &a_id, first).await,
+        "an announcement for the replaced connection must not onboard the new one"
+    );
+    assert!(announces_current_connection(&b, &a_id, second).await);
+    assert!(
+        !announces_current_connection(&b, &b_id, first).await,
+        "no connection, no onboarding"
+    );
+    a.shutdown();
+    b.shutdown();
+}
+
