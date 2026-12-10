@@ -2561,7 +2561,9 @@ fn invoice_and_contact_generations_settle_independently_for_carried_sharers() {
                     contacts.settled(&[7; 32], failed);
                 }
                 if refresh {
-                    // Identical refreshes are new generations in both stores.
+                    // An identical invoice refresh is a new invoice generation;
+                    // an identical contact refresh keeps its generation, so the
+                    // failure below still cools it.
                     invoices.learn(key(4), &invoice);
                     contacts.learn(NodeId::from_bytes([4; 32]), Some(key(4)), &[hop(3, 34)]);
                 }
