@@ -22,6 +22,15 @@ pub(super) struct Connection {
     pub(super) connected_at: Instant,
 }
 
+/// What a handshake announces once its connection is registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Announce {
+    /// Send `PeerConnected` with this privilege.
+    Connected { privileged: bool },
+    /// A live admission already announced this connection as privileged.
+    AlreadyAnnounced,
+}
+
 impl Connection {
     pub(super) fn session_repair_active(&self) -> bool {
         self.session_repair.lock().unwrap_or_else(|e| e.into_inner())
@@ -111,14 +120,26 @@ impl Connection {
     /// this reads the whitelist after the connection is in `peers`, so one of
     /// the two always sees the other. `peer` is the handshake-authenticated node
     /// id; only the owner's whitelist can promote it.
-    pub(super) async fn privileged_after_register(&self, peer: &NodeId, whitelist: &SharedWhitelist) -> bool {
+    ///
+    /// Returns what the handshake announces. A live admission in the gap
+    /// between registration and this call promotes and announces the
+    /// connection itself; the handshake then announces nothing, so the
+    /// connection is onboarded once.
+    pub(super) async fn privileged_after_register(&self, peer: &NodeId, whitelist: &SharedWhitelist) -> Announce {
         let listed = whitelist.read().await.contains(peer);
         let mut state = self.lock().await;
         if listed && !state.privileged {
             state.privileged = true;
             info!(peer = %peer, "peer whitelisted during its handshake: registered privileged");
         }
-        state.privileged
+        if !state.privileged {
+            return Announce::Connected { privileged: false };
+        }
+        if state.admission_announced {
+            return Announce::AlreadyAnnounced;
+        }
+        state.admission_announced = true;
+        Announce::Connected { privileged: true }
     }
 
     pub(super) async fn lock(&self) -> tokio::sync::MutexGuard<'_, PeerConnection> {

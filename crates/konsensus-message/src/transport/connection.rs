@@ -251,6 +251,8 @@ impl NoiseTransport {
             call_media_tx: self.call_media_tx.clone(),
             media_ingress: Arc::clone(&self.media_ingress),
             cookie_keyring: Arc::clone(&self.cookie_keyring),
+            #[cfg(test)]
+            after_register: Arc::clone(&self.after_register),
         };
         let mut shutdown_rx = self.shutdown.subscribe();
 
@@ -501,7 +503,7 @@ async fn handle_incoming(
     let now = Instant::now();
     let conn = super::Connection::new(
         PeerConnection {
-            advertised_trust_discount: None,
+            advertised_trust_discount: None, admission_announced: false,
             source_ip: addr.ip(),
             privileged,
             noise,
@@ -527,7 +529,10 @@ async fn handle_incoming(
     {
         return Ok(());
     }
-    let privileged = conn.privileged_after_register(&peer_node_id, &ctx.whitelist).await;
+    #[cfg(test)]
+    drop(ctx.after_register.lock().await);
+    let announce = conn.privileged_after_register(&peer_node_id, &ctx.whitelist).await;
+    let connected_at = conn.connected_at;
 
     // Spawn reader task
     spawn_reader_task(peer_node_id, reader, conn, ctx.clone());
@@ -535,10 +540,13 @@ async fn handle_incoming(
     // Notify application layer of new peer connection. M1b: carry the privilege
     // tag so the session handler does NOT volunteer X3DH/onboarding to a stranger
     // (PriceOpen, privileged == false) until they pay (promote-on-paid).
-    connected_event.send(ControlEvent::PeerConnected {
-        peer_id: peer_node_id,
-        privileged,
-    });
+    if let super::control_reply::Announce::Connected { privileged } = announce {
+        connected_event.send(ControlEvent::PeerConnected {
+            peer_id: peer_node_id,
+            privileged,
+            connected_at,
+        });
+    }
 
     info!(peer = %peer_node_id, %addr, "incoming peer authenticated");
     Ok(())
@@ -771,6 +779,7 @@ mod edge_regressions {
             .try_send(ControlEvent::PeerConnected {
                 peer_id: *bob.node_id(),
                 privileged: false,
+                connected_at: std::time::Instant::now(),
             })
             .is_ok()
         {}
