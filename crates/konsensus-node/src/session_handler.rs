@@ -992,6 +992,7 @@ async fn send_lightning_info(
             .into_iter()
             .find(|(peer, _)| peer == peer_id)
         else {
+            debug!(peer = %peer_id, "Lightning info not sent: no privileged connection to this peer");
             return;
         };
         if let Err(e) = transport
