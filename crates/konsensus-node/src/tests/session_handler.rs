@@ -4010,14 +4010,51 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
         stranger.recv_control().await,
         Some(ControlEvent::PeerConnected { .. })
     ));
-    let lightning: Arc<dyn LightningProvider> = Arc::new(
+    // A wallet with private inbound channels that cannot prove its key: the
+    // announcement still goes out, without any route hops.
+    struct HopsWithoutProof(Arc<dyn LightningProvider>);
+    #[async_trait::async_trait]
+    impl LightningProvider for HopsWithoutProof {
+        async fn create_invoice(&self, a: u64, d: &str, e: u32) -> Result<konsensus_core::traits::lightning::Invoice, konsensus_core::traits::lightning::LightningError> {
+            self.0.create_invoice(a, d, e).await
+        }
+        async fn pay_invoice(&self, b: &str) -> Result<konsensus_core::traits::lightning::PaymentDetails, konsensus_core::traits::lightning::LightningError> {
+            self.0.pay_invoice(b).await
+        }
+        async fn get_payment_status(&self, h: &str) -> Result<konsensus_core::traits::lightning::PaymentDetails, konsensus_core::traits::lightning::LightningError> {
+            self.0.get_payment_status(h).await
+        }
+        async fn get_balance_msat(&self) -> Result<u64, konsensus_core::traits::lightning::LightningError> {
+            self.0.get_balance_msat().await
+        }
+        async fn is_available(&self) -> bool {
+            self.0.is_available().await
+        }
+        async fn get_node_pubkey(&self) -> Option<String> {
+            self.0.get_node_pubkey().await
+        }
+        async fn inbound_route_hops(&self) -> Vec<konsensus_core::traits::lightning::RouteHop> {
+            vec![konsensus_core::traits::lightning::RouteHop {
+                src: self.0.get_node_pubkey().await.unwrap(),
+                scid: 42,
+                fee_base_msat: 1,
+                fee_ppm: 1,
+                cltv_expiry_delta: 40,
+                htlc_minimum_msat: None,
+                htlc_maximum_msat: None,
+            }]
+        }
+    }
+    let lightning: Arc<dyn LightningProvider> = Arc::new(HopsWithoutProof(Arc::new(
         konsensus_lightning::shared_mock::SharedMockProvider::new(
             &dir.path().join("ledger.sqlite"),
             "recovered",
             0,
         )
         .unwrap(),
-    );
+    )));
+    assert!(!lightning.inbound_route_hops().await.is_empty());
+    let sent = route_hop_share::SentElsewhere::default();
     let expected = lightning.get_node_pubkey().await.unwrap();
     let storage: Arc<dyn Storage> =
         Arc::new(konsensus_storage::SqliteStorage::in_memory().await.unwrap());
@@ -4032,6 +4069,7 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
         &storage,
         &ws,
         *b.node_id(),
+        &sent,
     )
     .await;
     let event = tokio::time::timeout(Duration::from_secs(2), source.recv_control())
@@ -4042,9 +4080,25 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
         ControlEvent::LightningInfoReceived {
             ln_pubkey,
             identity_sig,
+            ln_key_sig,
+            route_hops,
             ..
         } => {
             assert_eq!(ln_pubkey, expected);
+            assert!(ln_key_sig.is_empty(), "this wallet cannot prove its key");
+            assert!(route_hops.is_empty(), "no route hops without the key proof");
+            let generation = target
+                .privileged_connections()
+                .await
+                .into_iter()
+                .find(|(peer, _)| peer == a.node_id())
+                .unwrap()
+                .1;
+            assert_eq!(
+                sent.take(),
+                vec![((*a.node_id(), generation), vec![])],
+                "the hop watcher learns the peer now holds none"
+            );
             // The announcement is bound to our identity so the peer can pay it.
             lightning_binding::verify(b.node_id(), &ln_pubkey, &identity_sig).unwrap();
         }
@@ -4059,6 +4113,7 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
         &storage,
         &ws,
         *b.node_id(),
+        &sent,
     )
     .await;
     assert!(
