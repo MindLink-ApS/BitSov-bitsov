@@ -5,7 +5,8 @@
 //! failed payment does not black out a contact's route until the next reconnect.
 //! Failures toward a payee are counted per contact, across its shares: an
 //! identical re-announcement keeps its generation (and cooldown), a changed one
-//! is offered again but after contacts that have not failed toward that payee.
+//! is offered again but after contacts with fewer failures toward that payee.
+//! A record is forgotten a day after its last failure.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -30,8 +31,14 @@ const MAX_PENDING: usize = 1024;
 /// First cooldown after a carried share's payment fails; doubles per failure.
 const COOLDOWN_BASE: Duration = Duration::from_secs(30);
 const COOLDOWN_MAX: Duration = Duration::from_secs(600);
-/// Bound on failure records. A full map drops expired records, then the one
-/// expiring soonest: losing a record only ends that cooldown (and its count) early.
+/// A failure record is forgotten this long after its last failure, so one
+/// outage costs an honest contact its rank toward that payee for at most this.
+const FORGET_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+/// Failures counted toward a path's rank, per contact.
+const MAX_PENALTY: u32 = 8;
+/// Bound on failure records. A full map drops records past their cooldown, then
+/// the one whose cooldown ends soonest: losing a record only ends that cooldown
+/// (and its count) early.
 const MAX_COOLING: usize = 1024;
 type Share = (NodeId, u64);
 /// Failures are counted per sharer toward ONE payee: a failure toward D1 must
@@ -51,6 +58,8 @@ struct Cooling {
     /// generation (changed hops) is offered at once, behind unfailed sharers.
     generation: u64,
     until: Instant,
+    /// Last failure plus [`FORGET_AFTER`]: the record is dropped from then on.
+    forget_at: Instant,
 }
 
 struct Entry {
@@ -106,6 +115,10 @@ impl ContactHops {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+    /// Drop failure records past their window before any of them is read.
+    fn forget_stale(inner: &mut Inner, now: Instant) {
+        inner.cooling.retain(|_, c| c.forget_at > now);
+    }
 
     /// `proven` comes ONLY from AppState::proven_ln_key at the session boundary.
     /// A missing proof, an empty share or a rotated key clears this identity's
@@ -140,6 +153,7 @@ impl ContactHops {
             // Make room from a contact that has failed toward some payee, else
             // from the newest share: long-standing contacts are not pushed out
             // by a run of new identities.
+            Self::forget_stale(&mut inner, Instant::now());
             let failed: HashSet<NodeId> = inner.cooling.keys().map(|(_, id)| *id).collect();
             if let Some(victim) = inner
                 .entries
@@ -196,11 +210,12 @@ impl ContactHops {
         // The payee's own shares: its hops end every hint, so they are exempt
         // from the per-sharer cap.
         let mut own = HashSet::new();
-        // Sharers that have failed toward this payee (cooling or not).
-        let mut failed = HashSet::new();
+        // Failures toward this payee per sharer (cooling or not), capped.
+        let mut failed: HashMap<NodeId, usize> = HashMap::new();
         {
-            let inner = self.lock();
+            let mut inner = self.lock();
             let now = Instant::now();
+            Self::forget_stale(&mut inner, now);
             let mut entries: Vec<_> = inner
                 .entries
                 .iter()
@@ -215,9 +230,9 @@ impl ContactHops {
             failed.extend(
                 inner
                     .cooling
-                    .keys()
-                    .filter(|(to, _)| to == payee)
-                    .map(|(_, id)| *id),
+                    .iter()
+                    .filter(|((to, _), _)| to == payee)
+                    .map(|((_, id), c)| (*id, c.failures.min(MAX_PENALTY) as usize)),
             );
             for (id, entry) in entries {
                 if entry.key == *payee {
@@ -241,7 +256,8 @@ impl ContactHops {
             hops: Vec<RouteHintHop>,
             shares: Vec<Share>,
             needed: u64,
-            /// Shares on this path whose sharer has failed toward this payee.
+            /// Failures toward this payee of the sharers on this path, each
+            /// capped at [`MAX_PENALTY`]: fewer failures rank first.
             penalty: usize,
         }
         /// Fair order: paths without failed sharers first, then round-robin by
@@ -303,7 +319,7 @@ impl ContactHops {
                         hops: vec![hop.clone()],
                         shares: vec![*share],
                         needed,
-                        penalty: path.penalty + usize::from(failed.contains(&share.0)),
+                        penalty: path.penalty + failed.get(&share.0).copied().unwrap_or(0),
                     };
                     longer.hops.extend(path.hops.iter().cloned());
                     longer.shares.extend(path.shares.iter().copied());
@@ -379,6 +395,7 @@ impl ContactHops {
     /// lockstep with its own.
     fn fail(inner: &mut Inner, payee: &PublicKey, shares: &[Share]) {
         let now = Instant::now();
+        Self::forget_stale(inner, now);
         // A sharer that has since changed (or withdrawn) its hops still failed:
         // the count is per identity, so re-announcing cannot shed it.
         let own = |inner: &Inner, id: &NodeId| inner.entries.get(id).is_some_and(|e| e.key == *payee);
@@ -415,6 +432,7 @@ impl ContactHops {
                     failures,
                     generation: *generation,
                     until: now + backoff,
+                    forget_at: now + FORGET_AFTER,
                 },
             );
         }
@@ -427,7 +445,8 @@ impl ContactHops {
         }
     }
     /// Carried sharers that have already failed toward `payee`.
-    fn failed_before(inner: &Inner, payee: &PublicKey, shares: &[Share]) -> Vec<NodeId> {
+    fn failed_before(inner: &mut Inner, payee: &PublicKey, shares: &[Share]) -> Vec<NodeId> {
+        Self::forget_stale(inner, Instant::now());
         shares
             .iter()
             .map(|(id, _)| *id)
@@ -448,7 +467,7 @@ impl ContactHops {
             return;
         }
         let mut inner = self.lock();
-        let failed_before = Self::failed_before(&inner, &payee, &carried);
+        let failed_before = Self::failed_before(&mut inner, &payee, &carried);
         if let Some(i) = inner.early.iter().position(|(h, _)| *h == hash) {
             let (_, failed) = inner.early.remove(i).unwrap();
             if failed {
@@ -980,6 +999,49 @@ mod tests {
         assert!(!s.lock().entries.contains_key(&middle), "a failed contact made room first");
         assert!(s.lock().entries.contains_key(&ident(1000)));
         assert_eq!(s.lock().entries.len(), MAX_CONTACTS);
+    }
+    /// Record `times` failures toward 4 for each contact in `ids`, then end
+    /// every cooldown (as if it had run out).
+    fn failed_toward_4(s: &ContactHops, ids: impl IntoIterator<Item = u8>, times: u32) {
+        let mut inner = s.lock();
+        for n in ids {
+            let generation = inner.entries[&id(n)].generation;
+            for _ in 0..times {
+                ContactHops::fail(&mut inner, &key(4), &[(id(n), generation)]);
+            }
+        }
+        for c in inner.cooling.values_mut() {
+            c.until = Instant::now() - Duration::from_secs(1);
+        }
+    }
+    #[test]
+    fn a_contact_that_failed_once_ranks_ahead_of_contacts_that_failed_more() {
+        // One outage must not put an honest contact level with sybils that
+        // keep failing.
+        let s = sybil_line(6..=14);
+        failed_toward_4(&s, 6..=14, 3);
+        failed_toward_4(&s, [3], 1);
+        assert_eq!(s.lock().cooling[&(key(4), id(3))].failures, 1);
+        let paths = node_paths(&search(&s, 4, vec![], 1000).hints);
+        assert_eq!(paths.first(), Some(&vec![key(2), key(3)]), "{paths:?}");
+    }
+    #[test]
+    fn a_failure_is_forgotten_after_its_window() {
+        let s = sybil_line(6..=13);
+        let honest = vec![key(2), key(3)];
+        failed_toward_4(&s, 6..=13, 1);
+        failed_toward_4(&s, [3], 2);
+        assert!(
+            !node_paths(&search(&s, 4, vec![], 1000).hints).contains(&honest),
+            "two failures rank behind eight contacts with one"
+        );
+        s.lock().cooling.get_mut(&(key(4), id(3))).unwrap().forget_at =
+            Instant::now() - Duration::from_secs(1);
+        let paths = node_paths(&search(&s, 4, vec![], 1000).hints);
+        assert_eq!(paths.first(), Some(&honest), "a forgotten record no longer penalises: {paths:?}");
+        assert!(!s.lock().cooling.contains_key(&(key(4), id(3))));
+        failed_toward_4(&s, [3], 1);
+        assert_eq!(s.lock().cooling[&(key(4), id(3))].failures, 1, "the count starts again");
     }
     #[test]
     fn cooldown_records_stay_bounded() {
