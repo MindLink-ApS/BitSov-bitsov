@@ -981,18 +981,37 @@ impl Pair {
     }
 
     /// The payee drops the connection; the payer dials again (card shape).
+    ///
+    /// The payer's own dial supervises the payee, and the supervisor redials
+    /// within a second of the drop. A redial can land between two polls, so
+    /// the payer may never be seen disconnected: wait for its connection to
+    /// change instead (gone, or a newer one).
     async fn flap(&self) {
+        let before = self.payer.transport.connected_since(&self.payee.id).await;
+        assert!(before.is_some(), "flap needs a live connection");
         self.payee
             .transport
             .disconnect(&self.payer.id)
             .await
             .unwrap();
+        let saw_gap = std::sync::atomic::AtomicBool::new(false);
         wait_until(
-            "the payer sees the drop",
+            "the payer drops its old connection",
             Duration::from_secs(5),
-            || async { !self.payer.transport.is_connected(&self.payee.id).await },
+            || async {
+                let now = self.payer.transport.connected_since(&self.payee.id).await;
+                if now.is_none() {
+                    saw_gap.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                now != before
+            },
         )
         .await;
+        eprintln!(
+            "flap: payer connection {before:?} -> {:?}, disconnected state seen: {}",
+            self.payer.transport.connected_since(&self.payee.id).await,
+            saw_gap.load(std::sync::atomic::Ordering::Relaxed)
+        );
         self.dial(Shape::CardOnly).await;
     }
 
