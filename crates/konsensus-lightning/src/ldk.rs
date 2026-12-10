@@ -633,6 +633,15 @@ impl LdkProvider {
             .is_ok_and(|payee| self.contact_hops.cooling_toward(&payee, contact))
     }
 
+    /// Contact hint hops added to the invoice payment `payment_hash` (hex) by
+    /// the contact path, or `None` when it was not dispatched with any (a plain
+    /// invoice, a keysend, or a refusal). Read-only, for regtests.
+    #[cfg(feature = "regtest-e2e")]
+    pub fn contact_invoice_hops_added(&self, payment_hash: &str) -> Option<usize> {
+        let hash: [u8; 32] = hex::decode(payment_hash).ok()?.try_into().ok()?;
+        self.contact_hops.invoice_hops(&hash)
+    }
+
     /// `contact`: the verified Lightning key of the BitSov contact being paid.
     /// Only when it is the invoice's payee are proven contact hops added.
     async fn pay_invoice_routed(
@@ -3770,8 +3779,12 @@ fn dispatch_hinted_invoice_with_fee_limit<E>(
             .collect();
         if !extra.is_empty() && !built.carried.is_empty() {
             if let Some(_dispatching) = store.begin_dispatch() {
+                #[cfg(feature = "regtest-e2e")]
+                let added: usize = extra.iter().map(|hint| hint.0.len()).sum();
                 match send_hinted(invoice, Some(routing_fee_parameters(max_fee_msat)), extra) {
                     Ok(id) => {
+                        #[cfg(feature = "regtest-e2e")]
+                        store.record_invoice_hops(id.0, added);
                         store.track(id.0, payee, built.carried);
                         return Ok(id);
                     }

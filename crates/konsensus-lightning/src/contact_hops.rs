@@ -86,6 +86,10 @@ struct Inner {
 #[derive(Default)]
 pub(crate) struct ContactHops {
     inner: Mutex<Inner>,
+    /// Contact hint hops each dispatched invoice payment carried, by payment
+    /// hash. Read-only evidence for regtests.
+    #[cfg(feature = "regtest-e2e")]
+    invoice_hops: Mutex<HashMap<[u8; 32], usize>>,
 }
 #[derive(Default)]
 pub(crate) struct BuiltHints {
@@ -118,6 +122,20 @@ impl ContactHops {
     #[cfg(feature = "regtest-e2e")]
     pub(crate) fn generation_of(&self, identity: &NodeId) -> Option<u64> {
         self.lock().entries.get(identity).map(|e| e.generation)
+    }
+
+    /// Records that the invoice payment `hash` was dispatched with `hops`
+    /// contact hint hops added to the invoice's own hints.
+    #[cfg(feature = "regtest-e2e")]
+    pub(crate) fn record_invoice_hops(&self, hash: [u8; 32], hops: usize) {
+        self.invoice_hops.lock().unwrap_or_else(|e| e.into_inner()).insert(hash, hops);
+    }
+
+    /// Contact hint hops added to the invoice payment `hash`, if it was
+    /// dispatched with any.
+    #[cfg(feature = "regtest-e2e")]
+    pub(crate) fn invoice_hops(&self, hash: &[u8; 32]) -> Option<usize> {
+        self.invoice_hops.lock().unwrap_or_else(|e| e.into_inner()).get(hash).copied()
     }
 
     /// Whether `identity`'s current share is cooling toward `payee`.
