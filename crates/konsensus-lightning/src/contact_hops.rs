@@ -40,6 +40,10 @@ const MAX_PENALTY: u32 = 8;
 /// the one whose cooldown ends soonest: losing a record only ends that cooldown
 /// (and its count) early.
 const MAX_COOLING: usize = 1024;
+/// Of those, at most this many toward payees that are not a contact's proven
+/// key (an unbound payee, such as a stranger's admission invoice): strangers
+/// cannot push contacts' cooldowns out of the table.
+const MAX_COOLING_UNBOUND: usize = 128;
 type Share = (NodeId, u64);
 /// Failures are counted per sharer toward ONE payee: a failure toward D1 must
 /// not hide the same share from a payment to D2, or a contact that fails its
@@ -205,6 +209,37 @@ impl ContactHops {
         amount: u64,
         invoices: Vec<RouteHint>,
     ) -> BuiltHints {
+        self.build_hints(payee, us, first_peers, amount, invoices, false)
+    }
+
+    /// Hints for an invoice whose payee is not bound to a contact (a
+    /// stranger's admission invoice). The payee names its own route hints, so
+    /// contact hops may only lead INTO one of those hints, and only into one
+    /// that starts at a sharer's own proven key: the contact path ends at that
+    /// sharer, followed by the invoice's signed hint. Never a free search
+    /// toward the payee's key, and never anchored at a node inside someone's
+    /// share: a stranger cannot use our contacts' private hops to reach, or
+    /// probe, any node it chooses. No invoice hint, no contact hops.
+    pub(crate) fn anchored_hints_to(
+        &self,
+        payee: &PublicKey,
+        us: &PublicKey,
+        first_peers: &[PublicKey],
+        amount: u64,
+        invoices: Vec<RouteHint>,
+    ) -> BuiltHints {
+        self.build_hints(payee, us, first_peers, amount, invoices, true)
+    }
+
+    fn build_hints(
+        &self,
+        payee: &PublicKey,
+        us: &PublicKey,
+        first_peers: &[PublicKey],
+        amount: u64,
+        invoices: Vec<RouteHint>,
+        anchored: bool,
+    ) -> BuiltHints {
         let mut result = BuiltHints {
             hints: invoices.clone(),
             ..Default::default()
@@ -297,13 +332,50 @@ impl ContactHops {
             paths.extend(ranked.into_iter().map(|(_, p)| p));
         }
         let mut candidates = Vec::<Path>::new();
-        let mut frontier = vec![Path {
-            node: *payee,
-            hops: vec![],
-            shares: vec![],
-            needed: amount,
-            penalty: 0,
-        }];
+        let mut frontier = if anchored {
+            // Start at each signed hint whose first node is a sharer's own
+            // key (the graph is keyed by sharer key), with the amount that
+            // hint needs to deliver `amount`. Contact shares into the payee
+            // itself are never used: the payee is not a contact here.
+            graph.remove(payee);
+            let mut starts = Vec::new();
+            for hint in &invoices {
+                let Some(first) = hint.0.first() else { continue };
+                let x = first.src_node_id;
+                if x == *us
+                    || x == *payee
+                    || !graph.contains_key(&x)
+                    || hint.0.len() >= crate::peer_route_hints::MAX_HOPS_PER_HINT
+                {
+                    continue;
+                }
+                let needed = hint.0.iter().rev().try_fold(amount, |needed, hop| {
+                    needed
+                        .checked_mul(u64::from(hop.fees.proportional_millionths))
+                        .map(|n| n / 1_000_000)
+                        .and_then(|n| n.checked_add(u64::from(hop.fees.base_msat)))
+                        .and_then(|fee| needed.checked_add(fee))
+                });
+                if let Some(needed) = needed {
+                    starts.push(Path {
+                        node: x,
+                        hops: hint.0.clone(),
+                        shares: vec![],
+                        needed,
+                        penalty: 0,
+                    });
+                }
+            }
+            starts
+        } else {
+            vec![Path {
+                node: *payee,
+                hops: vec![],
+                shares: vec![],
+                needed: amount,
+                penalty: 0,
+            }]
+        };
         'search: for depth in 0..crate::peer_route_hints::MAX_HOPS_PER_HINT {
             let mut next = Vec::<Path>::new();
             for path in &frontier {
@@ -315,6 +387,7 @@ impl ContactHops {
                     let src = hop.src_node_id;
                     if src == *us
                         || src == *payee
+                        || path.hops.len() >= crate::peer_route_hints::MAX_HOPS_PER_HINT
                         || path.hops.iter().any(|h| h.src_node_id == src)
                         || hop.htlc_minimum_msat.is_some_and(|min| path.needed < min)
                         || hop.htlc_maximum_msat.is_some_and(|max| path.needed > max)
@@ -348,7 +421,9 @@ impl ContactHops {
                     if first_peers.contains(&src) {
                         candidates.push(longer.clone());
                     }
-                    if depth + 1 < crate::peer_route_hints::MAX_HOPS_PER_HINT {
+                    if depth + 1 < crate::peer_route_hints::MAX_HOPS_PER_HINT
+                        && longer.hops.len() < crate::peer_route_hints::MAX_HOPS_PER_HINT
+                    {
                         next.push(longer);
                         // Bound the frontier while building it, including
                         // parallel channels, fairly across sharers.
@@ -428,6 +503,20 @@ impl ContactHops {
                 .get(&key)
                 .map_or(0, |c| c.failures)
                 .saturating_add(1);
+            let bound = |inner: &Inner, to: &PublicKey| inner.entries.values().any(|e| e.key == *to);
+            if !inner.cooling.contains_key(&key) && !bound(inner, payee) {
+                let unbound: Vec<(CoolKey, Instant)> = inner
+                    .cooling
+                    .iter()
+                    .filter(|((to, _), _)| !bound(inner, to))
+                    .map(|(k, c)| (*k, c.until))
+                    .collect();
+                if unbound.len() >= MAX_COOLING_UNBOUND {
+                    if let Some((soonest, _)) = unbound.iter().min_by_key(|(_, until)| *until) {
+                        inner.cooling.remove(soonest);
+                    }
+                }
+            }
             if !inner.cooling.contains_key(&key) && inner.cooling.len() >= MAX_COOLING {
                 inner.cooling.retain(|_, c| c.until > now);
                 if inner.cooling.len() >= MAX_COOLING {
@@ -582,6 +671,72 @@ mod tests {
         s.learn(id(3), Some(key(3)), &[hop(2, 23)]);
         s.learn(id(4), Some(key(4)), &[hop(3, 34)]);
         s
+    }
+    /// A one-hop hint from `src` into `payee`, as `payee`'s invoice signs it.
+    fn signed(src: u8, scid: u64, payee: u8) -> RouteHint {
+        RouteHint(vec![to_hint_hop(&key(payee), &hop(src, scid)).unwrap()])
+    }
+    fn anchored(s: &ContactHops, payee: u8, invoice: Vec<RouteHint>) -> BuiltHints {
+        s.anchored_hints_to(&key(payee), &key(1), &[key(2)], 1000, invoice)
+    }
+    fn scids(hint: &RouteHint) -> Vec<u64> {
+        hint.0.iter().map(|h| h.short_channel_id).collect()
+    }
+    #[test]
+    fn an_unbound_payee_without_invoice_hints_gets_no_contact_hops() {
+        let s = line();
+        let got = anchored(&s, 9, vec![]);
+        assert!(got.hints.is_empty() && got.carried.is_empty());
+        // Not even toward a sharer's own key: no free search in this mode.
+        let got = anchored(&s, 4, vec![]);
+        assert!(got.hints.is_empty() && got.carried.is_empty());
+    }
+    #[test]
+    fn an_unbound_payees_hint_from_a_sharer_is_reached_over_that_sharers_share() {
+        let s = line();
+        let generation = |n| s.lock().entries[&id(n)].generation;
+        let invoice = vec![signed(3, 39, 9)];
+        let got = anchored(&s, 9, invoice.clone());
+        assert_eq!(got.hints.len(), 2);
+        assert_eq!(got.hints[0], invoice[0], "the invoice's own hint is kept as signed");
+        assert_eq!(scids(&got.hints[1]), vec![23, 39], "C's share, then the signed C->payee hint");
+        assert_eq!(got.carried, vec![(id(3), generation(3))]);
+        // Two contact hops back from a hint at D: C's share, then D's share.
+        let got = anchored(&s, 9, vec![signed(4, 49, 9)]);
+        assert_eq!(scids(&got.hints[1]), vec![23, 34, 49]);
+        assert_eq!(got.carried.len(), 2);
+    }
+    #[test]
+    fn an_unbound_payees_hint_from_a_node_inside_a_share_is_not_anchored() {
+        let s = ContactHops::default();
+        // Node 5 is a hop source inside sharer 3's share, not a sharer itself.
+        s.learn(id(3), Some(key(3)), &[hop(5, 53), hop(2, 23)]);
+        s.learn(id(6), Some(key(6)), &[hop(2, 26)]);
+        let got = anchored(&s, 9, vec![signed(5, 59, 9)]);
+        assert_eq!(got.hints, vec![signed(5, 59, 9)], "only the invoice's own hint");
+        assert!(got.carried.is_empty());
+        // The same store does extend a hint that starts at a sharer.
+        let got = anchored(&s, 9, vec![signed(3, 39, 9)]);
+        assert_eq!(scids(&got.hints[1]), vec![23, 39]);
+    }
+    #[test]
+    fn unbound_payees_cannot_push_a_contacts_cooldown_out() {
+        let s = line();
+        let generation = s.lock().entries[&id(3)].generation;
+        // A failure toward contact 4 (a sharer's key: a bound payee).
+        ContactHops::fail(&mut s.lock(), &key(4), &[(id(3), generation)]);
+        for i in 0..1000u32 {
+            let mut secret = [7u8; 32];
+            secret[..4].copy_from_slice(&i.to_be_bytes());
+            let payee = PublicKey::from_secret_key(
+                &bitcoin::secp256k1::Secp256k1::new(),
+                &bitcoin::secp256k1::SecretKey::from_slice(&secret).unwrap(),
+            );
+            ContactHops::fail(&mut s.lock(), &payee, &[(id(3), generation)]);
+        }
+        let inner = s.lock();
+        assert!(inner.cooling.contains_key(&(key(4), id(3))), "the contact's record stays");
+        assert_eq!(inner.cooling.len(), MAX_COOLING_UNBOUND + 1);
     }
     #[test]
     fn three_hop_line_starts_at_our_channel_peer_and_preserves_policy() {
@@ -1075,6 +1230,7 @@ mod tests {
             ContactHops::fail(&mut s.lock(), &payee, &[(id(3), generation)]);
             assert!(s.lock().cooling.len() <= MAX_COOLING);
         }
-        assert_eq!(s.lock().cooling.len(), MAX_COOLING);
+        // Every payee above is unbound (no contact's key): its own sub-cap.
+        assert_eq!(s.lock().cooling.len(), MAX_COOLING_UNBOUND);
     }
 }

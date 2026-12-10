@@ -669,8 +669,11 @@ fn pay_admission_invoice<'a>(
 /// Pay an invoice the contact being paid issued. When the contact's verified
 /// Lightning key is the payee, the wallet may add route hops the contact's
 /// proven peers shared, so a contact behind more than one private channel is
-/// reachable; payee, amount, hash and the fee ceiling are unchanged. Any other
-/// binding pays with the invoice's own hints only.
+/// reachable; payee, amount, hash and the fee ceiling are unchanged. With no
+/// binding (a stranger, whose payee the invoice alone names), contact hops may
+/// only lead into the invoice's own hints that start at one of our sharers:
+/// never a free search toward a key the stranger chose. Any other binding was
+/// refused by the payee check before this point.
 async fn pay_contact_invoice(
     state: &AppState,
     peer_id: &NodeId,
@@ -682,6 +685,12 @@ async fn pay_contact_invoice(
             state
                 .lightning
                 .pay_contact_invoice_with_fee_limit(bolt11, fee_ceiling_msat, &key)
+                .await
+        }
+        Ok(None) => {
+            state
+                .lightning
+                .pay_anchored_invoice_with_fee_limit(bolt11, fee_ceiling_msat)
                 .await
         }
         _ => state.lightning.pay_invoice_with_fee_limit(bolt11, fee_ceiling_msat).await,

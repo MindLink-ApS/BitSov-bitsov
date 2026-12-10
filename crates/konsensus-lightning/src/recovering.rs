@@ -445,6 +445,14 @@ impl LightningProvider for RecoveringLightning {
         p.pay_contact_invoice_with_fee_limit(bolt11, max_fee_msat, contact_ln_pubkey)
             .await
     }
+    async fn pay_anchored_invoice_with_fee_limit(
+        &self,
+        bolt11: &str,
+        max_fee_msat: u64,
+    ) -> Result<PaymentDetails, LightningError> {
+        let p = self.backend()?;
+        p.pay_anchored_invoice_with_fee_limit(bolt11, max_fee_msat).await
+    }
     async fn get_payment_status(
         &self,
         payment_hash: &str,
