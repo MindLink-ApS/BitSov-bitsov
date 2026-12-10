@@ -2383,9 +2383,12 @@ impl FirstContactCharge {
             ));
         }
         // A recovered admission belongs to an earlier call. A definitive cap
-        // or grant refusal before this call paid must retain its API/N2 code.
+        // or grant refusal before this call paid must retain its API/N2 code,
+        // and so must a refusal before dispatch (a session handover): this call
+        // paid nothing, so compose releases it as unpaid and the grant's pause
+        // does not count it.
         if self.settled_msat == 0 && self.message_settled == 0
-            && matches!(error.without_reason(), ApiError::PriceCapExceeded(_) | ApiError::BudgetExceeded(_))
+            && matches!(error.without_reason(), ApiError::PriceCapExceeded(_) | ApiError::BudgetExceeded(_) | ApiError::NotDispatched(_))
         {
             return error;
         }
@@ -5195,6 +5198,22 @@ mod admission_tests {
         assert!(matches!(in_flight.error(handover()), ApiError::PaymentUnresolved(_)));
         // Control: a call that paid nothing keeps the refusal as it is.
         assert!(matches!(FirstContactCharge::default().error(handover()).without_reason(), ApiError::NotDispatched(_)));
+    }
+
+    /// A recovered admission belongs to an earlier call. A refusal before
+    /// dispatch after only that stays NotDispatched (compose releases it as
+    /// unpaid, so the grant's pause does not count it); any other error after
+    /// it still reports the recovered admission.
+    #[test]
+    fn a_refusal_after_only_a_prior_admission_stays_unpaid() {
+        let handover = || ApiError::NotDispatched("handover".into()).with_reason("session_handover");
+        let prior = FirstContactCharge { prior_settled_msat: 7000, ..Default::default() };
+        assert!(matches!(prior.error(handover()).without_reason(), ApiError::NotDispatched(_)));
+        assert!(matches!(prior.error(ApiError::NotDispatched("disk_low".into())), ApiError::NotDispatched(_)));
+        assert!(matches!(prior.error(ApiError::Internal("send failed".into())), ApiError::PaymentProofUnavailable { amount_msat: 0, .. }));
+        // This call's own settled message still wins over the refusal.
+        let paid = FirstContactCharge { prior_settled_msat: 7000, message_settled: 2000, ..Default::default() };
+        assert!(matches!(paid.error(handover()), ApiError::PaymentProofUnavailable { amount_msat: 2000, .. }));
     }
 
     /// The admission amount must come from OUR pricing (peer-announced if fresh,
