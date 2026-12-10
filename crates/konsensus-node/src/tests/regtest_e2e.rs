@@ -22,6 +22,12 @@ mod paid_call;
 #[cfg(unix)]
 #[path = "regtest/app_grant.rs"]
 mod app_grant;
+#[cfg(unix)]
+#[path = "regtest/ai_peer_service.rs"]
+mod ai_peer_service;
+#[cfg(unix)]
+#[path = "regtest/catalogue.rs"]
+mod catalogue;
 
 async fn wait<F, Fut>(label: &str, mut check: F)
 where
@@ -35,6 +41,32 @@ where
     })
     .await
     .unwrap_or_else(|_| panic!("timeout: {label}"));
+}
+
+/// The hashes of every outgoing payment `wallet` holds now.
+async fn outgoing_hashes(wallet: &LdkProvider) -> std::collections::HashSet<String> {
+    wallet
+        .list_payments(500)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.direction == PaymentDirection::Outgoing)
+        .map(|p| p.payment_hash)
+        .collect()
+}
+
+/// For each outgoing payment `wallet` made since `before`, the contact hint
+/// hops the contact invoice path added to it (none for a plain invoice or a
+/// keysend).
+async fn contact_hops_added_since(wallet: &LdkProvider, before: &std::collections::HashSet<String>) -> Vec<usize> {
+    wallet
+        .list_payments(500)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.direction == PaymentDirection::Outgoing && !before.contains(&p.payment_hash))
+        .filter_map(|p| wallet.contact_invoice_hops_added(&p.payment_hash))
+        .collect()
 }
 
 async fn settle(a: &LdkProvider, hash: &str) {
@@ -2640,18 +2672,36 @@ async fn real_ldk_regtest_three_hop_line_recovers() {
     three_hop_line(true).await;
 }
 
+/// The same line, but A is a stranger to D: D never admitted A as a contact,
+/// so no privileged A--D session forms and D never sends A its key proof.
+/// A's paid first contact to D is the only way in, and it is paid over C's
+/// share into the hint D's own invoice signs. The test ends with that first
+/// contact: the rest of the line is never settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
+async fn real_ldk_regtest_three_hop_first_contact_from_a_stranger() {
+    let _line = three_hop_contacts(None, None, false, true).await;
+}
+
 /// The private line A--B--C--D of four real LDK nodes (unannounced channels,
 /// reverse liquidity), every pair an explicitly admitted, connected contact
 /// with proven Lightning keys and one settled first contact each way. `reshare`
 /// shortens the periodic route-hop re-share; `d_admission` is D's work gate.
 /// With `gate_ad`, A and D reach each other's messaging listener only
-/// through a [`Gate`] each (A's view of D, D's view of A).
+/// through a [`Gate`] each (A's view of D, D's view of A). With `stranger`,
+/// D never admits A: the helper checks A's paid first contact to D and
+/// returns right after it, with no other contact settled.
+///
+/// Fields drop in declaration order, so a `Line` dropped whole stops the apps
+/// and nodes before their data directories are removed and before the chain
+/// they sync from stops. The other way round, LDK fails to persist during
+/// shutdown and panics in its destructor.
 struct Line {
-    _chain: infra::Chain,
-    _dirs: [tempfile::TempDir; 4],
-    wallets: Vec<Arc<LdkProvider>>,
-    apps: Vec<app::App>,
     ad_gates: Option<[Gate; 2]>,
+    apps: Vec<app::App>,
+    wallets: Vec<Arc<LdkProvider>>,
+    _dirs: [tempfile::TempDir; 4],
+    _chain: infra::Chain,
 }
 
 /// A loopback TCP gate in front of one node's messaging listener. Open, it
@@ -2715,6 +2765,7 @@ async fn three_hop_contacts(
     reshare: Option<Duration>,
     d_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     gate_ad: bool,
+    stranger: bool,
 ) -> Line {
     use axum::http::StatusCode;
     use konsensus_core::traits::transport::MessageTransport;
@@ -2804,7 +2855,8 @@ async fn three_hop_contacts(
     // measured path uses only privileged, mutually settled contacts below.
     for i in 0..4 {
         for j in 0..4 {
-            if i == j {
+            // A stranger: D never admits A as a contact.
+            if i == j || (stranger && i == 3 && j == 0) {
                 continue;
             }
             let (status, body) = apps[i].post("/api/v1/peers", json!({
@@ -2824,19 +2876,20 @@ async fn three_hop_contacts(
                 .unwrap();
         }
     }
-    wait("all four nodes exchange proven Lightning keys", || async {
+    // Two waits, so a timeout names which one failed.
+    // The directed links this line needs: every pair, except A--D in either
+    // direction when A is a stranger to D (D never admits A; A may still list
+    // D, which proves nothing either way).
+    let needed = |i: usize, j: usize| i != j && !(stranger && i + j == 3 && (i == 0 || j == 0));
+    const NAME: [&str; 4] = ["A", "B", "C", "D"];
+    // Two waits, so a timeout names which one failed. Each needed link is
+    // checked by identity, not by count: a count can be met by a link that is
+    // not needed while a needed one is still missing.
+    wait("every needed contact link is connected and privileged", || async {
         for i in 0..4 {
-            if apps[i].transport.connected_privileged_peers().await.len() != 3 {
-                return false;
-            }
-            for j in 0..4 {
-                if i != j
-                    && apps[i]
-                        .state
-                        .proven_ln_key(apps[j].state.identity.node_id())
-                        .await
-                        != Some(nodes[j].node_id().to_string())
-                {
+            let privileged = apps[i].transport.connected_privileged_peers().await;
+            for (j, other) in apps.iter().enumerate() {
+                if needed(i, j) && !privileged.contains(other.state.identity.node_id()) {
                     return false;
                 }
             }
@@ -2844,6 +2897,46 @@ async fn three_hop_contacts(
         true
     })
     .await;
+    // Same 60 s as `wait`, but a timeout names every missing proof, as
+    // (holder, sharer, whether that link is privileged at the holder now,
+    // whether the sharer lists the holder among the links it shares with).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut missing = Vec::new();
+        for i in 0..4 {
+            for (j, other) in apps.iter().enumerate() {
+                if needed(i, j)
+                    && apps[i]
+                        .state
+                        .proven_ln_key(other.state.identity.node_id())
+                        .await
+                        != Some(nodes[j].node_id().to_string())
+                {
+                    let privileged = apps[i]
+                        .transport
+                        .connected_privileged_peers()
+                        .await
+                        .contains(other.state.identity.node_id());
+                    // Whether the sharer would send to the holder at all.
+                    let shared_to = other
+                        .transport
+                        .privileged_connections()
+                        .await
+                        .iter()
+                        .any(|(peer, _)| peer == apps[i].state.identity.node_id());
+                    missing.push((NAME[i], NAME[j], privileged, shared_to));
+                }
+            }
+        }
+        if missing.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout: all four nodes exchange proven Lightning keys; missing (holder, sharer, privileged at holder, holder in sharer's privileged_connections): {missing:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     // Settle every directed contact on the real messaging path before taking
     // the baseline. This also waits for each pair's E2EE session and hop share.
     // A--D goes first, before any session to D can form: the first contact to
@@ -2893,9 +2986,57 @@ async fn three_hop_contacts(
                 )
                 .await;
             assert_eq!(status, StatusCode::OK, "first-contact grant {i}->{j}: {body}");
+            let outgoing_before = outgoing_hashes(&wallets[i]).await;
+            if stranger && j - i == 3 {
+                let d = *right[0].state.identity.node_id();
+                let proven = left[i].state.proven_ln_key(&d).await;
+                println!("STRANGER A--D proven_ln_key(D) at A = {proven:?}");
+                assert_eq!(proven, None, "A holds no verified binding for D: a stranger");
+                let (status, body) = left[i]
+                    .post(
+                        "/api/v1/messages/compose",
+                        json!({"recipient": peer, "kind": 0, "plaintext": "first contact from a stranger"}),
+                        false,
+                    )
+                    .await;
+                println!("STRANGER FIRST CONTACT status={status} body={body}");
+                // D's admission invoice carries its C->D hint, which starts at
+                // C, a sharer: A reaches it over C's share (B->C) and pays.
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["delivered"], true, "{body}");
+                assert_eq!(body["accepted"], true, "{body}");
+                // Paid by D's invoice over C's share: at least one contact hop
+                // was added to the invoice's own hints.
+                let added = contact_hops_added_since(&wallets[i], &outgoing_before).await;
+                println!("STRANGER FIRST CONTACT INVOICE hops_added={added:?}");
+                assert!(
+                    added.iter().any(|&n| n >= 1),
+                    "the stranger's first contact was not an invoice paid with contact hops: {added:?}"
+                );
+                // A stranger's line ends here: the other contacts are never
+                // settled, so the caller must not go on to the line test.
+                return Line {
+                    _chain: chain,
+                    _dirs: dirs,
+                    wallets,
+                    apps,
+                    ad_gates,
+                };
+            }
             left[i]
                 .compose(&mut right[0], "settled contact fixture")
                 .await;
+            if j - i == 3 {
+                // The sessionless first contact must have been paid by D's
+                // invoice with contact hops added: delivery over three hops
+                // alone would also pass a keysend that carried the hops.
+                let added = contact_hops_added_since(&wallets[i], &outgoing_before).await;
+                println!("FIRST CONTACT INVOICE hops_added={added:?}");
+                assert!(
+                    added.iter().any(|&n| n >= 1),
+                    "A--D first contact was not an invoice paid with contact hops: {added:?}"
+                );
+            }
             right[0]
                 .compose(&mut left[i], "settled contact fixture reply")
                 .await;
@@ -2964,7 +3105,7 @@ async fn three_hop_line(recover: bool) {
         wallets,
         mut apps,
         ..
-    } = three_hop_contacts(recover.then_some(reshare), admission, false).await;
+    } = three_hop_contacts(recover.then_some(reshare), admission, false, false).await;
     let nodes: Vec<_> = wallets.iter().map(|w| w.node()).collect();
     // Allow every initial watcher snapshot to finish before deliberately
     // withdrawing D's proof; the unchanged list must then stay withheld.
@@ -2991,22 +3132,23 @@ async fn three_hop_line(recover: bool) {
         .filter(|p| p.direction == PaymentDirection::Incoming && p.status == PaymentStatus::Settled)
         .count();
     let used_before = apps[0].used();
+    let c_id = *apps[2].state.identity.node_id();
     if recover {
-        // Start right after a fresh share from D, so a full interval is left
-        // for the failure, the eviction and the refusal checks below.
-        let first = wallets[0].contact_route_generation(&d_id);
-        assert!(first.is_some(), "A holds D's hops after contact setup");
-        wait("a fresh periodic share from D", || async {
-            wallets[0].contact_route_generation(&d_id) != first
-        })
-        .await;
+        assert!(
+            wallets[0].contact_route_generation(&d_id).is_some()
+                && wallets[0].contact_route_generation(&c_id).is_some(),
+            "A holds D's and C's hops after contact setup"
+        );
         d_admits.store(false, Ordering::SeqCst);
         let failed = wallets[0]
             .keysend_with_fee_limit(&d_key, 2001, None, 100)
             .await
             .expect("dispatched over A--B--C--D with D's and C's shared hops");
+        // A failed payment cools the contacts in between toward its payee
+        // (C's share, toward D) and evicts nothing. The payee's own share is
+        // not cooled: D's hops are D's to give.
         wait(
-            "D refuses; A drops the hops that payment carried",
+            "D refuses; A cools C's share toward D",
             || async {
                 wallets[0]
                     .get_payment_status(&failed.payment_hash)
@@ -3014,10 +3156,14 @@ async fn three_hop_line(recover: bool) {
                     .unwrap()
                     .status
                     == PaymentStatus::Failed
-                    && wallets[0].contact_route_generation(&d_id).is_none()
+                    && wallets[0].contact_route_cooling(&d_key, &c_id)
             },
         )
         .await;
+        assert!(
+            !wallets[0].contact_route_cooling(&d_key, &d_id),
+            "the payee's own share is not cooled"
+        );
         assert!(
             d_refused.load(Ordering::SeqCst) > 0,
             "D's gate refused the HTLC"
@@ -3025,11 +3171,13 @@ async fn three_hop_line(recover: bool) {
         assert_eq!(
             apps[0].state.proven_ln_key(&d_id).await,
             Some(d_key.clone()),
-            "D's key proof is untouched; only its hops are gone"
+            "D's key proof is untouched; only C's hops cool"
         );
     } else {
         // Valid identity binding, but deliberately missing Lightning-key proof:
         // the authenticated announcement must withdraw D's previously stored hops.
+        // D's proof of the same key stays (a failed signature must not unprove it);
+        // the no-route checks below show the hops are gone.
         apps[3]
             .transport
             .send_frame(
@@ -3045,17 +3193,18 @@ async fn three_hop_line(recover: bool) {
             .await
             .unwrap();
         flush_info(&apps[3], &apps[0]).await;
-        wait("D proof withdrawn at A", || async {
-            apps[0].state.proven_ln_key(&d_id).await.is_none()
-        })
-        .await;
+        assert_eq!(
+            apps[0].state.proven_ln_key(&d_id).await,
+            Some(d_key.clone()),
+            "D's proof of the same key is kept"
+        );
     }
     match wallets[0]
         .keysend_with_fee_limit(&d_key, 2001, None, 100)
         .await
     {
         Err(LightningError::PaymentNotDispatched(_)) => {}
-        other => panic!("without D's hops there is no route before dispatch: {other:?}"),
+        other => panic!("without the B--C--D legs there is no route before dispatch: {other:?}"),
     }
     let (status, refusal) = apps[0]
         .post(
@@ -3086,16 +3235,12 @@ async fn three_hop_line(recover: bool) {
     );
     if recover {
         d_admits.store(true, Ordering::SeqCst);
-        // The failed payment also carried C's share; C's watcher runs on its
-        // own phase. Both must come back for the B--C--D legs.
-        let c_id = *apps[2].state.identity.node_id();
-        wait(
-            "periodic re-shares restore D's and C's hops at A",
-            || async {
-                wallets[0].contact_route_generation(&d_id).is_some()
-                    && wallets[0].contact_route_generation(&c_id).is_some()
-            },
-        )
+        // An identical periodic re-share keeps C's generation and so its
+        // cooldown; the B--C leg comes back when the first-failure cooldown
+        // (30 s) runs out. Nothing was evicted, so nothing has to be re-learned.
+        wait("C's cooldown toward D runs out", || async {
+            !wallets[0].contact_route_cooling(&d_key, &c_id)
+        })
         .await;
         assert_eq!(
             wallets[3].inbound_route_hops().await,
@@ -3285,7 +3430,7 @@ async fn real_ldk_regtest_three_hop_held_delivery() {
         wallets,
         mut apps,
         ad_gates,
-    } = three_hop_contacts(None, None, true).await;
+    } = three_hop_contacts(None, None, true, false).await;
     let gates = ad_gates.expect("A and D reach each other through gates");
     let nodes: Vec<_> = wallets.iter().map(|w| w.node()).collect();
     let a_id = *apps[0].state.identity.node_id();

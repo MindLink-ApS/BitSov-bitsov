@@ -578,6 +578,8 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
     let invoice_requests = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let send_timestamps = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let peer_ln_pubkeys = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    // One map, shared by the app state and the session handler (as in main).
+    let peer_ln_key_proofs: Arc<_> = Default::default();
     let (shutdown, shutdown_rx) = watch::channel(false);
     let pause = Arc::new(PauseAfterMark::default());
     // Porch: the published card and `data_dir/pages` (browse_two_node).
@@ -640,7 +642,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         data_dir: Some(data_dir.clone()),
         backup_dir: None,
         peer_ln_pubkeys: Arc::clone(&peer_ln_pubkeys),
-        peer_ln_key_proofs: Default::default(),
+        peer_ln_key_proofs: Arc::clone(&peer_ln_key_proofs),
         lightning_backend: "shared_mock".into(),
         chain_backend: "mock".into(),
         introduction: Default::default(),
@@ -654,6 +656,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         call_media: None,
         recovery_dir: None,
         gossip_validator: None,
+        message_runtime: Default::default(),
         file_staging: Default::default(),
     });
 
@@ -715,7 +718,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         mock_lightning: true,
         invoice_requests,
         peer_ln_pubkeys: Arc::clone(&peer_ln_pubkeys),
-        peer_ln_key_proofs: Default::default(),
+        peer_ln_key_proofs: Arc::clone(&peer_ln_key_proofs),
         ws_broadcast,
         ws_delivery_tx,
         pending_tx,
@@ -978,18 +981,37 @@ impl Pair {
     }
 
     /// The payee drops the connection; the payer dials again (card shape).
+    ///
+    /// The payer's own dial supervises the payee, and the supervisor redials
+    /// within a second of the drop. A redial can land between two polls, so
+    /// the payer may never be seen disconnected: wait for its connection to
+    /// change instead (gone, or a newer one).
     async fn flap(&self) {
+        let before = self.payer.transport.connected_since(&self.payee.id).await;
+        assert!(before.is_some(), "flap needs a live connection");
         self.payee
             .transport
             .disconnect(&self.payer.id)
             .await
             .unwrap();
+        let saw_gap = std::sync::atomic::AtomicBool::new(false);
         wait_until(
-            "the payer sees the drop",
+            "the payer drops its old connection",
             Duration::from_secs(5),
-            || async { !self.payer.transport.is_connected(&self.payee.id).await },
+            || async {
+                let now = self.payer.transport.connected_since(&self.payee.id).await;
+                if now.is_none() {
+                    saw_gap.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                now != before
+            },
         )
         .await;
+        eprintln!(
+            "flap: payer connection {before:?} -> {:?}, disconnected state seen: {}",
+            self.payer.transport.connected_since(&self.payee.id).await,
+            saw_gap.load(std::sync::atomic::Ordering::Relaxed)
+        );
         self.dial(Shape::CardOnly).await;
     }
 

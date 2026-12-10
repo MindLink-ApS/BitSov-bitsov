@@ -338,8 +338,7 @@ impl NoiseTransport {
             let peers = self.peers.read().await;
             Arc::clone(peers.get(peer)?)
         };
-        let mut state = conn.lock().await;
-        if conn.mark_privileged(&mut state) {
+        if conn.promote(peer, &self.control_tx).await {
             info!(peer = %peer, "promoted connection to privileged after settled payment (M1b)");
         }
         Some(conn.connected_at)
@@ -602,6 +601,11 @@ pub(super) fn spawn_reader_task(
             let (privileged, bought, session_control, source_ip) = {
                 let mut state = conn.lock().await;
                 state.last_recv = Instant::now();
+                debug_assert_eq!(
+                    state.privileged,
+                    conn.is_privileged(),
+                    "privilege is only set through Connection::mark_privileged"
+                );
                 let paid = conn.admission_paid.load(std::sync::atomic::Ordering::Acquire);
                 let bought = state.privileged || paid;
                 let session_control = bought || conn.session_repair_active();
@@ -785,32 +789,11 @@ pub(super) fn spawn_reader_task(
                 frame @ Frame::StarterStatus { .. } => {
                     let _ = control_tx.send(ControlEvent::StarterStatusReceived { peer_id, frame, privileged }).await;
                 }
-                Frame::LightningInfo {
-                    ln_pubkey,
-                    ln_addr,
-                    identity_sig,
-                    ln_key_sig,
-                    route_hops,
-                } => {
-                    debug!(
-                        peer = %peer_id,
-                        signed = !identity_sig.is_empty(),
-                        key_proof = !ln_key_sig.is_empty(),
-                        "received Lightning info for keysend"
-                    );
-                    if let Err(e) = control_tx
-                        .send(ControlEvent::LightningInfoReceived {
-                            peer_id,
-                            ln_pubkey,
-                            ln_addr,
-                            identity_sig,
-                            ln_key_sig,
-                            route_hops,
-                            privileged,
-                        })
-                        .await
-                    {
-                        warn!(peer = %peer_id, error = %e, "failed to send LightningInfoReceived control event");
+                frame @ Frame::LightningInfo { .. } => {
+                    // Stamped with the privilege read under the held-frame lock
+                    // (see `Connection::lightning_info_read`), not the snapshot.
+                    if !conn.lightning_info_read(&peer_id, frame, decrypted.len(), &control_tx).await {
+                        warn!(peer = %peer_id, "failed to send LightningInfoReceived control event");
                     }
                 }
                 Frame::PriceTable { prices, block_height, valid_blocks, trust_discount } => {
