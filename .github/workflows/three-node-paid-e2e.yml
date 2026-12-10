@@ -173,6 +173,32 @@ jobs:
         run: |
           set -euo pipefail
           scripts/regress/regtest_e2e.sh 2>&1 | tee private-forwarding.log
+      - name: Three private hops, contacts and a stranger's first contact (N5)
+        shell: bash
+        env:
+          REGTEST_TEST: 'regtest_e2e::real_ldk_regtest_three_hop_'
+          REGTEST_TIMEOUT_SECONDS: '1500'
+        run: |
+          set +e
+          scripts/regress/regtest_e2e.sh 2>&1 | tee three-hop.log
+          result=${PIPESTATUS[0]}
+          set -e
+          # The runner reports a compiled-only run as 77; here that is a failure.
+          if [[ "$result" == 77 ]]; then
+            echo '::error::Three-hop regtest skipped (77); this lane requires execution.'
+            exit 1
+          fi
+          if [[ "$result" != 0 ]]; then exit "$result"; fi
+          grep -q '^test regtest_e2e::real_ldk_regtest_three_hop_line ' three-hop.log
+          grep -q '^test regtest_e2e::real_ldk_regtest_three_hop_line_recovers ' three-hop.log
+          grep -q '^test regtest_e2e::real_ldk_regtest_three_hop_first_contact_from_a_stranger ' three-hop.log
+          grep -q '^THREE-HOP LINE PASS ' three-hop.log
+          grep -q '^THREE-HOP RECOVERY PASS ' three-hop.log
+          grep -q '^STRANGER FIRST CONTACT status=200 ' three-hop.log
+          # Each first contact was an invoice paid with at least one contact hop.
+          grep -Eq '^FIRST CONTACT INVOICE hops_added=\[.*[1-9]' three-hop.log
+          grep -Eq '^STRANGER FIRST CONTACT INVOICE hops_added=\[.*[1-9]' three-hop.log
+          grep -q '^test result: ok\. 3 passed; 0 failed;' three-hop.log
       - name: Three-node paid E2E (skip is a CI failure)
         shell: bash
         run: |
@@ -207,6 +233,7 @@ jobs:
           path: |
             regtest.log
             private-forwarding.log
+            three-hop.log
             ai-peer-service.log
             catalogue.log
             paid-call.log
