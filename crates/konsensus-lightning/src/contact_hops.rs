@@ -16,6 +16,13 @@ pub(crate) const MAX_CONTACTS: usize = 256;
 pub const MAX_HOPS_PER_CONTACT: usize = 16;
 const MAX_FRONTIER: usize = 64;
 const MAX_SEARCH_EDGES: usize = 8_192;
+/// Contact hints one intermediate contact's share may appear in, per payment.
+/// One contact (honest with depleted parallel channels, or one advertising
+/// channels that do not exist) cannot fill every slot and keep another
+/// contact's working route out of the payment.
+const MAX_HINTS_PER_SHARER: usize = 2;
+/// Contact hints over the same sequence of nodes (parallel channels), per payment.
+const MAX_HINTS_PER_NODE_PATH: usize = 2;
 const MAX_PENDING: usize = 1024;
 /// First cooldown after a carried share's payment fails; doubles per failure.
 const COOLDOWN_BASE: Duration = Duration::from_secs(30);
@@ -161,6 +168,9 @@ impl ContactHops {
             }
         }
         let mut graph: HashMap<PublicKey, Vec<(RouteHintHop, Share)>> = HashMap::new();
+        // The payee's own shares: its hops end every hint, so they are exempt
+        // from the per-sharer cap.
+        let mut own = HashSet::new();
         {
             let inner = self.lock();
             let now = Instant::now();
@@ -176,6 +186,9 @@ impl ContactHops {
                 .collect();
             entries.sort_by_key(|(id, _)| *id.as_bytes());
             for (id, entry) in entries {
+                if entry.key == *payee {
+                    own.insert((*id, entry.generation));
+                }
                 for hop in &entry.hops {
                     let policy = signed
                         .get(&(entry.key, hop.src_node_id, hop.short_channel_id))
@@ -195,6 +208,8 @@ impl ContactHops {
             shares: Vec<Share>,
             needed: u64,
         }
+        let mut per_sharer: HashMap<Share, usize> = HashMap::new();
+        let mut per_path: HashMap<Vec<PublicKey>, usize> = HashMap::new();
         let mut frontier = vec![Path {
             node: *payee,
             hops: vec![],
@@ -243,11 +258,30 @@ impl ContactHops {
                     // be offered (A-C inbound-only, A-B funded: B->C->D).
                     if first_peers.contains(&src) {
                         let hint = RouteHint(longer.hops.clone());
-                        let room = result.hints.contains(&hint)
-                            || result.hints.len() < crate::peer_route_hints::MAX_HINTS_PER_PAYEE;
+                        let nodes: Vec<PublicKey> =
+                            longer.hops.iter().map(|h| h.src_node_id).collect();
+                        let present = result.hints.contains(&hint);
+                        let diverse = per_path.get(&nodes).copied().unwrap_or(0)
+                            < MAX_HINTS_PER_NODE_PATH
+                            && longer
+                                .shares
+                                .iter()
+                                .filter(|share| !own.contains(*share))
+                                .all(|share| {
+                                    per_sharer.get(share).copied().unwrap_or(0)
+                                        < MAX_HINTS_PER_SHARER
+                                });
+                        let room = present
+                            || (diverse
+                                && result.hints.len()
+                                    < crate::peer_route_hints::MAX_HINTS_PER_PAYEE);
                         if room {
-                            if !result.hints.contains(&hint) {
+                            if !present {
                                 result.hints.push(hint);
+                                *per_path.entry(nodes).or_default() += 1;
+                                for share in longer.shares.iter().filter(|s| !own.contains(*s)) {
+                                    *per_sharer.entry(*share).or_default() += 1;
+                                }
                             }
                             for share in &longer.shares {
                                 if !result.carried.contains(share) {
@@ -278,10 +312,26 @@ impl ContactHops {
     /// include every hint built, not only the path that failed, and the sharer
     /// re-sends only when its hops change. An evicted working route would stay
     /// gone until reconnect.
+    ///
+    /// The payee's own share ends every hint, so it cools only when it was all
+    /// that was carried. Otherwise the contacts in between are blamed: a contact
+    /// that fails payments cannot make the payee's channels cool and wake in
+    /// lockstep with its own.
     fn fail(inner: &mut Inner, payee: &PublicKey, shares: &[Share]) {
         let now = Instant::now();
-        for (id, generation) in shares {
-            if !inner.entries.get(id).is_some_and(|e| e.generation == *generation) {
+        let current = |inner: &Inner, (id, generation): &Share| {
+            inner.entries.get(id).filter(|e| e.generation == *generation).map(|e| e.key)
+        };
+        let only_own = shares
+            .iter()
+            .filter_map(|share| current(inner, share))
+            .all(|key| key == *payee);
+        for share in shares {
+            let (id, generation) = share;
+            let Some(key) = current(inner, share) else {
+                continue;
+            };
+            if key == *payee && !only_own {
                 continue;
             }
             let key = (*payee, *id, *generation);
@@ -680,6 +730,65 @@ mod tests {
         }
         assert_eq!(search(&s, 5, vec![], 1000).hints, to_d2.hints, "success cleared D2");
         assert!(s.lock().cooling.keys().all(|(payee, _, _)| *payee == key(4)), "D1's expired record is untouched by D2's success");
+    }
+    fn free(src: u8, scid: u64) -> RouteHop {
+        RouteHop { fee_base_msat: 0, fee_ppm: 0, ..hop(src, scid) }
+    }
+    fn node_paths(hints: &[RouteHint]) -> Vec<Vec<PublicKey>> {
+        hints.iter().map(|h| h.0.iter().map(|hop| hop.src_node_id).collect()).collect()
+    }
+    /// We are 1, channel peer 2, payee 4. Honest: 2->3 (contact 3), 3->4.
+    /// M = 6 has a real channel into 4 and claims eight free channels from 2.
+    fn flooded() -> ContactHops {
+        let s = line();
+        s.learn(id(4), Some(key(4)), &[hop(3, 34), hop(6, 64)]);
+        s.learn(id(6), Some(key(6)), &(60..68).map(|scid| free(2, scid)).collect::<Vec<_>>());
+        s
+    }
+    #[test]
+    fn one_contact_cannot_fill_every_hint_slot() {
+        let s = flooded();
+        let got = search(&s, 4, vec![], 1000);
+        let paths = node_paths(&got.hints);
+        assert!(paths.contains(&vec![key(2), key(3)]), "the honest route is offered: {paths:?}");
+        assert!(paths.iter().filter(|p| p.contains(&key(6))).count() <= MAX_HINTS_PER_SHARER);
+        // The same contact reached through several of our channel peers.
+        let s = line();
+        let peers = [key(2), key(7), key(8), key(9), key(10)];
+        s.learn(id(4), Some(key(4)), &[hop(3, 34), hop(6, 64)]);
+        s.learn(id(6), Some(key(6)), &[2u8, 7, 8, 9, 10].map(|p| free(p, u64::from(p) * 10)));
+        let got = s.hints_to(&key(4), &key(1), &peers, 1000, vec![]);
+        let paths = node_paths(&got.hints);
+        assert!(paths.contains(&vec![key(2), key(3)]), "{paths:?}");
+        assert!(paths.iter().filter(|p| p.contains(&key(6))).count() <= MAX_HINTS_PER_SHARER);
+    }
+    #[test]
+    fn parallel_channels_share_a_node_path_cap() {
+        let s = line();
+        s.learn(id(3), Some(key(3)), &(20..28).map(|scid| hop(2, scid)).collect::<Vec<_>>());
+        s.learn(id(5), Some(key(5)), &[hop(2, 52)]);
+        s.learn(id(4), Some(key(4)), &[hop(3, 34), hop(5, 54)]);
+        let paths = node_paths(&search(&s, 4, vec![], 1000).hints);
+        assert!(paths.iter().filter(|p| **p == vec![key(2), key(3)]).count() <= MAX_HINTS_PER_NODE_PATH);
+        assert!(paths.contains(&vec![key(2), key(5)]), "{paths:?}");
+    }
+    #[test]
+    fn a_failure_cools_the_contacts_in_between_not_the_payees_own_share() {
+        let s = flooded();
+        assert!(!pay(&s, 4, 1, true).carried.is_empty());
+        assert!(cooling(&s, 4, 6) && cooling(&s, 4, 3));
+        assert!(!cooling(&s, 4, 4), "the payee's channels do not cool with M's");
+        // M and the payee no longer wake in lockstep: once the honest contact's
+        // cooldown ends it is offered while M still cools.
+        let honest = s.lock().entries[&id(3)].generation;
+        s.lock().cooling.get_mut(&(key(4), id(3), honest)).unwrap().until =
+            Instant::now() - Duration::from_secs(1);
+        assert_eq!(node_paths(&search(&s, 4, vec![], 1000).hints), vec![vec![key(2), key(3)]]);
+        // Only the payee's own hops carried: they are what failed, so they cool.
+        let s = ContactHops::default();
+        s.learn(id(4), Some(key(4)), &[hop(2, 24)]);
+        pay(&s, 4, 2, true);
+        assert!(cooling(&s, 4, 4));
     }
     #[test]
     fn cooldown_records_stay_bounded() {

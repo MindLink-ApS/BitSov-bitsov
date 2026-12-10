@@ -43,6 +43,22 @@ impl ProofBackoff {
     }
 }
 
+/// Lightning info frames sent to a contact outside this watcher (on connect,
+/// or when our wallet recovers). Each replaces the hops that contact holds from
+/// us, so the watcher takes it as what that connection now holds and re-shares
+/// or withdraws from there.
+type Sent = Vec<((NodeId, Instant), Vec<RouteHop>)>;
+#[derive(Clone, Debug, Default)]
+pub(super) struct SentElsewhere(Arc<std::sync::Mutex<Sent>>);
+impl SentElsewhere {
+    pub(super) fn record(&self, peer: NodeId, generation: Instant, hops: Vec<RouteHop>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(((peer, generation), hops));
+    }
+    pub(super) fn take(&self) -> Sent {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 /// The hops each live contact holds from us. Hops only ever go out with our
 /// key proof; without one, only an empty list goes out, to withdraw hops a
 /// contact still holds.
@@ -50,6 +66,7 @@ impl ProofBackoff {
 struct Shared {
     held: HashMap<(NodeId, Instant), Vec<RouteHop>>,
     proof: ProofBackoff,
+    elsewhere: SentElsewhere,
 }
 #[async_trait::async_trait]
 trait Publisher: Send + Sync {
@@ -75,6 +92,9 @@ async fn refresh<P: Publisher + ?Sized>(
     lightning: &Arc<dyn LightningProvider>,
     addr: &Option<String>,
 ) {
+    for (connection, hops) in shared.elsewhere.take() {
+        shared.held.insert(connection, hops);
+    }
     let contacts = transport.contacts().await;
     shared.held.retain(|peer, _| contacts.contains(peer));
     let hops = lightning.inbound_route_hops().await;
@@ -147,12 +167,16 @@ pub(super) fn spawn(
     transport: Arc<NoiseTransport>,
     lightning: Arc<dyn LightningProvider>,
     addr: Option<String>,
+    elsewhere: SentElsewhere,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Watcher {
     Watcher(tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut shared = Shared::default();
+        let mut shared = Shared {
+            elsewhere,
+            ..Shared::default()
+        };
         loop {
             tokio::select! {
                 _ = tick.tick() => refresh(&mut shared, &identity, transport.as_ref(), &lightning, &addr).await,
@@ -384,5 +408,26 @@ mod tests {
         tokio::time::advance(PROOF_BACKOFF_START).await;
         refresh(&mut shared, &identity, &rx, &lightning, &None).await;
         assert_eq!(rx.frames.lock().unwrap()[2..], [(contact.0, vec![hop(43)])]);
+    }
+    /// A Lightning info frame sent on connect replaces what the contact holds.
+    /// One sent without our proof (no hops) withdrew them: the watcher shares
+    /// them again. One that carried the current list needs nothing more.
+    #[tokio::test]
+    async fn a_frame_sent_elsewhere_is_what_the_contact_now_holds() {
+        let identity = NodeIdentity::generate().unwrap().1;
+        let wallet = Arc::new(Wallet::default());
+        *wallet.hops.lock().unwrap() = vec![hop(42)];
+        let lightning: Arc<dyn LightningProvider> = wallet.clone();
+        let contact = (NodeId::from_bytes([1; 32]), Instant::now());
+        let rx = receiver(contact);
+        let mut shared = Shared::default();
+        refresh(&mut shared, &identity, &rx, &lightning, &None).await;
+        assert_eq!(rx.frames.lock().unwrap().len(), 1);
+        shared.elsewhere.record(contact.0, contact.1, vec![]);
+        refresh(&mut shared, &identity, &rx, &lightning, &None).await;
+        assert_eq!(rx.frames.lock().unwrap()[1..], [(contact.0, vec![hop(42)])]);
+        shared.elsewhere.record(contact.0, contact.1, vec![hop(42)]);
+        refresh(&mut shared, &identity, &rx, &lightning, &None).await;
+        assert_eq!(rx.frames.lock().unwrap().len(), 2, "already holds the current list");
     }
 }
