@@ -1208,7 +1208,7 @@ mod tests {
          zoo zoo zoo zoo zoo zoo zoo zoo \
          zoo zoo zoo zoo zoo zoo zoo vote";
 
-    const TEST_MNEMONIC_C: &str =
+    pub(super) const TEST_MNEMONIC_C: &str =
         "letter advice cage absurd amount doctor acoustic avoid letter advice \
          cage absurd amount doctor acoustic avoid letter advice cage absurd \
          amount doctor acoustic bless";
@@ -4518,6 +4518,8 @@ mod reply_tests;
 
 #[cfg(test)]
 mod idle_regressions;
+#[cfg(test)]
+mod whitelist_race;
 
 #[cfg(test)]
 mod connection_context_tests {
