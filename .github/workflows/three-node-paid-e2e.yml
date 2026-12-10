@@ -136,6 +136,36 @@ jobs:
           grep -q '^test regtest_e2e::ai_peer_service::owner_limited_service ' ai-peer-service.log
           grep -q '^SERVICE PASS checks=' ai-peer-service.log
           grep -q '^test result: ok\. 1 passed; 0 failed;' ai-peer-service.log
+      - name: Two-node catalogue offer paid for exactly once
+        shell: bash
+        env:
+          REGTEST_TIMEOUT_SECONDS: '1200'
+        run: |
+          set +e
+          scripts/regress/two_node_catalogue_e2e.sh 2>&1 | tee catalogue.log
+          result=${PIPESTATUS[0]}
+          set -e
+          # The script reports a compiled-only run as 77; here that is a failure.
+          if [[ "$result" == 77 ]]; then
+            echo '::error::Catalogue regtest skipped (77); this lane requires execution.'
+            exit 1
+          fi
+          if [[ "$result" != 0 ]]; then exit "$result"; fi
+          grep -q '^test regtest_e2e::catalogue::direct_tariff_above_signed_refused ' catalogue.log
+          grep -q '^test regtest_e2e::catalogue::direct_tariff_below_signed_paid ' catalogue.log
+          grep -q '^test regtest_e2e::catalogue::offer_paid_once ' catalogue.log
+          grep -q '^test regtest_e2e::catalogue::routed_tariff_equal_signed_paid_and_above_signed_refused ' catalogue.log
+          grep -q '^test regtest_e2e::catalogue::tariff_above_signed_price_refused ' catalogue.log
+          grep -q '^CATALOGUE PASS direct_tariff_above_signed_refused ' catalogue.log
+          grep -q '^CATALOGUE PASS direct_tariff_below_signed_paid ' catalogue.log
+          grep -q '^CATALOGUE PASS offer_paid_once ' catalogue.log
+          grep -q '^CATALOGUE PASS receipts_verified ' catalogue.log
+          grep -q '^CATALOGUE PASS signed_offer_paid_once ' catalogue.log
+          grep -q '^CATALOGUE PASS post_read_mismatch ' catalogue.log
+          grep -q '^CATALOGUE PASS routed_tariff_equal_signed_paid ' catalogue.log
+          grep -q '^CATALOGUE PASS routed_tariff_above_signed_refused ' catalogue.log
+          grep -q '^CATALOGUE PASS tariff_above_signed_price_refused ' catalogue.log
+          grep -q '^test result: ok\. 5 passed; 0 failed;' catalogue.log
       - name: Production private hub forwarding (#225)
         shell: bash
         env:
@@ -178,6 +208,7 @@ jobs:
             regtest.log
             private-forwarding.log
             ai-peer-service.log
+            catalogue.log
             paid-call.log
             app-grant.log
             recover-regtest.log
