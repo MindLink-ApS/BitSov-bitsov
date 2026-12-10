@@ -464,7 +464,7 @@ async fn a_one_member_room_chat_without_a_session_pays_nothing() {
         move |request_id, _hint| {
             asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let inv = futures::executor::block_on(payee.create_invoice(2_000, &format!("konsensus:{request_id}:message=2000"), 55)).unwrap();
-            Some(konsensus_api::state::InvoiceResponseData { recipient: peer, bolt11: inv.bolt11, payment_hash: inv.payment_hash })
+            Some(konsensus_api::state::InvoiceResponseData { payee_binding: None, recipient: peer, bolt11: inv.bolt11, payment_hash: inv.payment_hash })
         }
     }));
     transport.advertise(peer, &[ADVERT]);

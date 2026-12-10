@@ -89,6 +89,7 @@ async fn pending_invoice_authority_probe(how: Invalidation, file: bool) {
     invalidate(&fx, how).await;
     response_tx
         .send(Ok(konsensus_api::state::InvoiceResponseData {
+            payee_binding: None,
             bolt11: create_test_bolt11(1_000),
             payment_hash: "00".repeat(32),
             recipient: fx.peer,
@@ -648,6 +649,7 @@ async fn revoke_finishes_started_invoice_frame_but_never_pays() {
     };
     response_tx
         .send(Ok(konsensus_api::state::InvoiceResponseData {
+            payee_binding: None,
             bolt11: create_test_bolt11(1000),
             payment_hash: "00".repeat(32),
             recipient: fx.peer,

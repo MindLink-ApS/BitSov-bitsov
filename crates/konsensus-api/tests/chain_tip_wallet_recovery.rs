@@ -320,7 +320,7 @@ async fn a_porch_page_request_without_a_chain_tip_asks_and_pays_nothing() {
         common::ConnectedStubTransport::new(vec![peer], base.invoice_requests.clone()).with_invoice_responder(move |_, amount| {
             let bolt11 = common::create_test_bolt11(amount);
             let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
-            Some(konsensus_api::state::InvoiceResponseData { recipient: peer, payment_hash: invoice.payment_hash().to_string(), bolt11 })
+            Some(konsensus_api::state::InvoiceResponseData { payee_binding: None, recipient: peer, payment_hash: invoice.payment_hash().to_string(), bolt11 })
         }),
     );
     stub.advertise(peer, &["Custom(\"porch_quote_v1\")"]);
@@ -555,7 +555,7 @@ async fn a_payment_refreshes_its_tip_after_waiting() {
                 .with_invoice_responder(move |_, amount| {
                     let bolt11 = common::create_test_bolt11(amount);
                     let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
-                    Some(konsensus_api::state::InvoiceResponseData { recipient: peer, payment_hash: invoice.payment_hash().to_string(), bolt11 })
+                    Some(konsensus_api::state::InvoiceResponseData { payee_binding: None, recipient: peer, payment_hash: invoice.payment_hash().to_string(), bolt11 })
                 }));
             let transport = Arc::new(WaitingTransport { inner: stub, delay_invoice, delay: std::time::Duration::from_secs(seconds) });
             let chain = Arc::new(common::TipDownChain::after(good_reads));
@@ -588,7 +588,7 @@ async fn journal_wait(cancel_refresh: bool) {
             .with_invoice_responder(move |_, amount| {
                 let bolt11 = common::create_test_bolt11(amount);
                 let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
-                Some(konsensus_api::state::InvoiceResponseData { recipient: peer, payment_hash: invoice.payment_hash().to_string(), bolt11 })
+                Some(konsensus_api::state::InvoiceResponseData { payee_binding: None, recipient: peer, payment_hash: invoice.payment_hash().to_string(), bolt11 })
             }));
         let chain = Arc::new(common::TipDownChain::after(usize::MAX));
         let state = Arc::new(AppState { transport, chain: chain.clone(), ..(*base).clone() });

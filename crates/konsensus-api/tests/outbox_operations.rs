@@ -1280,6 +1280,7 @@ async fn invoice_hash_saved_before_dispatch_recovers_a_lost_settlement_response(
                     futures::executor::block_on(payee.create_invoice(amount, "crash invoice", 60))
                         .unwrap();
                 Some(konsensus_api::state::InvoiceResponseData {
+                    payee_binding: None,
                     recipient: peer,
                     bolt11: invoice.bolt11,
                     payment_hash: invoice.payment_hash,

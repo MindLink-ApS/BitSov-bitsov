@@ -144,7 +144,7 @@ impl MessageTransport for ReconnectingContact {
                 .create_invoice(if admission { 2000 } else { amount_msat }, &description, 55)
                 .await
                 .unwrap();
-            Ok(InvoiceResponseData { recipient: self.peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
+            Ok(InvoiceResponseData { payee_binding: None, recipient: self.peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
         };
         self.requests.lock().await.remove(&request_id).unwrap().send(outcome).unwrap();
         Ok(())

@@ -588,6 +588,7 @@ fn invoice_response_roundtrip() {
         request_id: "req-roundtrip".to_string(),
         bolt11: "lnbc250n1p3...long_bolt11_string".to_string(),
         payment_hash: "ab".repeat(32),
+        payee_binding: None,
     };
     let encoded = encode_frame(&frame).unwrap();
     let (decoded, _) = decode_frame(&encoded).unwrap().unwrap();
@@ -596,6 +597,7 @@ fn invoice_response_roundtrip() {
             request_id,
             bolt11,
             payment_hash,
+            ..
         } => {
             assert_eq!(request_id, "req-roundtrip");
             assert!(bolt11.starts_with("lnbc"));

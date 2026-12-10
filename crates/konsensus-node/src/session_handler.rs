@@ -30,6 +30,7 @@ use konsensus_core::traits::transport::MessageTransport;
 use konsensus_core::types::NodeId;
 use konsensus_crypto::SessionManager;
 use konsensus_message::peer::PeerRegistry;
+use konsensus_message::wire::InvoicePayeeBinding;
 use konsensus_message::{ControlEvent, Frame, NoiseTransport};
 use konsensus_pricing::PeerPriceCache;
 
@@ -594,6 +595,7 @@ async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Durat
                                 source_ip,
                                 &mut last_admission_refusal,
                                 &mut peer_invoices,
+                                &identity,
                             )
                             .await;
                             continue;
@@ -614,6 +616,7 @@ async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Durat
                                 source_ip,
                                 &mut last_admission_refusal,
                                 &mut peer_invoices,
+                                &identity,
                             )
                             .await;
                             continue;
@@ -624,12 +627,13 @@ async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Durat
                             audit_log.membrane(), &mut last_admission_refusal, min_admission_cost_msat,
                             &mut peer_invoices,
                             &session_manager,
+                            &identity,
                         ).await;
                     }
 
-                    ControlEvent::InvoiceResponseReceived { peer_id, request_id, bolt11, payment_hash } => {
+                    ControlEvent::InvoiceResponseReceived { peer_id, request_id, bolt11, payment_hash, payee_binding } => {
                         handle_invoice_response(
-                            &peer_id, &request_id, bolt11, payment_hash, &invoice_requests,
+                            &peer_id, &request_id, bolt11, payment_hash, payee_binding, &invoice_requests,
                         ).await;
                     }
 
@@ -2141,6 +2145,7 @@ async fn handle_invoice_requested_gated(
     min_admission_cost_msat: u64,
     invoices: &mut crate::peer_invoices::PeerInvoiceBook,
     session_manager: &SessionManager,
+    identity: &NodeIdentity,
 ) {
     if lightning.disk_status().is_some_and(|s| s.disk_low) {
         if last_admission_refusal.permit(source_ip, tokio::time::Instant::now()) {
@@ -2213,10 +2218,12 @@ async fn handle_invoice_requested_gated(
         }
         // The only response is the recipient's price (inside BOLT11) and
         // invoice. An unpaid quote never promotes the connection.
+        let payee_binding = invoice_payee_binding(identity, &invoice.bolt11);
         let response = Frame::InvoiceResponse {
             request_id: request_id.into(),
             bolt11: invoice.bolt11,
             payment_hash: invoice.payment_hash,
+            payee_binding,
         };
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -2267,6 +2274,7 @@ async fn handle_invoice_requested_gated(
         min_admission_cost_msat,
         invoices,
         session_manager,
+        identity,
     )
     .await;
 }
@@ -2294,6 +2302,7 @@ async fn handle_invoice_requested(
     min_admission_cost_msat: u64,
     invoices: &mut crate::peer_invoices::PeerInvoiceBook,
     session_manager: &SessionManager,
+    identity: &NodeIdentity,
 ) {
     // Only the dedicated path may issue call-block-purpose invoices.
     if purpose.starts_with(konsensus_core::payloads::call::CALL_BLOCK_INVOICE_PREFIX) {
@@ -2432,10 +2441,12 @@ async fn handle_invoice_requested(
                 send_invoice_refusal(transport, peer_id, request_id, konsensus_api::invoice_refusal::SESSION_HANDOVER).await;
                 return;
             }
+            let payee_binding = invoice_payee_binding(identity, &invoice.bolt11);
             let response = Frame::InvoiceResponse {
                 request_id: request_id.to_string(),
                 bolt11: invoice.bolt11,
                 payment_hash: invoice.payment_hash,
+                payee_binding,
             };
             if let Err(e) = transport.send_frame(peer_id, &response).await {
                 warn!(peer = %peer_id, %request_id, error = %e, "failed to send invoice response");
@@ -2796,11 +2807,33 @@ async fn handle_invoice_error_received(
     false
 }
 
+/// Our identity's binding of the Lightning key `bolt11` pays, carried with the
+/// invoice so the payer can check the payee is ours. `None` (logged) when it
+/// cannot be made; a payer then refuses the invoice unless its owner allows
+/// unbound payees.
+fn invoice_payee_binding(identity: &NodeIdentity, bolt11: &str) -> Option<InvoicePayeeBinding> {
+    let ln_pubkey = match bolt11.parse::<lightning_invoice::Bolt11Invoice>() {
+        Ok(invoice) => invoice.recover_payee_pub_key().to_string(),
+        Err(e) => {
+            warn!(error = %e, "own invoice does not parse; sending it without a payee binding");
+            return None;
+        }
+    };
+    match lightning_binding::sign(identity, &ln_pubkey) {
+        Ok(sig) => Some(InvoicePayeeBinding { ln_pubkey, sig_hex: hex::encode(sig) }),
+        Err(e) => {
+            warn!(error = %e, "cannot sign own invoice payee; sending it without a payee binding");
+            None
+        }
+    }
+}
+
 async fn handle_invoice_response(
     peer_id: &NodeId,
     request_id: &str,
     bolt11: String,
     payment_hash: String,
+    payee_binding: Option<InvoicePayeeBinding>,
     invoice_requests: &tokio::sync::Mutex<
         std::collections::HashMap<String, tokio::sync::oneshot::Sender<InvoiceRequestOutcome>>,
     >,
@@ -2809,6 +2842,7 @@ async fn handle_invoice_response(
     let mut requests = invoice_requests.lock().await;
     if let Some(sender) = requests.remove(request_id) {
         let data = InvoiceResponseData {
+            payee_binding,
             recipient: *peer_id,
             bolt11,
             payment_hash,
@@ -3246,6 +3280,7 @@ async fn handle_call_block_invoice_requested(
     source_ip: std::net::IpAddr,
     refusals: &mut crate::invoice_refusals::RefusalLimits,
     invoices: &mut crate::peer_invoices::PeerInvoiceBook,
+    identity: &NodeIdentity,
 ) {
     if !privileged {
         if refusals.permit(source_ip, tokio::time::Instant::now()) {
@@ -3274,10 +3309,12 @@ async fn handle_call_block_invoice_requested(
     .await
     {
         Ok(invoice) => {
+            let payee_binding = invoice_payee_binding(identity, &invoice.bolt11);
             let response = Frame::InvoiceResponse {
                 request_id: request_id.to_string(),
                 bolt11: invoice.bolt11,
                 payment_hash: invoice.payment_hash,
+                payee_binding,
             };
             let _ = transport.send_frame(peer_id, &response).await;
         }
@@ -3445,6 +3482,7 @@ async fn handle_call_hangup_invoice_requested(
     source_ip: std::net::IpAddr,
     refusals: &mut crate::invoice_refusals::RefusalLimits,
     invoices: &mut crate::peer_invoices::PeerInvoiceBook,
+    identity: &NodeIdentity,
 ) {
     let result = if !enabled {
         Err(konsensus_api::invoice_refusal::INVOICE_UNAVAILABLE)
@@ -3459,10 +3497,12 @@ async fn handle_call_hangup_invoice_requested(
     };
     match result {
         Ok(invoice) => {
+            let payee_binding = invoice_payee_binding(identity, &invoice.bolt11);
             let response = Frame::InvoiceResponse {
                 request_id: request_id.to_string(),
                 bolt11: invoice.bolt11,
                 payment_hash: invoice.payment_hash,
+                payee_binding,
             };
             let _ = transport.send_frame(peer_id, &response).await;
         }

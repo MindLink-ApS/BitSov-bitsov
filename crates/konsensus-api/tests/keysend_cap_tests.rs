@@ -195,6 +195,7 @@ async fn review_fixture(
         .with_invoice_responder(move |_, amount| {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
                 recipient: peer,
                 bolt11: if reply {
                     create_test_bolt11(amount)
@@ -336,6 +337,7 @@ async fn room_reserves_unknown_member_alongside_safe_fallback_within_total_cap()
             .with_invoice_responder(move |_, amount| {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
                 recipient: second,
                     bolt11: create_test_bolt11(amount),
                     payment_hash: "c2f480d4dda9f4522b9f6d590011636d904accfe59f12f9d66a0221c2558e3a2".into(),

@@ -516,6 +516,7 @@ async fn invoice_response_delivers_to_waiting_sender() {
         &request_id,
         "lnbc100n1...".to_string(),
         "abc123hash".to_string(),
+        None,
         &map,
     )
     .await;
@@ -542,6 +543,7 @@ async fn invoice_response_unknown_request_id_is_noop() {
         "nonexistent",
         "lnbc100n1...".to_string(),
         "hash".to_string(),
+        None,
         &map,
     )
     .await;
@@ -571,6 +573,7 @@ async fn invoice_response_dropped_receiver_is_handled() {
         &request_id,
         "lnbc100n1...".to_string(),
         "hash".to_string(),
+        None,
         &map,
     )
     .await;
@@ -625,6 +628,7 @@ async fn unprivileged_invoice_error_does_not_drop_sender_channel() {
     assert!(
         sender
             .send(Ok(InvoiceResponseData {
+                payee_binding: None,
                 recipient: peer_id,
                 bolt11: "lnbc100n1...".to_string(),
                 payment_hash: "hash".to_string(),
@@ -692,6 +696,7 @@ async fn invoice_response_concurrent_requests_isolated() {
         "req-2",
         "bolt11-for-2".to_string(),
         "hash-2".to_string(),
+        None,
         &map,
     )
     .await;
@@ -702,6 +707,7 @@ async fn invoice_response_concurrent_requests_isolated() {
         "req-1",
         "bolt11-for-1".to_string(),
         "hash-1".to_string(),
+        None,
         &map,
     )
     .await;
@@ -1624,6 +1630,7 @@ async fn invoice_requested_creates_invoice_on_local_wallet() {
         0,
         &mut ready_invoice_book().await,
         &session_with(&peer_id).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
 
@@ -1674,6 +1681,7 @@ async fn invoice_replacement_with_the_last_rate_slot_issues_the_new_invoice() {
         &make_gossip_test_transport(), "127.0.0.1".parse().unwrap(),
         &mut crate::invoice_refusals::RefusalLimits::default(), 0, &mut invoices,
         &session_with(&peer).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
 
@@ -1700,6 +1708,7 @@ async fn generic_invoice_handler_cannot_issue_block_purpose_invoices() {
         &mut crate::invoice_refusals::RefusalLimits::default(), 0,
         &mut ready_invoice_book().await,
         &session_with(&test_peer_id()).await,
+        &NodeIdentity::generate().unwrap().1,
     ).await;
     assert!(lightning.list_payments(10).await.unwrap().is_empty());
 }
@@ -1751,6 +1760,7 @@ async fn invoice_requested_sends_error_on_lightning_failure() {
         0,
         &mut ready_invoice_book().await,
         &session_with(&peer_id).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
     // No panic = success
@@ -1806,6 +1816,7 @@ async fn service_invoice_is_priced_for_its_own_kind() {
             0,
             &mut invoices,
         &session_with(&peer_id).await,
+        &NodeIdentity::generate().unwrap().1,
     )
         .await;
     }
@@ -1851,6 +1862,7 @@ async fn privileged_invoice_above_configured_price_is_refused_not_clamped() {
         0,
         &mut invoices,
         &session_with(&peer_id).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
     handle_invoice_requested_gated(
@@ -1872,6 +1884,7 @@ async fn privileged_invoice_above_configured_price_is_refused_not_clamped() {
         0,
         &mut invoices,
         &session_with(&peer_id).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
 
@@ -1918,6 +1931,7 @@ async fn issue_privileged_invoice(
         0,
         invoices,
         &session_with(peer).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
 }
@@ -2256,6 +2270,7 @@ async fn below_admission_floor_service_invoice_is_refused_and_releases_its_rate_
         floor,
         &mut invoices,
         &session_with(&peer).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
     let refusal = tokio::time::timeout(Duration::from_secs(2), async {
@@ -2304,6 +2319,7 @@ async fn below_admission_floor_service_invoice_is_refused_and_releases_its_rate_
             floor,
             &mut invoices,
         &session_with(&peer).await,
+        &NodeIdentity::generate().unwrap().1,
     )
         .await;
     }
@@ -2331,6 +2347,7 @@ async fn below_admission_floor_service_invoice_is_refused_and_releases_its_rate_
         ceiling.saturating_add(1),
         &mut invoices,
         &session_with(&peer).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
     let payments = lightning.list_payments(10).await.unwrap();
@@ -2356,6 +2373,7 @@ async fn below_admission_floor_service_invoice_is_refused_and_releases_its_rate_
         floor,
         &mut invoices,
         &session_with(&peer).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
     let payments = lightning.list_payments(10).await.unwrap();
@@ -2425,6 +2443,7 @@ async fn unprivileged_non_admission_invoice_request_is_refused_not_issued() {
         0,
         &mut invoices,
         &session_with(&peer_id).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
 
@@ -2467,6 +2486,7 @@ async fn unprivileged_non_admission_invoice_request_is_refused_not_issued() {
             0,
             &mut invoices,
         &session_with(&peer_id).await,
+        &NodeIdentity::generate().unwrap().1,
     )
         .await;
     }
@@ -2677,6 +2697,7 @@ async fn stranger_cannot_quote_file_or_other_service_kinds() {
             0,
             &mut ready_invoice_book().await,
         &session_with(&peer_id).await,
+        &NodeIdentity::generate().unwrap().1,
     )
         .await;
     }
@@ -2793,11 +2814,12 @@ async fn stranger_quote_over_noise_creates_no_application_state() {
                     peer_id,
                     request_id,
                     bolt11,
+                    payee_binding,
                     ..
                 } => {
                     assert_eq!(peer_id, recipient);
                     assert_eq!(request_id, id);
-                    break bolt11;
+                    break (bolt11, payee_binding);
                 }
                 event => panic!("unexpected pre-settlement disclosure: {event:?}"),
             }
@@ -2805,7 +2827,16 @@ async fn stranger_quote_over_noise_creates_no_application_state() {
     })
     .await
     .unwrap();
+    let (bolt11, payee_binding) = bolt11;
     let invoice = bolt11.parse::<lightning_invoice::Bolt11Invoice>().unwrap();
+    // The quote carries the recipient identity's binding of the payee key.
+    let payee_binding = payee_binding.expect("admission quote carries a payee binding");
+    assert_eq!(payee_binding.ln_pubkey, invoice.recover_payee_pub_key().to_string());
+    assert_eq!(
+        konsensus_core::lightning_binding::verify_hex(&recipient, &payee_binding.ln_pubkey, &payee_binding.sig_hex),
+        Ok(payee_binding.ln_pubkey.clone())
+    );
+    assert!(konsensus_core::lightning_binding::verify_hex(&peer, &payee_binding.ln_pubkey, &payee_binding.sig_hex).is_err());
     assert_eq!(invoice.amount_milli_satoshis(), Some(2000));
     assert!(invoice.expiry_time().as_secs() <= 300);
     assert!(invoice.expiry_time().as_secs() > 290);
@@ -2947,6 +2978,7 @@ async fn lnd_stranger_quote_returns_stable_refusal_over_noise() {
         0,
         &mut ready_invoice_book().await,
         &session_with(&peer).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
     let event = tokio::time::timeout(Duration::from_secs(2), source.recv_control())
@@ -3043,6 +3075,7 @@ async fn unpaid_request_flood_does_not_stall_other_peers() {
                         0,
                         &mut peer_invoices,
                         &sessions,
+                        &NodeIdentity::generate().unwrap().1,
                     )
                     .await;
                     max_handling_time = max_handling_time.max(started.elapsed());
@@ -5515,6 +5548,7 @@ async fn review_regression_service_invoice_respects_advertised_admission_floors(
             floor,
             &mut ready_invoice_book().await,
         &session_with(&test_peer_id()).await,
+        &NodeIdentity::generate().unwrap().1,
     )
         .await;
         let payments = lightning.list_payments(10).await.unwrap();
@@ -5553,6 +5587,7 @@ async fn review_regression_service_invoice_tracks_price_changes_with_one_cache()
             0,
             &mut book,
         &session_with(&test_peer_id()).await,
+        &NodeIdentity::generate().unwrap().1,
     )
         .await;
     }
@@ -5683,6 +5718,7 @@ async fn unknown_deadline_wallet_invoices_neither_hold_the_cap_nor_are_deleted()
             0,
             book,
         &session_with(peer).await,
+        &NodeIdentity::generate().unwrap().1,
     )
         .await;
     }
@@ -5846,6 +5882,7 @@ async fn failed_price_lookup_and_invoice_creation_count_toward_the_rate_limit() 
             0,
             book,
         &session_with(who).await,
+        &NodeIdentity::generate().unwrap().1,
     )
         .await;
     }
@@ -7201,6 +7238,7 @@ async fn dispatch_call_block(
         "127.0.0.1".parse().unwrap(),
         &mut crate::invoice_refusals::RefusalLimits::default(),
         invoices,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
 }
@@ -7991,14 +8029,14 @@ async fn recovery_handover_refuses_chat_invoices_before_wallet() {
         if stage == "confirmed" { assert!(ours.confirm_session(&peer).await); }
         handle_invoice_requested(&peer, stage, 1000, "konsensus message", &admission_pricing(),
             &ConfiguredPriceCeilingCache::new(), &wallet, &transport, "127.0.0.1".parse().unwrap(),
-            &mut crate::invoice_refusals::RefusalLimits::default(), 0, &mut invoices, &ours).await;
+            &mut crate::invoice_refusals::RefusalLimits::default(), 0, &mut invoices, &ours, &NodeIdentity::generate().unwrap().1).await;
         let count = wallet.list_payments(10).await.unwrap().len();
         assert_eq!(count, usize::from(stage == "confirmed"), "{stage}");
     }
     ours.mark_needs_renegotiation(&peer).await;
     handle_invoice_requested(&peer, "renegotiating", 1000, "konsensus message", &admission_pricing(),
         &ConfiguredPriceCeilingCache::new(), &wallet, &transport, "127.0.0.1".parse().unwrap(),
-        &mut crate::invoice_refusals::RefusalLimits::default(), 0, &mut invoices, &ours).await;
+        &mut crate::invoice_refusals::RefusalLimits::default(), 0, &mut invoices, &ours, &NodeIdentity::generate().unwrap().1).await;
     assert_eq!(wallet.list_payments(10).await.unwrap().len(), 1);
 }
 
@@ -8033,7 +8071,7 @@ async fn recovery_handover_rechecks_chat_session_after_wallet_await() {
     let wallet: Arc<dyn LightningProvider> = Arc::new(wallet);
     handle_invoice_requested(&peer, "session-changed", 1000, "konsensus message", &admission_pricing(),
         &ConfiguredPriceCeilingCache::new(), &wallet, &target, "127.0.0.1".parse().unwrap(),
-        &mut crate::invoice_refusals::RefusalLimits::default(), 0, &mut ready_invoice_book().await, &sessions).await;
+        &mut crate::invoice_refusals::RefusalLimits::default(), 0, &mut ready_invoice_book().await, &sessions, &NodeIdentity::generate().unwrap().1).await;
     let event = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let event = source.recv_control().await.unwrap();

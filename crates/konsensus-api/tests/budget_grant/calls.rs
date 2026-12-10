@@ -112,6 +112,7 @@ async fn call_ready(mut fx: Fx) -> Fx {
             let bolt11 = create_test_bolt11(amount);
             let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
             Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
                 payment_hash: invoice.payment_hash().to_string(), recipient: peer, bolt11,
             })
         })),
@@ -425,6 +426,7 @@ async fn expired_offer_cannot_dispatch_after_journal_wait() {
                 let bolt11 = create_test_bolt11(amount);
                 let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
                 Some(konsensus_api::state::InvoiceResponseData {
+                    payee_binding: None,
                     payment_hash: invoice.payment_hash().to_string(),
                     recipient: peer,
                     bolt11,
@@ -656,6 +658,7 @@ async fn recovered_failed_block_ends_the_call_and_releases_the_hold() {
             let bolt11 = create_test_bolt11(amount);
             let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
             Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
                 payment_hash: invoice.payment_hash().to_string(), recipient: peer, bolt11,
             })
         });
@@ -707,6 +710,7 @@ async fn recovered_failure_cannot_repay_when_call_cleanup_write_fails() {
             let bolt11 = create_test_bolt11(amount);
             let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
             Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
                 payment_hash: invoice.payment_hash().to_string(), recipient: peer, bolt11,
             })
         });
@@ -1432,7 +1436,7 @@ struct HeldInvoice {
 fn invoice_for(peer: NodeId, amount: u64) -> konsensus_api::state::InvoiceResponseData {
     let bolt11 = create_test_bolt11(amount);
     let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
-    konsensus_api::state::InvoiceResponseData { payment_hash: invoice.payment_hash().to_string(), recipient: peer, bolt11 }
+    konsensus_api::state::InvoiceResponseData { payee_binding: None, payment_hash: invoice.payment_hash().to_string(), recipient: peer, bolt11 }
 }
 
 /// A one-minute call admitted under a relation envelope of `per_act` msat,
@@ -1455,6 +1459,7 @@ async fn relation_call_with_held_invoice(per_act: u64)
         max_call_minutes: 1,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         ..(*fx.state).clone()
     });
     let (fx, token, _, renewal) =
