@@ -2818,8 +2818,8 @@ async fn three_hop_line_with(recover: bool, stranger: bool) {
     wait("every needed contact link is connected and privileged", || async {
         for i in 0..4 {
             let privileged = apps[i].transport.connected_privileged_peers().await;
-            for j in 0..4 {
-                if needed(i, j) && !privileged.contains(apps[j].state.identity.node_id()) {
+            for (j, other) in apps.iter().enumerate() {
+                if needed(i, j) && !privileged.contains(other.state.identity.node_id()) {
                     return false;
                 }
             }
@@ -2828,16 +2828,17 @@ async fn three_hop_line_with(recover: bool, stranger: bool) {
     })
     .await;
     // Same 60 s as `wait`, but a timeout names every missing proof, as
-    // (holder, sharer, whether that link is privileged at the holder now).
+    // (holder, sharer, whether that link is privileged at the holder now,
+    // whether the sharer lists the holder among the links it shares with).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let mut missing = Vec::new();
         for i in 0..4 {
-            for j in 0..4 {
+            for (j, other) in apps.iter().enumerate() {
                 if needed(i, j)
                     && apps[i]
                         .state
-                        .proven_ln_key(apps[j].state.identity.node_id())
+                        .proven_ln_key(other.state.identity.node_id())
                         .await
                         != Some(nodes[j].node_id().to_string())
                 {
@@ -2845,8 +2846,15 @@ async fn three_hop_line_with(recover: bool, stranger: bool) {
                         .transport
                         .connected_privileged_peers()
                         .await
-                        .contains(apps[j].state.identity.node_id());
-                    missing.push((NAME[i], NAME[j], privileged));
+                        .contains(other.state.identity.node_id());
+                    // Whether the sharer would send to the holder at all.
+                    let shared_to = other
+                        .transport
+                        .privileged_connections()
+                        .await
+                        .iter()
+                        .any(|(peer, _)| peer == apps[i].state.identity.node_id());
+                    missing.push((NAME[i], NAME[j], privileged, shared_to));
                 }
             }
         }
@@ -2855,7 +2863,7 @@ async fn three_hop_line_with(recover: bool, stranger: bool) {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timeout: all four nodes exchange proven Lightning keys; missing (holder, sharer, privileged at holder): {missing:?}"
+            "timeout: all four nodes exchange proven Lightning keys; missing (holder, sharer, privileged at holder, holder in sharer's privileged_connections): {missing:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
