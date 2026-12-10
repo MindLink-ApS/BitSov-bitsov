@@ -2807,29 +2807,19 @@ async fn three_hop_line_with(recover: bool, stranger: bool) {
         }
     }
     // Two waits, so a timeout names which one failed.
-    wait("every node has its 3 contacts connected and privileged", || async {
-        for (k, app) in apps.iter().enumerate() {
-            let privileged = app.transport.connected_privileged_peers().await.len();
-            // With a stranger, the A--D link need not be privileged.
-            let enough = if stranger && (k == 0 || k == 3) { privileged >= 2 } else { privileged == 3 };
-            if !enough {
-                return false;
-            }
-        }
-        true
-    })
-    .await;
-    wait("all four nodes exchange proven Lightning keys", || async {
+    // The directed links this line needs: every pair, except A--D in either
+    // direction when A is a stranger to D (D never admits A; A may still list
+    // D, which proves nothing either way).
+    let needed = |i: usize, j: usize| i != j && !(stranger && i + j == 3 && (i == 0 || j == 0));
+    const NAME: [&str; 4] = ["A", "B", "C", "D"];
+    // Two waits, so a timeout names which one failed. Each needed link is
+    // checked by identity, not by count: a count can be met by a link that is
+    // not needed while a needed one is still missing.
+    wait("every needed contact link is connected and privileged", || async {
         for i in 0..4 {
+            let privileged = apps[i].transport.connected_privileged_peers().await;
             for j in 0..4 {
-                if i != j
-                    && !(stranger && i + j == 3 && (i == 0 || j == 0))
-                    && apps[i]
-                        .state
-                        .proven_ln_key(apps[j].state.identity.node_id())
-                        .await
-                        != Some(nodes[j].node_id().to_string())
-                {
+                if needed(i, j) && !privileged.contains(apps[j].state.identity.node_id()) {
                     return false;
                 }
             }
@@ -2837,6 +2827,38 @@ async fn three_hop_line_with(recover: bool, stranger: bool) {
         true
     })
     .await;
+    // Same 60 s as `wait`, but a timeout names every missing proof, as
+    // (holder, sharer, whether that link is privileged at the holder now).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut missing = Vec::new();
+        for i in 0..4 {
+            for j in 0..4 {
+                if needed(i, j)
+                    && apps[i]
+                        .state
+                        .proven_ln_key(apps[j].state.identity.node_id())
+                        .await
+                        != Some(nodes[j].node_id().to_string())
+                {
+                    let privileged = apps[i]
+                        .transport
+                        .connected_privileged_peers()
+                        .await
+                        .contains(apps[j].state.identity.node_id());
+                    missing.push((NAME[i], NAME[j], privileged));
+                }
+            }
+        }
+        if missing.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout: all four nodes exchange proven Lightning keys; missing (holder, sharer, privileged at holder): {missing:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     // Settle every directed contact on the real messaging path before taking
     // the baseline. This also waits for each pair's E2EE session and hop share.
     // A--D goes first, before any session to D can form: the first contact to
