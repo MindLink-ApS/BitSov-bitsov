@@ -382,6 +382,7 @@ async fn start_node(spec: Spec<'_>) -> SimNode {
         call_media: None,
         recovery_dir: None,
         gossip_validator: None,
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         call_devices: Default::default(),
     });

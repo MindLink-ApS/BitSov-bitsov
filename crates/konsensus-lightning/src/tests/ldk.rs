@@ -2576,10 +2576,17 @@ fn invoice_and_contact_generations_settle_independently_for_carried_sharers() {
         assert_eq!(invoices.for_payee(&key(4)).is_empty(), failed && !refresh);
         assert_eq!(invoices.pending_len(), 0);
         let direct = |dest, src| contacts.hints_to(&key(dest), &key(1), &[key(src)], 1000, vec![]);
+        // Cooldowns are per payee: the failed payment went to 4, so the
+        // carried upstream share 2->3 cools toward 4 only.
         assert_eq!(
-            direct(3, 2).hints.is_empty(),
+            direct(4, 2).hints.is_empty(),
             failed,
-            "carried upstream sharer"
+            "carried upstream sharer, toward the failed payee"
+        );
+        assert_eq!(
+            direct(3, 2).hints.len(),
+            1,
+            "carried upstream sharer, toward another payee"
         );
         assert_eq!(
             direct(4, 3).hints.is_empty(),
@@ -2601,23 +2608,50 @@ fn route_hop_share_only_describes_usable_private_inbound_channels() {
     channel.counterparty_forwarding_info_cltv_expiry_delta = Some(144);
     channel.inbound_htlc_minimum_msat = 12;
     channel.inbound_htlc_maximum_msat = Some(50000);
+    channel.inbound_capacity_msat = 1_000;
     let got = inbound_route_hops(&[channel.clone()]);
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].scid, 99, "use the peer's inbound alias");
     assert_eq!(got[0].htlc_minimum_msat, Some(12));
     assert_eq!(got[0].htlc_maximum_msat, Some(50000));
     assert_eq!(got[0].cltv_expiry_delta, 144);
-    for variant in 0..5 {
+    for variant in 0..6 {
         let mut bad = channel.clone();
         match variant {
             0 => bad.is_usable = false,
             1 => bad.is_channel_ready = false,
             2 => bad.is_announced = true,
             3 => bad.counterparty_forwarding_info_fee_base_msat = None,
+            4 => bad.inbound_capacity_msat = 999,
             _ => bad.counterparty_forwarding_info_cltv_expiry_delta = Some(145),
         }
         assert!(inbound_route_hops(&[bad]).is_empty());
     }
+}
+
+#[test]
+fn route_hop_share_keeps_the_largest_inbound_channels_under_the_cap() {
+    let mut base = test_channel_details();
+    base.is_usable = true;
+    base.counterparty_forwarding_info_fee_base_msat = Some(10);
+    base.counterparty_forwarding_info_fee_proportional_millionths = Some(1000);
+    base.counterparty_forwarding_info_cltv_expiry_delta = Some(72);
+    let cap = crate::contact_hops::MAX_HOPS_PER_CONTACT as u64;
+    // scid i has inbound capacity i * 1000 msat; scid 0 cannot take 1 sat.
+    let channels: Vec<_> = (0..cap + 8)
+        .map(|i| {
+            let mut c = base.clone();
+            c.short_channel_id = Some(i + 1);
+            c.inbound_scid_alias = None;
+            c.inbound_capacity_msat = i * 1_000;
+            c
+        })
+        .collect();
+    let got = inbound_route_hops(&channels);
+    assert_eq!(got.len() as u64, cap);
+    let scids: Vec<u64> = got.iter().map(|h| h.scid).collect();
+    let want: Vec<u64> = (0..cap).map(|k| cap + 8 - k).collect();
+    assert_eq!(scids, want, "largest inbound capacity first, smallest dropped");
 }
 
 #[test]

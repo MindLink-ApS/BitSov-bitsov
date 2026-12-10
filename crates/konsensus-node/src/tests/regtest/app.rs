@@ -229,7 +229,28 @@ impl App {
         wallet: Arc<LdkProvider>,
         options: Option<Options>,
     ) -> Self {
-        Self::start_inner(dir, chain, wallet, options, None).await
+        Self::start_configured(dir, chain, wallet, options, None, None, None).await
+    }
+
+    /// Opt in to the production Porch handlers without changing legacy fixtures.
+    /// An optional web-content tariff overrides only the pricing configuration.
+    pub async fn start_with_content(
+        dir: &std::path::Path,
+        chain: &infra::Chain,
+        wallet: Arc<LdkProvider>,
+        content_dir: std::path::PathBuf,
+        web_content_msat: Option<u64>,
+    ) -> Self {
+        Self::start_configured(
+            dir,
+            chain,
+            wallet,
+            None,
+            Some(content_dir),
+            web_content_msat,
+            None,
+        )
+        .await
     }
 
     /// As [`App::start`], re-sharing unchanged route hops every `every`
@@ -240,16 +261,29 @@ impl App {
         wallet: Arc<LdkProvider>,
         every: Duration,
     ) -> Self {
-        Self::start_inner(dir, chain, wallet, None, Some(every)).await
+        Self::start_configured(dir, chain, wallet, None, None, None, Some(every)).await
     }
 
-    async fn start_inner(
+    async fn start_configured(
         dir: &std::path::Path,
         chain: &infra::Chain,
         wallet: Arc<LdkProvider>,
         options: Option<Options>,
+        content_dir: Option<std::path::PathBuf>,
+        web_content_msat: Option<u64>,
         reshare: Option<Duration>,
     ) -> Self {
+        let content_server = content_dir.as_ref().map(|dir| {
+            Arc::new(
+                crate::content_server::ContentServer::new(
+                    crate::content_server::ContentServerConfig {
+                        content_dir: dir.clone(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
+        });
         let identity = &options
             .as_ref()
             .map(|o| o.identity.clone())
@@ -363,6 +397,9 @@ impl App {
                     call_block_msat: calls.map_or(10_000, |c| c.block_msat),
                     // Tests choose offer and block tariffs independently.
                     call_msat: calls.map_or(10_000, |c| c.offer_msat),
+                    web_content_msat: web_content_msat.unwrap_or_else(|| {
+                        konsensus_pricing::StaticPricingConfig::default().web_content_msat
+                    }),
                     ..Default::default()
                 },
             )),
@@ -391,7 +428,7 @@ impl App {
                 konsensus_api::audit::AuditLog::open(dir.join("audit.log")).unwrap(),
             ),
             started_at: std::time::Instant::now(),
-            content_dir: None,
+            content_dir,
             web_page_price_msat: None,
             peer_prices: Arc::new(konsensus_pricing::PeerPriceCache::new()),
             routing: Arc::new(konsensus_routing::RoutingTable::with_defaults()),
@@ -427,6 +464,7 @@ impl App {
                 .map(|m| m as Arc<dyn konsensus_api::call_media::CallMediaPort>),
             recovery_dir: None,
             gossip_validator: None,
+            message_runtime: Default::default(),
             file_staging: Default::default(),
         });
 
@@ -445,7 +483,7 @@ impl App {
         let session = tokio::spawn(crate::session_handler::run_with_route_hop_reshare(
             crate::session_handler::SessionHandlerDeps {
                 call_hangup_invoice: false,
-                content_server: None,
+                content_server: content_server.clone(),
                 front_door: state.front_door.clone(),
                 min_admission_cost_msat: 0,
                 privacy: Default::default(),
@@ -495,7 +533,7 @@ impl App {
                 nonce_adapter: Arc::new(konsensus_storage::StorageNonceAdapter::new(
                     state.storage.clone(),
                 )),
-                content_server: None,
+                content_server: content_server.clone(),
                 front_door: state.front_door.clone(),
                 routing: state.routing.clone(),
                 identity: identity.clone(),

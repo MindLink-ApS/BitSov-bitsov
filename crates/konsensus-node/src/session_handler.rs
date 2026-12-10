@@ -726,7 +726,9 @@ async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Durat
                         let verified = handle_lightning_info_received(
                             &peer_id, &ln_pubkey, &identity_sig, &ln_key_sig, &peer_ln_pubkeys, &peer_ln_key_proofs,
                         ).await;
-                        learn_contact_route_hops(&peer_id, &route_hops, &peer_ln_pubkeys, &peer_ln_key_proofs, &lightning).await;
+                        learn_announced_route_hops(
+                            &peer_id, verified.as_deref(), &ln_key_sig, &route_hops, &peer_ln_pubkeys, &peer_ln_key_proofs, &lightning,
+                        ).await;
                         if let Some(ln_pubkey) = verified {
                             match funding_poll::record_inviter_lightning_info(
                                 storage.as_ref(),
@@ -2928,9 +2930,12 @@ fn is_routable_peer_addr(addr: &std::net::SocketAddr) -> bool {
 ///
 /// The key is recorded as proven (`peer_ln_key_proofs`) only when its binding
 /// verified and `ln_key_sig` is that key's proof naming this peer
-/// (`konsensus_lightning::key_proof`). Every other announcement, a bound key
-/// without a proof or with one that does not verify included, removes any
-/// earlier proof. The proof does not change what is paid.
+/// (`konsensus_lightning::key_proof`). A bound announcement of another key
+/// without its proof removes the earlier proof, and so does an unpayable one.
+/// A bound announcement of the SAME, already proven key without a (valid)
+/// proof keeps it: the holder's wallet may fail one signature (the 1 s route
+/// hop refresh signs again), and that must not unprove a key it proved. The
+/// proof does not change what is paid.
 async fn handle_lightning_info_received(
     peer_id: &NodeId,
     ln_pubkey: &str,
@@ -2973,7 +2978,8 @@ async fn handle_lightning_info_received(
             keys.insert(*peer_id, PeerLightningKey::Verified(key.clone()));
             if proven {
                 proofs.insert(*peer_id, key.clone());
-            } else {
+            } else if proofs.get(peer_id).is_some_and(|held| *held != key) {
+                // A proof covers only the key it was made for.
                 proofs.remove(peer_id);
             }
             debug!(
@@ -3580,8 +3586,26 @@ mod session_race_two_node;
 #[path = "tests/sim_many_nodes.rs"]
 mod sim_many_nodes;
 
-/// Every hop ends implicitly at this peer's proven key. Missing/invalid proof
-/// clears this identity's old share even when its identity binding still verifies.
+/// Hops travel only with the announcing frame's own key proof. A frame that
+/// keeps an earlier proof (same key, no valid proof this time) withdraws the
+/// peer's hops and never adds any: its list is taken as empty.
+async fn learn_announced_route_hops(
+    peer: &NodeId,
+    verified: Option<&str>,
+    ln_key_sig: &str,
+    hops: &[konsensus_core::traits::lightning::RouteHop],
+    keys: &tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>,
+    proofs: &tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>,
+    lightning: &Arc<dyn LightningProvider>,
+) {
+    let carried = verified.is_some_and(|key| key_proof::verify(peer, key, ln_key_sig));
+    let hops = if carried { hops } else { &[] };
+    learn_contact_route_hops(peer, hops, keys, proofs, lightning).await;
+}
+
+/// Every hop ends implicitly at this peer's proven key. Without a proven key
+/// (never proven, or proven for another key) this identity's old share is
+/// cleared even when its identity binding still verifies.
 async fn learn_contact_route_hops(
     peer: &NodeId,
     hops: &[konsensus_core::traits::lightning::RouteHop],

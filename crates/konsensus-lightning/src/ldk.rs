@@ -616,11 +616,21 @@ impl LdkProvider {
     }
 
     /// Generation of the route hops `contact` last shared with this node, or
-    /// `None` when none are held (never shared, withdrawn, or evicted after a
-    /// failed payment). Read-only, for regtests.
+    /// `None` when none are held (never shared, or withdrawn). A failed
+    /// payment cools them toward its payee instead of evicting them; a new
+    /// share is a new generation. Read-only, for regtests.
     #[cfg(feature = "regtest-e2e")]
     pub fn contact_route_generation(&self, contact: &konsensus_core::types::NodeId) -> Option<u64> {
         self.contact_hops.generation_of(contact)
+    }
+
+    /// Whether the route hops `contact` shared are cooling toward `payee`
+    /// after a failed payment carried them. Read-only, for regtests.
+    #[cfg(feature = "regtest-e2e")]
+    pub fn contact_route_cooling(&self, payee: &str, contact: &konsensus_core::types::NodeId) -> bool {
+        payee
+            .parse::<bitcoin::secp256k1::PublicKey>()
+            .is_ok_and(|payee| self.contact_hops.cooling_toward(&payee, contact))
     }
 
     /// `contact`: the verified Lightning key of the BitSov contact being paid.
@@ -3658,7 +3668,8 @@ fn invoice_is_from(invoice: &ldk_node::lightning_invoice::Bolt11Invoice, key: &s
 /// amount, hash and the fee ceiling are the invoice dispatch's. A hinted send
 /// refused before dispatch is retried once with the invoice's own hints, so a
 /// stale or false share cannot block a payment the invoice alone can route.
-/// Carried shares are tracked like keysend's, so a failed payment withdraws them.
+/// Carried shares are tracked like keysend's, so a failed payment cools them
+/// toward this invoice's payee.
 fn dispatch_contact_invoice_with_fee_limit<E>(
     invoice: &ldk_node::lightning_invoice::Bolt11Invoice,
     max_fee_msat: u64,
@@ -3681,8 +3692,9 @@ fn dispatch_contact_invoice_with_fee_limit<E>(
     if let Some((store, us, peers)) = contacts {
         let own = invoice.route_hints();
         let amount = invoice.amount_milli_satoshis().unwrap_or(0);
+        let payee = invoice.recover_payee_pub_key();
         let built = store.hints_to(
-            &invoice.recover_payee_pub_key(),
+            &payee,
             &us,
             peers,
             amount,
@@ -3697,7 +3709,7 @@ fn dispatch_contact_invoice_with_fee_limit<E>(
             if let Some(_dispatching) = store.begin_dispatch() {
                 match send_hinted(invoice, Some(routing_fee_parameters(max_fee_msat)), extra) {
                     Ok(id) => {
-                        store.track(id.0, built.carried);
+                        store.track(id.0, payee, built.carried);
                         return Ok(id);
                     }
                     Err(e) if refused_before_dispatch(&e) => {
@@ -3770,21 +3782,31 @@ fn dispatch_keysend_with_fee_limit<E>(
     // including a terminal event consumed before send returned.
     if dispatching.is_some() {
         if let (Ok(id), Some((store, built))) = (&result, &contacts) {
-            store.track(id.0, built.carried.clone());
+            store.track(id.0, dest, built.carried.clone());
         }
     }
     result
 }
 
+/// The smallest invoice the node issues (konsensus-api
+/// `MIN_INVOICE_AMOUNT_MSAT`). A channel that cannot receive even that much is
+/// not worth a hint slot.
+const MIN_SHARED_INBOUND_MSAT: u64 = 1_000;
+
 /// The same inbound alias and counterparty policy used in our own invoices.
+/// Channels that can receive the smallest invoice, largest inbound capacity
+/// first, so the cap keeps the most useful ones. Capacity orders the list
+/// only; it is never put on the wire.
 fn inbound_route_hops(
     channels: &[ldk_node::ChannelDetails],
 ) -> Vec<konsensus_core::traits::lightning::RouteHop> {
     let mut hops: Vec<_> = channels
         .iter()
         .filter(|c| c.is_channel_ready && c.is_usable && !c.is_announced)
+        .filter(|c| c.inbound_capacity_msat >= MIN_SHARED_INBOUND_MSAT)
         .filter_map(|c| {
-            Some(konsensus_core::traits::lightning::RouteHop {
+            let capacity = c.inbound_capacity_msat;
+            Some((capacity, konsensus_core::traits::lightning::RouteHop {
                 src: c.counterparty_node_id.to_string(),
                 scid: c.inbound_scid_alias.or(c.short_channel_id)?,
                 fee_base_msat: c.counterparty_forwarding_info_fee_base_msat?,
@@ -3792,13 +3814,13 @@ fn inbound_route_hops(
                 cltv_expiry_delta: c.counterparty_forwarding_info_cltv_expiry_delta?,
                 htlc_minimum_msat: Some(c.inbound_htlc_minimum_msat),
                 htlc_maximum_msat: c.inbound_htlc_maximum_msat,
-            })
+            }))
         })
-        .filter(|h| h.cltv_expiry_delta <= 144)
+        .filter(|(_, h)| h.cltv_expiry_delta <= 144)
         .collect();
-    hops.sort_by(|a, b| (&a.src, a.scid).cmp(&(&b.src, b.scid)));
+    hops.sort_by(|(ca, a), (cb, b)| cb.cmp(ca).then_with(|| (&a.src, a.scid).cmp(&(&b.src, b.scid))));
     hops.truncate(crate::contact_hops::MAX_HOPS_PER_CONTACT);
-    hops
+    hops.into_iter().map(|(_, h)| h).collect()
 }
 
 /// File a paid invoice's private last hops under the key that signed it.
