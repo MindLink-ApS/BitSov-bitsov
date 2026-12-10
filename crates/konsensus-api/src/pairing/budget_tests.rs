@@ -580,6 +580,46 @@ fn concurrent_breaker_reservations_cannot_overshoot_rate_or_velocity() {
     }
 }
 
+/// Releases proven unpaid (refused before dispatch, e.g. a session handover)
+/// are not failed payments: ten of them leave the grant spendable, and one
+/// between two real failures neither counts nor resets the pause counter.
+#[test]
+fn refusals_before_dispatch_never_pause_and_never_reset_the_failure_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = breaker_service(dir.path(), 100, 2, 1_000_000);
+    let client = service.snapshot().clients[0].clone();
+    let peer = "aa".repeat(32);
+    let reserve = || {
+        service
+            .reserve_spend(&client.client_id, client.epoch, vec![Charge { recipient: peer.clone(), amount_msat: 1000 }])
+            .unwrap()
+    };
+    for _ in 0..10 {
+        let r = reserve();
+        service.try_resolve_spend_resolution(&r, &peer, 0, false, true).unwrap();
+    }
+    let failures = |service: &PairingService| {
+        service.reload_from_disk().unwrap().grants[0].budget.clone().unwrap()
+            .breaker_status(chrono::Utc::now().timestamp()).consecutive_failures
+    };
+    assert_eq!(failures(&service), 0, "ten refusals before dispatch count nothing");
+
+    let fail = reserve();
+    service.try_resolve_spend_outcome(&fail, &peer, 0, false).unwrap();
+    let refused = reserve();
+    service.try_resolve_spend_resolution(&refused, &peer, 0, false, true).unwrap();
+    assert_eq!(failures(&service), 1, "the refusal did not reset the count");
+    let fail = reserve();
+    service.try_resolve_spend_outcome(&fail, &peer, 0, false).unwrap();
+    assert_eq!(failures(&service), 2);
+    assert_eq!(
+        service.reserve_spend(&client.client_id, client.epoch, vec![Charge { recipient: peer.clone(), amount_msat: 1000 }])
+            .unwrap_err().reason(),
+        "grant_paused",
+        "two real failures still pause at the limit"
+    );
+}
+
 #[test]
 fn failures_latch_pause_through_restart_success_and_owner_reset() {
     let dir = tempfile::tempdir().unwrap();

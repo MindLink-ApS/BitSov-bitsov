@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock, Weak},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Weak},
     time::Duration,
 };
 
@@ -170,12 +170,11 @@ pub(crate) fn operation_id(id: Option<&str>) -> Result<String, ApiError> {
 }
 // Weak entries are pruned and the live map is bounded; no permanent UUID lock leak.
 fn operation_lock(state: &AppState, id: &str) -> Result<Arc<tokio::sync::Mutex<()>>, ApiError> {
-    type Locks = HashMap<String, Weak<tokio::sync::Mutex<()>>>;
-    static LOCKS: OnceLock<Mutex<Locks>> = OnceLock::new();
-    let key = format!("{}:{id}", state.identity.node_id());
+    let key = id.to_owned();
     let mutex = {
-        let mut locks = LOCKS
-            .get_or_init(Default::default)
+        let mut locks = state
+            .message_runtime
+            .operation_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         locks.retain(|_, v| v.strong_count() > 0);
@@ -2112,34 +2111,23 @@ enum Link {
 /// Volatile resend pacing for one paid operation. It never touches the row:
 /// payment state, the paid envelope and its pending delivery are unchanged,
 /// and a restart simply retries once before backing off again.
-struct Pace {
+pub(crate) struct Pace {
     failures: u32,
     due: tokio::time::Instant,
     link: Link,
 }
 
-// Scoped to the storage instance rather than the node: pacing belongs to the
-// rows one server sweeps, and a reopened database starts afresh like a restart.
-fn pace_prefix(state: &AppState) -> String {
-    format!("{:p}:", Arc::as_ptr(&state.storage))
-}
-fn pace_key(state: &AppState, id: &str) -> String {
-    format!("{}{id}", pace_prefix(state))
-}
-fn paces() -> std::sync::MutexGuard<'static, HashMap<String, Pace>> {
-    static PACES: OnceLock<Mutex<HashMap<String, Pace>>> = OnceLock::new();
-    PACES
-        .get_or_init(Default::default)
+/// A new node state starts afresh like a restart; clones share resend pacing.
+fn paces(state: &AppState) -> std::sync::MutexGuard<'_, HashMap<String, Pace>> {
+    state
+        .message_runtime
+        .resend_paces
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
 /// Drop pacing for operations that are no longer recoverable.
 fn prune_paces(state: &AppState, live: &std::collections::BTreeSet<String>) {
-    let prefix = pace_prefix(state);
-    paces().retain(|key, _| {
-        key.strip_prefix(&prefix)
-            .is_none_or(|id| live.contains(id))
-    });
+    paces(state).retain(|id, _| live.contains(id));
 }
 
 /// Exponential delay capped at [`RESEND_CAP`], with deterministic
@@ -2183,10 +2171,10 @@ async fn recover_paid(state: &AppState, op: &mut OutboxOperation) -> Result<(), 
     } else {
         Link::Offline
     };
-    let key = pace_key(state, &op.operation_id);
+    let key = op.operation_id.clone();
     let now = tokio::time::Instant::now();
     {
-        let mut paces = paces();
+        let mut paces = paces(state);
         if let Some(pace) = paces.get_mut(&key) {
             let reconnected = link != Link::Offline && link != pace.link;
             pace.link = link;
@@ -2204,7 +2192,7 @@ async fn recover_paid(state: &AppState, op: &mut OutboxOperation) -> Result<(), 
         }
     }
     let result = resend(state, op, None).await;
-    let mut paces = paces();
+    let mut paces = paces(state);
     if matches!(result, Ok(true)) {
         paces.remove(&key);
     } else {
@@ -2412,5 +2400,59 @@ mod handover_retry_tests {
         assert_eq!(retry.nonce, env.nonce);
         retry.validate().unwrap();
         b_identity.verify(&retry.signable_bytes(), &retry.signature.to_ed25519()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod node_state_isolation_tests {
+    use super::*;
+    use crate::test_common::independent_test_state as test_state;
+
+    #[test]
+    fn operation_lock_capacity_is_isolated_between_app_states() {
+        let a = test_state();
+        let b = test_state();
+        let held: Vec<_> = (0..1024)
+            .map(|i| operation_lock(&a, &format!("operation-{i}")).unwrap())
+            .collect();
+        let a_clone = (*a).clone();
+        assert!(Arc::ptr_eq(
+            &held[0],
+            &operation_lock(&a_clone, "operation-0").unwrap()
+        ));
+        assert!(operation_lock(&a_clone, "over-capacity").is_err());
+        assert!(
+            operation_lock(&b, "operation-0").is_ok(),
+            "A's operations must not exhaust B's capacity"
+        );
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn resend_pacing_is_isolated_between_app_states() {
+        let a = test_state();
+        let b = test_state();
+        let key = "same-operation".to_owned();
+        paces(&a).insert(
+            key.clone(),
+            Pace {
+                failures: 1,
+                due: tokio::time::Instant::now() + RESEND_BASE,
+                link: Link::Offline,
+            },
+        );
+        let a_clone = (*a).clone();
+        assert!(paces(&a_clone).contains_key(&key));
+        assert!(
+            !paces(&b).contains_key(&key),
+            "A's resend delay must not suppress B's operation"
+        );
+        prune_paces(&b, &Default::default());
+        assert!(
+            paces(&a).contains_key(&key),
+            "B's sweep must not prune A's pacing"
+        );
+        prune_paces(&a, &Default::default());
+        assert!(!paces(&a_clone).contains_key(&key));
     }
 }

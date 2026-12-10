@@ -22,6 +22,15 @@ if [[ ! -x "$BITCOIND_EXE" || ! -x "$ELECTRS_EXE" ]]; then
   echo "Local regtest fixtures unavailable; compiling the scenario before reporting SKIP."
   export REGTEST_BUILD_ONLY=1
 fi
+# The revision under test comes first, so every log names what it proves.
+REGTEST_REVISION="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+# Modified or untracked files (build output under target/ aside) mean the run
+# is not of that revision alone.
+if [[ "$REGTEST_REVISION" != unknown && -n "$(git status --porcelain -- . ':(exclude)target' 2>/dev/null)" ]]; then
+  REGTEST_REVISION="$REGTEST_REVISION-dirty"
+fi
+export REGTEST_REVISION
+echo "Revision: $REGTEST_REVISION"
 echo "Bitcoin Core: $BITCOIND_EXE"
 echo "electrs: $ELECTRS_EXE"
 # Own the whole process group: Rust RAII handles normal exits and panics;
@@ -29,14 +38,34 @@ echo "electrs: $ELECTRS_EXE"
 # They cover timeout, SIGINT, SIGTERM and SIGHUP (including daemons).
 exec python3 - <<'PYTHON'
 import os
+import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
+import threading
 
 root = None
 child = None
 pending_signal = None
+log = None
+# Tests Cargo reported passed, summed over every test binary it ran.
+passed = 0
+RESULT = re.compile(r"^test result: \w+\. (\d+) passed;")
+
+def relay(stream):
+    """Copy Cargo's output through, to the log too, counting tests passed."""
+    global passed
+    for line in iter(stream.readline, b""):
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+        if log is not None:
+            log.write(line)
+            log.flush()
+        match = RESULT.match(line.decode(errors="replace").strip())
+        if match:
+            passed += int(match.group(1))
 
 def interrupted(signum, _frame):
     global pending_signal
@@ -65,19 +94,49 @@ try:
     else:
         selected = os.environ.get("REGTEST_TEST", "regtest_e2e::")
         command += [selected, "--", "--ignored", "--nocapture", "--test-threads=1"]
+        # REGTEST_EXACT=1 runs only the test named exactly by REGTEST_TEST.
+        if env.get("REGTEST_EXACT") == "1":
+            command += ["--exact"]
+        # REGTEST_LOG_DIR keeps a copy of the run named by filter and revision.
+        log_dir = env.get("REGTEST_LOG_DIR")
+        if log_dir:
+            name = re.sub(r"[^A-Za-z0-9_.-]+", "_", selected).strip("_") or "regtest"
+            # Each run of one revision gets its own numbered log; an existing
+            # log is never overwritten.
+            run = 1
+            while log is None:
+                path = os.path.join(log_dir, f"{name}-{env.get('REGTEST_REVISION', 'unknown')}-run{run}.log")
+                try:
+                    log = open(path, "xb")
+                except FileExistsError:
+                    run += 1
+            log.write(f"Revision: {env.get('REGTEST_REVISION', 'unknown')}\n".encode())
+            print(f"Log: {path}", flush=True)
         ghost = "regtest_e2e::three_node::ghost_unfunded_channel_requires_pr200"
         if env.get("REGTEST_GHOST_AFTER_PR200") != "1" and selected != ghost:
             command += ["--skip", ghost]
             if ghost.startswith(selected):
                 print("SKIP ghost/unfunded-channel subscenario: requires unmerged PR #200; set REGTEST_GHOST_AFTER_PR200=1 after merge.", flush=True)
-    child = subprocess.Popen(command, env=env, start_new_session=True)
+    child = subprocess.Popen(command, env=env, start_new_session=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    reader = threading.Thread(target=relay, args=(child.stdout,), daemon=True)
+    reader.start()
     if pending_signal is not None:
         raise SystemExit(128 + pending_signal)
     try:
         result = child.wait(timeout=int(os.environ.get("REGTEST_TIMEOUT_SECONDS", "900")))
+        reader.join(timeout=10)
         if result == 0 and build_only:
             print("SKIP three-node paid E2E: compiled; BITCOIND_EXE and/or ELECTRS_EXE unavailable offline. No daemons started.", flush=True)
             raise SystemExit(77)
+        if result == 0 and passed == 0:
+            # A filter that matches nothing, or only tests that did not run,
+            # must not read as a pass.
+            message = f"REGTEST-E2E FAIL: no test passed for filter {selected!r}"
+            print(message, flush=True)
+            if log is not None:
+                log.write(f"{message}\n".encode())
+            raise SystemExit(1)
         raise SystemExit(result)
     except subprocess.TimeoutExpired:
         print("REGTEST-E2E timeout; terminating the test and its daemons", flush=True)
@@ -102,4 +161,6 @@ finally:
         child.wait()
     if root is not None:
         shutil.rmtree(root)
+    if log is not None:
+        log.close()
 PYTHON
