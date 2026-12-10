@@ -527,7 +527,15 @@ async fn handle_incoming(
     {
         return Ok(());
     }
-    let privileged = conn.privileged_after_register(&peer_node_id, &ctx.whitelist).await;
+    let Some(privileged) = conn
+        .privileged_after_register(&peer_node_id, &ctx.whitelist, &ctx.peers)
+        .await
+    else {
+        return Err(TransportError::Rejected(format!(
+            "peer {} was removed from the whitelist during the handshake",
+            peer_node_id.to_hex()
+        )));
+    };
 
     // Spawn reader task
     spawn_reader_task(peer_node_id, reader, conn, ctx.clone());
