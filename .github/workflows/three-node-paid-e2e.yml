@@ -133,6 +133,7 @@ jobs:
             exit 1
           fi
           if [[ "$result" != 0 ]]; then exit "$result"; fi
+          grep -q '^test regtest_e2e::ai_peer_service::owner_limited_service ' ai-peer-service.log
           grep -q '^SERVICE PASS checks=' ai-peer-service.log
           grep -q '^test result: ok\. 1 passed; 0 failed;' ai-peer-service.log
       - name: Production private hub forwarding (#225)
