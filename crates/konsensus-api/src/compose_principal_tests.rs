@@ -1,8 +1,7 @@
 //! A signed principal must not borrow the default routing allowance.
 use super::*;
 
-#[path = "../tests/common/mod.rs"]
-mod common;
+use crate::test_common as common;
 
 use crate::owner_console;
 use async_trait::async_trait;
