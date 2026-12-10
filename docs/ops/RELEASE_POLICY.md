@@ -282,12 +282,17 @@ uid from writing the seal. It does not stop the same uid. The script does not
 install. A shorter list, another file, a nested path, or a symlink is refused.
 
 The script does not verify the git tag. Check `git verify-tag` separately
-against the same key. It also does not record whether a target was rebuilt on
+against the same key. [`docs/VERIFY-A-RELEASE.md`](../VERIFY-A-RELEASE.md)
+walks someone outside the project through both checks and a rebuild of the
+tag's source that `scripts/rebuild-compare.sh --source` compares with the
+signed `SHA256SUMS`. It also does not record whether a target was rebuilt on
 the signing host or accepted with `--accept-unverified-target`.
 
 ## Release-script tests
 
-Run `bash scripts/test-release-sign.sh` and `bash scripts/test-verify-release.sh`.
+Run `bash scripts/test-release-sign.sh`, `bash scripts/test-verify-release.sh`
+`bash scripts/test-rebuild-compare.sh` and `bash scripts/test-verify-guide-tag.sh`
+(clones the `v0.3.0-rc25` and `v0.3.0-rc26` tags).
 The signer test isolates `HOME`, `GNUPGHOME` and Git configuration, generates a
 disposable signing key, uses a local Git origin and simulates GitHub/large Rust
 builds. A private test copy substitutes only the throwaway fingerprint; the

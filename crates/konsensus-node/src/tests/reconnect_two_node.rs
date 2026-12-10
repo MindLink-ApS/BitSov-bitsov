@@ -296,6 +296,7 @@ async fn start_sender(
     let state = Arc::new(konsensus_api::AppState {
         call_hangup_invoice: false,
         starter: Default::default(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         identity: Arc::clone(identity),
         storage: storage().await,
