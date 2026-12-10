@@ -615,6 +615,24 @@ impl LdkProvider {
         self
     }
 
+    /// Generation of the route hops `contact` last shared with this node, or
+    /// `None` when none are held (never shared, or withdrawn). A failed
+    /// payment cools them toward its payee instead of evicting them; a new
+    /// share is a new generation. Read-only, for regtests.
+    #[cfg(feature = "regtest-e2e")]
+    pub fn contact_route_generation(&self, contact: &konsensus_core::types::NodeId) -> Option<u64> {
+        self.contact_hops.generation_of(contact)
+    }
+
+    /// Whether the route hops `contact` shared are cooling toward `payee`
+    /// after a failed payment carried them. Read-only, for regtests.
+    #[cfg(feature = "regtest-e2e")]
+    pub fn contact_route_cooling(&self, payee: &str, contact: &konsensus_core::types::NodeId) -> bool {
+        payee
+            .parse::<bitcoin::secp256k1::PublicKey>()
+            .is_ok_and(|payee| self.contact_hops.cooling_toward(&payee, contact))
+    }
+
     async fn pay_invoice_routed(
         &self,
         bolt11: &str,

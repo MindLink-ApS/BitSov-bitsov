@@ -2634,6 +2634,19 @@ async fn bitcoind_chain_source_pruned_and_full() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
 async fn real_ldk_regtest_three_hop_line() {
+    three_hop_line(false).await;
+}
+
+/// The same line, but D's hops are lost to a failed payment instead of a
+/// withdrawn proof. A must get them back from D's periodic re-share alone:
+/// no reconnect, no topology change, no explicit frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
+async fn real_ldk_regtest_three_hop_line_recovers() {
+    three_hop_line(true).await;
+}
+
+async fn three_hop_line(recover: bool) {
     use axum::http::StatusCode;
     use konsensus_core::{
         lightning_binding,
@@ -2666,16 +2679,36 @@ async fn real_ldk_regtest_three_hop_line() {
             .unwrap()
             .is_err());
     }
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    // Short enough for the 60 s waits, long enough to fail a payment and check
+    // the refusal between two re-shares.
+    let reshare = Duration::from_secs(30);
+    // D's existing disk/work admission gate. While closed, D's LDK fails an
+    // incoming HTLC before releasing its preimage: a transient last-hop
+    // refusal with no change to any channel, peer or transport.
+    let d_admits = Arc::new(AtomicBool::new(true));
+    let d_refused = Arc::new(AtomicUsize::new(0));
     let chain = infra::Chain::start().await;
     let dirs = [(); 4].map(|_| tempfile::tempdir().unwrap());
     let mut wallets = Vec::new();
     let mut addresses = Vec::new();
-    for dir in &dirs {
+    for (i, dir) in dirs.iter().enumerate() {
         let mut config = infra::lightning_config(dir.path(), &chain.url);
         config.forward_to_private_channels = true;
         addresses.push(config.listening_address.clone().unwrap());
+        let admission: Option<Arc<dyn Fn() -> bool + Send + Sync>> =
+            (recover && i == 3).then(|| {
+                let (admits, refused) = (d_admits.clone(), d_refused.clone());
+                Arc::new(move || {
+                    let open = admits.load(Ordering::SeqCst);
+                    if !open {
+                        refused.fetch_add(1, Ordering::SeqCst);
+                    }
+                    open
+                }) as Arc<dyn Fn() -> bool + Send + Sync>
+            });
         let wallet = Arc::new(
-            LdkProvider::new(config)
+            LdkProvider::new_with_work_admission(config, admission)
                 .await
                 .unwrap()
                 .with_routing_fee_policy(routed_fee_policy()),
@@ -2720,7 +2753,17 @@ async fn real_ldk_regtest_three_hop_line() {
         .all(|c| !c.is_announced && c.is_usable)));
     let mut apps = Vec::new();
     for i in 0..4 {
-        apps.push(app::App::start(dirs[i].path(), &chain, wallets[i].clone()).await);
+        apps.push(if recover {
+            app::App::start_with_route_hop_reshare(
+                dirs[i].path(),
+                &chain,
+                wallets[i].clone(),
+                reshare,
+            )
+            .await
+        } else {
+            app::App::start(dirs[i].path(), &chain, wallets[i].clone()).await
+        });
     }
     // Explicit owner admission of all contact pairs, before dialing. The
     // measured path uses only privileged, mutually settled contacts below.
@@ -2779,6 +2822,15 @@ async fn real_ldk_regtest_three_hop_line() {
     // the baseline. This also waits for each pair's E2EE session and hop share.
     for i in 0..4 {
         for j in i + 1..4 {
+            if j - i == 3 {
+                // A first-contact admission to D, three private hops away, is
+                // not dispatched today; settle A--D on its own E2EE session.
+                let d = *apps[j].state.identity.node_id();
+                wait("A--D session before the three-hop contact", || async {
+                    apps[i].state.session_manager.has_session(&d).await
+                })
+                .await;
+            }
             let (left, right) = apps.split_at_mut(j);
             // The first message to a new contact is a paid first contact:
             // the owner confirms it once, at the quoted total.
@@ -2823,30 +2875,13 @@ async fn real_ldk_regtest_three_hop_line() {
     let d_hops = wallets[3].inbound_route_hops().await;
     assert_eq!(d_hops.len(), 1);
     let binding = lightning_binding::sign(&apps[3].state.identity, &d_key).unwrap();
-    // Valid identity binding, but deliberately missing Lightning-key proof:
-    // the authenticated announcement must withdraw D's previously stored hops.
-    // D's proof of the same key stays (a failed signature must not unprove it);
-    // the no-route checks below show the hops are gone.
-    apps[3]
-        .transport
-        .send_frame(
-            &a_id,
-            &Frame::LightningInfo {
-                ln_pubkey: d_key.clone(),
-                ln_addr: None,
-                identity_sig: binding.clone(),
-                ln_key_sig: String::new(),
-                route_hops: d_hops.clone(),
-            },
-        )
-        .await
-        .unwrap();
-    flush_info(&apps[3], &apps[0]).await;
-    assert_eq!(
-        apps[0].state.proven_ln_key(&d_id).await,
-        Some(d_key.clone()),
-        "D's proof of the same key is kept"
-    );
+    let mut links = Vec::new();
+    for app in &apps {
+        let mut live = app.transport.privileged_connections().await;
+        live.sort_unstable_by_key(|(id, _)| *id.as_bytes());
+        assert_eq!(live.len(), 3);
+        links.push(live);
+    }
     let paid_before = settled_outgoing(&wallets[0]).await.len();
     let received_before = wallets[3]
         .list_payments(500)
@@ -2856,12 +2891,79 @@ async fn real_ldk_regtest_three_hop_line() {
         .filter(|p| p.direction == PaymentDirection::Incoming && p.status == PaymentStatus::Settled)
         .count();
     let used_before = apps[0].used();
+    let c_id = *apps[2].state.identity.node_id();
+    if recover {
+        assert!(
+            wallets[0].contact_route_generation(&d_id).is_some()
+                && wallets[0].contact_route_generation(&c_id).is_some(),
+            "A holds D's and C's hops after contact setup"
+        );
+        d_admits.store(false, Ordering::SeqCst);
+        let failed = wallets[0]
+            .keysend_with_fee_limit(&d_key, 2001, None, 100)
+            .await
+            .expect("dispatched over A--B--C--D with D's and C's shared hops");
+        // A failed payment cools the contacts in between toward its payee
+        // (C's share, toward D) and evicts nothing. The payee's own share is
+        // not cooled: D's hops are D's to give.
+        wait(
+            "D refuses; A cools C's share toward D",
+            || async {
+                wallets[0]
+                    .get_payment_status(&failed.payment_hash)
+                    .await
+                    .unwrap()
+                    .status
+                    == PaymentStatus::Failed
+                    && wallets[0].contact_route_cooling(&d_key, &c_id)
+            },
+        )
+        .await;
+        assert!(
+            !wallets[0].contact_route_cooling(&d_key, &d_id),
+            "the payee's own share is not cooled"
+        );
+        assert!(
+            d_refused.load(Ordering::SeqCst) > 0,
+            "D's gate refused the HTLC"
+        );
+        assert_eq!(
+            apps[0].state.proven_ln_key(&d_id).await,
+            Some(d_key.clone()),
+            "D's key proof is untouched; only C's hops cool"
+        );
+    } else {
+        // Valid identity binding, but deliberately missing Lightning-key proof:
+        // the authenticated announcement must withdraw D's previously stored hops.
+        // D's proof of the same key stays (a failed signature must not unprove it);
+        // the no-route checks below show the hops are gone.
+        apps[3]
+            .transport
+            .send_frame(
+                &a_id,
+                &Frame::LightningInfo {
+                    ln_pubkey: d_key.clone(),
+                    ln_addr: None,
+                    identity_sig: binding.clone(),
+                    ln_key_sig: String::new(),
+                    route_hops: d_hops.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        flush_info(&apps[3], &apps[0]).await;
+        assert_eq!(
+            apps[0].state.proven_ln_key(&d_id).await,
+            Some(d_key.clone()),
+            "D's proof of the same key is kept"
+        );
+    }
     match wallets[0]
         .keysend_with_fee_limit(&d_key, 2001, None, 100)
         .await
     {
         Err(LightningError::PaymentNotDispatched(_)) => {}
-        other => panic!("missing D proof must give no route before dispatch: {other:?}"),
+        other => panic!("without the B--C--D legs there is no route before dispatch: {other:?}"),
     }
     let (status, refusal) = apps[0]
         .post(
@@ -2890,30 +2992,46 @@ async fn real_ldk_regtest_three_hop_line() {
             .count(),
         received_before
     );
-    // D explicitly shares again with its node key's proof for its own identity.
-    let proof = wallets[3]
-        .sign_message(&konsensus_lightning::key_proof::signable_bytes(&d_id, &d_key).unwrap())
-        .await
-        .unwrap();
-    apps[3]
-        .transport
-        .send_frame(
-            &a_id,
-            &Frame::LightningInfo {
-                ln_pubkey: d_key,
-                ln_addr: None,
-                identity_sig: binding,
-                ln_key_sig: proof,
-                route_hops: d_hops,
-            },
-        )
-        .await
-        .unwrap();
-    flush_info(&apps[3], &apps[0]).await;
-    wait("D proven again at A", || async {
-        apps[0].state.proven_ln_key(&d_id).await.is_some()
-    })
-    .await;
+    if recover {
+        d_admits.store(true, Ordering::SeqCst);
+        // An identical periodic re-share keeps C's generation and so its
+        // cooldown; the B--C leg comes back when the first-failure cooldown
+        // (30 s) runs out. Nothing was evicted, so nothing has to be re-learned.
+        wait("C's cooldown toward D runs out", || async {
+            !wallets[0].contact_route_cooling(&d_key, &c_id)
+        })
+        .await;
+        assert_eq!(
+            wallets[3].inbound_route_hops().await,
+            d_hops,
+            "same topology"
+        );
+    } else {
+        // D explicitly shares again with its node key's proof for its own identity.
+        let proof = wallets[3]
+            .sign_message(&konsensus_lightning::key_proof::signable_bytes(&d_id, &d_key).unwrap())
+            .await
+            .unwrap();
+        apps[3]
+            .transport
+            .send_frame(
+                &a_id,
+                &Frame::LightningInfo {
+                    ln_pubkey: d_key,
+                    ln_addr: None,
+                    identity_sig: binding,
+                    ln_key_sig: proof,
+                    route_hops: d_hops,
+                },
+            )
+            .await
+            .unwrap();
+        flush_info(&apps[3], &apps[0]).await;
+        wait("D proven again at A", || async {
+            apps[0].state.proven_ln_key(&d_id).await.is_some()
+        })
+        .await;
+    }
     let outbound = || {
         (0..3)
             .map(|i| {
@@ -3034,11 +3152,23 @@ async fn real_ldk_regtest_three_hop_line() {
             "no duplicate delivery of the measured chat"
         );
     }
+    for (app, before) in apps.iter().zip(&links) {
+        let mut live = app.transport.privileged_connections().await;
+        live.sort_unstable_by_key(|(id, _)| *id.as_bytes());
+        assert_eq!(
+            &live, before,
+            "no reconnect: the same transport sessions throughout"
+        );
+    }
     for app in apps {
         app.stop().await;
     }
     for wallet in &wallets {
         wallet.shutdown().await.unwrap();
     }
-    println!("THREE-HOP LINE PASS delivered=1 hops=3");
+    if recover {
+        println!("THREE-HOP RECOVERY PASS reshared=1 reconnects=0 hops=3");
+    } else {
+        println!("THREE-HOP LINE PASS delivered=1 hops=3");
+    }
 }

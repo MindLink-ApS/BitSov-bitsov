@@ -110,6 +110,24 @@ pub(crate) fn to_hint_hop(contact: &PublicKey, hop: &RouteHop) -> Option<RouteHi
 }
 
 impl ContactHops {
+    /// Generation of `identity`'s stored share, if any; a new share bumps it.
+    #[cfg(feature = "regtest-e2e")]
+    pub(crate) fn generation_of(&self, identity: &NodeId) -> Option<u64> {
+        self.lock().entries.get(identity).map(|e| e.generation)
+    }
+
+    /// Whether `identity`'s current share is cooling toward `payee`.
+    #[cfg(feature = "regtest-e2e")]
+    pub(crate) fn cooling_toward(&self, payee: &PublicKey, identity: &NodeId) -> bool {
+        let inner = self.lock();
+        inner.entries.get(identity).is_some_and(|e| {
+            inner
+                .cooling
+                .get(&(*payee, *identity))
+                .is_some_and(|c| c.generation == e.generation && c.until > Instant::now())
+        })
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner
             .lock()
