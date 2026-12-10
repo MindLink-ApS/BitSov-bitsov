@@ -118,6 +118,23 @@ jobs:
           grep -q '^APP GRANT PASS paid_call paid_blocks=2 ' app-grant.log
           grep -q '^APP GRANT PASS refusal_total ' app-grant.log
           grep -q '^APP GRANT PASS refusal_per_call ' app-grant.log
+      - name: Automated peer pays for a service within owner limits
+        shell: bash
+        env:
+          REGTEST_TIMEOUT_SECONDS: '1200'
+        run: |
+          set +e
+          scripts/regress/ai_peer_service_e2e.sh 2>&1 | tee ai-peer-service.log
+          result=${PIPESTATUS[0]}
+          set -e
+          # The script reports a compiled-only run as 77; here that is a failure.
+          if [[ "$result" == 77 ]]; then
+            echo '::error::AI peer service regtest skipped (77); this lane requires execution.'
+            exit 1
+          fi
+          if [[ "$result" != 0 ]]; then exit "$result"; fi
+          grep -q '^SERVICE PASS checks=' ai-peer-service.log
+          grep -q '^test result: ok\. 1 passed; 0 failed;' ai-peer-service.log
       - name: Production private hub forwarding (#225)
         shell: bash
         env:
@@ -159,6 +176,7 @@ jobs:
           path: |
             regtest.log
             private-forwarding.log
+            ai-peer-service.log
             paid-call.log
             app-grant.log
             recover-regtest.log
