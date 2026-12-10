@@ -103,22 +103,39 @@ impl Connection {
     }
 
     /// Privilege is decided from the whitelist during the handshake, before
-    /// registration, and `add_to_whitelist` promotes only a registered
-    /// connection. A peer whitelisted in that gap stayed unprivileged on this
-    /// side while the other side held a privileged, live link and never
-    /// redialed. Call right after a successful [`Self::register`]:
-    /// `add_to_whitelist` writes the whitelist before it looks up `peers`, and
-    /// this reads the whitelist after the connection is in `peers`, so one of
-    /// the two always sees the other. `peer` is the handshake-authenticated node
-    /// id; only the owner's whitelist can promote it.
-    pub(super) async fn privileged_after_register(&self, peer: &NodeId, whitelist: &SharedWhitelist) -> bool {
+    /// registration, while `add_to_whitelist` promotes and a contact removal
+    /// disconnects only a registered connection. A whitelist change in that gap
+    /// would otherwise be lost: an added contact stayed a stranger's link (a
+    /// half-open contact), and a removed one kept a privileged link. Call right
+    /// after a successful [`Self::register`]: a whitelist change is written
+    /// before the connection is looked up in `peers`, and this reads the
+    /// whitelist after the connection is in `peers`, so one of the two always
+    /// sees the other. `peer` is the handshake-authenticated node id; only the
+    /// owner's whitelist moves it. Nothing can have been paid on a connection
+    /// that is not registered yet, so a privileged flag here came from the
+    /// handshake's whitelist read alone.
+    ///
+    /// Returns the connection's privilege, or `None` when the peer was removed
+    /// from the whitelist meanwhile: the connection is then closed and removed,
+    /// as the removal's disconnect would have done.
+    pub(super) async fn privileged_after_register(
+        self: &Arc<Self>,
+        peer: &NodeId,
+        whitelist: &SharedWhitelist,
+        peers: &PeerMap,
+    ) -> Option<bool> {
         let listed = whitelist.read().await.contains(peer);
         let mut state = self.lock().await;
         if listed && !state.privileged {
             state.privileged = true;
             info!(peer = %peer, "peer whitelisted during its handshake: registered privileged");
+        } else if !listed && state.privileged {
+            drop(state);
+            info!(peer = %peer, "peer removed from the whitelist during its handshake: closing");
+            self.remove(peer, peers).await;
+            return None;
         }
-        state.privileged
+        Some(state.privileged)
     }
 
     pub(super) async fn lock(&self) -> tokio::sync::MutexGuard<'_, PeerConnection> {

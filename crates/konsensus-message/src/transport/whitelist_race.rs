@@ -80,10 +80,12 @@ async fn whitelisting_during_inbound_handshake_registers_privileged() {
 }
 
 /// Outbound: A reads its whitelist for B, A whitelists B, then A registers.
-/// A's whitelist read is queued behind a held write guard; tokio's RwLock is
-/// fair, so the queued read runs before the whitelisting write queued after it.
-/// If the read were not yet queued, A would see B whitelisted: this ordering can
-/// only make the test pass on a broken build, never fail on a fixed one.
+/// Not deterministic: it relies on tokio's RwLock being fair and on two sleeps.
+/// A's whitelist read is meant to be queued behind a held write guard (the
+/// 200 ms sleep after B registers A), so it runs before the whitelisting write
+/// queued after it (the 50 ms sleep). If A's read were not queued yet, A would
+/// see B whitelisted: a timing slip can only make a broken build pass, never
+/// fail a fixed one.
 #[tokio::test]
 async fn whitelisting_during_outbound_handshake_registers_privileged() {
     let (aid, bid, cid) = ids();
@@ -112,6 +114,50 @@ async fn whitelisting_during_outbound_handshake_registers_privileged() {
 
     assert!(connected_event(&a, bid).await, "A announced B as a stranger");
     assert!(a.connected_privileged_peers().await.contains(&bid), "A holds B unprivileged");
+    a.shutdown();
+    b.shutdown();
+}
+
+/// Inbound with a contact removal: B decides A is privileged, the owner removes
+/// A (whitelist, then disconnect, as the DELETE handler does), then B
+/// registers. The disconnect found nothing to close; B must not keep or
+/// announce a privileged link to a removed contact. Held at the same point as above.
+#[tokio::test]
+async fn removal_during_inbound_handshake_closes_the_connection() {
+    let (aid, bid, cid) = ids();
+    let a = transport(TEST_MNEMONIC_A, vec![bid]);
+    let b = transport(TEST_MNEMONIC_B, vec![aid, cid]);
+    b.start_listener().await.unwrap();
+    let mut held = Vec::new();
+    while let Ok(permit) = b.control_tx.try_reserve() {
+        held.push(permit);
+    }
+
+    a.connect(&bid, &b.listen_addr().unwrap().to_string()).await.unwrap();
+    assert!(!b.is_connected(&aid).await, "B's registration is held");
+    b.remove_from_whitelist(&aid).await;
+    let _ = b.disconnect(&aid).await;
+    drop(held);
+
+    // The held handshake now either closes (fixed) or registers A privileged
+    // and announces it. After a close, A's supervisor may redial; B then admits
+    // A as a stranger, which PriceOpen allows. Only a privileged link is wrong.
+    let mut rx = b.control_rx.lock().await;
+    let announced = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match rx.recv().await {
+                Some(ControlEvent::PeerConnected { peer_id, privileged: true }) if peer_id == aid => return,
+                Some(_) => continue,
+                None => std::future::pending::<()>().await,
+            }
+        }
+    })
+    .await;
+    assert!(announced.is_err(), "B announced a removed contact as privileged");
+    assert!(
+        !b.connected_privileged_peers().await.contains(&aid),
+        "B kept a privileged link to a removed contact"
+    );
     a.shutdown();
     b.shutdown();
 }
