@@ -225,10 +225,11 @@ async fn lightning_info_with_a_proof_by_or_for_another_key_is_not_proven() {
     assert_eq!(announce_proven(&identity, &key, &of_other_key, &pubkeys, &proofs).await, None);
 }
 
-/// A later announcement without a valid proof drops the earlier proof, and an
-/// unpayable one (unsigned, bad binding, malformed key) drops it too.
+/// A later announcement of another key without that key's proof drops the
+/// earlier proof, and an unpayable one (unsigned, bad binding, malformed key)
+/// drops it too.
 #[tokio::test]
-async fn a_later_announcement_without_a_proof_drops_the_earlier_proof() {
+async fn a_key_change_or_an_unpayable_announcement_drops_the_earlier_proof() {
     let (identity, peer_id) = signing_peer();
     let (sk, key) = proving_ln_key(0x27);
     let (_, rotated) = proving_ln_key(0x28);
@@ -243,6 +244,26 @@ async fn a_later_announcement_without_a_proof_drops_the_earlier_proof() {
         assert_eq!(pubkeys.lock().await[&peer_id], PeerLightningKey::Unsigned);
         assert!(!proofs.lock().await.contains_key(&peer_id), "an unpayable announcement leaves no proof");
     }
+    // A key change with no proof at all drops it too.
+    assert!(announce_proven(&identity, &key, &proof, &pubkeys, &proofs).await.is_some());
+    assert_eq!(announce_proven(&identity, &rotated, "", &pubkeys, &proofs).await, None);
+}
+
+/// The same proven key announced again without a proof, or with one that does
+/// not verify, keeps the proof: one failed signature on the holder's side
+/// (its 1 s route hop refresh) must not unprove the key.
+#[tokio::test]
+async fn an_unproven_announcement_of_the_same_proven_key_keeps_the_proof() {
+    let (identity, peer_id) = signing_peer();
+    let (sk, key) = proving_ln_key(0x2b);
+    let (_, other) = signing_peer();
+    let (pubkeys, proofs) = (empty_peer_ln_keys(), PeerLnProofs::default());
+    let proof = key_proof_for(&sk, &peer_id, &key);
+    assert_eq!(announce_proven(&identity, &key, &proof, &pubkeys, &proofs).await, Some(key.clone()));
+    assert_eq!(announce_proven(&identity, &key, "", &pubkeys, &proofs).await, Some(key.clone()), "no proof");
+    let naming_other = key_proof_for(&sk, &other, &key);
+    assert_eq!(announce_proven(&identity, &key, &naming_other, &pubkeys, &proofs).await, Some(key.clone()), "a proof that does not verify");
+    assert_eq!(pubkeys.lock().await[&peer_id], PeerLightningKey::Verified(key));
 }
 
 /// We send our backend's signature as our proof only when it verifies for
@@ -8345,7 +8366,7 @@ async fn call_hangup_invoice_keeps_the_hangup_price_bounds_and_needs_a_session()
 }
 
 #[tokio::test]
-async fn contact_hops_require_the_lightning_keys_proof_and_clear_on_proof_loss() {
+async fn contact_hops_require_the_lightning_keys_proof_and_clear_on_key_change() {
     use konsensus_core::traits::lightning::{Invoice, PaymentDetails, RouteHop};
     #[derive(Default)]
     struct Hops(std::sync::Mutex<std::collections::HashMap<NodeId, Vec<RouteHop>>>);
@@ -8424,11 +8445,22 @@ async fn contact_hops_require_the_lightning_keys_proof_and_clear_on_proof_loss()
     learn_contact_route_hops(x.node_id(), &hops, &keys, &proofs, &lightning).await;
     assert!(store.0.lock().unwrap().is_empty());
     learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
+    // The same key again without a proof (one failed signature on the owner's
+    // side) keeps the proof and the hops; the owner withdraws with an empty list.
     let sig = lightning_binding::sign(&owner, &key).unwrap();
     handle_lightning_info_received(owner.node_id(), &key, &sig, "", &keys, &proofs).await;
     learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
+    assert_eq!(store.0.lock().unwrap().get(owner.node_id()), Some(&hops), "same key: proof kept");
+    learn_contact_route_hops(owner.node_id(), &[], &keys, &proofs, &lightning).await;
+    assert!(store.0.lock().unwrap().is_empty(), "an empty list withdraws");
+    // A rotated key without its proof is unproven: old and new hops are cleared.
+    learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
+    let (_, rotated) = proving_ln_key(44);
+    let sig = lightning_binding::sign(&owner, &rotated).unwrap();
+    handle_lightning_info_received(owner.node_id(), &rotated, &sig, "", &keys, &proofs).await;
+    learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
     assert!(
         store.0.lock().unwrap().is_empty(),
-        "later missing proof withdraws old hops"
+        "a key change without its proof withdraws old hops"
     );
 }

@@ -2785,11 +2785,18 @@ async fn three_hop_line(recover: bool) {
                 .unwrap();
         }
     }
-    wait("all four nodes exchange proven Lightning keys", || async {
-        for i in 0..4 {
-            if apps[i].transport.connected_privileged_peers().await.len() != 3 {
+    // Two waits, so a timeout names which one failed.
+    wait("every node has its 3 contacts connected and privileged", || async {
+        for app in &apps {
+            if app.transport.connected_privileged_peers().await.len() != 3 {
                 return false;
             }
+        }
+        true
+    })
+    .await;
+    wait("all four nodes exchange proven Lightning keys", || async {
+        for i in 0..4 {
             for j in 0..4 {
                 if i != j
                     && apps[i]
