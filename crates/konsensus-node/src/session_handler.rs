@@ -384,12 +384,14 @@ async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Durat
     // Periodic E2EE self-heal. Transport supervision can reconnect peers after
     // restart/flap without a fresh application message; this loop makes the
     // session membrane repair itself without operator intervention.
+    let hops_sent_elsewhere = route_hop_share::SentElsewhere::default();
     let _route_hop_watch = route_hop_share::spawn(
         identity.clone(),
         transport.clone(),
         lightning.clone(),
         lightning_addr.clone(),
         route_hop_reshare,
+        hops_sent_elsewhere.clone(),
         shutdown_rx.clone(),
     );
     let mut lightning_was_ready = lightning.money_ready().await;
@@ -439,6 +441,7 @@ async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Durat
                             our_node_id,
                             mock_lightning,
                             min_admission_cost_msat,
+                            &hops_sent_elsewhere,
                         ).await;
                     }
 
@@ -867,9 +870,10 @@ async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Durat
                 let mut checked = std::mem::take(&mut connections_checked);
                 let mut ready = lightning_was_ready;
                 let identity = identity.clone();
+                let hops_sent_elsewhere = hops_sent_elsewhere.clone();
                 session_maintenance.spawn(async move {
                     refresh_recovered_lightning(&mut ready, &identity, &transport, &lightning, &lightning_addr,
-                        &storage, &ws_delivery_tx, our_node_id).await;
+                        &storage, &ws_delivery_tx, our_node_id, &hops_sent_elsewhere).await;
                     heal_connected_e2ee_sessions(&session_manager, &transport).await;
                     check_connected_e2ee_sessions(&session_manager, &transport, &negotiation, &mut checked).await;
                     (ready, checked)
@@ -895,6 +899,7 @@ async fn refresh_recovered_lightning(
     storage: &Arc<dyn konsensus_storage::Storage>,
     ws_delivery_tx: &broadcast::Sender<Arc<WsDeliveryStatus>>,
     our_node_id: NodeId,
+    hops_sent_elsewhere: &route_hop_share::SentElsewhere,
 ) {
     let ready = lightning.money_ready().await;
     if ready && !*was_ready {
@@ -908,6 +913,7 @@ async fn refresh_recovered_lightning(
                 storage,
                 ws_delivery_tx,
                 our_node_id,
+                hops_sent_elsewhere,
             )
             .await;
         }
@@ -961,17 +967,24 @@ async fn send_lightning_info(
     storage: &Arc<dyn konsensus_storage::Storage>,
     ws_delivery_tx: &broadcast::Sender<Arc<WsDeliveryStatus>>,
     our_node_id: NodeId,
+    hops_sent_elsewhere: &route_hop_share::SentElsewhere,
 ) {
     // Send our Lightning pubkey if available (enables keysend payments from peer).
     if let Some(ln_pubkey) = lightning.get_node_pubkey().await {
         let identity_sig = sign_lightning_info(identity, &ln_pubkey);
         let ln_key_sig = prove_lightning_key(identity.node_id(), &ln_pubkey, lightning).await;
+        // Route hops only ever go out with our key proof.
+        let route_hops = if ln_key_sig.is_empty() {
+            vec![]
+        } else {
+            lightning.inbound_route_hops().await
+        };
         let ln_frame = Frame::LightningInfo {
             ln_pubkey,
             ln_addr: lightning_addr.clone(),
             identity_sig,
             ln_key_sig,
-            route_hops: lightning.inbound_route_hops().await,
+            route_hops: route_hops.clone(),
         };
         let Some((_, generation)) = transport
             .privileged_connections()
@@ -992,6 +1005,8 @@ async fn send_lightning_info(
         {
             warn!(peer = %peer_id, error = %e, "failed to send Lightning info");
         } else {
+            // The peer now holds exactly these hops from us (none without a proof).
+            hops_sent_elsewhere.record(*peer_id, generation, route_hops);
             if let Err(e) = funding_poll::emit_progress_step(
                 storage.as_ref(),
                 ws_delivery_tx,
@@ -1033,6 +1048,7 @@ async fn handle_peer_connected(
     our_node_id: NodeId,
     mock_lightning: bool,
     min_admission_cost_msat: u64,
+    hops_sent_elsewhere: &route_hop_share::SentElsewhere,
 ) {
     info!(peer = %peer_id, "peer connected, sending prekey offer + price table");
 
@@ -1105,6 +1121,7 @@ async fn handle_peer_connected(
         storage,
         ws_delivery_tx,
         our_node_id,
+        hops_sent_elsewhere,
     )
     .await;
 

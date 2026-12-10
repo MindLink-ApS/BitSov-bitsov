@@ -319,6 +319,8 @@ async fn start_node(spec: Spec<'_>) -> SimNode {
     let invoice_requests = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let send_timestamps = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let peer_ln_pubkeys = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    // One map, shared by the app state and the session handler (as in main).
+    let peer_ln_key_proofs: Arc<_> = Default::default();
     let (shutdown, shutdown_rx) = watch::channel(false);
     let front_door = konsensus_api::handlers::front_door::FrontDoorStore::default();
     let content_server = Arc::new(
@@ -368,7 +370,7 @@ async fn start_node(spec: Spec<'_>) -> SimNode {
         data_dir: Some(data_dir.clone()),
         backup_dir: None,
         peer_ln_pubkeys: Arc::clone(&peer_ln_pubkeys),
-        peer_ln_key_proofs: Default::default(),
+        peer_ln_key_proofs: Arc::clone(&peer_ln_key_proofs),
         lightning_backend: "shared_mock".into(),
         chain_backend: "mock".into(),
         introduction: Default::default(),
@@ -450,7 +452,7 @@ async fn start_node(spec: Spec<'_>) -> SimNode {
         mock_lightning: true,
         invoice_requests,
         peer_ln_pubkeys: Arc::clone(&peer_ln_pubkeys),
-        peer_ln_key_proofs: Default::default(),
+        peer_ln_key_proofs: Arc::clone(&peer_ln_key_proofs),
         ws_broadcast,
         ws_delivery_tx,
         pending_tx,

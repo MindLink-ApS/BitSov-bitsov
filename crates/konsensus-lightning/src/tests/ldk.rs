@@ -2561,7 +2561,9 @@ fn invoice_and_contact_generations_settle_independently_for_carried_sharers() {
                     contacts.settled(&[7; 32], failed);
                 }
                 if refresh {
-                    // Identical refreshes are new generations in both stores.
+                    // An identical invoice refresh is a new invoice generation;
+                    // an identical contact refresh keeps its generation, so the
+                    // failure below still cools it.
                     invoices.learn(key(4), &invoice);
                     contacts.learn(NodeId::from_bytes([4; 32]), Some(key(4)), &[hop(3, 34)]);
                 }
@@ -2588,11 +2590,9 @@ fn invoice_and_contact_generations_settle_independently_for_carried_sharers() {
             1,
             "carried upstream sharer, toward another payee"
         );
-        assert_eq!(
-            direct(4, 3).hints.is_empty(),
-            failed && !refresh,
-            "payee sharer"
-        );
+        // The payee's own share ended a hint that also carried 2->3: the
+        // contact in between is blamed, the payee's channels stay offered.
+        assert_eq!(direct(4, 3).hints.len(), 1, "payee sharer");
         assert_eq!(direct(5, 2).hints.len(), 1, "uncarried sharer survives");
     }
 }
@@ -2650,8 +2650,16 @@ fn route_hop_share_keeps_the_largest_inbound_channels_under_the_cap() {
     let got = inbound_route_hops(&channels);
     assert_eq!(got.len() as u64, cap);
     let scids: Vec<u64> = got.iter().map(|h| h.scid).collect();
-    let want: Vec<u64> = (0..cap).map(|k| cap + 8 - k).collect();
-    assert_eq!(scids, want, "largest inbound capacity first, smallest dropped");
+    let want: Vec<u64> = (9..=cap + 8).collect();
+    assert_eq!(scids, want, "the largest inbound channels, in channel order");
+    // A payment that only reorders the kept channels' inbound room leaves the
+    // shared list unchanged, so nothing is re-shared.
+    let mut swapped = channels.clone();
+    let (hi, lo) = (swapped.len() - 1, swapped.len() - 2);
+    let (a, b) = (swapped[hi].inbound_capacity_msat, swapped[lo].inbound_capacity_msat);
+    swapped[hi].inbound_capacity_msat = b;
+    swapped[lo].inbound_capacity_msat = a;
+    assert_eq!(inbound_route_hops(&swapped), got);
 }
 
 #[test]

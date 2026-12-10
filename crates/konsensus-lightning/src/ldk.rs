@@ -3820,7 +3820,12 @@ fn inbound_route_hops(
         .collect();
     hops.sort_by(|(ca, a), (cb, b)| cb.cmp(ca).then_with(|| (&a.src, a.scid).cmp(&(&b.src, b.scid))));
     hops.truncate(crate::contact_hops::MAX_HOPS_PER_CONTACT);
-    hops.into_iter().map(|(_, h)| h).collect()
+    // Capacity only picks which channels are shared. The list goes out in
+    // channel order, so a change in which channel has more inbound room is not
+    // re-shared (or seen by contacts) while the same channels are kept.
+    let mut hops: Vec<_> = hops.into_iter().map(|(_, h)| h).collect();
+    hops.sort_by(|a, b| (a.scid, &a.src).cmp(&(b.scid, &b.src)));
+    hops
 }
 
 /// File a paid invoice's private last hops under the key that signed it.

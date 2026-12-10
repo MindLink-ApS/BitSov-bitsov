@@ -2901,25 +2901,22 @@ async fn three_hop_line(recover: bool) {
         .count();
     let used_before = apps[0].used();
     let c_id = *apps[2].state.identity.node_id();
-    let mut cooled = (None, None);
     if recover {
-        // Start right after a fresh share from D, so a full interval is left
-        // for the failure, the cooldown and the refusal checks below.
-        let first = wallets[0].contact_route_generation(&d_id);
-        assert!(first.is_some(), "A holds D's hops after contact setup");
-        wait("a fresh periodic share from D", || async {
-            wallets[0].contact_route_generation(&d_id) != first
-        })
-        .await;
+        assert!(
+            wallets[0].contact_route_generation(&d_id).is_some()
+                && wallets[0].contact_route_generation(&c_id).is_some(),
+            "A holds D's and C's hops after contact setup"
+        );
         d_admits.store(false, Ordering::SeqCst);
         let failed = wallets[0]
             .keysend_with_fee_limit(&d_key, 2001, None, 100)
             .await
             .expect("dispatched over A--B--C--D with D's and C's shared hops");
-        // A failed payment cools the shares it carried toward its payee
-        // (D) only; they are not evicted.
+        // A failed payment cools the contacts in between toward its payee
+        // (C's share, toward D) and evicts nothing. The payee's own share is
+        // not cooled: D's hops are D's to give.
         wait(
-            "D refuses; A cools the hops that payment carried toward D",
+            "D refuses; A cools C's share toward D",
             || async {
                 wallets[0]
                     .get_payment_status(&failed.payment_hash)
@@ -2927,14 +2924,13 @@ async fn three_hop_line(recover: bool) {
                     .unwrap()
                     .status
                     == PaymentStatus::Failed
-                    && wallets[0].contact_route_cooling(&d_key, &d_id)
                     && wallets[0].contact_route_cooling(&d_key, &c_id)
             },
         )
         .await;
-        cooled = (
-            wallets[0].contact_route_generation(&d_id),
-            wallets[0].contact_route_generation(&c_id),
+        assert!(
+            !wallets[0].contact_route_cooling(&d_key, &d_id),
+            "the payee's own share is not cooled"
         );
         assert!(
             d_refused.load(Ordering::SeqCst) > 0,
@@ -2943,7 +2939,7 @@ async fn three_hop_line(recover: bool) {
         assert_eq!(
             apps[0].state.proven_ln_key(&d_id).await,
             Some(d_key.clone()),
-            "D's key proof is untouched; only its hops cool"
+            "D's key proof is untouched; only C's hops cool"
         );
     } else {
         // Valid identity binding, but deliberately missing Lightning-key proof:
@@ -2976,7 +2972,7 @@ async fn three_hop_line(recover: bool) {
         .await
     {
         Err(LightningError::PaymentNotDispatched(_)) => {}
-        other => panic!("without D's hops there is no route before dispatch: {other:?}"),
+        other => panic!("without the B--C--D legs there is no route before dispatch: {other:?}"),
     }
     let (status, refusal) = apps[0]
         .post(
@@ -3007,18 +3003,12 @@ async fn three_hop_line(recover: bool) {
     );
     if recover {
         d_admits.store(true, Ordering::SeqCst);
-        // The failed payment also carried C's share; C's watcher runs on its
-        // own phase. Both re-shares are new generations, which no cooldown
-        // covers, so the B--C--D legs come back.
-        wait(
-            "periodic re-shares restore D's and C's hops at A",
-            || async {
-                wallets[0].contact_route_generation(&d_id) != cooled.0
-                    && wallets[0].contact_route_generation(&c_id) != cooled.1
-                    && !wallets[0].contact_route_cooling(&d_key, &d_id)
-                    && !wallets[0].contact_route_cooling(&d_key, &c_id)
-            },
-        )
+        // An identical periodic re-share keeps C's generation and so its
+        // cooldown; the B--C leg comes back when the first-failure cooldown
+        // (30 s) runs out. Nothing was evicted, so nothing has to be re-learned.
+        wait("C's cooldown toward D runs out", || async {
+            !wallets[0].contact_route_cooling(&d_key, &c_id)
+        })
         .await;
         assert_eq!(
             wallets[3].inbound_route_hops().await,
