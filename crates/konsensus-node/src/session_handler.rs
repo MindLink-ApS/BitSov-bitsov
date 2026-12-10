@@ -726,7 +726,9 @@ async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Durat
                         let verified = handle_lightning_info_received(
                             &peer_id, &ln_pubkey, &identity_sig, &ln_key_sig, &peer_ln_pubkeys, &peer_ln_key_proofs,
                         ).await;
-                        learn_contact_route_hops(&peer_id, &route_hops, &peer_ln_pubkeys, &peer_ln_key_proofs, &lightning).await;
+                        learn_announced_route_hops(
+                            &peer_id, verified.as_deref(), &ln_key_sig, &route_hops, &peer_ln_pubkeys, &peer_ln_key_proofs, &lightning,
+                        ).await;
                         if let Some(ln_pubkey) = verified {
                             match funding_poll::record_inviter_lightning_info(
                                 storage.as_ref(),
@@ -3583,6 +3585,23 @@ mod session_race_two_node;
 #[cfg(test)]
 #[path = "tests/sim_many_nodes.rs"]
 mod sim_many_nodes;
+
+/// Hops travel only with the announcing frame's own key proof. A frame that
+/// keeps an earlier proof (same key, no valid proof this time) withdraws the
+/// peer's hops and never adds any: its list is taken as empty.
+async fn learn_announced_route_hops(
+    peer: &NodeId,
+    verified: Option<&str>,
+    ln_key_sig: &str,
+    hops: &[konsensus_core::traits::lightning::RouteHop],
+    keys: &tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>,
+    proofs: &tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>,
+    lightning: &Arc<dyn LightningProvider>,
+) {
+    let carried = verified.is_some_and(|key| key_proof::verify(peer, key, ln_key_sig));
+    let hops = if carried { hops } else { &[] };
+    learn_contact_route_hops(peer, hops, keys, proofs, lightning).await;
+}
 
 /// Every hop ends implicitly at this peer's proven key. Without a proven key
 /// (never proven, or proven for another key) this identity's old share is
