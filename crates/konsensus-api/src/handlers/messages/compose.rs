@@ -677,28 +677,59 @@ fn pay_admission_invoice<'a>(
 /// reachable; payee, amount, hash and the fee ceiling are unchanged. With no
 /// binding (a stranger, whose payee the invoice alone names), contact hops may
 /// only lead into the invoice's own hints that start at one of our sharers:
-/// never a free search toward a key the stranger chose. Any other binding was
-/// refused by the payee check before this point.
+/// never a free search toward a key the stranger chose. A key the contact
+/// signed only into an invoice binding (a stranger's admission invoice, bound
+/// before that admission is paid) takes the same anchored route: the payee
+/// check already matched the invoice to that key, and a plain payment would
+/// lose the hints a payee behind private channels needs. Any other binding
+/// was refused by the payee check before this point.
 async fn pay_contact_invoice(
     state: &AppState,
     peer_id: &NodeId,
     bolt11: &str,
     fee_ceiling_msat: u64,
 ) -> Result<PaymentDetails, LightningError> {
-    match binding_now(state, peer_id) {
-        Ok(Some(PeerLightningKey::Verified(key))) => {
+    // A busy binding map keeps the plain route, as before.
+    let route = match binding_now(state, peer_id) {
+        Ok(binding) => contact_invoice_route(binding.as_ref()),
+        Err(_) => ContactInvoiceRoute::Plain,
+    };
+    match route {
+        ContactInvoiceRoute::Contact(key) => {
             state
                 .lightning
                 .pay_contact_invoice_with_fee_limit(bolt11, fee_ceiling_msat, &key)
                 .await
         }
-        Ok(None) => {
+        ContactInvoiceRoute::Anchored => {
             state
                 .lightning
                 .pay_anchored_invoice_with_fee_limit(bolt11, fee_ceiling_msat)
                 .await
         }
-        _ => state.lightning.pay_invoice_with_fee_limit(bolt11, fee_ceiling_msat).await,
+        ContactInvoiceRoute::Plain => {
+            state.lightning.pay_invoice_with_fee_limit(bolt11, fee_ceiling_msat).await
+        }
+    }
+}
+
+/// How [`pay_contact_invoice`] routes a contact's invoice.
+#[derive(Debug, PartialEq, Eq)]
+enum ContactInvoiceRoute {
+    /// Contact hops toward the contact's verified key.
+    Contact(String),
+    /// Contact hops only into the invoice's own hints.
+    Anchored,
+    /// The wallet's plain invoice payment.
+    Plain,
+}
+
+/// The decision behind [`pay_contact_invoice`] for the contact's binding.
+fn contact_invoice_route(binding: Option<&PeerLightningKey>) -> ContactInvoiceRoute {
+    match binding {
+        Some(PeerLightningKey::Verified(key)) => ContactInvoiceRoute::Contact(key.clone()),
+        Some(PeerLightningKey::InvoiceBound(_)) | None => ContactInvoiceRoute::Anchored,
+        Some(PeerLightningKey::Unsigned) => ContactInvoiceRoute::Plain,
     }
 }
 
@@ -1172,6 +1203,26 @@ mod keysend_destination_tests {
         }
         assert_eq!(binding_refusal_reason("no route"), None);
         assert_eq!(binding_refusal_reason("disk_low"), None);
+    }
+
+    #[test]
+    fn a_contact_invoice_to_an_invoice_bound_key_takes_the_anchored_route() {
+        // A stranger's admission invoice binds its key before the admission
+        // is paid. The invoice still needs the anchored route, or a payee
+        // behind private channels loses the hints that reach it.
+        assert_eq!(
+            contact_invoice_route(Some(&PeerLightningKey::InvoiceBound(key("02")))),
+            ContactInvoiceRoute::Anchored
+        );
+        assert_eq!(contact_invoice_route(None), ContactInvoiceRoute::Anchored);
+        assert_eq!(
+            contact_invoice_route(Some(&PeerLightningKey::Verified(key("02")))),
+            ContactInvoiceRoute::Contact(key("02"))
+        );
+        assert_eq!(
+            contact_invoice_route(Some(&PeerLightningKey::Unsigned)),
+            ContactInvoiceRoute::Plain
+        );
     }
 
     #[test]
