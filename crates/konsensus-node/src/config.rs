@@ -412,6 +412,29 @@ pub struct NodeConfig {
     /// default. `#[serde(default)]` is mandatory (`deny_unknown_fields`).
     #[serde(default)]
     pub calls: CallsConfig,
+
+    /// Payments (`[payments]`). `#[serde(default)]` is mandatory
+    /// (`deny_unknown_fields`).
+    #[serde(default)]
+    pub payments: PaymentsConfig,
+}
+
+/// `[payments]`: how this node pays its contacts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaymentsConfig {
+    /// Pay a contact's invoice that carries no identity-signed binding of its
+    /// payee key, as nodes did before invoices carried one. Off by default:
+    /// such an invoice is refused ("contact must update") and nothing
+    /// is paid, because without the binding the contact could name any payee.
+    /// With it on, only a missing binding is let through, each such payment
+    /// is logged and counted; an invalid binding, a payee that differs from
+    /// the bound key, an unsigned key or a keysend destination are refused as
+    /// before. A compatibility switch for contacts that have not updated yet:
+    /// the owner decides when it is removed. Only the value `true` turns it
+    /// on, and any other value leaves it off.
+    #[serde(default, deserialize_with = "deserialize_fail_closed_switch", skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unbound_invoice_payee: bool,
 }
 
 /// Identity configuration — where the mnemonic is stored.
@@ -2634,6 +2657,7 @@ impl NodeConfig {
             relay: RelayConfig::default(),
             // No STUN responder unless the owner sets `[calls] stun_listen`.
             calls: CallsConfig::default(),
+            payments: PaymentsConfig::default(),
         }
     }
 }

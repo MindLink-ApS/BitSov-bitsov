@@ -683,7 +683,7 @@ pub(super) fn spawn_reader_task(
                         warn!(peer = %peer_id, error = %e, "failed to send InvoiceRequested control event");
                     }
                 }
-                Frame::InvoiceResponse { request_id, bolt11, payment_hash } => {
+                Frame::InvoiceResponse { request_id, bolt11, payment_hash, payee_binding } => {
                     debug!(
                         peer = %peer_id,
                         %request_id,
@@ -695,6 +695,7 @@ pub(super) fn spawn_reader_task(
                             request_id,
                             bolt11,
                             payment_hash,
+                            payee_binding,
                         })
                         .await
                     {

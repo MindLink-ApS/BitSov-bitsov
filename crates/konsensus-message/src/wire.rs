@@ -196,6 +196,10 @@ pub const MAX_STARTER_TXID_BYTES: usize = 128;
 /// handler still requires the compressed form.
 pub const MAX_LN_PUBKEY_BYTES: usize = 130;
 
+/// Max UTF-8 bytes of `InvoicePayeeBinding.sig_hex`: a 64-byte Ed25519
+/// signature as lowercase hex.
+pub const MAX_LN_BINDING_SIG_HEX_BYTES: usize = 128;
+
 /// Max UTF-8 bytes of `LightningInfo.ln_addr`.
 ///
 /// A 253-byte DNS hostname plus ':' and a five-digit port needs 259 bytes.
@@ -851,6 +855,20 @@ pub enum SovereigntyTier {
     T4,
 }
 
+/// The issuer's identity signature over the Lightning key an invoice pays,
+/// carried with `Frame::InvoiceResponse`. Same statement as the
+/// `LightningInfo` binding (`konsensus_core::lightning_binding`); the key and
+/// the signature are present or absent together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvoicePayeeBinding {
+    /// Compressed Lightning public key the invoice pays (hex).
+    #[serde(deserialize_with = "bounded::limited_string::<_, MAX_LN_PUBKEY_BYTES>")]
+    pub ln_pubkey: String,
+    /// Ed25519 signature by the issuer's identity key, lowercase hex.
+    #[serde(deserialize_with = "bounded::limited_string::<_, MAX_LN_BINDING_SIG_HEX_BYTES>")]
+    pub sig_hex: String,
+}
+
 /// Wire protocol frame — every message between nodes is one of these.
 ///
 /// After the Noise_XX handshake completes, the federation handshake exchanges
@@ -1013,6 +1031,11 @@ pub enum Frame {
         /// Payment hash (hex, 32 bytes).
         #[serde(deserialize_with = "bounded::limited_string::<_, MAX_PAYMENT_HASH_BYTES>")]
         payment_hash: String,
+        /// The issuer's identity-signed binding of the Lightning key this
+        /// invoice pays. Absent from peers that predate it; the payer decides
+        /// what an absent binding means.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payee_binding: Option<InvoicePayeeBinding>,
     },
 
     /// Error response to a RequestInvoice — sent when the recipient's Lightning
@@ -1942,6 +1965,7 @@ mod tests {
             request_id: "req-rt".into(),
             bolt11: "lnbc1...".into(),
             payment_hash: "a".repeat(64),
+            payee_binding: None,
         };
         let bytes = frame.to_bytes().unwrap();
         let decoded = Frame::from_bytes(&bytes).unwrap();
@@ -1950,7 +1974,9 @@ mod tests {
                 request_id,
                 bolt11,
                 payment_hash,
+                payee_binding,
             } => {
+                assert_eq!(payee_binding, None);
                 assert_eq!(request_id, "req-rt");
                 assert_eq!(bolt11, "lnbc1...");
                 assert_eq!(payment_hash.len(), 64);
@@ -1972,6 +1998,7 @@ mod tests {
             request_id: request_id.into(),
             bolt11: "lnbc250n1pj...".into(),
             payment_hash: "ab".repeat(32),
+            payee_binding: None,
         };
 
         // Both roundtrip correctly
@@ -1992,6 +2019,50 @@ mod tests {
         // The correlation IDs must match
         assert_eq!(req_id, resp_id);
         assert_eq!(req_id, "corr-test-uuid-12345");
+    }
+
+    /// The payee binding is optional in both directions: a frame from a
+    /// peer that predates it decodes with no binding, and a frame carrying
+    /// it still decodes for a peer whose `InvoiceResponse` has no such field.
+    #[test]
+    fn invoice_response_payee_binding_is_compatible_both_ways() {
+        // Old sender, new receiver.
+        let old = br#"{"InvoiceResponse":{"request_id":"r1","bolt11":"lnbc1","payment_hash":"ab"}}"#;
+        match Frame::from_bytes(old).unwrap() {
+            Frame::InvoiceResponse { payee_binding, .. } => assert_eq!(payee_binding, None),
+            _ => panic!("expected InvoiceResponse"),
+        }
+        // A frame without a binding serializes without the field.
+        let unbound = Frame::InvoiceResponse {
+            request_id: "r1".into(),
+            bolt11: "lnbc1".into(),
+            payment_hash: "ab".into(),
+            payee_binding: None,
+        };
+        let value: serde_json::Value = serde_json::from_slice(&unbound.to_bytes().unwrap()).unwrap();
+        assert!(value["InvoiceResponse"].get("payee_binding").is_none());
+
+        // New sender, new receiver.
+        let binding = InvoicePayeeBinding { ln_pubkey: format!("02{}", "ab".repeat(32)), sig_hex: "cd".repeat(64) };
+        let bound = Frame::InvoiceResponse {
+            request_id: "r2".into(),
+            bolt11: "lnbc2".into(),
+            payment_hash: "ef".into(),
+            payee_binding: Some(binding.clone()),
+        };
+        let bytes = bound.to_bytes().unwrap();
+        match Frame::from_bytes(&bytes).unwrap() {
+            Frame::InvoiceResponse { payee_binding, .. } => assert_eq!(payee_binding, Some(binding)),
+            _ => panic!("expected InvoiceResponse"),
+        }
+
+        // New sender, old receiver: the previous frame shape ignores the field.
+        #[derive(Deserialize)]
+        enum OldFrame {
+            InvoiceResponse { request_id: String, bolt11: String, payment_hash: String },
+        }
+        let OldFrame::InvoiceResponse { request_id, bolt11, payment_hash } = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!((request_id.as_str(), bolt11.as_str(), payment_hash.as_str()), ("r2", "lnbc2", "ef"));
     }
 
     #[test]
@@ -2831,6 +2902,7 @@ mod tests {
             request_id: "req-1".into(),
             bolt11: String::new(),
             payment_hash: "ab".into(),
+            payee_binding: None,
         };
         let bytes = frame.to_bytes().unwrap();
         let decoded = Frame::from_bytes(&bytes).unwrap();

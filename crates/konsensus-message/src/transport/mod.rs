@@ -303,6 +303,8 @@ pub enum ControlEvent {
         bolt11: String,
         /// Payment hash (hex).
         payment_hash: String,
+        /// The peer's identity-signed binding of the invoice's payee key, if sent.
+        payee_binding: Option<crate::wire::InvoicePayeeBinding>,
     },
 
     /// Peer reported an error creating the invoice we requested.

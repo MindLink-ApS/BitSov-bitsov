@@ -24,12 +24,13 @@ use konsensus_core::traits::lightning::{
 };
 use konsensus_core::types::{MessageId, NodeId, Recipient};
 use konsensus_crypto::ratchet_message_to_bytes;
-use konsensus_message::wire::Frame;
+use konsensus_message::wire::{Frame, InvoicePayeeBinding};
 
 use crate::audit::events;
 use crate::error::{ApiError, ObservedTip};
 use crate::handlers::utils::generate_valid_proof;
 use crate::invoice_refusal;
+use crate::membrane::InvoicePayeeRefusal;
 use crate::state::{AppState, InvoiceRequestOutcome, InvoiceResponseData, PeerLightningKey};
 use konsensus_core::lightning_binding::{
     REASON_CONTACT_MUST_UPDATE, REASON_DESTINATION_MISMATCH, REASON_NO_BINDING,
@@ -1176,18 +1177,41 @@ mod keysend_destination_tests {
     }
 }
 
-/// An invoice from a contact must be payable to the Lightning key their
-/// identity signed, when one is on record. An unsigned advertisement refuses
-/// the payment; no entry leaves the invoice's own payee as the only check.
+/// Check an invoice from a contact against the contact's identity-signed
+/// payee binding before anything is paid, and record a binding it carries.
+///
+/// `peer_id` is the contact being paid, never the connection that answered:
+/// callers refuse an answer from another connection first
+/// ([`invoice_carrier_refused`]). A binding sent with the invoice must verify
+/// for `peer_id` and name the invoice's payee; it then becomes the contact's
+/// verified key, replacing an unsigned or older one. Without one, only a
+/// payee equal to the contact's verified key is paid, unless the owner set
+/// `[payments] allow_unbound_invoice_payee` and no key is on record at all.
 async fn require_invoice_payee_bound(
     state: &AppState,
     peer_id: &NodeId,
+    binding: Option<&InvoicePayeeBinding>,
     invoice: &lightning_invoice::Bolt11Invoice,
     mismatch: &'static str,
 ) -> Result<(), ApiError> {
-    invoice_payee_reason(state, peer_id, invoice)
-        .await
-        .map_err(|reason| invoice_binding_error(reason, mismatch).unwrap_or(ApiError::Lightning(mismatch.into())))
+    bind_invoice_payee(state, peer_id, binding, invoice).await.map_err(|reason| {
+        let counted = match reason {
+            INVOICE_BINDING_INVALID => InvoicePayeeRefusal::Invalid,
+            INVOICE_PAYEE_MISMATCH => InvoicePayeeRefusal::Mismatch,
+            _ => InvoicePayeeRefusal::Missing,
+        };
+        state.audit_log.membrane().invoice_payee_refused(counted);
+        tracing::warn!(peer = %peer_id, reason, "invoice refused by its payee binding; nothing was paid");
+        invoice_binding_error(reason, mismatch).unwrap_or(ApiError::Lightning(mismatch.into()))
+    })
+}
+
+/// An invoice answered by a connection other than the contact's own: counted
+/// and refused before its binding is looked at, so another peer's valid
+/// binding never authorises paying that peer.
+fn invoice_carrier_refused(state: &AppState, peer_id: &NodeId, carrier: &NodeId) {
+    state.audit_log.membrane().invoice_payee_refused(InvoicePayeeRefusal::Carrier);
+    tracing::warn!(peer = %peer_id, %carrier, "invoice answered by another connection; nothing was paid");
 }
 
 /// Internal marker for a refused invoice whose payee is not the contact's
@@ -1195,41 +1219,78 @@ async fn require_invoice_payee_bound(
 /// future and is mapped back to the caller's mismatch error; never shown.
 const INVOICE_PAYEE_MISMATCH: &str = "invoice_payee_mismatch";
 
-/// Read the contact's current binding and decide whether `invoice` may be
-/// paid. Called when the invoice is validated; the dispatch future decides
-/// again through [`invoice_payee_reason_now`], so a binding that turns
-/// `Unsigned` or moves to another key while the payment is being prepared
-/// still refuses it before the wallet sees it.
-async fn invoice_payee_reason(
+/// Internal marker for an invoice whose payee binding does not verify for
+/// the contact. Refused whatever `[payments] allow_unbound_invoice_payee` says.
+const INVOICE_BINDING_INVALID: &str = "invoice_binding_invalid";
+
+/// The decision behind [`require_invoice_payee_bound`], made and recorded
+/// under the binding lock. The error is the fixed refusal reason.
+async fn bind_invoice_payee(
     state: &AppState,
     peer_id: &NodeId,
+    binding: Option<&InvoicePayeeBinding>,
     invoice: &lightning_invoice::Bolt11Invoice,
 ) -> Result<(), &'static str> {
-    let binding = state.peer_ln_pubkeys.lock().await.get(peer_id).cloned();
-    invoice_payee_allowed(binding.as_ref(), invoice)
+    let mut bindings = state.peer_ln_pubkeys.lock().await;
+    let Some(binding) = binding else {
+        return invoice_payee_allowed(bindings.get(peer_id), invoice, state.allow_unbound_invoice_payee);
+    };
+    let key = konsensus_core::lightning_binding::verify_hex(peer_id, &binding.ln_pubkey, &binding.sig_hex)
+        .map_err(|_| INVOICE_BINDING_INVALID)?;
+    if !invoice_payee_is(invoice, &key) {
+        return Err(INVOICE_PAYEE_MISMATCH);
+    }
+    match bindings.get(peer_id) {
+        Some(PeerLightningKey::Verified(stored)) if stored.eq_ignore_ascii_case(&key) => {}
+        Some(PeerLightningKey::Verified(stored)) => {
+            tracing::info!(peer = %peer_id, old = %stored, new = %key, "contact's Lightning key rotated by a signed invoice binding");
+            bindings.insert(*peer_id, PeerLightningKey::Verified(key));
+        }
+        Some(PeerLightningKey::Unsigned) | None => {
+            bindings.insert(*peer_id, PeerLightningKey::Verified(key));
+        }
+    }
+    Ok(())
 }
 
-/// [`invoice_payee_reason`] at the dispatch boundary: the binding is read
-/// without waiting, and [`BINDING_BUSY`] refuses when it cannot be.
+/// The contact's binding at the dispatch boundary: read without waiting, and
+/// [`BINDING_BUSY`] refuses when it cannot be. A binding that turned
+/// `Unsigned` or moved to another key while the payment was being prepared
+/// still refuses it before the wallet sees it. An invoice paid with no
+/// binding at all (only with the compatibility switch on) is logged and
+/// counted here, where it is handed to the wallet.
 fn invoice_payee_reason_now(
     state: &AppState,
     peer_id: &NodeId,
     invoice: &lightning_invoice::Bolt11Invoice,
 ) -> Result<(), &'static str> {
     let binding = binding_now(state, peer_id)?;
-    invoice_payee_allowed(binding.as_ref(), invoice)
+    invoice_payee_allowed(binding.as_ref(), invoice, state.allow_unbound_invoice_payee)?;
+    if binding.is_none() {
+        state.audit_log.membrane().invoice_payee_unbound_paid();
+        tracing::warn!(
+            peer = %peer_id,
+            amount_msat = invoice.amount_milli_satoshis(),
+            "paying an invoice with no payee binding ([payments] allow_unbound_invoice_payee is on)"
+        );
+    }
+    Ok(())
 }
 
-/// The decision behind [`invoice_payee_reason`].
+/// Whether `invoice` may be paid against the contact's stored binding alone
+/// (no binding sent with it). Only a verified key equal to the payee is
+/// paid; with nothing on record, only when `allow_unbound` is set.
 fn invoice_payee_allowed(
     binding: Option<&PeerLightningKey>,
     invoice: &lightning_invoice::Bolt11Invoice,
+    allow_unbound: bool,
 ) -> Result<(), &'static str> {
     match binding {
         Some(PeerLightningKey::Verified(key)) if invoice_payee_is(invoice, key) => Ok(()),
         Some(PeerLightningKey::Verified(_)) => Err(INVOICE_PAYEE_MISMATCH),
         Some(PeerLightningKey::Unsigned) => Err(REASON_CONTACT_MUST_UPDATE),
-        None => Ok(()),
+        None if allow_unbound => Ok(()),
+        None => Err(REASON_CONTACT_MUST_UPDATE),
     }
 }
 
@@ -1237,10 +1298,67 @@ fn invoice_payee_allowed(
 fn invoice_binding_error(reason: &str, mismatch: &'static str) -> Option<ApiError> {
     match reason {
         INVOICE_PAYEE_MISMATCH => Some(ApiError::Lightning(mismatch.into())),
+        INVOICE_BINDING_INVALID => Some(ApiError::Lightning(
+            "the contact's invoice payee binding does not verify; nothing was paid".into(),
+        )),
         REASON_CONTACT_MUST_UPDATE => Some(ApiError::PeerNotReady {
             reason: REASON_CONTACT_MUST_UPDATE,
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod invoice_payee_tests {
+    use super::*;
+
+    async fn invoice() -> lightning_invoice::Bolt11Invoice {
+        konsensus_lightning::MockLightningProvider::new()
+            .create_invoice(1_000, "payee", 60)
+            .await
+            .unwrap()
+            .bolt11
+            .parse()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn no_binding_is_refused_unless_unbound_payees_are_allowed() {
+        let invoice = invoice().await;
+        assert_eq!(invoice_payee_allowed(None, &invoice, false), Err(REASON_CONTACT_MUST_UPDATE));
+        assert_eq!(invoice_payee_allowed(None, &invoice, true), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn the_switch_relaxes_nothing_but_a_missing_binding() {
+        let invoice = invoice().await;
+        let payee = invoice.recover_payee_pub_key().to_string();
+        let other = format!("02{}", "ab".repeat(32));
+        for allow_unbound in [false, true] {
+            assert_eq!(
+                invoice_payee_allowed(Some(&PeerLightningKey::Verified(payee.to_ascii_uppercase())), &invoice, allow_unbound),
+                Ok(())
+            );
+            assert_eq!(
+                invoice_payee_allowed(Some(&PeerLightningKey::Verified(other.clone())), &invoice, allow_unbound),
+                Err(INVOICE_PAYEE_MISMATCH)
+            );
+            assert_eq!(
+                invoice_payee_allowed(Some(&PeerLightningKey::Unsigned), &invoice, allow_unbound),
+                Err(REASON_CONTACT_MUST_UPDATE)
+            );
+        }
+    }
+
+    #[test]
+    fn binding_refusals_map_to_fixed_errors() {
+        assert!(matches!(
+            invoice_binding_error(REASON_CONTACT_MUST_UPDATE, "m"),
+            Some(ApiError::PeerNotReady { reason: REASON_CONTACT_MUST_UPDATE })
+        ));
+        assert!(matches!(invoice_binding_error(INVOICE_PAYEE_MISMATCH, "m"), Some(ApiError::Lightning(m)) if m == "m"));
+        assert!(matches!(invoice_binding_error(INVOICE_BINDING_INVALID, "m"), Some(ApiError::Lightning(_))));
+        assert!(invoice_binding_error("no route", "m").is_none());
     }
 }
 
@@ -1391,6 +1509,9 @@ async fn create_payment_proof_via_invoice(
     // recipient a fraction of a second ahead of NTP cannot stall a paid
     // message the way the admission path used to. Expired invoices stay
     // refused; do not add a skew that would keep them payable.
+    if response.recipient != *peer_id {
+        invoice_carrier_refused(state, peer_id, &response.recipient);
+    }
     if response.recipient != *peer_id || response.payment_hash != invoice.payment_hash().to_string() || invoice.is_expired() {
         return Err(ApiError::Lightning("recipient invoice provenance/hash/expiry mismatch".into()));
     }
@@ -1398,6 +1519,7 @@ async fn create_payment_proof_via_invoice(
     require_invoice_payee_bound(
         state,
         peer_id,
+        response.payee_binding.as_ref(),
         &invoice,
         "invoice payee does not match recipient",
     )
@@ -2537,6 +2659,7 @@ async fn validate_admission_invoice(
     // The Noise session authenticates the target that authorized this invoice.
     // Do not trust the UUID alone: a different peer cannot redirect payment.
     if response.recipient != *peer_id {
+        invoice_carrier_refused(state, peer_id, &response.recipient);
         return Err(ApiError::Lightning(
             "admission invoice came from another recipient".into(),
         ));
@@ -2580,6 +2703,7 @@ async fn validate_admission_invoice(
     require_invoice_payee_bound(
         state,
         peer_id,
+        response.payee_binding.as_ref(),
         &invoice,
         "admission invoice payee does not match recipient",
     )

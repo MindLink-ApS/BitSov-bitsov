@@ -459,6 +459,7 @@ async fn staged_send_consumes_success_and_failure_but_cap_refusal_preserves_uplo
             let invoice =
                 futures::executor::block_on(payee.create_invoice(amount, "file", 60)).unwrap();
             Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
                 recipient: peer,
                 bolt11: invoice.bolt11,
                 payment_hash: invoice.payment_hash,
@@ -608,6 +609,7 @@ async fn stalled_staged_send_times_out_unknown_and_releases_blob() {
                 let invoice =
                     futures::executor::block_on(payee.create_invoice(amount, "file", 60)).unwrap();
                 Some(konsensus_api::state::InvoiceResponseData {
+                    payee_binding: None,
                     recipient: peer,
                     bolt11: invoice.bolt11,
                     payment_hash: invoice.payment_hash,

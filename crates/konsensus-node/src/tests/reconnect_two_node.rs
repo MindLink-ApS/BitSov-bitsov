@@ -295,6 +295,7 @@ async fn start_sender(
     let invoice_requests: InvoiceRequests = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let state = Arc::new(konsensus_api::AppState {
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: false,
         starter: Default::default(),
         file_staging: Default::default(),
         identity: Arc::clone(identity),
@@ -359,12 +360,14 @@ async fn start_sender(
                     request_id,
                     bolt11,
                     payment_hash,
+                    payee_binding,
                 } => {
                     handle_invoice_response(
                         &peer_id,
                         &request_id,
                         bolt11,
                         payment_hash,
+                        payee_binding,
                         &invoice_requests,
                     )
                     .await;
@@ -464,6 +467,7 @@ async fn start_recipient(
         let lightning = Arc::clone(&lightning);
         let pricing = Arc::clone(&pricing);
         let recipient = *identity.node_id();
+        let signer = Arc::clone(identity);
         let sessions = Arc::clone(sessions);
         tokio::spawn(async move {
             let mut last_refusal = crate::invoice_refusals::RefusalLimits::default();
@@ -512,6 +516,7 @@ async fn start_recipient(
                         0,
                         &mut peer_invoices,
                         &sessions,
+                        &signer,
                     )
                     .await;
                 }

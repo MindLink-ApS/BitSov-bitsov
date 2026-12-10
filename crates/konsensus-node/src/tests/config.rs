@@ -4274,6 +4274,33 @@ backend = "sqlite"
 }
 
 #[test]
+fn unbound_invoice_payee_is_refused_unless_set_to_true() {
+    let base = r#"
+[identity]
+mnemonic_file = "/tmp/m.txt"
+[network]
+[lightning]
+backend = "mock"
+[chain]
+backend = "mock"
+[storage]
+backend = "sqlite"
+"#;
+    let unset: NodeConfig = toml::from_str(base).unwrap();
+    assert!(!unset.payments.allow_unbound_invoice_payee);
+    assert!(!crate::config::PaymentsConfig::default().allow_unbound_invoice_payee);
+    let on: NodeConfig = toml::from_str(&format!("{base}\n[payments]\nallow_unbound_invoice_payee = true\n")).unwrap();
+    assert!(on.payments.allow_unbound_invoice_payee);
+    for value in ["false", "\"true\"", "\"yes\"", "1", "[true]", "{ on = true }"] {
+        let parsed: NodeConfig = toml::from_str(&format!("{base}\n[payments]\nallow_unbound_invoice_payee = {value}\n"))
+            .unwrap_or_else(|e| panic!("{value}: {e}"));
+        assert!(!parsed.payments.allow_unbound_invoice_payee, "{value} must keep unbound invoices refused");
+    }
+    assert!(toml::from_str::<NodeConfig>(&format!("{base}\n[payments]\nallow_unbound = true\n")).is_err());
+    assert!(!toml::to_string(&unset.payments).unwrap().contains("allow_unbound_invoice_payee"));
+}
+
+#[test]
 fn standing_allowance_is_off_unless_set_to_true() {
     let base = r#"
 [identity]

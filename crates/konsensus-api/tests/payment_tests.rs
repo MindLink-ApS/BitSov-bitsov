@@ -340,6 +340,7 @@ async fn pricing_own_chain_aware_reports_mode() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -862,6 +863,7 @@ async fn invoice_request_oneshot_channel_works() {
 
     // Simulate receiving an InvoiceResponse (what main.rs would do).
     let data = konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
                 recipient: *state.identity.node_id(),
         bolt11: "lnbc250n1pj...test".into(),
         payment_hash: "ab".repeat(32),
@@ -908,6 +910,7 @@ async fn invoice_request_timeout_cleanup() {
         .expect("should be in map");
 
     let data = konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
                 recipient: *state.identity.node_id(),
         bolt11: "lnbc...".into(),
         payment_hash: "ab".repeat(32),
@@ -1377,6 +1380,7 @@ async fn health_lightning_unavailable_shows_null_balance() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -1889,6 +1893,7 @@ async fn chain_status_with_failing_provider() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -2014,6 +2019,7 @@ async fn chain_status_partial_failure() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -2358,6 +2364,7 @@ async fn send_onchain_broadcast_unconfirmed_returns_202() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,

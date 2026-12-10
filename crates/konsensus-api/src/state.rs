@@ -294,6 +294,12 @@ pub struct AppState {
     /// for that call (to a peer that advertises it), and issues such invoices.
     pub call_hangup_invoice: bool,
 
+    /// `[payments] allow_unbound_invoice_payee`, off by default. When on, a
+    /// contact's invoice that carries no identity-signed payee binding is
+    /// paid (logged and counted) instead of refused. Nothing else is relaxed.
+    /// A compatibility switch: the owner decides when it is removed.
+    pub allow_unbound_invoice_payee: bool,
+
     /// Validated `[network] stun_server` as `host:port` (no `stun:` prefix),
     /// used for `/status` `stun_url` when the node's own responder has no
     /// dialable public host. `None` when unset or invalid at config load.
@@ -326,6 +332,10 @@ pub struct InvoiceResponseData {
     pub bolt11: String,
     /// Payment hash (hex) from the recipient's invoice.
     pub payment_hash: String,
+    /// The recipient's identity-signed binding of the invoice's payee key,
+    /// when it sent one. Checked against the contact being paid, never
+    /// against `recipient`.
+    pub payee_binding: Option<konsensus_message::wire::InvoicePayeeBinding>,
 }
 
 impl AppState {

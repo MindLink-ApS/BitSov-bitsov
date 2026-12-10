@@ -600,6 +600,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
 
     let state = Arc::new(konsensus_api::AppState {
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: false,
         starter: Default::default(),
         identity: Arc::clone(&identity),
         storage: Arc::clone(&storage),
@@ -1394,6 +1395,13 @@ async fn m8_paid_payee_gets_no_peer_exchange_lightning_or_gossip() {
     assert_eq!(status, StatusCode::OK, "{body}");
     net.payee.delivered_once("hello").await;
     assert!(net.payer.paid_on_connection(&payee).await);
+    // The paid invoices carried the payee's signed binding, which the payer
+    // recorded. The unprivileged frames below must leave it unchanged.
+    let bound = net.payer.peer_ln_pubkeys.lock().await.get(&payee).cloned();
+    assert!(
+        matches!(&bound, Some(konsensus_core::lightning_binding::PeerLightningKey::Verified(_))),
+        "{bound:?}"
+    );
 
     let before = net.payer.refused();
     let gossip = {
@@ -1446,8 +1454,9 @@ async fn m8_paid_payee_gets_no_peer_exchange_lightning_or_gossip() {
         },
     )
     .await;
-    assert!(
-        !net.payer.peer_ln_pubkeys.lock().await.contains_key(&payee),
+    assert_eq!(
+        net.payer.peer_ln_pubkeys.lock().await.get(&payee).cloned(),
+        bound,
         "onboarding write from a payee"
     );
     net.stop();
@@ -1486,6 +1495,7 @@ async fn m12_a_quote_from_someone_else_is_refused_and_promotes_nothing() {
                     request_id: format!("v1:{x}:{payer}:0:forged"),
                     bolt11: invoice.bolt11.clone(),
                     payment_hash: invoice.payment_hash.clone(),
+                    payee_binding: None,
                 },
             )
             .await

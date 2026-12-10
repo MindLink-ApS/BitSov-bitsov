@@ -5,6 +5,20 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- A contact's invoice is now paid only to a Lightning key the contact's
+  identity signed. Every invoice a node issues to a peer (admission, message,
+  call block, call hangup) carries an optional `payee_binding` (the same
+  signature as `LightningInfo`). The payer verifies it against the contact it
+  is paying, requires the invoice to pay that key and records it as the
+  contact's verified key (a different signed key replaces an older one, logged
+  as a rotation). An invoice without a binding is paid only to a verified key
+  already on record; otherwise it is refused with 503 and the existing
+  "contact must update" reason, and nothing is paid, which until now let a contact name any payee, first contact
+  included. New switch `[payments] allow_unbound_invoice_payee` (off by
+  default) pays such invoices from contacts that have not updated yet, with a
+  warning and a count per payment; it never lets an invalid binding, another
+  connection's answer or a different payee through. The owner decides when the
+  switch is removed. `GET /api/v1/membrane` adds `invoice_payee` counts.
 - On a box that reads its password from a file or descriptor with `[pairing]
   unattended_device_approvals = true`, the enrolled owner devices are now the
   approval root, not the password: every owner device added or removed after

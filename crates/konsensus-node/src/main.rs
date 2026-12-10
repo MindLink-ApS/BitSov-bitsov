@@ -2020,6 +2020,9 @@ async fn start_node_services<'a>(
     let device_refusals = konsensus_api::calls::recover_devices(node.storage().as_ref()).await
         .context("incoming call device recovery failed")?;
 
+    if config.payments.allow_unbound_invoice_payee {
+        warn!("[payments] allow_unbound_invoice_payee is on: invoices without a payee binding will be paid");
+    }
     let api_state = Arc::new(konsensus_api::AppState {
         starter: config.starter_settings(),
         identity: Arc::clone(node.identity()),
@@ -2091,6 +2094,7 @@ async fn start_node_services<'a>(
         max_call_minutes: config.calls.max_call_minutes,
         call_reply_free: config.calls.call_reply_free_v1,
         call_hangup_invoice: config.calls.call_hangup_invoice_v1,
+        allow_unbound_invoice_payee: config.payments.allow_unbound_invoice_payee,
         stun_port: stun_socket
             .as_ref()
             .and_then(|s| s.local_addr().ok())

@@ -129,6 +129,16 @@ pub fn verify(node_id: &NodeId, ln_pubkey: &str, signature: &[u8]) -> Result<Str
     canonical_ln_pubkey(ln_pubkey)
 }
 
+/// [`verify`] for a signature carried as hex (an invoice's payee binding).
+/// Only exactly [`SIGNATURE_LEN`] bytes of lowercase hex are accepted.
+pub fn verify_hex(node_id: &NodeId, ln_pubkey: &str, sig_hex: &str) -> Result<String, BindingError> {
+    if sig_hex.len() != SIGNATURE_LEN * 2 || !sig_hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(BindingError::MalformedSignature);
+    }
+    let signature = hex::decode(sig_hex).map_err(|_| BindingError::MalformedSignature)?;
+    verify(node_id, ln_pubkey, &signature)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,6 +220,31 @@ mod tests {
         assert_eq!(
             &bytes[DOMAIN_V1.len()..DOMAIN_V1.len() + 32],
             id.node_id().as_bytes()
+        );
+    }
+
+    #[test]
+    fn hex_signature_verifies_like_bytes() {
+        let id = identity();
+        let key = ln_key("02", "ab");
+        let sig_hex = hex::encode(sign(&id, &key).unwrap());
+        assert_eq!(verify_hex(id.node_id(), &key, &sig_hex).unwrap(), key);
+        let other = identity();
+        assert_eq!(
+            verify_hex(other.node_id(), &key, &sig_hex),
+            Err(BindingError::InvalidSignature)
+        );
+        assert_eq!(
+            verify_hex(id.node_id(), &key, &sig_hex.to_ascii_uppercase()),
+            Err(BindingError::MalformedSignature)
+        );
+        assert_eq!(
+            verify_hex(id.node_id(), &key, &sig_hex[..126]),
+            Err(BindingError::MalformedSignature)
+        );
+        assert_eq!(
+            verify_hex(id.node_id(), &key, &format!("{}zz", &sig_hex[..126])),
+            Err(BindingError::MalformedSignature)
         );
     }
 
