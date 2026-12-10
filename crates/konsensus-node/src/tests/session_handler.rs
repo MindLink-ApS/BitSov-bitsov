@@ -8446,13 +8446,16 @@ async fn contact_hops_require_the_lightning_keys_proof_and_clear_on_key_change()
     assert!(store.0.lock().unwrap().is_empty());
     learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
     // The same key again without a proof (one failed signature on the owner's
-    // side) keeps the proof and the hops; the owner withdraws with an empty list.
+    // side) keeps the proof, but that frame's hops withdraw and never add.
     let sig = lightning_binding::sign(&owner, &key).unwrap();
-    handle_lightning_info_received(owner.node_id(), &key, &sig, "", &keys, &proofs).await;
-    learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
-    assert_eq!(store.0.lock().unwrap().get(owner.node_id()), Some(&hops), "same key: proof kept");
-    learn_contact_route_hops(owner.node_id(), &[], &keys, &proofs, &lightning).await;
-    assert!(store.0.lock().unwrap().is_empty(), "an empty list withdraws");
+    let verified = handle_lightning_info_received(owner.node_id(), &key, &sig, "", &keys, &proofs).await;
+    learn_announced_route_hops(owner.node_id(), verified.as_deref(), "", &hops, &keys, &proofs, &lightning).await;
+    assert!(store.0.lock().unwrap().is_empty(), "an unproven frame's hops withdraw");
+    assert_eq!(proofs.lock().await.get(owner.node_id()), Some(&key), "same key: proof kept");
+    // The next proven frame shares again.
+    let verified = handle_lightning_info_received(owner.node_id(), &key, &sig, &owner_proof, &keys, &proofs).await;
+    learn_announced_route_hops(owner.node_id(), verified.as_deref(), &owner_proof, &hops, &keys, &proofs, &lightning).await;
+    assert_eq!(store.0.lock().unwrap().get(owner.node_id()), Some(&hops), "proven frame adds hops");
     // A rotated key without its proof is unproven: old and new hops are cleared.
     learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
     let (_, rotated) = proving_ln_key(44);

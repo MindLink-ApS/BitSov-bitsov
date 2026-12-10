@@ -2819,6 +2819,8 @@ async fn real_ldk_regtest_three_hop_line() {
     let binding = lightning_binding::sign(&apps[3].state.identity, &d_key).unwrap();
     // Valid identity binding, but deliberately missing Lightning-key proof:
     // the authenticated announcement must withdraw D's previously stored hops.
+    // D's proof of the same key stays (a failed signature must not unprove it);
+    // the no-route checks below show the hops are gone.
     apps[3]
         .transport
         .send_frame(
@@ -2834,10 +2836,11 @@ async fn real_ldk_regtest_three_hop_line() {
         .await
         .unwrap();
     flush_info(&apps[3], &apps[0]).await;
-    wait("D proof withdrawn at A", || async {
-        apps[0].state.proven_ln_key(&d_id).await.is_none()
-    })
-    .await;
+    assert_eq!(
+        apps[0].state.proven_ln_key(&d_id).await,
+        Some(d_key.clone()),
+        "D's proof of the same key is kept"
+    );
     let paid_before = settled_outgoing(&wallets[0]).await.len();
     let received_before = wallets[3]
         .list_payments(500)
