@@ -3700,6 +3700,7 @@ fn invoice_is_from(invoice: &ldk_node::lightning_invoice::Bolt11Invoice, key: &s
 /// stale or false share cannot block a payment the invoice alone can route.
 /// Carried shares are tracked like keysend's, so a failed payment cools them
 /// toward this invoice's payee.
+#[cfg(test)]
 fn dispatch_contact_invoice_with_fee_limit<E>(
     invoice: &ldk_node::lightning_invoice::Bolt11Invoice,
     max_fee_msat: u64,
