@@ -2691,12 +2691,17 @@ async fn real_ldk_regtest_three_hop_first_contact_from_a_stranger() {
 /// through a [`Gate`] each (A's view of D, D's view of A). With `stranger`,
 /// D never admits A: the helper checks A's paid first contact to D and
 /// returns right after it, with no other contact settled.
+///
+/// Fields drop in declaration order, so a `Line` dropped whole stops the apps
+/// and nodes before their data directories are removed and before the chain
+/// they sync from stops. The other way round, LDK fails to persist during
+/// shutdown and panics in its destructor.
 struct Line {
-    _chain: infra::Chain,
-    _dirs: [tempfile::TempDir; 4],
-    wallets: Vec<Arc<LdkProvider>>,
-    apps: Vec<app::App>,
     ad_gates: Option<[Gate; 2]>,
+    apps: Vec<app::App>,
+    wallets: Vec<Arc<LdkProvider>>,
+    _dirs: [tempfile::TempDir; 4],
+    _chain: infra::Chain,
 }
 
 /// A loopback TCP gate in front of one node's messaging listener. Open, it
