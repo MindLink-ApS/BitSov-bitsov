@@ -602,6 +602,11 @@ pub(super) fn spawn_reader_task(
             let (privileged, bought, session_control, source_ip) = {
                 let mut state = conn.lock().await;
                 state.last_recv = Instant::now();
+                debug_assert_eq!(
+                    state.privileged,
+                    conn.is_privileged(),
+                    "privilege is only set through Connection::mark_privileged"
+                );
                 let paid = conn.admission_paid.load(std::sync::atomic::Ordering::Acquire);
                 let bought = state.privileged || paid;
                 let session_control = bought || conn.session_repair_active();

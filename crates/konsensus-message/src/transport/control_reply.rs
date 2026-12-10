@@ -27,6 +27,8 @@ impl Connection {
     pub(super) fn is_privileged(&self) -> bool {
         self.privileged.load(Ordering::Acquire)
     }
+    /// The only write of `state.privileged`: it and the flag
+    /// [`NoiseTransport::privileged_connections`] reads always move together.
     pub(super) fn mark_privileged(&self, state: &mut PeerConnection) -> bool {
         let changed = !state.privileged;
         state.privileged = true;
@@ -126,8 +128,11 @@ impl Connection {
     pub(super) async fn privileged_after_register(&self, peer: &NodeId, whitelist: &SharedWhitelist) -> bool {
         let listed = whitelist.read().await.contains(peer);
         let mut state = self.lock().await;
-        if listed && !state.privileged {
-            state.privileged = true;
+        // Through `mark_privileged`, so the flag `privileged_connections`
+        // reads (and with it our Lightning info and route-hop shares to this
+        // peer) agrees with `state`. Setting only `state` left a link both
+        // sides held as privileged that we never shared our key proof on.
+        if listed && self.mark_privileged(&mut state) {
             info!(peer = %peer, "peer whitelisted during its handshake: registered privileged");
         }
         state.privileged
