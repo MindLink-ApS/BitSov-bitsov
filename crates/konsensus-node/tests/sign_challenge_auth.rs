@@ -34,6 +34,7 @@ async fn owner_router(identity: Arc<NodeIdentity>) -> axum::Router {
         call_hangup_invoice: false,
         allow_unbound_invoice_payee: false,
         starter: Default::default(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         identity: Arc::clone(&identity),
         storage: Arc::new(konsensus_storage::SqliteStorage::in_memory().await.unwrap()),

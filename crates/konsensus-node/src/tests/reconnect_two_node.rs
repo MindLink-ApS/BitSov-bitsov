@@ -297,6 +297,7 @@ async fn start_sender(
         call_hangup_invoice: false,
         allow_unbound_invoice_payee: false,
         starter: Default::default(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         identity: Arc::clone(identity),
         storage: storage().await,

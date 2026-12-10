@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -63,11 +63,26 @@ pub struct WsDeliveryStatus {
     pub reason: Option<String>,
 }
 
+/// Volatile message state owned by one node. AppState clones share this state;
+/// independently constructed nodes and restarted nodes start with empty caches.
+#[derive(Default)]
+pub struct MessageRuntime {
+    pub(crate) admission_ledger: Mutex<crate::handlers::messages::AdmissionLedger>,
+    pub(crate) admission_locks: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) eager_offers: Mutex<konsensus_message::EagerOfferLimiter>,
+    pub(crate) admission_quotes: Mutex<HashMap<NodeId, crate::handlers::messages::CachedQuote>>,
+    pub(crate) operation_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    pub(crate) resend_paces: Mutex<HashMap<String, crate::handlers::messages::operations::Pace>>,
+    pub(crate) held_admission: tokio::sync::Mutex<()>,
+}
+
 /// Shared state for the API server.
 ///
 /// All fields are `Arc`-wrapped so cloning is cheap (required by Axum).
 #[derive(Clone)]
 pub struct AppState {
+    /// Per-node admission, quote, operation and held-delivery coordination.
+    pub message_runtime: Arc<MessageRuntime>,
     pub starter: crate::handlers::starter_channel::StarterSettings,
     /// The node's cryptographic identity.
     pub identity: Arc<NodeIdentity>,

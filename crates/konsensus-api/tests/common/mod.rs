@@ -1583,6 +1583,7 @@ pub fn test_state() -> Arc<AppState> {
         transport: Arc::new(StubTransport),
         session_manager,
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -1627,6 +1628,16 @@ pub fn test_state() -> Arc<AppState> {
     })
 }
 
+/// A separately constructed node, with its own identity and session manager.
+pub fn independent_test_state() -> Arc<AppState> {
+    let mut state = (*test_state()).clone();
+    state.identity = Arc::new(NodeIdentity::generate().unwrap().1);
+    state.session_manager = Arc::new(konsensus_crypto::SessionManager::new(Arc::clone(
+        &state.identity,
+    )));
+    Arc::new(state)
+}
+
 /// Fixed AES master key for the plaintext cache in cipher-enabled tests.
 pub const TEST_PLAINTEXT_KEY: [u8; 32] = [0x11u8; 32];
 
@@ -1658,6 +1669,7 @@ pub fn test_state_with_storage_and_cipher(storage: Arc<dyn Storage>) -> Arc<AppS
         transport: Arc::new(StubTransport),
         session_manager,
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -1719,6 +1731,7 @@ pub fn test_state_with_storage(storage: Arc<dyn Storage>) -> Arc<AppState> {
         transport: Arc::new(StubTransport),
         session_manager,
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -1790,6 +1803,7 @@ pub fn test_state_with_content_dir(dir: std::path::PathBuf) -> Arc<AppState> {
         transport: Arc::new(StubTransport),
         session_manager,
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -1851,6 +1865,7 @@ pub fn test_state_with_data_dir(dir: std::path::PathBuf) -> Arc<AppState> {
         transport: Arc::new(StubTransport),
         session_manager,
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -2192,6 +2207,7 @@ pub fn test_state_with_gossip() -> Arc<AppState> {
         transport: Arc::new(StubTransport),
         session_manager,
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -2459,6 +2475,7 @@ pub fn test_state_with_lightning_and_storage(
         transport: Arc::new(StubTransport),
         session_manager,
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
