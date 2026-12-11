@@ -118,6 +118,39 @@ async fn no_price_from_the_recipient_pays_nothing() {
     assert!(stub.sent_envelopes.lock().unwrap().is_empty(), "nothing was sent");
 }
 
+/// A capped chat to a contact that answers no price query (it has not
+/// admitted this link): never a keysend to its verified key, and never an
+/// invoice for an amount this node chose. Only its admission quote is asked.
+#[tokio::test]
+async fn a_capped_chat_with_no_price_answer_never_keysends() {
+    let (state, stub, wallet, peer) = contact().await;
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/messages/compose")
+        .header("authorization", common::auth_header(&state))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "recipient": peer.to_hex(), "kind": 0, "plaintext": "priced by the recipient",
+                "wait_ack_ms": 0, "max_total_msat": 10_000, "max_routing_fee_msat": 0,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = common::test_router(state.clone()).oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), 65_536).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_ne!(status, 200, "a stub that answers no quote cannot be paid: {body}");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 0, "no keysend: {body}");
+    let invoices: Vec<String> = stub.raw_frames.lock().unwrap().iter().filter_map(|f| match Frame::from_bytes(f) {
+        Ok(Frame::RequestInvoice { purpose, .. }) => Some(purpose),
+        _ => None,
+    }).collect();
+    assert!(invoices.iter().all(|p| p.starts_with("konsensus:admission")), "only an admission quote was asked: {invoices:?}");
+    assert_eq!(wallet.inner.money(), 0, "nothing was paid: {body}");
+}
+
 #[tokio::test]
 async fn the_recipients_answer_is_the_price_paid() {
     let (state, stub, wallet, peer) = contact().await;
