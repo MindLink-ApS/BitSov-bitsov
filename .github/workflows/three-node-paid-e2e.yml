@@ -222,6 +222,13 @@ jobs:
           fi
           if [[ "$result" != 0 ]]; then exit "$result"; fi
           grep -q '^THREE-NODE PAID E2E PASS;' regtest.log
+          # N4 hub stage 1 (regtest_e2e::three_node::starter_hub_e2e): an invited
+          # empty-wallet newcomer's starter channel and first paid message.
+          # With --nocapture the test's own output follows "test <name> ...",
+          # so "ok" is on a later line: match the name; the exit code above
+          # and the PASS marker below prove it passed.
+          grep -q '^test regtest_e2e::three_node::starter_hub_e2e::invited_newcomer_gets_a_starter_channel_and_pays_its_first_message ' regtest.log
+          grep -q '^STARTER HUB E2E PASS ' regtest.log
           if [[ "$REGTEST_GHOST_AFTER_PR200" == 1 ]]; then
             grep -q '^GHOST UNFUNDED CHANNEL PASS:' regtest.log
           fi
