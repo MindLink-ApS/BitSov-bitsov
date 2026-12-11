@@ -642,12 +642,16 @@ impl Debit {
     /// Whether the grant behind this debit may pay admission to `recipient`
     /// again (see [`PairingService::reserve_readmission`]). Always for the
     /// owner's own key, which is not metered. Reserves nothing.
-    pub(crate) fn readmission_allowed(&self, recipient: &str) -> Result<(), ApiError> {
+    pub(crate) fn readmission_allowed(
+        &self,
+        recipient: &str,
+        basis: crate::pairing::ReadmissionBasis,
+    ) -> Result<(), ApiError> {
         let Some((service, reservation)) = &self.held else {
             return Ok(());
         };
         service
-            .readmission_allowed(reservation, recipient)
+            .readmission_allowed(reservation, recipient, basis)
             .map_err(ApiError::BudgetExceeded)
     }
 
@@ -665,6 +669,7 @@ impl Debit {
         recipient: &str,
         quoted_message_all_in: u64,
         admission_all_in: u64,
+        basis: crate::pairing::ReadmissionBasis,
     ) -> Result<Debit, ApiError> {
         let Some((service, reservation)) = &self.held else {
             return Ok(Debit::unmetered().with_fee_limit(self.max_routing_fee_msat).with_direct_channel(self.direct));
@@ -678,6 +683,7 @@ impl Debit {
                 admission_all_in,
                 *call_total,
                 self.operation.as_ref().map(|op| op.reservation_link(true)),
+                basis,
             )
             .map_err(ApiError::BudgetExceeded)?;
         *call_total = new_total; // checked against the grant limit under its ledger lock

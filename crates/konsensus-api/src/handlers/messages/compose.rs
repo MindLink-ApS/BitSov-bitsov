@@ -947,7 +947,7 @@ async fn readmit_then_pay(
              admission plus the message (single-recipient chat only)."
         )).with_reason(READMISSION_REQUIRED));
     }
-    debit.readmission_allowed(&peer_key)?;
+    debit.readmission_allowed(&peer_key, crate::pairing::ReadmissionBasis::Send)?;
     tracing::info!(
         peer = %peer_id,
         "recipient requires admission — checking payment on the current connection"
@@ -3671,6 +3671,7 @@ async fn first_contact_admission_at(
                 &peer_id.to_hex(),
                 if r.reprice_message { message_all_in } else { 0 },
                 admission_all_in,
+                crate::pairing::ReadmissionBasis::Send,
             )?);
             if r.reprice_message && r.parent.is_metered() {
                 charge.message_reserved_all_in = Some(message_all_in);

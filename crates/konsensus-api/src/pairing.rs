@@ -977,6 +977,25 @@ struct ReservationAuthority<'a> {
     first_contact_total_msat: Option<u64>,
 }
 
+/// What authorizes a re-admission's payment, set by server code only (never
+/// from a request).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ReadmissionBasis {
+    /// The caller's own send: an open first-contact approval for exactly
+    /// this recipient may authorize it, and is consumed only once every
+    /// check has passed.
+    #[default]
+    Send,
+    /// Recovery of a stored operation. Never reads or consumes a first-contact
+    /// approval (that authorizes only the new first contact the owner names).
+    /// Allowed when the recipient has a budget in the grant or the operation
+    /// was itself a confirmed first contact (`confirmed_first_contact`, from
+    /// its stored record); always within the messaging cap, never widened.
+    /// Built by the outbox recovery path (#781); until then only by tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Operation { confirmed_first_contact: bool },
+}
+
 /// Consumed, single-use authorization. Its grant identity survives the handoff
 /// to reservation; neither replacement nor a different client can reuse it.
 #[derive(Debug, PartialEq, Eq)]
@@ -4116,8 +4135,8 @@ impl PairingService {
         inner: &Inner,
         parent: &Reservation,
         recipient: &str,
-        first_contact_parent: bool,
         now: i64,
+        basis: ReadmissionBasis,
     ) -> Result<(u64, Option<u64>), BudgetRefusal> {
         let grant = inner
             .file
@@ -4130,10 +4149,34 @@ impl PairingService {
                     && g.is_live(now)
             })
             .ok_or(BudgetRefusal::NoGrant)?;
-        // The parent was itself paid on a consumed first-contact authorization
-        // for this recipient: that authorization covers its re-admission.
-        if first_contact_parent {
+        // On the caller's own send, a parent itself paid on a consumed
+        // first-contact authorization for this recipient: that authorization
+        // covers its re-admission.
+        if basis == ReadmissionBasis::Send
+            && inner
+                .first_contact_parents
+                .get(&parent.id)
+                .is_some_and(|(to, _)| to == recipient)
+        {
             return Ok((grant.epoch, None));
+        }
+        let budgeted = grant
+            .budget
+            .as_ref()
+            .is_some_and(|b| b.per_recipient_msat.contains_key(recipient));
+        if let ReadmissionBasis::Operation {
+            confirmed_first_contact,
+        } = basis
+        {
+            // A recovery never looks at the owner's open approvals.
+            if budgeted || confirmed_first_contact {
+                return Ok((grant.epoch, None));
+            }
+            return Err(BudgetRefusal::FirstContact(
+                "this contact has no budget in your grant and this message was not a confirmed \
+                 first contact, so its admission is not paid again — nothing was requested or paid"
+                    .into(),
+            ));
         }
         let confirmed = inner.first_contact.get(&parent.client_id).filter(|p| {
             !p.consumed
@@ -4145,10 +4188,6 @@ impl PairingService {
         if let Some(pending) = confirmed {
             return Ok((grant.epoch, Some(pending.grant.max_total_msat)));
         }
-        let budgeted = grant
-            .budget
-            .as_ref()
-            .is_some_and(|b| b.per_recipient_msat.contains_key(recipient));
         if !budgeted {
             return Err(BudgetRefusal::FirstContact(
                 "this contact has no budget in your grant, so paying admission to them again \
@@ -4163,15 +4202,16 @@ impl PairingService {
     /// Check, without reserving, that the grant behind `parent` may pay a
     /// re-admission to `recipient` (see [`Self::reserve_readmission`]). Lets a
     /// send refuse before it asks the recipient for a quote.
-    pub fn readmission_allowed(
+    pub(crate) fn readmission_allowed(
         &self,
         parent: &Reservation,
         recipient: &str,
+        basis: ReadmissionBasis,
     ) -> Result<(), BudgetRefusal> {
         let recipient =
             crate::spend_budget::canonical_recipient(recipient).ok_or(BudgetRefusal::NoGrant)?;
         let inner = self.lock();
-        Self::readmission_basis(&inner, parent, &recipient, false, chrono::Utc::now().timestamp())
+        Self::readmission_basis(&inner, parent, &recipient, chrono::Utc::now().timestamp(), basis)
             .map(|_| ())
     }
 
@@ -4210,6 +4250,7 @@ impl PairingService {
             amount_msat,
             call_reserved_msat,
             operation,
+            ReadmissionBasis::Send,
         )
         .map(|(_, admission)| admission)
     }
@@ -4221,6 +4262,7 @@ impl PairingService {
     /// refused before any payment and a crash never keeps half of it.
     ///
     /// Returns the new call-reserved total and the admission reservation.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reserve_quoted_readmission(
         &self,
         parent: &Reservation,
@@ -4229,23 +4271,25 @@ impl PairingService {
         admission_all_in: u64,
         call_reserved_msat: u64,
         operation: Option<crate::spend_budget::OperationReservationLink>,
+        basis: ReadmissionBasis,
     ) -> Result<(u64, Reservation), BudgetRefusal> {
         let recipient =
             crate::spend_budget::canonical_recipient(recipient).ok_or(BudgetRefusal::NoGrant)?;
         let mut inner = self.lock();
-        // Widened only for a parent created from a consumed first-contact
-        // authorization for exactly this recipient (recorded at creation).
+        // Widened only for the caller's own send whose parent was created from
+        // a consumed first-contact authorization for exactly this recipient
+        // (recorded at creation); a recovery is never widened.
         let parent_total = inner
             .first_contact_parents
             .get(&parent.id)
-            .filter(|(to, _)| *to == recipient)
+            .filter(|(to, _)| basis == ReadmissionBasis::Send && *to == recipient)
             .map(|(_, total)| *total);
         let (epoch, confirmed) = Self::readmission_basis(
             &inner,
             parent,
             &recipient,
-            parent_total.is_some(),
             chrono::Utc::now().timestamp(),
+            basis,
         )?;
         let grant_idx = inner
             .file
