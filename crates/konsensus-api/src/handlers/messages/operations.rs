@@ -1070,6 +1070,14 @@ pub(crate) const MAX_UNPRODUCTIVE_READMISSIONS: u8 = 2;
 pub(crate) const MAX_PEER_READMISSIONS_PER_HOUR: usize = 3;
 const HOUR_MS: u64 = 60 * 60 * 1000;
 
+/// Past the per-contact limit, only the owner's own session asking for it
+/// explicitly (`readmit_after_cap`) buys another re-admission. A metered
+/// caller (a paired app, an AI peer, any grant) never passes it, flag or not:
+/// it buys nothing and the send waits for admission.
+fn may_pass_contact_limit(auth: &MeteredSpend, readmit_after_cap: bool) -> bool {
+    readmit_after_cap && !auth.is_metered()
+}
+
 /// Re-admissions bought for paid envelopes to `peer` in the last hour, read
 /// from the operations themselves (survives a restart).
 async fn peer_readmissions_last_hour(state: &AppState, peer: &NodeId, now_ms: u64) -> Result<usize, ApiError> {
@@ -1199,9 +1207,9 @@ pub(crate) async fn readmit_and_resend(
     // serialized so concurrent sends cannot overrun it.
     let _peer_guard = lock(state, &format!("admission-resend-peer:{}", peer.to_hex())).await?;
     let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-    // Past the per-contact limit only the user's explicit click buys another:
-    // an owner-authenticated app retrying on its own does not.
-    if !after_cap && peer_readmissions_last_hour(state, peer, now_ms).await? >= MAX_PEER_READMISSIONS_PER_HOUR {
+    if !may_pass_contact_limit(auth, after_cap)
+        && peer_readmissions_last_hour(state, peer, now_ms).await? >= MAX_PEER_READMISSIONS_PER_HOUR
+    {
         return Ok(Json(response(&state.lightning_backend, &op, false)?));
     }
     // Count the attempt before anything is paid, so a crash never re-buys.
@@ -2713,6 +2721,19 @@ mod node_state_isolation_tests {
         assert!(shown.paid_not_delivered.as_deref().is_some_and(|why| why.starts_with("deferral_expired") && why.contains("2001 msat")), "{:?}", shown.paid_not_delivered);
         assert!(shown.retry_allowed, "not final: a retry delivers it with the same payment");
         assert_eq!(shown.state, "rejected_retryable");
+    }
+
+    /// Past the per-contact limit only the owner's own session with the
+    /// explicit flag buys another; a metered caller with the flag buys
+    /// nothing (the cap and the envelope ceiling apply to both).
+    #[test]
+    fn only_the_owner_passes_the_contact_limit_and_only_when_asked() {
+        let owner = crate::metered::MeteredSpend::for_test(None);
+        let paired = crate::metered::MeteredSpend::for_test(Some("app"));
+        assert!(super::may_pass_contact_limit(&owner, true), "the owner's explicit request");
+        assert!(!super::may_pass_contact_limit(&owner, false), "the owner without asking");
+        assert!(!super::may_pass_contact_limit(&paired, true), "a metered caller with the flag buys nothing");
+        assert!(!super::may_pass_contact_limit(&paired, false));
     }
 
     /// One re-admission per link; two unproductive or four in all, then

@@ -120,6 +120,16 @@ impl MeteredSpend {
         }
     }
 
+    /// The owner (`client_id: None`) or a paired client spending from its
+    /// grant, for unit tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(client_id: Option<&str>) -> Self {
+        Self {
+            user: AuthUser { node_id: "test".into(), scopes: vec![Scope::Spend], pairing: None },
+            meter: client_id.map_or(Meter::Owner, |id| Meter::Grant { client_id: id.into(), epoch: 1 }),
+        }
+    }
+
     /// Whether this caller spends from a budget grant.
     pub fn is_metered(&self) -> bool {
         !matches!(self.meter, Meter::Owner)

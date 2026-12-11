@@ -2652,9 +2652,10 @@ async fn m16_three_reconnects_still_deliver_the_paid_envelope_once() {
 
 /// The per-contact limit and the envelope ceiling. A payee that drops the
 /// link after every admission gets three re-admissions in the hour; then
-/// the send waits for admission and a retry (even owner-authenticated) buys
-/// nothing. Only the user's explicit `readmit_after_cap` buys the fourth, the
-/// envelope's last: the next is paid, not delivered.
+/// the send waits for admission and a retry (even the owner's) buys nothing.
+/// Only the owner's session asking with `readmit_after_cap` buys the fourth,
+/// the envelope's last: the next is paid, not delivered. (A metered caller
+/// with the flag buys nothing: `only_the_owner_passes_the_contact_limit…`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn m17_readmissions_stop_at_the_contact_limit_and_the_envelope_ceiling() {
     let mut net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::FlapAfterMessagePayment, Wallet::Plain).await;
