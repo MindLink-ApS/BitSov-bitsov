@@ -360,3 +360,26 @@ async fn withdrawn_envelope_is_reported_withdrawn_to_its_sender_only() {
         PaymentReused
     );
 }
+
+/// A delivery refused for admission is parked: no flush picks it up until it
+/// is released (the sender's retry, or a new link), and only rows refused for
+/// that reason move.
+#[tokio::test]
+async fn a_delivery_refused_for_admission_is_parked_until_released() {
+    const REASON: &str = "konsensus:admission_required";
+    let db = SqliteStorage::in_memory().await.unwrap();
+    let env = envelope();
+    let peer = NodeId::from_bytes([2; 32]);
+    db.store_message(&env).await.unwrap();
+    db.queue_pending_delivery(&env.id, &peer).await.unwrap();
+    db.mark_pending_sent(&env.id, &peer).await.unwrap();
+    assert!(db.reject_pending(&env.id, &peer, &env.sender, REASON, false).await.unwrap());
+    assert_eq!(db.set_pending_retry_after(&peer, Some(&env.id), "some other reason", 0).await.unwrap(), 0);
+    assert_eq!(db.set_pending_retry_after(&peer, Some(&env.id), REASON, i64::MAX).await.unwrap(), 1);
+    assert!(db.get_pending_for_peer(&peer).await.unwrap().is_empty(), "parked: no flush sends it");
+    assert!(db.mark_pending_sent(&env.id, &peer).await.is_err(), "parked: no dispatch");
+    assert_eq!(db.set_pending_retry_after(&NodeId::from_bytes([9; 32]), None, REASON, 0).await.unwrap(), 0);
+    assert_eq!(db.set_pending_retry_after(&peer, None, REASON, 0).await.unwrap(), 1, "a new link releases it");
+    assert_eq!(db.get_pending_for_peer(&peer).await.unwrap().len(), 1);
+    db.mark_pending_sent(&env.id, &peer).await.unwrap();
+}

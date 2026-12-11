@@ -5407,6 +5407,13 @@ async fn sweep_winning_against_opaque_admission_or_replay_check_never_acknowledg
         source.recv_control().await.unwrap(),
         ControlEvent::PeerConnected { .. }
     ) {}
+    // Alice's link is admitted: a paid envelope on an unadmitted link is
+    // refused for admission before any of the checks below.
+    for _ in 0..100 {
+        if target.promote_to_privileged(alice.node_id()).await { break; }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(target.is_privileged_now(alice.node_id()).await);
     let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new());
     // No E2EE session on Bob's side: every calendar envelope is undecryptable
     // and refused, never admitted.
@@ -8173,4 +8180,17 @@ fn admission_required_first_only_for_the_senders_own_unadmitted_link() {
     assert!(!check(PriceOpen, &free, &from, false, false, false));
     let other = make_envelope(&alice, *relay.node_id(), konsensus_core::kind::KIND_CHAT, b"hi".to_vec());
     assert!(!check(PriceOpen, &other, &from, false, false, false));
+}
+
+/// A resend loop on one link writes one audit entry; a new link writes one more.
+#[test]
+fn admission_refusals_are_recorded_once_per_envelope_per_link() {
+    let mut refusals = AdmissionRefusals::default();
+    let id = MessageId::from_bytes([7; 32]);
+    let first = Some(std::time::Instant::now());
+    assert!(refusals.first(id, first));
+    for _ in 0..100 { assert!(!refusals.first(id, first)); }
+    let next = first.map(|t| t + std::time::Duration::from_secs(1));
+    assert!(refusals.first(id, next));
+    assert!(refusals.first(MessageId::from_bytes([8; 32]), next));
 }

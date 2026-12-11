@@ -617,7 +617,9 @@ fn response(backend: &str, op: &OutboxOperation, delivered: bool) -> Result<Comp
     let data = recovery(op)?;
     Ok(ComposeResponse {
         operation_id: Some(op.operation_id.clone()),
-        state: op.state.clone(),
+        // A paid envelope the recipient refused for admission waits for its
+        // sender's retry, which buys admission only; `amount_msat` is paid.
+        state: if admission_refused(op) { WAITING_FOR_ADMISSION.into() } else { op.state.clone() },
         accepted: op.state == "acked",
         payment_hash: op.payment_hash.clone(),
         retry_allowed: !data.call_price_changed && matches!(
@@ -632,6 +634,10 @@ fn response(backend: &str, op: &OutboxOperation, delivered: bool) -> Result<Comp
         amount_msat: (op.settled_msat as u64).saturating_add(data.admission_msat),
         readmission_msat: (op.readmission_msat > 0).then_some(op.readmission_msat as u64),
         held_until: op.held_until,
+        paid_not_delivered: (op.state == "failed_paid")
+            .then(|| op.last_error.as_deref()?.strip_prefix(PAID_NOT_DELIVERED))
+            .flatten()
+            .map(|why| why.trim().to_string()),
     })
 }
 fn contextual(error: ApiError, op: &OutboxOperation) -> ApiError {
@@ -1032,6 +1038,9 @@ async fn compose_locked(
 /// `admission_required`, across links. Past it the envelope is left paid and
 /// not delivered: its message is never paid again.
 pub(crate) const MAX_ENVELOPE_READMISSIONS: u8 = 2;
+/// Reported state of a paid envelope refused for admission, until the
+/// sender's retry buys admission (never sent again on that link before).
+pub(crate) const WAITING_FOR_ADMISSION: &str = "waiting_for_admission";
 /// `last_error` prefix of an envelope paid for but never delivered.
 pub(crate) const PAID_NOT_DELIVERED: &str = "paid_not_delivered:";
 
@@ -1040,6 +1049,14 @@ pub(crate) const PAID_NOT_DELIVERED: &str = "paid_not_delivered:";
 fn admission_refused(op: &OutboxOperation) -> bool {
     op.state == "rejected_retryable"
         && op.last_error.as_deref() == Some(crate::invoice_refusal::ADMISSION_REQUIRED)
+}
+
+/// The recipient refused this already-paid envelope at its gate because its
+/// price rose after the payment (D7 option iii): the message is never paid
+/// again or topped up.
+fn price_changed_after_payment(op: &OutboxOperation) -> bool {
+    op.state == "failed_paid"
+        && op.last_error.as_deref().is_some_and(|e| e.starts_with("insufficient payment:"))
 }
 
 /// After a wait, continue a send whose envelope was refused for admission.
@@ -1055,8 +1072,30 @@ async fn after_admission_refusal(
 ) -> Result<Json<ComposeResponse>, ApiError> {
     let op = state.storage.get_outbox_operation(id).await.map_err(storage)?
         .ok_or_else(|| storage("missing operation"))?;
+    if price_changed_after_payment(&op) {
+        return paid_not_delivered(state, op, "price_changed").await;
+    }
     if !admission_refused(&op) { return Ok(response); }
     readmit_and_resend(state, auth, id, peer, kind, wait).await
+}
+
+/// What to do with an envelope refused for admission.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadmissionStep {
+    /// Buy admission on this link and resend the same envelope.
+    Readmit,
+    /// Leave it waiting: no link, or this link already had its re-admission.
+    Wait,
+    /// The per-envelope cap is spent: paid, not delivered.
+    GiveUp,
+}
+
+/// One re-admission per link and [`MAX_ENVELOPE_READMISSIONS`] per envelope.
+fn readmission_step(done: u8, last_link_ms: Option<u64>, link_ms: Option<u64>) -> ReadmissionStep {
+    if link_ms.is_none() { return ReadmissionStep::Wait; }
+    if done >= MAX_ENVELOPE_READMISSIONS { return ReadmissionStep::GiveUp; }
+    if last_link_ms == link_ms { return ReadmissionStep::Wait; }
+    ReadmissionStep::Readmit
 }
 
 /// Wall-clock start of the current link to `peer`, ms.
@@ -1089,16 +1128,14 @@ pub(crate) async fn readmit_and_resend(
     }
     let mut data = recovery(&op)?;
     let link = link_started_ms(state, peer).await;
-    if link.is_none() {
-        // No link: the pending resend retries once the peer reconnects.
-        return Ok(Json(response(&state.lightning_backend, &op, false)?));
-    }
-    if data.envelope_readmissions >= MAX_ENVELOPE_READMISSIONS {
-        return paid_not_delivered(state, op, "admission refused after re-admission").await;
-    }
-    if data.envelope_readmission_link_ms == link {
-        // This link was admitted for this envelope already: back off.
-        return Ok(Json(response(&state.lightning_backend, &op, false)?));
+    match readmission_step(data.envelope_readmissions, data.envelope_readmission_link_ms, link) {
+        // No link, or this link was admitted for this envelope already: wait
+        // (parked; a new link or the next retry tries again).
+        ReadmissionStep::Wait => return Ok(Json(response(&state.lightning_backend, &op, false)?)),
+        ReadmissionStep::GiveUp => {
+            return paid_not_delivered(state, op, "admission refused after re-admission").await;
+        }
+        ReadmissionStep::Readmit => {}
     }
     // Count the attempt before anything is paid, so a crash never re-buys.
     data.envelope_readmissions += 1;
@@ -1118,16 +1155,14 @@ pub(crate) async fn readmit_and_resend(
     // The pending row was put on backoff by the refusal; resend now.
     let message_id = MessageId::from_hex(op.message_id.as_deref().ok_or_else(|| storage("missing message id"))?)
         .map_err(storage)?;
-    state.storage.clear_pending_backoff(&message_id, peer, crate::invoice_refusal::ADMISSION_REQUIRED).await.map_err(storage)?;
+    state.storage.set_pending_retry_after(peer, Some(&message_id), crate::invoice_refusal::ADMISSION_REQUIRED, 0).await.map_err(storage)?;
     let op = state.storage.get_outbox_operation(id).await.map_err(storage)?
         .ok_or_else(|| storage("missing operation"))?;
     let delivered = resend(state, &op, None).await?;
     let response = wait_response(state, id, wait, delivered).await?;
     let op = state.storage.get_outbox_operation(id).await.map_err(storage)?
         .ok_or_else(|| storage("missing operation"))?;
-    if op.state == "failed_paid"
-        && op.last_error.as_deref().is_some_and(|e| e.starts_with("insufficient payment:"))
-    {
+    if price_changed_after_payment(&op) {
         // D7 (iii): the price rose between the refusal and the resend. The
         // message is never paid again or topped up.
         return paid_not_delivered(state, op, "price_changed").await;
@@ -2592,5 +2627,18 @@ mod node_state_isolation_tests {
         );
         prune_paces(&a, &Default::default());
         assert!(!paces(&a_clone).contains_key(&key));
+    }
+
+    /// One re-admission per link, two per envelope, then paid, not delivered.
+    #[test]
+    fn readmission_is_once_per_link_and_twice_per_envelope() {
+        use super::{readmission_step, ReadmissionStep::*};
+        assert_eq!(readmission_step(0, None, None), Wait, "no link: wait for one");
+        assert_eq!(readmission_step(0, None, Some(1)), Readmit);
+        assert_eq!(readmission_step(1, Some(1), Some(1)), Wait, "same link: no second re-admission");
+        assert_eq!(readmission_step(1, Some(1), Some(2)), Readmit, "a new link: once more");
+        assert_eq!(readmission_step(2, Some(2), Some(3)), GiveUp, "cap spent");
+        assert_eq!(readmission_step(2, Some(2), Some(2)), GiveUp);
+        assert_eq!(readmission_step(2, Some(2), None), Wait);
     }
 }

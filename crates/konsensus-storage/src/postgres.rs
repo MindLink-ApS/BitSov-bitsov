@@ -1562,9 +1562,10 @@ impl Storage for PostgresStorage {
         Ok(())
     }
 
-    async fn clear_pending_backoff(&self, id: &MessageId, peer: &NodeId, reason: &str) -> Result<bool, StorageError> {
-        Ok(sqlx::query("UPDATE pending_deliveries SET retry_after_ms = 0 WHERE message_id = $1 AND recipient_id = $2 AND state = 'pending' AND dispatched = 1 AND rejection_reason = $3")
-            .bind(id.to_hex()).bind(peer.to_hex()).bind(reason).execute(&self.pool).await?.rows_affected() == 1)
+    async fn set_pending_retry_after(&self, peer: &NodeId, id: Option<&MessageId>, reason: &str, retry_after_ms: i64) -> Result<u64, StorageError> {
+        Ok(sqlx::query("UPDATE pending_deliveries SET retry_after_ms = $1 WHERE recipient_id = $2 AND ($3::TEXT IS NULL OR message_id = $3) AND state = 'pending' AND dispatched = 1 AND rejection_reason = $4")
+            .bind(retry_after_ms).bind(peer.to_hex()).bind(id.map(|id| id.to_hex())).bind(reason)
+            .execute(&self.pool).await?.rows_affected())
     }
 
     async fn is_pending_dispatched(&self, id: &MessageId, peer: &NodeId, sender: &NodeId) -> Result<bool, StorageError> {

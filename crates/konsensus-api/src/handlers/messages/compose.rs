@@ -127,6 +127,10 @@ pub struct ComposeResponse {
     /// Deadline (unix ms) of a sender-held operation; absent for other sends.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held_until: Option<i64>,
+    /// Why a message paid for (`amount_msat`) was never delivered, when that
+    /// is final: e.g. `price_changed`. Its message is never paid again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paid_not_delivered: Option<String>,
 }
 
 /// One room recipient's payment result. Unknown is never retry permission.
@@ -4154,7 +4158,7 @@ pub(super) async fn compose_message_with_policy(
                 operation_id: None, state: "untracked".into(), accepted: false, payment_hash: None, retry_allowed: false,
                 fee_paid_msat: None,
                 max_routing_fee_msat: 0, member_outcomes: Some(skipped), message_id: String::new(),
-                delivered: false, amount_msat: 0, readmission_msat: None, held_until: None,
+                delivered: false, amount_msat: 0, readmission_msat: None, held_until: None, paid_not_delivered: None,
             }));
         }
         let debit_prices = prices.iter().map(|(peer, price)|
@@ -4290,6 +4294,7 @@ pub(super) async fn compose_message_with_policy(
             amount_msat: total_amount_msat,
             readmission_msat: readmission.paid_msat(),
             held_until: None,
+            paid_not_delivered: None,
         }));
     }
     // A room-bound chat to one member: checked before any quote or payment.
@@ -4913,6 +4918,7 @@ pub(super) async fn compose_peer(
             amount_msat: admission.settled_msat.saturating_sub(admission.readmission_msat) + amount_msat,
             readmission_msat: readmission.paid_msat(),
             held_until: None,
+            paid_not_delivered: None,
         }))
         }.await;
         // Told apart here: `admission.error` turns this into the settled class below,

@@ -175,29 +175,52 @@ pub(crate) fn admission_required_first(
         && !privileged_now
 }
 
+/// Envelopes already written to the audit file as refused for admission,
+/// with the start of the link they were refused on: one entry per envelope
+/// per link, so a sender's resend loop cannot grow the file.
+#[derive(Default)]
+pub(crate) struct AdmissionRefusals(std::collections::HashSet<(konsensus_core::types::MessageId, Option<std::time::Instant>)>);
+
+/// Most remembered refusals; past it the memory starts over (a repeat entry
+/// is then possible, never a missing one).
+const ADMISSION_REFUSALS_MAX: usize = 4096;
+
+impl AdmissionRefusals {
+    /// Whether this is the first refusal of `id` on the link that began `since`.
+    pub(crate) fn first(&mut self, id: konsensus_core::types::MessageId, since: Option<std::time::Instant>) -> bool {
+        if self.0.len() >= ADMISSION_REFUSALS_MAX { self.0.clear(); }
+        self.0.insert((id, since))
+    }
+}
+
 /// Refuse a paid envelope for admission (see [`admission_required_first`]).
 /// Its receipt is not taken: nothing burns the nonce or payment hash, so the
-/// same envelope is accepted once the connection is admitted. The refusal is
-/// written durably, as the payment may already have settled here.
+/// same envelope is accepted once the connection is admitted. The first
+/// refusal per link is written durably (id, payment hash, amount, reason),
+/// as the payment may already have settled here; a failed write is logged
+/// and changes nothing else.
 async fn refuse_for_admission(
     envelope: &konsensus_core::UkmEnvelope,
     audit: &konsensus_api::audit::AuditLog,
     transport: &NoiseTransport,
+    refusals: &mut AdmissionRefusals,
 ) {
+    use konsensus_core::traits::MessageTransport as _;
     let sender = envelope.sender;
     audit.membrane().pre_payment_refused(konsensus_api::membrane::PrePaymentReason::AdmissionRequired);
-    if let Err(e) = audit.record_durable(
-        konsensus_api::audit::events::MESSAGE_ADMISSION_REQUIRED,
-        &sender.to_hex(),
-        serde_json::json!({
-            "message_id": envelope.id.to_hex(),
-            "kind": envelope.kind,
-            "amount_msat": envelope.payment_proof.amount_msat,
-            "payment_hash": hex::encode(envelope.payment_proof.payment_hash),
-            "redeemed": false,
-        }),
-    ) {
-        error!(msg_id = %envelope.id, error = %e, "admission refusal audit write failed");
+    if refusals.first(envelope.id, transport.connected_since(&sender).await) {
+        if let Err(e) = audit.record_durable(
+            konsensus_api::audit::events::MESSAGE_ADMISSION_REQUIRED,
+            &sender.to_hex(),
+            serde_json::json!({
+                "message_id": envelope.id.to_hex(),
+                "payment_hash": hex::encode(envelope.payment_proof.payment_hash),
+                "amount_msat": envelope.payment_proof.amount_msat,
+                "reason": konsensus_api::invoice_refusal::ADMISSION_REQUIRED,
+            }),
+        ) {
+            error!(msg_id = %envelope.id, error = %e, "admission refusal audit write failed");
+        }
     }
     info!(sender = %sender, msg_id = %envelope.id, "paid message on an unpaid connection: admission required");
     let reject = Frame::MessageReject {
@@ -484,6 +507,7 @@ pub(crate) async fn run(deps: MsgHandlerDeps) {
         std::sync::Arc::new(konsensus_lightning::CircuitBreakerLightning::with_defaults(
             std::sync::Arc::clone(&lightning_for_recv),
         ));
+    let mut admission_refusals = AdmissionRefusals::default();
 
     loop {
         tokio::select! {
@@ -614,7 +638,7 @@ pub(crate) async fn run(deps: MsgHandlerDeps) {
                                 is_relay_control,
                             )
                         {
-                            refuse_for_admission(&envelope, &audit_for_recv, &transport_for_ack).await;
+                            refuse_for_admission(&envelope, &audit_for_recv, &transport_for_ack, &mut admission_refusals).await;
                             continue;
                         }
 

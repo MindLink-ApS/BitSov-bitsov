@@ -321,6 +321,9 @@ struct PauseAfterMark {
     proof_sent: std::sync::atomic::AtomicBool,
     reached: tokio::sync::Notify,
     release: tokio::sync::Notify,
+    /// Raise this price by 1,000 msat right before the paid chat envelope
+    /// send after the given number of further ones.
+    raise_before_chat_send: std::sync::Mutex<Option<(u32, Arc<std::sync::atomic::AtomicU64>)>>,
 }
 
 impl PauseAfterMark {
@@ -385,6 +388,14 @@ impl MessageTransport for Hooked {
     ) -> Result<(), konsensus_core::traits::transport::TransportError> {
         if envelope.kind == konsensus_core::kind::KIND_PAGE_REQUEST {
             self.pause.hold(&self.pause.armed_page_send).await;
+        }
+        if envelope.kind == konsensus_core::kind::KIND_CHAT && !envelope.is_admission_proof() {
+            let mut armed = self.pause.raise_before_chat_send.lock().unwrap();
+            match armed.take() {
+                Some((0, price)) => price.store(1_000, std::sync::atomic::Ordering::SeqCst),
+                Some((skip, price)) => *armed = Some((skip - 1, price)),
+                None => {}
+            }
         }
         self.inner.send(peer, envelope).await
     }
@@ -508,6 +519,35 @@ struct Node {
     shutdown: watch::Sender<bool>,
     data_dir: PathBuf,
     _dir: Option<tempfile::TempDir>,
+    /// Added to every price this node asks, msat (a price rise).
+    price_rise: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// A static price list whose every price can be raised while the node runs.
+struct RaisablePricing {
+    inner: konsensus_pricing::StaticPricingEngine,
+    rise: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[async_trait::async_trait]
+impl konsensus_core::traits::pricing::PricingEngine for RaisablePricing {
+    async fn get_price_msat(&self, kind: u16) -> Result<u64, konsensus_core::traits::pricing::PricingError> {
+        let rise = self.rise.load(std::sync::atomic::Ordering::SeqCst);
+        self.inner.get_price_msat(kind).await.map(|price| price + rise)
+    }
+    async fn get_category_price_msat(
+        &self,
+        category: konsensus_core::kind::KindCategory,
+    ) -> Result<u64, konsensus_core::traits::pricing::PricingError> {
+        let rise = self.rise.load(std::sync::atomic::Ordering::SeqCst);
+        self.inner.get_category_price_msat(category).await.map(|price| price + rise)
+    }
+    fn category_price_overrides(&self) -> Option<Vec<u16>> {
+        self.inner.category_price_overrides()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 struct NodeSpec<'a> {
@@ -569,12 +609,14 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
     let audit = Arc::new(
         konsensus_api::audit::AuditLog::open(data_dir.join(format!("audit-{id}.log"))).unwrap(),
     );
-    let pricing: Arc<dyn konsensus_core::traits::pricing::PricingEngine> = Arc::new(
-        konsensus_pricing::StaticPricingEngine::new(konsensus_pricing::StaticPricingConfig {
+    let price_rise = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let pricing: Arc<dyn konsensus_core::traits::pricing::PricingEngine> = Arc::new(RaisablePricing {
+        inner: konsensus_pricing::StaticPricingEngine::new(konsensus_pricing::StaticPricingConfig {
             chat_msat: CHAT_MSAT,
             ..Default::default()
         }),
-    );
+        rise: Arc::clone(&price_rise),
+    });
     let chain: Arc<dyn konsensus_core::traits::chain::ChainProvider> =
         Arc::new(konsensus_chain::mock::MockChainProvider::new());
     let peer_prices = Arc::new(konsensus_pricing::PeerPriceCache::new());
@@ -778,6 +820,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         shutdown,
         data_dir,
         _dir: dir,
+        price_rise,
     }
 }
 
@@ -2498,6 +2541,41 @@ async fn m13_paid_envelope_on_an_unadmitted_link_is_refused_then_readmitted_once
     // A further retry is answered from the operation: nothing more is paid.
     let (status, body) = net.payer.compose_op(&payee, "paid then flapped", &op).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 3]);
+    net.stop();
+}
+
+/// D7 (iii): the payee refuses the paid envelope for admission; its price
+/// rises after the re-admission settled and before the SAME envelope reaches
+/// it again. The payee refuses it at the gate (`insufficient payment`): the
+/// payer never tops it up or pays for it a third time, and reports it paid
+/// and not delivered. Total = first admission + message + re-admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m14_a_price_rise_between_refusal_and_resend_leaves_it_paid_not_delivered() {
+    let mut net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::FlapAfterMessagePayment, Wallet::Plain).await;
+    let payee = net.payee.id;
+    let op = uuid::Uuid::new_v4().to_string();
+    let refused_before = net.payee.refused();
+
+    let (_status, body) = net.payer.compose_op(&payee, "priced out", &op).await;
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT, CHAT_MSAT], "admission + message: {body}");
+    wait_until("the payee sees the drop", Duration::from_secs(5), || async {
+        !net.payee.transport.is_connected(&net.payer.id).await
+    }).await;
+    net.dial(Shape::CardOnly).await;
+    // The retry's first resend is refused for admission; the price rises
+    // right before its second, after the re-admission was paid and admitted.
+    *net.payer.pause.raise_before_chat_send.lock().unwrap() = Some((1, Arc::clone(&net.payee.price_rise)));
+
+    let (_status, body) = net.payer.compose_op(&payee, "priced out", &op).await;
+    assert!(refused_delta(&refused_before, &net.payee.refused(), PrePaymentReason::AdmissionRequired) >= 1, "{body}");
+    assert!(body["paid_not_delivered"].as_str().is_some_and(|why| why.starts_with("price_changed")), "{body}");
+    assert_eq!(body["state"], "failed_paid", "{body}");
+    assert_eq!(body["retry_allowed"], false, "{body}");
+    assert!(net.payee.delivered.try_recv().is_err(), "never delivered");
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 3], "no top-up and no further payment");
+    // A further retry pays nothing either.
+    let _ = net.payer.compose_op(&payee, "priced out", &op).await;
     assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 3]);
     net.stop();
 }

@@ -1928,6 +1928,14 @@ async fn handle_delivery_confirmation(
             }
             return false;
         }
+        if reason == konsensus_api::invoice_refusal::ADMISSION_REQUIRED {
+            // Refused before redemption: park it on this link. The sender's
+            // retry (which buys admission) or a new link releases it, so the
+            // background flush never loops refuse/resend (D7 P2).
+            if let Err(e) = storage.set_pending_retry_after(peer, Some(id), reason, i64::MAX).await {
+                warn!(peer = %peer, msg_id = %id, error = %e, "cannot park delivery refused for admission; normal backoff applies");
+            }
+        }
         if reason == konsensus_api::calls::devices::NOT_REACHABLE {
             // Validated refusal of our pending offer: the call can never ring.
             // End it so its spend hold is released now, not at the deadline.

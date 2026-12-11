@@ -1382,9 +1382,10 @@ impl Storage for SqliteStorage {
         Ok(())
     }
 
-    async fn clear_pending_backoff(&self, id: &MessageId, peer: &NodeId, reason: &str) -> Result<bool, StorageError> {
-        Ok(sqlx::query("UPDATE pending_deliveries SET retry_after_ms = 0 WHERE message_id = ? AND recipient_id = ? AND state = 'pending' AND dispatched = 1 AND rejection_reason = ?")
-            .bind(id.to_hex()).bind(peer.to_hex()).bind(reason).execute(&self.pool).await?.rows_affected() == 1)
+    async fn set_pending_retry_after(&self, peer: &NodeId, id: Option<&MessageId>, reason: &str, retry_after_ms: i64) -> Result<u64, StorageError> {
+        Ok(sqlx::query("UPDATE pending_deliveries SET retry_after_ms = ? WHERE recipient_id = ? AND (? IS NULL OR message_id = ?) AND state = 'pending' AND dispatched = 1 AND rejection_reason = ?")
+            .bind(retry_after_ms).bind(peer.to_hex()).bind(id.map(|id| id.to_hex())).bind(id.map(|id| id.to_hex())).bind(reason)
+            .execute(&self.pool).await?.rows_affected())
     }
 
     async fn is_pending_dispatched(&self, id: &MessageId, peer: &NodeId, sender: &NodeId) -> Result<bool, StorageError> {
