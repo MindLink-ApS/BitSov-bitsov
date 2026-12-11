@@ -624,6 +624,15 @@ impl Readmission {
         self.paid_message_only = true;
         self
     }
+    /// Who authorizes this re-admission's spend (default: a send now).
+    pub(crate) fn with_basis(mut self, basis: crate::pairing::ReadmissionBasis) -> Self {
+        self.basis = basis;
+        self
+    }
+    #[cfg(test)]
+    pub(crate) fn basis(&self) -> crate::pairing::ReadmissionBasis {
+        self.basis
+    }
 
     /// Admission paid again during this send, if any, msat.
     pub(crate) fn paid_msat(&self) -> Option<u64> {
