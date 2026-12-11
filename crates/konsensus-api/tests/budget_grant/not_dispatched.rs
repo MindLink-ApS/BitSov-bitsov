@@ -6,11 +6,12 @@ use konsensus_storage::SqliteStorage;
 async fn invoice_fixture() -> Fx {
     let mut fx = fixture().await;
     let peer = fx.peer;
-    let transport = ConnectedStubTransport::new(vec![peer], fx.state.invoice_requests.clone())
+    let transport = ConnectedStubTransport::answering(vec![peer], &fx.state)
         .with_invoice_responder(move |_, amount| {
             let bolt11 = create_test_bolt11(amount);
             let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
             Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
                 payment_hash: invoice.payment_hash().to_string(), recipient: peer, bolt11,
             })
         });

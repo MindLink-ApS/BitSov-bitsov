@@ -2584,6 +2584,7 @@ async fn compose_happy_path_keysend() {
         transport: transport.clone() as Arc<dyn MessageTransport>,
         session_manager: Arc::clone(&session_manager),
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -2618,12 +2619,14 @@ async fn compose_happy_path_keysend() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
         recovery_dir: None,
         gossip_validator: None,
     });
+    transport.answer_for(&state);
 
     // Step 3: Register peer's Lightning pubkey (enables keysend path).
     state.peer_ln_pubkeys.lock().await.insert(
@@ -2721,6 +2724,7 @@ async fn compose_happy_path_invoice_flow() {
                 // LNbits/LND round up sub-sat amounts, so use max(amount, 1000).
                 let invoice_amount = amount_msat.max(1000);
                 Some(konsensus_api::state::InvoiceResponseData {
+                    payee_binding: None,
                     recipient: peer_id,
                     bolt11: create_test_bolt11(invoice_amount),
                     payment_hash:
@@ -2744,6 +2748,7 @@ async fn compose_happy_path_invoice_flow() {
         transport: transport.clone() as Arc<dyn MessageTransport>,
         session_manager: Arc::clone(&session_manager),
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -2779,12 +2784,14 @@ async fn compose_happy_path_invoice_flow() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
         recovery_dir: None,
         gossip_validator: None,
     });
+    transport.answer_for(&state);
 
     let auth = auth_header(&state);
     let app = build_router(Arc::clone(&state));
@@ -2853,6 +2860,7 @@ async fn compose_rejects_invoice_amount_mismatch() {
         ConnectedStubTransport::new(vec![peer_id], Arc::clone(&invoice_requests))
             .with_invoice_responder(move |_request_id, amount_msat| {
                 Some(konsensus_api::state::InvoiceResponseData {
+                    payee_binding: None,
                     recipient: peer_id,
                     bolt11: create_test_bolt11(amount_msat * 10), // 10x overcharge!
                     payment_hash:
@@ -2873,9 +2881,10 @@ async fn compose_rejects_invoice_amount_mismatch() {
         pricing: Arc::new(StubPricing),
         gate: Arc::new(PaymentGate::new()),
         peer_registry: Arc::new(tokio::sync::RwLock::new(PeerRegistry::new())),
-        transport: transport as Arc<dyn MessageTransport>,
+        transport: transport.clone() as Arc<dyn MessageTransport>,
         session_manager: Arc::clone(&session_manager),
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -2910,12 +2919,14 @@ async fn compose_rejects_invoice_amount_mismatch() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
         recovery_dir: None,
         gossip_validator: None,
     });
+    transport.answer_for(&state);
 
     let auth = auth_header(&state);
     let app = build_router(Arc::clone(&state));
@@ -2977,6 +2988,7 @@ async fn compose_keysend_fallback_to_invoice() {
             .with_invoice_responder(move |_request_id, amount_msat| {
                 let invoice_amount = amount_msat.max(1000);
                 Some(konsensus_api::state::InvoiceResponseData {
+                    payee_binding: None,
                     recipient: peer_id,
                     bolt11: create_test_bolt11(invoice_amount),
                     payment_hash:
@@ -3071,6 +3083,7 @@ async fn compose_keysend_fallback_to_invoice() {
         transport: transport.clone() as Arc<dyn MessageTransport>,
         session_manager: Arc::clone(&session_manager),
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -3105,12 +3118,14 @@ async fn compose_keysend_fallback_to_invoice() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
         recovery_dir: None,
         gossip_validator: None,
     });
+    transport.answer_for(&state);
 
     // Register peer LN pubkey so keysend is attempted first.
     let invoice_payee = create_test_bolt11(1000)
@@ -3188,6 +3203,10 @@ async fn compose_queues_when_transport_send_fails() {
         async fn is_connected(&self, peer: &NodeId) -> bool {
             self.connected.lock().unwrap().contains(peer)
         }
+        /// A connected peer is connected on the link that delivered its key.
+        fn peer_lightning_key_live(&self, peer: &NodeId, _key: &str) -> bool {
+            self.connected.lock().unwrap().contains(peer)
+        }
         async fn connected_peers(&self) -> Vec<NodeId> {
             self.connected.lock().unwrap().iter().cloned().collect()
         }
@@ -3212,6 +3231,7 @@ async fn compose_queues_when_transport_send_fails() {
         transport: transport as Arc<dyn MessageTransport>,
         session_manager: Arc::clone(&session_manager),
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -3246,6 +3266,7 @@ async fn compose_queues_when_transport_send_fails() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -3258,6 +3279,9 @@ async fn compose_queues_when_transport_send_fails() {
         peer_id,
         konsensus_api::state::PeerLightningKey::Verified("02cccc".repeat(5)),
     );
+    // The contact's price table, as sent on connect (this transport answers
+    // no price query).
+    contact_price_table(&state, peer_id).await;
 
     let auth = auth_header(&state);
     let app = build_router(Arc::clone(&state));
@@ -3331,6 +3355,7 @@ async fn compose_room_delivers_to_all_connected_members() {
         transport: transport.clone() as Arc<dyn MessageTransport>,
         session_manager: Arc::clone(&session_manager),
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -3365,12 +3390,14 @@ async fn compose_room_delivers_to_all_connected_members() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
         recovery_dir: None,
         gossip_validator: None,
     });
+    transport.answer_for(&state);
 
     // Register LN pubkey for keysend (avoids invoice flow complexity).
     state.peer_ln_pubkeys.lock().await.insert(
@@ -3478,9 +3505,10 @@ async fn compose_broadcasts_to_websocket() {
         pricing: Arc::new(StubPricing),
         gate: Arc::new(PaymentGate::new()),
         peer_registry: Arc::new(tokio::sync::RwLock::new(PeerRegistry::new())),
-        transport: transport as Arc<dyn MessageTransport>,
+        transport: transport.clone() as Arc<dyn MessageTransport>,
         session_manager: Arc::clone(&session_manager),
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -3515,12 +3543,14 @@ async fn compose_broadcasts_to_websocket() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
         recovery_dir: None,
         gossip_validator: None,
     });
+    transport.answer_for(&state);
 
     state.peer_ln_pubkeys.lock().await.insert(
         peer_id,
@@ -3589,9 +3619,10 @@ async fn compose_records_send_timestamp_for_stdp() {
         pricing: Arc::new(StubPricing),
         gate: Arc::new(PaymentGate::new()),
         peer_registry: Arc::new(tokio::sync::RwLock::new(PeerRegistry::new())),
-        transport: transport as Arc<dyn MessageTransport>,
+        transport: transport.clone() as Arc<dyn MessageTransport>,
         session_manager: Arc::clone(&session_manager),
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -3626,12 +3657,14 @@ async fn compose_records_send_timestamp_for_stdp() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
         recovery_dir: None,
         gossip_validator: None,
     });
+    transport.answer_for(&state);
 
     state.peer_ln_pubkeys.lock().await.insert(
         peer_id,
@@ -3702,6 +3735,7 @@ async fn compose_room_all_members_fail_returns_explicit_refusals() {
         transport: transport.clone() as Arc<dyn MessageTransport>,
         session_manager: Arc::clone(&session_manager),
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -3736,12 +3770,14 @@ async fn compose_room_all_members_fail_returns_explicit_refusals() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
         recovery_dir: None,
         gossip_validator: None,
     });
+    transport.answer_for(&state);
 
     // Create a room with our node + the peer as members.
     let auth = auth_header(&state);
@@ -3876,6 +3912,7 @@ async fn compose_room_rejects_oversized_member_count() {
         transport: transport.clone() as Arc<dyn MessageTransport>,
         session_manager: Arc::clone(&session_manager),
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -3910,6 +3947,7 @@ async fn compose_room_rejects_oversized_member_count() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,

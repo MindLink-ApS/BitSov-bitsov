@@ -75,9 +75,8 @@ pub(crate) fn check_opt_in(state: &AppState, req: &ComposeRequest) -> Result<(),
     Ok(())
 }
 
-fn admission_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(Default::default)
+fn admission_lock(state: &AppState) -> &tokio::sync::Mutex<()> {
+    &state.message_runtime.held_admission
 }
 
 /// A hold whose row was written but whose message was never sealed (a write
@@ -154,7 +153,7 @@ pub(super) async fn compose(
         // nothing has been paid. Only a missing session ends it, unpaid.
         Some(op) if unsealed(&op, &digest) => {
             if !state.session_manager.can_send(&peer).await {
-                return abandon_unsealed(&state, op).await;
+                return abandon_unsealed(&state, &peer, op).await;
             }
             (op, None)
         }
@@ -200,15 +199,15 @@ pub(super) async fn compose(
 /// the consented caps, and the held queue, before any row exists. The
 /// returned guard is the admission lock; the caller keeps it until the row
 /// is saved `held`, so the queue it checked cannot be overfilled.
-async fn admit(
+async fn admit<'a>(
     auth: &MeteredSpend,
-    state: &AppState,
+    state: &'a AppState,
     req: &ComposeRequest,
     peer: NodeId,
     id: String,
     digest: String,
     terms: &HeldTerms,
-) -> Result<(OutboxOperation, tokio::sync::MutexGuard<'static, ()>), ApiError> {
+) -> Result<(OutboxOperation, tokio::sync::MutexGuard<'a, ()>), ApiError> {
     let f1 = || ApiError::BadRequest(F1_REFUSAL.into()).with_reason("held_needs_prior_admission");
     if !state.storage.has_settled_delivery_to(&peer.to_hex()).await.map_err(storage)?
         || !state.session_manager.can_send(&peer).await
@@ -229,7 +228,7 @@ async fn admit(
             "the contact's last known price {price} msat exceeds the consented cap; nothing was held or paid"
         )));
     }
-    let admitted = admission_lock().lock().await;
+    let admitted = admission_lock(state).lock().await;
     if state.storage.count_held_operations(Some(&peer.to_hex())).await.map_err(storage)? >= HELD_PER_PEER
         || state.storage.count_held_operations(None).await.map_err(storage)? >= HELD_PER_NODE
     {
@@ -258,19 +257,80 @@ async fn admit(
 /// terminal and unpaid (`abandoned`), so a later retry is refused rather
 /// than paid as an ordinary send, and the sweep never sees it. It carries no
 /// payment evidence and no budget reservation by construction.
-async fn abandon_unsealed(state: &AppState, mut op: OutboxOperation) -> Result<Json<ComposeResponse>, ApiError> {
-    let mut data = recovery(&op)?;
-    queue_message_resolution(&mut data, 0, Some(0));
-    data.execution_id = None;
-    op.state = "abandoned".into();
-    op.last_error = Some("held_session_lost: the session to the contact is gone; the message was never sealed".into());
-    encode(&mut op, &data)?;
-    save(state, &mut op).await?;
-    drain_resolutions(state, &mut op).await?;
-    tracing::warn!(operation_id = %op.operation_id, "unsealed hold ended unpaid: no session to the contact");
-    Err(ApiError::BadRequest(
+///
+/// Another writer may update the row between our read and this save. The row
+/// is then read again, at most [`ABANDON_ATTEMPTS`] times in all: a row that
+/// is still unsealed with no session is ended on its fresh version, one
+/// already ended reports the same refusal, and any other row is reported in
+/// its current state.
+async fn abandon_unsealed(state: &AppState, peer: &NodeId, mut op: OutboxOperation) -> Result<Json<ComposeResponse>, ApiError> {
+    let digest = op.request_hash.clone();
+    for _ in 0..ABANDON_ATTEMPTS {
+        let mut ended = op.clone();
+        let mut data = recovery(&ended)?;
+        queue_message_resolution(&mut data, 0, Some(0));
+        data.execution_id = None;
+        ended.state = "abandoned".into();
+        ended.last_error = Some("held_session_lost: the session to the contact is gone; the message was never sealed".into());
+        encode(&mut ended, &data)?;
+        match save(state, &mut ended).await {
+            Ok(()) => {
+                drain_resolutions(state, &mut ended).await?;
+                tracing::warn!(operation_id = %ended.operation_id, "unsealed hold ended unpaid: no session to the contact");
+                return Err(session_lost());
+            }
+            Err(ApiError::Conflict(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let Some(fresh) = state.storage.get_outbox_operation(&op.operation_id).await.map_err(storage)? else {
+            return Err(concurrent());
+        };
+        let can_send = state.session_manager.can_send(peer).await;
+        match after_abandon_conflict(&fresh, &digest, can_send) {
+            AbandonRetry::Abandon => op = fresh,
+            AbandonRetry::AlreadyAbandoned => return Err(session_lost()),
+            AbandonRetry::Current => return Err(contextual(concurrent(), &fresh)),
+        }
+    }
+    let fresh = state.storage.get_outbox_operation(&op.operation_id).await.map_err(storage)?;
+    Err(match fresh {
+        Some(fresh) => contextual(concurrent(), &fresh),
+        None => concurrent(),
+    })
+}
+
+/// Saves [`abandon_unsealed`] tries before it reports the row as it is.
+const ABANDON_ATTEMPTS: usize = 3;
+
+/// What [`abandon_unsealed`] does with a row re-read after a lost save.
+#[derive(Debug, PartialEq, Eq)]
+enum AbandonRetry {
+    /// Still unsealed and no session: end it on this version.
+    Abandon,
+    /// Another writer already ended it.
+    AlreadyAbandoned,
+    /// Anything else: report the row as it is now.
+    Current,
+}
+
+fn after_abandon_conflict(fresh: &OutboxOperation, digest: &str, can_send: bool) -> AbandonRetry {
+    if fresh.state == "abandoned" {
+        AbandonRetry::AlreadyAbandoned
+    } else if unsealed(fresh, digest) && !can_send {
+        AbandonRetry::Abandon
+    } else {
+        AbandonRetry::Current
+    }
+}
+
+fn session_lost() -> ApiError {
+    ApiError::BadRequest(
         "The session to this contact is gone, so the held message was never sealed; it was ended and nothing was paid".into(),
-    ).with_reason("held_session_lost"))
+    ).with_reason("held_session_lost")
+}
+
+fn concurrent() -> ApiError {
+    ApiError::Conflict("operation changed concurrently; read its current state".into())
 }
 
 /// Where an execution whose message payment provably never dispatched returns
@@ -639,4 +699,122 @@ async fn payment_failed(state: &AppState, operation: &Operation, error: ApiError
     op.last_error = Some(error.to_string());
     encode(&mut op, &data)?;
     save(state, &mut op).await
+}
+
+#[cfg(test)]
+mod node_state_isolation_tests {
+    use super::*;
+    use crate::test_common::independent_test_state as test_state;
+
+    #[tokio::test]
+    async fn held_queue_admission_is_isolated_between_app_states() {
+        let a = test_state();
+        let b = test_state();
+        let _held = admission_lock(&a).lock().await;
+        let a_clone = (*a).clone();
+        assert!(admission_lock(&a_clone).try_lock().is_err());
+        assert!(
+            admission_lock(&b).try_lock().is_ok(),
+            "A's held queue admission must not block B's queue"
+        );
+    }
+}
+
+#[cfg(test)]
+mod abandon_conflict_tests {
+    use super::*;
+    use crate::test_common::independent_test_state as test_state;
+
+    fn peer() -> NodeId {
+        NodeId::from_hex(&"11".repeat(32)).unwrap()
+    }
+
+    /// An unsealed hold's row, saved, and the copy a retry read before it.
+    async fn unsealed_row(state: &AppState) -> OutboxOperation {
+        let mut op = OutboxOperation::prepared(
+            uuid::Uuid::new_v4().to_string(),
+            peer().to_hex(),
+            konsensus_core::kind::KIND_CHAT,
+            "digest".into(),
+        );
+        op.held_until = Some(op.created_at.saturating_add(HELD_TTL_MS));
+        encode(&mut op, &Recovery {
+            admission_fee_msat: Some(0),
+            held: Some(HeldTerms {
+                max_total_msat: 50_000,
+                max_recipient_msat: None,
+                max_routing_fee_msat: None,
+                plaintext_cache: None,
+            }),
+            ..Default::default()
+        }).unwrap();
+        assert!(state.storage.insert_outbox_operation(&op).await.unwrap());
+        assert!(unsealed(&op, "digest"));
+        op
+    }
+
+    /// Another writer updates the row after the retry read it.
+    async fn late_write(state: &AppState, read: &OutboxOperation, change: impl FnOnce(&mut OutboxOperation)) {
+        let mut row = read.clone();
+        change(&mut row);
+        save(state, &mut row).await.unwrap();
+    }
+
+    fn reason(e: &ApiError) -> Option<&'static str> {
+        match e { ApiError::Reasoned { reason, .. } => Some(reason), _ => None }
+    }
+
+    #[tokio::test]
+    async fn a_lost_save_on_a_row_still_unsealed_ends_it_on_the_fresh_version() {
+        let state = test_state();
+        let read = unsealed_row(&state).await;
+        late_write(&state, &read, |_| {}).await;
+        let Err(e) = abandon_unsealed(&state, &peer(), read.clone()).await else { panic!("the retry must refuse") };
+        assert_eq!(reason(&e), Some("held_session_lost"), "{e:?}");
+        let row = state.storage.get_outbox_operation(&read.operation_id).await.unwrap().unwrap();
+        assert_eq!(row.state, "abandoned", "{row:?}");
+        assert_eq!(row.version, read.version + 2, "one late write, then ours: {row:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lost_save_on_a_row_another_writer_ended_reports_the_session_lost() {
+        let state = test_state();
+        let read = unsealed_row(&state).await;
+        late_write(&state, &read, |op| op.state = "abandoned".into()).await;
+        let Err(e) = abandon_unsealed(&state, &peer(), read.clone()).await else { panic!("the retry must refuse") };
+        assert_eq!(reason(&e), Some("held_session_lost"), "{e:?}");
+        let row = state.storage.get_outbox_operation(&read.operation_id).await.unwrap().unwrap();
+        assert_eq!(row.version, read.version + 1, "not written again: {row:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lost_save_on_a_row_that_moved_on_reports_its_current_state() {
+        let state = test_state();
+        let read = unsealed_row(&state).await;
+        late_write(&state, &read, |op| op.state = "released".into()).await;
+        let Err(e) = abandon_unsealed(&state, &peer(), read.clone()).await else { panic!("the retry must refuse") };
+        match &e {
+            ApiError::Operation { state, .. } => assert_eq!(state, "released", "{e:?}"),
+            other => panic!("expected the row's current state, got {other:?}"),
+        }
+        let row = state.storage.get_outbox_operation(&read.operation_id).await.unwrap().unwrap();
+        assert_eq!(row.state, "released", "left as the other writer saved it: {row:?}");
+    }
+
+    #[test]
+    fn the_re_read_row_decides_what_follows() {
+        let mut op = OutboxOperation::prepared("id".into(), peer().to_hex(), konsensus_core::kind::KIND_CHAT, "digest".into());
+        op.held_until = Some(1);
+        encode(&mut op, &Recovery {
+            held: Some(HeldTerms { max_total_msat: 1, max_recipient_msat: None, max_routing_fee_msat: None, plaintext_cache: None }),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(after_abandon_conflict(&op, "digest", false), AbandonRetry::Abandon);
+        assert_eq!(after_abandon_conflict(&op, "digest", true), AbandonRetry::Current, "the session is back");
+        assert_eq!(after_abandon_conflict(&op, "other", false), AbandonRetry::Current);
+        op.state = "abandoned".into();
+        assert_eq!(after_abandon_conflict(&op, "digest", false), AbandonRetry::AlreadyAbandoned);
+        op.state = "held".into();
+        assert_eq!(after_abandon_conflict(&op, "digest", false), AbandonRetry::Current);
+    }
 }

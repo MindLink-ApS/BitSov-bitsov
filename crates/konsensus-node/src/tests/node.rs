@@ -58,6 +58,7 @@ fn test_config(dir: &std::path::Path) -> NodeConfig {
         sponsor: crate::config::SponsorConfig::default(),
         relay: RelayConfig::default(),
         calls: Default::default(),
+        payments: Default::default(),
     }
 }
 
@@ -100,6 +101,7 @@ fn snapshot_config(storage: StorageConfig) -> NodeConfig {
         sponsor: crate::config::SponsorConfig::default(),
         relay: RelayConfig::default(),
         calls: Default::default(),
+        payments: Default::default(),
     }
 }
 

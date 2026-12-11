@@ -578,6 +578,8 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
     let invoice_requests = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let send_timestamps = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let peer_ln_pubkeys = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    // One map, shared by the app state and the session handler (as in main).
+    let peer_ln_key_proofs: Arc<_> = Default::default();
     let (shutdown, shutdown_rx) = watch::channel(false);
     let pause = Arc::new(PauseAfterMark::default());
     // Porch: the published card and `data_dir/pages` (browse_two_node).
@@ -600,6 +602,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
 
     let state = Arc::new(konsensus_api::AppState {
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: false,
         starter: Default::default(),
         identity: Arc::clone(&identity),
         storage: Arc::clone(&storage),
@@ -640,7 +643,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         data_dir: Some(data_dir.clone()),
         backup_dir: None,
         peer_ln_pubkeys: Arc::clone(&peer_ln_pubkeys),
-        peer_ln_key_proofs: Default::default(),
+        peer_ln_key_proofs: Arc::clone(&peer_ln_key_proofs),
         lightning_backend: "shared_mock".into(),
         chain_backend: "mock".into(),
         introduction: Default::default(),
@@ -654,6 +657,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         call_media: None,
         recovery_dir: None,
         gossip_validator: None,
+        message_runtime: Default::default(),
         file_staging: Default::default(),
     });
 
@@ -715,7 +719,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         mock_lightning: true,
         invoice_requests,
         peer_ln_pubkeys: Arc::clone(&peer_ln_pubkeys),
-        peer_ln_key_proofs: Default::default(),
+        peer_ln_key_proofs: Arc::clone(&peer_ln_key_proofs),
         ws_broadcast,
         ws_delivery_tx,
         pending_tx,
@@ -916,6 +920,19 @@ async fn pair_with_payer_store(
     payee_wallet: Wallet,
     payer_store: Option<Arc<dyn konsensus_crypto::SessionStore>>,
 ) -> Pair {
+    pair_with_prices(shape, order, payer_wallet, payee_wallet, payer_store, true).await
+}
+
+/// `prices_known: false` starts with no price tables: each node learns the
+/// other's prices only from the frames the paid first contact brings.
+async fn pair_with_prices(
+    shape: Shape,
+    order: Order,
+    payer_wallet: Wallet,
+    payee_wallet: Wallet,
+    payer_store: Option<Arc<dyn konsensus_crypto::SessionStore>>,
+    prices_known: bool,
+) -> Pair {
     let (payer_id, payee_id) = identities(order);
     let (payer_node, payee_node) = (*payer_id.node_id(), *payee_id.node_id());
     let (payer_list, payee_list) = match shape {
@@ -937,6 +954,23 @@ async fn pair_with_payer_store(
     .await;
     // The payee issues no admission quote in its first second (F1 quarantine).
     tokio::time::sleep(Duration::from_millis(1_100)).await;
+    // Both run the same tariff. Each holds the other's table as learned on a
+    // privileged connection, so a reconnect re-admits at a known price rather
+    // than being refused as peer_price_unknown.
+    let pricing = konsensus_pricing::StaticPricingEngine::new(konsensus_pricing::StaticPricingConfig {
+        chat_msat: CHAT_MSAT,
+        ..Default::default()
+    });
+    let height = konsensus_core::traits::chain::ChainProvider::get_block_height(
+        &konsensus_chain::mock::MockChainProvider::new(),
+    )
+    .await
+    .unwrap();
+    if prices_known {
+        for (node, contact) in [(&payer, payee_node), (&payee, payer_node)] {
+            crate::session_handler::seed_contact_prices(&node.peer_prices, contact, &pricing, height).await;
+        }
+    }
     let pair = Pair {
         payer,
         payee,
@@ -978,18 +1012,37 @@ impl Pair {
     }
 
     /// The payee drops the connection; the payer dials again (card shape).
+    ///
+    /// The payer's own dial supervises the payee, and the supervisor redials
+    /// within a second of the drop. A redial can land between two polls, so
+    /// the payer may never be seen disconnected: wait for its connection to
+    /// change instead (gone, or a newer one).
     async fn flap(&self) {
+        let before = self.payer.transport.connected_since(&self.payee.id).await;
+        assert!(before.is_some(), "flap needs a live connection");
         self.payee
             .transport
             .disconnect(&self.payer.id)
             .await
             .unwrap();
+        let saw_gap = std::sync::atomic::AtomicBool::new(false);
         wait_until(
-            "the payer sees the drop",
+            "the payer drops its old connection",
             Duration::from_secs(5),
-            || async { !self.payer.transport.is_connected(&self.payee.id).await },
+            || async {
+                let now = self.payer.transport.connected_since(&self.payee.id).await;
+                if now.is_none() {
+                    saw_gap.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                now != before
+            },
         )
         .await;
+        eprintln!(
+            "flap: payer connection {before:?} -> {:?}, disconnected state seen: {}",
+            self.payer.transport.connected_since(&self.payee.id).await,
+            saw_gap.load(std::sync::atomic::Ordering::Relaxed)
+        );
         self.dial(Shape::CardOnly).await;
     }
 
@@ -1027,8 +1080,12 @@ async fn received(transport: &NoiseTransport, window: Duration) -> Vec<ControlEv
 // ── 1–3: first contact delivers exactly once, for one admission ──────────
 
 async fn first_contact_delivers_once(shape: Shape, order: Order) {
+    first_contact_delivers_once_with(shape, order, true).await;
+}
+
+async fn first_contact_delivers_once_with(shape: Shape, order: Order, prices_known: bool) {
     let mark = log_mark();
-    let mut net = pair(shape, order, Wallet::Plain, Wallet::Plain).await;
+    let mut net = pair_with_prices(shape, order, Wallet::Plain, Wallet::Plain, None, prices_known).await;
     let payee = net.payee.id;
 
     // Snapshot the payer's refusals the moment our admission is marked paid
@@ -1077,6 +1134,14 @@ async fn first_contact_delivers_once(shape: Shape, order: Order) {
     // The session holds: the next message pays the message only.
     let (status, body) = net.payer.compose(&payee, "again").await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // With no table held, the payee answered our PriceQuery and we took the
+    // answer on the connection we paid admission on (not peer_price_unknown).
+    if !prices_known {
+        assert!(
+            net.payer.peer_prices.kind_answered_at(&payee, 0).await.is_some(),
+            "{shape:?}/{order:?}: the second send was priced by the payee's answer"
+        );
+    }
     net.payee.delivered_once("again").await;
     assert_eq!(
         net.payer.paid_out().await,
@@ -1094,6 +1159,19 @@ async fn m1_card_only_first_contact_delivers_once_payer_initiates() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn m1_card_only_first_contact_delivers_once_payee_initiates() {
     first_contact_delivers_once(Shape::CardOnly, Order::PayerHigher).await;
+}
+
+/// No price table before the first contact: the paid first contact itself
+/// must leave the payer able to price the next message (no 409
+/// peer_price_unknown on the second send).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m1_card_only_no_prior_prices_second_message_is_priced_payer_initiates() {
+    first_contact_delivers_once_with(Shape::CardOnly, Order::PayerLower, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m1_card_only_no_prior_prices_second_message_is_priced_payee_initiates() {
+    first_contact_delivers_once_with(Shape::CardOnly, Order::PayerHigher, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1396,6 +1474,14 @@ async fn m8_paid_payee_gets_no_peer_exchange_lightning_or_gossip() {
     assert_eq!(status, StatusCode::OK, "{body}");
     net.payee.delivered_once("hello").await;
     assert!(net.payer.paid_on_connection(&payee).await);
+    // The paid invoices carried the payee's signed binding, which the payer
+    // recorded as invoice-bound (never keysent to). The unprivileged frames
+    // below must leave it unchanged.
+    let bound = net.payer.peer_ln_pubkeys.lock().await.get(&payee).cloned();
+    assert!(
+        matches!(&bound, Some(konsensus_core::lightning_binding::PeerLightningKey::InvoiceBound(_))),
+        "{bound:?}"
+    );
 
     let before = net.payer.refused();
     let gossip = {
@@ -1450,8 +1536,9 @@ async fn m8_paid_payee_gets_no_peer_exchange_lightning_or_gossip() {
         },
     )
     .await;
-    assert!(
-        !net.payer.peer_ln_pubkeys.lock().await.contains_key(&payee),
+    assert_eq!(
+        net.payer.peer_ln_pubkeys.lock().await.get(&payee).cloned(),
+        bound,
         "onboarding write from a payee"
     );
     net.stop();
@@ -1490,6 +1577,7 @@ async fn m12_a_quote_from_someone_else_is_refused_and_promotes_nothing() {
                     request_id: format!("v1:{x}:{payer}:0:forged"),
                     bolt11: invoice.bolt11.clone(),
                     payment_hash: invoice.payment_hash.clone(),
+                    payee_binding: None,
                 },
             )
             .await

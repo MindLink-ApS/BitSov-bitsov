@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -63,11 +63,26 @@ pub struct WsDeliveryStatus {
     pub reason: Option<String>,
 }
 
+/// Volatile message state owned by one node. AppState clones share this state;
+/// independently constructed nodes and restarted nodes start with empty caches.
+#[derive(Default)]
+pub struct MessageRuntime {
+    pub(crate) admission_ledger: Mutex<crate::handlers::messages::AdmissionLedger>,
+    pub(crate) admission_locks: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) eager_offers: Mutex<konsensus_message::EagerOfferLimiter>,
+    pub(crate) admission_quotes: Mutex<HashMap<NodeId, crate::handlers::messages::CachedQuote>>,
+    pub(crate) operation_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    pub(crate) resend_paces: Mutex<HashMap<String, crate::handlers::messages::operations::Pace>>,
+    pub(crate) held_admission: tokio::sync::Mutex<()>,
+}
+
 /// Shared state for the API server.
 ///
 /// All fields are `Arc`-wrapped so cloning is cheap (required by Axum).
 #[derive(Clone)]
 pub struct AppState {
+    /// Per-node admission, quote, operation and held-delivery coordination.
+    pub message_runtime: Arc<MessageRuntime>,
     pub starter: crate::handlers::starter_channel::StarterSettings,
     /// The node's cryptographic identity.
     pub identity: Arc<NodeIdentity>,
@@ -305,6 +320,12 @@ pub struct AppState {
     /// for that call (to a peer that advertises it), and issues such invoices.
     pub call_hangup_invoice: bool,
 
+    /// `[payments] allow_unbound_invoice_payee`, off by default. When on, a
+    /// contact's invoice that carries no identity-signed payee binding is
+    /// paid (logged and counted) instead of refused. Nothing else is relaxed.
+    /// A compatibility switch: the owner decides when it is removed.
+    pub allow_unbound_invoice_payee: bool,
+
     /// Validated `[network] stun_server` as `host:port` (no `stun:` prefix),
     /// used for `/status` `stun_url` when the node's own responder has no
     /// dialable public host. `None` when unset or invalid at config load.
@@ -337,6 +358,10 @@ pub struct InvoiceResponseData {
     pub bolt11: String,
     /// Payment hash (hex) from the recipient's invoice.
     pub payment_hash: String,
+    /// The recipient's identity-signed binding of the invoice's payee key,
+    /// when it sent one. Checked against the contact being paid, never
+    /// against `recipient`.
+    pub payee_binding: Option<konsensus_message::wire::InvoicePayeeBinding>,
 }
 
 impl AppState {

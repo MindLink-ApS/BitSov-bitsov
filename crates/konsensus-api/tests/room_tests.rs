@@ -25,10 +25,7 @@ async fn porch_room_compose_refuses_page_and_manifest_kinds_before_payment() {
         "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
     )
     .await;
-    let transport = Arc::new(ConnectedStubTransport::new(
-        vec![member],
-        state.invoice_requests.clone(),
-    ));
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![member], &state));
     Arc::get_mut(&mut state).unwrap().transport = transport.clone();
     state.peer_ln_pubkeys.lock().await.insert(
         member,
@@ -921,6 +918,7 @@ async fn room_fanout_charges_single_discounted_price_per_member() {
         transport: transport.clone() as Arc<dyn MessageTransport>,
         session_manager: Arc::clone(&session_manager),
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -955,6 +953,7 @@ async fn room_fanout_charges_single_discounted_price_per_member() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -1095,10 +1094,7 @@ async fn room_compose_without_a_chain_tip_pays_nothing() {
         "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
     )
     .await;
-    let transport = Arc::new(ConnectedStubTransport::new(
-        vec![member],
-        state.invoice_requests.clone(),
-    ));
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![member], &state));
     let chain = Arc::new(TipDownChain::down());
     {
         let state = Arc::get_mut(&mut state).unwrap();

@@ -109,6 +109,7 @@ async fn start_node_with(
     let audit = Arc::new(konsensus_api::audit::AuditLog::open(dir.path().join("audit.log")).unwrap());
     let state = Arc::new(konsensus_api::AppState {
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: false,
         starter: Default::default(),
         identity: Arc::clone(&identity),
         storage: Arc::clone(&storage),
@@ -120,6 +121,7 @@ async fn start_node_with(
         transport: Arc::clone(&transport) as Arc<dyn MessageTransport>,
         session_manager: Arc::new(konsensus_crypto::SessionManager::new(Arc::clone(&identity))),
         jwt_secret: JWT_SECRET.into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: Some(service),

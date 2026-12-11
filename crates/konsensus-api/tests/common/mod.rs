@@ -1583,6 +1583,7 @@ pub fn test_state() -> Arc<AppState> {
         transport: Arc::new(StubTransport),
         session_manager,
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -1617,12 +1618,25 @@ pub fn test_state() -> Arc<AppState> {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        // These fixtures answer invoice requests without a payee binding;
+        // tests/invoice_payee_binding.rs covers the default (refusing) mode.
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
         recovery_dir: None,
         gossip_validator: None,
     })
+}
+
+/// A separately constructed node, with its own identity and session manager.
+pub fn independent_test_state() -> Arc<AppState> {
+    let mut state = (*test_state()).clone();
+    state.identity = Arc::new(NodeIdentity::generate().unwrap().1);
+    state.session_manager = Arc::new(konsensus_crypto::SessionManager::new(Arc::clone(
+        &state.identity,
+    )));
+    Arc::new(state)
 }
 
 /// Fixed AES master key for the plaintext cache in cipher-enabled tests.
@@ -1656,6 +1670,7 @@ pub fn test_state_with_storage_and_cipher(storage: Arc<dyn Storage>) -> Arc<AppS
         transport: Arc::new(StubTransport),
         session_manager,
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -1690,6 +1705,7 @@ pub fn test_state_with_storage_and_cipher(storage: Arc<dyn Storage>) -> Arc<AppS
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -1717,6 +1733,7 @@ pub fn test_state_with_storage(storage: Arc<dyn Storage>) -> Arc<AppState> {
         transport: Arc::new(StubTransport),
         session_manager,
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -1751,6 +1768,7 @@ pub fn test_state_with_storage(storage: Arc<dyn Storage>) -> Arc<AppState> {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -1788,6 +1806,7 @@ pub fn test_state_with_content_dir(dir: std::path::PathBuf) -> Arc<AppState> {
         transport: Arc::new(StubTransport),
         session_manager,
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -1822,6 +1841,7 @@ pub fn test_state_with_content_dir(dir: std::path::PathBuf) -> Arc<AppState> {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -1849,6 +1869,7 @@ pub fn test_state_with_data_dir(dir: std::path::PathBuf) -> Arc<AppState> {
         transport: Arc::new(StubTransport),
         session_manager,
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -1883,6 +1904,7 @@ pub fn test_state_with_data_dir(dir: std::path::PathBuf) -> Arc<AppState> {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -1936,6 +1958,26 @@ pub struct ConnectedStubTransport {
     /// Invoice requests whose purpose starts with one of these are sent, but
     /// their pending answer channel is dropped without an answer.
     pub drop_answer_for: std::sync::Mutex<Vec<String>>,
+    /// The key each connected peer's current link delivered and that was
+    /// verified, for peers whose link is modelled explicitly: `None` after a
+    /// reconnect on which the peer sent no fresh Lightning info. A connected
+    /// peer without an entry models a live, privileged link that delivered
+    /// the key it is paid at.
+    pub live_lightning_keys: std::sync::Mutex<HashMap<NodeId, Option<String>>>,
+    /// Count of liveness checks after which every peer's link is dropped (its
+    /// key no longer live), to model a reconnect between two checks.
+    pub drop_links_after_checks: std::sync::Mutex<Option<usize>>,
+    pub liveness_checks: std::sync::atomic::AtomicUsize,
+    /// Answers a message-kind `PriceQuery` as a connected contact does: see
+    /// [`ConnectedStubTransport::answering`]. `None` is a silent peer.
+    pub price_answers: std::sync::Mutex<Option<Arc<PriceAnswers>>>,
+}
+
+/// Where a stub peer's price answers go, and what it charges.
+pub struct PriceAnswers {
+    pub cache: Arc<konsensus_pricing::PeerPriceCache>,
+    pub pricing: Arc<dyn PricingEngine>,
+    pub chain: Arc<dyn ChainProvider>,
 }
 
 type InvoiceRefuser = dyn Fn(&str) -> Option<Option<String>> + Send + Sync;
@@ -1964,7 +2006,58 @@ impl ConnectedStubTransport {
             invoice_refuser: None,
             fail_send_for: std::sync::Mutex::new(Vec::new()),
             drop_answer_for: std::sync::Mutex::new(Vec::new()),
+            live_lightning_keys: std::sync::Mutex::new(HashMap::new()),
+            drop_links_after_checks: std::sync::Mutex::new(None),
+            liveness_checks: std::sync::atomic::AtomicUsize::new(0),
+            price_answers: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Connected to `peers`, which answer a `PriceQuery` for a message kind
+    /// with `state`'s own tariff, as of `state`'s chain tip, into `state`'s
+    /// price cache: a contact charging what this node charges. Call-tariff
+    /// queries stay unanswered (each call test scripts its own answer), and a
+    /// stub built with [`ConnectedStubTransport::new`] answers nothing.
+    pub fn answering(peers: Vec<NodeId>, state: &AppState) -> Self {
+        Self::new(peers, Arc::clone(&state.invoice_requests)).with_price_answers(PriceAnswers {
+            cache: Arc::clone(&state.peer_prices),
+            pricing: Arc::clone(&state.pricing),
+            chain: Arc::clone(&state.chain),
+        })
+    }
+
+    /// See [`ConnectedStubTransport::price_answers`].
+    pub fn with_price_answers(self, answers: PriceAnswers) -> Self {
+        *self.price_answers.lock().unwrap() = Some(Arc::new(answers));
+        self
+    }
+
+    /// From now on the connected peers answer price queries for `state`, as
+    /// [`ConnectedStubTransport::answering`] does (for a stub built before
+    /// its state).
+    pub fn answer_for(&self, state: &AppState) {
+        *self.price_answers.lock().unwrap() = Some(Arc::new(PriceAnswers {
+            cache: Arc::clone(&state.peer_prices),
+            pricing: Arc::clone(&state.pricing),
+            chain: Arc::clone(&state.chain),
+        }));
+    }
+
+    /// `peer` reconnected without sending its Lightning info again: a key kept
+    /// from its earlier link is no longer live.
+    pub fn reconnect_without_lightning_info(&self, peer: NodeId) {
+        self.live_lightning_keys.lock().unwrap().insert(peer, None);
+    }
+
+    /// `peer` sent `key` on the current link and it was verified.
+    pub fn deliver_lightning_info(&self, peer: NodeId, key: &str) {
+        self.live_lightning_keys.lock().unwrap().insert(peer, Some(key.to_owned()));
+    }
+
+    /// The link drops after `checks` more liveness checks.
+    pub fn drop_links_after_liveness_checks(&self, checks: usize) {
+        *self.drop_links_after_checks.lock().unwrap() =
+            Some(self.liveness_checks.load(std::sync::atomic::Ordering::SeqCst) + checks);
     }
 
     /// See [`ConnectedStubTransport::invoice_refuser`].
@@ -2025,6 +2118,15 @@ impl MessageTransport for ConnectedStubTransport {
         self.connected.lock().unwrap().contains(peer)
     }
 
+    fn peer_lightning_key_live(&self, peer: &NodeId, key: &str) -> bool {
+        let checks = self.liveness_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.drop_links_after_checks.lock().unwrap().is_some_and(|after| checks >= after) {
+            return false;
+        }
+        self.connected.lock().unwrap().contains(peer)
+            && self.live_lightning_keys.lock().unwrap().get(peer).is_none_or(|live| live.as_deref() == Some(key))
+    }
+
     async fn connected_since(&self, peer: &NodeId) -> Option<std::time::Instant> {
         self.since
             .filter(|_| self.connected.lock().unwrap().contains(peer))
@@ -2051,6 +2153,20 @@ impl MessageTransport for ConnectedStubTransport {
         frame_bytes: &[u8],
     ) -> Result<(), TransportError> {
         self.raw_frames.lock().unwrap().push(frame_bytes.to_vec());
+        let answers = self.price_answers.lock().unwrap().clone();
+        if let (Some(answers), Ok(konsensus_message::wire::Frame::PriceQuery { kind })) =
+            (answers, konsensus_message::wire::Frame::from_bytes(frame_bytes))
+        {
+            let call = matches!(kind, konsensus_core::kind::KIND_CALL_INVITE | konsensus_core::kind::KIND_CALL_BLOCK);
+            if !call && self.connected.lock().unwrap().contains(peer) {
+                if let (Ok(price), Ok(height)) =
+                    (answers.pricing.get_price_msat(kind).await, answers.chain.get_block_height().await)
+                {
+                    answers.cache.update_kind_price(*peer, kind, price, height).await;
+                }
+            }
+            return Ok(());
+        }
         // Parse the frame to detect invoice requests and auto-respond.
         if let Ok(konsensus_message::wire::Frame::RequestInvoice {
             ref request_id,
@@ -2190,6 +2306,7 @@ pub fn test_state_with_gossip() -> Arc<AppState> {
         transport: Arc::new(StubTransport),
         session_manager,
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -2224,6 +2341,7 @@ pub fn test_state_with_gossip() -> Arc<AppState> {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -2457,6 +2575,7 @@ pub fn test_state_with_lightning_and_storage(
         transport: Arc::new(StubTransport),
         session_manager,
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -2491,6 +2610,7 @@ pub fn test_state_with_lightning_and_storage(
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -2548,4 +2668,19 @@ impl konsensus_crypto::SessionStore for FlakySessionStore {
     async fn list_sessions(&self) -> Result<Vec<NodeId>, Box<dyn std::error::Error + Send + Sync>> {
         Ok(self.data.lock().unwrap().keys().copied().collect())
     }
+}
+
+/// `peer`'s price table as a connected contact sends it on connect: this
+/// node's own tariff for every category, fresh at `state`'s chain tip. For
+/// tests about something other than pricing whose transport answers no
+/// `PriceQuery`.
+pub async fn contact_price_table(state: &AppState, peer: NodeId) {
+    use konsensus_core::kind::KindCategory::*;
+    let mut prices = HashMap::new();
+    for category in [Communication, StructuredData, FilesMedia, Collaboration, RealTimeSignaling, WebContent, Storage, Control, AppExtension] {
+        let price = state.pricing.get_category_price_msat(category).await.unwrap();
+        prices.insert(konsensus_pricing::peer_prices::category_to_string(category), price);
+    }
+    let tip = state.chain.get_block_height().await.unwrap();
+    state.peer_prices.update(peer, prices, tip, 0, 0.0).await;
 }

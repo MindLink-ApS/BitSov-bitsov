@@ -46,15 +46,13 @@ async fn file_and_calendar_queue_failures_report_settlement_and_preserve_reconci
             };
             let invoice_index = std::sync::atomic::AtomicUsize::new(0);
             let transport = Arc::new(
-                common::ConnectedStubTransport::new(
-                    vec![peer, first_peer],
-                    state.invoice_requests.clone(),
-                )
+                common::ConnectedStubTransport::answering(vec![peer, first_peer], &state)
                 .with_invoice_responder(move |_, amount| {
                     let invoice =
                         futures::executor::block_on(payee.create_invoice(amount, "delivery", 60))
                             .unwrap();
                     Some(konsensus_api::state::InvoiceResponseData {
+                        payee_binding: None,
                         recipient: if fanout
                             && invoice_index.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
                         {

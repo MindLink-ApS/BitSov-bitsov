@@ -118,6 +118,54 @@ jobs:
           grep -q '^APP GRANT PASS paid_call paid_blocks=2 ' app-grant.log
           grep -q '^APP GRANT PASS refusal_total ' app-grant.log
           grep -q '^APP GRANT PASS refusal_per_call ' app-grant.log
+      - name: Automated peer pays for a service within owner limits
+        shell: bash
+        env:
+          REGTEST_TIMEOUT_SECONDS: '1200'
+        run: |
+          set +e
+          scripts/regress/ai_peer_service_e2e.sh 2>&1 | tee ai-peer-service.log
+          result=${PIPESTATUS[0]}
+          set -e
+          # The script reports a compiled-only run as 77; here that is a failure.
+          if [[ "$result" == 77 ]]; then
+            echo '::error::AI peer service regtest skipped (77); this lane requires execution.'
+            exit 1
+          fi
+          if [[ "$result" != 0 ]]; then exit "$result"; fi
+          grep -q '^test regtest_e2e::ai_peer_service::owner_limited_service ' ai-peer-service.log
+          grep -q '^SERVICE PASS checks=' ai-peer-service.log
+          grep -q '^test result: ok\. 1 passed; 0 failed;' ai-peer-service.log
+      - name: Two-node catalogue offer paid for exactly once
+        shell: bash
+        env:
+          REGTEST_TIMEOUT_SECONDS: '1200'
+        run: |
+          set +e
+          scripts/regress/two_node_catalogue_e2e.sh 2>&1 | tee catalogue.log
+          result=${PIPESTATUS[0]}
+          set -e
+          # The script reports a compiled-only run as 77; here that is a failure.
+          if [[ "$result" == 77 ]]; then
+            echo '::error::Catalogue regtest skipped (77); this lane requires execution.'
+            exit 1
+          fi
+          if [[ "$result" != 0 ]]; then exit "$result"; fi
+          grep -q '^test regtest_e2e::catalogue::direct_tariff_above_signed_refused ' catalogue.log
+          grep -q '^test regtest_e2e::catalogue::direct_tariff_below_signed_paid ' catalogue.log
+          grep -q '^test regtest_e2e::catalogue::offer_paid_once ' catalogue.log
+          grep -q '^test regtest_e2e::catalogue::routed_tariff_equal_signed_paid_and_above_signed_refused ' catalogue.log
+          grep -q '^test regtest_e2e::catalogue::tariff_above_signed_price_refused ' catalogue.log
+          grep -q '^CATALOGUE PASS direct_tariff_above_signed_refused ' catalogue.log
+          grep -q '^CATALOGUE PASS direct_tariff_below_signed_paid ' catalogue.log
+          grep -q '^CATALOGUE PASS offer_paid_once ' catalogue.log
+          grep -q '^CATALOGUE PASS receipts_verified ' catalogue.log
+          grep -q '^CATALOGUE PASS signed_offer_paid_once ' catalogue.log
+          grep -q '^CATALOGUE PASS post_read_mismatch ' catalogue.log
+          grep -q '^CATALOGUE PASS routed_tariff_equal_signed_paid ' catalogue.log
+          grep -q '^CATALOGUE PASS routed_tariff_above_signed_refused ' catalogue.log
+          grep -q '^CATALOGUE PASS tariff_above_signed_price_refused ' catalogue.log
+          grep -q '^test result: ok\. 5 passed; 0 failed;' catalogue.log
       - name: Production private hub forwarding (#225)
         shell: bash
         env:
@@ -125,6 +173,38 @@ jobs:
         run: |
           set -euo pipefail
           scripts/regress/regtest_e2e.sh 2>&1 | tee private-forwarding.log
+      - name: Three private hops, contacts, a stranger's first contact and held delivery, its outages and its cap (N5)
+        shell: bash
+        env:
+          REGTEST_TEST: 'regtest_e2e::real_ldk_regtest_three_hop_'
+          REGTEST_TIMEOUT_SECONDS: '1500'
+        run: |
+          set +e
+          scripts/regress/regtest_e2e.sh 2>&1 | tee three-hop.log
+          result=${PIPESTATUS[0]}
+          set -e
+          # The runner reports a compiled-only run as 77; here that is a failure.
+          if [[ "$result" == 77 ]]; then
+            echo '::error::Three-hop regtest skipped (77); this lane requires execution.'
+            exit 1
+          fi
+          if [[ "$result" != 0 ]]; then exit "$result"; fi
+          grep -q '^test regtest_e2e::real_ldk_regtest_three_hop_line ' three-hop.log
+          grep -q '^test regtest_e2e::real_ldk_regtest_three_hop_line_recovers ' three-hop.log
+          grep -q '^test regtest_e2e::real_ldk_regtest_three_hop_first_contact_from_a_stranger ' three-hop.log
+          grep -q '^test regtest_e2e::real_ldk_regtest_three_hop_held_delivery ' three-hop.log
+          grep -q '^test regtest_e2e::real_ldk_regtest_three_hop_held_delivery_lightning_outage ' three-hop.log
+          grep -q '^test regtest_e2e::real_ldk_regtest_three_hop_held_price_above_cap ' three-hop.log
+          grep -q '^THREE-HOP LINE PASS ' three-hop.log
+          grep -q '^THREE-HOP RECOVERY PASS ' three-hop.log
+          grep -q '^STRANGER FIRST CONTACT status=200 ' three-hop.log
+          grep -q '^THREE-HOP HELD PASS case=MessagingOutage held=1 paid=1 delivered=1 ' three-hop.log
+          grep -q '^THREE-HOP HELD PASS case=LightningOutage held=1 paid=1 delivered=1 ' three-hop.log
+          grep -q '^THREE-HOP HELD ABOVE CAP PASS held=1 paid=0 delivered=0 ' three-hop.log
+          # Each first contact was an invoice paid with at least one contact hop.
+          grep -Eq '^FIRST CONTACT INVOICE hops_added=\[.*[1-9]' three-hop.log
+          grep -Eq '^STRANGER FIRST CONTACT INVOICE hops_added=\[.*[1-9]' three-hop.log
+          grep -q '^test result: ok\. 6 passed; 0 failed;' three-hop.log
       - name: Three-node paid E2E (skip is a CI failure)
         shell: bash
         run: |
@@ -159,6 +239,9 @@ jobs:
           path: |
             regtest.log
             private-forwarding.log
+            three-hop.log
+            ai-peer-service.log
+            catalogue.log
             paid-call.log
             app-grant.log
             recover-regtest.log

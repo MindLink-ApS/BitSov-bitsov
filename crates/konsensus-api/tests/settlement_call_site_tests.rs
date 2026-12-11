@@ -46,10 +46,7 @@ async fn keysend_call_site_subscribes_before_dispatch() {
     let mut state = common::test_state_with_lightning(lightning.clone());
     let (_, identity) = NodeIdentity::generate().unwrap();
     let peer = *identity.node_id();
-    Arc::get_mut(&mut state).unwrap().transport = Arc::new(common::ConnectedStubTransport::new(
-        vec![peer],
-        state.invoice_requests.clone(),
-    ));
+    Arc::get_mut(&mut state).unwrap().transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state));
     state.peer_ln_pubkeys.lock().await.insert(
         peer,
         konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "aa".repeat(32))),
@@ -159,10 +156,11 @@ async fn invoice_call_site_subscribes_before_dispatch() {
         .await
         .unwrap();
     let expected_hash = invoice.payment_hash.clone();
-    let transport = common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
+    let transport = common::ConnectedStubTransport::answering(vec![peer], &state)
         .with_invoice_responder(move |_, amount| {
             assert_eq!(amount, 2000);
             Some(InvoiceResponseData {
+                payee_binding: None,
                 recipient: peer,
                 bolt11: invoice.bolt11.clone(),
                 payment_hash: invoice.payment_hash.clone(),
@@ -228,10 +226,11 @@ async fn operation_dispatch_hint_is_consumed(keysend: bool) {
         .create_invoice(1000, "operation message", 60)
         .await
         .unwrap();
-    let transport = common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
+    let transport = common::ConnectedStubTransport::answering(vec![peer], &state)
         .with_invoice_responder(move |_, amount| {
             assert_eq!(amount, 1000);
             Some(InvoiceResponseData {
+                payee_binding: None,
                 recipient: peer,
                 payment_hash: invoice.payment_hash.clone(),
                 bolt11: invoice.bolt11.clone(),

@@ -5,8 +5,50 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- A paid message to a contact is no longer priced at this node's own tariff
+  when no fresh price from the contact is held. Compose now asks the contact
+  for its price and pays that; with no answer it refuses with HTTP 409
+  `peer_price_unknown` and nothing paid (an offline contact still gets 400).
+  Before, a tariff below the contact's could be paid by keysend and then be
+  refused by the contact's gate, with the payment settled. Behaviour change:
+  after a reconnect, chat to an unlisted price-open contact is refused this way
+  instead of paying re-admission, until that contact lists the sender. A room
+  member that cannot give its price is refused on its own row, and counts
+  as 0 toward the room's caps and budget debit. A price answer applies only
+  to the kind it was asked for, and price tables now carry each kind whose
+  tariff differs from its category's (such as long-form mail), so one kind is
+  never paid at a sibling kind's tariff. See
+  `docs/PAID_SEND_CAPS.md`.
+- A contact's invoice is now paid only to a Lightning key the contact's
+  identity signed. Every invoice a node issues to a peer (admission, message,
+  call block, call hangup) carries an optional `payee_binding` (the same
+  signature as `LightningInfo`). The payer verifies it against the contact it
+  is paying, requires the invoice to pay that key and records it as the
+  contact's invoice-bound key (a different signed key replaces an older one,
+  logged as a rotation). An invoice-bound key is used only to check later
+  invoices: keysend still targets only a key from `LightningInfo`, which a
+  node sends only to peers it privileges, so a contact's admission checks are
+  never skipped. An invoice without a binding is paid only to a signed key
+  already on record; otherwise it is refused with 503 and the existing
+  "contact must update" reason, and nothing is paid. Until now a contact
+  could name any payee, first contact included. New switch `[payments] allow_unbound_invoice_payee` (off by
+  default) pays such invoices from contacts that have not updated yet, with a
+  warning and a count per payment; it never lets an invalid binding, another
+  connection's answer or a different payee through. The owner decides when the
+  switch is removed. `GET /api/v1/membrane` adds `invoice_payee` counts.
 - Route paid messages over private channel hops shared by settled contacts whose Lightning keys prove their identities, with bounded search and per-contact retries.
-
+- Add `docs/VERIFY-A-RELEASE.md`, a step-by-step guide for someone outside the
+  project to check a node release: the signature and checksums, the signed tag,
+  and a rebuild from source compared byte for byte with the published binary.
+  The checking scripts run from a main-branch checkout and the source is a
+  separate clone of the tag, so the guide also works for releases older than
+  it. `scripts/rebuild-compare.sh --source <tag-checkout> <SHA256SUMS>
+  <target>` builds with the tag's own recipe and prints `MATCH` or `MISMATCH`;
+  it refuses a checkout with local changes, a HEAD that is not exactly one tag,
+  and a binary already present in the ignored `target/`.
+  `scripts/test-rebuild-compare.sh` (offline) and
+  `scripts/test-verify-guide-tag.sh` (against the real `v0.3.0-rc25` and
+  `v0.3.0-rc26` tags) run in CI.
 - On a box that reads its password from a file or descriptor with `[pairing]
   unattended_device_approvals = true`, the enrolled owner devices are now the
   approval root, not the password: every owner device added or removed after

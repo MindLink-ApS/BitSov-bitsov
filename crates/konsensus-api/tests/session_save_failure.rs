@@ -33,7 +33,7 @@ async fn fixture() -> Fx {
     let sessions = Arc::new(SessionManager::with_store(state.identity.clone(), store.clone()));
     let peer = setup_e2ee_session(&sessions).await;
     let other = setup_e2ee_session_with_mnemonic(&sessions, OTHER).await;
-    let transport = Arc::new(ConnectedStubTransport::new(vec![peer, other], state.invoice_requests.clone()));
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![peer, other], &state));
     let inner = Arc::get_mut(&mut state).unwrap();
     inner.session_manager = sessions;
     inner.transport = transport.clone();

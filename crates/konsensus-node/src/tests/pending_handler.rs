@@ -289,7 +289,12 @@ async fn run_flushes_on_channel_notification() {
     }));
 
     pending_tx.send(bob_id).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // Wait for the flush instead of a fixed sleep: a loaded machine can take
+    // longer than 100 ms to schedule the handler.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while mock_transport.send_count.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 
     assert_eq!(mock_transport.send_count.load(Ordering::SeqCst), 1);
 

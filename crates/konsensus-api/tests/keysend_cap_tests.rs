@@ -191,10 +191,11 @@ async fn review_fixture(
     let peer = setup_e2ee_session(&state.session_manager).await;
     let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = requests.clone();
-    let transport = ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
+    let transport = ConnectedStubTransport::answering(vec![peer], &state)
         .with_invoice_responder(move |_, amount| {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
                 recipient: peer,
                 bolt11: if reply {
                     create_test_bolt11(amount)
@@ -332,10 +333,11 @@ async fn room_reserves_unknown_member_alongside_safe_fallback_within_total_cap()
     .await;
     let counted = requests.clone();
     Arc::get_mut(&mut state).unwrap().transport = Arc::new(
-        ConnectedStubTransport::new(vec![first, second], state.invoice_requests.clone())
+        ConnectedStubTransport::answering(vec![first, second], &state)
             .with_invoice_responder(move |_, amount| {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
                 recipient: second,
                     bolt11: create_test_bolt11(amount),
                     payment_hash: "c2f480d4dda9f4522b9f6d590011636d904accfe59f12f9d66a0221c2558e3a2".into(),

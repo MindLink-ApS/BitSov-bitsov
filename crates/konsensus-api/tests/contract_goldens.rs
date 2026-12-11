@@ -312,6 +312,7 @@ async fn status_stun_absent_matches_golden() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         introduction: IntroductionSettings::fixed(Some("regtest"), None),
         ..(*common::test_state()).clone()
     });
@@ -354,10 +355,7 @@ async fn call_fixture() -> (
         peer,
         konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "ab".repeat(32))),
     );
-    let transport = Arc::new(common::ConnectedStubTransport::new(
-        vec![peer],
-        state.invoice_requests.clone(),
-    ));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state));
     Arc::get_mut(&mut state).unwrap().transport = transport;
     let prices = state.peer_prices.clone();
     let answering = tokio::spawn(async move {

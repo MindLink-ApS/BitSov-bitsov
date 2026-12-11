@@ -303,6 +303,8 @@ pub enum ControlEvent {
         bolt11: String,
         /// Payment hash (hex).
         payment_hash: String,
+        /// The peer's identity-signed binding of the invoice's payee key, if sent.
+        payee_binding: Option<crate::wire::InvoicePayeeBinding>,
     },
 
     /// Peer reported an error creating the invoice we requested.
@@ -379,6 +381,10 @@ pub enum ControlEvent {
         /// drive the durable onboarding write or queue an auto-channel open
         /// (spends our sats) before paying.
         privileged: bool,
+        /// The generation (`connected_since`) of the connection the frame
+        /// arrived on. A key verified from it is confirmed live on that
+        /// connection only ([`NoiseTransport::confirm_lightning_key`]).
+        generation: Instant,
     },
 
     // ── Real-time Signaling (KIND range 400–499) ──────────────────────────
@@ -1152,8 +1158,7 @@ impl MessageTransport for NoiseTransport {
         drop(wl);
         let conn = self.peers.read().await.get(peer).map(Arc::clone);
         if let Some(conn) = conn {
-            let mut state = conn.lock().await;
-            if conn.mark_privileged(&mut state) {
+            if conn.promote(peer, &self.control_tx).await {
                 info!(peer = %peer, "whitelisted a live connection: privileged without a reconnect");
             }
         }
@@ -1165,10 +1170,19 @@ impl MessageTransport for NoiseTransport {
         if wl.remove(peer) {
             info!(peer = %peer.to_hex(), "removed peer from transport whitelist");
         }
+        drop(wl);
+        let conn = self.peers.read().await.get(peer).map(Arc::clone);
+        if let Some(conn) = conn {
+            conn.drop_held_lightning_info().await;
+        }
     }
 
     async fn retain_peer(&self, peer: &NodeId) -> Option<Arc<()>> {
         self.retain_reconnect(peer)
+    }
+
+    fn peer_lightning_key_live(&self, peer: &NodeId, key: &str) -> bool {
+        self.live_lightning_key(peer).as_deref() == Some(key)
     }
 
     async fn reconnect_for(&self, peer: &NodeId, duration: Duration) {
@@ -1212,7 +1226,7 @@ mod tests {
          zoo zoo zoo zoo zoo zoo zoo zoo \
          zoo zoo zoo zoo zoo zoo zoo vote";
 
-    const TEST_MNEMONIC_C: &str =
+    pub(super) const TEST_MNEMONIC_C: &str =
         "letter advice cage absurd amount doctor acoustic avoid letter advice \
          cage absurd amount doctor acoustic avoid letter advice cage absurd \
          amount doctor acoustic bless";
@@ -4524,6 +4538,10 @@ mod reply_tests;
 
 #[cfg(test)]
 mod idle_regressions;
+#[cfg(test)]
+mod whitelist_race;
+#[cfg(test)]
+mod held_lightning_info;
 
 #[cfg(test)]
 mod connection_context_tests {

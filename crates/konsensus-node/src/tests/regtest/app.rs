@@ -229,7 +229,30 @@ impl App {
         wallet: Arc<LdkProvider>,
         options: Option<Options>,
     ) -> Self {
-        Self::start_inner(dir, chain, wallet, options, None, None).await
+        Self::start_configured(dir, chain, wallet, options, None, None, None, None, None).await
+    }
+
+    /// Opt in to the production Porch handlers without changing legacy fixtures.
+    /// An optional web-content tariff overrides only the pricing configuration.
+    pub async fn start_with_content(
+        dir: &std::path::Path,
+        chain: &infra::Chain,
+        wallet: Arc<LdkProvider>,
+        content_dir: std::path::PathBuf,
+        web_content_msat: Option<u64>,
+    ) -> Self {
+        Self::start_configured(
+            dir,
+            chain,
+            wallet,
+            None,
+            Some(content_dir),
+            web_content_msat,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     /// As [`App::start`], re-sharing unchanged route hops every `every`
@@ -240,7 +263,17 @@ impl App {
         wallet: Arc<LdkProvider>,
         every: Duration,
     ) -> Self {
-        Self::start_inner(dir, chain, wallet, None, Some(every), None).await
+        Self::start_configured(dir, chain, wallet, None, None, None, Some(every), None, None).await
+    }
+
+    /// A legacy-setup node whose own chat tariff is `chat_msat`.
+    pub async fn start_priced(
+        dir: &std::path::Path,
+        chain: &infra::Chain,
+        wallet: Arc<LdkProvider>,
+        chat_msat: u64,
+    ) -> Self {
+        Self::start_configured(dir, chain, wallet, None, None, None, None, Some(chat_msat), None).await
     }
 
     /// As [`App::start`] (or with `reshare`, as
@@ -253,17 +286,32 @@ impl App {
         reshare: Option<Duration>,
         pricing: Arc<dyn konsensus_core::traits::pricing::PricingEngine>,
     ) -> Self {
-        Self::start_inner(dir, chain, wallet, None, reshare, Some(pricing)).await
+        Self::start_configured(dir, chain, wallet, None, None, None, reshare, None, Some(pricing)).await
     }
 
-    async fn start_inner(
+    #[allow(clippy::too_many_arguments)]
+    async fn start_configured(
         dir: &std::path::Path,
         chain: &infra::Chain,
         wallet: Arc<LdkProvider>,
         options: Option<Options>,
+        content_dir: Option<std::path::PathBuf>,
+        web_content_msat: Option<u64>,
         reshare: Option<Duration>,
+        chat_msat: Option<u64>,
         pricing: Option<Arc<dyn konsensus_core::traits::pricing::PricingEngine>>,
     ) -> Self {
+        let content_server = content_dir.as_ref().map(|dir| {
+            Arc::new(
+                crate::content_server::ContentServer::new(
+                    crate::content_server::ContentServerConfig {
+                        content_dir: dir.clone(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
+        });
         let identity = &options
             .as_ref()
             .map(|o| o.identity.clone())
@@ -374,10 +422,13 @@ impl App {
             pricing: pricing.unwrap_or_else(|| {
                 Arc::new(konsensus_pricing::StaticPricingEngine::new(
                     konsensus_pricing::StaticPricingConfig {
-                        chat_msat: calls.map_or(2_001, |c| c.chat_msat),
+                        chat_msat: calls.map_or(chat_msat.unwrap_or(2_001), |c| c.chat_msat),
                         call_block_msat: calls.map_or(10_000, |c| c.block_msat),
                         // Tests choose offer and block tariffs independently.
                         call_msat: calls.map_or(10_000, |c| c.offer_msat),
+                        web_content_msat: web_content_msat.unwrap_or_else(|| {
+                            konsensus_pricing::StaticPricingConfig::default().web_content_msat
+                        }),
                         ..Default::default()
                     },
                 ))
@@ -407,7 +458,7 @@ impl App {
                 konsensus_api::audit::AuditLog::open(dir.join("audit.log")).unwrap(),
             ),
             started_at: std::time::Instant::now(),
-            content_dir: None,
+            content_dir,
             web_page_price_msat: None,
             peer_prices: Arc::new(konsensus_pricing::PeerPriceCache::new()),
             routing: Arc::new(konsensus_routing::RoutingTable::with_defaults()),
@@ -436,6 +487,7 @@ impl App {
             max_call_minutes: calls.map_or(60, |c| c.max_minutes),
             call_reply_free: false,
             call_hangup_invoice: false,
+            allow_unbound_invoice_payee: false,
             configured_stun_server: None,
             custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
             call_media: media
@@ -443,6 +495,7 @@ impl App {
                 .map(|m| m as Arc<dyn konsensus_api::call_media::CallMediaPort>),
             recovery_dir: None,
             gossip_validator: None,
+            message_runtime: Default::default(),
             file_staging: Default::default(),
         });
 
@@ -461,7 +514,7 @@ impl App {
         let session = tokio::spawn(crate::session_handler::run_with_route_hop_reshare(
             crate::session_handler::SessionHandlerDeps {
                 call_hangup_invoice: false,
-                content_server: None,
+                content_server: content_server.clone(),
                 front_door: state.front_door.clone(),
                 min_admission_cost_msat: 0,
                 privacy: Default::default(),
@@ -511,7 +564,7 @@ impl App {
                 nonce_adapter: Arc::new(konsensus_storage::StorageNonceAdapter::new(
                     state.storage.clone(),
                 )),
-                content_server: None,
+                content_server: content_server.clone(),
                 front_door: state.front_door.clone(),
                 routing: state.routing.clone(),
                 identity: identity.clone(),

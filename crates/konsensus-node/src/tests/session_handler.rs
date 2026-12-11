@@ -225,10 +225,11 @@ async fn lightning_info_with_a_proof_by_or_for_another_key_is_not_proven() {
     assert_eq!(announce_proven(&identity, &key, &of_other_key, &pubkeys, &proofs).await, None);
 }
 
-/// A later announcement without a valid proof drops the earlier proof, and an
-/// unpayable one (unsigned, bad binding, malformed key) drops it too.
+/// A later announcement of another key without that key's proof drops the
+/// earlier proof, and an unpayable one (unsigned, bad binding, malformed key)
+/// drops it too.
 #[tokio::test]
-async fn a_later_announcement_without_a_proof_drops_the_earlier_proof() {
+async fn a_key_change_or_an_unpayable_announcement_drops_the_earlier_proof() {
     let (identity, peer_id) = signing_peer();
     let (sk, key) = proving_ln_key(0x27);
     let (_, rotated) = proving_ln_key(0x28);
@@ -243,6 +244,26 @@ async fn a_later_announcement_without_a_proof_drops_the_earlier_proof() {
         assert_eq!(pubkeys.lock().await[&peer_id], PeerLightningKey::Unsigned);
         assert!(!proofs.lock().await.contains_key(&peer_id), "an unpayable announcement leaves no proof");
     }
+    // A key change with no proof at all drops it too.
+    assert!(announce_proven(&identity, &key, &proof, &pubkeys, &proofs).await.is_some());
+    assert_eq!(announce_proven(&identity, &rotated, "", &pubkeys, &proofs).await, None);
+}
+
+/// The same proven key announced again without a proof, or with one that does
+/// not verify, keeps the proof: one failed signature on the holder's side
+/// (its 1 s route hop refresh) must not unprove the key.
+#[tokio::test]
+async fn an_unproven_announcement_of_the_same_proven_key_keeps_the_proof() {
+    let (identity, peer_id) = signing_peer();
+    let (sk, key) = proving_ln_key(0x2b);
+    let (_, other) = signing_peer();
+    let (pubkeys, proofs) = (empty_peer_ln_keys(), PeerLnProofs::default());
+    let proof = key_proof_for(&sk, &peer_id, &key);
+    assert_eq!(announce_proven(&identity, &key, &proof, &pubkeys, &proofs).await, Some(key.clone()));
+    assert_eq!(announce_proven(&identity, &key, "", &pubkeys, &proofs).await, Some(key.clone()), "no proof");
+    let naming_other = key_proof_for(&sk, &other, &key);
+    assert_eq!(announce_proven(&identity, &key, &naming_other, &pubkeys, &proofs).await, Some(key.clone()), "a proof that does not verify");
+    assert_eq!(pubkeys.lock().await[&peer_id], PeerLightningKey::Verified(key));
 }
 
 /// We send our backend's signature as our proof only when it verifies for
@@ -495,6 +516,7 @@ async fn invoice_response_delivers_to_waiting_sender() {
         &request_id,
         "lnbc100n1...".to_string(),
         "abc123hash".to_string(),
+        None,
         &map,
     )
     .await;
@@ -521,6 +543,7 @@ async fn invoice_response_unknown_request_id_is_noop() {
         "nonexistent",
         "lnbc100n1...".to_string(),
         "hash".to_string(),
+        None,
         &map,
     )
     .await;
@@ -550,6 +573,7 @@ async fn invoice_response_dropped_receiver_is_handled() {
         &request_id,
         "lnbc100n1...".to_string(),
         "hash".to_string(),
+        None,
         &map,
     )
     .await;
@@ -604,6 +628,7 @@ async fn unprivileged_invoice_error_does_not_drop_sender_channel() {
     assert!(
         sender
             .send(Ok(InvoiceResponseData {
+                payee_binding: None,
                 recipient: peer_id,
                 bolt11: "lnbc100n1...".to_string(),
                 payment_hash: "hash".to_string(),
@@ -671,6 +696,7 @@ async fn invoice_response_concurrent_requests_isolated() {
         "req-2",
         "bolt11-for-2".to_string(),
         "hash-2".to_string(),
+        None,
         &map,
     )
     .await;
@@ -681,6 +707,7 @@ async fn invoice_response_concurrent_requests_isolated() {
         "req-1",
         "bolt11-for-1".to_string(),
         "hash-1".to_string(),
+        None,
         &map,
     )
     .await;
@@ -1603,6 +1630,7 @@ async fn invoice_requested_creates_invoice_on_local_wallet() {
         0,
         &mut ready_invoice_book().await,
         &session_with(&peer_id).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
 
@@ -1653,6 +1681,7 @@ async fn invoice_replacement_with_the_last_rate_slot_issues_the_new_invoice() {
         &make_gossip_test_transport(), "127.0.0.1".parse().unwrap(),
         &mut crate::invoice_refusals::RefusalLimits::default(), 0, &mut invoices,
         &session_with(&peer).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
 
@@ -1679,6 +1708,7 @@ async fn generic_invoice_handler_cannot_issue_block_purpose_invoices() {
         &mut crate::invoice_refusals::RefusalLimits::default(), 0,
         &mut ready_invoice_book().await,
         &session_with(&test_peer_id()).await,
+        &NodeIdentity::generate().unwrap().1,
     ).await;
     assert!(lightning.list_payments(10).await.unwrap().is_empty());
 }
@@ -1730,6 +1760,7 @@ async fn invoice_requested_sends_error_on_lightning_failure() {
         0,
         &mut ready_invoice_book().await,
         &session_with(&peer_id).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
     // No panic = success
@@ -1785,6 +1816,7 @@ async fn service_invoice_is_priced_for_its_own_kind() {
             0,
             &mut invoices,
         &session_with(&peer_id).await,
+        &NodeIdentity::generate().unwrap().1,
     )
         .await;
     }
@@ -1830,6 +1862,7 @@ async fn privileged_invoice_above_configured_price_is_refused_not_clamped() {
         0,
         &mut invoices,
         &session_with(&peer_id).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
     handle_invoice_requested_gated(
@@ -1851,6 +1884,7 @@ async fn privileged_invoice_above_configured_price_is_refused_not_clamped() {
         0,
         &mut invoices,
         &session_with(&peer_id).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
 
@@ -1897,6 +1931,7 @@ async fn issue_privileged_invoice(
         0,
         invoices,
         &session_with(peer).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
 }
@@ -2235,6 +2270,7 @@ async fn below_admission_floor_service_invoice_is_refused_and_releases_its_rate_
         floor,
         &mut invoices,
         &session_with(&peer).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
     let refusal = tokio::time::timeout(Duration::from_secs(2), async {
@@ -2283,6 +2319,7 @@ async fn below_admission_floor_service_invoice_is_refused_and_releases_its_rate_
             floor,
             &mut invoices,
         &session_with(&peer).await,
+        &NodeIdentity::generate().unwrap().1,
     )
         .await;
     }
@@ -2310,6 +2347,7 @@ async fn below_admission_floor_service_invoice_is_refused_and_releases_its_rate_
         ceiling.saturating_add(1),
         &mut invoices,
         &session_with(&peer).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
     let payments = lightning.list_payments(10).await.unwrap();
@@ -2335,6 +2373,7 @@ async fn below_admission_floor_service_invoice_is_refused_and_releases_its_rate_
         floor,
         &mut invoices,
         &session_with(&peer).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
     let payments = lightning.list_payments(10).await.unwrap();
@@ -2404,6 +2443,7 @@ async fn unprivileged_non_admission_invoice_request_is_refused_not_issued() {
         0,
         &mut invoices,
         &session_with(&peer_id).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
 
@@ -2446,6 +2486,7 @@ async fn unprivileged_non_admission_invoice_request_is_refused_not_issued() {
             0,
             &mut invoices,
         &session_with(&peer_id).await,
+        &NodeIdentity::generate().unwrap().1,
     )
         .await;
     }
@@ -2656,6 +2697,7 @@ async fn stranger_cannot_quote_file_or_other_service_kinds() {
             0,
             &mut ready_invoice_book().await,
         &session_with(&peer_id).await,
+        &NodeIdentity::generate().unwrap().1,
     )
         .await;
     }
@@ -2772,11 +2814,12 @@ async fn stranger_quote_over_noise_creates_no_application_state() {
                     peer_id,
                     request_id,
                     bolt11,
+                    payee_binding,
                     ..
                 } => {
                     assert_eq!(peer_id, recipient);
                     assert_eq!(request_id, id);
-                    break bolt11;
+                    break (bolt11, payee_binding);
                 }
                 event => panic!("unexpected pre-settlement disclosure: {event:?}"),
             }
@@ -2784,7 +2827,16 @@ async fn stranger_quote_over_noise_creates_no_application_state() {
     })
     .await
     .unwrap();
+    let (bolt11, payee_binding) = bolt11;
     let invoice = bolt11.parse::<lightning_invoice::Bolt11Invoice>().unwrap();
+    // The quote carries the recipient identity's binding of the payee key.
+    let payee_binding = payee_binding.expect("admission quote carries a payee binding");
+    assert_eq!(payee_binding.ln_pubkey, invoice.recover_payee_pub_key().to_string());
+    assert_eq!(
+        konsensus_core::lightning_binding::verify_hex(&recipient, &payee_binding.ln_pubkey, &payee_binding.sig_hex),
+        Ok(payee_binding.ln_pubkey.clone())
+    );
+    assert!(konsensus_core::lightning_binding::verify_hex(&peer, &payee_binding.ln_pubkey, &payee_binding.sig_hex).is_err());
     assert_eq!(invoice.amount_milli_satoshis(), Some(2000));
     assert!(invoice.expiry_time().as_secs() <= 300);
     assert!(invoice.expiry_time().as_secs() > 290);
@@ -2926,6 +2978,7 @@ async fn lnd_stranger_quote_returns_stable_refusal_over_noise() {
         0,
         &mut ready_invoice_book().await,
         &session_with(&peer).await,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
     let event = tokio::time::timeout(Duration::from_secs(2), source.recv_control())
@@ -3022,6 +3075,7 @@ async fn unpaid_request_flood_does_not_stall_other_peers() {
                         0,
                         &mut peer_invoices,
                         &sessions,
+                        &NodeIdentity::generate().unwrap().1,
                     )
                     .await;
                     max_handling_time = max_handling_time.max(started.elapsed());
@@ -3036,10 +3090,14 @@ async fn unpaid_request_flood_does_not_stall_other_peers() {
     // The attacker never drains its control receiver. Unbounded replies would
     // eventually stop its reader and fill the recipient's TCP send buffer.
     // Completion requires all requests to be handled and the healthy peer's
-    // reply. The outer hang guard tolerates low throughput on slow runners;
-    // the separate per-call bound catches finite socket-write stalls (e.g. an
-    // inline send_frame waiting for its 30 s timeout instead of queueing).
-    let max_handling_time = tokio::time::timeout(Duration::from_secs(120), async {
+    // reply. The outer hang guard tolerates low throughput on slow runners
+    // (the flood alone takes ~50 s; on a loaded 2-core runner in the full
+    // suite, ~120 s); the separate per-call bound catches finite socket-write
+    // stalls (e.g. an inline send_frame waiting for its 30 s timeout instead
+    // of queueing).
+    let started = Instant::now();
+    let healthy_sent = std::sync::atomic::AtomicBool::new(false);
+    let max_handling_time = tokio::time::timeout(Duration::from_secs(300), async {
         for i in 0..FLOOD_REQUESTS {
             attacker
                 .send_frame(
@@ -3065,6 +3123,7 @@ async fn unpaid_request_flood_does_not_stall_other_peers() {
             lightning.list_payments(100).await.unwrap().is_empty(),
             "unpaid flood must issue no invoices"
         );
+        healthy_sent.store(true, Ordering::Release);
         healthy
             .send_frame(
                 &recipient,
@@ -3089,7 +3148,15 @@ async fn unpaid_request_flood_does_not_stall_other_peers() {
         handler.await.expect("invoice request handler panicked")
     })
     .await
-    .expect("unpaid flood stalled the global control loop or another peer");
+    .unwrap_or_else(|_| {
+        panic!(
+            "unpaid flood stalled the global control loop or another peer: \
+             handled {} of {FLOOD_REQUESTS} flood requests in {:?}; healthy request sent: {}",
+            handled.load(Ordering::Acquire),
+            started.elapsed(),
+            healthy_sent.load(Ordering::Acquire),
+        )
+    });
     assert!(
         max_handling_time < MAX_HANDLING_TIME,
         "single invoice request stalled the global control loop: {max_handling_time:?} (limit {MAX_HANDLING_TIME:?})"
@@ -3195,6 +3262,7 @@ fn demo_pre_payment_frames_count_without_retaining_strangers() {
                     ln_key_sig: String::new(),
                     route_hops: Vec::new(),
                     privileged,
+                    generation: std::time::Instant::now(),
                 },
                 ControlEvent::PeerExchangeRequested {
                     peer_id,
@@ -3989,14 +4057,51 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
         stranger.recv_control().await,
         Some(ControlEvent::PeerConnected { .. })
     ));
-    let lightning: Arc<dyn LightningProvider> = Arc::new(
+    // A wallet with private inbound channels that cannot prove its key: the
+    // announcement still goes out, without any route hops.
+    struct HopsWithoutProof(Arc<dyn LightningProvider>);
+    #[async_trait::async_trait]
+    impl LightningProvider for HopsWithoutProof {
+        async fn create_invoice(&self, a: u64, d: &str, e: u32) -> Result<konsensus_core::traits::lightning::Invoice, konsensus_core::traits::lightning::LightningError> {
+            self.0.create_invoice(a, d, e).await
+        }
+        async fn pay_invoice(&self, b: &str) -> Result<konsensus_core::traits::lightning::PaymentDetails, konsensus_core::traits::lightning::LightningError> {
+            self.0.pay_invoice(b).await
+        }
+        async fn get_payment_status(&self, h: &str) -> Result<konsensus_core::traits::lightning::PaymentDetails, konsensus_core::traits::lightning::LightningError> {
+            self.0.get_payment_status(h).await
+        }
+        async fn get_balance_msat(&self) -> Result<u64, konsensus_core::traits::lightning::LightningError> {
+            self.0.get_balance_msat().await
+        }
+        async fn is_available(&self) -> bool {
+            self.0.is_available().await
+        }
+        async fn get_node_pubkey(&self) -> Option<String> {
+            self.0.get_node_pubkey().await
+        }
+        async fn inbound_route_hops(&self) -> Vec<konsensus_core::traits::lightning::RouteHop> {
+            vec![konsensus_core::traits::lightning::RouteHop {
+                src: self.0.get_node_pubkey().await.unwrap(),
+                scid: 42,
+                fee_base_msat: 1,
+                fee_ppm: 1,
+                cltv_expiry_delta: 40,
+                htlc_minimum_msat: None,
+                htlc_maximum_msat: None,
+            }]
+        }
+    }
+    let lightning: Arc<dyn LightningProvider> = Arc::new(HopsWithoutProof(Arc::new(
         konsensus_lightning::shared_mock::SharedMockProvider::new(
             &dir.path().join("ledger.sqlite"),
             "recovered",
             0,
         )
         .unwrap(),
-    );
+    )));
+    assert!(!lightning.inbound_route_hops().await.is_empty());
+    let sent = route_hop_share::SentElsewhere::default();
     let expected = lightning.get_node_pubkey().await.unwrap();
     let storage: Arc<dyn Storage> =
         Arc::new(konsensus_storage::SqliteStorage::in_memory().await.unwrap());
@@ -4011,6 +4116,7 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
         &storage,
         &ws,
         *b.node_id(),
+        &sent,
     )
     .await;
     let event = tokio::time::timeout(Duration::from_secs(2), source.recv_control())
@@ -4021,9 +4127,25 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
         ControlEvent::LightningInfoReceived {
             ln_pubkey,
             identity_sig,
+            ln_key_sig,
+            route_hops,
             ..
         } => {
             assert_eq!(ln_pubkey, expected);
+            assert!(ln_key_sig.is_empty(), "this wallet cannot prove its key");
+            assert!(route_hops.is_empty(), "no route hops without the key proof");
+            let generation = target
+                .privileged_connections()
+                .await
+                .into_iter()
+                .find(|(peer, _)| peer == a.node_id())
+                .unwrap()
+                .1;
+            assert_eq!(
+                sent.take(),
+                vec![((*a.node_id(), generation), vec![])],
+                "the hop watcher learns the peer now holds none"
+            );
             // The announcement is bound to our identity so the peer can pay it.
             lightning_binding::verify(b.node_id(), &ln_pubkey, &identity_sig).unwrap();
         }
@@ -4038,6 +4160,7 @@ async fn recovery_announces_lightning_once_only_to_privileged_connected_peers() 
         &storage,
         &ws,
         *b.node_id(),
+        &sent,
     )
     .await;
     assert!(
@@ -5439,6 +5562,7 @@ async fn review_regression_service_invoice_respects_advertised_admission_floors(
             floor,
             &mut ready_invoice_book().await,
         &session_with(&test_peer_id()).await,
+        &NodeIdentity::generate().unwrap().1,
     )
         .await;
         let payments = lightning.list_payments(10).await.unwrap();
@@ -5477,6 +5601,7 @@ async fn review_regression_service_invoice_tracks_price_changes_with_one_cache()
             0,
             &mut book,
         &session_with(&test_peer_id()).await,
+        &NodeIdentity::generate().unwrap().1,
     )
         .await;
     }
@@ -5607,6 +5732,7 @@ async fn unknown_deadline_wallet_invoices_neither_hold_the_cap_nor_are_deleted()
             0,
             book,
         &session_with(peer).await,
+        &NodeIdentity::generate().unwrap().1,
     )
         .await;
     }
@@ -5770,6 +5896,7 @@ async fn failed_price_lookup_and_invoice_creation_count_toward_the_rate_limit() 
             0,
             book,
         &session_with(who).await,
+        &NodeIdentity::generate().unwrap().1,
     )
         .await;
     }
@@ -7125,6 +7252,7 @@ async fn dispatch_call_block(
         "127.0.0.1".parse().unwrap(),
         &mut crate::invoice_refusals::RefusalLimits::default(),
         invoices,
+        &NodeIdentity::generate().unwrap().1,
     )
     .await;
 }
@@ -7915,14 +8043,14 @@ async fn recovery_handover_refuses_chat_invoices_before_wallet() {
         if stage == "confirmed" { assert!(ours.confirm_session(&peer).await); }
         handle_invoice_requested(&peer, stage, 1000, "konsensus message", &admission_pricing(),
             &ConfiguredPriceCeilingCache::new(), &wallet, &transport, "127.0.0.1".parse().unwrap(),
-            &mut crate::invoice_refusals::RefusalLimits::default(), 0, &mut invoices, &ours).await;
+            &mut crate::invoice_refusals::RefusalLimits::default(), 0, &mut invoices, &ours, &NodeIdentity::generate().unwrap().1).await;
         let count = wallet.list_payments(10).await.unwrap().len();
         assert_eq!(count, usize::from(stage == "confirmed"), "{stage}");
     }
     ours.mark_needs_renegotiation(&peer).await;
     handle_invoice_requested(&peer, "renegotiating", 1000, "konsensus message", &admission_pricing(),
         &ConfiguredPriceCeilingCache::new(), &wallet, &transport, "127.0.0.1".parse().unwrap(),
-        &mut crate::invoice_refusals::RefusalLimits::default(), 0, &mut invoices, &ours).await;
+        &mut crate::invoice_refusals::RefusalLimits::default(), 0, &mut invoices, &ours, &NodeIdentity::generate().unwrap().1).await;
     assert_eq!(wallet.list_payments(10).await.unwrap().len(), 1);
 }
 
@@ -7957,7 +8085,7 @@ async fn recovery_handover_rechecks_chat_session_after_wallet_await() {
     let wallet: Arc<dyn LightningProvider> = Arc::new(wallet);
     handle_invoice_requested(&peer, "session-changed", 1000, "konsensus message", &admission_pricing(),
         &ConfiguredPriceCeilingCache::new(), &wallet, &target, "127.0.0.1".parse().unwrap(),
-        &mut crate::invoice_refusals::RefusalLimits::default(), 0, &mut ready_invoice_book().await, &sessions).await;
+        &mut crate::invoice_refusals::RefusalLimits::default(), 0, &mut ready_invoice_book().await, &sessions, &NodeIdentity::generate().unwrap().1).await;
     let event = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let event = source.recv_control().await.unwrap();
@@ -8345,7 +8473,7 @@ async fn call_hangup_invoice_keeps_the_hangup_price_bounds_and_needs_a_session()
 }
 
 #[tokio::test]
-async fn contact_hops_require_the_lightning_keys_proof_and_clear_on_proof_loss() {
+async fn contact_hops_require_the_lightning_keys_proof_and_clear_on_key_change() {
     use konsensus_core::traits::lightning::{Invoice, PaymentDetails, RouteHop};
     #[derive(Default)]
     struct Hops(std::sync::Mutex<std::collections::HashMap<NodeId, Vec<RouteHop>>>);
@@ -8424,11 +8552,25 @@ async fn contact_hops_require_the_lightning_keys_proof_and_clear_on_proof_loss()
     learn_contact_route_hops(x.node_id(), &hops, &keys, &proofs, &lightning).await;
     assert!(store.0.lock().unwrap().is_empty());
     learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
+    // The same key again without a proof (one failed signature on the owner's
+    // side) keeps the proof, but that frame's hops withdraw and never add.
     let sig = lightning_binding::sign(&owner, &key).unwrap();
-    handle_lightning_info_received(owner.node_id(), &key, &sig, "", &keys, &proofs).await;
+    let verified = handle_lightning_info_received(owner.node_id(), &key, &sig, "", &keys, &proofs).await;
+    learn_announced_route_hops(owner.node_id(), verified.as_deref(), "", &hops, &keys, &proofs, &lightning).await;
+    assert!(store.0.lock().unwrap().is_empty(), "an unproven frame's hops withdraw");
+    assert_eq!(proofs.lock().await.get(owner.node_id()), Some(&key), "same key: proof kept");
+    // The next proven frame shares again.
+    let verified = handle_lightning_info_received(owner.node_id(), &key, &sig, &owner_proof, &keys, &proofs).await;
+    learn_announced_route_hops(owner.node_id(), verified.as_deref(), &owner_proof, &hops, &keys, &proofs, &lightning).await;
+    assert_eq!(store.0.lock().unwrap().get(owner.node_id()), Some(&hops), "proven frame adds hops");
+    // A rotated key without its proof is unproven: old and new hops are cleared.
+    learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
+    let (_, rotated) = proving_ln_key(44);
+    let sig = lightning_binding::sign(&owner, &rotated).unwrap();
+    handle_lightning_info_received(owner.node_id(), &rotated, &sig, "", &keys, &proofs).await;
     learn_contact_route_hops(owner.node_id(), &hops, &keys, &proofs, &lightning).await;
     assert!(
         store.0.lock().unwrap().is_empty(),
-        "later missing proof withdraws old hops"
+        "a key change without its proof withdraws old hops"
     );
 }

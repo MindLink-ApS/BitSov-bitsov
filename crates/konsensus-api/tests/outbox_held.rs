@@ -198,7 +198,7 @@ async fn fixture_on(
             konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "ab".repeat(32))),
         );
     }
-    let transport = Arc::new(common::ConnectedStubTransport::new(vec![], state.invoice_requests.clone()));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![], &state));
     let mutable = Arc::get_mut(&mut state).unwrap();
     mutable.storage = db.clone();
     mutable.transport = transport.clone();
@@ -787,7 +787,7 @@ mod readmission_ceiling {
                     format!("konsensus:{request_id}:message={}", self.signed_message_msat.load(Ordering::SeqCst))
                 } else { "message".into() };
                 let invoice = self.payee.create_invoice(amount_msat, &description, 55).await.unwrap();
-                Ok(InvoiceResponseData { recipient: *peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
+                Ok(InvoiceResponseData { payee_binding: None, recipient: *peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
             };
             if let Some(tx) = self.pending.lock().await.remove(&request_id) {
                 let _ = tx.send(result);
@@ -1386,6 +1386,20 @@ async fn a_failed_write_after_sealing_leaves_a_row_a_retry_completes() {
 /// Leaves `op` as a hold whose row was written but whose message was never
 /// sealed: every write of a `held` row fails once, then works again.
 async fn unsealed_hold(fx: &Fixture, op: &str, text: &str, max_total: u64) -> OutboxOperation {
+    // Diagnostics for a rare CI failure (the row ended `held` with a message
+    // id although compose reported failure): every committed update of a row
+    // is logged with the time and whether the refusals were installed, and
+    // markers record when compose returned and when the refusals were removed.
+    for audit in [
+        "CREATE TABLE IF NOT EXISTS held_audit (seq INTEGER PRIMARY KEY, at TEXT NOT NULL, event TEXT NOT NULL, \
+         operation_id TEXT, old_state TEXT, new_state TEXT, new_version INTEGER, refusals INTEGER)",
+        "CREATE TRIGGER IF NOT EXISTS held_audit_update AFTER UPDATE ON outbox_operations BEGIN \
+         INSERT INTO held_audit (at, event, operation_id, old_state, new_state, new_version, refusals) VALUES \
+         (strftime('%Y-%m-%d %H:%M:%f', 'now'), 'update', NEW.operation_id, OLD.state, NEW.state, NEW.version, \
+         (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'refuse_held_%')); END",
+    ] {
+        sqlx::query(audit).execute(fx.db.pool()).await.unwrap();
+    }
     for trigger in [
         "CREATE TRIGGER refuse_held_insert BEFORE INSERT ON outbox_operations WHEN NEW.state = 'held' \
          BEGIN SELECT RAISE(ABORT, 'storage full'); END",
@@ -1395,14 +1409,52 @@ async fn unsealed_hold(fx: &Fixture, op: &str, text: &str, max_total: u64) -> Ou
         sqlx::query(trigger).execute(fx.db.pool()).await.unwrap();
     }
     let (status, body) = fx.compose(op, text, true, max_total).await;
+    audit_mark(fx, "compose_returned").await;
     assert!(!status.is_success(), "the hold could not be recorded: {status} {body}");
+    // The row as the caller is told about it, read while the refusal is
+    // still in force: a write that lands after the caller's error would
+    // show up as a later change of this row.
+    let before = fx.row(op).await.expect("the row is written before the ratchet step");
+    assert_eq!(before.state, "prepared",
+        "compose {status} {body}; row before the triggers are dropped: {before:?}; audit {}", audit_log(fx).await);
+    assert!(before.message_id.is_none(), "compose {status} {body}; {before:?}; audit {}", audit_log(fx).await);
     for trigger in ["refuse_held_insert", "refuse_held_update"] {
         sqlx::query(&format!("DROP TRIGGER {trigger}")).execute(fx.db.pool()).await.unwrap();
     }
+    audit_mark(fx, "refusals_dropped").await;
     let row = fx.row(op).await.expect("the row is written before the ratchet step");
+    assert_eq!(
+        (row.state.as_str(), row.version, row.updated_at),
+        (before.state.as_str(), before.version, before.updated_at),
+        "the row changed after compose returned {status} {body}: before {before:?}, after {row:?}; audit {}",
+        audit_log(fx).await
+    );
     assert_eq!(row.state, "prepared", "{row:?}");
     assert!(row.message_id.is_none() && row.payment_hash.is_none(), "{row:?}");
     row
+}
+
+async fn audit_mark(fx: &Fixture, event: &str) {
+    sqlx::query("INSERT INTO held_audit (at, event, refusals) VALUES (strftime('%Y-%m-%d %H:%M:%f', 'now'), ?, \
+        (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'refuse_held_%'))")
+        .bind(event).execute(fx.db.pool()).await.unwrap();
+}
+
+/// This operation's audited updates and the markers, one line each.
+async fn audit_rows(fx: &Fixture, op: &str) -> String {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT seq || ' ' || at || ' ' || event || ' ' || coalesce(old_state, '-') || '->' || \
+         coalesce(new_state, '-') || ' v' || coalesce(new_version, '-') || ' refusals=' || refusals \
+         FROM held_audit WHERE operation_id = ? OR operation_id IS NULL ORDER BY seq",
+    ).bind(op).fetch_all(fx.db.pool()).await.unwrap();
+    rows.into_iter().map(|(row,)| row).collect::<Vec<_>>().join("; ")
+}
+
+async fn audit_log(fx: &Fixture) -> String {
+    let rows: Vec<(i64, String, String, Option<String>, Option<String>, Option<i64>, i64)> = sqlx::query_as(
+        "SELECT seq, at, event, old_state, new_state, new_version, refusals FROM held_audit ORDER BY seq",
+    ).fetch_all(fx.db.pool()).await.unwrap();
+    format!("{rows:?}")
 }
 
 /// A retry that only finishes an unsealed hold is not a new hold. The gates
@@ -1472,8 +1524,10 @@ async fn a_retry_ends_an_unsealed_hold_unpaid_when_the_session_is_gone() {
     unsealed_hold(&fx, &op, "no session", 50_000).await;
     assert!(fx.state.session_manager.remove_session(&fx.peer).await);
     let (status, body) = fx.compose(&op, "no session", true, 50_000).await;
-    assert!(status.is_client_error(), "{status} {body}");
-    assert_eq!(body["reason"], "held_session_lost", "{body}");
+    // On failure, the audit names every write to this row, so a late writer
+    // (one that updated the row while the retry was ending it) shows up.
+    assert!(status.is_client_error(), "{status} {body}; audit {}", audit_rows(&fx, &op).await);
+    assert_eq!(body["reason"], "held_session_lost", "{body}; audit {}", audit_rows(&fx, &op).await);
     let row = fx.row(&op).await.unwrap();
     assert_eq!(row.state, "abandoned", "{row:?}");
     assert!(row.message_id.is_none() && row.payment_hash.is_none() && row.settled_msat == 0, "{row:?}");

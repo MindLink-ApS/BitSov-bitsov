@@ -23,7 +23,7 @@ async fn established_chat_prices_with_a_chain_outage() {
             let wallet = Arc::new(common::CountingLightning::default());
             let base = common::test_state_with_lightning(wallet.clone());
             let peer = common::setup_e2ee_session(&base.session_manager).await;
-            let transport = Arc::new(common::ConnectedStubTransport::new(vec![peer], base.invoice_requests.clone()));
+            let transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &base));
             let chain = Arc::new(common::TipDownChain::down());
             let pricing = Arc::new(ChainAwarePricingEngine::new(ChainAwarePricingConfig {
                 base: StaticPricingConfig { chat_msat: base_price, ..Default::default() },

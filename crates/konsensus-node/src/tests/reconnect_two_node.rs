@@ -291,11 +291,14 @@ async fn start_sender(
     transport: &Arc<NoiseTransport>,
     sessions: &Arc<SessionManager>,
     wallet: Arc<TestWallet>,
+    contact: &NodeId,
 ) -> Sender {
     let invoice_requests: InvoiceRequests = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let state = Arc::new(konsensus_api::AppState {
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: false,
         starter: Default::default(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         identity: Arc::clone(identity),
         storage: storage().await,
@@ -360,12 +363,14 @@ async fn start_sender(
                     request_id,
                     bolt11,
                     payment_hash,
+                    payee_binding,
                 } => {
                     handle_invoice_response(
                         &peer_id,
                         &request_id,
                         bolt11,
                         payment_hash,
+                        payee_binding,
                         &invoice_requests,
                     )
                     .await;
@@ -396,6 +401,16 @@ async fn start_sender(
         konsensus_api::auth::Scope::all(),
     )
     .unwrap();
+    // A's table for B from the first admission, at A's own (stale) tariff:
+    // re-admission must reprice from B's signed quote.
+    let height = state.chain.get_block_height().await.unwrap();
+    crate::session_handler::seed_contact_prices(
+        &state.peer_prices,
+        *contact,
+        pricing().as_ref(),
+        height,
+    )
+    .await;
     let router = konsensus_api::build_router(state)
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50_000))));
     Sender {
@@ -465,6 +480,7 @@ async fn start_recipient(
         let lightning = Arc::clone(&lightning);
         let pricing = Arc::clone(&pricing);
         let recipient = *identity.node_id();
+        let signer = Arc::clone(identity);
         let sessions = Arc::clone(sessions);
         tokio::spawn(async move {
             let mut last_refusal = crate::invoice_refusals::RefusalLimits::default();
@@ -513,6 +529,7 @@ async fn start_recipient(
                         0,
                         &mut peer_invoices,
                         &sessions,
+                        &signer,
                     )
                     .await;
                 }
@@ -614,6 +631,7 @@ async fn paid_message_after_reconnect_is_delivered_not_silently_dropped() {
         &transport_a,
         &sessions_a,
         Arc::new(TestWallet::new(&ledger)),
+        &bob_id,
     )
     .await;
     let refuse_once = Arc::new(std::sync::atomic::AtomicBool::new(false));

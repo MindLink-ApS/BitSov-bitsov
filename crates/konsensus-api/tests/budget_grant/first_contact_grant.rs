@@ -123,7 +123,7 @@ async fn stranger_with_first_expiry(message_msat: u64, establish: bool, first_ex
     let peer = *identity.node_id();
     let invoices = Arc::new(AtomicUsize::new(0));
     let (count, target) = (Arc::clone(&invoices), Arc::clone(&b));
-    let transport = ConnectedStubTransport::new(vec![peer], fx.state.invoice_requests.clone())
+    let transport = ConnectedStubTransport::answering(vec![peer], &fx.state)
         .with_invoice_responder(move |request_id, _hint| {
             let index = count.fetch_add(1, Ordering::SeqCst);
             let inv = futures::executor::block_on(target.create_invoice(
@@ -133,6 +133,7 @@ async fn stranger_with_first_expiry(message_msat: u64, establish: bool, first_ex
             ))
             .unwrap();
             Some(InvoiceResponseData {
+                payee_binding: None,
                 recipient: peer,
                 bolt11: inv.bolt11,
                 payment_hash: inv.payment_hash,

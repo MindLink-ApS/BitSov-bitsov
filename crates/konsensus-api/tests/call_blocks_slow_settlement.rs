@@ -109,7 +109,7 @@ async fn settlement_after_first_poll_never_charges_an_ungranted_interval() {
     let invoice_store = callee_store.clone();
     let caller_id = *state.identity.node_id();
     let transport = Arc::new(
-        common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
+        common::ConnectedStubTransport::answering(vec![peer], &state)
             .with_invoice_responder(move |_, amount| {
                 let invoice = futures::executor::block_on(async {
                     let now = chrono::Utc::now().timestamp_millis() as u64;
@@ -122,6 +122,7 @@ async fn settlement_after_first_poll_never_charges_an_ungranted_interval() {
                     invoice
                 });
                 Some(konsensus_api::state::InvoiceResponseData {
+                    payee_binding: None,
                     recipient: peer,
                     bolt11: invoice.bolt11,
                     payment_hash: invoice.payment_hash,

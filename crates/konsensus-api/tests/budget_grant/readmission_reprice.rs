@@ -93,7 +93,7 @@ impl MessageTransport for Contact {
             let price = self.price.load(Ordering::SeqCst);
             let description = if admission { format!("konsensus:{request_id}:message={price}") } else { "konsensus message".into() };
             let invoice = self.payee.create_invoice(if admission { price } else { amount_msat }, &description, 55).await.unwrap();
-            Ok(InvoiceResponseData { recipient: self.peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
+            Ok(InvoiceResponseData { payee_binding: None, recipient: self.peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
         };
         self.requests.lock().await.remove(&request_id).unwrap().send(outcome).unwrap();
         Ok(())
@@ -198,6 +198,9 @@ impl Probe {
             fee_limits: Default::default(),
         });
         fx.state = Arc::new(AppState { transport: contact.clone(), lightning: wallet.clone(), ..(*fx.state).clone() });
+        // The contact's price is known from before the reconnect; re-admission
+        // reprices chat from its quote.
+        common::contact_price_table(&fx.state, peer).await;
         fx.peer = peer;
         let token = if let Some(terms) = grant {
             let terms = if terms.per_recipient_msat.is_empty() {

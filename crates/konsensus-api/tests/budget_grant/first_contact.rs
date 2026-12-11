@@ -24,7 +24,7 @@ async fn stranger_with_sessions(establish: bool, store: Option<Arc<FlakySessionS
     let recipient = target.clone();
     let session = fx.state.session_manager.clone();
     let handshake = Arc::new(std::sync::Mutex::new(establish.then_some(identity)));
-    let transport = ConnectedStubTransport::new(vec![peer], fx.state.invoice_requests.clone())
+    let transport = ConnectedStubTransport::answering(vec![peer], &fx.state)
         .with_invoice_responder(move |request_id, _| {
             count.fetch_add(1, Ordering::SeqCst);
             let invoice = futures::executor::block_on(recipient.create_invoice(2000,
@@ -38,7 +38,7 @@ async fn stranger_with_sessions(establish: bool, store: Option<Arc<FlakySessionS
                     session.initiate_session(&peer, &target_session.prekey_bundle().await).await.unwrap();
                 });
             }
-            Some(konsensus_api::state::InvoiceResponseData { recipient: peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
+            Some(konsensus_api::state::InvoiceResponseData { payee_binding: None, recipient: peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
         });
     fx.state = Arc::new(AppState { lightning: sender.clone(), transport: Arc::new(transport), ..(*fx.state).clone() });
     (fx, sender, target, requests)
@@ -169,7 +169,7 @@ async fn settled_prior_attempt_reconciles_original_once_across_restart() {
 async fn revoking_grant_while_admission_quote_is_pending_prevents_payment() {
     let (mut fx, sender, target, _) = stranger(false).await;
     fx.state = Arc::new(AppState {
-        transport: Arc::new(ConnectedStubTransport::new(vec![fx.peer], fx.state.invoice_requests.clone())),
+        transport: Arc::new(ConnectedStubTransport::answering(vec![fx.peer], &fx.state)),
         ..(*fx.state).clone()
     });
     let token = fx.grant(None, GrantTerms::new(10_000)).await;
@@ -193,7 +193,7 @@ async fn revoking_grant_while_admission_quote_is_pending_prevents_payment() {
     assert_eq!(fx.used(), 4000, "aggregate must already be durably reserved");
     fx.service.revoke_grants(Some(&fx.client_id)).unwrap();
     let invoice = target.create_invoice(2000, &format!("konsensus:{id}:message=2000"), 55).await.unwrap();
-    response.send(Ok(konsensus_api::state::InvoiceResponseData { recipient:peer, bolt11:invoice.bolt11, payment_hash:invoice.payment_hash })).unwrap();
+    response.send(Ok(konsensus_api::state::InvoiceResponseData { payee_binding: None, recipient:peer, bolt11:invoice.bolt11, payment_hash:invoice.payment_hash })).unwrap();
     let (status, body) = request.await.unwrap();
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "budget_exceeded");
@@ -246,10 +246,7 @@ async fn prior_admission_refusal_emits_membrane_event(refuse_budget: bool) {
     let (_, identity) = konsensus_core::identity::NodeIdentity::generate().unwrap();
     fx.peer = *identity.node_id();
     let peer = fx.peer;
-    let transport = Arc::new(ConnectedStubTransport::new(
-        vec![peer],
-        fx.state.invoice_requests.clone(),
-    ));
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![peer], &fx.state));
     fx.state = Arc::new(AppState {
         transport: transport.clone(),
         ..(*fx.state).clone()

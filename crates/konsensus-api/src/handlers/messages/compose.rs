@@ -24,12 +24,13 @@ use konsensus_core::traits::lightning::{
 };
 use konsensus_core::types::{MessageId, NodeId, Recipient};
 use konsensus_crypto::ratchet_message_to_bytes;
-use konsensus_message::wire::Frame;
+use konsensus_message::wire::{Frame, InvoicePayeeBinding};
 
 use crate::audit::events;
 use crate::error::{ApiError, ObservedTip};
 use crate::handlers::utils::generate_valid_proof;
 use crate::invoice_refusal;
+use crate::membrane::InvoicePayeeRefusal;
 use crate::state::{AppState, InvoiceRequestOutcome, InvoiceResponseData, PeerLightningKey};
 use konsensus_core::lightning_binding::{
     REASON_CONTACT_MUST_UPDATE, REASON_DESTINATION_MISMATCH, REASON_NO_BINDING,
@@ -42,6 +43,9 @@ use konsensus_core::lightning_binding::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComposeRequest {
+    /// Signed offer principal; public compose bodies cannot supply this ceiling.
+    #[serde(skip)]
+    pub(crate) principal_ceiling_msat: Option<u64>,
     /// Client-generated UUIDv4; omitted ids are generated and returned by the node.
     #[serde(default)]
     pub operation_id: Option<String>,
@@ -139,33 +143,92 @@ pub struct MemberPaymentOutcome {
     pub code: Option<&'static str>,
 }
 
-/// The peer's fresh price for `kind` at `height`, else this node's own.
-async fn peer_or_own_price(state: &AppState, peer: &NodeId, kind: u16, height: u64) -> Result<u64, ApiError> {
-    match state.peer_prices.get_fresh_discounted_peer_price(peer, kind, height, MAX_PRICE_AGE).await {
-        Some(price) => Ok(price),
-        None => state.pricing.get_price_msat(kind).await.map_err(crate::error::pricing_error),
+/// The peer's fresh price for `kind` at `height`. Without one, the peer is
+/// asked (`PriceQuery`) and its answer is the price.
+///
+/// This node's own tariff is never a peer's quote when it would pay anything:
+/// a payment below the peer's price is refused by the peer's gate, and a
+/// keysend settles before that gate runs, so the money would be lost. With no
+/// answer the send fails `409 peer_price_unknown` and nothing is paid. Only a
+/// kind this node prices at zero keeps its own (free) quote: it pays nothing.
+///
+/// `first_contact`: there is no session, so the target's admission quote
+/// replaces this price before the message is paid (`first_contact_admission`).
+/// A stranger answers no `PriceQuery` before admission; its own tariff is only
+/// a placeholder for the cap checks there.
+async fn peer_price(state: &AppState, peer: &NodeId, kind: u16, height: u64, first_contact: bool) -> Result<u64, ApiError> {
+    if let Some(price) = state.peer_prices.get_fresh_discounted_peer_price(peer, kind, height, MAX_PRICE_AGE).await {
+        return Ok(price);
     }
+    let own = state.pricing.get_price_msat(kind).await.map_err(crate::error::pricing_error)?;
+    // Height zero is `quoted_price`'s free check before any tip is read: a
+    // price to pay is always quoted again at an observed tip, so nothing is
+    // asked (or paid) at height zero.
+    if first_contact || super::caps::payable(own) == 0 || height == 0 {
+        return Ok(own);
+    }
+    // An offline contact cannot be asked, nor paid (`create_metered_payment_proof`
+    // refuses the same way): say so rather than that its price is unknown.
+    if !state.transport.is_connected(peer).await {
+        return Err(ApiError::BadRequest(
+            "Recipient is offline. The message was not sent; try again when they are online.".into(),
+        ));
+    }
+    let unknown = || {
+        ApiError::Conflict(
+            "their node did not tell us its current price for this message, so nothing was paid; \
+             try again shortly"
+                .into(),
+        )
+        .with_reason(REASON_PEER_PRICE_UNKNOWN)
+    };
+    crate::calls::ask_peer_price(state, peer, kind, Some(height), &unknown).await
+}
+
+/// A paid send whose recipient's price is not known here: nothing was paid.
+pub const REASON_PEER_PRICE_UNKNOWN: &str = "peer_price_unknown";
+
+/// A send priced as a first contact (this node's own tariff, a placeholder for
+/// the target's admission quote) found a session before it paid, so the
+/// admission that would have repriced it did not run. Paying the placeholder
+/// could pay less than the target's price, refused after a keysend settles:
+/// refuse before paying instead.
+fn placeholder_met_session(price_msat: u64) -> Result<(), ApiError> {
+    if super::caps::payable(price_msat) == 0 {
+        return Ok(());
+    }
+    Err(ApiError::Conflict(
+        "their node connected while this message was being priced, so its price is not \
+         known yet and nothing was paid; send it again"
+            .into(),
+    )
+    .with_reason(REASON_PEER_PRICE_UNKNOWN))
 }
 
 /// An established zero-price conversation needs no tip or money-ready wallet.
 /// Any price to pay is quoted again against this send's observed tip.
-async fn quoted_price(state: &AppState, peer: &NodeId, kind: u16, tip: &mut Option<ObservedTip>) -> Result<u64, ApiError> {
+///
+/// `first_contact` is the caller's one reading of "no session": the price is
+/// then only a placeholder for the target's admission quote, and the caller
+/// must never pay it unless that admission ran (see [`placeholder_met_session`]).
+/// A send that never pays first contact (a room, a hangup) passes `false`.
+async fn quoted_price(state: &AppState, peer: &NodeId, kind: u16, tip: &mut Option<ObservedTip>, first_contact: bool) -> Result<u64, ApiError> {
     let ready = state.lightning.money_ready().await;
-    if !ready && !state.session_manager.has_session(peer).await {
+    if !ready && first_contact {
         return Err(ApiError::NotReady);
     }
     // A wallet that is not ready still needs an established local free price;
     // do not wait on dynamic pricing or assume that a conversation is free.
     // Height zero is only a check for a free send, never a price to pay.
-    let quote = peer_or_own_price(state, peer, kind, tip.as_ref().map_or(0, ObservedTip::height));
+    let quote = peer_price(state, peer, kind, tip.as_ref().map_or(0, ObservedTip::height), first_contact);
     let mut price = if ready { quote.await? } else {
         tokio::time::timeout(Duration::from_millis(100), quote).await.map_err(|_| ApiError::NotReady)??
     };
-    if super::caps::payable(price) > 0 || !state.session_manager.has_session(peer).await {
+    if super::caps::payable(price) > 0 || first_contact {
         crate::error::require_money_ready(state).await?;
         if tip.is_none() {
             *tip = Some(crate::error::observe_tip(state).await?);
-            price = peer_or_own_price(state, peer, kind, tip.as_ref().expect("observed tip").height()).await?;
+            price = peer_price(state, peer, kind, tip.as_ref().expect("observed tip").height(), first_contact).await?;
         }
     }
     Ok(super::caps::payable(price))
@@ -594,8 +657,21 @@ pub(crate) async fn create_metered_payment_proof(
     // version that does not sign bindings yet. Neither path pays them: keysend
     // would target an unbound key and the invoice fallback would pay the same
     // unbound node. Refuse out loud until the contact updates.
+    //
+    // A verified key is paid directly only if the connection that is live now
+    // delivered it: the contact sends its key only to a connection it
+    // privileges. A key kept from an earlier connection (the contact
+    // restarted, or the link dropped) goes through the invoice path, where the
+    // contact checks admission and asks for re-admission if needed.
+    // `try_keysend` enforces the same; checking here first keeps the ordinary
+    // case out of its not-dispatched fallback.
     let peer_ln_pubkey = match state.peer_ln_pubkeys.lock().await.get(peer_id) {
-        Some(PeerLightningKey::Verified(key)) => Some(key.clone()),
+        Some(PeerLightningKey::Verified(key)) if state.transport.peer_lightning_key_live(peer_id, key) => Some(key.clone()),
+        Some(PeerLightningKey::Verified(_)) => None,
+        // A key learned only from an invoice binding is paid by invoice: the
+        // contact may not privilege us, and keysend would skip the admission
+        // and re-admission checks it makes before issuing an invoice.
+        Some(PeerLightningKey::InvoiceBound(_)) => None,
         Some(PeerLightningKey::Unsigned) => {
             return Err(ApiError::PeerNotReady {
                 reason: REASON_CONTACT_MUST_UPDATE,
@@ -666,22 +742,62 @@ fn pay_admission_invoice<'a>(
 /// Pay an invoice the contact being paid issued. When the contact's verified
 /// Lightning key is the payee, the wallet may add route hops the contact's
 /// proven peers shared, so a contact behind more than one private channel is
-/// reachable; payee, amount, hash and the fee ceiling are unchanged. Any other
-/// binding pays with the invoice's own hints only.
+/// reachable; payee, amount, hash and the fee ceiling are unchanged. With no
+/// binding (a stranger, whose payee the invoice alone names), contact hops may
+/// only lead into the invoice's own hints that start at one of our sharers:
+/// never a free search toward a key the stranger chose. A key the contact
+/// signed only into an invoice binding (a stranger's admission invoice, bound
+/// before that admission is paid) takes the same anchored route: the payee
+/// check already matched the invoice to that key, and a plain payment would
+/// lose the hints a payee behind private channels needs. Any other binding
+/// was refused by the payee check before this point.
 async fn pay_contact_invoice(
     state: &AppState,
     peer_id: &NodeId,
     bolt11: &str,
     fee_ceiling_msat: u64,
 ) -> Result<PaymentDetails, LightningError> {
-    match binding_now(state, peer_id) {
-        Ok(Some(PeerLightningKey::Verified(key))) => {
+    // A busy binding map keeps the plain route, as before.
+    let route = match binding_now(state, peer_id) {
+        Ok(binding) => contact_invoice_route(binding.as_ref()),
+        Err(_) => ContactInvoiceRoute::Plain,
+    };
+    match route {
+        ContactInvoiceRoute::Contact(key) => {
             state
                 .lightning
                 .pay_contact_invoice_with_fee_limit(bolt11, fee_ceiling_msat, &key)
                 .await
         }
-        _ => state.lightning.pay_invoice_with_fee_limit(bolt11, fee_ceiling_msat).await,
+        ContactInvoiceRoute::Anchored => {
+            state
+                .lightning
+                .pay_anchored_invoice_with_fee_limit(bolt11, fee_ceiling_msat)
+                .await
+        }
+        ContactInvoiceRoute::Plain => {
+            state.lightning.pay_invoice_with_fee_limit(bolt11, fee_ceiling_msat).await
+        }
+    }
+}
+
+/// How [`pay_contact_invoice`] routes a contact's invoice.
+#[derive(Debug, PartialEq, Eq)]
+enum ContactInvoiceRoute {
+    /// Contact hops toward the contact's verified key.
+    Contact(String),
+    /// Contact hops only into the invoice's own hints.
+    Anchored,
+    /// The wallet's plain invoice payment.
+    Plain,
+}
+
+/// The decision behind [`pay_contact_invoice`] for the contact's binding.
+fn contact_invoice_route(binding: Option<&PeerLightningKey>) -> ContactInvoiceRoute {
+    match binding {
+        Some(PeerLightningKey::Verified(key)) => ContactInvoiceRoute::Contact(key.clone()),
+        Some(PeerLightningKey::InvoiceBound(_)) | None => ContactInvoiceRoute::Anchored,
+        Some(PeerLightningKey::Unsigned) => ContactInvoiceRoute::Plain,
     }
 }
 
@@ -701,6 +817,9 @@ const READMIT_PROMOTION_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Stable `reason` on the 409 `price_cap_exceeded` that refuses a capped
 /// reconnect re-admission (clients match this, not the English message).
 pub(crate) const READMISSION_REQUIRED: &str = "readmission_required";
+/// A keysend whose key the live connection did not deliver (or no longer
+/// does) is not dispatched; the send falls back to an invoice.
+const REASON_KEY_NOT_LIVE: &str = "key_not_live";
 
 /// Start of the message of the error for an `admission_required` refusal.
 const ADMISSION_REFUSAL_MESSAGE: &str = "the recipient requires admission on this connection";
@@ -822,18 +941,18 @@ async fn readmit_then_pay(
     let _guard = if readmission.lock_held {
         None
     } else {
-        Some(acquire_peer_admission_lock(peer_id).await.ok_or_else(|| ApiError::Internal("admission capacity reached".into()))?)
+        Some(acquire_peer_admission_lock(state, peer_id).await.ok_or_else(|| ApiError::Internal("admission capacity reached".into()))?)
     };
     recover_admission_attempt(state, peer_id).await?;
     let connected_since = state.transport.connected_since(peer_id).await;
     let paid_on_live = state.transport.admission_paid_on_connection(peer_id).await;
-    let coverage = lock_admission_ledger().settled_coverage(peer_id, connected_since, paid_on_live, Instant::now());
+    let coverage = lock_admission_ledger(state).settled_coverage(peer_id, connected_since, paid_on_live, Instant::now());
     let covered = coverage == SettledCoverage::Covered;
     if !covered {
         if coverage == SettledCoverage::Consumed {
             reconcile_admission_budget(state, peer_id, debit.reservation().as_ref()).await?;
             super::admission_journal::clear(state, peer_id)?;
-            lock_admission_ledger().quotes.remove(peer_id);
+            lock_admission_ledger(state).quotes.remove(peer_id);
         }
         let mut attempt = FirstContactCharge { operation: charge.operation.clone(), ..Default::default() };
         let mut readmit = Readmit {
@@ -850,7 +969,7 @@ async fn readmit_then_pay(
             state, peer_id, konsensus_core::kind::KIND_CHAT, remaining_cap, &mut attempt,
             debit, Some(&mut readmit),
         ).await;
-        if result.is_err() && matches!(lock_admission_ledger().prior_admission(peer_id, Instant::now()), PriorAdmission::None) {
+        if result.is_err() && matches!(lock_admission_ledger(state).prior_admission(peer_id, Instant::now()), PriorAdmission::None) {
             attempt.reserved_msat = 0;
         }
         // Re-admission owns a separate debit from the message. Resolve it once;
@@ -872,7 +991,7 @@ async fn readmit_then_pay(
         charge.readmission_blocks_message = false;
     }
     if covered {
-        if let Some((quoted_kind, price)) = lock_admission_ledger().quotes.get(peer_id) {
+        if let Some((quoted_kind, price)) = lock_admission_ledger(state).quotes.get(peer_id) {
             if Some(*quoted_kind) == kind { charge.message_price = Some(*price); }
         }
     }
@@ -960,6 +1079,14 @@ async fn try_keysend(
     // early, before any journal or budget bookkeeping, when the caller's
     // destination is not the contact's verified key.
     require_verified_keysend_destination(state, peer_id, ln_pubkey).await?;
+    // Only a key the live connection delivered: the contact sends its key
+    // only to a connection it privileges. A key kept from an earlier link is
+    // positively not dispatched, before any bookkeeping, so the caller asks
+    // for an invoice and the contact checks admission.
+    if !state.transport.peer_lightning_key_live(peer_id, ln_pubkey) {
+        tracing::debug!(peer = %peer_id, "keysend not dispatched: the live link did not deliver this key");
+        return Ok(KeysendOutcome::NotDispatched);
+    }
     let updates = SettlementUpdates::subscribe(state.lightning.as_ref());
     let fee_limit = debit.fee_limit(state, amount_msat);
     let destination = ln_pubkey.to_owned();
@@ -974,6 +1101,13 @@ async fn try_keysend(
     let dispatch = async {
         if let Err(reason) = keysend_destination_reason_now(state, peer_id, &destination) {
             return Err(LightningError::PaymentNotDispatched(reason.to_owned()));
+        }
+        // Liveness is read again here, in the same step that hands the
+        // payment to the wallet: a reconnect or a key rotation during the
+        // bookkeeping awaits leaves this key not live, and the positive
+        // not-dispatched sends the caller to the invoice path.
+        if !state.transport.peer_lightning_key_live(peer_id, &destination) {
+            return Err(LightningError::PaymentNotDispatched(REASON_KEY_NOT_LIVE.to_owned()));
         }
         state
             .lightning
@@ -1116,7 +1250,7 @@ fn keysend_destination_allowed(
         Some(PeerLightningKey::Verified(key)) if key == destination => Ok(()),
         Some(PeerLightningKey::Verified(_)) => Err(REASON_DESTINATION_MISMATCH),
         Some(PeerLightningKey::Unsigned) => Err(REASON_CONTACT_MUST_UPDATE),
-        None => Err(REASON_NO_BINDING),
+        Some(PeerLightningKey::InvoiceBound(_)) | None => Err(REASON_NO_BINDING),
     }
 }
 
@@ -1158,6 +1292,26 @@ mod keysend_destination_tests {
     }
 
     #[test]
+    fn a_contact_invoice_to_an_invoice_bound_key_takes_the_anchored_route() {
+        // A stranger's admission invoice binds its key before the admission
+        // is paid. The invoice still needs the anchored route, or a payee
+        // behind private channels loses the hints that reach it.
+        assert_eq!(
+            contact_invoice_route(Some(&PeerLightningKey::InvoiceBound(key("02")))),
+            ContactInvoiceRoute::Anchored
+        );
+        assert_eq!(contact_invoice_route(None), ContactInvoiceRoute::Anchored);
+        assert_eq!(
+            contact_invoice_route(Some(&PeerLightningKey::Verified(key("02")))),
+            ContactInvoiceRoute::Contact(key("02"))
+        );
+        assert_eq!(
+            contact_invoice_route(Some(&PeerLightningKey::Unsigned)),
+            ContactInvoiceRoute::Plain
+        );
+    }
+
+    #[test]
     fn a_busy_binding_is_not_a_binding_refusal() {
         assert_eq!(binding_refusal_reason(BINDING_BUSY), None);
     }
@@ -1181,6 +1335,15 @@ mod keysend_destination_tests {
     }
 
     #[test]
+    fn invoice_bound_key_never_allows_a_keysend_even_to_itself() {
+        let binding = PeerLightningKey::InvoiceBound(key("02"));
+        assert_eq!(
+            reason(keysend_destination_allowed(Some(&binding), &key("02"))),
+            Some(REASON_NO_BINDING)
+        );
+    }
+
+    #[test]
     fn unsigned_binding_refuses_with_update_reason() {
         let binding = PeerLightningKey::Unsigned;
         assert_eq!(
@@ -1198,18 +1361,41 @@ mod keysend_destination_tests {
     }
 }
 
-/// An invoice from a contact must be payable to the Lightning key their
-/// identity signed, when one is on record. An unsigned advertisement refuses
-/// the payment; no entry leaves the invoice's own payee as the only check.
+/// Check an invoice from a contact against the contact's identity-signed
+/// payee binding before anything is paid, and record a binding it carries.
+///
+/// `peer_id` is the contact being paid, never the connection that answered:
+/// callers refuse an answer from another connection first
+/// ([`invoice_carrier_refused`]). A binding sent with the invoice must verify
+/// for `peer_id` and name the invoice's payee; it then becomes the contact's
+/// verified key, replacing an unsigned or older one. Without one, only a
+/// payee equal to the contact's verified key is paid, unless the owner set
+/// `[payments] allow_unbound_invoice_payee` and no key is on record at all.
 async fn require_invoice_payee_bound(
     state: &AppState,
     peer_id: &NodeId,
+    binding: Option<&InvoicePayeeBinding>,
     invoice: &lightning_invoice::Bolt11Invoice,
     mismatch: &'static str,
 ) -> Result<(), ApiError> {
-    invoice_payee_reason(state, peer_id, invoice)
-        .await
-        .map_err(|reason| invoice_binding_error(reason, mismatch).unwrap_or(ApiError::Lightning(mismatch.into())))
+    bind_invoice_payee(state, peer_id, binding, invoice).await.map_err(|reason| {
+        let counted = match reason {
+            INVOICE_BINDING_INVALID => InvoicePayeeRefusal::Invalid,
+            INVOICE_PAYEE_MISMATCH => InvoicePayeeRefusal::Mismatch,
+            _ => InvoicePayeeRefusal::Missing,
+        };
+        state.audit_log.membrane().invoice_payee_refused(counted);
+        tracing::warn!(peer = %peer_id, reason, "invoice refused by its payee binding; nothing was paid");
+        invoice_binding_error(reason, mismatch).unwrap_or(ApiError::Lightning(mismatch.into()))
+    })
+}
+
+/// An invoice answered by a connection other than the contact's own: counted
+/// and refused before its binding is looked at, so another peer's valid
+/// binding never authorises paying that peer.
+fn invoice_carrier_refused(state: &AppState, peer_id: &NodeId, carrier: &NodeId) {
+    state.audit_log.membrane().invoice_payee_refused(InvoicePayeeRefusal::Carrier);
+    tracing::warn!(peer = %peer_id, %carrier, "invoice answered by another connection; nothing was paid");
 }
 
 /// Internal marker for a refused invoice whose payee is not the contact's
@@ -1217,41 +1403,82 @@ async fn require_invoice_payee_bound(
 /// future and is mapped back to the caller's mismatch error; never shown.
 const INVOICE_PAYEE_MISMATCH: &str = "invoice_payee_mismatch";
 
-/// Read the contact's current binding and decide whether `invoice` may be
-/// paid. Called when the invoice is validated; the dispatch future decides
-/// again through [`invoice_payee_reason_now`], so a binding that turns
-/// `Unsigned` or moves to another key while the payment is being prepared
-/// still refuses it before the wallet sees it.
-async fn invoice_payee_reason(
+/// Internal marker for an invoice whose payee binding does not verify for
+/// the contact. Refused whatever `[payments] allow_unbound_invoice_payee` says.
+const INVOICE_BINDING_INVALID: &str = "invoice_binding_invalid";
+
+/// The decision behind [`require_invoice_payee_bound`], made and recorded
+/// under the binding lock. The error is the fixed refusal reason.
+async fn bind_invoice_payee(
     state: &AppState,
     peer_id: &NodeId,
+    binding: Option<&InvoicePayeeBinding>,
     invoice: &lightning_invoice::Bolt11Invoice,
 ) -> Result<(), &'static str> {
-    let binding = state.peer_ln_pubkeys.lock().await.get(peer_id).cloned();
-    invoice_payee_allowed(binding.as_ref(), invoice)
+    let mut bindings = state.peer_ln_pubkeys.lock().await;
+    let Some(binding) = binding else {
+        return invoice_payee_allowed(bindings.get(peer_id), invoice, state.allow_unbound_invoice_payee);
+    };
+    let key = konsensus_core::lightning_binding::verify_hex(peer_id, &binding.ln_pubkey, &binding.sig_hex)
+        .map_err(|_| INVOICE_BINDING_INVALID)?;
+    if !invoice_payee_is(invoice, &key) {
+        return Err(INVOICE_PAYEE_MISMATCH);
+    }
+    // Recorded as `InvoiceBound`: good for paying invoices, never for keysend.
+    // A `LightningInfo` key equal to this one keeps its keysend standing.
+    match bindings.get(peer_id) {
+        Some(PeerLightningKey::Verified(stored) | PeerLightningKey::InvoiceBound(stored))
+            if stored.eq_ignore_ascii_case(&key) => {}
+        Some(PeerLightningKey::Verified(stored) | PeerLightningKey::InvoiceBound(stored)) => {
+            tracing::info!(peer = %peer_id, old = %stored, new = %key, "contact's Lightning key rotated by a signed invoice binding");
+            bindings.insert(*peer_id, PeerLightningKey::InvoiceBound(key));
+        }
+        Some(PeerLightningKey::Unsigned) | None => {
+            bindings.insert(*peer_id, PeerLightningKey::InvoiceBound(key));
+        }
+    }
+    Ok(())
 }
 
-/// [`invoice_payee_reason`] at the dispatch boundary: the binding is read
-/// without waiting, and [`BINDING_BUSY`] refuses when it cannot be.
+/// The contact's binding at the dispatch boundary: read without waiting, and
+/// [`BINDING_BUSY`] refuses when it cannot be. A binding that turned
+/// `Unsigned` or moved to another key while the payment was being prepared
+/// still refuses it before the wallet sees it. An invoice paid with no
+/// binding at all (only with the compatibility switch on) is logged and
+/// counted here, where it is handed to the wallet.
 fn invoice_payee_reason_now(
     state: &AppState,
     peer_id: &NodeId,
     invoice: &lightning_invoice::Bolt11Invoice,
 ) -> Result<(), &'static str> {
     let binding = binding_now(state, peer_id)?;
-    invoice_payee_allowed(binding.as_ref(), invoice)
+    invoice_payee_allowed(binding.as_ref(), invoice, state.allow_unbound_invoice_payee)?;
+    if binding.is_none() {
+        state.audit_log.membrane().invoice_payee_unbound_paid();
+        tracing::warn!(
+            peer = %peer_id,
+            amount_msat = invoice.amount_milli_satoshis(),
+            "paying an invoice with no payee binding ([payments] allow_unbound_invoice_payee is on)"
+        );
+    }
+    Ok(())
 }
 
-/// The decision behind [`invoice_payee_reason`].
+/// Whether `invoice` may be paid against the contact's stored binding alone
+/// (no binding sent with it). Only a verified key equal to the payee is
+/// paid; with nothing on record, only when `allow_unbound` is set.
 fn invoice_payee_allowed(
     binding: Option<&PeerLightningKey>,
     invoice: &lightning_invoice::Bolt11Invoice,
+    allow_unbound: bool,
 ) -> Result<(), &'static str> {
     match binding {
-        Some(PeerLightningKey::Verified(key)) if invoice_payee_is(invoice, key) => Ok(()),
-        Some(PeerLightningKey::Verified(_)) => Err(INVOICE_PAYEE_MISMATCH),
+        Some(PeerLightningKey::Verified(key) | PeerLightningKey::InvoiceBound(key))
+            if invoice_payee_is(invoice, key) => Ok(()),
+        Some(PeerLightningKey::Verified(_) | PeerLightningKey::InvoiceBound(_)) => Err(INVOICE_PAYEE_MISMATCH),
         Some(PeerLightningKey::Unsigned) => Err(REASON_CONTACT_MUST_UPDATE),
-        None => Ok(()),
+        None if allow_unbound => Ok(()),
+        None => Err(REASON_CONTACT_MUST_UPDATE),
     }
 }
 
@@ -1259,10 +1486,75 @@ fn invoice_payee_allowed(
 fn invoice_binding_error(reason: &str, mismatch: &'static str) -> Option<ApiError> {
     match reason {
         INVOICE_PAYEE_MISMATCH => Some(ApiError::Lightning(mismatch.into())),
+        INVOICE_BINDING_INVALID => Some(ApiError::Lightning(
+            "the contact's invoice payee binding does not verify; nothing was paid".into(),
+        )),
         REASON_CONTACT_MUST_UPDATE => Some(ApiError::PeerNotReady {
             reason: REASON_CONTACT_MUST_UPDATE,
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod invoice_payee_tests {
+    use super::*;
+
+    async fn invoice() -> lightning_invoice::Bolt11Invoice {
+        konsensus_lightning::MockLightningProvider::new()
+            .create_invoice(1_000, "payee", 60)
+            .await
+            .unwrap()
+            .bolt11
+            .parse()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn no_binding_is_refused_unless_unbound_payees_are_allowed() {
+        let invoice = invoice().await;
+        assert_eq!(invoice_payee_allowed(None, &invoice, false), Err(REASON_CONTACT_MUST_UPDATE));
+        assert_eq!(invoice_payee_allowed(None, &invoice, true), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn the_switch_relaxes_nothing_but_a_missing_binding() {
+        let invoice = invoice().await;
+        let payee = invoice.recover_payee_pub_key().to_string();
+        let other = format!("02{}", "ab".repeat(32));
+        for allow_unbound in [false, true] {
+            assert_eq!(
+                invoice_payee_allowed(Some(&PeerLightningKey::Verified(payee.to_ascii_uppercase())), &invoice, allow_unbound),
+                Ok(())
+            );
+            assert_eq!(
+                invoice_payee_allowed(Some(&PeerLightningKey::Verified(other.clone())), &invoice, allow_unbound),
+                Err(INVOICE_PAYEE_MISMATCH)
+            );
+            assert_eq!(
+                invoice_payee_allowed(Some(&PeerLightningKey::Unsigned), &invoice, allow_unbound),
+                Err(REASON_CONTACT_MUST_UPDATE)
+            );
+            assert_eq!(
+                invoice_payee_allowed(Some(&PeerLightningKey::InvoiceBound(payee.clone())), &invoice, allow_unbound),
+                Ok(())
+            );
+            assert_eq!(
+                invoice_payee_allowed(Some(&PeerLightningKey::InvoiceBound(other.clone())), &invoice, allow_unbound),
+                Err(INVOICE_PAYEE_MISMATCH)
+            );
+        }
+    }
+
+    #[test]
+    fn binding_refusals_map_to_fixed_errors() {
+        assert!(matches!(
+            invoice_binding_error(REASON_CONTACT_MUST_UPDATE, "m"),
+            Some(ApiError::PeerNotReady { reason: REASON_CONTACT_MUST_UPDATE })
+        ));
+        assert!(matches!(invoice_binding_error(INVOICE_PAYEE_MISMATCH, "m"), Some(ApiError::Lightning(m)) if m == "m"));
+        assert!(matches!(invoice_binding_error(INVOICE_BINDING_INVALID, "m"), Some(ApiError::Lightning(_))));
+        assert!(invoice_binding_error("no route", "m").is_none());
     }
 }
 
@@ -1413,6 +1705,9 @@ async fn create_payment_proof_via_invoice(
     // recipient a fraction of a second ahead of NTP cannot stall a paid
     // message the way the admission path used to. Expired invoices stay
     // refused; do not add a skew that would keep them payable.
+    if response.recipient != *peer_id {
+        invoice_carrier_refused(state, peer_id, &response.recipient);
+    }
     if response.recipient != *peer_id || response.payment_hash != invoice.payment_hash().to_string() || invoice.is_expired() {
         return Err(ApiError::Lightning("recipient invoice provenance/hash/expiry mismatch".into()));
     }
@@ -1420,6 +1715,7 @@ async fn create_payment_proof_via_invoice(
     require_invoice_payee_bound(
         state,
         peer_id,
+        response.payee_binding.as_ref(),
         &invoice,
         "invoice payee does not match recipient",
     )
@@ -1686,7 +1982,7 @@ enum SettledCoverage {
 /// reloaded after restart. This in-memory cache also supports ephemeral tests.
 /// Methods take `now` explicitly so TTL behaviour is unit-testable.
 #[derive(Debug, Default)]
-struct AdmissionLedger {
+pub(crate) struct AdmissionLedger {
     readmissions: std::collections::HashMap<NodeId, super::admission_journal::ReadmissionSettlement>,
     quotes: std::collections::HashMap<NodeId, (u16, u64)>,
     entries: std::collections::HashMap<NodeId, AdmissionRecord>,
@@ -1901,18 +2197,12 @@ impl AdmissionLedger {
     }
 }
 
-/// Process-wide [`AdmissionLedger`]. A `std` mutex (never held across `await`);
-/// poisoning is recovered by taking the inner value — losing the ledger to a
-/// panic elsewhere must not turn into a payment-path panic here.
-fn admission_ledger() -> &'static std::sync::Mutex<AdmissionLedger> {
-    static LEDGER: std::sync::OnceLock<std::sync::Mutex<AdmissionLedger>> =
-        std::sync::OnceLock::new();
-    LEDGER.get_or_init(|| std::sync::Mutex::new(AdmissionLedger::default()))
-}
-
-/// Lock the ledger, recovering from poison (see [`admission_ledger`]).
-fn lock_admission_ledger() -> std::sync::MutexGuard<'static, AdmissionLedger> {
-    admission_ledger()
+/// Lock this node's ledger, recovering from poison: a panic elsewhere must
+/// not turn into a payment-path panic here. Never held across `await`.
+fn lock_admission_ledger(state: &AppState) -> std::sync::MutexGuard<'_, AdmissionLedger> {
+    state
+        .message_runtime
+        .admission_ledger
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -1934,11 +2224,9 @@ fn lock_admission_ledger() -> std::sync::MutexGuard<'static, AdmissionLedger> {
 /// (fail-safe direction: pruning only forgets an idle lock, and the ledger
 /// still suppresses re-pay).
 fn admission_locks(
-) -> &'static std::sync::Mutex<std::collections::HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>> {
-    static LOCKS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
-    > = std::sync::OnceLock::new();
-    LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    state: &AppState,
+) -> &std::sync::Mutex<std::collections::HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>> {
+    &state.message_runtime.admission_locks
 }
 
 /// Acquire the per-peer admission lock (see [`admission_locks`]).
@@ -1949,9 +2237,12 @@ fn admission_locks(
 /// distinct-peer admission attempts (review finding #3, 2026-07-07) rather than
 /// growing the map past the cap. An EXISTING peer's lock is always returned — a
 /// retry must be able to serialize on its own in-flight attempt.
-async fn acquire_peer_admission_lock(peer: &NodeId) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+async fn acquire_peer_admission_lock(
+    state: &AppState,
+    peer: &NodeId,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
     let per_peer = {
-        let mut map = admission_locks()
+        let mut map = admission_locks(state)
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(existing) = map.get(peer) {
@@ -1980,6 +2271,7 @@ async fn acquire_peer_admission_lock(peer: &NodeId) -> Option<tokio::sync::Owned
 /// (i.e. we are about to pay), `committed` is set and the slot is left in place —
 /// it now has its own bounded lifecycle in the ledger.
 struct ReservationGuard<'a> {
+    state: &'a AppState,
     peer: &'a NodeId,
     committed: bool,
 }
@@ -1987,7 +2279,7 @@ struct ReservationGuard<'a> {
 impl Drop for ReservationGuard<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            lock_admission_ledger().release_reservation(self.peer);
+            lock_admission_ledger(self.state).release_reservation(self.peer);
         }
     }
 }
@@ -2009,7 +2301,7 @@ async fn await_admission_settlement(
     initial: PaymentDetails,
 ) -> Result<PaymentDetails, ApiError> {
     let validate = |details: &PaymentDetails| -> Result<(), ApiError> {
-        match lock_admission_ledger().prior_admission(peer_id, Instant::now()) {
+        match lock_admission_ledger(state).prior_admission(peer_id, Instant::now()) {
             PriorAdmission::InFlight { payment_hash, amount_msat } | PriorAdmission::DispatchUnknown { payment_hash, amount_msat }
                 if details.payment_hash == payment_hash && details.amount_msat == amount_msat && details.direction == PaymentDirection::Outgoing => Ok(()),
             _ => Err(ApiError::PaymentUnresolved("admission backend returned a different payment identity".into())),
@@ -2020,7 +2312,7 @@ async fn await_admission_settlement(
         PaymentStatus::Settled => return Ok(initial),
         PaymentStatus::Failed | PaymentStatus::Expired => {
             super::admission_journal::clear_failed(state, peer_id)?;
-            lock_admission_ledger().clear_tracked(peer_id, &initial.payment_hash);
+            lock_admission_ledger(state).clear_tracked(peer_id, &initial.payment_hash);
             return Err(ApiError::Lightning(format!(
                 "admission invoice payment failed before settlement: {:?}",
                 initial.status
@@ -2056,7 +2348,7 @@ async fn await_admission_settlement(
             PaymentStatus::Settled => return Ok(details),
             PaymentStatus::Failed | PaymentStatus::Expired => {
                 super::admission_journal::clear_failed(state, peer_id)?;
-                lock_admission_ledger().clear_tracked(peer_id, &initial.payment_hash);
+                lock_admission_ledger(state).clear_tracked(peer_id, &initial.payment_hash);
                 return Err(ApiError::Lightning(format!(
                     "admission invoice payment failed: {:?}",
                     details.status
@@ -2082,14 +2374,14 @@ async fn await_admission_settlement(
 fn report_readmission_settlement(state: &AppState, peer: &NodeId, amount_msat: u64) -> Result<(), ApiError> {
     let mut journal = super::admission_journal::load(state, peer)?;
     let event = journal.as_ref().and_then(|a| a.readmission.clone())
-        .or_else(|| lock_admission_ledger().readmissions.get(peer).cloned());
+        .or_else(|| lock_admission_ledger(state).readmissions.get(peer).cloned());
     let Some(mut event) = event.filter(|e| !e.reported) else { return Ok(()); };
     event.reported = true;
     if let Some(attempt) = &mut journal {
         attempt.readmission = Some(event.clone());
         super::admission_journal::save(state, peer, attempt)?;
     }
-    lock_admission_ledger().readmissions.insert(*peer, event.clone());
+    lock_admission_ledger(state).readmissions.insert(*peer, event.clone());
     state.audit_log.membrane().readmission_paid(peer, amount_msat, event.budget_msat);
     Ok(())
 }
@@ -2097,7 +2389,7 @@ fn report_readmission_settlement(state: &AppState, peer: &NodeId, amount_msat: u
 /// Record in the ledger and the journal whether the settled proof to `peer`
 /// may have gone out.
 fn set_proof_delivered(state: &AppState, peer: &NodeId, delivered: bool) -> Result<(), ApiError> {
-    lock_admission_ledger().set_delivered(peer, delivered);
+    lock_admission_ledger(state).set_delivered(peer, delivered);
     if let Some(mut attempt) = super::admission_journal::load(state, peer)? {
         if attempt.envelope.is_some() && attempt.proof_delivered != delivered {
             attempt.proof_delivered = delivered;
@@ -2118,11 +2410,10 @@ fn set_proof_delivered(state: &AppState, peer: &NodeId, delivered: bool) -> Resu
 /// reply that the lower-NodeId payee needs. Each is bounded on its own (one
 /// offer per peer per 10 s, 16 per second), so the node-wide total is at most
 /// three times that.
-fn eager_offers() -> std::sync::MutexGuard<'static, konsensus_message::EagerOfferLimiter> {
-    static LIMITER: std::sync::OnceLock<std::sync::Mutex<konsensus_message::EagerOfferLimiter>> =
-        std::sync::OnceLock::new();
-    LIMITER
-        .get_or_init(Default::default)
+fn eager_offers(state: &AppState) -> std::sync::MutexGuard<'_, konsensus_message::EagerOfferLimiter> {
+    state
+        .message_runtime
+        .eager_offers
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -2140,7 +2431,7 @@ async fn offer_prekey_after_proof(state: &AppState, peer_id: &NodeId, since: Opt
     if state.session_manager.can_send(peer_id).await {
         return;
     }
-    if !eager_offers().allow(peer_id, Instant::now()) {
+    if !eager_offers(state).allow(peer_id, Instant::now()) {
         tracing::debug!(peer = %peer_id, "eager PrekeyOffer after proof rate-limited; self-heal will offer");
         return;
     }
@@ -2179,7 +2470,7 @@ async fn send_admission_proof(
     envelope: &konsensus_core::UkmEnvelope,
     on_error: impl FnOnce(konsensus_core::traits::transport::TransportError) -> ApiError,
 ) -> Result<(), ApiError> {
-    let before = lock_admission_ledger().delivered(peer_id);
+    let before = lock_admission_ledger(state).delivered(peer_id);
     set_proof_delivered(state, peer_id, true)?;
     match state.transport.send_on_connection(peer_id, since, envelope).await {
         Ok(()) => {
@@ -2209,7 +2500,7 @@ async fn deliver_settled_admission(
     settled: PaymentDetails,
 ) -> Result<(), ApiError> {
     report_readmission_settlement(state, peer_id, settled.amount_msat)?;
-    lock_admission_ledger().record_settled(*peer_id, Instant::now());
+    lock_admission_ledger(state).record_settled(*peer_id, Instant::now());
     // Marked BEFORE the proof goes out. Besides guarding against a second
     // payment, this is what lets the payee's replies that complete the act we
     // paid for (its prekey and session handshake, acks, prices) through our own
@@ -2261,7 +2552,7 @@ async fn deliver_settled_admission(
 
     // Attach the signed proof to the ledger BEFORE attempting delivery: if the
     // send fails now, a retry re-sends this envelope instead of paying again.
-    lock_admission_ledger().attach_envelope(peer_id, envelope.clone());
+    lock_admission_ledger(state).attach_envelope(peer_id, envelope.clone());
     let previous = super::admission_journal::load(state, peer_id)?;
     super::admission_journal::save(state, peer_id, &super::admission_journal::Attempt {
         dispatch_started: true,
@@ -2269,11 +2560,11 @@ async fn deliver_settled_admission(
         operation: previous.as_ref().and_then(|a| a.operation.clone()),
         max_routing_fee_msat: previous.as_ref().and_then(|a| a.max_routing_fee_msat),
         readmission: previous.as_ref().and_then(|a| a.readmission.clone())
-            .or_else(|| lock_admission_ledger().readmissions.get(peer_id).cloned()),
+            .or_else(|| lock_admission_ledger(state).readmissions.get(peer_id).cloned()),
         original_reservation: previous.as_ref().and_then(|a| a.original_reservation.clone()),
         message_may_have_dispatched: previous.as_ref().is_some_and(|a| a.message_may_have_dispatched),
         payment_hash: settled.payment_hash.clone(), amount_msat: settled.amount_msat,
-        quote: lock_admission_ledger().quotes.get(peer_id).copied(), envelope: Some(envelope.clone()),
+        quote: lock_admission_ledger(state).quotes.get(peer_id).copied(), envelope: Some(envelope.clone()),
         settled_at_unix: Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()),
         proof_delivered: false,
     })?;
@@ -2376,9 +2667,12 @@ impl FirstContactCharge {
             ));
         }
         // A recovered admission belongs to an earlier call. A definitive cap
-        // or grant refusal before this call paid must retain its API/N2 code.
+        // or grant refusal before this call paid must retain its API/N2 code,
+        // and so must a refusal before dispatch (a session handover): this call
+        // paid nothing, so compose releases it as unpaid and the grant's pause
+        // does not count it.
         if self.settled_msat == 0 && self.message_settled == 0
-            && matches!(error.without_reason(), ApiError::PriceCapExceeded(_) | ApiError::BudgetExceeded(_))
+            && matches!(error.without_reason(), ApiError::PriceCapExceeded(_) | ApiError::BudgetExceeded(_) | ApiError::NotDispatched(_))
         {
             return error;
         }
@@ -2559,6 +2853,7 @@ async fn validate_admission_invoice(
     // The Noise session authenticates the target that authorized this invoice.
     // Do not trust the UUID alone: a different peer cannot redirect payment.
     if response.recipient != *peer_id {
+        invoice_carrier_refused(state, peer_id, &response.recipient);
         return Err(ApiError::Lightning(
             "admission invoice came from another recipient".into(),
         ));
@@ -2602,6 +2897,7 @@ async fn validate_admission_invoice(
     require_invoice_payee_bound(
         state,
         peer_id,
+        response.payee_binding.as_ref(),
         &invoice,
         "admission invoice payee does not match recipient",
     )
@@ -2635,7 +2931,7 @@ async fn validate_admission_invoice(
 /// rate-limits strangers). Memory only; one per peer; validated again on use.
 /// Bound to the connection generation that obtained the quote — a reconnect
 /// must fetch a fresh one (review #111 finding 5).
-struct CachedQuote {
+pub(crate) struct CachedQuote {
     request_id: String,
     response: InvoiceResponseData,
     expires_at_unix: u64,
@@ -2644,9 +2940,8 @@ struct CachedQuote {
 }
 type QuoteCache = std::sync::Mutex<std::collections::HashMap<NodeId, CachedQuote>>;
 
-fn quote_cache() -> &'static QuoteCache {
-    static CACHE: std::sync::OnceLock<QuoteCache> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+fn quote_cache(state: &AppState) -> &QuoteCache {
+    &state.message_runtime.admission_quotes
 }
 
 /// Bound on remembered quotes (each expires within five minutes).
@@ -2660,13 +2955,14 @@ fn now_unix() -> u64 {
 }
 
 fn cache_quote(
+    state: &AppState,
     peer: NodeId,
     request_id: String,
     response: InvoiceResponseData,
     expires_at_unix: u64,
     connected_since: Option<Instant>,
 ) {
-    let mut cache = quote_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = quote_cache(state).lock().unwrap_or_else(|e| e.into_inner());
     let now = now_unix();
     cache.retain(|_, q| q.expires_at_unix > now);
     if cache.len() >= MAX_CACHED_QUOTES && !cache.contains_key(&peer) {
@@ -2677,20 +2973,22 @@ fn cache_quote(
 
 /// A cached, still-valid quote for `peer` on the current connection generation.
 fn peek_cached_quote(
+    state: &AppState,
     peer: &NodeId,
     connected_since: Option<Instant>,
 ) -> Option<(String, InvoiceResponseData)> {
-    let cache = quote_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let cache = quote_cache(state).lock().unwrap_or_else(|e| e.into_inner());
     let q = cache.get(peer)?;
     (q.expires_at_unix > now_unix() && q.connected_since == connected_since)
         .then(|| (q.request_id.clone(), q.response.clone()))
 }
 
 fn take_cached_quote(
+    state: &AppState,
     peer: &NodeId,
     connected_since: Option<Instant>,
 ) -> Option<(String, InvoiceResponseData)> {
-    let mut cache = quote_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = quote_cache(state).lock().unwrap_or_else(|e| e.into_inner());
     let q = cache.remove(peer)?;
     (q.expires_at_unix > now_unix() && q.connected_since == connected_since)
         .then_some((q.request_id, q.response))
@@ -2775,7 +3073,7 @@ pub(super) async fn first_contact_quote(
     let contact = state.session_manager.has_session(&peer_id).await;
     let generation = state.transport.connected_since(&peer_id).await;
     if let Some((request_id, response)) = contact
-        .then(|| peek_cached_quote(&peer_id, generation))
+        .then(|| peek_cached_quote(&state, &peer_id, generation))
         .flatten()
     {
         // Reuse the quote the refused send already fetched: the target
@@ -2792,7 +3090,7 @@ pub(super) async fn first_contact_quote(
         }));
     }
     if !contact
-        && (!matches!(lock_admission_ledger().prior_admission(&peer_id, Instant::now()), PriorAdmission::None)
+        && (!matches!(lock_admission_ledger(&state).prior_admission(&peer_id, Instant::now()), PriorAdmission::None)
             || super::admission_journal::load(&state, &peer_id)?.is_some())
     {
         return Err(ApiError::Conflict(
@@ -2811,7 +3109,7 @@ pub(super) async fn first_contact_quote(
     }
     state.transport.reconnect_for(&peer_id,
         Duration::from_secs(quote.expires_at_unix.saturating_sub(now_unix()))).await;
-    cache_quote(peer_id, request_id, response, quote.expires_at_unix, generation);
+    cache_quote(&state, peer_id, request_id, response, quote.expires_at_unix, generation);
     Ok(Json(FirstContactQuoteResponse {
         max_routing_fee_msat: total_msat - quote.admission_msat - quote.message_price,
         recipient: peer_id.to_hex(),
@@ -2858,7 +3156,7 @@ pub(crate) async fn held_admission_fits_direct(state: &AppState, peer: &NodeId, 
 /// No quote held: true; the send then checks the quote it obtains.
 async fn cached_admission_fits_direct(state: &AppState, peer: &NodeId, message: Option<u64>) -> bool {
     let generation = state.transport.connected_since(peer).await;
-    let Some((request_id, response)) = peek_cached_quote(peer, generation) else { return true };
+    let Some((request_id, response)) = peek_cached_quote(state, peer, generation) else { return true };
     match validate_admission_invoice(state, peer, &request_id, &response).await {
         Ok(quote) => super::caps::direct_channel(state, peer, &[quote.admission_msat, message.unwrap_or(quote.message_price)]).await,
         // Not payable as held: the send asks for a fresh quote, checked then.
@@ -2901,7 +3199,7 @@ pub(super) async fn clear_undispatched_admission(state: &AppState, peer_id: &Nod
         }
     }
     let cleared = super::admission_journal::undo_undispatched(state, peer_id, hash)?;
-    if cleared { lock_admission_ledger().clear_tracked(peer_id, hash); }
+    if cleared { lock_admission_ledger(state).clear_tracked(peer_id, hash); }
     Ok(cleared)
 }
 
@@ -2912,7 +3210,7 @@ async fn recover_admission_attempt(state: &AppState, peer_id: &NodeId) -> Result
     // Reload a durable attempt before considering any new dispatch. An unknown
     // backend result (including PaymentNotFound) never authorizes a new invoice.
     if matches!(
-        lock_admission_ledger().prior_admission(peer_id, Instant::now()),
+        lock_admission_ledger(state).prior_admission(peer_id, Instant::now()),
         PriorAdmission::None
     ) {
         if let Some(attempt) = super::admission_journal::load(state, peer_id)? {
@@ -2927,7 +3225,7 @@ async fn recover_admission_attempt(state: &AppState, peer_id: &NodeId) -> Result
                 // positive settlement evidence; unknown attempts never expire.
                 super::admission_journal::clear(state, peer_id)?;
             } else {
-                let mut ledger = lock_admission_ledger();
+                let mut ledger = lock_admission_ledger(state);
                 if let Some(envelope) = attempt.envelope {
                     let settled_at = Instant::now().checked_sub(settled_age.unwrap_or_default()).unwrap_or_else(Instant::now);
                     ledger.record_settled(*peer_id, settled_at);
@@ -3002,18 +3300,18 @@ async fn first_contact_admission_at(
     //     below (`SettledWithProof`), never paid for twice.
     let connected_since = state.transport.connected_since(peer_id).await;
     let paid_on_live = state.transport.admission_paid_on_connection(peer_id).await;
-    let coverage = lock_admission_ledger().settled_coverage(peer_id, connected_since, paid_on_live, Instant::now());
+    let coverage = lock_admission_ledger(state).settled_coverage(peer_id, connected_since, paid_on_live, Instant::now());
     if coverage == SettledCoverage::Consumed {
         reconcile_admission_budget(state, peer_id, debit.reservation().as_ref()).await?;
         super::admission_journal::clear(state, peer_id)?;
-        lock_admission_ledger().quotes.remove(peer_id);
+        lock_admission_ledger(state).quotes.remove(peer_id);
     }
-    if let Some((quoted_kind, price)) = lock_admission_ledger().quotes.get(peer_id) {
+    if let Some((quoted_kind, price)) = lock_admission_ledger(state).quotes.get(peer_id) {
         if *quoted_kind == kind {
             charge.message_price = Some(*price);
         }
     }
-    let prior = lock_admission_ledger().prior_admission(peer_id, Instant::now());
+    let prior = lock_admission_ledger(state).prior_admission(peer_id, Instant::now());
     match prior {
         PriorAdmission::None => {
             if state.transport.admission_paid_on_connection(peer_id).await {
@@ -3063,7 +3361,7 @@ async fn first_contact_admission_at(
             let updates = SettlementUpdates::subscribe(state.lightning.as_ref());
             match state.lightning.get_payment_status(&payment_hash).await {
                 Ok(details) if details.status == PaymentStatus::Settled => {
-                    lock_admission_ledger().promote_to_inflight(
+                    lock_admission_ledger(state).promote_to_inflight(
                         *peer_id,
                         payment_hash.clone(),
                         amount_msat,
@@ -3084,7 +3382,7 @@ async fn first_contact_admission_at(
                     // Backend confirms it — promote to a durable (no-TTL) in-flight
                     // guard so a still-pending HTLC cannot silently expire and be
                     // re-paid, then resume polling.
-                    lock_admission_ledger().promote_to_inflight(
+                    lock_admission_ledger(state).promote_to_inflight(
                         *peer_id,
                         payment_hash.clone(),
                         amount_msat,
@@ -3119,7 +3417,7 @@ async fn first_contact_admission_at(
                     charge.reserved_msat = 0;
                     // Terminal failed/expired — the payment did NOT go through.
                     // Clear the guard so a retry can pay a fresh admission invoice.
-                    lock_admission_ledger().clear_tracked(peer_id, &payment_hash);
+                    lock_admission_ledger(state).clear_tracked(peer_id, &payment_hash);
                     return Err(ApiError::Lightning(format!(
                         "a possibly-dispatched admission payment to {peer_id} did not go through \
                          ({:?}); the guard is cleared — retry to pay a fresh admission invoice",
@@ -3164,7 +3462,7 @@ async fn first_contact_admission_at(
                 attempt.envelope = Some(*envelope.clone());
                 super::admission_journal::save(state, peer_id, &attempt)?;
             }
-            lock_admission_ledger().attach_envelope(peer_id, *envelope.clone());
+            lock_admission_ledger(state).attach_envelope(peer_id, *envelope.clone());
             // Re-deliver the already-paid proof. If the target already consumed
             // this payment hash (envelope arrived the first time), its replay
             // table rejects the duplicate — harmless to us, and we are already
@@ -3233,7 +3531,7 @@ async fn first_contact_admission_at(
     //     (review finding #2, 2026-07-07). The reservation is released by the RAII
     //     guard on any pre-dispatch failure, and replaced by a dispatch guard once
     //     we pay — so the capacity slot is never leaked nor double-counted.
-    if !lock_admission_ledger().try_reserve(*peer_id, Instant::now()) {
+    if !lock_admission_ledger(state).try_reserve(*peer_id, Instant::now()) {
         return Err(ApiError::Internal(
             "admission capacity reached: the node is already tracking the maximum number of \
              concurrent/recent first-contact admissions — retry shortly"
@@ -3241,6 +3539,7 @@ async fn first_contact_admission_at(
         ));
     }
     let mut reservation = ReservationGuard {
+        state,
         peer: peer_id,
         committed: false,
     };
@@ -3253,7 +3552,7 @@ async fn first_contact_admission_at(
     //      its request and required unchanged when the response arrives, then
     //      carried to dispatch. It is never recaptured (#111 review finding 1).
     let live_generation = state.transport.connected_since(peer_id).await;
-    let (quote_generation, request_id, response) = match take_cached_quote(peer_id, live_generation) {
+    let (quote_generation, request_id, response) = match take_cached_quote(state, peer_id, live_generation) {
         Some((request_id, response)) => (live_generation, request_id, response),
         None => match request_generation_bound_quote(state, peer_id, kind, debit).await {
             Err(ApiError::TooManyRequests(_)) => {
@@ -3308,7 +3607,7 @@ async fn first_contact_admission_at(
         // that fits pays exactly this invoice without asking the target again.
         state.transport.reconnect_for(peer_id,
             Duration::from_secs(expires_at_unix.saturating_sub(now_unix()))).await;
-        cache_quote(*peer_id, request_id, response, expires_at_unix, quote_generation);
+        cache_quote(state, *peer_id, request_id, response, expires_at_unix, quote_generation);
         return Err(ApiError::PriceCapExceeded(format!(
             "{peer_id} asks {admission_msat} msat for admission again plus {message_price} msat \
              for this message, {} msat all-in with routing fees, more than the {} msat left \
@@ -3325,7 +3624,7 @@ async fn first_contact_admission_at(
     if debit.is_direct() && !super::caps::direct_channel(state, peer_id, &[admission_msat, paid_message_msat]).await {
         state.transport.reconnect_for(peer_id,
             Duration::from_secs(expires_at_unix.saturating_sub(now_unix()))).await;
-        cache_quote(*peer_id, request_id, response, expires_at_unix, quote_generation);
+        cache_quote(state, *peer_id, request_id, response, expires_at_unix, quote_generation);
         return Err(ApiError::NotDispatched(format!(
             "{peer_id} asks {admission_msat} msat for admission plus {message_price} msat for this \
              message, more than the direct channel to it carries; no invoice was paid. Send again \
@@ -3394,10 +3693,10 @@ async fn first_contact_admission_at(
             proof_delivered: false,
         };
     super::admission_journal::save(state, peer_id, &attempt)?;
-    lock_admission_ledger()
+    lock_admission_ledger(state)
         .quotes
         .insert(*peer_id, (kind, message_price));
-    lock_admission_ledger().record_dispatch_unknown(
+    lock_admission_ledger(state).record_dispatch_unknown(
         *peer_id,
         bolt11_payment_hash.clone(),
         admission_msat,
@@ -3407,7 +3706,7 @@ async fn first_contact_admission_at(
         if let Err(error) = operation.admission_started(bolt11_payment_hash.clone(), admission_msat, readmission_event.is_some(), debit).await {
             // Keep the durable false dispatch marker until recovery can also
             // checkpoint the operation; an I/O error may have committed SQL.
-            lock_admission_ledger().clear_tracked(peer_id, &bolt11_payment_hash);
+            lock_admission_ledger(state).clear_tracked(peer_id, &bolt11_payment_hash);
             return Err(error);
         }
     }
@@ -3418,7 +3717,7 @@ async fn first_contact_admission_at(
         super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
         if let Some(operation) = &charge.operation { operation.admission_not_dispatched().await?; }
         super::admission_journal::clear_failed(state, peer_id)?;
-        lock_admission_ledger().clear_tracked(peer_id, &bolt11_payment_hash);
+        lock_admission_ledger(state).clear_tracked(peer_id, &bolt11_payment_hash);
         if let Some(r) = readmit.as_ref().and_then(|r| r.reserved.as_ref()) {
             r.released(&peer_id.to_hex());
         }
@@ -3430,9 +3729,9 @@ async fn first_contact_admission_at(
     attempt.previous_attempt = None;
     super::admission_journal::save(state, peer_id, &attempt)?;
     if let Some(event) = readmission_event {
-        lock_admission_ledger().readmissions.insert(*peer_id, event);
+        lock_admission_ledger(state).readmissions.insert(*peer_id, event);
     } else {
-        lock_admission_ledger().readmissions.remove(peer_id);
+        lock_admission_ledger(state).readmissions.remove(peer_id);
     }
     reservation.committed = true;
     charge.reserved_msat = admission_msat;
@@ -3452,7 +3751,7 @@ async fn first_contact_admission_at(
             super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
             if let Some(operation) = &charge.operation { operation.admission_not_dispatched().await?; }
             super::admission_journal::clear_failed(state, peer_id)?;
-            lock_admission_ledger().clear_tracked(peer_id, &bolt11_payment_hash);
+            lock_admission_ledger(state).clear_tracked(peer_id, &bolt11_payment_hash);
             charge.reserved_msat = 0;
             return Err(error);
         }
@@ -3464,7 +3763,7 @@ async fn first_contact_admission_at(
             super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
             if let Some(operation) = &charge.operation { operation.admission_not_dispatched().await?; }
             super::admission_journal::clear_failed(state, peer_id)?;
-            lock_admission_ledger().clear_tracked(peer_id, &bolt11_payment_hash);
+            lock_admission_ledger(state).clear_tracked(peer_id, &bolt11_payment_hash);
             charge.reserved_msat = 0;
             return Err(ApiError::NotReady);
         }
@@ -3472,7 +3771,7 @@ async fn first_contact_admission_at(
             super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
             if let Some(operation) = &charge.operation { operation.admission_not_dispatched().await?; }
             super::admission_journal::clear_failed(state, peer_id)?;
-            lock_admission_ledger().clear_tracked(peer_id, &bolt11_payment_hash);
+            lock_admission_ledger(state).clear_tracked(peer_id, &bolt11_payment_hash);
             charge.reserved_msat = 0;
             return Err(match invoice_binding_error(&reason, "admission invoice payee does not match recipient") {
                 Some(refused) => refused,
@@ -3487,7 +3786,7 @@ async fn first_contact_admission_at(
     // pay_invoice returned Ok — dispatch is CONFIRMED. Promote the guard to a
     // durable (no-TTL) InFlight so a still-pending HTLC cannot silently expire and
     // be re-paid, then poll to terminal settlement.
-    lock_admission_ledger().promote_to_inflight(
+    lock_admission_ledger(state).promote_to_inflight(
         *peer_id,
         bolt11_payment_hash.clone(),
         admission_msat,
@@ -3543,6 +3842,8 @@ struct RoomFanoutCtx<'a> {
     plaintext: &'a str,
     references: &'a [MessageId],
     kind: u16,
+    /// Members priced with a placeholder: never paid.
+    unpriced: &'a std::collections::HashSet<NodeId>,
 }
 
 /// Result of fanning a room message out to a single member.
@@ -3589,6 +3890,13 @@ async fn compose_room_member(
     price_msat: u64,
 ) -> RoomMemberOutcome {
 
+    // Its price was never given (no session, offline or no answer when the
+    // room was priced). Paying the placeholder could pay less than its price,
+    // refused after a keysend settles, even if its session opened since.
+    if ctx.unpriced.contains(&member) && super::caps::payable(price_msat) > 0 {
+        return RoomMemberOutcome::stopped(member, "refused", 0,
+            "their node has not given its current price (no session, offline, or no answer); nothing paid".into());
+    }
     let _reconnect = state.transport.retain_peer(&member).await;
 
     // Encrypt via Double Ratchet for this specific member.
@@ -3858,9 +4166,37 @@ pub(super) async fn compose_message_with_policy(
         // Observe only when a member needs a positive price or a new session.
         let mut tip = None;
 
+        // A member that cannot give its price (no session, offline, or no
+        // answer) is refused before any payment (`compose_room_member`) and
+        // keeps its outcome row. It is not counted in the room's caps or
+        // debit: a member that is certain to be refused must not block the
+        // members that can be paid.
         let mut prices = Vec::new();
+        let mut unpriced = std::collections::HashSet::new();
         for member in members.iter().filter(|m| *m != state.identity.node_id()) {
-            prices.push((*member, quoted_price(&state, member, req.kind, &mut tip).await?));
+            let reachable = state.session_manager.has_session(member).await
+                && state.transport.is_connected(member).await;
+            let quoted = if reachable {
+                match quoted_price(&state, member, req.kind, &mut tip, false).await {
+                    Ok(price) => Some(price),
+                    Err(ApiError::Reasoned { reason: REASON_PEER_PRICE_UNKNOWN, .. }) => None,
+                    // It went offline while being priced: refused on its own
+                    // row like any offline member, never the whole room.
+                    Err(_) if !state.transport.is_connected(member).await => None,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+            let price = match quoted {
+                Some(price) => price,
+                None => {
+                    unpriced.insert(*member);
+                    let own = state.pricing.get_price_msat(req.kind).await.map_err(crate::error::pricing_error)?;
+                    super::caps::payable(own)
+                }
+            };
+            prices.push((*member, price));
         }
         if prices.is_empty() && !skipped.is_empty() {
             return Ok(Json(ComposeResponse {
@@ -3870,10 +4206,20 @@ pub(super) async fn compose_message_with_policy(
                 delivered: false, amount_msat: 0, readmission_msat: None, held_until: None,
             }));
         }
-        let debit_prices = prices.iter().map(|(peer, price)|
-            super::caps::all_in(&state, *price, req.max_routing_fee_msat).map(|total| (*peer, total))
-        ).collect::<Result<Vec<_>, _>>()?;
-        let max_routing_fee_msat = debit_prices.iter().zip(&prices)
+        // A member certain to be refused stays in the lists (membership and
+        // per-recipient caps still match the room) at amount 0.
+        let payable_prices: Vec<(NodeId, u64)> = prices
+            .iter()
+            .map(|(member, price)| {
+                let refused = unpriced.contains(member) && super::caps::payable(*price) > 0;
+                (*member, if refused { 0 } else { *price })
+            })
+            .collect();
+        let debit_prices = payable_prices.iter().map(|(peer, price)| match price {
+            0 if unpriced.contains(peer) => Ok((*peer, 0)),
+            _ => super::caps::all_in(&state, *price, req.max_routing_fee_msat).map(|total| (*peer, total)),
+        }).collect::<Result<Vec<_>, _>>()?;
+        let max_routing_fee_msat = debit_prices.iter().zip(&payable_prices)
             .try_fold(0u64, |sum, ((_, total), (_, principal))| sum.checked_add(total - principal))
             .ok_or_else(|| ApiError::PriceCapExceeded("room routing fee total overflow".into()))?;
         super::caps::check_room(&debit_prices, req.max_total_msat, req.max_recipient_msat.as_ref()).map_err(|e| e.with_routing_fee(max_routing_fee_msat))?;
@@ -3914,6 +4260,7 @@ pub(super) async fn compose_message_with_policy(
             plaintext: req.plaintext.as_str(),
             references: &references,
             kind: req.kind,
+            unpriced: &unpriced,
         };
         let mut outcomes: Vec<(usize, RoomMemberOutcome)> = futures::stream::iter(
             prices.into_iter().enumerate(),
@@ -4048,7 +4395,7 @@ pub(super) async fn compose_peer(
         if let Some(room) = &room {
             crate::room_binding::check_one(&state, &sender, &peer_id, room).await?;
         }
-        let _admission_guard = acquire_peer_admission_lock(&peer_id).await.ok_or_else(||
+        let _admission_guard = acquire_peer_admission_lock(&state, &peer_id).await.ok_or_else(||
             ApiError::Internal("too many concurrent peer sends".into()))?;
         reconcile_admission_budget(&state, &peer_id, None).await?;
         let mut admission = FirstContactCharge { operation: Some(operation.clone()), ..Default::default() };
@@ -4071,22 +4418,33 @@ pub(super) async fn compose_peer(
             vec![konsensus_core::payloads::call::free_reply_reference(&signal.call_id)]
         } else { references };
 
-        let mut tip = if state.lightning.money_ready().await && !state.session_manager.has_session(&peer_id).await {
+        // Read once (review P1): pricing, the admission branch and the guard
+        // before paying must agree on whether this is a first contact.
+        let first_contact = !state.session_manager.has_session(&peer_id).await;
+        let mut tip = if state.lightning.money_ready().await && first_contact {
             Some(crate::error::observe_tip(&state).await?)
         } else { None };
         let mut price_msat = if free_reply {
             0
         } else if req.kind == konsensus_core::kind::KIND_PAGE_REQUEST {
-            crate::handlers::browse::page_price(&state, peer_id, &req.plaintext, req.max_routing_fee_msat, &mut tip).await?
+            let price_msat = crate::handlers::browse::page_price(&state, peer_id, &req.plaintext, req.max_routing_fee_msat, &mut tip).await?;
+            // Every unpaid operation retry quotes here again. Page requests
+            // forbid admission/readmission below, so no later reprice can
+            // bypass this principal check or spend the routing allowance.
+            if let Some(ceiling) = req.principal_ceiling_msat.filter(|ceiling| price_msat > *ceiling) {
+                return Err(ApiError::PriceCapExceeded(format!(
+                    "live porch tariff {price_msat} msat exceeds signed price {ceiling} msat; nothing was paid"
+                )));
+            }
+            price_msat
         } else {
-            quoted_price(&state, &peer_id, req.kind, &mut tip).await?
+            quoted_price(&state, &peer_id, req.kind, &mut tip, first_contact).await?
         };
         let mut cap = req.max_total_msat;
         if let Some(per) = &req.max_recipient_msat {
             let recipient_cap = *per.get(&peer_id.to_hex()).ok_or_else(|| ApiError::PriceCapExceeded("recipient cap missing".into()))?;
             cap = Some(cap.map_or(recipient_cap, |total| total.min(recipient_cap)));
         }
-        let first_contact = !state.session_manager.has_session(&peer_id).await;
         // A room never pays a first contact, even if the session went away
         // since the check above.
         if first_contact && room.is_some() {
@@ -4211,7 +4569,7 @@ pub(super) async fn compose_peer(
                     // Quote closure as an ordinary hangup: the callee's
                     // payable signal price plus its approved routing ceiling.
                     let (closing_price, closing_fee) = if auth.is_metered() {
-                        let price = quoted_price(&state, &peer_id, konsensus_core::kind::KIND_CALL_HANGUP, &mut tip).await?;
+                        let price = quoted_price(&state, &peer_id, konsensus_core::kind::KIND_CALL_HANGUP, &mut tip, false).await?;
                         let fee_cap = if caller_fee_cap == Some(0)
                             || super::caps::direct_channel(&state, &peer_id, &[price]).await { Some(0) }
                             else { caller_fee_cap };
@@ -4351,7 +4709,14 @@ pub(super) async fn compose_peer(
             .encrypt(&peer_id, req.plaintext.as_bytes())
             .await
         {
-            Ok(msg) => msg,
+            Ok(msg) => {
+                // Priced as a first contact, but a session opened before the
+                // admission that reprices it: never pay the placeholder.
+                if first_contact {
+                    placeholder_met_session(price_msat)?;
+                }
+                msg
+            }
             Err(e) => {
                 // Only bootstrap admission for the no-session, connected-stranger
                 // case. If a session already exists (some other encrypt failure)
@@ -4372,7 +4737,7 @@ pub(super) async fn compose_peer(
                     "no E2EE session with connected peer — attempting paid first-contact admission"
                 );
                 if let Err(error) = first_contact_admission(&state, &peer_id, req.kind, cap, &mut admission, &debit, None).await {
-                    if matches!(lock_admission_ledger().prior_admission(&peer_id, Instant::now()), PriorAdmission::None) {
+                    if matches!(lock_admission_ledger(&state).prior_admission(&peer_id, Instant::now()), PriorAdmission::None) {
                         admission.reserved_msat = 0;
                     }
                     return Err(error);
@@ -4629,6 +4994,13 @@ pub(super) async fn compose_peer(
             Err(ApiError::PaymentUnresolved(_)) if admission.current_dispatch => {},
             Err(ApiError::PaymentProofUnavailable { amount_msat, .. }) => debit.settled(&peer_key, amount_msat.saturating_sub(admission.readmission_msat)),
             Err(_) if req.kind == konsensus_core::kind::KIND_CALL_BLOCK => operation.release_call_debit(&debit, &peer_key).await,
+            // Refused before dispatch: this call paid nothing, so it is not a
+            // failed payment for the grant's pause (e.g. a session handover).
+            // The guard is `FirstContactCharge::error` above: once this call
+            // has a settled or in-flight admission or message, it turns every
+            // error, a NotDispatched included, into PaymentProofUnavailable or
+            // PaymentUnresolved, so a call that paid never reaches this arm.
+            Err(error) if matches!(error.without_reason(), ApiError::NotDispatched(_)) => debit.refused_unpaid(&peer_key),
             Err(_) => debit.released(&peer_key),
         }
         let message_msat = admission.message_authorized.unwrap_or(price_msat);
@@ -5154,6 +5526,39 @@ mod admission_tests {
         assert!(matches!(settled.error(ApiError::Internal("message failed".into())), ApiError::PaymentProofUnavailable { amount_msat: 14000, .. }));
     }
 
+    /// Pins the guard for compose's `refused_unpaid` arm: a NotDispatched
+    /// refusal (a session handover here) after this call settled or
+    /// dispatched anything never stays NotDispatched, so the debit settles or
+    /// stays reserved instead of being released as unpaid.
+    #[test]
+    fn a_refusal_after_this_call_paid_is_never_reported_unpaid() {
+        let handover = || ApiError::NotDispatched("handover".into()).with_reason("session_handover");
+        let message = FirstContactCharge { message_settled: 2000, ..Default::default() };
+        assert!(matches!(message.error(handover()), ApiError::PaymentProofUnavailable { amount_msat: 2000, .. }));
+        let admission = FirstContactCharge { reserved_msat: 7000, settled_msat: 7000, ..Default::default() };
+        assert!(matches!(admission.error(handover()), ApiError::PaymentProofUnavailable { amount_msat: 7000, .. }));
+        let in_flight = FirstContactCharge { reserved_msat: 7000, current_dispatch: true, ..Default::default() };
+        assert!(matches!(in_flight.error(handover()), ApiError::PaymentUnresolved(_)));
+        // Control: a call that paid nothing keeps the refusal as it is.
+        assert!(matches!(FirstContactCharge::default().error(handover()).without_reason(), ApiError::NotDispatched(_)));
+    }
+
+    /// A recovered admission belongs to an earlier call. A refusal before
+    /// dispatch after only that stays NotDispatched (compose releases it as
+    /// unpaid, so the grant's pause does not count it); any other error after
+    /// it still reports the recovered admission.
+    #[test]
+    fn a_refusal_after_only_a_prior_admission_stays_unpaid() {
+        let handover = || ApiError::NotDispatched("handover".into()).with_reason("session_handover");
+        let prior = FirstContactCharge { prior_settled_msat: 7000, ..Default::default() };
+        assert!(matches!(prior.error(handover()).without_reason(), ApiError::NotDispatched(_)));
+        assert!(matches!(prior.error(ApiError::NotDispatched("disk_low".into())), ApiError::NotDispatched(_)));
+        assert!(matches!(prior.error(ApiError::Internal("send failed".into())), ApiError::PaymentProofUnavailable { amount_msat: 0, .. }));
+        // This call's own settled message still wins over the refusal.
+        let paid = FirstContactCharge { prior_settled_msat: 7000, message_settled: 2000, ..Default::default() };
+        assert!(matches!(paid.error(handover()), ApiError::PaymentProofUnavailable { amount_msat: 2000, .. }));
+    }
+
     /// The admission amount must come from OUR pricing (peer-announced if fresh,
     /// else our own engine), floored at the invoice minimum — never a caller
     /// value. A stranger must not be able to name their own admission price.
@@ -5292,24 +5697,12 @@ mod admission_tests {
     ///
     /// Exercises the exact production sequence from `first_contact_admission`
     /// (acquire per-peer lock → read ledger → pay-if-None → record settlement)
-    /// against the REAL `acquire_peer_admission_lock` + global ledger — the full
-    /// function needs a live `AppState`, so the paid path is a counter with a
-    /// simulated settlement latency inside the critical section (the latency is
-    /// what makes the unguarded version reliably double-pay).
-    /// Serializes the two tests that mutate the PROCESS-GLOBAL admission lock
-    /// map to their capacity, so parallel execution cannot flake them (or other
-    /// `acquire_peer_admission_lock` callers) by filling the shared map.
-    static ADMISSION_GLOBAL_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    // Holds a std mutex across await purely to serialize global-state tests on
-    // the single-threaded test runtime — not a production pattern.
-    #[allow(clippy::await_holding_lock)]
+    /// against the node's real singleflight locks and ledger, with a counter
+    /// standing in for the paid path and a simulated settlement latency.
     #[tokio::test]
     async fn admission_concurrent_callers_pay_exactly_once() {
         use std::sync::atomic::{AtomicU32, Ordering};
-        let _serial = ADMISSION_GLOBAL_TEST_GUARD
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let state = crate::test_common::independent_test_state();
 
         let (_m, peer_identity) = NodeIdentity::generate().expect("generate identity");
         let peer = *peer_identity.node_id(); // fresh id — no cross-test collisions
@@ -5318,20 +5711,21 @@ mod admission_tests {
         let mut handles = Vec::new();
         for _ in 0..4 {
             let payments = Arc::clone(&payments);
+            let state = Arc::clone(&state);
             handles.push(tokio::spawn(async move {
                 // 0a. serialize per peer (the fix under test)
-                let _guard = acquire_peer_admission_lock(&peer).await.expect("admission lock available in test");
+                let _guard = acquire_peer_admission_lock(&state, &peer).await.expect("admission lock available in test");
                 // 0b. race-free ledger read under the lock (bind first: the
                 // std MutexGuard must drop before the await below, same as
                 // production)
-                let prior = lock_admission_ledger().prior_admission(&peer, Instant::now());
+                let prior = lock_admission_ledger(&state).prior_admission(&peer, Instant::now());
                 match prior {
                     PriorAdmission::None => {
                         // paid path: settlement takes real time — without the
                         // per-peer lock every concurrent task lands here
                         tokio::time::sleep(Duration::from_millis(25)).await;
                         payments.fetch_add(1, Ordering::SeqCst);
-                        lock_admission_ledger().record_settled(peer, Instant::now());
+                        lock_admission_ledger(&state).record_settled(peer, Instant::now());
                     }
                     // resume / probe / resend / refuse paths: no payment
                     PriorAdmission::InFlight { .. }
@@ -5465,13 +5859,10 @@ mod admission_tests {
     /// and a second compose retries. The second attempt must observe the
     /// in-flight ledger state and poll/resume the original payment hash instead
     /// of paying another invoice.
-    #[allow(clippy::await_holding_lock)] // test-only global-state serialization guard
     #[tokio::test]
     async fn admission_inflight_timeout_retry_does_not_pay_again() {
         use std::sync::atomic::{AtomicU32, Ordering};
-        let _serial = ADMISSION_GLOBAL_TEST_GUARD
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let state = crate::test_common::independent_test_state();
 
         let (_m, peer_identity) = NodeIdentity::generate().expect("generate identity");
         let peer = *peer_identity.node_id();
@@ -5484,28 +5875,28 @@ mod admission_tests {
         // error to the caller without settlement, leaving the in-flight guard in
         // place for retry.
         {
-            let _guard = acquire_peer_admission_lock(&peer).await.expect("admission lock available in test");
+            let _guard = acquire_peer_admission_lock(&state, &peer).await.expect("admission lock available in test");
             assert_eq!(
-                lock_admission_ledger().prior_admission(&peer, Instant::now()),
+                lock_admission_ledger(&state).prior_admission(&peer, Instant::now()),
                 PriorAdmission::None
             );
             payments.fetch_add(1, Ordering::SeqCst);
             // Production flow: record DispatchUnknown pre-pay, then promote to
             // confirmed InFlight once pay_invoice returns Ok.
-            lock_admission_ledger().record_dispatch_unknown(
+            lock_admission_ledger(&state).record_dispatch_unknown(
                 peer,
                 payment_hash.clone(),
                 9_000,
                 Instant::now(),
             );
-            lock_admission_ledger().promote_to_inflight(peer, payment_hash.clone(), 9_000);
+            lock_admission_ledger(&state).promote_to_inflight(peer, payment_hash.clone(), 9_000);
         }
 
         // Retry: under the same real per-peer lock, the ledger read must take
         // the in-flight resume path, not the paid path.
         {
-            let _guard = acquire_peer_admission_lock(&peer).await.expect("admission lock available in test");
-            match lock_admission_ledger().prior_admission(&peer, Instant::now()) {
+            let _guard = acquire_peer_admission_lock(&state, &peer).await.expect("admission lock available in test");
+            match lock_admission_ledger(&state).prior_admission(&peer, Instant::now()) {
                 PriorAdmission::InFlight {
                     payment_hash: seen,
                     amount_msat,
@@ -5528,10 +5919,6 @@ mod admission_tests {
             1,
             "retry must resume the original payment hash"
         );
-
-        // Cleanup the process-global ledger so this test's in-flight guard does
-        // not live for the rest of the test binary.
-        lock_admission_ledger().clear_tracked(&peer, &payment_hash);
     }
 
     /// `prune` drops ONLY expired entries and never a live one (review finding
@@ -5629,12 +6016,9 @@ mod admission_tests {
     /// (held) locks, a new distinct peer is refused rather than growing the map
     /// past the cap (review finding #3, 2026-07-07). An existing peer always gets
     /// its lock so a retry can serialize.
-    #[allow(clippy::await_holding_lock)] // test-only global-state serialization guard
     #[tokio::test]
     async fn admission_lock_map_hard_caps_distinct_peers() {
-        let _serial = ADMISSION_GLOBAL_TEST_GUARD
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let state = crate::test_common::independent_test_state();
 
         // Hold a lock for every slot so idle-pruning frees nothing.
         let mut held = Vec::new();
@@ -5648,7 +6032,7 @@ mod admission_tests {
                 first_peer = Some(p);
             }
             held.push(
-                acquire_peer_admission_lock(&p)
+                acquire_peer_admission_lock(&state, &p)
                     .await
                     .expect("initial fill acquires"),
             );
@@ -5658,7 +6042,7 @@ mod admission_tests {
         let mut new_raw = [0u8; 32];
         new_raw[8] = 0x5a;
         assert!(
-            acquire_peer_admission_lock(&NodeId::from_bytes(new_raw))
+            acquire_peer_admission_lock(&state, &NodeId::from_bytes(new_raw))
                 .await
                 .is_none(),
             "a new distinct peer must be refused when the lock map is full of active locks"
@@ -5667,7 +6051,8 @@ mod admission_tests {
         // Existing peer: its (already-held) lock is still handed out so a retry
         // can serialize behind the holder — acquire in a task since it will block.
         let existing = first_peer.unwrap();
-        let waiter = tokio::spawn(async move { acquire_peer_admission_lock(&existing).await });
+        let waiter_state = Arc::clone(&state);
+        let waiter = tokio::spawn(async move { acquire_peer_admission_lock(&waiter_state, &existing).await });
         // Give the waiter a moment to prove it did not return None immediately.
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(
@@ -5849,3 +6234,121 @@ mod peer_not_ready_tests {
         assert!(matches!(error, ApiError::Lightning(_)));
     }
 }
+
+#[cfg(test)]
+mod node_state_isolation_tests {
+    use super::*;
+    use crate::test_common::independent_test_state as test_state;
+
+    #[test]
+    fn settled_admission_is_isolated_between_app_states() {
+        let a = test_state();
+        let b = test_state();
+        let a_clone = (*a).clone();
+        let peer = NodeId::from_bytes([0xc1; 32]);
+        let now = Instant::now();
+        lock_admission_ledger(&a).record_settled(peer, now);
+        assert_eq!(
+            lock_admission_ledger(&a_clone).prior_admission(&peer, now),
+            PriorAdmission::SettledNoProof
+        );
+        assert_eq!(
+            lock_admission_ledger(&b).prior_admission(&peer, now),
+            PriorAdmission::None,
+            "A's settled payment must not suppress B's first contact to C"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_singleflight_is_isolated_between_app_states() {
+        let a = test_state();
+        let b = test_state();
+        let a_clone = (*a).clone();
+        let peer = NodeId::from_bytes([0xc2; 32]);
+        let _held = acquire_peer_admission_lock(&a, &peer).await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                acquire_peer_admission_lock(&a_clone, &peer)
+            )
+            .await
+            .is_err(),
+            "clones of A must still serialize admissions to C"
+        );
+        let independent = tokio::time::timeout(
+            Duration::from_millis(100),
+            acquire_peer_admission_lock(&b, &peer),
+        )
+        .await;
+        assert!(
+            independent.is_ok_and(|guard| guard.is_some()),
+            "A's admission must not block B's admission to C"
+        );
+    }
+
+    #[test]
+    fn eager_offer_cooldown_is_isolated_between_app_states() {
+        let a = test_state();
+        let b = test_state();
+        let a_clone = (*a).clone();
+        let peer = NodeId::from_bytes([0xc3; 32]);
+        let now = Instant::now();
+        assert!(eager_offers(&a).allow(&peer, now));
+        assert!(!eager_offers(&a_clone).allow(&peer, now));
+        assert!(
+            eager_offers(&b).allow(&peer, now),
+            "A's offer must not suppress B's offer to C"
+        );
+    }
+
+    #[test]
+    fn admission_quotes_are_isolated_between_app_states() {
+        let a = test_state();
+        let b = test_state();
+        let a_clone = (*a).clone();
+        let peer = NodeId::from_bytes([0xc4; 32]);
+        let response = InvoiceResponseData {
+            recipient: peer,
+            bolt11: "A's quote".into(),
+            payment_hash: "A's payment".into(),
+            payee_binding: None,
+        };
+        cache_quote(
+            &a,
+            peer,
+            "A's request".into(),
+            response,
+            now_unix() + 60,
+            None,
+        );
+        assert!(peek_cached_quote(&a_clone, &peer, None).is_some());
+        assert!(
+            peek_cached_quote(&b, &peer, None).is_none(),
+            "B must not see A's recipient quote"
+        );
+        assert!(
+            take_cached_quote(&b, &peer, None).is_none(),
+            "B must not consume A's recipient quote"
+        );
+        cache_quote(
+            &b,
+            peer,
+            "B's request".into(),
+            InvoiceResponseData {
+                recipient: peer,
+                bolt11: "B's quote".into(),
+                payment_hash: "B's payment".into(),
+                payee_binding: None,
+            },
+            now_unix() + 60,
+            None,
+        );
+        assert_eq!(take_cached_quote(&a, &peer, None).unwrap().0, "A's request");
+        assert_eq!(take_cached_quote(&b, &peer, None).unwrap().0, "B's request");
+    }
+}
+
+#[cfg(test)]
+// Kept outside handlers/: the scope scanner reads every fn there as a route.
+#[path = "../../compose_principal_tests.rs"]
+mod principal_tests;

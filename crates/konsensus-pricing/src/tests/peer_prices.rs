@@ -699,3 +699,65 @@ async fn call_block_quote_uses_floors_without_the_cached_trust_discount() {
             std::time::Duration::from_secs(60)).await, Some(expected));
     }
 }
+
+// ── Per-kind answers never reprice a sibling kind ──────────────────
+
+#[tokio::test]
+async fn a_kind_answer_never_reprices_its_category_siblings() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(1);
+    let mut prices = HashMap::new();
+    prices.insert("communication".to_string(), 1_000);
+    cache.update(peer, prices, 886_000, 144, 0.0).await;
+
+    // A long-form answer (kind 1) is kept for kind 1 only.
+    cache.update_kind_price(peer, 1, 9_000, 886_050).await;
+    assert_eq!(cache.get_peer_price(&peer, 1).await, Some(9_000));
+    assert_eq!(cache.get_peer_price(&peer, 0).await, Some(1_000), "chat keeps the category tariff");
+
+    // A chat answer below it does not lower long-form.
+    cache.update_kind_price(peer, 0, 500, 886_060).await;
+    assert_eq!(cache.get_peer_price(&peer, 0).await, Some(500));
+    assert_eq!(cache.get_peer_price(&peer, 1).await, Some(9_000));
+}
+
+#[tokio::test]
+async fn a_kind_answer_alone_prices_no_other_kind() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(1);
+    cache.update_kind_price(peer, 1, 9_000, 886_000).await;
+    assert_eq!(cache.get_peer_price(&peer, 1).await, Some(9_000));
+    assert_eq!(cache.get_peer_price(&peer, 0).await, None, "chat must be asked, not priced at long-form");
+}
+
+#[tokio::test]
+async fn a_table_publishes_and_prices_kinds_with_their_own_tariff() {
+    let engine = crate::StaticPricingEngine::new(crate::StaticPricingConfig {
+        chat_msat: 1_000,
+        longform_msat: 9_000,
+        ..Default::default()
+    });
+    let table = build_price_table(&engine).await;
+    assert_eq!(table.get(&kind_key(1)), Some(&9_000), "long-form is published under its own key");
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(1);
+    cache.update(peer, table, 886_000, 144, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, 1).await, Some(9_000));
+    assert_eq!(cache.get_peer_price(&peer, 0).await, Some(1_000));
+}
+
+#[tokio::test]
+async fn per_kind_answers_per_peer_are_bounded() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(1);
+    for kind in 0..(MAX_KIND_ANSWERS_PER_PEER as u16 + 10) {
+        cache.update_kind_price(peer, 1_000 + kind, 5_000, 886_000).await;
+    }
+    let entry = cache.get_peer_entry(&peer).await.unwrap();
+    assert_eq!(entry.prices.keys().filter(|k| k.starts_with("kind:")).count(), MAX_KIND_ANSWERS_PER_PEER);
+    // A kind already held can still be updated.
+    cache.update_kind_price(peer, 1_000, 6_000, 886_001).await;
+    assert_eq!(cache.get_peer_price(&peer, 1_000).await, Some(6_000));
+    // A kind over the bound is not stored, so it is asked again.
+    assert_eq!(cache.get_peer_price(&peer, 1_000 + MAX_KIND_ANSWERS_PER_PEER as u16 + 5).await, None);
+}
