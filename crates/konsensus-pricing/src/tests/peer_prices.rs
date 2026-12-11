@@ -812,3 +812,21 @@ async fn a_kind_with_its_own_tariff_is_priced_at_its_own_key() {
     cache.update_kind_price(answered, konsensus_core::kind::KIND_LONGFORM, 3_001, 886_000).await;
     assert_eq!(cache.get_peer_price(&answered, konsensus_core::kind::KIND_LONGFORM).await, Some(3_001));
 }
+
+#[tokio::test]
+async fn an_answered_own_tariff_kind_survives_a_categories_only_table() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(12);
+    cache.update(peer, categories_only(), 886_000, 0, 0.0).await;
+    cache.update_kind_price(peer, konsensus_core::kind::KIND_CALL_BLOCK, 7_000, 886_000).await;
+    // The same peer's next table, still without the kind's own key.
+    cache.update(peer, categories_only(), 886_001, 0, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_CALL_BLOCK).await, Some(7_000), "its answer, never the category");
+    // A kind it never answered is not invented from the category.
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_LONGFORM).await, None);
+    // A table with the kind's own key wins over the earlier answer.
+    let mut own = categories_only();
+    own.insert(kind_key(konsensus_core::kind::KIND_CALL_BLOCK), 8_000);
+    cache.update(peer, own, 886_002, 0, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_CALL_BLOCK).await, Some(8_000));
+}

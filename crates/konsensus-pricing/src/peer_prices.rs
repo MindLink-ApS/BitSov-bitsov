@@ -188,6 +188,23 @@ impl PeerPriceCache {
         if block_height == 0 || entries.get(&peer_id).is_some_and(|old| self.keep_cached_price(old, block_height, valid_blocks)) {
             return;
         }
+        // A kind with a tariff of its own that this peer answered a price
+        // query for keeps that answer when a table without the kind's own key
+        // (an older peer's, categories only) replaces the entry: the lookup
+        // never prices it at the category, so dropping the answer would leave
+        // it unpriced (a live call's next block refused).
+        let mut prices = prices;
+        if let Some(old) = entries.get(&peer_id) {
+            let answers = self.kind_answers.read().await;
+            for kind in crate::static_pricing::OWN_TARIFF_KINDS {
+                let key = kind_key(kind);
+                if !prices.contains_key(&key) && answers.contains_key(&(peer_id, kind)) {
+                    if let Some(price) = old.prices.get(&key) {
+                        prices.insert(key, *price);
+                    }
+                }
+            }
+        }
         // Clamp trust_discount to valid range [0.0, MAX_TRUST_DISCOUNT]
         let clamped_discount = trust_discount.clamp(0.0, MAX_TRUST_DISCOUNT);
         let entry = PeerPriceEntry {
