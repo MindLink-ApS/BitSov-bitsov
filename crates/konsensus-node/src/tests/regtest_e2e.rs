@@ -31,6 +31,9 @@ mod ai_peer_service;
 #[cfg(unix)]
 #[path = "regtest/catalogue.rs"]
 mod catalogue;
+#[cfg(unix)]
+#[path = "regtest/readmission_restart.rs"]
+mod readmission_restart;
 
 async fn wait<F, Fut>(label: &str, mut check: F)
 where

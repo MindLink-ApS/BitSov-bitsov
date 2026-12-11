@@ -173,16 +173,22 @@ impl Probe {
     }
 
     async fn with_terms(grant: Option<GrantTerms>) -> Self {
-        Self::build(grant, true).await
+        Self::build(grant, true, true).await
     }
 
     /// A contact whose price this node does not know: it answers no price
     /// query (it has not admitted this link).
     async fn unpriced(grant: Option<GrantTerms>) -> Self {
-        Self::build(grant, false).await
+        Self::build(grant, false, true).await
     }
 
-    async fn build(grant: Option<GrantTerms>, price_known: bool) -> Self {
+    /// A stranger: no session yet, so the first send is a first contact. It
+    /// opens the session once its wallet has been paid, as a target does.
+    async fn stranger(grant: GrantTerms) -> Self {
+        Self::build(Some(grant), false, false).await
+    }
+
+    async fn build(grant: Option<GrantTerms>, price_known: bool, existing_contact: bool) -> Self {
         let mut fx = fixture().await;
         let path = fx.tmp.path().join("readmit-lightning.db");
         let payer = Arc::new(SharedMockProvider::new(&path, "payer", START_MSAT).unwrap());
@@ -191,8 +197,18 @@ impl Probe {
         let peer = *identity.node_id();
         // An existing contact: the E2EE session survives every reconnect.
         let theirs = konsensus_crypto::SessionManager::new(Arc::new(identity));
-        let init = fx.state.session_manager.initiate_session(&peer, &theirs.prekey_bundle().await).await.unwrap();
-        theirs.accept_session(fx.state.identity.node_id(), &init).await.unwrap();
+        if existing_contact {
+            let init = fx.state.session_manager.initiate_session(&peer, &theirs.prekey_bundle().await).await.unwrap();
+            theirs.accept_session(fx.state.identity.node_id(), &init).await.unwrap();
+        } else {
+            let (sessions, paid) = (fx.state.session_manager.clone(), payee.clone());
+            tokio::spawn(async move {
+                while paid.get_balance_msat().await.unwrap() == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                sessions.initiate_session(&peer, &theirs.prekey_bundle().await).await.unwrap();
+            });
+        }
         let contact = Arc::new(Contact {
             peer,
             requests: fx.state.invoice_requests.clone(),
@@ -225,6 +241,16 @@ impl Probe {
             konsensus_api::auth::create_token(&fx.state.identity.node_id().to_hex(), &fx.state.jwt_secret, Scope::all()).unwrap()
         };
         Probe { fx, contact, payer, wallet, token }
+    }
+
+    /// The node's own SQLite store instead of the in-memory one, so an
+    /// operation's whole outbox path (pending delivery, its refusal and the
+    /// resend) runs as on a node.
+    async fn on_disk(mut self) -> Self {
+        let path = self.fx.tmp.path().join("node.db");
+        let storage = konsensus_storage::SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+        self.fx.state = Arc::new(AppState { storage: Arc::new(storage), ..(*self.fx.state).clone() });
+        self
     }
 
     async fn compose(&self, text: &str, cap: u64) -> (StatusCode, Value) {
@@ -454,4 +480,99 @@ async fn the_owners_uncapped_send_at_an_unknown_price_is_refused() {
     assert_eq!(body["reason"], "peer_price_unknown", "{body}");
     assert_eq!(p.spent().await, 0);
     assert!(p.wallet.fee_limits.lock().unwrap().is_empty(), "no invoice paid");
+}
+
+// D7 ruling (11 Dec): re-admission for an already-paid envelope is authorized
+// by the operation's own record, never by an open first-contact approval,
+// which authorizes only the owner's next new send to that contact.
+
+/// Sends `body` on an admitted connection, then the contact reconnects and
+/// refuses the delivered envelope with `admission_required`. Returns what the
+/// message settled at, msat.
+async fn paid_then_refused_for_admission(p: &Probe, body: &Value) -> i64 {
+    let (status, sent) = p.fx.call("POST", "/api/v1/messages/compose", Some(body.clone()), Some(&p.token)).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    p.contact.reconnect();
+    // What the contact's refusal receipt records.
+    let message = konsensus_core::MessageId::from_hex(sent["message_id"].as_str().unwrap()).unwrap();
+    let refused = p.fx.state.storage
+        .reject_pending(&message, &p.contact.peer, p.fx.state.identity.node_id(), invoice_refusal::ADMISSION_REQUIRED, false)
+        .await
+        .unwrap();
+    assert!(refused, "the paid envelope is refused for admission: {sent}");
+    let id = body["operation_id"].as_str().unwrap();
+    p.fx.state.storage.get_outbox_operation(id).await.unwrap().unwrap().settled_msat
+}
+
+fn chat(p: &Probe, cap: Option<u64>) -> Value {
+    let mut body = json!({
+        "recipient": p.contact.peer.to_hex(), "kind": 0, "plaintext": "paid once",
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+    });
+    if let Some(cap) = cap {
+        body["max_total_msat"] = json!(cap);
+    }
+    body
+}
+
+fn approval_open(p: &Probe) -> bool {
+    p.fx.service.take_first_contact(&p.fx.client_id, 1, &p.contact.peer.to_hex()).is_some()
+}
+
+fn someone_else() -> String {
+    "cd".repeat(32)
+}
+
+#[tokio::test]
+async fn a_recovery_never_uses_or_consumes_an_open_first_contact_approval() {
+    // A budgeted contact: the grant pays its re-admission.
+    let p = Probe::new(true).await.on_disk().await;
+    p.contact.paid.store(true, Ordering::SeqCst);
+    let body = chat(&p, Some(10_000));
+    assert_eq!(paid_then_refused_for_admission(&p, &body).await, 1_000, "the announced price");
+    assert_eq!(p.spent().await, 1_000);
+    // The owner approves a new first contact to them meanwhile.
+    let (status, approval) = p.fx.owner_confirm(&p.contact.peer.to_hex(), 6_000).await;
+    assert_eq!(status, StatusCode::OK, "{approval}");
+    let (status, body) = p.fx.call("POST", "/api/v1/messages/compose", Some(body), Some(&p.token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["readmission_msat"], 2_000, "{body}");
+    assert_eq!(p.spent().await, 3_000, "the message once, one re-admission");
+    assert!(approval_open(&p), "the owner's approval is still there for the send it names");
+}
+
+#[tokio::test]
+async fn a_confirmed_first_contacts_recovery_is_readmitted_within_its_confirmed_total() {
+    // Not budgeted in the grant: only the consumed approval let the first send pay.
+    let p = Probe::stranger(GrantTerms::new(100_000).recipient(&someone_else(), 50_000)).await.on_disk().await;
+    let (status, approval) = p.fx.owner_confirm(&p.contact.peer.to_hex(), 6_000).await;
+    assert_eq!(status, StatusCode::OK, "{approval}");
+    // No cap of its own: the approval's total is the operation's cap. No
+    // routing fee, so what is left (2,000) fits exactly one re-admission.
+    let mut body = chat(&p, None);
+    body["max_routing_fee_msat"] = json!(0);
+    assert_eq!(paid_then_refused_for_admission(&p, &body).await, 2_000, "the quoted price");
+    assert_eq!(p.spent().await, 4_000, "admission and message");
+    assert!(!approval_open(&p), "consumed by the first send");
+    let (status, body) = p.fx.call("POST", "/api/v1/messages/compose", Some(body), Some(&p.token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["readmission_msat"], 2_000, "{body}");
+    assert_eq!(p.spent().await, 6_000, "within the 6,000 the owner approved for this act");
+}
+
+#[tokio::test]
+async fn an_unbudgeted_recovery_that_was_not_a_first_contact_is_refused() {
+    let p = Probe::with_terms(Some(GrantTerms::new(100_000).recipient(&someone_else(), 50_000))).await.on_disk().await;
+    p.contact.paid.store(true, Ordering::SeqCst);
+    let body = chat(&p, Some(10_000));
+    paid_then_refused_for_admission(&p, &body).await;
+    assert_eq!(p.spent().await, 1_000);
+    let (status, approval) = p.fx.owner_confirm(&p.contact.peer.to_hex(), 6_000).await;
+    assert_eq!(status, StatusCode::OK, "{approval}");
+    let used = p.fx.used();
+    let (_, body) = p.fx.call("POST", "/api/v1/messages/compose", Some(body), Some(&p.token)).await;
+    assert_ne!(body["delivered"], true, "{body}");
+    assert_eq!(p.spent().await, 1_000, "nothing more paid: {body}");
+    assert_eq!(p.fx.used(), used, "the grant is not charged");
+    assert!(approval_open(&p), "the approval is untouched");
 }

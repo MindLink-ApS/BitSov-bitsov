@@ -1928,6 +1928,14 @@ async fn handle_delivery_confirmation(
             }
             return false;
         }
+        if reason == konsensus_api::invoice_refusal::ADMISSION_REQUIRED {
+            // Refused before redemption: park it on this link. The sender's
+            // retry (which buys admission) or a new link releases it, so the
+            // background flush never loops refuse/resend (D7 P2).
+            if let Err(e) = storage.set_pending_retry_after(peer, Some(id), reason, i64::MAX).await {
+                warn!(peer = %peer, msg_id = %id, error = %e, "cannot park delivery refused for admission; normal backoff applies");
+            }
+        }
         if reason == konsensus_api::calls::devices::NOT_REACHABLE {
             // Validated refusal of our pending offer: the call can never ring.
             // End it so its spend hold is released now, not at the deadline.
@@ -3647,6 +3655,14 @@ pub(crate) async fn seed_contact_prices(
     ] {
         let price = contact_pricing.get_category_price_msat(category).await.unwrap();
         prices.insert(konsensus_pricing::peer_prices::category_to_string(category), price);
+    }
+    // A kind with its own tariff (long-form mail, call setup and blocks) is in
+    // the table the contact publishes under its own key, as
+    // `build_price_table` does: never priced at its category's tariff.
+    for kind in contact_pricing.category_price_overrides().unwrap_or_default() {
+        if let Ok(price) = contact_pricing.get_price_msat(kind).await {
+            prices.insert(konsensus_pricing::peer_prices::kind_key(kind), price);
+        }
     }
     cache.update(peer, prices, height, 0, 0.0).await;
 }
