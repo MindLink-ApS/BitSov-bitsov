@@ -815,10 +815,11 @@ impl Node {
 	///
 	/// Aborting a task does not stop blocking work it started: Electrum's syncs run in
 	/// `spawn_blocking` and hold the wallet, ChannelManager and ChainMonitor until they return,
-	/// and may persist through them. So this also waits for every blocking task. If one is still
-	/// running after [`FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS`], it returns
-	/// [`Error::StartCleanupTimeout`] instead of `error`: this node's storage must not be opened
-	/// again in this process.
+	/// and may persist through them. Aborting an async task likewise lands only at its next
+	/// `.await`, so synchronous work inside it runs on. So this also waits for every aborted task
+	/// to end and every blocking task to return. If either is still running after
+	/// [`FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS`], it returns [`Error::StartCleanupTimeout`]
+	/// instead of `error`: this node's storage must not be opened again in this process.
 	///
 	/// The chain source is left started, so a later `start()` on this node keeps the transactions
 	/// and outputs its channel monitors registered with it.
@@ -827,13 +828,20 @@ impl Node {
 		let _ = self.stop_sender.send(());
 		self.runtime.abort_cancellable_background_tasks();
 		self.peer_manager.disconnect_all_peers();
-		self.runtime.wait_on_background_tasks();
+		// One deadline for both kinds of leftover work: the async tasks that had to be aborted
+		// (an abort lands only at their next `.await`, so synchronous work in them, such as
+		// persisting, runs on) and the blocking closures.
 		let drain = Duration::from_secs(FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS);
-		if !self.runtime.wait_on_blocking_tasks(drain) {
+		let started = Instant::now();
+		let joined = self.runtime.wait_on_background_tasks_and_join(Some(drain));
+		let drained = self.runtime.wait_on_blocking_tasks(drain.saturating_sub(started.elapsed()));
+		if !(joined && drained) {
 			log_error!(
 				self.logger,
-				"A blocking chain sync from the failed start is still running after {}s; this node's storage is not safe to open again in this process.",
-				FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS
+				"Work from the failed start is still running after {}s (aborted tasks done: {}, blocking tasks done: {}); this node's storage is not safe to open again in this process.",
+				FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS,
+				joined,
+				drained
 			);
 			return Error::StartCleanupTimeout;
 		}

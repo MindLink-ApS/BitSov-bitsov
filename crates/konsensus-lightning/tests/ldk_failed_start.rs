@@ -278,9 +278,11 @@ async fn a_sync_cut_off_by_stop_does_not_block_later_syncs() {
         tokio::task::spawn_blocking(move || syncing.sync_wallets()),
     )
     .await;
-    assert!(
-        synced.is_ok(),
-        "sync_wallets() never returned after the restart"
-    );
+    // The fixture server answers only what a start needs, so the sync itself may report an
+    // error; it must return, and must not panic.
+    let synced = synced.expect("sync_wallets() never returned after the restart");
+    if let Err(panic) = synced {
+        panic!("sync_wallets() panicked after the restart: {panic}");
+    }
     node.stop().unwrap();
 }
