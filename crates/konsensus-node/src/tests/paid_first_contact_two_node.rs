@@ -358,6 +358,9 @@ struct PauseAfterMark {
     /// Admission proofs never reach the payee (the payer thinks it sent
     /// them): the payee keeps refusing on the link the payer paid for.
     lose_admission_proof: std::sync::atomic::AtomicBool,
+    /// This many admission quote requests never reach the payee (as when its
+    /// refusal is suppressed): the payer hears nothing and times out.
+    lose_admission_quotes: std::sync::atomic::AtomicI32,
     /// The wallet answers no payment-status query (outcome unknown).
     hide_payment_status: std::sync::atomic::AtomicBool,
     /// Before a price rise, wait until this payee has admitted this payer's
@@ -503,6 +506,16 @@ impl MessageTransport for Hooked {
         frame_bytes: &[u8],
     ) -> Result<(), konsensus_core::traits::transport::TransportError> {
         self.pause.hold_eager().await;
+        let quote = matches!(
+            konsensus_message::wire::Frame::from_bytes(frame_bytes),
+            Ok(konsensus_message::wire::Frame::RequestInvoice { ref purpose, .. })
+                if purpose.as_str() == konsensus_core::admission_quote::PURPOSE
+        );
+        let lose = &self.pause.lose_admission_quotes;
+        if quote && lose.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            lose.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(());
+        }
         self.inner.send_raw_frame(peer, frame_bytes).await
     }
     async fn send_raw_frame_on_paid_connection(
@@ -979,6 +992,14 @@ impl Node {
     }
 
     /// Each payment this node made, msat, oldest first.
+    /// An operation's row as the logs need it: state, last error, counters.
+    async fn operation_row(&self, operation_id: &str) -> String {
+        match self.storage.get_outbox_operation(operation_id).await {
+            Ok(Some(op)) => format!("state={} last_error={:?} recovery={}", op.state, op.last_error, String::from_utf8_lossy(&op.recovery)),
+            other => format!("{other:?}"),
+        }
+    }
+
     async fn paid_out(&self) -> Vec<u64> {
         let mut paid: Vec<_> = self
             .wallet
@@ -2780,11 +2801,14 @@ async fn m17_readmissions_stop_at_the_contact_limit_and_the_envelope_ceiling() {
     let payee = net.payee.id;
     let op = uuid::Uuid::new_v4().to_string();
     let text = "always dropped";
-    let _ = net.payer.compose_op(&payee, text, &op).await;
+    let (_, body) = net.payer.compose_op(&payee, text, &op).await;
+    eprintln!("m17 first send: {} | paid {:?} | {}", body["state"], net.payer.paid_out().await, net.payer.operation_row(&op).await);
     net.payer.pause.drop_after_admission.store(-1, std::sync::atomic::Ordering::SeqCst);
-    for _ in 0..3 {
+    for round in 1..=3 {
         net.redial().await;
-        let _ = net.payer.compose_op(&payee, text, &op).await;
+        let (status, body) = net.payer.compose_op(&payee, text, &op).await;
+        // Kept on purpose: a failure here is read from these lines.
+        eprintln!("m17 round {round}: {status} {} | paid {:?} | {}", body, net.payer.paid_out().await, net.payer.operation_row(&op).await);
     }
     assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 5], "admission, message, three re-admissions");
     net.redial().await;
@@ -2815,6 +2839,39 @@ async fn m17_readmissions_stop_at_the_contact_limit_and_the_envelope_ceiling() {
     let (_, body) = net.payer.compose_op(&payee, text, &op).await;
     assert_eq!(body["state"], "failed_paid", "{body}");
     assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 8], "then only the new message's admission and price");
+    net.stop();
+}
+
+/// A re-admission round whose admission quote is never answered (the payee's
+/// refusal suppressed) buys nothing: nothing is paid, the envelope stays
+/// waiting to be re-admitted, and the round uses none of the contact's
+/// re-admissions per hour: the three rounds after it each buy one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m27_an_unanswered_readmission_quote_pays_nothing_and_uses_no_readmission() {
+    let mut net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::FlapAfterMessagePayment, Wallet::Plain).await;
+    let payee = net.payee.id;
+    let op = uuid::Uuid::new_v4().to_string();
+    let text = "always dropped";
+    let _ = net.payer.compose_op(&payee, text, &op).await;
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 2], "admission and message");
+    net.payer.pause.drop_after_admission.store(-1, std::sync::atomic::Ordering::SeqCst);
+    net.payer.pause.lose_admission_quotes.store(1, std::sync::atomic::Ordering::SeqCst);
+    net.redial().await;
+    let (status, body) = net.payer.compose_op(&payee, text, &op).await;
+    let row = net.payer.operation_row(&op).await;
+    eprintln!("m27 unanswered round: {status} {body} | {row}");
+    assert_eq!(net.payer.pause.lose_admission_quotes.load(std::sync::atomic::Ordering::SeqCst), 0, "the round asked for a quote");
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 2], "nothing paid: {body}");
+    let stored = net.payer.storage.get_outbox_operation(&op).await.unwrap().unwrap();
+    assert_eq!(stored.state, "rejected_retryable", "still waiting to be re-admitted: {row}");
+    assert_eq!(stored.last_error.as_deref(), Some("konsensus:admission_required"), "{row}");
+    for round in 1..=3 {
+        net.redial().await;
+        let (status, body) = net.payer.compose_op(&payee, text, &op).await;
+        eprintln!("m27 round {round}: {status} {body} | {}", net.payer.operation_row(&op).await);
+        assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 2 + round], "round {round} buys exactly one: {body}");
+    }
+    assert!(net.payee.delivered.try_recv().is_err(), "never delivered");
     net.stop();
 }
 
