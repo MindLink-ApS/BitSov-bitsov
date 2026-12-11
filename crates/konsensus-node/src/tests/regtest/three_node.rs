@@ -27,6 +27,10 @@ pub(super) mod fault_proxy;
 
 #[path = "lsps2_service.rs"]
 mod lsps2_service;
+// N4 hub stage 1: an invited empty-wallet newcomer gets a starter channel
+// from a `[starter_hub]` node and pays its first message through it.
+#[path = "starter_hub_e2e.rs"]
+mod starter_hub_e2e;
 
 const APPROVAL: &str = "TEST5 run 2 #15 / run 3 #2: remote elevation + headless owner approval";
 const QUOTE: &str = "TEST5 runs 1–2: read-scope quote and paid receipt blocked";

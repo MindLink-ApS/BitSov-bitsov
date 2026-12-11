@@ -116,6 +116,15 @@ pub struct Options {
     pub chain: Option<Arc<dyn konsensus_core::traits::chain::ChainProvider>>,
 }
 
+/// The starter-channel role a node plays, wired as main.rs does it.
+pub enum StarterRole {
+    /// A hub: runs the `[starter_hub]` worker and advertises `starter_hub_v1`.
+    Hub(crate::onboarding::starter_hub::StarterHubConfig),
+    /// A newcomer: the API reads these settings and the newcomer worker sends
+    /// the request to the configured hub.
+    Newcomer(konsensus_api::handlers::starter_channel::StarterSettings),
+}
+
 /// Production call settings; the block clock is never shortened by the fixture.
 pub struct CallOptions {
     pub block_msat: u64,
@@ -229,7 +238,17 @@ impl App {
         wallet: Arc<LdkProvider>,
         options: Option<Options>,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, options, None, None, None, None).await
+        Self::start_configured(dir, chain, wallet, options, None, None, None, None, None).await
+    }
+
+    /// A legacy-setup node playing a starter-channel role.
+    pub async fn start_starter(
+        dir: &std::path::Path,
+        chain: &infra::Chain,
+        wallet: Arc<LdkProvider>,
+        role: StarterRole,
+    ) -> Self {
+        Self::start_configured(dir, chain, wallet, None, None, None, None, None, Some(role)).await
     }
 
     /// Opt in to the production Porch handlers without changing legacy fixtures.
@@ -250,6 +269,7 @@ impl App {
             web_content_msat,
             None,
             None,
+            None,
         )
         .await
     }
@@ -262,7 +282,7 @@ impl App {
         wallet: Arc<LdkProvider>,
         every: Duration,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, None, None, None, Some(every), None).await
+        Self::start_configured(dir, chain, wallet, None, None, None, Some(every), None, None).await
     }
 
     /// A legacy-setup node whose own chat tariff is `chat_msat`.
@@ -272,7 +292,7 @@ impl App {
         wallet: Arc<LdkProvider>,
         chat_msat: u64,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, None, None, None, None, Some(chat_msat)).await
+        Self::start_configured(dir, chain, wallet, None, None, None, None, Some(chat_msat), None).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -285,6 +305,7 @@ impl App {
         web_content_msat: Option<u64>,
         reshare: Option<Duration>,
         chat_msat: Option<u64>,
+        starter: Option<StarterRole>,
     ) -> Self {
         let content_server = content_dir.as_ref().map(|dir| {
             Arc::new(
@@ -306,7 +327,13 @@ impl App {
             TransportConfig {
                 listen_addr: "127.0.0.1:0".parse().unwrap(),
                 admission_mode: ReachabilityMode::PriceOpen,
-                capabilities: crate::node::default_advertised_capabilities(false),
+                capabilities: {
+                    let mut caps = crate::node::default_advertised_capabilities(false);
+                    if matches!(starter, Some(StarterRole::Hub(_))) {
+                        caps.push(konsensus_message::Capability::Custom("starter_hub_v1".into()));
+                    }
+                    caps
+                },
                 ..Default::default()
             },
         ));
@@ -387,7 +414,10 @@ impl App {
             wallet.clone()
         };
         let state = Arc::new(konsensus_api::AppState {
-            starter: Default::default(),
+            starter: match &starter {
+                Some(StarterRole::Newcomer(settings)) => settings.clone(),
+                _ => Default::default(),
+            },
             identity: Arc::clone(identity),
             storage,
             lightning,
@@ -494,6 +524,48 @@ impl App {
         let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
         let (pending_tx, _pending_rx) = tokio::sync::mpsc::channel(64);
         let (auto_channel_tx, _auto_channel_rx) = tokio::sync::mpsc::channel(64);
+        // As main.rs: each starter worker gets the frames the session handler
+        // routes to it and sends its own frames over this node's transport.
+        let mut starter_tasks = Vec::new();
+        let (mut starter_hub_tx, mut starter_newcomer_tx) = (None, None);
+        match starter {
+            Some(StarterRole::Hub(config)) => {
+                let (tx, rx) = tokio::sync::mpsc::channel(64);
+                let hub = crate::onboarding::starter_hub::StarterHub {
+                    request_windows: Default::default(),
+                    network: state.lightning.starter_network().expect("hub network"),
+                    config,
+                    storage: state.storage.clone(),
+                    lightning: state.lightning.clone(),
+                    hub_id: *identity.node_id(),
+                };
+                starter_tasks.push(tokio::spawn(crate::onboarding::starter_hub::run(
+                    hub,
+                    transport.clone(),
+                    rx,
+                    shutdown_rx.clone(),
+                )));
+                starter_hub_tx = Some(tx);
+            }
+            Some(StarterRole::Newcomer(settings)) => {
+                let (tx, rx) = tokio::sync::mpsc::channel(128);
+                let client = crate::onboarding::starter_newcomer::StarterNewcomer {
+                    audit_log: state.audit_log.clone(),
+                    settings,
+                    storage: state.storage.clone(),
+                    lightning: state.lightning.clone(),
+                    node_id: *identity.node_id(),
+                };
+                starter_tasks.push(tokio::spawn(crate::onboarding::starter_newcomer::run(
+                    client,
+                    transport.clone(),
+                    rx,
+                    shutdown_rx.clone(),
+                )));
+                starter_newcomer_tx = Some(tx);
+            }
+            None => {}
+        }
         let session = tokio::spawn(crate::session_handler::run_with_route_hop_reshare(
             crate::session_handler::SessionHandlerDeps {
                 call_hangup_invoice: false,
@@ -526,8 +598,8 @@ impl App {
                 ws_broadcast: state.ws_broadcast.clone(),
                 ws_delivery_tx: state.ws_delivery_broadcast.clone(),
                 pending_tx,
-                starter_hub_tx: None,
-                starter_newcomer_tx: None,
+                starter_hub_tx,
+                starter_newcomer_tx,
                 auto_channel_tx,
                 shutdown_rx: shutdown_rx.clone(),
             },
@@ -584,6 +656,7 @@ impl App {
                 ))
         });
         let mut tasks = vec![session, messages];
+        tasks.extend(starter_tasks);
         let media_addr = if let Some(media) = media {
             tasks.push(media.spawn(shutdown.subscribe()));
             let addr = infra::loopback().parse::<SocketAddr>().unwrap();
