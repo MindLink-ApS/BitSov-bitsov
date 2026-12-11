@@ -3656,6 +3656,14 @@ pub(crate) async fn seed_contact_prices(
         let price = contact_pricing.get_category_price_msat(category).await.unwrap();
         prices.insert(konsensus_pricing::peer_prices::category_to_string(category), price);
     }
+    // A kind with its own tariff (long-form mail, call setup and blocks) is in
+    // the table the contact publishes under its own key, as
+    // `build_price_table` does: never priced at its category's tariff.
+    for kind in contact_pricing.category_price_overrides().unwrap_or_default() {
+        if let Ok(price) = contact_pricing.get_price_msat(kind).await {
+            prices.insert(konsensus_pricing::peer_prices::kind_key(kind), price);
+        }
+    }
     cache.update(peer, prices, height, 0, 0.0).await;
 }
 
