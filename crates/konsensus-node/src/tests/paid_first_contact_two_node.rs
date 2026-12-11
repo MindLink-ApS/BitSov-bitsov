@@ -2974,6 +2974,11 @@ async fn m21_retries_on_the_same_link_buy_one_readmission() {
         assert_ne!(body["state"], "failed_paid", "round {round}: the same link is counted once: {body}");
     }
     assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 3], "the same link never buys again");
+    // One link, one admission, its refusal counted once.
+    let row = net.payer.storage.get_outbox_operation(&op).await.unwrap().unwrap();
+    let recovery: serde_json::Value = serde_json::from_slice(&row.recovery).unwrap();
+    assert_eq!(recovery["envelope_readmissions"], 1, "{recovery}");
+    assert_eq!(recovery["envelope_unproductive_readmissions"], 1, "{recovery}");
     net.stop();
 }
 

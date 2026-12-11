@@ -62,7 +62,7 @@ impl SpendLimits {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct ReadmissionAttempt {
     readmissions: u8,
-    link_ms: Option<u64>,
+    link: Option<u64>,
     readmitted: usize,
     dispatches: u32,
 }
@@ -71,7 +71,7 @@ impl ReadmissionAttempt {
     fn of(data: &Recovery) -> Self {
         Self {
             readmissions: data.envelope_readmissions,
-            link_ms: data.envelope_readmission_link_ms,
+            link: data.envelope_readmission_link,
             readmitted: data.envelope_readmitted_at_ms.len(),
             dispatches: data.readmission_dispatches,
         }
@@ -80,7 +80,7 @@ impl ReadmissionAttempt {
     fn settle(&self, data: &mut Recovery) {
         if data.readmission_dispatches <= self.dispatches {
             data.envelope_readmissions = self.readmissions;
-            data.envelope_readmission_link_ms = self.link_ms;
+            data.envelope_readmission_link = self.link;
             data.envelope_readmitted_at_ms.truncate(self.readmitted);
         }
         data.readmission_attempt = None;
@@ -99,18 +99,18 @@ struct Recovery {
     /// [`MAX_UNPRODUCTIVE_READMISSIONS`]). One lost to a link drop is not.
     #[serde(default)]
     envelope_unproductive_readmissions: u8,
-    /// Wall-clock start (ms) of the link the last such admission was bought
+    /// The id ([`link_ids`]) of the link the last such admission was bought
     /// on: one re-admission per link.
     #[serde(default)]
-    envelope_readmission_link_ms: Option<u64>,
+    envelope_readmission_link: Option<u64>,
     /// When each of those admissions was bought (unix ms): counted per peer
     /// against [`MAX_PEER_READMISSIONS_PER_HOUR`].
     #[serde(default)]
     envelope_readmitted_at_ms: Vec<u64>,
-    /// The link (as `envelope_readmission_link_ms`) whose refusal after its
+    /// The link (as `envelope_readmission_link`) whose refusal after its
     /// re-admission was already counted unproductive: counted once per link.
     #[serde(default)]
-    envelope_unproductive_link_ms: Option<u64>,
+    envelope_unproductive_link: Option<u64>,
     /// Re-admission payments for this envelope that reached the wallet
     /// (started, not proven undispatched). An attempt that leaves it unchanged
     /// bought nothing and is not counted against any limit.
@@ -1288,21 +1288,72 @@ enum ReadmissionStep {
 /// recipient answered with the same refusal on the same link, and
 /// [`MAX_ENVELOPE_READMISSIONS`] in all. `refused_again`: this link already had
 /// its re-admission and was refused again (counted by the caller).
-fn readmission_step(data: &Recovery, link_ms: Option<u64>, refused_again: bool) -> ReadmissionStep {
+fn readmission_step(data: &Recovery, link: Option<u64>, refused_again: bool) -> ReadmissionStep {
     if data.envelope_unproductive_readmissions >= MAX_UNPRODUCTIVE_READMISSIONS
         || data.envelope_readmissions >= MAX_ENVELOPE_READMISSIONS
     {
         return ReadmissionStep::GiveUp;
     }
-    if link_ms.is_none() || refused_again { return ReadmissionStep::Wait; }
+    if link.is_none() || refused_again { return ReadmissionStep::Wait; }
     ReadmissionStep::Readmit
 }
 
-/// Wall-clock start of the current link to `peer`, ms.
-async fn link_started_ms(state: &AppState, peer: &NodeId) -> Option<u64> {
+/// The id of the current link to `peer`, the key of "one re-admission per
+/// link". Fixed for the life of the connection: see [`link_ids::id`].
+async fn link_id(state: &AppState, peer: &NodeId) -> Option<u64> {
     let since = state.transport.connected_since(peer).await?;
-    let started = std::time::SystemTime::now().checked_sub(since.elapsed())?;
-    started.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as u64)
+    Some(link_ids::id(peer, since))
+}
+
+/// Link ids. A link is known by the instant the transport recorded when it
+/// connected, which never changes for that connection. Its id is assigned
+/// the first time it is asked for and never recomputed, so no clock reading
+/// (a millisecond boundary, NTP slewing, a clock step) can change it: a
+/// process-random epoch in the high 32 bits, a per-process counter in the
+/// low 32. A restart draws a new epoch, so an id stored before it never
+/// names a link after it.
+pub(crate) mod link_ids {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    use konsensus_core::NodeId;
+
+    /// Links remembered at once; past it the oldest is forgotten (a link
+    /// that old has long been replaced).
+    const MAX_LINKS: usize = 4096;
+
+    struct Ids {
+        epoch: u64,
+        next: u32,
+        ids: HashMap<(NodeId, Instant), u64>,
+    }
+
+    fn ids() -> &'static Mutex<Ids> {
+        static IDS: OnceLock<Mutex<Ids>> = OnceLock::new();
+        IDS.get_or_init(|| Mutex::new(Ids {
+            epoch: u64::from(rand::random::<u32>().max(1)) << 32,
+            next: 0,
+            ids: HashMap::new(),
+        }))
+    }
+
+    /// The id of `peer`'s link that connected at `since`.
+    pub(crate) fn id(peer: &NodeId, since: Instant) -> u64 {
+        let mut ids = ids().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = ids.ids.get(&(*peer, since)) {
+            return *id;
+        }
+        if ids.ids.len() >= MAX_LINKS {
+            if let Some(oldest) = ids.ids.keys().min_by_key(|(_, at)| *at).copied() {
+                ids.ids.remove(&oldest);
+            }
+        }
+        ids.next = ids.next.wrapping_add(1);
+        let id = ids.epoch | u64::from(ids.next);
+        ids.ids.insert((*peer, since), id);
+        id
+    }
 }
 
 /// The recipient refused this already-paid envelope with
@@ -1341,14 +1392,14 @@ pub(crate) async fn readmit_and_resend(
         encode(&mut op, &data)?;
         save(state, &mut op).await?;
     }
-    let link = link_started_ms(state, peer).await;
+    let link = link_id(state, peer).await;
     // This link already had its re-admission: the envelope waits for the
     // next link. The marker stays until then, so the same link never buys
     // again, and its refusal counts unproductive once, however many retries.
-    let refused_again = link.is_some() && data.envelope_readmission_link_ms == link;
-    if refused_again && data.envelope_unproductive_link_ms != link {
+    let refused_again = link.is_some() && data.envelope_readmission_link == link;
+    if refused_again && data.envelope_unproductive_link != link {
         data.envelope_unproductive_readmissions = data.envelope_unproductive_readmissions.saturating_add(1);
-        data.envelope_unproductive_link_ms = link;
+        data.envelope_unproductive_link = link;
         encode(&mut op, &data)?;
         save(state, &mut op).await?;
     }
@@ -1381,7 +1432,7 @@ pub(crate) async fn readmit_and_resend(
     let before = ReadmissionAttempt::of(&data);
     data.readmission_attempt = Some(before.clone());
     data.envelope_readmissions += 1;
-    data.envelope_readmission_link_ms = link;
+    data.envelope_readmission_link = link;
     data.envelope_readmitted_at_ms.push(now_ms);
     encode(&mut op, &data)?;
     save(state, &mut op).await?;
@@ -2931,21 +2982,21 @@ mod node_state_isolation_tests {
 
     #[test]
     fn a_counted_readmission_that_bought_nothing_is_given_back() {
-        let mut data = Recovery { envelope_readmissions: 1, envelope_readmission_link_ms: Some(5), envelope_readmitted_at_ms: vec![10], readmission_dispatches: 1, ..Default::default() };
+        let mut data = Recovery { envelope_readmissions: 1, envelope_readmission_link: Some(5), envelope_readmitted_at_ms: vec![10], readmission_dispatches: 1, ..Default::default() };
         let before = ReadmissionAttempt::of(&data);
         data.readmission_attempt = Some(before.clone());
         data.envelope_readmissions += 1;
-        data.envelope_readmission_link_ms = Some(9);
+        data.envelope_readmission_link = Some(9);
         data.envelope_readmitted_at_ms.push(20);
         // Cut off before dispatch (a crash): the next entry gives it back.
         let mut cut = data.clone();
         cut.readmission_attempt.take().unwrap().settle(&mut cut);
-        assert_eq!((cut.envelope_readmissions, cut.envelope_readmission_link_ms, cut.envelope_readmitted_at_ms.clone()), (1, Some(5), vec![10]));
+        assert_eq!((cut.envelope_readmissions, cut.envelope_readmission_link, cut.envelope_readmitted_at_ms.clone()), (1, Some(5), vec![10]));
         assert!(cut.readmission_attempt.is_none());
         // It dispatched: it stays counted.
         data.readmission_dispatches += 1;
         data.readmission_attempt.take().unwrap().settle(&mut data);
-        assert_eq!((data.envelope_readmissions, data.envelope_readmission_link_ms, data.envelope_readmitted_at_ms), (2, Some(9), vec![10, 20]));
+        assert_eq!((data.envelope_readmissions, data.envelope_readmission_link, data.envelope_readmitted_at_ms), (2, Some(9), vec![10, 20]));
     }
 
     #[test]
@@ -3052,5 +3103,32 @@ mod node_state_isolation_tests {
         assert_eq!(readmission_step(&data(2, 2), Some(3), false), GiveUp, "two unproductive");
         assert_eq!(readmission_step(&data(4, 0), Some(5), false), GiveUp, "the hard ceiling, whatever the reason");
         assert_eq!(readmission_step(&data(4, 0), None, false), GiveUp);
+    }
+}
+
+#[cfg(test)]
+mod link_id_tests {
+    use super::link_ids;
+    use konsensus_core::NodeId;
+    use std::time::{Duration, Instant};
+
+    /// The key of "one re-admission per link" is fixed for the connection:
+    /// it is read from the instant the transport recorded at connect and no
+    /// clock is read for it, so a millisecond boundary, NTP slewing or a
+    /// wall-clock step (+1 ms, +2 s, -1 h) cannot change it.
+    #[test]
+    fn a_link_keeps_one_id_for_the_life_of_its_connection() {
+        let peer = NodeId::from_bytes([71; 32]);
+        let since = Instant::now();
+        let id = link_ids::id(&peer, since);
+        for wait in [Duration::from_millis(1), Duration::from_millis(2), Duration::from_millis(5)] {
+            std::thread::sleep(wait);
+            assert_eq!(link_ids::id(&peer, since), id, "the same connection, the same id");
+        }
+        let reconnect = since + Duration::from_millis(1);
+        assert_ne!(link_ids::id(&peer, reconnect), id, "a reconnect is a new link");
+        assert_ne!(link_ids::id(&NodeId::from_bytes([72; 32]), since), id, "another peer's link is another link");
+        assert_eq!(link_ids::id(&peer, since), id);
+        assert_ne!(id >> 32, 0, "the process epoch is never zero");
     }
 }
