@@ -615,10 +615,12 @@ async fn issue204_zero_height_cannot_build_a_price_table() {
 async fn issue204_bad_updates_preserve_cached_good_price_and_age() {
     let cache = PeerPriceCache::new();
     let peer = NodeId::from_bytes([204; 32]);
-    cache.update(peer, HashMap::from([("communication".into(), 2000)]), 850_000, 144, 0.25).await;
+    // Long-form (kind 1) has a tariff of its own: a table prices it only
+    // under its own key.
+    cache.update(peer, HashMap::from([("communication".into(), 2000), ("kind:1".into(), 2000)]), 850_000, 144, 0.25).await;
     let original = cache.get_peer_entry(&peer).await.unwrap();
     for bad_height in [0, 800_000] {
-        cache.update(peer, HashMap::from([("communication".into(), 9000)]), bad_height, 72, 0.0).await;
+        cache.update(peer, HashMap::from([("communication".into(), 9000), ("kind:1".into(), 9000)]), bad_height, 72, 0.0).await;
         cache.update_kind_price(peer, 1, 8000, bad_height).await;
         assert_eq!(cache.get_fresh_discounted_peer_price(&peer, 1, 850_010, std::time::Duration::from_secs(3600)).await, Some(1500));
         assert_eq!(cache.get_peer_entry(&peer).await.unwrap().received_at, original.received_at);
@@ -651,10 +653,11 @@ async fn issue204_zero_height_never_becomes_an_unlimited_cached_price() {
 async fn issue204_stale_updates_cannot_displace_valid_prices_but_rollbacks_recover() {
     let cache = PeerPriceCache::new();
     let peer = test_node_id(205);
-    let prices = || HashMap::from([("communication".into(), 2000)]);
+    // Long-form (kind 1) is priced only under its own key.
+    let prices = || HashMap::from([("communication".into(), 2000), ("kind:1".into(), 2000)]);
     cache.update(peer, prices(), 850_000, 144, 0.0).await;
     assert_eq!(cache.get_fresh_peer_price(&peer, 1, 850_100, std::time::Duration::from_secs(3600)).await, Some(2000));
-    cache.update(peer, HashMap::from([("communication".into(), 9000)]), 850_010, 36, 0.0).await;
+    cache.update(peer, HashMap::from([("communication".into(), 9000), ("kind:1".into(), 9000)]), 850_010, 36, 0.0).await;
     assert_eq!(cache.get_fresh_peer_price(&peer, 1, 850_100, std::time::Duration::from_secs(3600)).await, Some(2000));
     // A fresh table at a lower tip after a short rollback is usable.
     cache.update(peer, prices(), 849_999, 144, 0.0).await;
@@ -760,4 +763,52 @@ async fn per_kind_answers_per_peer_are_bounded() {
     assert_eq!(cache.get_peer_price(&peer, 1_000).await, Some(6_000));
     // A kind over the bound is not stored, so it is asked again.
     assert_eq!(cache.get_peer_price(&peer, 1_000 + MAX_KIND_ANSWERS_PER_PEER as u16 + 5).await, None);
+}
+
+/// A table as an older contact publishes it: categories only, no key for a
+/// kind with a tariff of its own.
+fn categories_only() -> HashMap<String, u64> {
+    HashMap::from([
+        ("communication".to_string(), 2_000),
+        ("realtime_signaling".to_string(), 50),
+    ])
+}
+
+#[tokio::test]
+async fn a_kind_with_its_own_tariff_is_never_priced_at_its_category() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(9);
+    cache.update(peer, categories_only(), 886_000, 0, 0.0).await;
+    let entry = cache.get_peer_entry(&peer).await.unwrap();
+    for kind in crate::static_pricing::OWN_TARIFF_KINDS {
+        assert_eq!(entry.get_price_for_kind(kind), None, "kind {kind}");
+        assert_eq!(entry.get_discounted_price_for_kind(kind), None, "kind {kind}");
+        assert_eq!(cache.get_peer_price(&peer, kind).await, None, "kind {kind}");
+        assert_eq!(cache.get_discounted_peer_price(&peer, kind).await, None, "kind {kind}");
+        let max_age = std::time::Duration::from_secs(3_600);
+        assert_eq!(cache.get_fresh_peer_price(&peer, kind, 886_000, max_age).await, None, "kind {kind}");
+        assert_eq!(cache.get_fresh_discounted_peer_price(&peer, kind, 886_000, max_age).await, None, "kind {kind}");
+    }
+    // Its siblings keep the category's price.
+    assert_eq!(entry.get_price_for_kind(konsensus_core::kind::KIND_CHAT), Some(2_000));
+    assert_eq!(entry.get_price_for_kind(konsensus_core::kind::KIND_CALL_ANSWER), Some(50));
+}
+
+#[tokio::test]
+async fn a_kind_with_its_own_tariff_is_priced_at_its_own_key() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(10);
+    let mut prices = categories_only();
+    for (i, kind) in crate::static_pricing::OWN_TARIFF_KINDS.into_iter().enumerate() {
+        prices.insert(kind_key(kind), 3_000 + i as u64);
+    }
+    cache.update(peer, prices, 886_000, 0, 0.0).await;
+    for (i, kind) in crate::static_pricing::OWN_TARIFF_KINDS.into_iter().enumerate() {
+        assert_eq!(cache.get_peer_price(&peer, kind).await, Some(3_000 + i as u64), "kind {kind}");
+    }
+    // A price query's answer is that key too.
+    let answered = test_node_id(11);
+    cache.update(answered, categories_only(), 886_000, 0, 0.0).await;
+    cache.update_kind_price(answered, konsensus_core::kind::KIND_LONGFORM, 3_001, 886_000).await;
+    assert_eq!(cache.get_peer_price(&answered, konsensus_core::kind::KIND_LONGFORM).await, Some(3_001));
 }

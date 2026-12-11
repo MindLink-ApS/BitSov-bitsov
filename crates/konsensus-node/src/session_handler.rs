@@ -3648,6 +3648,12 @@ pub(crate) async fn seed_contact_prices(
         let price = contact_pricing.get_category_price_msat(category).await.unwrap();
         prices.insert(konsensus_pricing::peer_prices::category_to_string(category), price);
     }
+    // As the contact publishes it: each kind with a tariff of its own under
+    // its key (see `build_price_table`).
+    for kind in konsensus_pricing::static_pricing::OWN_TARIFF_KINDS {
+        let price = contact_pricing.get_price_msat(kind).await.unwrap();
+        prices.insert(konsensus_pricing::peer_prices::kind_key(kind), price);
+    }
     cache.update(peer, prices, height, 0, 0.0).await;
 }
 

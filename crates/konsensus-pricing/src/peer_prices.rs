@@ -56,7 +56,11 @@ impl PeerPriceEntry {
     /// Look up the price for a specific message kind.
     ///
     /// Maps the kind to a category name and looks up the price in the table.
-    /// Returns `None` if the kind's category isn't in the peer's table.
+    /// Returns `None` if the kind's category isn't in the peer's table, and
+    /// for a kind with a tariff of its own whose key the table lacks.
+    ///
+    /// Every price a sender pays a contact at is read here (invoice, keysend,
+    /// held delivery, calls), before any payment path is chosen.
     pub fn get_price_for_kind(&self, kind: u16) -> Option<u64> {
         // A per-kind price (a call offer's price, or a PriceQuery answer for
         // exactly this kind) wins over its category. Kinds in one category can
@@ -64,6 +68,13 @@ impl PeerPriceEntry {
         // another.
         if let Some(price) = self.prices.get(&kind_key(kind)) {
             return Some(*price);
+        }
+        // A kind that can have its own tariff is never priced at its
+        // category's: an older contact publishes categories only, and its
+        // long-form tariff may be above chat (paid, then refused as
+        // insufficient) or below it (overpaid). Unknown: ask it, or refuse.
+        if crate::static_pricing::OWN_TARIFF_KINDS.contains(&kind) {
+            return None;
         }
         let category = KindCategory::from_kind(kind);
         let category_name = category_to_string(category);
@@ -594,10 +605,11 @@ pub async fn build_price_table(
         }
     }
 
-    // A kind whose tariff differs from its category's (long-form mail, call
-    // setup, paid call blocks) is published under its own key, so a sender
-    // holding this table never prices it at the category's tariff.
-    for kind in pricing.category_price_overrides().unwrap_or_default() {
+    // Every kind that can have a tariff of its own (long-form mail, call
+    // setup, paid call blocks) is published under its own key, equal to its
+    // category's or not: a sender never prices one at the category's tariff,
+    // and asks for any it does not find here.
+    for kind in crate::static_pricing::OWN_TARIFF_KINDS {
         if let Ok(price) = pricing.get_price_msat(kind).await {
             prices.insert(kind_key(kind), price);
         }
