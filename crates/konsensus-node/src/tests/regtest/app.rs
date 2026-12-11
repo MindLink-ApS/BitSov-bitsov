@@ -275,6 +275,7 @@ impl App {
         Self::start_configured(dir, chain, wallet, None, None, None, None, Some(chat_msat)).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_configured(
         dir: &std::path::Path,
         chain: &infra::Chain,
