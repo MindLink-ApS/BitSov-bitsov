@@ -941,12 +941,12 @@ async fn an_answer_under_the_same_discount_is_still_carried() {
 }
 
 #[tokio::test]
-async fn a_call_block_answer_is_not_carried_under_a_new_floor() {
-    // A call block takes no discount, but its payable minute is floored by
-    // the table's admission floor: a changed floor drops the answer.
+async fn a_long_form_answer_is_not_carried_under_a_new_floor() {
+    // Long-form goes by keysend: its payable price is floored by the table's
+    // admission floor, so a changed floor drops the answer.
     let cache = PeerPriceCache::new();
     let peer = test_node_id(20);
-    let block = konsensus_core::kind::KIND_CALL_BLOCK;
+    let longform = konsensus_core::kind::KIND_LONGFORM;
     let max_age = std::time::Duration::from_secs(60);
     let with_floor = |floor: u64| {
         let mut table = categories_only();
@@ -954,10 +954,25 @@ async fn a_call_block_answer_is_not_carried_under_a_new_floor() {
         table
     };
     cache.update(peer, with_floor(1_000), 886_000, 0, 0.0).await;
+    cache.update_kind_price(peer, longform, 3_001, 886_000).await;
+    cache.update(peer, with_floor(1_000), 886_001, 0, 0.0).await;
+    assert_eq!(cache.get_fresh_discounted_peer_price(&peer, longform, 886_001, max_age).await, Some(3_001));
+    cache.update(peer, with_floor(3_500), 886_002, 0, 0.0).await;
+    assert_eq!(cache.get_fresh_discounted_peer_price(&peer, longform, 886_002, max_age).await, None, "asked again");
+}
+
+#[tokio::test]
+async fn a_call_block_answer_is_carried_whatever_the_new_context() {
+    // A minute invoice is minted by the callee only at its current price, so
+    // a carried minute price that no longer matches is refused before payment;
+    // a live call keeps its answer when the callee's next table follows it.
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(21);
+    let block = konsensus_core::kind::KIND_CALL_BLOCK;
+    let max_age = std::time::Duration::from_secs(60);
     cache.update_kind_price(peer, block, 2_000, 886_000).await;
-    // Same floor, a new discount: still carried (no discount on a minute).
-    cache.update(peer, with_floor(1_000), 886_001, 0, 0.10).await;
+    let mut table = categories_only();
+    table.insert(ADMISSION_FLOOR_KEY.to_string(), 1_000);
+    cache.update(peer, table, 886_001, 0, 0.10).await;
     assert_eq!(cache.get_fresh_discounted_peer_price(&peer, block, 886_001, max_age).await, Some(2_000));
-    cache.update(peer, with_floor(2_500), 886_002, 0, 0.10).await;
-    assert_eq!(cache.get_fresh_discounted_peer_price(&peer, block, 886_002, max_age).await, None, "asked again");
 }

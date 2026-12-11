@@ -210,8 +210,12 @@ impl PeerPriceCache {
         if let Some(old) = entries.get(&peer_id) {
             // The payable price is the answer under the entry's discount and
             // floor: carried under different ones it would be a price the
-            // peer never quoted (paid, then refused). Fail closed: carry only
-            // while both are unchanged (a call block takes no discount).
+            // peer never quoted, paid by keysend and refused after it settles.
+            // Fail closed: carry only while both are unchanged. A call block
+            // is the exception: its invoice is minted by the callee only at
+            // its current price, so a carried minute price that no longer
+            // matches is refused before anything is paid, and a live call
+            // keeps its answer when the callee's first table follows it.
             let floor_unchanged = old.prices.get(ADMISSION_FLOOR_KEY) == prices.get(ADMISSION_FLOOR_KEY);
             #[allow(clippy::float_cmp)]
             let discount_unchanged = old.trust_discount == clamped_discount;
@@ -226,7 +230,7 @@ impl PeerPriceCache {
                 // compare: nothing shows a change, and the age bound holds.
                 let category_unchanged = old.prices.get(&category).is_none_or(|was| prices.get(&category) == Some(was));
                 let context_unchanged =
-                    floor_unchanged && (discount_unchanged || kind == konsensus_core::kind::KIND_CALL_BLOCK);
+                    kind == konsensus_core::kind::KIND_CALL_BLOCK || (floor_unchanged && discount_unchanged);
                 if !prices.contains_key(&key) && fresh && category_unchanged && context_unchanged {
                     if let Some(price) = old.prices.get(&key) {
                         prices.insert(key, *price);

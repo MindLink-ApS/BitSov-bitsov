@@ -2553,6 +2553,23 @@ impl konsensus_core::traits::pricing::PricingEngine for LegacyPricing {
     }
 }
 
+/// Deliver `table` to the sender's cache as the contact's next table frame
+/// would: with the trust discount and admission floor its frames carry.
+async fn as_table_frame(
+    cache: &konsensus_pricing::PeerPriceCache,
+    contact: NodeId,
+    mut table: HashMap<String, u64>,
+    height: u64,
+) {
+    let floor_key = konsensus_pricing::peer_prices::ADMISSION_FLOOR_KEY;
+    let current = cache.get_peer_entry(&contact).await;
+    let discount = current.as_ref().map_or(0.0, |entry| entry.trust_discount);
+    if let Some(floor) = current.as_ref().and_then(|entry| entry.prices.get(floor_key)) {
+        table.insert(floor_key.to_string(), *floor);
+    }
+    cache.update(contact, table, height, 0, discount).await;
+}
+
 /// Long-form to an older contact whose table has no long-form key, and whose
 /// gate prices long-form above chat. The sender never pays the chat price
 /// (paid, then refused as insufficient): it asks the contact, pays exactly
@@ -2584,7 +2601,7 @@ async fn o1_long_form_to_an_older_contact_pays_its_own_tariff_and_is_delivered()
     let table = konsensus_pricing::peer_prices::build_price_table(legacy.as_ref()).await;
     assert!(!table.contains_key("kind:1"), "an older contact's table has no long-form key: {table:?}");
     assert!(table["communication"] < LEGACY_LONGFORM_MSAT, "long-form costs more than chat there: {table:?}");
-    net.payer.peer_prices.update(payee, table, height, 0, 0.0).await;
+    as_table_frame(&net.payer.peer_prices, payee, table, height).await;
 
     let (status, body) = net.payer.compose_kind(&payee, "long form", konsensus_core::kind::KIND_LONGFORM).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -2600,7 +2617,7 @@ async fn o1_long_form_to_an_older_contact_pays_its_own_tariff_and_is_delivered()
     longform.store(RAISED_LONGFORM_MSAT, std::sync::atomic::Ordering::SeqCst);
     let next = konsensus_pricing::peer_prices::build_price_table(legacy.as_ref()).await;
     assert!(!next.contains_key("kind:1"));
-    net.payer.peer_prices.update(payee, next.clone(), height, 0, 0.0).await;
+    as_table_frame(&net.payer.peer_prices, payee, next.clone(), height).await;
     let (status, body) = net.payer.compose_kind(&payee, "long form at the quote", konsensus_core::kind::KIND_LONGFORM).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_ne!(body["state"], "failed_paid", "{body}");
@@ -2615,7 +2632,7 @@ async fn o1_long_form_to_an_older_contact_pays_its_own_tariff_and_is_delivered()
     // Once that answer is no longer seconds old, the contact's next table
     // drops it: the sender asks again and pays the raised tariff.
     tokio::time::sleep(Duration::from_secs(11)).await;
-    net.payer.peer_prices.update(payee, next, height, 0, 0.0).await;
+    as_table_frame(&net.payer.peer_prices, payee, next, height).await;
     let (status, body) = net.payer.compose_kind(&payee, "long form again", konsensus_core::kind::KIND_LONGFORM).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_ne!(body["state"], "failed_paid", "{body}");
