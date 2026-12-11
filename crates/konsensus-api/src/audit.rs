@@ -82,6 +82,8 @@ pub mod events {
     /// refused for admission. Its payment may have settled; the receipt was
     /// not taken, so the same envelope is accepted after admission.
     pub const MESSAGE_ADMISSION_REQUIRED: &str = "message.admission_required";
+    /// A paid envelope's deferral expired unredeemed (its proof unburned).
+    pub const MESSAGE_DEFERRAL_EXPIRED: &str = "message.deferral_expired";
     /// Peer added to registry.
     pub const PEER_ADDED: &str = "peer.added";
     /// Peer removed from registry.

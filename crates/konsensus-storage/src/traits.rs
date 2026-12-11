@@ -33,6 +33,15 @@ pub const MAX_DEFERRALS_PER_PROOF: i64 = 3;
 /// Active receiver deferrals retained for one sender across payment proofs.
 pub const MAX_DEFERRALS_PER_SENDER: i64 = 12;
 /// Local retention window, matching the default envelope freshness window.
+/// A paid envelope's deferral that expired unredeemed: its proof was never
+/// burned. Nothing secret: no preimage, no ciphertext.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiredDeferral {
+    pub message_id: String,
+    pub payment_hash: String,
+    pub amount_msat: i64,
+}
+
 pub const ENVELOPE_DEFERRAL_TTL_MS: i64 = 5 * 60 * 1000;
 /// Maximum expired rows reclaimed by one maintenance or insertion sweep.
 pub const DEFERRAL_CLEANUP_BATCH: u32 = 256;
@@ -314,7 +323,13 @@ pub trait Storage: Send + Sync {
     }
 
     /// Reclaim at most `max` expired deferrals. Expiry checks do not depend on cleanup.
-    async fn cleanup_expired_deferrals(&self, _now_ms: i64, _max: u32) -> Result<u64, StorageError> {
+    async fn cleanup_expired_deferrals(&self, now_ms: i64, max: u32) -> Result<u64, StorageError> {
+        Ok(self.take_expired_deferrals(now_ms, max).await?.len() as u64)
+    }
+
+    /// Remove at most `max` expired deferrals and return them, so each expiry
+    /// can be recorded. The only path that deletes a deferral.
+    async fn take_expired_deferrals(&self, _now_ms: i64, _max: u32) -> Result<Vec<ExpiredDeferral>, StorageError> {
         Err(StorageError::Unsupported("envelope deferral cleanup".into()))
     }
 
@@ -331,6 +346,10 @@ pub trait Storage: Send + Sync {
         Err(StorageError::Unsupported("outbox operation by message".into()))
     }
 
+    /// Operations to `recipient` last changed at or after `since_ms`.
+    async fn list_outbox_operations_changed_since(&self, _recipient: &str, _since_ms: i64) -> Result<Vec<crate::OutboxOperation>, StorageError> {
+        Err(StorageError::Unsupported("list_outbox_operations_changed_since".into()))
+    }
     async fn get_outbox_operation(&self, _id: &str) -> Result<Option<crate::OutboxOperation>, StorageError> {
         Err(StorageError::Unsupported("outbox operations".into()))
     }

@@ -204,7 +204,7 @@ pub async fn maintain_calls(state: &std::sync::Arc<AppState>, now: u64) -> Resul
                 max_routing_fee_msat: Some(0), max_total_msat: Some(crate::spend_budget::CALL_CLOSING_MSAT), max_recipient_msat: None,
                 max_block_msat: None, max_hold_msat: None,
                 recipient: peer.to_hex(), is_room: false, kind: konsensus_core::kind::KIND_CALL_HANGUP,
-                plaintext, references: Vec::new(), deliver_when_reachable: false,
+                plaintext, references: Vec::new(), deliver_when_reachable: false, readmit_after_cap: false,
             };
             // Keep the call's original funding authority, even when the grant
             // is gone. A refusal leaves the call ended without an owner debit.

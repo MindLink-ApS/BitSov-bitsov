@@ -142,6 +142,9 @@ enum Wallet {
     /// Drops the connection right after the SECOND payment (the first
     /// message's) settles, before the paid envelope goes out.
     FlapAfterMessagePayment,
+    /// Drops the connection right after each payment (counted from 0) for
+    /// which this returns true.
+    FlapAfter(fn(usize) -> bool),
 }
 
 struct Faulty {
@@ -155,12 +158,13 @@ struct Faulty {
 impl Faulty {
     /// `FlapAfterFirstPayment`: drop the payee right after the first payment settles.
     async fn after_payment(&self) {
-        let flap_at = match self.kind {
-            Wallet::FlapAfterFirstPayment => 0,
-            Wallet::FlapAfterMessagePayment => 1,
+        let flap: fn(usize) -> bool = match self.kind {
+            Wallet::FlapAfterFirstPayment => |i| i == 0,
+            Wallet::FlapAfterMessagePayment => |i| i == 1,
+            Wallet::FlapAfter(when) => when,
             _ => return,
         };
-        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == flap_at {
+        if flap(self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) {
             let _ = self
                 .transport
                 .disconnect(&self.peer.expect("the peer to flap"))
@@ -324,6 +328,12 @@ struct PauseAfterMark {
     /// Raise this price by 1,000 msat right before the paid chat envelope
     /// send after the given number of further ones.
     raise_before_chat_send: std::sync::Mutex<Option<(u32, Arc<std::sync::atomic::AtomicU64>)>>,
+    /// The payee drops the link right after admitting it, before the paid
+    /// chat envelope is resent on it: this many times (negative: always).
+    drop_after_admission: std::sync::atomic::AtomicI32,
+    /// Before a price rise, wait until this payee has admitted this payer's
+    /// link: the rise must hit the resent message, not the admission.
+    raise_after_admitted_by: std::sync::Mutex<Option<(Arc<NoiseTransport>, NodeId)>>,
 }
 
 impl PauseAfterMark {
@@ -390,11 +400,31 @@ impl MessageTransport for Hooked {
             self.pause.hold(&self.pause.armed_page_send).await;
         }
         if envelope.kind == konsensus_core::kind::KIND_CHAT && !envelope.is_admission_proof() {
-            let mut armed = self.pause.raise_before_chat_send.lock().unwrap();
-            match armed.take() {
-                Some((0, price)) => price.store(1_000, std::sync::atomic::Ordering::SeqCst),
-                Some((skip, price)) => *armed = Some((skip - 1, price)),
-                None => {}
+            let raise = {
+                let mut armed = self.pause.raise_before_chat_send.lock().unwrap();
+                match armed.take() {
+                    Some((0, price)) => Some(price),
+                    Some((skip, price)) => { *armed = Some((skip - 1, price)); None }
+                    None => None,
+                }
+            };
+            if let Some(price) = raise {
+                let admitter = self.pause.raise_after_admitted_by.lock().unwrap().clone();
+                if let Some((payee, payer)) = admitter {
+                    for _ in 0..250 {
+                        if payee.is_privileged_now(&payer).await { break; }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+                price.store(1_000, std::sync::atomic::Ordering::SeqCst);
+            }
+            let drops = &self.pause.drop_after_admission;
+            if drops.load(std::sync::atomic::Ordering::SeqCst) != 0 && self.inner.admission_paid_on_connection(peer).await {
+                if drops.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    drops.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let _ = self.inner.disconnect(peer).await;
+                return Err(konsensus_core::traits::transport::TransportError::NotConnected("test: the payee dropped the link after admitting it".into()));
             }
         }
         self.inner.send(peer, envelope).await
@@ -866,6 +896,11 @@ impl Node {
 
     /// Compose under a caller-chosen operation id (a retry reuses it).
     async fn compose_op(&self, to: &NodeId, text: &str, operation_id: &str) -> (StatusCode, serde_json::Value) {
+        self.compose_op_with(to, text, operation_id, false).await
+    }
+
+    /// `readmit_after_cap`: the user's own click past the per-contact limit.
+    async fn compose_op_with(&self, to: &NodeId, text: &str, operation_id: &str, readmit_after_cap: bool) -> (StatusCode, serde_json::Value) {
         self.post(
             "/api/v1/messages/compose",
             serde_json::json!({
@@ -874,6 +909,7 @@ impl Node {
                 "plaintext": text,
                 "max_total_msat": OWNER_TOTAL_CAP_MSAT,
                 "operation_id": operation_id,
+                "readmit_after_cap": readmit_after_cap,
             }),
         )
         .await
@@ -1017,6 +1053,17 @@ async fn pair_with_payer_store(
 impl Pair {
     fn ledger(&self) -> PathBuf {
         self.ledger.path().join("ledger.db")
+    }
+
+    /// Wait until the payee saw the link drop, then dial a card-only link again.
+    async fn redial(&self) {
+        // A link still up is dropped by the payee, as a draining payee would.
+        let _ = self.payee.transport.disconnect(&self.payer.id).await;
+        wait_until("both ends see the drop", Duration::from_secs(5), || async {
+            !self.payee.transport.is_connected(&self.payer.id).await
+                && !self.payer.transport.is_connected(&self.payee.id).await
+        }).await;
+        self.dial(Shape::CardOnly).await;
     }
 
     async fn dial(&self, shape: Shape) {
@@ -2566,6 +2613,7 @@ async fn m14_a_price_rise_between_refusal_and_resend_leaves_it_paid_not_delivere
     // The retry's first resend is refused for admission; the price rises
     // right before its second, after the re-admission was paid and admitted.
     *net.payer.pause.raise_before_chat_send.lock().unwrap() = Some((1, Arc::clone(&net.payee.price_rise)));
+    *net.payer.pause.raise_after_admitted_by.lock().unwrap() = Some((Arc::clone(&net.payee.transport), net.payer.id));
 
     let (_status, body) = net.payer.compose_op(&payee, "priced out", &op).await;
     assert!(refused_delta(&refused_before, &net.payee.refused(), PrePaymentReason::AdmissionRequired) >= 1, "{body}");
@@ -2577,6 +2625,103 @@ async fn m14_a_price_rise_between_refusal_and_resend_leaves_it_paid_not_delivere
     // A further retry pays nothing either.
     let _ = net.payer.compose_op(&payee, "priced out", &op).await;
     assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 3]);
+    net.stop();
+}
+
+/// A re-admission lost to a link drop is not unproductive: the payee drops
+/// the link right after admitting it, twice, before the paid envelope is
+/// resent. The third new link delivers the SAME envelope once.
+/// Total = admission + message + three re-admissions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m16_three_reconnects_still_deliver_the_paid_envelope_once() {
+    let mut net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::FlapAfterMessagePayment, Wallet::Plain).await;
+    let payee = net.payee.id;
+    let op = uuid::Uuid::new_v4().to_string();
+    let text = "three links";
+    let _ = net.payer.compose_op(&payee, text, &op).await;
+    net.payer.pause.drop_after_admission.store(2, std::sync::atomic::Ordering::SeqCst);
+    for round in 0..3 {
+        net.redial().await;
+        let (_, body) = net.payer.compose_op(&payee, text, &op).await;
+        assert_ne!(body["state"], "failed_paid", "round {round}: a drop is not unproductive: {body}");
+    }
+    net.payee.delivered_once(text).await;
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 5], "admission, message, three re-admissions");
+    net.stop();
+}
+
+/// The per-contact limit and the envelope ceiling. A payee that drops the
+/// link after every admission gets three re-admissions in the hour; then
+/// the send waits for admission and a retry (even owner-authenticated) buys
+/// nothing. Only the user's explicit `readmit_after_cap` buys the fourth, the
+/// envelope's last: the next is paid, not delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m17_readmissions_stop_at_the_contact_limit_and_the_envelope_ceiling() {
+    let mut net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::FlapAfterMessagePayment, Wallet::Plain).await;
+    let payee = net.payee.id;
+    let op = uuid::Uuid::new_v4().to_string();
+    let text = "always dropped";
+    let _ = net.payer.compose_op(&payee, text, &op).await;
+    net.payer.pause.drop_after_admission.store(-1, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..3 {
+        net.redial().await;
+        let _ = net.payer.compose_op(&payee, text, &op).await;
+    }
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 5], "admission, message, three re-admissions");
+    net.redial().await;
+    let (_, body) = net.payer.compose_op(&payee, text, &op).await;
+    assert_eq!(body["state"], "waiting_for_admission", "past the contact limit: {body}");
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 5], "a retry without the click buys nothing past the limit");
+    let (_, body) = net.payer.compose_op_with(&payee, text, &op, true).await;
+    assert_ne!(body["state"], "failed_paid", "the explicit click buys the fourth: {body}");
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 6]);
+    net.redial().await;
+    let (_, body) = net.payer.compose_op_with(&payee, text, &op, true).await;
+    assert_eq!(body["state"], "failed_paid", "four admissions is the envelope's ceiling: {body}");
+    assert!(body["paid_not_delivered"].as_str().is_some_and(|why| why.contains(&CHAT_MSAT.to_string())), "{body}");
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 6], "never a fifth");
+    assert!(net.payee.delivered.try_recv().is_err(), "never delivered");
+    net.stop();
+}
+
+/// A payee that drops the link after every admission, with three paid
+/// envelopes waiting for it: retrying all of them, round after round, buys
+/// at most three re-admissions in the hour between them. None is delivered
+/// twice; each is delivered, waiting for admission, or paid and not
+/// delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m18_a_draining_payee_gets_at_most_the_contact_limit_across_envelopes() {
+    // Payments 0..6: admission + message for each envelope, the link dropped
+    // after each message.
+    let mut net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::FlapAfter(|i| i < 6 && i % 2 == 1), Wallet::Plain).await;
+    let payee = net.payee.id;
+    let ops: Vec<_> = (0..3).map(|n| (uuid::Uuid::new_v4().to_string(), format!("drained {n}"))).collect();
+    for (n, (op, text)) in ops.iter().enumerate() {
+        if n > 0 {
+            net.redial().await;
+        }
+        let _ = net.payer.compose_op(&payee, text, op).await;
+    }
+    assert_eq!(net.payer.paid_out().await.len(), 6, "admission + message, three times");
+    net.payer.pause.drop_after_admission.store(-1, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..5 {
+        net.redial().await;
+        for (op, text) in &ops {
+            let _ = net.payer.compose_op(&payee, text, op).await;
+        }
+    }
+    let readmissions = net.payer.paid_out().await.len() - 6;
+    assert!(readmissions <= 3, "at most three re-admissions to this contact in the hour, got {readmissions}");
+    for (op, text) in &ops {
+        let (_, body) = net.payer.compose_op(&payee, text, op).await;
+        let state = body["state"].as_str().unwrap_or_default().to_string();
+        assert!(["waiting_for_admission", "failed_paid", "acked"].contains(&state.as_str()), "{text}: {body}");
+    }
+    let mut seen = std::collections::HashMap::<String, usize>::new();
+    while let Ok(got) = net.payee.delivered.try_recv() {
+        *seen.entry(got).or_default() += 1;
+    }
+    assert!(seen.values().all(|n| *n == 1), "never delivered twice: {seen:?}");
     net.stop();
 }
 

@@ -1190,6 +1190,9 @@ impl Storage for PostgresStorage {
             .execute(&self.pool).await?.rows_affected() == 1)
     }
 
+    async fn list_outbox_operations_changed_since(&self, recipient: &str, since_ms: i64) -> Result<Vec<crate::OutboxOperation>, StorageError> {
+        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE updated_at >= $1 AND recipient = $2").bind(since_ms).bind(recipient).fetch_all(&self.pool).await?)
+    }
     async fn get_outbox_operation(&self, id: &str) -> Result<Option<crate::OutboxOperation>, StorageError> {
         Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE operation_id = $1").bind(id).fetch_optional(&self.pool).await?)
     }
@@ -1463,7 +1466,7 @@ impl Storage for PostgresStorage {
     }
 
     async fn defer_unreadable_envelope(&self, envelope: &UkmEnvelope) -> Result<bool, StorageError> {
-        use crate::traits::{deferral_now_ms, DEFERRAL_CLEANUP_BATCH, ENVELOPE_DEFERRAL_TTL_MS, MAX_DEFERRALS_PER_PROOF, MAX_DEFERRALS_PER_SENDER};
+        use crate::traits::{deferral_now_ms, ENVELOPE_DEFERRAL_TTL_MS, MAX_DEFERRALS_PER_PROOF, MAX_DEFERRALS_PER_SENDER};
         let id = envelope.id.to_hex();
         let sender = envelope.sender.to_hex();
         let ph = hex::encode(envelope.payment_proof.payment_hash);
@@ -1481,8 +1484,8 @@ impl Storage for PostgresStorage {
             .bind(&ph).execute(&mut *tx).await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 1))")
             .bind(&sender).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM envelope_deferrals WHERE message_id IN (SELECT message_id FROM envelope_deferrals WHERE expires_at_ms <= $1 ORDER BY expires_at_ms, message_id LIMIT $2)")
-            .bind(now).bind(i64::from(DEFERRAL_CLEANUP_BATCH)).execute(&mut *tx).await?;
+        // Expired rows are removed only by the recorded sweep
+        // (`take_expired_deferrals`); the limits below count live rows only.
         // Exact retries keep their original deadline and signed terms.
         sqlx::query("INSERT INTO envelope_deferrals (message_id, sender, payment_hash, recipient_type, recipient_id, amount_msat, expires_at_ms)
                 SELECT $1, $2, $3, $4, $5, $6, $7
@@ -1520,10 +1523,11 @@ impl Storage for PostgresStorage {
             .fetch_one(&self.pool).await.map_err(Into::into)
     }
 
-    async fn cleanup_expired_deferrals(&self, now_ms: i64, max: u32) -> Result<u64, StorageError> {
-        Ok(sqlx::query("DELETE FROM envelope_deferrals WHERE message_id IN (SELECT message_id FROM envelope_deferrals WHERE expires_at_ms <= $1 ORDER BY expires_at_ms, message_id LIMIT $2)")
+    async fn take_expired_deferrals(&self, now_ms: i64, max: u32) -> Result<Vec<crate::ExpiredDeferral>, StorageError> {
+        let rows: Vec<(String, String, i64)> = sqlx::query_as("DELETE FROM envelope_deferrals WHERE message_id IN (SELECT message_id FROM envelope_deferrals WHERE expires_at_ms <= $1 ORDER BY expires_at_ms, message_id LIMIT $2) RETURNING message_id, payment_hash, amount_msat")
             .bind(now_ms).bind(i64::from(max.min(crate::DEFERRAL_CLEANUP_BATCH)))
-            .execute(&self.pool).await?.rows_affected())
+            .fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(|(message_id, payment_hash, amount_msat)| crate::ExpiredDeferral { message_id, payment_hash, amount_msat }).collect())
     }
 
     async fn paid_envelope_status(&self, envelope: &UkmEnvelope) -> Result<Option<crate::PaidAcceptance>, StorageError> {

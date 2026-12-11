@@ -80,6 +80,12 @@ pub struct ComposeRequest {
     /// and pay and deliver it once the contact is reachable again.
     #[serde(default)]
     pub deliver_when_reachable: bool,
+    /// Set only on the user's own click: buy admission again for a paid
+    /// message waiting for admission even though this contact's re-admissions
+    /// in the last hour are spent. No caller, owner included, passes the
+    /// per-contact limit without it.
+    #[serde(default)]
+    pub readmit_after_cap: bool,
 }
 
 #[derive(Clone, Copy, Debug)]

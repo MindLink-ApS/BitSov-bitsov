@@ -30,15 +30,24 @@ pub(crate) mod held;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Recovery {
-    /// Admission bought again for this already-paid envelope after the
-    /// recipient refused it with `admission_required` (at most
-    /// [`MAX_ENVELOPE_READMISSIONS`]).
+    /// Admissions bought again for this already-paid envelope after the
+    /// recipient refused it with `admission_required`, whatever became of
+    /// them (at most [`MAX_ENVELOPE_READMISSIONS`]).
     #[serde(default)]
     envelope_readmissions: u8,
+    /// Of those, the ones the recipient answered by refusing the same
+    /// envelope again on the same link (at most
+    /// [`MAX_UNPRODUCTIVE_READMISSIONS`]). One lost to a link drop is not.
+    #[serde(default)]
+    envelope_unproductive_readmissions: u8,
     /// Wall-clock start (ms) of the link the last such admission was bought
     /// on: one re-admission per link.
     #[serde(default)]
     envelope_readmission_link_ms: Option<u64>,
+    /// When each of those admissions was bought (unix ms): counted per peer
+    /// against [`MAX_PEER_READMISSIONS_PER_HOUR`].
+    #[serde(default)]
+    envelope_readmitted_at_ms: Vec<u64>,
     /// Caps consented to by a `deliver_when_reachable` compose (`held`).
     #[serde(default)]
     held: Option<held::HeldTerms>,
@@ -637,8 +646,19 @@ fn response(backend: &str, op: &OutboxOperation, delivered: bool) -> Result<Comp
         paid_not_delivered: (op.state == "failed_paid")
             .then(|| op.last_error.as_deref()?.strip_prefix(PAID_NOT_DELIVERED))
             .flatten()
-            .map(|why| why.trim().to_string()),
+            .map(|why| why.trim().to_string())
+            .or_else(|| handover_deferral_expired(op, chrono::Utc::now().timestamp_millis()).then(|| format!(
+                "deferral_expired; {} msat paid for this message; a retry delivers it with the same payment",
+                op.settled_msat.max(0)))),
     })
+}
+
+/// The recipient held this paid envelope for session recovery and its
+/// deferral has run out: shown as paid and not delivered, but not final. The
+/// proof was never burned, so a retry re-encrypts and delivers it once.
+fn handover_deferral_expired(op: &OutboxOperation, now_ms: i64) -> bool {
+    handover_deferred(op)
+        && now_ms.saturating_sub(op.updated_at) >= konsensus_storage::ENVELOPE_DEFERRAL_TTL_MS
 }
 fn contextual(error: ApiError, op: &OutboxOperation) -> ApiError {
     let retry_allowed = !call_price_changed(&error) && !unpaid_hangup_ended(&error) && matches!(
@@ -945,11 +965,11 @@ async fn compose_locked(
             "held" => return Ok(Json(response(&state.lightning_backend, &op, false)?)),
             "paid" | "sent" | "rejected_retryable" => {
                 if admission_refused(&op) {
-                    return readmit_and_resend(&state, &auth, &id, &peer, req.kind, req.wait_ack_ms).await;
+                    return readmit_and_resend(&state, &auth, &id, &peer, req.kind, req.wait_ack_ms, req.readmit_after_cap).await;
                 }
                 let delivered = resend(&state, &op, Some(req.plaintext.as_bytes())).await?;
                 let response = wait_response(&state, &id, req.wait_ack_ms, delivered).await?;
-                return after_admission_refusal(&state, &auth, &id, &peer, req.kind, req.wait_ack_ms, response).await;
+                return after_admission_refusal(&state, &auth, &id, &peer, req.kind, req.wait_ack_ms, req.readmit_after_cap, response).await;
             }
             "prepared" | "released" => {}
             "failed_paid" => {
@@ -1000,13 +1020,14 @@ async fn compose_locked(
     };
     let wait = req.wait_ack_ms;
     let kind = req.kind;
+    let after_cap = req.readmit_after_cap;
     let readmit_auth = auth.clone();
     let result =
         super::compose::compose_peer(auth, state.clone(), req, references, operation.clone(), policy).await;
     match result {
         Ok(result) => {
             let response = wait_response(&state, &id, wait, result.0.delivered).await?;
-            after_admission_refusal(&state, &readmit_auth, &id, &peer, kind, wait, response).await
+            after_admission_refusal(&state, &readmit_auth, &id, &peer, kind, wait, after_cap, response).await
         }
         Err(error) => {
             op = operation.load().await?;
@@ -1035,9 +1056,30 @@ async fn compose_locked(
 }
 
 /// Most admissions bought again for one already-paid envelope refused with
-/// `admission_required`, across links. Past it the envelope is left paid and
-/// not delivered: its message is never paid again.
-pub(crate) const MAX_ENVELOPE_READMISSIONS: u8 = 2;
+/// `admission_required`, for any reason (a recipient that drops the link after
+/// every admission cannot drain the sender). Past it, or past
+/// [`MAX_UNPRODUCTIVE_READMISSIONS`], the envelope is left paid and not
+/// delivered: its message is never paid again.
+pub(crate) const MAX_ENVELOPE_READMISSIONS: u8 = 4;
+/// Most re-admissions after which the recipient refused the same envelope
+/// again on the same link.
+pub(crate) const MAX_UNPRODUCTIVE_READMISSIONS: u8 = 2;
+/// Most re-admissions to one peer in any hour, over all its envelopes. Past
+/// it, sends wait for admission; only a request with `readmit_after_cap` (the
+/// user's own click) buys another.
+pub(crate) const MAX_PEER_READMISSIONS_PER_HOUR: usize = 3;
+const HOUR_MS: u64 = 60 * 60 * 1000;
+
+/// Re-admissions bought for paid envelopes to `peer` in the last hour, read
+/// from the operations themselves (survives a restart).
+async fn peer_readmissions_last_hour(state: &AppState, peer: &NodeId, now_ms: u64) -> Result<usize, ApiError> {
+    let since = now_ms.saturating_sub(HOUR_MS);
+    let ops = state.storage.list_outbox_operations_changed_since(&peer.to_hex(), since as i64).await.map_err(storage)?;
+    Ok(ops.iter()
+        .filter_map(|op| recovery(op).ok())
+        .map(|data| data.envelope_readmitted_at_ms.iter().filter(|at| **at >= since).count())
+        .sum())
+}
 /// Reported state of a paid envelope refused for admission, until the
 /// sender's retry buys admission (never sent again on that link before).
 pub(crate) const WAITING_FOR_ADMISSION: &str = "waiting_for_admission";
@@ -1068,6 +1110,7 @@ async fn after_admission_refusal(
     peer: &NodeId,
     kind: u16,
     wait: Option<u64>,
+    after_cap: bool,
     response: Json<ComposeResponse>,
 ) -> Result<Json<ComposeResponse>, ApiError> {
     let op = state.storage.get_outbox_operation(id).await.map_err(storage)?
@@ -1076,7 +1119,7 @@ async fn after_admission_refusal(
         return paid_not_delivered(state, op, "price_changed").await;
     }
     if !admission_refused(&op) { return Ok(response); }
-    readmit_and_resend(state, auth, id, peer, kind, wait).await
+    readmit_and_resend(state, auth, id, peer, kind, wait, after_cap).await
 }
 
 /// What to do with an envelope refused for admission.
@@ -1090,11 +1133,17 @@ enum ReadmissionStep {
     GiveUp,
 }
 
-/// One re-admission per link and [`MAX_ENVELOPE_READMISSIONS`] per envelope.
-fn readmission_step(done: u8, last_link_ms: Option<u64>, link_ms: Option<u64>) -> ReadmissionStep {
-    if link_ms.is_none() { return ReadmissionStep::Wait; }
-    if done >= MAX_ENVELOPE_READMISSIONS { return ReadmissionStep::GiveUp; }
-    if last_link_ms == link_ms { return ReadmissionStep::Wait; }
+/// One re-admission per link; at most [`MAX_UNPRODUCTIVE_READMISSIONS`] the
+/// recipient answered with the same refusal on the same link, and
+/// [`MAX_ENVELOPE_READMISSIONS`] in all. `refused_again`: this link already had
+/// its re-admission and was refused again (counted by the caller).
+fn readmission_step(data: &Recovery, link_ms: Option<u64>, refused_again: bool) -> ReadmissionStep {
+    if data.envelope_unproductive_readmissions >= MAX_UNPRODUCTIVE_READMISSIONS
+        || data.envelope_readmissions >= MAX_ENVELOPE_READMISSIONS
+    {
+        return ReadmissionStep::GiveUp;
+    }
+    if link_ms.is_none() || refused_again { return ReadmissionStep::Wait; }
     ReadmissionStep::Readmit
 }
 
@@ -1119,6 +1168,7 @@ pub(crate) async fn readmit_and_resend(
     peer: &NodeId,
     kind: u16,
     wait: Option<u64>,
+    after_cap: bool,
 ) -> Result<Json<ComposeResponse>, ApiError> {
     let _guard = lock(state, &format!("admission-resend:{id}")).await?;
     let mut op = state.storage.get_outbox_operation(id).await.map_err(storage)?
@@ -1128,18 +1178,36 @@ pub(crate) async fn readmit_and_resend(
     }
     let mut data = recovery(&op)?;
     let link = link_started_ms(state, peer).await;
-    match readmission_step(data.envelope_readmissions, data.envelope_readmission_link_ms, link) {
-        // No link, or this link was admitted for this envelope already: wait
-        // (parked; a new link or the next retry tries again).
+    let refused_again = data.envelope_readmission_link_ms.is_some() && data.envelope_readmission_link_ms == link;
+    if refused_again {
+        // The admission bought on this link did not get the envelope in.
+        data.envelope_unproductive_readmissions = data.envelope_unproductive_readmissions.saturating_add(1);
+        data.envelope_readmission_link_ms = None;
+        encode(&mut op, &data)?;
+        save(state, &mut op).await?;
+    }
+    match readmission_step(&data, link, refused_again) {
+        // No link, or this link already had its re-admission: wait (parked;
+        // a new link or the next retry tries again).
         ReadmissionStep::Wait => return Ok(Json(response(&state.lightning_backend, &op, false)?)),
         ReadmissionStep::GiveUp => {
             return paid_not_delivered(state, op, "admission refused after re-admission").await;
         }
         ReadmissionStep::Readmit => {}
     }
+    // One peer's budget for re-admissions, shared by all its envelopes and
+    // serialized so concurrent sends cannot overrun it.
+    let _peer_guard = lock(state, &format!("admission-resend-peer:{}", peer.to_hex())).await?;
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    // Past the per-contact limit only the user's explicit click buys another:
+    // an owner-authenticated app retrying on its own does not.
+    if !after_cap && peer_readmissions_last_hour(state, peer, now_ms).await? >= MAX_PEER_READMISSIONS_PER_HOUR {
+        return Ok(Json(response(&state.lightning_backend, &op, false)?));
+    }
     // Count the attempt before anything is paid, so a crash never re-buys.
     data.envelope_readmissions += 1;
     data.envelope_readmission_link_ms = link;
+    data.envelope_readmitted_at_ms.push(now_ms);
     encode(&mut op, &data)?;
     save(state, &mut op).await?;
     let execution_id = data.execution_id.clone().ok_or_else(|| storage("missing execution"))?;
@@ -2629,16 +2697,40 @@ mod node_state_isolation_tests {
         assert!(!paces(&a_clone).contains_key(&key));
     }
 
-    /// One re-admission per link, two per envelope, then paid, not delivered.
+    /// A paid envelope held for session recovery past its deferral reads as
+    /// paid and not delivered, yet stays retryable: its proof was never burned.
     #[test]
-    fn readmission_is_once_per_link_and_twice_per_envelope() {
-        use super::{readmission_step, ReadmissionStep::*};
-        assert_eq!(readmission_step(0, None, None), Wait, "no link: wait for one");
-        assert_eq!(readmission_step(0, None, Some(1)), Readmit);
-        assert_eq!(readmission_step(1, Some(1), Some(1)), Wait, "same link: no second re-admission");
-        assert_eq!(readmission_step(1, Some(1), Some(2)), Readmit, "a new link: once more");
-        assert_eq!(readmission_step(2, Some(2), Some(3)), GiveUp, "cap spent");
-        assert_eq!(readmission_step(2, Some(2), Some(2)), GiveUp);
-        assert_eq!(readmission_step(2, Some(2), None), Wait);
+    fn an_expired_handover_deferral_is_shown_but_not_final() {
+        let mut op = konsensus_storage::OutboxOperation::prepared("op".into(), "peer".into(), 0, "h".into());
+        op.state = "rejected_retryable".into();
+        op.settled_msat = 2_001;
+        op.recovery = b"{}".to_vec();
+        op.last_error = Some("session_handover: session recovery is pending; retry the existing operation".into());
+        let ttl = konsensus_storage::ENVELOPE_DEFERRAL_TTL_MS;
+        assert!(!super::handover_deferral_expired(&op, op.updated_at + ttl - 1));
+        op.updated_at -= ttl;
+        let shown = super::response("mock", &op, false).unwrap();
+        assert!(shown.paid_not_delivered.as_deref().is_some_and(|why| why.starts_with("deferral_expired") && why.contains("2001 msat")), "{:?}", shown.paid_not_delivered);
+        assert!(shown.retry_allowed, "not final: a retry delivers it with the same payment");
+        assert_eq!(shown.state, "rejected_retryable");
+    }
+
+    /// One re-admission per link; two unproductive or four in all, then
+    /// paid, not delivered. A re-admission lost to a link drop is not
+    /// unproductive.
+    #[test]
+    fn readmission_is_once_per_link_and_capped_per_envelope() {
+        use super::{readmission_step, ReadmissionStep::*, Recovery};
+        let data = |done, unproductive| Recovery {
+            envelope_readmissions: done, envelope_unproductive_readmissions: unproductive, ..Default::default()
+        };
+        assert_eq!(readmission_step(&data(0, 0), None, false), Wait, "no link: wait for one");
+        assert_eq!(readmission_step(&data(0, 0), Some(1), false), Readmit);
+        assert_eq!(readmission_step(&data(1, 1), Some(1), true), Wait, "refused again on its link: no second one there");
+        assert_eq!(readmission_step(&data(1, 0), Some(2), false), Readmit, "lost to a drop: a new link tries again");
+        assert_eq!(readmission_step(&data(3, 0), Some(4), false), Readmit, "three drops still deliver");
+        assert_eq!(readmission_step(&data(2, 2), Some(3), false), GiveUp, "two unproductive");
+        assert_eq!(readmission_step(&data(4, 0), Some(5), false), GiveUp, "the hard ceiling, whatever the reason");
+        assert_eq!(readmission_step(&data(4, 0), None, false), GiveUp);
     }
 }
