@@ -161,7 +161,13 @@ struct Net {
 
 const START_MSAT: u64 = 100_000;
 
+/// A contact whose price this node learned before the connection dropped
+/// (re-admission reprices chat from the target's quote either way).
 async fn net() -> Net {
+    net_with(true).await
+}
+
+async fn net_with(price_known: bool) -> Net {
     let dir = tempfile::tempdir().unwrap();
     let payer = Arc::new(SharedMockProvider::new(&dir.path().join("ledger.db"), "payer", START_MSAT).unwrap());
     let payee = Arc::new(SharedMockProvider::new(&dir.path().join("ledger.db"), "payee", 0).unwrap());
@@ -188,6 +194,9 @@ async fn net() -> Net {
         connected_since_calls: AtomicUsize::new(0),
         quote_delay_secs: AtomicUsize::new(0),
     });
+    if price_known {
+        common::contact_price_table(&state, peer).await;
+    }
     Arc::get_mut(&mut state).unwrap().transport = contact.clone();
     let token = auth::create_token(&state.identity.node_id().to_hex(), &state.jwt_secret, auth::Scope::all()).unwrap();
     Net { state, contact, payer, token, _dir: dir }
@@ -226,6 +235,32 @@ impl Net {
     async fn spent(&self) -> u64 {
         START_MSAT - self.payer.get_balance_msat().await.unwrap()
     }
+}
+
+/// An unlisted contact after a reconnect, whose price this node does not know:
+/// it answers no price query on an unpaid connection. The send never pays an
+/// invoice for an amount this node chose: it buys admission from the
+/// contact's signed quote and pays the message at the price that quote
+/// states, never at this node's own price.
+#[tokio::test]
+async fn an_unknown_price_after_a_reconnect_is_paid_at_the_quoted_price() {
+    let net = net_with(false).await;
+    let (status, body) = net.compose(&uuid::Uuid::new_v4().to_string(), 4_000).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(net.contact.quotes.load(Ordering::SeqCst), 1, "the contact's quote set the price");
+    assert_eq!(net.spent().await, 4_000, "admission 2,000 plus the quoted 2,000 for the message");
+}
+
+/// The same, under a cap the quote does not fit: refused after the quote,
+/// before anything is paid.
+#[tokio::test]
+async fn an_unknown_price_whose_quote_exceeds_the_cap_pays_nothing() {
+    let net = net_with(false).await;
+    let (status, body) = net.compose(&uuid::Uuid::new_v4().to_string(), 3_999).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], "price_cap_exceeded", "{body}");
+    assert_eq!(net.contact.quotes.load(Ordering::SeqCst), 1);
+    assert_eq!(net.spent().await, 0, "nothing was paid");
 }
 
 #[tokio::test]

@@ -62,10 +62,7 @@ fn entry(phase: Phase, side: Side, deadline_ms: u64, op: Option<&str>) -> CallEn
 async fn open_calls_keep_expired_unresolved_admission_and_isolate_peers_without_writes() {
     let (mut state, store) = fixture().await;
     let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new());
-    let transport = Arc::new(common::ConnectedStubTransport::new(
-        Vec::new(),
-        state.invoice_requests.clone(),
-    ));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(Vec::new(), &state));
     Arc::get_mut(&mut state).unwrap().lightning = wallet.clone();
     Arc::get_mut(&mut state).unwrap().transport = transport.clone();
     let mut events = state.ws_broadcast.subscribe();

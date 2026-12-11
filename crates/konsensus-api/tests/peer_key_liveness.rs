@@ -27,6 +27,9 @@ async fn fixture() -> (Arc<AppState>, Arc<MockLightningProvider>, Arc<ConnectedS
         }),
     );
     Arc::get_mut(&mut state).unwrap().transport = transport.clone();
+    // The contact quotes its own price, as a connected contact does: compose
+    // never pays a peer at this node's own tariff.
+    transport.answer_for(&state);
     state
         .peer_ln_pubkeys
         .lock()

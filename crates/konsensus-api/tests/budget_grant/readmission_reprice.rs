@@ -173,6 +173,16 @@ impl Probe {
     }
 
     async fn with_terms(grant: Option<GrantTerms>) -> Self {
+        Self::build(grant, true).await
+    }
+
+    /// A contact whose price this node does not know: it answers no price
+    /// query (it has not admitted this link).
+    async fn unpriced(grant: Option<GrantTerms>) -> Self {
+        Self::build(grant, false).await
+    }
+
+    async fn build(grant: Option<GrantTerms>, price_known: bool) -> Self {
         let mut fx = fixture().await;
         let path = fx.tmp.path().join("readmit-lightning.db");
         let payer = Arc::new(SharedMockProvider::new(&path, "payer", START_MSAT).unwrap());
@@ -198,6 +208,11 @@ impl Probe {
             fee_limits: Default::default(),
         });
         fx.state = Arc::new(AppState { transport: contact.clone(), lightning: wallet.clone(), ..(*fx.state).clone() });
+        // The contact's price is known from before the reconnect; re-admission
+        // reprices chat from its quote.
+        if price_known {
+            common::contact_price_table(&fx.state, peer).await;
+        }
         fx.peer = peer;
         let token = if let Some(terms) = grant {
             let terms = if terms.per_recipient_msat.is_empty() {
@@ -224,6 +239,15 @@ impl Probe {
         if let Some(fee) = fee {
             body["max_routing_fee_msat"] = json!(fee);
         }
+        self.fx.call("POST", "/api/v1/messages/compose", Some(body), Some(&self.token)).await
+    }
+
+    /// A chat sent with no cap of its own.
+    async fn compose_uncapped(&self, text: &str) -> (StatusCode, Value) {
+        let body = json!({
+            "recipient": self.contact.peer.to_hex(), "kind": 0, "plaintext": text,
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+        });
         self.fx.call("POST", "/api/v1/messages/compose", Some(body), Some(&self.token)).await
     }
 
@@ -393,4 +417,41 @@ async fn direct_readmission_needs_the_channel_to_carry_admission_and_message() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(p.spent().await, 2_000, "{body}");
     assert_eq!(*p.wallet.fee_limits.lock().unwrap(), vec![5_000, 5_000]);
+}
+
+/// A paired caller's uncapped chat to a contact that answers no price query:
+/// paid at the contact's quoted price, reserved against the grant first, by
+/// invoice. Admission and the message once each.
+#[tokio::test]
+async fn an_unknown_price_is_paid_at_the_quote_within_a_paired_grant() {
+    let p = Probe::unpriced(Some(GrantTerms::new(100_000))).await;
+    let (status, body) = p.compose_uncapped("priced by the quote").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(p.spent().await, 4_000, "admission 2,000 and the quoted 2,000, once each: {body}");
+    assert_eq!(p.wallet.fee_limits.lock().unwrap().len(), 2, "two invoices paid, no keysend");
+}
+
+/// The quoted message is above the grant's per-call limit: refused when the
+/// grant reserves the quote, before anything is paid.
+#[tokio::test]
+async fn an_unknown_price_quoted_above_the_per_call_limit_pays_nothing() {
+    let p = Probe::unpriced(Some(GrantTerms::new(100_000).per_call(6_000))).await;
+    p.contact.price.store(6_001, Ordering::SeqCst);
+    let used = p.fx.used();
+    let (status, body) = p.compose_uncapped("quoted above the per-call limit").await;
+    assert_budget_exceeded(status, &body, "per_call");
+    assert_eq!(p.spent().await, 0, "nothing paid: {body}");
+    assert_eq!(p.fx.used(), used, "the grant is not charged for the refusal");
+}
+
+/// The owner's own uncapped chat has no bound to check a quote against: an
+/// unknown price stays `409 peer_price_unknown`, no quote asked, nothing paid.
+#[tokio::test]
+async fn the_owners_uncapped_send_at_an_unknown_price_is_refused() {
+    let p = Probe::unpriced(None).await;
+    let (status, body) = p.compose_uncapped("no cap, no price").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reason"], "peer_price_unknown", "{body}");
+    assert_eq!(p.spent().await, 0);
+    assert!(p.wallet.fee_limits.lock().unwrap().is_empty(), "no invoice paid");
 }

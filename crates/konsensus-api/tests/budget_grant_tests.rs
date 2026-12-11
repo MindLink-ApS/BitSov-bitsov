@@ -370,10 +370,7 @@ async fn fixture() -> Fx {
     let service = open_owner_service(tmp.path(), &fingerprint, &console);
     let state = Arc::new(AppState {
         pairing: Some(Arc::clone(&service)),
-        transport: Arc::new(ConnectedStubTransport::new(
-            vec![peer],
-            base.invoice_requests.clone(),
-        )),
+        transport: Arc::new(ConnectedStubTransport::answering(vec![peer], &base)),
         data_dir: Some(tmp.path().to_path_buf()),
         ..(*base).clone()
     });
@@ -381,6 +378,9 @@ async fn fixture() -> Fx {
         peer,
         konsensus_api::state::PeerLightningKey::Verified(PEER_LN.into()),
     );
+    // The contact's table, as sent on connect: tests below swap in transports
+    // that answer no price query.
+    contact_price_table(&state, peer).await;
 
     let key = SigningKey::from_bytes(&[7u8; 32]);
     let pubkey = hex::encode(key.verifying_key().to_bytes());
@@ -933,10 +933,7 @@ async fn compose_unknown_stays_reserved_and_refusal_before_dispatch_is_released(
     // The recipient went offline: the payment is refused after the debit but
     // before any dispatch, so the reservation is released.
     fx.wallet.set(SETTLE);
-    let transport = Arc::new(ConnectedStubTransport::new(
-        vec![],
-        fx.state.invoice_requests.clone(),
-    ));
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![], &fx.state));
     fx.state = Arc::new(AppState {
         transport,
         ..(*fx.state).clone()
@@ -1007,10 +1004,12 @@ async fn room_fanout_is_one_debited_call_and_refused_members_are_released() {
     }
     let body = json!({"recipient": id, "is_room": true, "kind": 100, "plaintext": "room"});
 
-    // The whole fan-out is one call: 2 × 1000 exceeds a 1999 per-call max,
-    // so no member is paid.
+    // The whole fan-out is one call against the grant, checked before any
+    // member is paid. The member without a session is certain to be refused,
+    // so only the reachable member's 1,000 counts: a 999 per-call max
+    // refuses the room and no member is paid.
     let token = fx
-        .grant(None, GrantTerms::new(10_000).per_call(1_999))
+        .grant(None, GrantTerms::new(10_000).per_call(999))
         .await;
     let (status, err) = fx
         .call(
@@ -1023,10 +1022,11 @@ async fn room_fanout_is_one_debited_call_and_refused_members_are_released() {
     assert_budget_exceeded(status, &err, "per_call");
     assert_eq!(fx.wallet.money(), 0);
 
-    // POSITIVE CONTROL: within budget, the reachable member settles and the
-    // member without a session is refused and released.
+    // POSITIVE CONTROL: a per-call max of exactly the reachable member's
+    // price is enough; it settles, and the member without a session is
+    // refused without being debited.
     let token = fx
-        .grant(None, GrantTerms::new(10_000).per_call(2_000))
+        .grant(None, GrantTerms::new(10_000).per_call(1_000))
         .await;
     let (status, receipt) = fx
         .call("POST", "/api/v1/messages/compose", Some(body), Some(&token))
@@ -1044,10 +1044,7 @@ async fn room_fanout_is_one_debited_call_and_refused_members_are_released() {
 async fn first_contact_admission_is_not_paid_from_a_budget() {
     let mut fx = fixture().await;
     let stranger = NodeId::from_hex(&"cc".repeat(32)).unwrap();
-    let transport = Arc::new(ConnectedStubTransport::new(
-        vec![stranger],
-        fx.state.invoice_requests.clone(),
-    ));
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![stranger], &fx.state));
     fx.state = Arc::new(AppState {
         transport,
         ..(*fx.state).clone()

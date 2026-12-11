@@ -198,7 +198,7 @@ async fn fixture_on(
             konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "ab".repeat(32))),
         );
     }
-    let transport = Arc::new(common::ConnectedStubTransport::new(vec![], state.invoice_requests.clone()));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![], &state));
     let mutable = Arc::get_mut(&mut state).unwrap();
     mutable.storage = db.clone();
     mutable.transport = transport.clone();
@@ -1440,6 +1440,10 @@ async fn audit_mark(fx: &Fixture, event: &str) {
         .bind(event).execute(fx.db.pool()).await.unwrap();
 }
 
+/// One `held_audit` row: seq, at, event, old state, new state, new version,
+/// refusal triggers present.
+type AuditRow = (i64, String, String, Option<String>, Option<String>, Option<i64>, i64);
+
 /// This operation's audited updates and the markers, one line each.
 async fn audit_rows(fx: &Fixture, op: &str) -> String {
     let rows: Vec<(String,)> = sqlx::query_as(
@@ -1451,7 +1455,7 @@ async fn audit_rows(fx: &Fixture, op: &str) -> String {
 }
 
 async fn audit_log(fx: &Fixture) -> String {
-    let rows: Vec<(i64, String, String, Option<String>, Option<String>, Option<i64>, i64)> = sqlx::query_as(
+    let rows: Vec<AuditRow> = sqlx::query_as(
         "SELECT seq, at, event, old_state, new_state, new_version, refusals FROM held_audit ORDER BY seq",
     ).fetch_all(fx.db.pool()).await.unwrap();
     format!("{rows:?}")

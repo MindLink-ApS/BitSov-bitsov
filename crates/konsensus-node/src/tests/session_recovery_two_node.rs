@@ -113,6 +113,14 @@ async fn sessions_that_disagree_renegotiate_on_the_same_connection() {
     disagree_with_no_earlier_session(&net).await;
     tokio::time::sleep(Duration::from_secs(11)).await;
 
+    // This test's premise: the sides still disagree when the paid message goes
+    // out. A slow runner can let them agree again first; the message is then
+    // simply delivered, which says nothing about the refusal tested here.
+    let next = net.payer.sessions.encrypt(&payee, b"unreadable").await.unwrap();
+    assert!(
+        net.payee.sessions.preview_decrypt(&payer, &next).await.is_err(),
+        "premise lost: the sessions already agreed again before the paid message was sent (timing), so its refusal cannot be tested"
+    );
     let (status, body) = net.payer.compose(&payee, "unreadable").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_ne!(body["accepted"], true, "{body}");

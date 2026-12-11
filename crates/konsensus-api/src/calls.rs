@@ -1414,8 +1414,14 @@ pub async fn withdraw_held(store: Store<'_>, all: bool) -> Result<u64, konsensus
     store.call_admission_withdraw(before).await
 }
 
-fn last_query() -> &'static Mutex<HashMap<(NodeId, u16), Instant>> {
-    static LAST: OnceLock<Mutex<HashMap<(NodeId, u16), Instant>>> = OnceLock::new();
+/// When each node last asked `(peer, kind)`. A node is told apart by its
+/// price cache, where the answer lands (`PeerPriceCache::id`): two nodes in one
+/// process (tests) never share a query, since one node's answer would never
+/// reach the other's cache.
+type QueryKey = (u64, NodeId, u16);
+
+fn last_query() -> &'static Mutex<HashMap<QueryKey, Instant>> {
+    static LAST: OnceLock<Mutex<HashMap<QueryKey, Instant>>> = OnceLock::new();
     LAST.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1442,27 +1448,46 @@ pub async fn peer_call_kind_price(state: &AppState, peer: &NodeId, kind: u16) ->
         )
         .with_reason("call_price_unknown")
     };
-    // No query is claimed or sent without a tip to check the answer against.
-    crate::error::chain_tip(state).await?;
+    ask_peer_price(state, peer, kind, None, &unknown).await
+}
+
+/// `peer`'s own current price for `kind`, answered to a `PriceQuery` sent
+/// now (or shared with one sent in the last 2 s). Only an answer for this
+/// kind that arrived after the query counts. With no answer in time the
+/// result is `unknown()`: the caller never substitutes its own tariff.
+pub(crate) async fn ask_peer_price(
+    state: &AppState,
+    peer: &NodeId,
+    kind: u16,
+    observed: Option<u64>,
+    unknown: &(dyn Fn() -> ApiError + Sync),
+) -> Result<u64, ApiError> {
+    // No query is claimed or sent without a tip to check the answer against:
+    // the caller's observation (a send pays against the tip it quoted at), or
+    // one read here.
+    if observed.is_none() {
+        crate::error::chain_tip(state).await?;
+    }
+    let key: QueryKey = (state.peer_prices.id(), *peer, kind);
     let now = Instant::now();
     // A query counts as asked only once it was sent (review N4): the slot is
     // claimed so concurrent callers share one frame, and given back if the
     // send fails, so nobody waits for an answer to a query never sent.
     let (asked, send) = {
         let mut last = last_query().lock().unwrap_or_else(|e| e.into_inner());
-        match last.get(&(*peer, kind)).copied().filter(|t| now.duration_since(*t) < PRICE_QUERY_MIN_INTERVAL) {
+        match last.get(&key).copied().filter(|t| now.duration_since(*t) < PRICE_QUERY_MIN_INTERVAL) {
             Some(recent) => (recent, false),
             None => {
                 if last.len() >= 4096 {
                     last.retain(|_, t| now.duration_since(*t) < PRICE_QUERY_MIN_INTERVAL);
                 }
                 if last.len() >= 4096 { return Err(unknown()); }
-                last.insert((*peer, kind), now);
+                last.insert(key, now);
                 (now, true)
             }
         }
     };
-    let still_asked = || last_query().lock().unwrap_or_else(|e| e.into_inner()).get(&(*peer, kind)).is_some_and(|t| *t >= asked);
+    let still_asked = || last_query().lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|t| *t >= asked);
     if send {
         let sent = match (konsensus_message::Frame::PriceQuery { kind }).to_bytes() {
             Ok(frame) => state.transport.send_raw_frame(peer, &frame).await.map_err(|_| unknown()),
@@ -1470,8 +1495,8 @@ pub async fn peer_call_kind_price(state: &AppState, peer: &NodeId, kind: u16) ->
         };
         if let Err(e) = sent {
             let mut last = last_query().lock().unwrap_or_else(|e| e.into_inner());
-            if last.get(&(*peer, kind)) == Some(&asked) {
-                last.remove(&(*peer, kind));
+            if last.get(&key) == Some(&asked) {
+                last.remove(&key);
             }
             return Err(e);
         }
@@ -1491,7 +1516,10 @@ pub async fn peer_call_kind_price(state: &AppState, peer: &NodeId, kind: u16) ->
     .await
     .map_err(|_| unknown())?
     .map_err(|()| unknown())?;
-    let height = crate::error::chain_tip(state).await?;
+    let height = match observed {
+        Some(height) => height,
+        None => crate::error::chain_tip(state).await?,
+    };
     // A minute quote is the callee's payable price: the cache applies the same
     // floors the callee mints with, and no trust discount for kind 404. A full
     // table may have replaced the floored answer with a raw tariff.

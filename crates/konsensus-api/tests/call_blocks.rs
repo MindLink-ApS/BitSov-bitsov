@@ -143,7 +143,7 @@ async fn known_ln_peer_call_block_uses_undiscounted_bound_invoice_and_is_admitte
     let ln_pubkey = identity_invoice.bolt11.parse::<lightning_invoice::Bolt11Invoice>()
         .unwrap().recover_payee_pub_key().to_string();
     let transport = Arc::new(
-        common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
+        common::ConnectedStubTransport::answering(vec![peer], &state)
             .with_invoice_responder(move |_, amount| {
                 observed.fetch_add(1, Ordering::SeqCst);
                 let invoice = futures::executor::block_on(async {
@@ -307,10 +307,7 @@ async fn floored_minute_quote(category_fallback: bool, tariff: u64) {
     let mut state = common::test_state();
     let (_, identity) = konsensus_core::NodeIdentity::generate().unwrap();
     let peer = *identity.node_id();
-    let transport = std::sync::Arc::new(common::ConnectedStubTransport::new(
-        vec![peer],
-        state.invoice_requests.clone(),
-    ));
+    let transport = std::sync::Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state));
     std::sync::Arc::get_mut(&mut state).unwrap().transport = transport.clone();
     let (price, ()) = tokio::join!(
         calls::peer_call_kind_price(&state, &peer, 404),
@@ -368,7 +365,7 @@ async fn floored_minute_invoice_is_paid(category_fallback: bool, tariff: u64) {
         .unwrap().recover_payee_pub_key().to_string();
     let requests = state.invoice_requests.clone();
     let transport = Arc::new(
-        common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
+        common::ConnectedStubTransport::answering(vec![peer], &state)
             .with_invoice_responder(move |id, amount| {
                 observed.lock().unwrap().push(amount);
                 // The callee's mint check: only the current floored minute price.
@@ -673,10 +670,7 @@ async fn unpaid_expiry_notification_cannot_grant_media_even_if_dispatch_fails() 
 async fn block_price_queries_are_kind_specific_and_never_use_sender_tariff() {
     let mut state = common::test_state();
     let peer = NodeId::from_bytes([4; 32]);
-    let transport = std::sync::Arc::new(common::ConnectedStubTransport::new(
-        vec![peer],
-        state.invoice_requests.clone(),
-    ));
+    let transport = std::sync::Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state));
     std::sync::Arc::get_mut(&mut state).unwrap().transport = transport;
     let answer = async {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -731,7 +725,7 @@ async fn delayed_block_invoice(answer_age_ms: u64) {
     let invoices = Arc::new(AtomicUsize::new(0));
     let observed = invoices.clone();
     let transport = Arc::new(
-        common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
+        common::ConnectedStubTransport::answering(vec![peer], &state)
             .with_invoice_responder(move |_, amount| {
                 observed.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(2_500));
@@ -836,7 +830,7 @@ async fn hangup_during_dispatch_journal_save_does_not_charge_a_block() {
     let (_, identity) = konsensus_core::NodeIdentity::generate().unwrap();
     let peer = *identity.node_id();
     let transport = Arc::new(
-        common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
+        common::ConnectedStubTransport::answering(vec![peer], &state)
             .with_invoice_responder(move |_, amount| {
                 let invoice = futures::executor::block_on(payee.create_invoice(amount, "call block", 60)).unwrap();
                 Some(konsensus_api::state::InvoiceResponseData {
