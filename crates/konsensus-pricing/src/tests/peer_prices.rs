@@ -830,3 +830,42 @@ async fn an_answered_own_tariff_kind_survives_a_categories_only_table() {
     cache.update(peer, own, 886_002, 0, 0.0).await;
     assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_CALL_BLOCK).await, Some(8_000));
 }
+
+#[tokio::test]
+async fn an_answer_is_not_carried_once_the_category_price_changed() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(13);
+    cache.update(peer, categories_only(), 886_000, 0, 0.0).await;
+    cache.update_kind_price(peer, konsensus_core::kind::KIND_CALL_BLOCK, 50, 886_000).await;
+    // An older peer answers with its category price: a raised category
+    // means that answer is outdated.
+    let mut raised = categories_only();
+    raised.insert("realtime_signaling".to_string(), 80);
+    cache.update(peer, raised, 886_001, 0, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_CALL_BLOCK).await, None, "dropped: asked again");
+}
+
+#[tokio::test]
+async fn an_answer_older_than_the_table_max_age_is_not_carried() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(14);
+    cache.update(peer, categories_only(), 886_000, 0, 0.0).await;
+    cache.update_kind_price(peer, konsensus_core::kind::KIND_CALL_BLOCK, 50, 886_000).await;
+    // Carried while fresh, by any number of tables...
+    cache.update(peer, categories_only(), 886_001, 0, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_CALL_BLOCK).await, Some(50));
+    // ...but never past its own answer time plus the max age.
+    let past = Instant::now() - std::time::Duration::from_secs(CARRIED_ANSWER_MAX_AGE_SECS + 1);
+    cache.kind_answers.write().await.insert((peer, konsensus_core::kind::KIND_CALL_BLOCK), past);
+    cache.update(peer, categories_only(), 886_002, 0, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_CALL_BLOCK).await, None, "dropped: asked again");
+}
+
+#[tokio::test]
+async fn an_answer_before_any_table_is_carried_into_the_first() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(15);
+    cache.update_kind_price(peer, konsensus_core::kind::KIND_CALL_BLOCK, 50, 886_000).await;
+    cache.update(peer, categories_only(), 886_001, 0, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_CALL_BLOCK).await, Some(50));
+}

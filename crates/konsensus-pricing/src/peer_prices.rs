@@ -128,6 +128,10 @@ impl PeerPriceEntry {
 ///
 /// Shared between the control event handler (writer) and the compose
 /// endpoint (reader). Uses `RwLock` for read-heavy access pattern.
+/// How long a peer's answer for a kind with a tariff of its own is carried
+/// into its later tables that lack the kind's own key: the table max age.
+const CARRIED_ANSWER_MAX_AGE_SECS: u64 = 3600;
+
 pub struct PeerPriceCache {
     entries: RwLock<HashMap<NodeId, PeerPriceEntry>>,
     /// Latest local tip supplied by a freshness reader, never a peer's claim.
@@ -192,13 +196,24 @@ impl PeerPriceCache {
         // query for keeps that answer when a table without the kind's own key
         // (an older peer's, categories only) replaces the entry: the lookup
         // never prices it at the category, so dropping the answer would leave
-        // it unpriced (a live call's next block refused).
+        // it unpriced (a live call's next block refused). Only while the
+        // answer can still be the peer's price: answered within the table
+        // max age (never aged by the tables it is carried into), and the
+        // kind's category price unchanged, since an older peer's answer is
+        // its category price. Otherwise it is dropped and asked again.
         let mut prices = prices;
         if let Some(old) = entries.get(&peer_id) {
             let answers = self.kind_answers.read().await;
             for kind in crate::static_pricing::OWN_TARIFF_KINDS {
                 let key = kind_key(kind);
-                if !prices.contains_key(&key) && answers.contains_key(&(peer_id, kind)) {
+                let category = category_to_string(KindCategory::from_kind(kind));
+                let fresh = answers
+                    .get(&(peer_id, kind))
+                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(CARRIED_ANSWER_MAX_AGE_SECS));
+                // An entry made from the answer alone has no category price to
+                // compare: nothing shows a change, and the age bound holds.
+                let category_unchanged = old.prices.get(&category).is_none_or(|was| prices.get(&category) == Some(was));
+                if !prices.contains_key(&key) && fresh && category_unchanged {
                     if let Some(price) = old.prices.get(&key) {
                         prices.insert(key, *price);
                     }
