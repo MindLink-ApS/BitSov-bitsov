@@ -468,15 +468,19 @@ impl Node {
 			let mut bind_addrs = Vec::with_capacity(listening_addresses.len());
 
 			for listening_addr in listening_addresses {
-				let resolved_address = listening_addr.to_socket_addrs().map_err(|e| {
-					log_error!(
-						self.logger,
-						"Unable to resolve listening address: {:?}. Error details: {}",
-						listening_addr,
-						e,
-					);
-					Error::InvalidSocketAddress
-				})?;
+				let resolved_address = match listening_addr.to_socket_addrs() {
+					Ok(resolved_address) => resolved_address,
+					Err(e) => {
+						log_error!(
+							self.logger,
+							"Unable to resolve listening address: {:?}. Error details: {}",
+							listening_addr,
+							e,
+						);
+						self.stop_failed_start();
+						return Err(Error::InvalidSocketAddress);
+					},
+				};
 
 				bind_addrs.extend(resolved_address);
 			}
@@ -505,7 +509,14 @@ impl Node {
 				}
 
 				Ok(listeners)
-			})?;
+			});
+			let listeners = match listeners {
+				Ok(listeners) => listeners,
+				Err(e) => {
+					self.stop_failed_start();
+					return Err(e);
+				},
+			};
 
 			// Shared by all listeners, so the limit holds across listening addresses.
 			let connection_slots =
@@ -794,6 +805,23 @@ impl Node {
 		log_info!(self.logger, "Startup complete.");
 		*is_running_lock = true;
 		Ok(())
+	}
+
+	/// Undoes a `start()` that fails after spawning its background tasks.
+	///
+	/// `start()` spawns the wallet sync and other tasks before it binds the listening port, and
+	/// marks the node running only at the end. A later error would otherwise return with those
+	/// tasks alive: `stop()` and `Drop` see a node that is not running and return early, and the
+	/// tasks keep a wallet, ChannelManager and ChainMonitor alive beside any new node on the same
+	/// store. This sends the stop signal and ends them the way `stop()` does. The background
+	/// processor is spawned only after the last fallible step, so it is not running yet.
+	fn stop_failed_start(&self) {
+		log_error!(self.logger, "Startup failed after spawning background tasks; stopping them.");
+		let _ = self.stop_sender.send(());
+		self.runtime.abort_cancellable_background_tasks();
+		self.peer_manager.disconnect_all_peers();
+		self.runtime.wait_on_background_tasks();
+		self.chain_source.stop();
 	}
 
 	/// Disconnects all peers, stops all running background tasks, and shuts down [`Node`].
