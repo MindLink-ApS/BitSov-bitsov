@@ -48,7 +48,7 @@ impl MessageTransport for FailingDelivery {
     async fn disconnect(&self, _: &NodeId) -> Result<(), TransportError> { Ok(()) }
     async fn is_connected(&self, peer: &NodeId) -> bool { *peer == self.0 }
     /// The peer is connected on the link that delivered its Lightning key.
-    async fn peer_lightning_key_live(&self, peer: &NodeId) -> bool { *peer == self.0 }
+    fn peer_lightning_key_live(&self, peer: &NodeId, _key: &str) -> bool { *peer == self.0 }
     async fn connected_peers(&self) -> Vec<NodeId> { vec![self.0] }
 }
 

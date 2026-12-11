@@ -185,8 +185,8 @@ impl konsensus_core::traits::transport::MessageTransport for AnsweringTransport 
         self.inner.disconnect(peer).await
     }
     /// Passes through: the wrapped stub models the link.
-    async fn peer_lightning_key_live(&self, peer: &konsensus_core::NodeId) -> bool {
-        self.inner.peer_lightning_key_live(peer).await
+    fn peer_lightning_key_live(&self, peer: &konsensus_core::NodeId, key: &str) -> bool {
+        self.inner.peer_lightning_key_live(peer, key)
     }
     async fn is_connected(&self, peer: &konsensus_core::NodeId) -> bool {
         self.inner.is_connected(peer).await
@@ -290,8 +290,8 @@ impl konsensus_core::traits::transport::MessageTransport for PorchTransport {
         self.inner.disconnect(p).await
     }
     /// Passes through: the wrapped stub models the link.
-    async fn peer_lightning_key_live(&self, peer: &konsensus_core::NodeId) -> bool {
-        self.inner.peer_lightning_key_live(peer).await
+    fn peer_lightning_key_live(&self, peer: &konsensus_core::NodeId, key: &str) -> bool {
+        self.inner.peer_lightning_key_live(peer, key)
     }
     async fn is_connected(&self, p: &konsensus_core::NodeId) -> bool {
         self.inner.is_connected(p).await
@@ -384,8 +384,8 @@ impl konsensus_core::traits::transport::MessageTransport for PromotingTransport 
         self.inner.disconnect(peer).await
     }
     /// Passes through: the wrapped stub models the link.
-    async fn peer_lightning_key_live(&self, peer: &konsensus_core::NodeId) -> bool {
-        self.inner.peer_lightning_key_live(peer).await
+    fn peer_lightning_key_live(&self, peer: &konsensus_core::NodeId, key: &str) -> bool {
+        self.inner.peer_lightning_key_live(peer, key)
     }
     async fn is_connected(&self, peer: &konsensus_core::NodeId) -> bool {
         self.inner.is_connected(peer).await
@@ -540,8 +540,8 @@ impl konsensus_core::traits::transport::MessageTransport for WaitingTransport {
         self.inner.disconnect(p).await
     }
     /// Passes through: the wrapped stub models the link.
-    async fn peer_lightning_key_live(&self, peer: &konsensus_core::NodeId) -> bool {
-        self.inner.peer_lightning_key_live(peer).await
+    fn peer_lightning_key_live(&self, peer: &konsensus_core::NodeId, key: &str) -> bool {
+        self.inner.peer_lightning_key_live(peer, key)
     }
     async fn is_connected(&self, p: &konsensus_core::NodeId) -> bool {
         if !self.delay_invoice {
