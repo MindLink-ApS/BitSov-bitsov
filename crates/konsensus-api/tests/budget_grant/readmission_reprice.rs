@@ -93,7 +93,7 @@ impl MessageTransport for Contact {
             let price = self.price.load(Ordering::SeqCst);
             let description = if admission { format!("konsensus:{request_id}:message={price}") } else { "konsensus message".into() };
             let invoice = self.payee.create_invoice(if admission { price } else { amount_msat }, &description, 55).await.unwrap();
-            Ok(InvoiceResponseData { recipient: self.peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
+            Ok(InvoiceResponseData { payee_binding: None, recipient: self.peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
         };
         self.requests.lock().await.remove(&request_id).unwrap().send(outcome).unwrap();
         Ok(())

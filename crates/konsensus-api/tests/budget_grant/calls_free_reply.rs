@@ -26,6 +26,7 @@ pub(super) async fn awaiting_device(on: bool, peer_caps: &[&str], call_id: &str)
             let bolt11 = create_test_bolt11(amount);
             let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
             Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
                 payment_hash: invoice.payment_hash().to_string(), recipient: peer, bolt11,
             })
         }));

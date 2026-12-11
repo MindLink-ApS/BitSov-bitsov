@@ -160,6 +160,7 @@ async fn invoice_call_site_subscribes_before_dispatch() {
         .with_invoice_responder(move |_, amount| {
             assert_eq!(amount, 2000);
             Some(InvoiceResponseData {
+                payee_binding: None,
                 recipient: peer,
                 bolt11: invoice.bolt11.clone(),
                 payment_hash: invoice.payment_hash.clone(),
@@ -229,6 +230,7 @@ async fn operation_dispatch_hint_is_consumed(keysend: bool) {
         .with_invoice_responder(move |_, amount| {
             assert_eq!(amount, 1000);
             Some(InvoiceResponseData {
+                payee_binding: None,
                 recipient: peer,
                 payment_hash: invoice.payment_hash.clone(),
                 bolt11: invoice.bolt11.clone(),

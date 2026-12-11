@@ -1000,6 +1000,11 @@ impl konsensus_core::traits::transport::MessageTransport for PacedTransport {
     async fn is_connected(&self, peer: &NodeId) -> bool {
         peer == &self.peer && self.online.load(Ordering::SeqCst)
     }
+    /// Online, the peer's link delivered its Lightning key (this mock models
+    /// resends, not admission).
+    fn peer_lightning_key_live(&self, peer: &NodeId, _key: &str) -> bool {
+        peer == &self.peer && self.online.load(Ordering::SeqCst)
+    }
     async fn connected_peers(&self) -> Vec<NodeId> {
         if self.online.load(Ordering::SeqCst) { vec![self.peer] } else { Vec::new() }
     }
@@ -1193,6 +1198,10 @@ impl konsensus_core::traits::transport::MessageTransport for ReceiptTransport {
     async fn is_connected(&self, peer: &NodeId) -> bool {
         peer == &self.peer
     }
+    /// The peer is connected on the link that delivered its Lightning key.
+    fn peer_lightning_key_live(&self, peer: &NodeId, _key: &str) -> bool {
+        peer == &self.peer
+    }
     async fn connected_peers(&self) -> Vec<NodeId> {
         vec![self.peer]
     }
@@ -1272,6 +1281,7 @@ async fn invoice_hash_saved_before_dispatch_recovers_a_lost_settlement_response(
                     futures::executor::block_on(payee.create_invoice(amount, "crash invoice", 60))
                         .unwrap();
                 Some(konsensus_api::state::InvoiceResponseData {
+                    payee_binding: None,
                     recipient: peer,
                     bolt11: invoice.bolt11,
                     payment_hash: invoice.payment_hash,

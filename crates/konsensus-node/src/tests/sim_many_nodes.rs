@@ -337,6 +337,7 @@ async fn start_node(spec: Spec<'_>) -> SimNode {
 
     let state = Arc::new(konsensus_api::AppState {
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: false,
         starter: Default::default(),
         identity: Arc::clone(&identity),
         storage: Arc::clone(&storage),

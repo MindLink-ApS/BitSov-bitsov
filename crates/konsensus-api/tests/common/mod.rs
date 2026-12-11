@@ -1618,6 +1618,9 @@ pub fn test_state() -> Arc<AppState> {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        // These fixtures answer invoice requests without a payee binding;
+        // tests/invoice_payee_binding.rs covers the default (refusing) mode.
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -1702,6 +1705,7 @@ pub fn test_state_with_storage_and_cipher(storage: Arc<dyn Storage>) -> Arc<AppS
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -1764,6 +1768,7 @@ pub fn test_state_with_storage(storage: Arc<dyn Storage>) -> Arc<AppState> {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -1836,6 +1841,7 @@ pub fn test_state_with_content_dir(dir: std::path::PathBuf) -> Arc<AppState> {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -1898,6 +1904,7 @@ pub fn test_state_with_data_dir(dir: std::path::PathBuf) -> Arc<AppState> {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -1951,6 +1958,16 @@ pub struct ConnectedStubTransport {
     /// Invoice requests whose purpose starts with one of these are sent, but
     /// their pending answer channel is dropped without an answer.
     pub drop_answer_for: std::sync::Mutex<Vec<String>>,
+    /// The key each connected peer's current link delivered and that was
+    /// verified, for peers whose link is modelled explicitly: `None` after a
+    /// reconnect on which the peer sent no fresh Lightning info. A connected
+    /// peer without an entry models a live, privileged link that delivered
+    /// the key it is paid at.
+    pub live_lightning_keys: std::sync::Mutex<HashMap<NodeId, Option<String>>>,
+    /// Count of liveness checks after which every peer's link is dropped (its
+    /// key no longer live), to model a reconnect between two checks.
+    pub drop_links_after_checks: std::sync::Mutex<Option<usize>>,
+    pub liveness_checks: std::sync::atomic::AtomicUsize,
     /// Answers a message-kind `PriceQuery` as a connected contact does: see
     /// [`ConnectedStubTransport::answering`]. `None` is a silent peer.
     pub price_answers: std::sync::Mutex<Option<Arc<PriceAnswers>>>,
@@ -1989,6 +2006,9 @@ impl ConnectedStubTransport {
             invoice_refuser: None,
             fail_send_for: std::sync::Mutex::new(Vec::new()),
             drop_answer_for: std::sync::Mutex::new(Vec::new()),
+            live_lightning_keys: std::sync::Mutex::new(HashMap::new()),
+            drop_links_after_checks: std::sync::Mutex::new(None),
+            liveness_checks: std::sync::atomic::AtomicUsize::new(0),
             price_answers: std::sync::Mutex::new(None),
         }
     }
@@ -2021,6 +2041,23 @@ impl ConnectedStubTransport {
             pricing: Arc::clone(&state.pricing),
             chain: Arc::clone(&state.chain),
         }));
+    }
+
+    /// `peer` reconnected without sending its Lightning info again: a key kept
+    /// from its earlier link is no longer live.
+    pub fn reconnect_without_lightning_info(&self, peer: NodeId) {
+        self.live_lightning_keys.lock().unwrap().insert(peer, None);
+    }
+
+    /// `peer` sent `key` on the current link and it was verified.
+    pub fn deliver_lightning_info(&self, peer: NodeId, key: &str) {
+        self.live_lightning_keys.lock().unwrap().insert(peer, Some(key.to_owned()));
+    }
+
+    /// The link drops after `checks` more liveness checks.
+    pub fn drop_links_after_liveness_checks(&self, checks: usize) {
+        *self.drop_links_after_checks.lock().unwrap() =
+            Some(self.liveness_checks.load(std::sync::atomic::Ordering::SeqCst) + checks);
     }
 
     /// See [`ConnectedStubTransport::invoice_refuser`].
@@ -2079,6 +2116,15 @@ impl MessageTransport for ConnectedStubTransport {
 
     async fn is_connected(&self, peer: &NodeId) -> bool {
         self.connected.lock().unwrap().contains(peer)
+    }
+
+    fn peer_lightning_key_live(&self, peer: &NodeId, key: &str) -> bool {
+        let checks = self.liveness_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.drop_links_after_checks.lock().unwrap().is_some_and(|after| checks >= after) {
+            return false;
+        }
+        self.connected.lock().unwrap().contains(peer)
+            && self.live_lightning_keys.lock().unwrap().get(peer).is_none_or(|live| live.as_deref() == Some(key))
     }
 
     async fn connected_since(&self, peer: &NodeId) -> Option<std::time::Instant> {
@@ -2295,6 +2341,7 @@ pub fn test_state_with_gossip() -> Arc<AppState> {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -2563,6 +2610,7 @@ pub fn test_state_with_lightning_and_storage(
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,

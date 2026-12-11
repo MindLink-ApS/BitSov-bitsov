@@ -678,6 +678,7 @@ async fn device_approved_first_contact_compose_pays_and_consumes_once() {
             ))
             .unwrap();
             Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
                 recipient: peer,
                 bolt11: invoice.bolt11,
                 payment_hash: invoice.payment_hash,

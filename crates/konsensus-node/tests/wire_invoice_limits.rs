@@ -43,6 +43,7 @@ fn signed_bolt11_with_many_route_hints_fits_wire_cap() {
         request_id: "route-hints".into(),
         bolt11: bolt11.clone(),
         payment_hash: "2a".repeat(32),
+        payee_binding: None,
     };
     assert!(
         matches!(Frame::from_bytes(&frame.to_bytes().unwrap()).unwrap(),

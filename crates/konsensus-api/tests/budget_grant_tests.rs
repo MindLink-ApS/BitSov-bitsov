@@ -1720,6 +1720,7 @@ async fn invoice_fee_refusal_releases_message_reservation() {
                 let bolt11 = create_test_bolt11(amount);
                 let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
                 Some(konsensus_api::state::InvoiceResponseData {
+                    payee_binding: None,
                     payment_hash: invoice.payment_hash().to_string(),
                     recipient: peer,
                     bolt11,
@@ -1815,6 +1816,10 @@ impl konsensus_core::traits::transport::MessageTransport for HoldPaidSend {
         Ok(())
     }
     async fn is_connected(&self, peer: &NodeId) -> bool {
+        peer == &self.0
+    }
+    /// The peer is connected on the link that delivered its Lightning key.
+    fn peer_lightning_key_live(&self, peer: &NodeId, _key: &str) -> bool {
         peer == &self.0
     }
     async fn connected_peers(&self) -> Vec<NodeId> {

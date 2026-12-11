@@ -52,6 +52,7 @@ async fn file_and_calendar_queue_failures_report_settlement_and_preserve_reconci
                         futures::executor::block_on(payee.create_invoice(amount, "delivery", 60))
                             .unwrap();
                     Some(konsensus_api::state::InvoiceResponseData {
+                        payee_binding: None,
                         recipient: if fanout
                             && invoice_index.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
                         {

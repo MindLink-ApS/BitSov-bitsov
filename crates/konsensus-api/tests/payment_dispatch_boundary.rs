@@ -122,6 +122,7 @@ async fn a_hangup_while_a_call_payment_is_being_prepared_is_never_paid_afterward
                 let invoice =
                     futures::executor::block_on(payee.create_invoice(amount, "call block", 60)).unwrap();
                 Some(InvoiceResponseData {
+                    payee_binding: None,
                     recipient: peer,
                     bolt11: invoice.bolt11,
                     payment_hash: invoice.payment_hash,
@@ -293,6 +294,7 @@ async fn a_binding_that_cannot_be_read_at_dispatch_refuses_the_invoice_as_not_di
             .with_invoice_responder(move |_, amount| {
                 assert_eq!(amount, 1000);
                 Some(InvoiceResponseData {
+                    payee_binding: None,
                     recipient,
                     bolt11: invoice.bolt11.clone(),
                     payment_hash: invoice.payment_hash.clone(),

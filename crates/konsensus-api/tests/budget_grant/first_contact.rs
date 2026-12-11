@@ -38,7 +38,7 @@ async fn stranger_with_sessions(establish: bool, store: Option<Arc<FlakySessionS
                     session.initiate_session(&peer, &target_session.prekey_bundle().await).await.unwrap();
                 });
             }
-            Some(konsensus_api::state::InvoiceResponseData { recipient: peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
+            Some(konsensus_api::state::InvoiceResponseData { payee_binding: None, recipient: peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
         });
     fx.state = Arc::new(AppState { lightning: sender.clone(), transport: Arc::new(transport), ..(*fx.state).clone() });
     (fx, sender, target, requests)
@@ -193,7 +193,7 @@ async fn revoking_grant_while_admission_quote_is_pending_prevents_payment() {
     assert_eq!(fx.used(), 4000, "aggregate must already be durably reserved");
     fx.service.revoke_grants(Some(&fx.client_id)).unwrap();
     let invoice = target.create_invoice(2000, &format!("konsensus:{id}:message=2000"), 55).await.unwrap();
-    response.send(Ok(konsensus_api::state::InvoiceResponseData { recipient:peer, bolt11:invoice.bolt11, payment_hash:invoice.payment_hash })).unwrap();
+    response.send(Ok(konsensus_api::state::InvoiceResponseData { payee_binding: None, recipient:peer, bolt11:invoice.bolt11, payment_hash:invoice.payment_hash })).unwrap();
     let (status, body) = request.await.unwrap();
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "budget_exceeded");

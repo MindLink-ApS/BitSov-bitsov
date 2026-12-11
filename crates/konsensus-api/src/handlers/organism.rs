@@ -266,6 +266,9 @@ pub struct MembraneResponse {
     pub events: Vec<Arc<MembraneEvent>>,
     /// Anonymous pre-payment counts; no event storage or identity keys.
     pub pre_payment_refusals: crate::membrane::PrePaymentRefusals,
+    /// This node's own invoice payments decided by the contact's payee
+    /// binding, since start: refusals by reason and unbound payments made.
+    pub invoice_payee: crate::membrane::InvoicePayeeCounts,
 }
 
 /// `GET /api/v1/membrane?since=&limit=` — recent admission decisions from the
@@ -280,6 +283,7 @@ async fn membrane(
     let (events, totals) = log.read(q.since, limit);
     Json(MembraneResponse {
         pre_payment_refusals: log.pre_payment_refusals(),
+        invoice_payee: log.invoice_payee_counts(),
         capacity: log.capacity(),
         totals,
         events,

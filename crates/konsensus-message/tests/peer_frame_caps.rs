@@ -81,6 +81,18 @@ string_cap!(
     128
 );
 string_cap!(
+    invoice_response_payee_binding_ln_pubkey,
+    json!({"InvoiceResponse": {"request_id": "id", "bolt11": "invoice", "payment_hash": "00", "payee_binding": {"ln_pubkey": "", "sig_hex": ""}}}),
+    "/InvoiceResponse/payee_binding/ln_pubkey",
+    130
+);
+string_cap!(
+    invoice_response_payee_binding_sig_hex,
+    json!({"InvoiceResponse": {"request_id": "id", "bolt11": "invoice", "payment_hash": "00", "payee_binding": {"ln_pubkey": "", "sig_hex": ""}}}),
+    "/InvoiceResponse/payee_binding/sig_hex",
+    128
+);
+string_cap!(
     invoice_error_request_id,
     json!({"InvoiceError": {"request_id": "id", "reason": ""}}),
     "/InvoiceError/request_id",
@@ -332,6 +344,7 @@ fn admission_invoice_ids_still_decode_in_request_response_and_error() {
             request_id: request_id.clone(),
             bolt11: "lnbc".into(),
             payment_hash: "00".repeat(32),
+            payee_binding: None,
         },
         Frame::InvoiceError {
             request_id,

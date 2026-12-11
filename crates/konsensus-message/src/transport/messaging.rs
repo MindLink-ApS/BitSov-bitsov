@@ -379,6 +379,29 @@ impl NoiseTransport {
         privileged
     }
 
+    /// The Lightning key the current connection to `peer` delivered and the
+    /// session handler verified, while that connection is open and
+    /// privileged. The peer sends its key only to a connection it
+    /// privileges, so a key from an earlier connection says nothing about
+    /// whether it still admits us. Does not wait: when the peer table is
+    /// being written, answers none, so a caller asks for an invoice instead.
+    pub fn live_lightning_key(&self, peer: &NodeId) -> Option<String> {
+        self.peers.try_read().ok()?.get(peer)?.live_lightning_key()
+    }
+
+    /// After verifying the key in a Lightning info frame from the connection
+    /// of `generation`, confirm it (or, for a key that did not verify, clear
+    /// it) as that connection's live key. Ignored if that connection is no
+    /// longer the current one. Returns whether it was recorded.
+    pub async fn confirm_lightning_key(&self, peer: &NodeId, generation: Instant, key: Option<&str>) -> bool {
+        let peers = self.peers.read().await;
+        let Some(conn) = peers.get(peer).filter(|c| c.connected_at == generation && !c.is_closed()) else {
+            return false;
+        };
+        conn.set_live_lightning_key(key);
+        true
+    }
+
     /// Settled peers and their connection generation, without waiting on any
     /// writer. Reconnects and newly privileged contacts need the current share.
     pub async fn privileged_connections(&self) -> Vec<(NodeId, Instant)> {
@@ -746,7 +769,7 @@ pub(super) fn spawn_reader_task(
                         warn!(peer = %peer_id, error = %e, "failed to send InvoiceRequested control event");
                     }
                 }
-                Frame::InvoiceResponse { request_id, bolt11, payment_hash } => {
+                Frame::InvoiceResponse { request_id, bolt11, payment_hash, payee_binding } => {
                     debug!(
                         peer = %peer_id,
                         %request_id,
@@ -758,6 +781,7 @@ pub(super) fn spawn_reader_task(
                             request_id,
                             bolt11,
                             payment_hash,
+                            payee_binding,
                         })
                         .await
                     {

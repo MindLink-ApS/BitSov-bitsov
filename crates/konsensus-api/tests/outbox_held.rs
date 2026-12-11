@@ -787,7 +787,7 @@ mod readmission_ceiling {
                     format!("konsensus:{request_id}:message={}", self.signed_message_msat.load(Ordering::SeqCst))
                 } else { "message".into() };
                 let invoice = self.payee.create_invoice(amount_msat, &description, 55).await.unwrap();
-                Ok(InvoiceResponseData { recipient: *peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
+                Ok(InvoiceResponseData { payee_binding: None, recipient: *peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
             };
             if let Some(tx) = self.pending.lock().await.remove(&request_id) {
                 let _ = tx.send(result);

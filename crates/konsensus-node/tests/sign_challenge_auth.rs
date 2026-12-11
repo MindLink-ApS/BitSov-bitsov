@@ -32,6 +32,7 @@ async fn owner_router(identity: Arc<NodeIdentity>) -> axum::Router {
     let audit = tempfile::NamedTempFile::new().unwrap();
     let state = Arc::new(konsensus_api::AppState {
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: false,
         starter: Default::default(),
         message_runtime: Default::default(),
         file_staging: Default::default(),

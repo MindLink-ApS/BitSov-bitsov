@@ -36,7 +36,7 @@ async fn owner_compose(kind: u16, plaintext: &str, cap: Option<u64>) -> (StatusC
                     payee.create_invoice(2000, &format!("konsensus:{request_id}:message=2000"), 55),
                 )
                 .unwrap();
-                Some(InvoiceResponseData { recipient: peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
+                Some(InvoiceResponseData { payee_binding: None, recipient: peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
             },
         ),
     );

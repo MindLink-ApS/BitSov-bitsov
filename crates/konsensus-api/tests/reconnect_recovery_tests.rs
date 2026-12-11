@@ -119,6 +119,7 @@ impl MessageTransport for RefusingTransport {
                     let bolt11 = common::create_test_bolt11(amount_msat);
                     let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
                     Ok(InvoiceResponseData {
+                        payee_binding: None,
                         recipient: peer,
                         bolt11,
                         payment_hash: invoice.payment_hash().to_string(),
