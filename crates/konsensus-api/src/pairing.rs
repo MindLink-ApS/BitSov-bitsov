@@ -965,6 +965,10 @@ struct ReservationAuthority<'a> {
     /// Change the ledger in memory only: the caller persists (or rolls back)
     /// this reservation together with others under the same lock.
     in_memory: bool,
+    /// A first contact the owner confirmed at this total: the call is bounded
+    /// by that total instead of the messaging cap
+    /// (`GrantBudget::first_contact_per_call_max_msat`).
+    first_contact_total_msat: Option<u64>,
 }
 
 /// Consumed, single-use authorization. Its grant identity survives the handoff
@@ -3768,7 +3772,10 @@ impl PairingService {
         } else if authority.payment {
             Ok(())
         } else {
-            let max_msat = offer_limit.unwrap_or_else(|| budget.messaging_per_call_max_msat());
+            let max_msat = offer_limit.unwrap_or_else(|| match authority.first_contact_total_msat {
+                Some(total) => budget.first_contact_per_call_max_msat(total),
+                None => budget.messaging_per_call_max_msat(),
+            });
             charges
                 .iter()
                 .try_fold(0u64, |total, charge| {
@@ -3782,6 +3789,9 @@ impl PairingService {
         let reserved = purpose_limit.and_then(|()| match (hold_ceiling, offer_limit) {
             (Some(ceiling), _) => budget.reserve_call_at(&charges, ceiling, now),
             (None, Some(_)) => budget.reserve_call_at(&charges, offer_msat, now),
+            (None, None) if authority.first_contact_total_msat.is_some() => {
+                budget.reserve_first_contact_at(&charges, now)
+            }
             (None, None) => budget.reserve_at(&charges, now),
         });
         if let Err(refusal) = reserved {
@@ -3952,7 +3962,9 @@ impl PairingService {
         };
         let epoch = grant.epoch;
         let budget = grant.budget.as_ref().ok_or(BudgetRefusal::NoGrant)?;
-        let max_msat = budget.messaging_per_call_max_msat();
+        // The confirmed total is this call's ceiling (never above the first
+        // contact maximum or the grant's per-call term), not the messaging cap.
+        let max_msat = budget.first_contact_per_call_max_msat(max_total_msat);
         if max_total_msat > max_msat {
             return Err(BudgetRefusal::PerCall { max_msat });
         }
@@ -4227,7 +4239,12 @@ impl PairingService {
             return Err(BudgetRefusal::NoGrant);
         };
         let message_top_up = quoted_message_all_in.saturating_sub(old_message);
-        let max_msat = budget.messaging_per_call_max_msat();
+        // A confirmed first contact is bounded by its approved total; a
+        // budgeted contact's re-admission keeps the messaging cap.
+        let max_msat = match confirmed {
+            Some(total) => budget.first_contact_per_call_max_msat(total),
+            None => budget.messaging_per_call_max_msat(),
+        };
         let need = message_top_up
             .checked_add(admission_all_in)
             .ok_or(BudgetRefusal::PerCall { max_msat })?;
@@ -4256,13 +4273,17 @@ impl PairingService {
                 .budget
                 .as_mut()
                 .ok_or(BudgetRefusal::NoGrant)?;
-            if let Err(e) = budget.reserve_at(
-                &[Charge {
-                    recipient: recipient.clone(),
-                    amount_msat: message_top_up,
-                }],
-                chrono::Utc::now().timestamp(),
-            ) {
+            let top_up = [Charge {
+                recipient: recipient.clone(),
+                amount_msat: message_top_up,
+            }];
+            let now = chrono::Utc::now().timestamp();
+            let reserved = if confirmed.is_some() {
+                budget.reserve_first_contact_at(&top_up, now)
+            } else {
+                budget.reserve_at(&top_up, now)
+            };
+            if let Err(e) = reserved {
                 inner.file.grants[grant_idx].budget = before;
                 return Err(e);
             }
@@ -4286,6 +4307,7 @@ impl PairingService {
             ReservationAuthority {
                 expected_op_id: Some(&parent.op_id),
                 operation,
+                first_contact_total_msat: confirmed,
                 ..Default::default()
             },
             || chrono::Utc::now().timestamp(),
@@ -4340,6 +4362,7 @@ impl PairingService {
             ReservationAuthority {
                 expected_op_id: Some(&approval.budget_op_id),
                 operation,
+                first_contact_total_msat: Some(approval.max_total_msat),
                 ..Default::default()
             },
             || chrono::Utc::now().timestamp(),

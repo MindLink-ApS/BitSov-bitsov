@@ -109,7 +109,18 @@ pub struct FirstContactApprovalStatus {
     pub approval: Option<FirstContactGrant>,
 }
 
-/// Ceiling for every non-payment call (including fan-out and routing fees).
+/// Who set a grant's per-call term ([`GrantBudget::per_call_source`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PerCallSource {
+    /// The owner approved it (console or allowance grant).
+    Owner,
+    /// The node wrote it (relation grant).
+    System,
+}
+
+/// Ceiling for every non-payment call (including fan-out and routing fees),
+/// except a first contact the owner confirmed: that call is bounded by its
+/// approved total instead ([`GrantBudget::first_contact_per_call_max_msat`]).
 pub const MESSAGING_PER_CALL_MAX_MSAT: u64 = 6_000;
 
 /// Longest a spend grant may live: 24 hours. Also the default.
@@ -525,7 +536,20 @@ impl GrantBudget {
 
     /// [`Self::reserve`], first holding a relation grant to its envelopes.
     pub fn reserve_at(&mut self, charges: &[Charge], now: i64) -> Result<(), BudgetRefusal> {
-        self.reserve_bounded(charges, None, now)
+        self.reserve_bounded(charges, None, true, now)
+    }
+
+    /// [`Self::reserve_at`] for part of a first contact the owner confirmed,
+    /// already held to [`Self::first_contact_per_call_max_msat`] by the
+    /// caller. The stored per-call term binds only where the owner set it;
+    /// every other bound applies as for any reservation.
+    pub(crate) fn reserve_first_contact_at(
+        &mut self,
+        charges: &[Charge],
+        now: i64,
+    ) -> Result<(), BudgetRefusal> {
+        let owner_per_call = self.per_call_source() == PerCallSource::Owner;
+        self.reserve_bounded(charges, None, owner_per_call, now)
     }
 
     /// [`Self::reserve_at`] for a call's hold or offer. `per_payment_msat` is
@@ -541,7 +565,7 @@ impl GrantBudget {
         per_payment_msat: u64,
         now: i64,
     ) -> Result<(), BudgetRefusal> {
-        self.reserve_bounded(charges, Some(per_payment_msat), now)
+        self.reserve_bounded(charges, Some(per_payment_msat), false, now)
     }
 
     /// The most one call payment (a hold's block or an offer) may carry, msat:
@@ -575,6 +599,7 @@ impl GrantBudget {
         &mut self,
         charges: &[Charge],
         per_payment_msat: Option<u64>,
+        per_call_bound: bool,
         now: i64,
     ) -> Result<(), BudgetRefusal> {
         if let Some(largest) = per_payment_msat {
@@ -637,8 +662,8 @@ impl GrantBudget {
             return Err(BudgetRefusal::VelocityLimit);
         }
         match per_payment_msat {
-            None => self.reserve(charges)?,
-            Some(_) => self.reserve_within(charges, false)?,
+            None if per_call_bound => self.reserve(charges)?,
+            _ => self.reserve_within(charges, false)?,
         }
         if count > 0 {
             self.breaker_state
@@ -805,6 +830,34 @@ impl GrantBudget {
     /// Keep stored terms intact: payment authority and signed receipts use them.
     pub(crate) fn messaging_per_call_max_msat(&self) -> u64 {
         self.per_call_max_msat.min(MESSAGING_PER_CALL_MAX_MSAT)
+    }
+
+    /// Who set [`Self::per_call_max_msat`]. Derived from the grant's kind,
+    /// never from the value: an owner console or allowance grant carries the
+    /// per-call term the owner approved; a relation grant's is written by the
+    /// node ([`Self::open_envelope`] sets it to the messaging cap), and its
+    /// envelopes' per-act maxima are what the owner's device signed.
+    pub(crate) fn per_call_source(&self) -> PerCallSource {
+        if self.recipients_only {
+            PerCallSource::System
+        } else {
+            PerCallSource::Owner
+        }
+    }
+
+    /// Ceiling for a first-contact call (admission, first message and their
+    /// routing fees) the owner confirmed at `approved_total_msat`: that total,
+    /// never above [`FIRST_CONTACT_MAX_MSAT`], and the grant's per-call term
+    /// only where the owner set it ([`Self::per_call_source`]). It replaces
+    /// [`MESSAGING_PER_CALL_MAX_MSAT`] for that call only. What is left of the
+    /// budget, recipient budgets, envelopes and breakers still apply when the
+    /// call is reserved.
+    pub(crate) fn first_contact_per_call_max_msat(&self, approved_total_msat: u64) -> u64 {
+        let ceiling = approved_total_msat.min(FIRST_CONTACT_MAX_MSAT);
+        match self.per_call_source() {
+            PerCallSource::Owner => ceiling.min(self.per_call_max_msat),
+            PerCallSource::System => ceiling,
+        }
     }
 
     /// Budget left, msat.
@@ -1668,5 +1721,31 @@ mod breaker_boundaries {
         let mut terms = GrantTerms::new(1_000);
         terms.breakers.max_payments_per_minute = 0;
         assert!(terms.normalized().is_err());
+    }
+
+    #[test]
+    fn a_system_written_per_call_term_does_not_bound_a_first_contact() {
+        // A relation grant's per-call term is the node's messaging cap, not
+        // the owner's: a confirmed first contact is bounded by its total.
+        let mut relation = GrantBudget::relations();
+        relation.open_envelope("aa", 200_000, 10_000, i64::MAX);
+        assert_eq!(relation.per_call_max_msat, MESSAGING_PER_CALL_MAX_MSAT);
+        assert_eq!(relation.per_call_source(), PerCallSource::System);
+        assert_eq!(relation.first_contact_per_call_max_msat(9_000), 9_000);
+        let first_contact = [Charge { recipient: "aa".into(), amount_msat: 9_000 }];
+        assert!(matches!(
+            relation.reserve_at(&first_contact, 1),
+            Err(BudgetRefusal::PerCall { max_msat: 6_000 })
+        ));
+        relation.reserve_first_contact_at(&first_contact, 1).unwrap();
+        // The envelope's per-act maximum still binds.
+        let over_act = [Charge { recipient: "aa".into(), amount_msat: 10_001 }];
+        assert!(relation.reserve_first_contact_at(&over_act, 1).is_err());
+        // An owner-set per-call term does bound it, and so does the maximum.
+        let owner = GrantBudget::from_terms(&GrantTerms::new(1_000_000).per_call(5_000));
+        assert_eq!(owner.per_call_source(), PerCallSource::Owner);
+        assert_eq!(owner.first_contact_per_call_max_msat(9_000), 5_000);
+        let open = GrantBudget::from_terms(&GrantTerms::new(1_000_000));
+        assert_eq!(open.first_contact_per_call_max_msat(500_000), FIRST_CONTACT_MAX_MSAT);
     }
 }

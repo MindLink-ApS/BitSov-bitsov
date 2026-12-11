@@ -2747,12 +2747,17 @@ async fn three_hop_line_with(recover: bool, stranger: bool) {
                     open
                 }) as Arc<dyn Fn() -> bool + Send + Sync>
             });
-        let wallet = Arc::new(
-            LdkProvider::new_with_work_admission(config, admission)
-                .await
-                .unwrap()
-                .with_routing_fee_policy(routed_fee_policy()),
-        );
+        // The stranger's first contact runs at the default routing fee policy
+        // (5,000 msat floor per payment): its quote is over the 6,000 msat
+        // messaging cap, inside the total the owner confirms for it.
+        let provider = LdkProvider::new_with_work_admission(config, admission)
+            .await
+            .unwrap();
+        let wallet = Arc::new(if stranger {
+            provider
+        } else {
+            provider.with_routing_fee_policy(routed_fee_policy())
+        });
         chain.fund(wallet.node()).await;
         wallets.push(wallet);
     }
@@ -2955,7 +2960,7 @@ async fn three_hop_line_with(recover: bool, stranger: bool) {
                         false,
                     )
                     .await;
-                println!("STRANGER FIRST CONTACT status={status} body={body}");
+                println!("STRANGER FIRST CONTACT status={status} quote_msat={} body={body}", quote["total_msat"]);
                 // D's admission invoice carries its C->D hint, which starts at
                 // C, a sharer: A reaches it over C's share (B->C) and pays.
                 assert_eq!(status, StatusCode::OK, "{body}");
