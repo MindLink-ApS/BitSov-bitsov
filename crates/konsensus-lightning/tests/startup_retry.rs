@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::{extract::State, http::StatusCode, routing::get, Router};
 use konsensus_core::traits::lightning::{LightningError, LightningProvider};
-use konsensus_lightning::{LdkConfig, LdkProvider};
+use konsensus_lightning::{LdkConfig, LdkProvider, RecoveringLightning};
 
 struct Fixture {
     url: String,
@@ -403,6 +403,93 @@ async fn occupied_listening_port_is_config_error_without_retry() {
     let log = std::fs::read_to_string(cfg.storage_dir.join("ldk_node.log")).unwrap();
     assert_eq!(log.matches("Starting up LDK Node with node ID").count(), 1);
     assert!(!log.contains("Startup complete."));
+}
+
+/// A bind failure comes after LDK's `start()` has spawned its sync tasks, which
+/// `stop()` cannot reach. Recovery must not build a second node on the same
+/// store: exactly one start, and a config error instead of "offline".
+async fn assert_one_start_without_retry(cfg: LdkConfig) {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&attempts);
+    let factory_cfg = cfg.clone();
+    let result = RecoveringLightning::new(
+        move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            let cfg = factory_cfg.clone();
+            async move {
+                LdkProvider::new(cfg)
+                    .await
+                    .map(|provider| Arc::new(provider) as Arc<dyn LightningProvider>)
+            }
+        },
+        Default::default(),
+    )
+    .await;
+    // Recovery retries ChainSourceUnavailable after 5 s; wait past that.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "a start that failed after spawning its tasks was retried on the same store"
+    );
+    let err = match result {
+        Ok(_) => panic!("an occupied listening port must fail startup, not enter recovery"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("BOOT_INVALID_CONFIG"), "{err}");
+    assert!(err.to_string().contains("available port"), "{err}");
+    let log = std::fs::read_to_string(cfg.storage_dir.join("ldk_node.log")).unwrap();
+    assert_eq!(log.matches("Starting up LDK Node with node ID").count(), 1);
+    assert!(!log.contains("Startup complete."));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bitcoind_occupied_listening_port_is_config_error_without_retry() {
+    let core = Fixture::core("regtest").await;
+    let explorer = Fixture::new(0, false).await;
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cookie = dir.path().join("cookie");
+    std::fs::write(&cookie, "user:NO_RETRY_SECRET").unwrap();
+    let mut cfg = config(&dir, &explorer.url);
+    cfg.network = "regtest".into();
+    cfg.listening_address = Some(occupied.local_addr().unwrap().to_string());
+    cfg.bitcoind = Some(
+        serde_json::from_value(serde_json::json!({
+            "rpc_host": "127.0.0.1",
+            "rpc_port": core.url.rsplit(':').next().unwrap().parse::<u16>().unwrap(),
+            "cookie_file": cookie,
+        }))
+        .unwrap(),
+    );
+    assert_one_start_without_retry(cfg).await;
+    assert_eq!(explorer.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(explorer.background_requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn electrum_occupied_listening_port_is_config_error_without_retry() {
+    let electrum =
+        electrum_fixture::Fixture::new(|request| match request["method"].as_str().unwrap() {
+            "server.version" => serde_json::json!({"result":["bitsov-fixture", "1.4"]}),
+            "blockchain.estimatefee" => serde_json::json!({"result":0.00002}),
+            "blockchain.block.header" if request["params"][0] == 0 => {
+                serde_json::json!({"result": genesis_header(bitcoin::Network::Regtest)})
+            }
+            _ => serde_json::json!({"error":{"code":-1,"message":"unavailable"}}),
+        })
+        .await;
+    let explorer = Fixture::new(0, false).await;
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir, &explorer.url);
+    cfg.network = "regtest".into();
+    cfg.listening_address = Some(occupied.local_addr().unwrap().to_string());
+    cfg.electrum =
+        Some(serde_json::from_value(serde_json::json!({"server_url": electrum.url})).unwrap());
+    assert_one_start_without_retry(cfg).await;
+    assert_eq!(explorer.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(explorer.background_requests.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
