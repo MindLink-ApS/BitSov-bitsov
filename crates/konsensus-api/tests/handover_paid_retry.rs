@@ -32,7 +32,7 @@ async fn retry_after_loss(stored: bool, cache: bool) {
     let a_id = *aid.node_id();
     let a = if stored { SessionManager::with_store(aid, Arc::new(FlakySessionStore::default())) } else { SessionManager::new(aid) };
     let b = Arc::new(if stored { SessionManager::with_store(state.identity.clone(), Arc::new(FlakySessionStore::default())) } else { SessionManager::new(state.identity.clone()) });
-    let transport = Arc::new(ConnectedStubTransport::new(vec![a_id], state.invoice_requests.clone()));
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![a_id], &state));
     let inner = Arc::get_mut(&mut state).unwrap();
     inner.session_manager = b.clone();
     inner.transport = transport.clone();

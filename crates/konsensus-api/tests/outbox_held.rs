@@ -198,7 +198,7 @@ async fn fixture_on(
             konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "ab".repeat(32))),
         );
     }
-    let transport = Arc::new(common::ConnectedStubTransport::new(vec![], state.invoice_requests.clone()));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![], &state));
     let mutable = Arc::get_mut(&mut state).unwrap();
     mutable.storage = db.clone();
     mutable.transport = transport.clone();

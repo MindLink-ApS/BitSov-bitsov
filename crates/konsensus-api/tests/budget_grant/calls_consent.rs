@@ -21,10 +21,7 @@ async fn offer_above_consent_creates_no_hold_and_sends_or_spends_nothing() {
         (json!({"max_hold_msat": 0}), "call_hold_above_consent"),
     ] {
         let (mut fx, token) = prepared().await;
-        let transport = Arc::new(ConnectedStubTransport::new(
-            vec![fx.peer],
-            fx.state.invoice_requests.clone(),
-        ));
+        let transport = Arc::new(ConnectedStubTransport::answering(vec![fx.peer], &fx.state));
         fx.state = Arc::new(AppState {
             transport: transport.clone(),
             ..(*fx.state).clone()

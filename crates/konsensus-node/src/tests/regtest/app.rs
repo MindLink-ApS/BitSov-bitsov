@@ -229,7 +229,7 @@ impl App {
         wallet: Arc<LdkProvider>,
         options: Option<Options>,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, options, None, None, None).await
+        Self::start_configured(dir, chain, wallet, options, None, None, None, None).await
     }
 
     /// Opt in to the production Porch handlers without changing legacy fixtures.
@@ -249,6 +249,7 @@ impl App {
             Some(content_dir),
             web_content_msat,
             None,
+            None,
         )
         .await
     }
@@ -261,7 +262,17 @@ impl App {
         wallet: Arc<LdkProvider>,
         every: Duration,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, None, None, None, Some(every)).await
+        Self::start_configured(dir, chain, wallet, None, None, None, Some(every), None).await
+    }
+
+    /// A legacy-setup node whose own chat tariff is `chat_msat`.
+    pub async fn start_priced(
+        dir: &std::path::Path,
+        chain: &infra::Chain,
+        wallet: Arc<LdkProvider>,
+        chat_msat: u64,
+    ) -> Self {
+        Self::start_configured(dir, chain, wallet, None, None, None, None, Some(chat_msat)).await
     }
 
     async fn start_configured(
@@ -272,6 +283,7 @@ impl App {
         content_dir: Option<std::path::PathBuf>,
         web_content_msat: Option<u64>,
         reshare: Option<Duration>,
+        chat_msat: Option<u64>,
     ) -> Self {
         let content_server = content_dir.as_ref().map(|dir| {
             Arc::new(
@@ -393,7 +405,7 @@ impl App {
             },
             pricing: Arc::new(konsensus_pricing::StaticPricingEngine::new(
                 konsensus_pricing::StaticPricingConfig {
-                    chat_msat: calls.map_or(2_001, |c| c.chat_msat),
+                    chat_msat: calls.map_or(chat_msat.unwrap_or(2_001), |c| c.chat_msat),
                     call_block_msat: calls.map_or(10_000, |c| c.block_msat),
                     // Tests choose offer and block tariffs independently.
                     call_msat: calls.map_or(10_000, |c| c.offer_msat),
