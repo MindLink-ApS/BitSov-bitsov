@@ -139,6 +139,9 @@ enum Wallet {
     FlapAfterFirstPayment,
     /// Fails the invoice for the first message (not the admission's) once.
     FailFirstMessageInvoice,
+    /// Drops the connection right after the SECOND payment (the first
+    /// message's) settles, before the paid envelope goes out.
+    FlapAfterMessagePayment,
 }
 
 struct Faulty {
@@ -152,9 +155,12 @@ struct Faulty {
 impl Faulty {
     /// `FlapAfterFirstPayment`: drop the payee right after the first payment settles.
     async fn after_payment(&self) {
-        if matches!(self.kind, Wallet::FlapAfterFirstPayment)
-            && self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
-        {
+        let flap_at = match self.kind {
+            Wallet::FlapAfterFirstPayment => 0,
+            Wallet::FlapAfterMessagePayment => 1,
+            _ => return,
+        };
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == flap_at {
             let _ = self
                 .transport
                 .disconnect(&self.peer.expect("the peer to flap"))
@@ -810,6 +816,21 @@ impl Node {
                 "kind": konsensus_core::kind::KIND_CHAT,
                 "plaintext": text,
                 "max_total_msat": OWNER_TOTAL_CAP_MSAT,
+            }),
+        )
+        .await
+    }
+
+    /// Compose under a caller-chosen operation id (a retry reuses it).
+    async fn compose_op(&self, to: &NodeId, text: &str, operation_id: &str) -> (StatusCode, serde_json::Value) {
+        self.post(
+            "/api/v1/messages/compose",
+            serde_json::json!({
+                "recipient": to.to_hex(),
+                "kind": konsensus_core::kind::KIND_CHAT,
+                "plaintext": text,
+                "max_total_msat": OWNER_TOTAL_CAP_MSAT,
+                "operation_id": operation_id,
             }),
         )
         .await
@@ -2437,3 +2458,44 @@ async fn failed_save_after_admission_keeps_it_paid_payee_initiates() {
 
 #[path = "session_recovery_two_node.rs"]
 mod session_recovery;
+
+// ── D7 P2: a paid envelope on an unadmitted link ─────────────────────────
+
+/// The message is paid, then the link flaps before its envelope goes out.
+/// The pending resend reaches the payee on a new, unadmitted link: the payee
+/// refuses it with `admission_required` and redeems nothing. The payer's
+/// retry buys admission only and resends the SAME envelope, which is stored
+/// and delivered exactly once. Total = admission + message + re-admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m12_paid_envelope_on_an_unadmitted_link_is_refused_then_readmitted_once() {
+    let mut net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::FlapAfterMessagePayment, Wallet::Plain).await;
+    let payee = net.payee.id;
+    let op = uuid::Uuid::new_v4().to_string();
+    let refused_before = net.payee.refused();
+
+    let (_status, body) = net.payer.compose_op(&payee, "paid then flapped", &op).await;
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT, CHAT_MSAT], "admission + message: {body}");
+    wait_until("the payee sees the drop", Duration::from_secs(5), || async {
+        !net.payee.transport.is_connected(&net.payer.id).await
+    }).await;
+    net.dial(Shape::CardOnly).await;
+    // The pending resend on the new link is refused before acceptance.
+    wait_until("the payee refuses the paid envelope for admission", Duration::from_secs(15), || async {
+        refused_delta(&refused_before, &net.payee.refused(), PrePaymentReason::AdmissionRequired) >= 1
+    }).await;
+    assert!(net.payee.delivered.try_recv().is_err(), "nothing delivered before admission");
+
+    let (status, body) = net.payer.compose_op(&payee, "paid then flapped", &op).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    net.payee.delivered_once("paid then flapped").await;
+    assert_eq!(
+        net.payer.paid_out().await,
+        vec![CHAT_MSAT; 3],
+        "admission, the message, then admission again: never the message twice"
+    );
+    // A further retry is answered from the operation: nothing more is paid.
+    let (status, body) = net.payer.compose_op(&payee, "paid then flapped", &op).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 3]);
+    net.stop();
+}

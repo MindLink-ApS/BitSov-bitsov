@@ -723,12 +723,24 @@ struct TransportCtx {
     whitelist: SharedWhitelist,
     peers: PeerMap,
     banned_peers: BanMap,
-    incoming_tx: mpsc::Sender<UkmEnvelope>,
+    incoming_tx: mpsc::Sender<Arrival>,
     control_tx: mpsc::Sender<ControlEvent>,
     call_media_tx: mpsc::Sender<QueuedCallMedia>,
     media_ingress: Arc<media_ingress::MediaIngress>,
     /// Shared pre-Noise cookie secret, consulted when admission requires a cookie.
     cookie_keyring: Arc<cookie::CookieKeyring>,
+}
+
+/// An envelope with the connection it arrived on.
+///
+/// `privileged` is the connection's standing when its reader took the frame.
+/// A relayed envelope arrives on the relayer's connection, so `from_peer`
+/// differs from `envelope.sender`.
+#[derive(Debug)]
+pub struct Arrival {
+    pub envelope: UkmEnvelope,
+    pub from_peer: NodeId,
+    pub privileged: bool,
 }
 
 /// Noise_XX encrypted TCP transport.
@@ -748,9 +760,9 @@ pub struct NoiseTransport {
     /// Temporarily banned peers (exceeded frame validation budget).
     banned_peers: BanMap,
     /// Channel for incoming envelopes from all peer reader tasks.
-    incoming_tx: mpsc::Sender<UkmEnvelope>,
-    /// Receiver for incoming envelopes (consumed by `recv()`).
-    incoming_rx: Mutex<mpsc::Receiver<UkmEnvelope>>,
+    incoming_tx: mpsc::Sender<Arrival>,
+    /// Receiver for incoming envelopes (consumed by `recv()` / `recv_arrival()`).
+    incoming_rx: Mutex<mpsc::Receiver<Arrival>>,
     /// Channel for control events (session frames, connection lifecycle).
     control_tx: mpsc::Sender<ControlEvent>,
     /// Receiver for control events (consumed by `recv_control()`).
@@ -965,10 +977,7 @@ impl MessageTransport for NoiseTransport {
     }
 
     async fn recv(&self) -> Result<UkmEnvelope, TransportError> {
-        let mut rx = self.incoming_rx.lock().await;
-        rx.recv()
-            .await
-            .ok_or_else(|| TransportError::Other("transport shut down".into()))
+        self.recv_arrival().await.map(|arrival| arrival.envelope)
     }
 
     #[instrument(skip(self), fields(peer = %peer, addr = %addr))]

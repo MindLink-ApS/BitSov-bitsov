@@ -444,6 +444,7 @@ pub fn validate_token(token: &str, secret: &str) -> Result<Claims, TokenError> {
 ///
 /// Checks the `Authorization: Bearer <token>` header and validates the JWT.
 /// If valid, the handler receives `AuthUser` with the node ID.
+#[derive(Clone)]
 pub struct AuthUser {
     /// The authenticated node ID (hex).
     pub node_id: String,

@@ -646,6 +646,10 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         self.inner.mark_pending_sent(id, peer).await
     }
 
+    async fn clear_pending_backoff(&self, id: &MessageId, peer: &NodeId, reason: &str) -> Result<bool, StorageError> {
+        self.inner.clear_pending_backoff(id, peer, reason).await
+    }
+
     async fn is_pending_dispatched(&self, id: &MessageId, peer: &NodeId, sender: &NodeId) -> Result<bool, StorageError> {
         self.inner.is_pending_dispatched(id, peer, sender).await
     }

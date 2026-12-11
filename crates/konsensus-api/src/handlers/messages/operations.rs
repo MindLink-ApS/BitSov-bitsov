@@ -30,6 +30,15 @@ pub(crate) mod held;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Recovery {
+    /// Admission bought again for this already-paid envelope after the
+    /// recipient refused it with `admission_required` (at most
+    /// [`MAX_ENVELOPE_READMISSIONS`]).
+    #[serde(default)]
+    envelope_readmissions: u8,
+    /// Wall-clock start (ms) of the link the last such admission was bought
+    /// on: one re-admission per link.
+    #[serde(default)]
+    envelope_readmission_link_ms: Option<u64>,
     /// Caps consented to by a `deliver_when_reachable` compose (`held`).
     #[serde(default)]
     held: Option<held::HeldTerms>,
@@ -929,8 +938,12 @@ async fn compose_locked(
             // Recovery above may have put a held message back on hold.
             "held" => return Ok(Json(response(&state.lightning_backend, &op, false)?)),
             "paid" | "sent" | "rejected_retryable" => {
+                if admission_refused(&op) {
+                    return readmit_and_resend(&state, &auth, &id, &peer, req.kind, req.wait_ack_ms).await;
+                }
                 let delivered = resend(&state, &op, Some(req.plaintext.as_bytes())).await?;
-                return wait_response(&state, &id, req.wait_ack_ms, delivered).await;
+                let response = wait_response(&state, &id, req.wait_ack_ms, delivered).await?;
+                return after_admission_refusal(&state, &auth, &id, &peer, req.kind, req.wait_ack_ms, response).await;
             }
             "prepared" | "released" => {}
             "failed_paid" => {
@@ -980,10 +993,15 @@ async fn compose_locked(
         execution_id,
     };
     let wait = req.wait_ack_ms;
+    let kind = req.kind;
+    let readmit_auth = auth.clone();
     let result =
         super::compose::compose_peer(auth, state.clone(), req, references, operation.clone(), policy).await;
     match result {
-        Ok(result) => wait_response(&state, &id, wait, result.0.delivered).await,
+        Ok(result) => {
+            let response = wait_response(&state, &id, wait, result.0.delivered).await?;
+            after_admission_refusal(&state, &readmit_auth, &id, &peer, kind, wait, response).await
+        }
         Err(error) => {
             op = operation.load().await?;
             if op.state == "paying" || call_price_changed(&error) {
@@ -1008,6 +1026,126 @@ async fn compose_locked(
             Err(contextual(error, &op))
         }
     }
+}
+
+/// Most admissions bought again for one already-paid envelope refused with
+/// `admission_required`, across links. Past it the envelope is left paid and
+/// not delivered: its message is never paid again.
+pub(crate) const MAX_ENVELOPE_READMISSIONS: u8 = 2;
+/// `last_error` prefix of an envelope paid for but never delivered.
+pub(crate) const PAID_NOT_DELIVERED: &str = "paid_not_delivered:";
+
+/// The recipient refused this paid envelope, before accepting or redeeming
+/// it, because the link it arrived on was not admitted.
+fn admission_refused(op: &OutboxOperation) -> bool {
+    op.state == "rejected_retryable"
+        && op.last_error.as_deref() == Some(crate::invoice_refusal::ADMISSION_REQUIRED)
+}
+
+/// After a wait, continue a send whose envelope was refused for admission.
+#[allow(clippy::too_many_arguments)]
+async fn after_admission_refusal(
+    state: &Arc<AppState>,
+    auth: &MeteredSpend,
+    id: &str,
+    peer: &NodeId,
+    kind: u16,
+    wait: Option<u64>,
+    response: Json<ComposeResponse>,
+) -> Result<Json<ComposeResponse>, ApiError> {
+    let op = state.storage.get_outbox_operation(id).await.map_err(storage)?
+        .ok_or_else(|| storage("missing operation"))?;
+    if !admission_refused(&op) { return Ok(response); }
+    readmit_and_resend(state, auth, id, peer, kind, wait).await
+}
+
+/// Wall-clock start of the current link to `peer`, ms.
+async fn link_started_ms(state: &AppState, peer: &NodeId) -> Option<u64> {
+    let since = state.transport.connected_since(peer).await?;
+    let started = std::time::SystemTime::now().checked_sub(since.elapsed())?;
+    started.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as u64)
+}
+
+/// The recipient refused this already-paid envelope with
+/// `admission_required` before accepting it, so its proof is unredeemed.
+/// Buy admission ONLY (never the message again, never a top-up), then resend
+/// the SAME envelope and proof. One admission per link and at most
+/// [`MAX_ENVELOPE_READMISSIONS`] per envelope; past that, or when the
+/// recipient's price rose meanwhile, the envelope stays paid and undelivered
+/// with its amount shown to the owner.
+pub(crate) async fn readmit_and_resend(
+    state: &Arc<AppState>,
+    auth: &MeteredSpend,
+    id: &str,
+    peer: &NodeId,
+    kind: u16,
+    wait: Option<u64>,
+) -> Result<Json<ComposeResponse>, ApiError> {
+    let _guard = lock(state, &format!("admission-resend:{id}")).await?;
+    let mut op = state.storage.get_outbox_operation(id).await.map_err(storage)?
+        .ok_or_else(|| storage("missing operation"))?;
+    if !admission_refused(&op) {
+        return Ok(Json(response(&state.lightning_backend, &op, op.state == "acked")?));
+    }
+    let mut data = recovery(&op)?;
+    let link = link_started_ms(state, peer).await;
+    if link.is_none() {
+        // No link: the pending resend retries once the peer reconnects.
+        return Ok(Json(response(&state.lightning_backend, &op, false)?));
+    }
+    if data.envelope_readmissions >= MAX_ENVELOPE_READMISSIONS {
+        return paid_not_delivered(state, op, "admission refused after re-admission").await;
+    }
+    if data.envelope_readmission_link_ms == link {
+        // This link was admitted for this envelope already: back off.
+        return Ok(Json(response(&state.lightning_backend, &op, false)?));
+    }
+    // Count the attempt before anything is paid, so a crash never re-buys.
+    data.envelope_readmissions += 1;
+    data.envelope_readmission_link_ms = link;
+    encode(&mut op, &data)?;
+    save(state, &mut op).await?;
+    let execution_id = data.execution_id.clone().ok_or_else(|| storage("missing execution"))?;
+    let operation = Operation { state: Arc::clone(state), id: id.to_string(), execution_id };
+    let admission = super::compose::readmit_for_paid_envelope(state, auth, operation, peer, kind).await;
+    if let Err(error) = admission {
+        let mut op = state.storage.get_outbox_operation(id).await.map_err(storage)?
+            .ok_or_else(|| storage("missing operation"))?;
+        op.last_error = Some(crate::invoice_refusal::ADMISSION_REQUIRED.into());
+        save(state, &mut op).await?;
+        return Err(contextual(error, &op));
+    }
+    // The pending row was put on backoff by the refusal; resend now.
+    let message_id = MessageId::from_hex(op.message_id.as_deref().ok_or_else(|| storage("missing message id"))?)
+        .map_err(storage)?;
+    state.storage.clear_pending_backoff(&message_id, peer, crate::invoice_refusal::ADMISSION_REQUIRED).await.map_err(storage)?;
+    let op = state.storage.get_outbox_operation(id).await.map_err(storage)?
+        .ok_or_else(|| storage("missing operation"))?;
+    let delivered = resend(state, &op, None).await?;
+    let response = wait_response(state, id, wait, delivered).await?;
+    let op = state.storage.get_outbox_operation(id).await.map_err(storage)?
+        .ok_or_else(|| storage("missing operation"))?;
+    if op.state == "failed_paid"
+        && op.last_error.as_deref().is_some_and(|e| e.starts_with("insufficient payment:"))
+    {
+        // D7 (iii): the price rose between the refusal and the resend. The
+        // message is never paid again or topped up.
+        return paid_not_delivered(state, op, "price_changed").await;
+    }
+    Ok(response)
+}
+
+/// Leave the envelope paid and undelivered, its amount shown to the owner.
+async fn paid_not_delivered(state: &AppState, mut op: OutboxOperation, why: &str) -> Result<Json<ComposeResponse>, ApiError> {
+    op.state = "failed_paid".into();
+    op.last_error = Some(format!("{PAID_NOT_DELIVERED} {why}; {} msat paid for this message", op.settled_msat));
+    save(state, &mut op).await?;
+    state.audit_log.record(
+        "message.paid_not_delivered",
+        &op.recipient,
+        Some(serde_json::json!({"operation_id": op.operation_id, "message_id": op.message_id, "amount_msat": op.settled_msat, "reason": why})),
+    );
+    Ok(Json(response(&state.lightning_backend, &op, false)?))
 }
 
 /// Upsert the outstanding-reply row of a paid web request (kind 500/510)

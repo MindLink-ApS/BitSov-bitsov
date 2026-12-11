@@ -78,6 +78,10 @@ pub mod events {
     pub const CALL_BLOCK_COMMIT_FAILED: &str = "call.block_commit_failed";
     /// Settled call block that could not be served; requires reconciliation.
     pub const CALL_BLOCK_OVERPAYMENT: &str = "call.block_overpayment";
+    /// A paid message arrived on the sender's own unpaid connection and was
+    /// refused for admission. Its payment may have settled; the receipt was
+    /// not taken, so the same envelope is accepted after admission.
+    pub const MESSAGE_ADMISSION_REQUIRED: &str = "message.admission_required";
     /// Peer added to registry.
     pub const PEER_ADDED: &str = "peer.added";
     /// Peer removed from registry.

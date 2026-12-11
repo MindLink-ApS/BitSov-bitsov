@@ -1562,6 +1562,11 @@ impl Storage for PostgresStorage {
         Ok(())
     }
 
+    async fn clear_pending_backoff(&self, id: &MessageId, peer: &NodeId, reason: &str) -> Result<bool, StorageError> {
+        Ok(sqlx::query("UPDATE pending_deliveries SET retry_after_ms = 0 WHERE message_id = $1 AND recipient_id = $2 AND state = 'pending' AND dispatched = 1 AND rejection_reason = $3")
+            .bind(id.to_hex()).bind(peer.to_hex()).bind(reason).execute(&self.pool).await?.rows_affected() == 1)
+    }
+
     async fn is_pending_dispatched(&self, id: &MessageId, peer: &NodeId, sender: &NodeId) -> Result<bool, StorageError> {
         Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pending_deliveries p JOIN messages m ON m.id = p.message_id WHERE p.message_id = $1 AND p.recipient_id = $2 AND p.dispatched = 1 AND p.state != 'failed_paid' AND m.sender = $3)").bind(id.to_hex()).bind(peer.to_hex()).bind(sender.to_hex()).fetch_one(&self.pool).await?)
     }

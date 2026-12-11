@@ -481,6 +481,13 @@ pub trait Storage: Send + Sync {
         Err(StorageError::Unsupported("mark_pending_sent".into()))
     }
 
+    /// Lift the backoff a refusal put on a dispatched delivery whose latest
+    /// rejection is exactly `reason`, so it can be resent now. Returns whether
+    /// a row changed.
+    async fn clear_pending_backoff(&self, _id: &MessageId, _peer: &NodeId, _reason: &str) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported("clear_pending_backoff".into()))
+    }
+
     /// Match a non-destructive rejection to an already dispatched outbox entry.
     async fn is_pending_dispatched(&self, _id: &MessageId, _peer: &NodeId, _sender: &NodeId) -> Result<bool, StorageError> {
         Err(StorageError::Unsupported("is_pending_dispatched".into()))

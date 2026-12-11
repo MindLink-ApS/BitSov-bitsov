@@ -144,6 +144,71 @@ pub(crate) async fn whitelist_then_verify(
     result.map(|already_accepted| (first_contact, already_accepted))
 }
 
+/// Whether a paid envelope must be refused until its sender buys admission.
+///
+/// Only the sender's own direct connection counts: a relayed envelope arrives
+/// on the relayer's connection and is judged as before. Admission proofs,
+/// replies bound to our own paid request and invoice-only call blocks and
+/// hangups never take this path. The connection must be unpaid both when the
+/// frame arrived and now, so an admission settled in between is honoured.
+pub(crate) fn admission_required_first(
+    mode: konsensus_message::ReachabilityMode,
+    envelope: &konsensus_core::UkmEnvelope,
+    us: &konsensus_core::types::NodeId,
+    from_peer: &konsensus_core::types::NodeId,
+    privileged_at_arrival: bool,
+    privileged_now: bool,
+    is_relay_control: bool,
+) -> bool {
+    use konsensus_core::kind::{KIND_CALL_BLOCK, KIND_CALL_HANGUP};
+    matches!(mode, konsensus_message::ReachabilityMode::PriceOpen)
+        && !is_relay_control
+        && *from_peer == envelope.sender
+        && envelope.recipient == konsensus_core::Recipient::Node(*us)
+        && envelope.payment_proof.amount_msat > 0
+        && !envelope.is_admission_proof()
+        && !konsensus_core::is_web_service_reply(envelope)
+        && !konsensus_core::payloads::call::is_free_reply_shape(envelope)
+        && envelope.kind != KIND_CALL_BLOCK
+        && envelope.kind != KIND_CALL_HANGUP
+        && !privileged_at_arrival
+        && !privileged_now
+}
+
+/// Refuse a paid envelope for admission (see [`admission_required_first`]).
+/// Its receipt is not taken: nothing burns the nonce or payment hash, so the
+/// same envelope is accepted once the connection is admitted. The refusal is
+/// written durably, as the payment may already have settled here.
+async fn refuse_for_admission(
+    envelope: &konsensus_core::UkmEnvelope,
+    audit: &konsensus_api::audit::AuditLog,
+    transport: &NoiseTransport,
+) {
+    let sender = envelope.sender;
+    audit.membrane().pre_payment_refused(konsensus_api::membrane::PrePaymentReason::AdmissionRequired);
+    if let Err(e) = audit.record_durable(
+        konsensus_api::audit::events::MESSAGE_ADMISSION_REQUIRED,
+        &sender.to_hex(),
+        serde_json::json!({
+            "message_id": envelope.id.to_hex(),
+            "kind": envelope.kind,
+            "amount_msat": envelope.payment_proof.amount_msat,
+            "payment_hash": hex::encode(envelope.payment_proof.payment_hash),
+            "redeemed": false,
+        }),
+    ) {
+        error!(msg_id = %envelope.id, error = %e, "admission refusal audit write failed");
+    }
+    info!(sender = %sender, msg_id = %envelope.id, "paid message on an unpaid connection: admission required");
+    let reject = Frame::MessageReject {
+        id: envelope.id,
+        reason: konsensus_api::invoice_refusal::ADMISSION_REQUIRED.into(),
+    };
+    if let Err(e) = transport.send_frame(&sender, &reject).await {
+        warn!(peer = %sender, error = %e, "failed to send admission refusal");
+    }
+}
+
 /// Cooldown between corrective price-table resends to the same privileged peer.
 const CORRECTIVE_PRICE_TABLE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -422,9 +487,9 @@ pub(crate) async fn run(deps: MsgHandlerDeps) {
 
     loop {
         tokio::select! {
-            result = transport_for_recv.recv() => {
+            result = transport_for_recv.recv_arrival() => {
                 match result {
-                    Ok(envelope) => {
+                    Ok(konsensus_message::Arrival { envelope, from_peer, privileged: privileged_at_arrival }) => {
                         // PRINCIPLE 2: Every incoming message MUST pass the payment gate.
                         // Fail-closed: any verification failure = message rejected.
                         let arrived_ms = konsensus_api::calls::now_ms();
@@ -530,6 +595,26 @@ pub(crate) async fn run(deps: MsgHandlerDeps) {
                                     warn!(error = %e, "failed to send duplicate reply");
                                 }
                             }
+                            continue;
+                        }
+
+                        // A paid message on the sender's own unpaid connection buys
+                        // the message, never the connection. Refuse it before any
+                        // receipt, hold, promotion or ACK, so its proof stays
+                        // unburned: once the sender re-admits, the same envelope is
+                        // accepted. The invoice path refuses the same way.
+                        if gate_result.is_ok()
+                            && admission_required_first(
+                                admission_mode_for_recv,
+                                &envelope,
+                                identity_for_recv.node_id(),
+                                &from_peer,
+                                privileged_at_arrival,
+                                transport_for_recv.is_privileged_now(&sender).await,
+                                is_relay_control,
+                            )
+                        {
+                            refuse_for_admission(&envelope, &audit_for_recv, &transport_for_ack).await;
                             continue;
                         }
 

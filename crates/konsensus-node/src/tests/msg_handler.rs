@@ -8138,3 +8138,39 @@ async fn free_call_reply_passes_the_receive_gate_only_when_bound_and_switched_on
     // Once only.
     assert!(verify(true).await.is_err(), "the same free reply was admitted twice");
 }
+
+/// A paid envelope from an unadmitted sender on its own link is refused for
+/// admission before anything takes its receipt (D7 P2).
+#[test]
+fn admission_required_first_only_for_the_senders_own_unadmitted_link() {
+    use konsensus_message::ReachabilityMode::{PriceOpen, Whitelist};
+    let alice = NodeIdentity::generate().unwrap().1;
+    let bob = NodeIdentity::generate().unwrap().1;
+    let relay = NodeIdentity::generate().unwrap().1;
+    let us = *bob.node_id();
+    let from = *alice.node_id();
+    let chat = make_envelope(&alice, us, konsensus_core::kind::KIND_CHAT, b"hi".to_vec());
+    let check = |mode, env: &konsensus_core::UkmEnvelope, from: &NodeId, at, now, relay_control| {
+        admission_required_first(mode, env, &us, from, at, now, relay_control)
+    };
+    assert!(check(PriceOpen, &chat, &from, false, false, false));
+    // Admitted when it arrived, or since: accepted as before.
+    assert!(!check(PriceOpen, &chat, &from, true, false, false));
+    assert!(!check(PriceOpen, &chat, &from, false, true, false));
+    // Only the sender's own link; relayed deliveries and relay control keep their rules.
+    assert!(!check(PriceOpen, &chat, relay.node_id(), false, false, false));
+    assert!(!check(PriceOpen, &chat, &from, false, false, true));
+    // Not in a whitelist mode.
+    assert!(!check(Whitelist, &chat, &from, false, false, false));
+    // Call blocks and hangups are exempt.
+    for kind in [konsensus_core::kind::KIND_CALL_BLOCK, konsensus_core::kind::KIND_CALL_HANGUP] {
+        let env = make_envelope(&alice, us, kind, b"{}".to_vec());
+        assert!(!check(PriceOpen, &env, &from, false, false, false), "kind {kind}");
+    }
+    // Free envelopes and envelopes for someone else are not this branch's.
+    let mut free = chat.clone();
+    free.payment_proof.amount_msat = 0;
+    assert!(!check(PriceOpen, &free, &from, false, false, false));
+    let other = make_envelope(&alice, *relay.node_id(), konsensus_core::kind::KIND_CHAT, b"hi".to_vec());
+    assert!(!check(PriceOpen, &other, &from, false, false, false));
+}

@@ -29,12 +29,15 @@ use crate::spend_budget::{BudgetRefusal, Charge, Reservation};
 use crate::state::AppState;
 
 /// An authenticated caller holding `spend`, with the meter that applies to it.
+/// Cloned only to finish the same request (see `operations::readmit_and_resend`).
+#[derive(Clone)]
 pub struct MeteredSpend {
     /// The caller.
     pub user: AuthUser,
     meter: Meter,
 }
 
+#[derive(Clone)]
 enum Meter {
     /// The owner's own key: not metered.
     Owner,
