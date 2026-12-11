@@ -1056,7 +1056,13 @@ pub(crate) async fn readmit_for_paid_envelope(
         .debit_operation(state, vec![Charge { recipient: peer_key.clone(), amount_msat: 0 }], None, Some(cap_left_msat), &operation)?
         .with_fee_limit(max_routing_fee_msat)
         .with_operation(operation.clone());
-    let readmission = Readmission { message_paid: true, caller_cap: Some(cap_left_msat), ..Readmission::default() };
+    // Any kind: its message is already paid, so the cap covers admission only.
+    let readmission = Readmission {
+        message_paid: true,
+        caller_cap: Some(cap_left_msat),
+        non_chat_within_cap: true,
+        ..Readmission::default()
+    };
     let mut charge = FirstContactCharge::for_operation(operation);
     let result = readmit_connection(state, 0, peer_id, &debit, &readmission, Some(kind), &mut charge).await;
     // The message reservation is zero: nothing of the message is paid here.
@@ -3198,7 +3204,7 @@ pub(super) async fn clear_undispatched_admission(state: &AppState, peer_id: &Nod
     if let Some(attempt) = super::admission_journal::load(state, peer_id)? {
         if !attempt.dispatch_started && attempt.payment_hash == hash {
             if let Some(link) = &attempt.operation {
-                super::operations::record_undispatched_admission(state, peer_id, link, attempt.original_reservation.as_ref()).await?;
+                super::operations::record_undispatched_admission(state, peer_id, link, attempt.original_reservation.as_ref(), hash).await?;
             }
         }
     }
@@ -3210,6 +3216,13 @@ pub(super) async fn clear_undispatched_admission(state: &AppState, peer_id: &Nod
 async fn recover_admission_attempt(state: &AppState, peer_id: &NodeId) -> Result<(), ApiError> {
     if let Some(attempt) = super::admission_journal::load(state, peer_id)? {
         clear_undispatched_admission(state, peer_id, &attempt.payment_hash).await?;
+        // A dispatched re-admission of a paid envelope: its cost is recorded
+        // on that operation before its proof is reused for anything.
+        if attempt.dispatch_started {
+            if let Some(link) = &attempt.operation {
+                super::operations::record_linked_readmission(state, link).await?;
+            }
+        }
     }
     // Reload a durable attempt before considering any new dispatch. An unknown
     // backend result (including PaymentNotFound) never authorizes a new invoice.

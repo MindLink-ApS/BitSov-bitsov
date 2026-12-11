@@ -50,6 +50,36 @@ impl SpendLimits {
     }
 }
 
+/// Envelope counters before one re-admission attempt (see
+/// `Recovery::readmission_attempt`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct ReadmissionAttempt {
+    readmissions: u8,
+    link_ms: Option<u64>,
+    readmitted: usize,
+    dispatches: u32,
+}
+
+impl ReadmissionAttempt {
+    fn of(data: &Recovery) -> Self {
+        Self {
+            readmissions: data.envelope_readmissions,
+            link_ms: data.envelope_readmission_link_ms,
+            readmitted: data.envelope_readmitted_at_ms.len(),
+            dispatches: data.readmission_dispatches,
+        }
+    }
+    /// Give the attempt back when it bought nothing: no dispatch since.
+    fn settle(&self, data: &mut Recovery) {
+        if data.readmission_dispatches <= self.dispatches {
+            data.envelope_readmissions = self.readmissions;
+            data.envelope_readmission_link_ms = self.link_ms;
+            data.envelope_readmitted_at_ms.truncate(self.readmitted);
+        }
+        data.readmission_attempt = None;
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Recovery {
     /// Admissions bought again for this already-paid envelope after the
@@ -79,6 +109,12 @@ struct Recovery {
     /// bought nothing and is not counted against any limit.
     #[serde(default)]
     readmission_dispatches: u32,
+    /// The counters as they were before the re-admission attempt now
+    /// counted, saved with the count. Cleared once that attempt's outcome is
+    /// known; one still set on entry was cut off (a crash), and is rolled
+    /// back unless it dispatched.
+    #[serde(default)]
+    readmission_attempt: Option<ReadmissionAttempt>,
     /// The caps the first send was made under. Every later spend recovering
     /// this envelope is held to them; an operation without them spends
     /// nothing more.
@@ -292,6 +328,40 @@ impl Drop for DispatchRollback {
     }
 }
 
+/// The re-admission counters' drop guard, as [`DispatchRollback`] is the
+/// dispatch flag's: a re-admission call dropped after counting its attempt
+/// gives it back under the same lock, unless it dispatched. An admission still
+/// pending on the operation is left for the next call, which resolves it
+/// first and then settles the attempt.
+struct ReadmissionRollback {
+    state: Arc<AppState>,
+    id: String,
+    attempt: Option<ReadmissionAttempt>,
+}
+
+impl Drop for ReadmissionRollback {
+    fn drop(&mut self) {
+        let Some(attempt) = self.attempt.take() else { return };
+        let (state, id) = (Arc::clone(&self.state), self.id.clone());
+        tokio::spawn(async move {
+            let result: Result<(), ApiError> = async {
+                let _guard = lock(&state, &format!("admission-resend:{id}")).await?;
+                let Some(mut op) = state.storage.get_outbox_operation(&id).await.map_err(storage)? else { return Ok(()) };
+                let mut data = recovery(&op)?;
+                if data.readmission_attempt.as_ref() != Some(&attempt) || data.admission_pending {
+                    return Ok(());
+                }
+                attempt.settle(&mut data);
+                encode(&mut op, &data)?;
+                save(&state, &mut op).await
+            }.await;
+            if let Err(error) = result {
+                tracing::warn!(%error, "re-admission attempt rollback failed");
+            }
+        });
+    }
+}
+
 impl Operation {
     pub(crate) fn reservation_link(&self, readmission: bool) -> crate::spend_budget::OperationReservationLink {
         crate::spend_budget::OperationReservationLink {
@@ -377,32 +447,7 @@ impl Operation {
                 "admission operation identity mismatch".into(),
             ));
         }
-        if data.admission_pending {
-            if data.admission_is_readmission {
-                let prior = if op.readmission_msat == 0 { Some(0) } else { data.readmission_fee_paid_msat };
-                data.readmission_fee_paid_msat = prior.and_then(|a| crate::handlers::payments::fee_paid_msat(&self.state.lightning_backend, details).and_then(|b| a.checked_add(b)));
-                record_readmission_spend(&mut data, &self.state.lightning_backend, details);
-                op.readmission_msat = op
-                    .readmission_msat
-                    .saturating_add(details.amount_msat as i64);
-            } else {
-                let prior = if data.admission_msat == 0 { Some(0) } else { data.admission_fee_paid_msat };
-                data.admission_fee_paid_msat = prior.and_then(|a| crate::handlers::payments::fee_paid_msat(&self.state.lightning_backend, details).and_then(|b| a.checked_add(b)));
-                data.admission_msat = data.admission_msat.saturating_add(details.amount_msat);
-                data.budget_admission_msat = data
-                    .budget_admission_msat
-                    .saturating_add(details.amount_msat);
-                data.admission_fee_msat = data
-                    .admission_fee_msat
-                    .and_then(|a| details.fee_msat.and_then(|b| a.checked_add(b)));
-            }
-        }
-        if data.admission_is_readmission {
-            if let Some(reservation) = data.admission_reservation.clone() {
-                queue_resolution(&mut data, reservation, details.fee_msat.and_then(|fee| details.amount_msat.checked_add(fee)));
-            }
-        }
-        data.admission_pending = false;
+        record_admission_outcome(&self.state, &mut op, &mut data, details);
         encode(&mut op, &data)?;
         save(&self.state, &mut op).await
     }
@@ -1146,6 +1191,12 @@ fn spent_all_in(state: &AppState, op: &OutboxOperation, data: &Recovery, max_rou
         .saturating_add(data.admission_msat)
         .saturating_add(admission_fee)
         .saturating_add(held::readmission_spent(state, op, data))
+        // A re-admission still in flight counts at its most: amount and ceiling.
+        .saturating_add(if data.admission_pending && data.admission_is_readmission {
+            data.admission_expected_msat.saturating_add(data.admission_fee_ceiling_msat)
+        } else {
+            0
+        })
 }
 
 /// Past the per-contact limit, only the owner's own session asking for it
@@ -1262,7 +1313,20 @@ pub(crate) async fn readmit_and_resend(
     if !admission_refused(&op) {
         return Ok(Json(response(&state.lightning_backend, &op, op.state == "acked")?));
     }
+    // An earlier re-admission whose outcome was never recorded is resolved
+    // before anything is counted or what is left of the cap is worked out.
+    // While it is unresolved nothing more is bought.
+    if resolve_pending_readmission(state, &mut op).await? {
+        return Ok(Json(response(&state.lightning_backend, &op, false)?));
+    }
     let mut data = recovery(&op)?;
+    // An attempt counted by a run that was cut off (a crash): given back
+    // unless it dispatched.
+    if let Some(attempt) = data.readmission_attempt.take() {
+        attempt.settle(&mut data);
+        encode(&mut op, &data)?;
+        save(state, &mut op).await?;
+    }
     let link = link_started_ms(state, peer).await;
     // This link already had its re-admission: the envelope waits for the
     // next link. The marker stays until then, so the same link never buys
@@ -1298,18 +1362,18 @@ pub(crate) async fn readmit_and_resend(
     let Some((cap_left, fee_limit)) = recovery_spend_left(state, &op, &data) else {
         return paid_not_delivered(state, op, "no confirmed cap for paying admission again").await;
     };
-    // Count the attempt before anything is paid, so a crash never re-buys.
-    let before = (
-        data.envelope_readmissions,
-        data.envelope_readmission_link_ms,
-        data.envelope_readmitted_at_ms.len(),
-        data.readmission_dispatches,
-    );
+    // Count the attempt before anything is paid, so a crash never re-buys;
+    // the counters before it are saved with it.
+    let before = ReadmissionAttempt::of(&data);
+    data.readmission_attempt = Some(before.clone());
     data.envelope_readmissions += 1;
     data.envelope_readmission_link_ms = link;
     data.envelope_readmitted_at_ms.push(now_ms);
     encode(&mut op, &data)?;
     save(state, &mut op).await?;
+    // A request dropped from here on gives the attempt back (unless it
+    // dispatched) as soon as this call's lock is free.
+    let mut rollback = ReadmissionRollback { state: Arc::clone(state), id: id.to_owned(), attempt: Some(before.clone()) };
     let execution_id = data.execution_id.clone().ok_or_else(|| storage("missing execution"))?;
     let operation = Operation { state: Arc::clone(state), id: id.to_string(), execution_id };
     let admission = super::compose::readmit_for_paid_envelope(state, auth, operation, peer, kind, cap_left, fee_limit).await;
@@ -1319,14 +1383,19 @@ pub(crate) async fn readmit_and_resend(
     // Only a payment that reached the wallet counts. A refusal before
     // dispatch, or a link already covered (nothing bought), gives the
     // attempt back: no limit is spent and this link may try again.
-    if data.readmission_dispatches <= before.3 {
-        data.envelope_readmissions = before.0;
-        data.envelope_readmission_link_ms = before.1;
-        data.envelope_readmitted_at_ms.truncate(before.2);
-    }
+    let bought = data.readmission_dispatches > before.dispatches;
+    before.settle(&mut data);
+    rollback.attempt = None;
     if let Err(error) = admission {
-        op.last_error = Some(crate::invoice_refusal::ADMISSION_REQUIRED.into());
         encode(&mut op, &data)?;
+        // The caps saved at the first send cannot cover admission again, and
+        // they never grow: waiting would never deliver it. Paid, not delivered.
+        if matches!(&error, ApiError::Reasoned { reason, .. } if *reason == super::compose::READMISSION_REQUIRED)
+            && !bought
+        {
+            return paid_not_delivered(state, op, "admission again does not fit the confirmed cap").await;
+        }
+        op.last_error = Some(crate::invoice_refusal::ADMISSION_REQUIRED.into());
         save(state, &mut op).await?;
         return Err(contextual(error, &op));
     }
@@ -1647,12 +1716,27 @@ pub(super) async fn get_operation(
 /// journal. A failed/ambiguous SQL write leaves the false dispatch marker intact.
 pub(super) async fn record_undispatched_admission(
     state: &AppState, peer: &NodeId, link: &crate::spend_budget::OperationReservationLink,
-    reservation: Option<&Reservation>,
+    reservation: Option<&Reservation>, hash: &str,
 ) -> Result<(), ApiError> {
     let Some(mut op) = state.storage.get_outbox_operation(&link.operation_id).await.map_err(storage)? else { return Ok(()); };
     let mut data = recovery(&op)?;
     if op.recipient != peer.to_hex() || data.execution_id.as_deref() != Some(&link.execution_id) {
         return Ok(());
+    }
+    if data.dispatched && link.readmission {
+        // A paid envelope's re-admission cut off before its dispatch marker:
+        // only the admission is undone. The paid message, its execution and
+        // its state stay as they are.
+        if let Some(reservation) = reservation {
+            queue_resolution(&mut data, reservation.clone(), Some(0));
+        }
+        if data.admission_pending && data.admission_is_readmission && op.admission_payment_hash.as_deref() == Some(hash) {
+            data.readmission_dispatches = data.readmission_dispatches.saturating_sub(1);
+            data.admission_pending = false;
+        }
+        encode(&mut op, &data)?;
+        save(state, &mut op).await?;
+        return drain_resolutions(state, &mut op).await;
     }
     if data.dispatched {
         return Err(ApiError::PaymentUnresolved("cannot undo admission after message dispatch".into()));
@@ -1794,6 +1878,8 @@ pub(crate) fn free_reply_recoverable(op: &OutboxOperation) -> bool {
 
 async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), ApiError> {
     recover_budget(state, op).await?;
+    // A re-admission of an already-dispatched message is resolved too.
+    resolve_pending_readmission(state, op).await?;
     let mut data = recovery(op)?;
     // Settlement evidence is monotonic even while proof retrieval is incomplete.
     if let Some(details) = data.settlement.as_ref().filter(|d| settlement_matches(op, &data, d)) {
@@ -1830,40 +1916,8 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
                 details.status,
                 PaymentStatus::Settled | PaymentStatus::Failed | PaymentStatus::Expired
             ) {
-                let principal = if details.status == PaymentStatus::Settled {
-                    details.amount_msat
-                } else {
-                    0
-                };
-                let fee = if principal > 0 {
-                    details.fee_msat
-                } else {
-                    Some(0)
-                };
-                let admission_reservation = data.admission_reservation.clone();
-                if data.admission_is_readmission {
-                    if principal > 0 {
-                        let prior = if op.readmission_msat == 0 { Some(0) } else { data.readmission_fee_paid_msat };
-                        data.readmission_fee_paid_msat = prior.and_then(|a| crate::handlers::payments::fee_paid_msat(&state.lightning_backend, &details).and_then(|b| a.checked_add(b)));
-                        record_readmission_spend(&mut data, &state.lightning_backend, &details);
-                    }
-                    op.readmission_msat = op.readmission_msat.saturating_add(principal as i64);
-                } else {
-                    if principal > 0 {
-                        let prior = if data.admission_msat == 0 { Some(0) } else { data.admission_fee_paid_msat };
-                        data.admission_fee_paid_msat = prior.and_then(|a| crate::handlers::payments::fee_paid_msat(&state.lightning_backend, &details).and_then(|b| a.checked_add(b)));
-                    }
-                    data.admission_msat = data.admission_msat.saturating_add(principal);
-                    data.budget_admission_msat = data.budget_admission_msat.saturating_add(principal);
-                    data.admission_fee_msat = data.admission_fee_msat.and_then(|prior| fee.and_then(|f| prior.checked_add(f)));
-                }
-                if data.admission_is_readmission {
-                    if let Some(reservation) = admission_reservation {
-                        queue_resolution(&mut data, reservation, fee.and_then(|f| principal.checked_add(f)));
-                    }
-                }
+                record_admission_outcome(state, op, &mut data, &details);
                 queue_message_resolution(&mut data, 0, Some(0));
-                data.admission_pending = false;
                 // Invalidate the old worker before resolving its admission-only
                 // liability. A new POST must pass today's caps and grant checks.
                 data.reservation = None;
@@ -2016,6 +2070,89 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
 }
 /// Add one settled re-admission to the per-payment spend: its actual fee when
 /// the backend reports it, else the ceiling authorized for that payment.
+/// The one recorder of an admission payment's outcome on its operation,
+/// keyed by its payment hash: the inline result, `reconcile` and the
+/// admission-journal recovery all record through it. Only the admission now
+/// pending on the operation, and only a final outcome, is recorded, once:
+/// any later call for it does nothing and returns false.
+fn record_admission_outcome(state: &AppState, op: &mut OutboxOperation, data: &mut Recovery, details: &PaymentDetails) -> bool {
+    if !data.admission_pending
+        || op.admission_payment_hash.as_deref() != Some(details.payment_hash.as_str())
+        || details.amount_msat != data.admission_expected_msat
+        || details.direction != PaymentDirection::Outgoing
+        || !matches!(details.status, PaymentStatus::Settled | PaymentStatus::Failed | PaymentStatus::Expired)
+    {
+        return false;
+    }
+    let principal = if details.status == PaymentStatus::Settled { details.amount_msat } else { 0 };
+    let fee = if principal > 0 { details.fee_msat } else { Some(0) };
+    let backend = &state.lightning_backend;
+    if data.admission_is_readmission {
+        if principal > 0 {
+            let prior = if op.readmission_msat == 0 { Some(0) } else { data.readmission_fee_paid_msat };
+            data.readmission_fee_paid_msat = prior.and_then(|a| crate::handlers::payments::fee_paid_msat(backend, details).and_then(|b| a.checked_add(b)));
+            record_readmission_spend(data, backend, details);
+        }
+        op.readmission_msat = op.readmission_msat.saturating_add(principal as i64);
+        if let Some(reservation) = data.admission_reservation.clone() {
+            queue_resolution(data, reservation, fee.and_then(|f| principal.checked_add(f)));
+        }
+    } else {
+        if principal > 0 {
+            let prior = if data.admission_msat == 0 { Some(0) } else { data.admission_fee_paid_msat };
+            data.admission_fee_paid_msat = prior.and_then(|a| crate::handlers::payments::fee_paid_msat(backend, details).and_then(|b| a.checked_add(b)));
+        }
+        data.admission_msat = data.admission_msat.saturating_add(principal);
+        data.budget_admission_msat = data.budget_admission_msat.saturating_add(principal);
+        data.admission_fee_msat = data.admission_fee_msat.and_then(|prior| fee.and_then(|f| prior.checked_add(f)));
+    }
+    data.admission_pending = false;
+    true
+}
+
+/// A re-admission of this already-dispatched envelope whose outcome was never
+/// recorded (its call was cut off after the admission was written): resolve
+/// it before anything else is decided. Written but never dispatched: undone.
+/// Final in the wallet: recorded through [`record_admission_outcome`].
+/// Returns true while it is still unresolved.
+async fn resolve_pending_readmission(state: &AppState, op: &mut OutboxOperation) -> Result<bool, ApiError> {
+    let mut data = recovery(op)?;
+    if !(data.admission_pending && data.admission_is_readmission && data.dispatched) {
+        return Ok(false);
+    }
+    let Some(hash) = op.admission_payment_hash.clone() else { return Ok(true) };
+    let peer = NodeId::from_hex(&op.recipient).map_err(storage)?;
+    if super::admission_journal::load(state, &peer)?.is_some_and(|a| a.payment_hash == hash && !a.dispatch_started) {
+        super::compose::clear_undispatched_admission(state, &peer, &hash).await?;
+        *op = state.storage.get_outbox_operation(&op.operation_id).await.map_err(storage)?
+            .ok_or_else(|| storage("missing operation"))?;
+        return Ok(recovery(op)?.admission_pending);
+    }
+    let Ok(details) = state.lightning.get_payment_status(&hash).await else { return Ok(true) };
+    if !record_admission_outcome(state, op, &mut data, &details) {
+        return Ok(true);
+    }
+    encode(op, &data)?;
+    save(state, op).await?;
+    drain_resolutions(state, op).await?;
+    Ok(false)
+}
+
+/// The admission journal found a dispatched re-admission of `link`'s
+/// operation final in the wallet: record its cost there (once).
+pub(super) async fn record_linked_readmission(state: &AppState, link: &crate::spend_budget::OperationReservationLink) -> Result<(), ApiError> {
+    if !link.readmission {
+        return Ok(());
+    }
+    // A re-admission in progress on it resolves its own pending admission
+    // first (`readmit_and_resend`): never wait for it from inside its call.
+    let Ok(_guard) = operation_lock(state, &format!("admission-resend:{}", link.operation_id))?.try_lock_owned() else {
+        return Ok(());
+    };
+    let Some(mut op) = state.storage.get_outbox_operation(&link.operation_id).await.map_err(storage)? else { return Ok(()) };
+    resolve_pending_readmission(state, &mut op).await.map(|_| ())
+}
+
 fn record_readmission_spend(data: &mut Recovery, backend: &str, details: &PaymentDetails) {
     let fee = crate::handlers::payments::fee_paid_msat(backend, details).unwrap_or(data.admission_fee_ceiling_msat);
     data.readmission_spent_msat = data.readmission_spent_msat
@@ -2773,6 +2910,33 @@ mod handover_retry_tests {
 mod node_state_isolation_tests {
     use super::*;
     use crate::test_common::independent_test_state as test_state;
+
+    #[test]
+    fn a_counted_readmission_that_bought_nothing_is_given_back() {
+        let mut data = Recovery { envelope_readmissions: 1, envelope_readmission_link_ms: Some(5), envelope_readmitted_at_ms: vec![10], readmission_dispatches: 1, ..Default::default() };
+        let before = ReadmissionAttempt::of(&data);
+        data.readmission_attempt = Some(before.clone());
+        data.envelope_readmissions += 1;
+        data.envelope_readmission_link_ms = Some(9);
+        data.envelope_readmitted_at_ms.push(20);
+        // Cut off before dispatch (a crash): the next entry gives it back.
+        let mut cut = data.clone();
+        cut.readmission_attempt.take().unwrap().settle(&mut cut);
+        assert_eq!((cut.envelope_readmissions, cut.envelope_readmission_link_ms, cut.envelope_readmitted_at_ms.clone()), (1, Some(5), vec![10]));
+        assert!(cut.readmission_attempt.is_none());
+        // It dispatched: it stays counted.
+        data.readmission_dispatches += 1;
+        data.readmission_attempt.take().unwrap().settle(&mut data);
+        assert_eq!((data.envelope_readmissions, data.envelope_readmission_link_ms, data.envelope_readmitted_at_ms), (2, Some(9), vec![10, 20]));
+    }
+
+    #[test]
+    fn an_operation_saved_before_attempt_marks_reads_none() {
+        let mut saved = serde_json::to_value(Recovery::default()).unwrap();
+        assert!(saved.as_object_mut().unwrap().remove("readmission_attempt").is_some());
+        let data: Recovery = serde_json::from_value(saved).unwrap();
+        assert!(data.readmission_attempt.is_none());
+    }
 
     #[test]
     fn operation_lock_capacity_is_isolated_between_app_states() {
