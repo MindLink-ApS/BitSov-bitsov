@@ -179,6 +179,13 @@ Run these in order and note pass or fail for each in your report.
 For S11, follow the runbook's "Checks before dialing" first, and its "Capture
 proof without publishing private data" afterwards.
 
+Never place a paid call to a node older than `v0.3.0-rc25`, even when the call
+connects. Before rc25, a node mints the invoice for a call's paid block at the
+amount the caller names, and checks its own price only after the payment has
+settled: a block paid at an outdated price is refused with the money gone. From
+rc25 on, the node mints a block's invoice only at its current price, and refuses
+any other amount before anything is paid.
+
 ## 6. Report
 
 Send your report **privately to the maintainer**, through the channel you were invited
