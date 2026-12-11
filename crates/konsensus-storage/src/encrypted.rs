@@ -503,6 +503,11 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         encrypted.recovery = self.encrypt("outbox_operations", "recovery", &op.operation_id, &op.recovery)?;
         self.inner.update_outbox_operation(&encrypted).await
     }
+    async fn update_outbox_operation_dropping_pending(&self, op: &crate::OutboxOperation, message_id: &MessageId, recipient: &NodeId) -> Result<bool, StorageError> {
+        let mut encrypted = op.clone();
+        encrypted.recovery = self.encrypt("outbox_operations", "recovery", &op.operation_id, &op.recovery)?;
+        self.inner.update_outbox_operation_dropping_pending(&encrypted, message_id, recipient).await
+    }
     async fn starter_update(
         &self,
         mut update: crate::starter::StarterUpdate,

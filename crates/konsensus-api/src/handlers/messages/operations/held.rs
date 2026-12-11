@@ -400,7 +400,7 @@ pub(super) fn unpaid(op: &OutboxOperation, data: &Recovery) -> bool {
 /// payment (`Recovery::readmission_spent_msat`). A row written before that
 /// ledger existed falls back to the aggregate estimate; the larger of the two
 /// is used, so the remaining budget is never overstated.
-fn readmission_spent(state: &AppState, op: &OutboxOperation, data: &Recovery) -> u64 {
+pub(super) fn readmission_spent(state: &AppState, op: &OutboxOperation, data: &Recovery) -> u64 {
     let principal = u64::try_from(op.readmission_msat).unwrap_or(u64::MAX);
     if principal == 0 {
         return 0;

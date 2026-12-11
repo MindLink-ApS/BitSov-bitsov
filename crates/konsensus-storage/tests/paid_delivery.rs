@@ -383,3 +383,27 @@ async fn a_delivery_refused_for_admission_is_parked_until_released() {
     assert_eq!(db.get_pending_for_peer(&peer).await.unwrap().len(), 1);
     db.mark_pending_sent(&env.id, &peer).await.unwrap();
 }
+
+/// A terminal operation and its pending delivery go in one write; a stale
+/// version changes neither.
+#[tokio::test]
+async fn failing_an_operation_drops_its_pending_delivery_in_the_same_write() {
+    let db = SqliteStorage::in_memory().await.unwrap();
+    let env = envelope();
+    let peer = NodeId::from_bytes([2; 32]);
+    db.store_message(&env).await.unwrap();
+    db.queue_pending_delivery(&env.id, &peer).await.unwrap();
+    let mut op = konsensus_storage::OutboxOperation::prepared("op".into(), peer.to_hex(), 1, "h".into());
+    op.message_id = Some(env.id.to_hex());
+    assert!(db.insert_outbox_operation(&op).await.unwrap());
+    let mut stale = db.get_outbox_operation("op").await.unwrap().unwrap();
+    stale.version -= 1;
+    stale.state = "failed_paid".into();
+    assert!(!db.update_outbox_operation_dropping_pending(&stale, &env.id, &peer).await.unwrap());
+    assert_eq!(db.count_pending_deliveries().await.unwrap(), 1, "a stale write keeps the delivery");
+    let mut current = db.get_outbox_operation("op").await.unwrap().unwrap();
+    current.state = "failed_paid".into();
+    assert!(db.update_outbox_operation_dropping_pending(&current, &env.id, &peer).await.unwrap());
+    assert_eq!(db.count_pending_deliveries().await.unwrap(), 0);
+    assert_eq!(db.get_outbox_operation("op").await.unwrap().unwrap().state, "failed_paid");
+}

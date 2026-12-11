@@ -1046,12 +1046,17 @@ pub(crate) async fn readmit_for_paid_envelope(
     operation: super::operations::Operation,
     peer_id: &NodeId,
     kind: u16,
+    cap_left_msat: u64,
+    max_routing_fee_msat: Option<u64>,
 ) -> Result<u64, ApiError> {
     let peer_key = peer_id.to_hex();
+    // Held to the first send's caps (`cap_left_msat`: what they leave after
+    // everything this operation paid) and its routing-fee ceiling.
     let debit = auth
-        .debit_operation(state, vec![Charge { recipient: peer_key.clone(), amount_msat: 0 }], None, None, &operation)?
+        .debit_operation(state, vec![Charge { recipient: peer_key.clone(), amount_msat: 0 }], None, Some(cap_left_msat), &operation)?
+        .with_fee_limit(max_routing_fee_msat)
         .with_operation(operation.clone());
-    let readmission = Readmission { message_paid: true, ..Readmission::default() };
+    let readmission = Readmission { message_paid: true, caller_cap: Some(cap_left_msat), ..Readmission::default() };
     let mut charge = FirstContactCharge::for_operation(operation);
     let result = readmit_connection(state, 0, peer_id, &debit, &readmission, Some(kind), &mut charge).await;
     // The message reservation is zero: nothing of the message is paid here.

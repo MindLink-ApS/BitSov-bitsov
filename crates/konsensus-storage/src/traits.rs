@@ -341,6 +341,13 @@ pub trait Storage: Send + Sync {
     async fn update_outbox_operation(&self, _op: &crate::OutboxOperation) -> Result<bool, StorageError> {
         Err(StorageError::Unsupported("outbox operations".into()))
     }
+    /// [`Self::update_outbox_operation`] and, in the same transaction and only
+    /// if that write applied, delete the operation's pending delivery to
+    /// `recipient`, so a terminal operation never leaves a delivery that a
+    /// later reconnect would still send.
+    async fn update_outbox_operation_dropping_pending(&self, _op: &crate::OutboxOperation, _message_id: &MessageId, _recipient: &NodeId) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported("outbox operations".into()))
+    }
     /// Durable operation binding used by paid-block delivery confirmations.
     async fn get_outbox_operation_by_message(&self, _id: &MessageId) -> Result<Option<crate::OutboxOperation>, StorageError> {
         Err(StorageError::Unsupported("outbox operation by message".into()))

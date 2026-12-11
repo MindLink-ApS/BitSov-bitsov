@@ -28,6 +28,28 @@ use std::{
 
 pub(crate) mod held;
 
+/// The caller's caps at the first send of an operation, kept for every later
+/// spend on it (a retry's request may carry other caps: they are ignored).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SpendLimits {
+    /// All-in ceiling: every payment of this operation plus its fee.
+    max_total_msat: Option<u64>,
+    /// This recipient's ceiling, when the caller gave one.
+    max_recipient_msat: Option<u64>,
+    /// Routing-fee ceiling per payment (None: the node's policy).
+    max_routing_fee_msat: Option<u64>,
+}
+
+impl SpendLimits {
+    fn of(req: &ComposeRequest, peer: &NodeId) -> Self {
+        Self {
+            max_total_msat: req.max_total_msat,
+            max_recipient_msat: req.max_recipient_msat.as_ref().and_then(|caps| caps.get(&peer.to_hex()).copied()),
+            max_routing_fee_msat: req.max_routing_fee_msat,
+        }
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Recovery {
     /// Admissions bought again for this already-paid envelope after the
@@ -48,6 +70,20 @@ struct Recovery {
     /// against [`MAX_PEER_READMISSIONS_PER_HOUR`].
     #[serde(default)]
     envelope_readmitted_at_ms: Vec<u64>,
+    /// The link (as `envelope_readmission_link_ms`) whose refusal after its
+    /// re-admission was already counted unproductive: counted once per link.
+    #[serde(default)]
+    envelope_unproductive_link_ms: Option<u64>,
+    /// Re-admission payments for this envelope that reached the wallet
+    /// (started, not proven undispatched). An attempt that leaves it unchanged
+    /// bought nothing and is not counted against any limit.
+    #[serde(default)]
+    readmission_dispatches: u32,
+    /// The caps the first send was made under. Every later spend recovering
+    /// this envelope is held to them; an operation without them spends
+    /// nothing more.
+    #[serde(default)]
+    spend_limits: Option<SpendLimits>,
     /// Caps consented to by a `deliver_when_reachable` compose (`held`).
     #[serde(default)]
     held: Option<held::HeldTerms>,
@@ -307,6 +343,9 @@ impl Operation {
         data.admission_expected_msat = amount;
         data.admission_fee_ceiling_msat = debit.fee_limit(&self.state, amount);
         data.admission_is_readmission = readmission;
+        if readmission {
+            data.readmission_dispatches = data.readmission_dispatches.saturating_add(1);
+        }
         data.admission_reservation = debit.reservation();
         encode(&mut op, &data)?;
         save(&self.state, &mut op).await
@@ -315,6 +354,7 @@ impl Operation {
         let mut op = self.load().await?;
         let mut data = recovery(&op)?;
         if data.admission_is_readmission {
+            data.readmission_dispatches = data.readmission_dispatches.saturating_sub(1);
             if let Some(reservation) = data.admission_reservation.clone() {
                 queue_resolution(&mut data, reservation, Some(0));
             }
@@ -895,6 +935,7 @@ async fn compose_locked(
         &Recovery {
             caller: caller(&auth),
             admission_fee_msat: Some(0),
+            spend_limits: Some(SpendLimits::of(&req, &peer)),
             ..Default::default()
         },
     )?;
@@ -1070,6 +1111,43 @@ pub(crate) const MAX_UNPRODUCTIVE_READMISSIONS: u8 = 2;
 pub(crate) const MAX_PEER_READMISSIONS_PER_HOUR: usize = 3;
 const HOUR_MS: u64 = 60 * 60 * 1000;
 
+/// What a recovery spend on this paid envelope may still use: the all-in cap
+/// of the first send minus everything this operation already paid (message,
+/// admission and re-admissions, each with its fee, the ceiling where the
+/// actual fee is unknown), and that send's routing-fee ceiling. `None` when
+/// no cap was saved or the first send had none: nothing more is spent.
+fn recovery_spend_left(state: &AppState, op: &OutboxOperation, data: &Recovery) -> Option<(u64, Option<u64>)> {
+    let limits = data.spend_limits.clone().or_else(|| data.held.as_ref().map(|terms| SpendLimits {
+        max_total_msat: Some(terms.max_total_msat),
+        max_recipient_msat: terms.max_recipient_msat,
+        max_routing_fee_msat: terms.max_routing_fee_msat,
+    }))?;
+    let cap = match (limits.max_total_msat, limits.max_recipient_msat) {
+        (None, None) => return None,
+        (total, recipient) => total.unwrap_or(u64::MAX).min(recipient.unwrap_or(u64::MAX)),
+    };
+    Some((cap.saturating_sub(spent_all_in(state, op, data, limits.max_routing_fee_msat)), limits.max_routing_fee_msat))
+}
+
+/// Everything this operation paid, all-in. A fee the backend did not report
+/// is taken at the ceiling it was paid under: the node's policy, never above
+/// the caller's routing-fee ceiling, which every payment of it was held to.
+fn spent_all_in(state: &AppState, op: &OutboxOperation, data: &Recovery, max_routing_fee_msat: Option<u64>) -> u64 {
+    let ceiling = |principal: u64| state.lightning.routing_fee_policy().ceiling(principal, max_routing_fee_msat);
+    let message = u64::try_from(op.settled_msat).unwrap_or(u64::MAX);
+    let message_fee = data.settlement.as_ref()
+        .and_then(|details| crate::handlers::payments::fee_paid_msat(&state.lightning_backend, details))
+        .unwrap_or(data.fee_ceiling_msat);
+    let admission_fee = if data.admission_msat == 0 { 0 } else {
+        data.admission_fee_paid_msat.unwrap_or_else(|| ceiling(data.admission_msat))
+    };
+    message
+        .saturating_add(message_fee)
+        .saturating_add(data.admission_msat)
+        .saturating_add(admission_fee)
+        .saturating_add(held::readmission_spent(state, op, data))
+}
+
 /// Past the per-contact limit, only the owner's own session asking for it
 /// explicitly (`readmit_after_cap`) buys another re-admission. A metered
 /// caller (a paired app, an AI peer, any grant) never passes it, flag or not:
@@ -1186,11 +1264,13 @@ pub(crate) async fn readmit_and_resend(
     }
     let mut data = recovery(&op)?;
     let link = link_started_ms(state, peer).await;
-    let refused_again = data.envelope_readmission_link_ms.is_some() && data.envelope_readmission_link_ms == link;
-    if refused_again {
-        // The admission bought on this link did not get the envelope in.
+    // This link already had its re-admission: the envelope waits for the
+    // next link. The marker stays until then, so the same link never buys
+    // again, and its refusal counts unproductive once, however many retries.
+    let refused_again = link.is_some() && data.envelope_readmission_link_ms == link;
+    if refused_again && data.envelope_unproductive_link_ms != link {
         data.envelope_unproductive_readmissions = data.envelope_unproductive_readmissions.saturating_add(1);
-        data.envelope_readmission_link_ms = None;
+        data.envelope_unproductive_link_ms = link;
         encode(&mut op, &data)?;
         save(state, &mut op).await?;
     }
@@ -1212,7 +1292,19 @@ pub(crate) async fn readmit_and_resend(
     {
         return Ok(Json(response(&state.lightning_backend, &op, false)?));
     }
+    // Every recovery spend is held to the caps of the first send, never a
+    // retry's: what they leave after everything this operation already paid,
+    // and their routing-fee ceiling. Without saved caps nothing more is spent.
+    let Some((cap_left, fee_limit)) = recovery_spend_left(state, &op, &data) else {
+        return paid_not_delivered(state, op, "no confirmed cap for paying admission again").await;
+    };
     // Count the attempt before anything is paid, so a crash never re-buys.
+    let before = (
+        data.envelope_readmissions,
+        data.envelope_readmission_link_ms,
+        data.envelope_readmitted_at_ms.len(),
+        data.readmission_dispatches,
+    );
     data.envelope_readmissions += 1;
     data.envelope_readmission_link_ms = link;
     data.envelope_readmitted_at_ms.push(now_ms);
@@ -1220,14 +1312,26 @@ pub(crate) async fn readmit_and_resend(
     save(state, &mut op).await?;
     let execution_id = data.execution_id.clone().ok_or_else(|| storage("missing execution"))?;
     let operation = Operation { state: Arc::clone(state), id: id.to_string(), execution_id };
-    let admission = super::compose::readmit_for_paid_envelope(state, auth, operation, peer, kind).await;
+    let admission = super::compose::readmit_for_paid_envelope(state, auth, operation, peer, kind, cap_left, fee_limit).await;
+    let mut op = state.storage.get_outbox_operation(id).await.map_err(storage)?
+        .ok_or_else(|| storage("missing operation"))?;
+    let mut data = recovery(&op)?;
+    // Only a payment that reached the wallet counts. A refusal before
+    // dispatch, or a link already covered (nothing bought), gives the
+    // attempt back: no limit is spent and this link may try again.
+    if data.readmission_dispatches <= before.3 {
+        data.envelope_readmissions = before.0;
+        data.envelope_readmission_link_ms = before.1;
+        data.envelope_readmitted_at_ms.truncate(before.2);
+    }
     if let Err(error) = admission {
-        let mut op = state.storage.get_outbox_operation(id).await.map_err(storage)?
-            .ok_or_else(|| storage("missing operation"))?;
         op.last_error = Some(crate::invoice_refusal::ADMISSION_REQUIRED.into());
+        encode(&mut op, &data)?;
         save(state, &mut op).await?;
         return Err(contextual(error, &op));
     }
+    encode(&mut op, &data)?;
+    save(state, &mut op).await?;
     // The pending row was put on backoff by the refusal; resend now.
     let message_id = MessageId::from_hex(op.message_id.as_deref().ok_or_else(|| storage("missing message id"))?)
         .map_err(storage)?;
@@ -1247,10 +1351,23 @@ pub(crate) async fn readmit_and_resend(
 }
 
 /// Leave the envelope paid and undelivered, its amount shown to the owner.
+/// Its pending delivery is removed in the same write: a later link never
+/// sends an envelope whose operation already says it was not delivered.
 async fn paid_not_delivered(state: &AppState, mut op: OutboxOperation, why: &str) -> Result<Json<ComposeResponse>, ApiError> {
     op.state = "failed_paid".into();
     op.last_error = Some(format!("{PAID_NOT_DELIVERED} {why}; {} msat paid for this message", op.settled_msat));
-    save(state, &mut op).await?;
+    match op.message_id.as_deref() {
+        Some(message_id) => {
+            let message_id = MessageId::from_hex(message_id).map_err(storage)?;
+            let recipient = NodeId::from_hex(&op.recipient).map_err(storage)?;
+            op.updated_at = chrono::Utc::now().timestamp_millis();
+            if !state.storage.update_outbox_operation_dropping_pending(&op, &message_id, &recipient).await.map_err(storage)? {
+                return Err(ApiError::Conflict("operation changed concurrently; read its current state".into()));
+            }
+            op.version += 1;
+        }
+        None => save(state, &mut op).await?,
+    }
     state.audit_log.record(
         "message.paid_not_delivered",
         &op.recipient,

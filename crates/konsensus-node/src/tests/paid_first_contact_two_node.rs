@@ -331,6 +331,9 @@ struct PauseAfterMark {
     /// The payee drops the link right after admitting it, before the paid
     /// chat envelope is resent on it: this many times (negative: always).
     drop_after_admission: std::sync::atomic::AtomicI32,
+    /// The paid chat envelope resent after an admission is lost in flight:
+    /// the link stays up, the payee never sees it.
+    lose_after_admission: std::sync::atomic::AtomicBool,
     /// Before a price rise, wait until this payee has admitted this payer's
     /// link: the rise must hit the resent message, not the admission.
     raise_after_admitted_by: std::sync::Mutex<Option<(Arc<NoiseTransport>, NodeId)>>,
@@ -425,6 +428,11 @@ impl MessageTransport for Hooked {
                 }
                 let _ = self.inner.disconnect(peer).await;
                 return Err(konsensus_core::traits::transport::TransportError::NotConnected("test: the payee dropped the link after admitting it".into()));
+            }
+            if self.pause.lose_after_admission.load(std::sync::atomic::Ordering::SeqCst)
+                && self.inner.admission_paid_on_connection(peer).await
+            {
+                return Ok(());
             }
         }
         self.inner.send(peer, envelope).await
@@ -910,6 +918,23 @@ impl Node {
                 "max_total_msat": OWNER_TOTAL_CAP_MSAT,
                 "operation_id": operation_id,
                 "readmit_after_cap": readmit_after_cap,
+            }),
+        )
+        .await
+    }
+
+    /// Compose under caller-chosen caps: an all-in total and a routing-fee
+    /// ceiling. A retry with other caps does not change them.
+    async fn compose_op_capped(&self, to: &NodeId, text: &str, operation_id: &str, max_total_msat: u64, max_routing_fee_msat: u64) -> (StatusCode, serde_json::Value) {
+        self.post(
+            "/api/v1/messages/compose",
+            serde_json::json!({
+                "recipient": to.to_hex(),
+                "kind": konsensus_core::kind::KIND_CHAT,
+                "plaintext": text,
+                "max_total_msat": max_total_msat,
+                "max_routing_fee_msat": max_routing_fee_msat,
+                "operation_id": operation_id,
             }),
         )
         .await
@@ -2682,6 +2707,94 @@ async fn m17_readmissions_stop_at_the_contact_limit_and_the_envelope_ceiling() {
     assert!(body["paid_not_delivered"].as_str().is_some_and(|why| why.contains(&CHAT_MSAT.to_string())), "{body}");
     assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 6], "never a fifth");
     assert!(net.payee.delivered.try_recv().is_err(), "never delivered");
+    // Paid, not delivered is final: its pending delivery went with it, so a
+    // later link that would take the envelope never gets it.
+    assert!(net.payer.storage.get_pending_for_peer(&payee).await.unwrap().is_empty(), "no pending delivery left");
+    net.payer.pause.drop_after_admission.store(0, std::sync::atomic::Ordering::SeqCst);
+    net.redial().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(net.payee.delivered.try_recv().is_err(), "a reconnect does not deliver a failed_paid envelope");
+    let (_, body) = net.payer.compose_op(&payee, text, &op).await;
+    assert_eq!(body["state"], "failed_paid", "{body}");
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 6]);
+    net.stop();
+}
+
+/// Every re-admission is held to the caps of the first send, never a
+/// retry's. Fee ceiling 0 and a total of exactly admission + message: a
+/// refusal after payment buys no admission again, before any quote. A total
+/// with room for exactly one more admission buys that one, then nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m19_readmission_stays_within_the_first_sends_caps() {
+    let mut net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::FlapAfterMessagePayment, Wallet::Plain).await;
+    let payee = net.payee.id;
+    let op = uuid::Uuid::new_v4().to_string();
+    let text = "exact cap";
+    let _ = net.payer.compose_op_capped(&payee, text, &op, 2 * CHAT_MSAT, 0).await;
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 2], "admission and message within the cap");
+    for _ in 0..3 {
+        net.redial().await;
+        // A retry asking for more changes nothing: the first send's caps hold.
+        let (_, body) = net.payer.compose_op_capped(&payee, text, &op, OWNER_TOTAL_CAP_MSAT, 1_000).await;
+        assert_ne!(body["state"], "failed_paid", "nothing was bought, nothing is final: {body}");
+    }
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 2], "no admission again beyond the cap");
+    assert!(net.payee.delivered.try_recv().is_err());
+    net.stop();
+
+    let net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::FlapAfterMessagePayment, Wallet::Plain).await;
+    let payee = net.payee.id;
+    let op = uuid::Uuid::new_v4().to_string();
+    let text = "room for one";
+    let _ = net.payer.compose_op_capped(&payee, text, &op, 3 * CHAT_MSAT, 0).await;
+    net.payer.pause.drop_after_admission.store(-1, std::sync::atomic::Ordering::SeqCst);
+    let mut bodies = Vec::new();
+    for _ in 0..3 {
+        net.redial().await;
+        bodies.push(net.payer.compose_op_capped(&payee, text, &op, OWNER_TOTAL_CAP_MSAT, 1_000).await.1);
+    }
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 3], "exactly the one admission the cap leaves room for: {bodies:?}");
+    net.stop();
+}
+
+/// A re-admission refused before any payment buys nothing, so it counts
+/// against nothing: retried on link after link, the paid envelope never
+/// reaches the envelope ceiling and is never made final for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m20_a_readmission_refused_before_payment_counts_against_nothing() {
+    let net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::FlapAfterMessagePayment, Wallet::Plain).await;
+    let payee = net.payee.id;
+    let op = uuid::Uuid::new_v4().to_string();
+    let text = "no room";
+    let _ = net.payer.compose_op_capped(&payee, text, &op, 2 * CHAT_MSAT, 0).await;
+    for round in 0..6 {
+        net.redial().await;
+        let (_, body) = net.payer.compose_op_capped(&payee, text, &op, 2 * CHAT_MSAT, 0).await;
+        assert_ne!(body["state"], "failed_paid", "round {round}: an undispatched attempt is not counted: {body}");
+    }
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 2]);
+    net.stop();
+}
+
+/// One re-admission per link, however many retries: the payee never gets
+/// the resent envelope and the link stays up. Retrying on that same link
+/// buys nothing and is not counted again; the envelope is not made final.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m21_retries_on_the_same_link_buy_one_readmission() {
+    let net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::FlapAfterMessagePayment, Wallet::Plain).await;
+    let payee = net.payee.id;
+    let op = uuid::Uuid::new_v4().to_string();
+    let text = "lost resend";
+    let _ = net.payer.compose_op(&payee, text, &op).await;
+    net.payer.pause.lose_after_admission.store(true, std::sync::atomic::Ordering::SeqCst);
+    net.redial().await;
+    let _ = net.payer.compose_op(&payee, text, &op).await;
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 3], "admission, message, one re-admission");
+    for round in 0..5 {
+        let (_, body) = net.payer.compose_op(&payee, text, &op).await;
+        assert_ne!(body["state"], "failed_paid", "round {round}: the same link is counted once: {body}");
+    }
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 3], "the same link never buys again");
     net.stop();
 }
 
