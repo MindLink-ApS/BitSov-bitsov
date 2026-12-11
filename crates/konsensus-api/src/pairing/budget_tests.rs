@@ -1143,7 +1143,7 @@ fn a_fan_outs_readmission_is_not_widened_by_an_open_confirmation() {
         .unwrap();
     assert!(matches!(
         service.reserve_quoted_readmission(&parent, &confirmed, 2_500, 3_000, 5_000, None, ReadmissionBasis::Send),
-        Err(BudgetRefusal::PerCall { max_msat: 6_000 })
+        Err(BudgetRefusal::FirstContact(_))
     ));
     assert_eq!(service.grant_view_for(&client).unwrap().used_msat, 5_000);
     // A single-recipient message under the same open approval is not widened
@@ -1154,6 +1154,48 @@ fn a_fan_outs_readmission_is_not_widened_by_an_open_confirmation() {
         Err(BudgetRefusal::PerCall { max_msat: 6_000 })
     ));
     assert!(service.take_first_contact(&client, 1, &confirmed).is_some());
+}
+
+#[test]
+fn a_room_members_readmission_never_uses_an_open_approval() {
+    // An unbudgeted room member with an open first-contact approval: its
+    // re-admission inside the fan-out fits the messaging cap, but the
+    // approval authorizes only a message to that one recipient. Refused,
+    // nothing paid, the approval still open.
+    let dir = tempfile::tempdir().unwrap();
+    let service = first_contact_service(dir.path());
+    let client = service.snapshot().clients[0].client_id.clone();
+    let (member, other) = ("aa".repeat(32), "bb".repeat(32));
+    budget_contact(&service, &other, 10_000);
+    service
+        .grant_first_contact(&client, "grant", &member, 9_000, None)
+        .unwrap();
+    let room = service
+        .reserve_spend(
+            &client,
+            1,
+            vec![
+                Charge {
+                    recipient: member.clone(),
+                    amount_msat: 2_500,
+                },
+                Charge {
+                    recipient: other,
+                    amount_msat: 2_500,
+                },
+            ],
+        )
+        .unwrap();
+    assert!(matches!(
+        service.readmission_allowed(&room, &member, ReadmissionBasis::Send),
+        Err(BudgetRefusal::FirstContact(_))
+    ));
+    assert!(matches!(
+        service.reserve_quoted_readmission(&room, &member, 2_500, 1_000, 5_000, None, ReadmissionBasis::Send),
+        Err(BudgetRefusal::FirstContact(_))
+    ));
+    assert_eq!(service.grant_view_for(&client).unwrap().used_msat, 5_000);
+    assert!(service.take_first_contact(&client, 1, &member).is_some());
 }
 
 #[test]

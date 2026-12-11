@@ -4178,8 +4178,16 @@ impl PairingService {
                     .into(),
             ));
         }
+        // An open approval authorizes only a message to that one recipient:
+        // never a room member's re-admission inside a fan-out.
+        let single_recipient = grant
+            .budget
+            .as_ref()
+            .and_then(|b| b.pending.get(&parent.id))
+            .is_some_and(|to| to.len() == 1 && to.contains_key(recipient));
         let confirmed = inner.first_contact.get(&parent.client_id).filter(|p| {
-            !p.consumed
+            single_recipient
+                && !p.consumed
                 && p.grant.recipient == recipient
                 && p.epoch == grant.epoch
                 && p.budget_op_id == grant.op_id
