@@ -4135,6 +4135,30 @@ mod init_network_tests {
         assert!(error.starts_with("mainnet_not_approved: "), "{error}");
     }
 
+    fn with_lsps2_service(config: &mut NodeConfig) {
+        let LightningConfig::Ldk { lsps2_service, .. } = &mut config.lightning else {
+            panic!("full tier writes an LDK backend");
+        };
+        lsps2_service.enabled = true;
+    }
+
+    #[test]
+    fn an_opted_in_mainnet_start_refuses_our_own_lsps2_service() {
+        // Serving JIT channels opens channels to clients with our own sats.
+        let (_d, mut config) = on(NodeTier::Full, "bitcoin");
+        config.node.allow_mainnet = true;
+        config.validate_bitcoin_network().unwrap();
+        with_lsps2_service(&mut config);
+        let error = config.validate_bitcoin_network().unwrap_err().to_string();
+        assert!(error.starts_with("mainnet_liquidity_not_allowed: "), "{error}");
+        assert!(error.contains("[lightning.lsps2_service]"), "{error}");
+        for network in ["signet", "regtest"] {
+            let (_d, mut config) = on(NodeTier::Full, network);
+            with_lsps2_service(&mut config);
+            config.validate_bitcoin_network().unwrap();
+        }
+    }
+
     #[test]
     fn signet_and_regtest_keep_the_starter_liquidity_settings() {
         for network in ["signet", "regtest"] {
