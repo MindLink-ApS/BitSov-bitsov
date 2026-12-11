@@ -859,12 +859,12 @@ fn console_first_contact_and_readmission_share_six_sat_call_cap() {
         .unwrap();
     // Both the message repricing and admission must fit the original call.
     assert!(matches!(
-        service.reserve_quoted_readmission(&parent, &recipient, 5_000, 2_000, 4_000, None),
+        service.reserve_quoted_readmission(&parent, &recipient, 5_000, 2_000, 4_000, None, ReadmissionBasis::Send),
         Err(BudgetRefusal::PerCall { max_msat: 6_000 })
     ));
     assert_eq!(service.grant_view_for(&client).unwrap().used_msat, 4_000);
     let (total, _) = service
-        .reserve_quoted_readmission(&parent, &recipient, 4_000, 2_000, 4_000, None)
+        .reserve_quoted_readmission(&parent, &recipient, 4_000, 2_000, 4_000, None, ReadmissionBasis::Send)
         .unwrap();
     assert_eq!(total, 6_000);
     assert_eq!(service.grant_view_for(&client).unwrap().used_msat, 6_000);

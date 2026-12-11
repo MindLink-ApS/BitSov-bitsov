@@ -38,6 +38,12 @@ struct SpendLimits {
     max_recipient_msat: Option<u64>,
     /// Routing-fee ceiling per payment (None: the node's policy).
     max_routing_fee_msat: Option<u64>,
+    /// The first send was a confirmed first contact: it consumed the owner's
+    /// one-time approval for this recipient, whose total is `max_total_msat`.
+    /// A recovery re-admission is inside that approved act (never a new
+    /// approval's). Saved by the node, never read from a request.
+    #[serde(default)]
+    confirmed_first_contact: bool,
 }
 
 impl SpendLimits {
@@ -46,6 +52,7 @@ impl SpendLimits {
             max_total_msat: req.max_total_msat,
             max_recipient_msat: req.max_recipient_msat.as_ref().and_then(|caps| caps.get(&peer.to_hex()).copied()),
             max_routing_fee_msat: req.max_routing_fee_msat,
+            confirmed_first_contact: false,
         }
     }
 }
@@ -390,9 +397,15 @@ impl Operation {
         }
         resend(&self.state, &op, None).await
     }
-    pub(crate) async fn attach_debit(&self, debit: &Debit) -> Result<(), ApiError> {
+    /// `first_contact_cap`: the send consumed the owner's first-contact
+    /// approval and is held to this total; saved with the first send's caps.
+    pub(crate) async fn attach_debit(&self, debit: &Debit, first_contact_cap: Option<u64>) -> Result<(), ApiError> {
         let mut op = self.load().await?;
         let mut data = recovery(&op)?;
+        if let (Some(cap), Some(limits)) = (first_contact_cap, data.spend_limits.as_mut()) {
+            limits.confirmed_first_contact = true;
+            limits.max_total_msat = Some(limits.max_total_msat.map_or(cap, |asked| asked.min(cap)));
+        }
         data.reservation = debit.reservation();
         data.budget_admission_msat = 0;
         data.admission_fee_msat = Some(0);
@@ -1166,6 +1179,7 @@ fn recovery_spend_left(state: &AppState, op: &OutboxOperation, data: &Recovery) 
         max_total_msat: Some(terms.max_total_msat),
         max_recipient_msat: terms.max_recipient_msat,
         max_routing_fee_msat: terms.max_routing_fee_msat,
+        confirmed_first_contact: false,
     }))?;
     let cap = match (limits.max_total_msat, limits.max_recipient_msat) {
         (None, None) => return None,
@@ -1376,7 +1390,11 @@ pub(crate) async fn readmit_and_resend(
     let mut rollback = ReadmissionRollback { state: Arc::clone(state), id: id.to_owned(), attempt: Some(before.clone()) };
     let execution_id = data.execution_id.clone().ok_or_else(|| storage("missing execution"))?;
     let operation = Operation { state: Arc::clone(state), id: id.to_string(), execution_id };
-    let admission = super::compose::readmit_for_paid_envelope(state, auth, operation, peer, kind, cap_left, fee_limit).await;
+    // Authorized by this operation's own record, never by an open approval.
+    let basis = crate::pairing::ReadmissionBasis::Operation {
+        confirmed_first_contact: data.spend_limits.as_ref().is_some_and(|l| l.confirmed_first_contact),
+    };
+    let admission = super::compose::readmit_for_paid_envelope(state, auth, operation, peer, kind, cap_left, fee_limit, basis).await;
     let mut op = state.storage.get_outbox_operation(id).await.map_err(storage)?
         .ok_or_else(|| storage("missing operation"))?;
     let mut data = recovery(&op)?;
