@@ -3200,7 +3200,7 @@ async fn compose_queues_when_transport_send_fails() {
             self.connected.lock().unwrap().contains(peer)
         }
         /// A connected peer is connected on the link that delivered its key.
-        async fn peer_lightning_key_live(&self, peer: &NodeId) -> bool {
+        fn peer_lightning_key_live(&self, peer: &NodeId, _key: &str) -> bool {
             self.connected.lock().unwrap().contains(peer)
         }
         async fn connected_peers(&self) -> Vec<NodeId> {

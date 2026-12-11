@@ -916,10 +916,7 @@ async fn three_node_paid_e2e() {
     // estimates use it), but C has not sent it on this link, so it is not
     // paid directly: the sends below must go through invoice and admission.
     assert!(
-        !alice
-            .transport
-            .lightning_info_live(carol.state.identity.node_id())
-            .await,
+        alice.transport.live_lightning_key(carol.state.identity.node_id()).is_none(),
         "{READMISSION}: fixture must exercise invoice/admission, not a cached keysend route"
     );
     let before = (
@@ -1003,10 +1000,7 @@ async fn three_node_paid_e2e() {
     )
     .await;
     assert!(
-        !alice
-            .transport
-            .lightning_info_live(carol.state.identity.node_id())
-            .await,
+        alice.transport.live_lightning_key(carol.state.identity.node_id()).is_none(),
         "{READMISSION}: the key C sent on the previous link is not live on this one"
     );
     let used = alice.used();
@@ -1221,7 +1215,7 @@ async fn three_node_paid_e2e() {
         "{RESTART}: reconnect itself is not a payment"
     );
     assert!(
-        !alice.transport.lightning_info_live(&bob_id).await,
+        alice.transport.live_lightning_key(&bob_id).is_none(),
         "{RESTART}: fixture must exercise re-admission rather than cached keysend"
     );
     let kinds = outgoing_kinds(a.node());

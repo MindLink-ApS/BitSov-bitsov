@@ -721,7 +721,7 @@ async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Durat
                             }
                         }
                     }
-                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, ln_key_sig, route_hops, privileged } => {
+                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, ln_key_sig, route_hops, privileged, generation } => {
                         if !privileged {
                             continue;
                         }
@@ -736,6 +736,11 @@ async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Durat
                         learn_announced_route_hops(
                             &peer_id, verified.as_deref(), &ln_key_sig, &route_hops, &peer_ln_pubkeys, &peer_ln_key_proofs, &lightning,
                         ).await;
+                        // Only now, with the binding installed, may the key be
+                        // paid directly, and only while the connection that
+                        // delivered it lives. A key that did not verify clears
+                        // what that connection had confirmed.
+                        transport.confirm_lightning_key(&peer_id, generation, verified.as_deref()).await;
                         if let Some(ln_pubkey) = verified {
                             match funding_poll::record_inviter_lightning_info(
                                 storage.as_ref(),
