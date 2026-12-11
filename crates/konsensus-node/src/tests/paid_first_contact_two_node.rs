@@ -2462,12 +2462,12 @@ mod session_recovery;
 // ── D7 P2: a paid envelope on an unadmitted link ─────────────────────────
 
 /// The message is paid, then the link flaps before its envelope goes out.
-/// The pending resend reaches the payee on a new, unadmitted link: the payee
+/// The retry resends it on a new, unadmitted link: the payee
 /// refuses it with `admission_required` and redeems nothing. The payer's
 /// retry buys admission only and resends the SAME envelope, which is stored
 /// and delivered exactly once. Total = admission + message + re-admission.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn m12_paid_envelope_on_an_unadmitted_link_is_refused_then_readmitted_once() {
+async fn m13_paid_envelope_on_an_unadmitted_link_is_refused_then_readmitted_once() {
     let mut net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::FlapAfterMessagePayment, Wallet::Plain).await;
     let payee = net.payee.id;
     let op = uuid::Uuid::new_v4().to_string();
@@ -2479,15 +2479,17 @@ async fn m12_paid_envelope_on_an_unadmitted_link_is_refused_then_readmitted_once
         !net.payee.transport.is_connected(&net.payer.id).await
     }).await;
     net.dial(Shape::CardOnly).await;
-    // The pending resend on the new link is refused before acceptance.
-    wait_until("the payee refuses the paid envelope for admission", Duration::from_secs(15), || async {
-        refused_delta(&refused_before, &net.payee.refused(), PrePaymentReason::AdmissionRequired) >= 1
-    }).await;
     assert!(net.payee.delivered.try_recv().is_err(), "nothing delivered before admission");
 
+    // The retry resends the paid envelope on the new link; the payee refuses
+    // it before acceptance, and the same retry buys admission and resends it.
     let (status, body) = net.payer.compose_op(&payee, "paid then flapped", &op).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     net.payee.delivered_once("paid then flapped").await;
+    assert!(
+        refused_delta(&refused_before, &net.payee.refused(), PrePaymentReason::AdmissionRequired) >= 1,
+        "the payee refused the envelope for admission first"
+    );
     assert_eq!(
         net.payer.paid_out().await,
         vec![CHAT_MSAT; 3],
