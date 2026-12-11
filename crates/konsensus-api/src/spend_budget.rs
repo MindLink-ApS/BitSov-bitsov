@@ -523,6 +523,18 @@ impl GrantBudget {
         Ok(())
     }
 
+    /// [`Self::check_envelopes`] for one whole act of `act_msat` to
+    /// `recipient`: a repriced message is held to the envelope's per-act
+    /// maximum at its full amount, not at its top-up.
+    pub(crate) fn check_envelope_act(
+        &self,
+        recipient: &str,
+        act_msat: u64,
+        now: i64,
+    ) -> Result<(), BudgetRefusal> {
+        self.check_envelopes(&BTreeMap::from([(recipient, act_msat)]), now)
+    }
+
     /// Whether every recipient still has a live envelope at `now`. Always
     /// true for an owner console grant, whose only deadline is the grant's.
     pub fn envelopes_live<'a>(
@@ -845,18 +857,30 @@ impl GrantBudget {
         }
     }
 
-    /// Ceiling for a first-contact call (admission, first message and their
-    /// routing fees) the owner confirmed at `approved_total_msat`: that total,
-    /// never above [`FIRST_CONTACT_MAX_MSAT`], and the grant's per-call term
-    /// only where the owner set it ([`Self::per_call_source`]). It replaces
+    /// Ceiling for a first-contact call to `recipient` (admission, first
+    /// message and their routing fees) the owner confirmed at
+    /// `approved_total_msat`: that total, never above
+    /// [`FIRST_CONTACT_MAX_MSAT`], and the per-call term where the owner set it
+    /// ([`Self::per_call_source`]). On a relation grant, whose per-call term
+    /// the node wrote, the recipient's envelope per-act maximum the owner's
+    /// device signed bounds it instead (none: nothing). It replaces
     /// [`MESSAGING_PER_CALL_MAX_MSAT`] for that call only. What is left of the
     /// budget, recipient budgets, envelopes and breakers still apply when the
     /// call is reserved.
-    pub(crate) fn first_contact_per_call_max_msat(&self, approved_total_msat: u64) -> u64 {
+    pub(crate) fn first_contact_per_call_max_msat(
+        &self,
+        recipient: &str,
+        approved_total_msat: u64,
+    ) -> u64 {
         let ceiling = approved_total_msat.min(FIRST_CONTACT_MAX_MSAT);
         match self.per_call_source() {
             PerCallSource::Owner => ceiling.min(self.per_call_max_msat),
-            PerCallSource::System => ceiling,
+            PerCallSource::System => ceiling.min(
+                self.per_act_max_by_recipient
+                    .get(recipient)
+                    .copied()
+                    .unwrap_or(0),
+            ),
         }
     }
 
@@ -1731,21 +1755,23 @@ mod breaker_boundaries {
         relation.open_envelope("aa", 200_000, 10_000, i64::MAX);
         assert_eq!(relation.per_call_max_msat, MESSAGING_PER_CALL_MAX_MSAT);
         assert_eq!(relation.per_call_source(), PerCallSource::System);
-        assert_eq!(relation.first_contact_per_call_max_msat(9_000), 9_000);
+        assert_eq!(relation.first_contact_per_call_max_msat("aa", 9_000), 9_000);
         let first_contact = [Charge { recipient: "aa".into(), amount_msat: 9_000 }];
         assert!(matches!(
             relation.reserve_at(&first_contact, 1),
             Err(BudgetRefusal::PerCall { max_msat: 6_000 })
         ));
         relation.reserve_first_contact_at(&first_contact, 1).unwrap();
-        // The envelope's per-act maximum still binds.
+        // The envelope's per-act maximum bounds the ceiling and the act.
+        assert_eq!(relation.first_contact_per_call_max_msat("aa", 11_000), 10_000);
+        assert_eq!(relation.first_contact_per_call_max_msat("bb", 9_000), 0);
         let over_act = [Charge { recipient: "aa".into(), amount_msat: 10_001 }];
         assert!(relation.reserve_first_contact_at(&over_act, 1).is_err());
         // An owner-set per-call term does bound it, and so does the maximum.
         let owner = GrantBudget::from_terms(&GrantTerms::new(1_000_000).per_call(5_000));
         assert_eq!(owner.per_call_source(), PerCallSource::Owner);
-        assert_eq!(owner.first_contact_per_call_max_msat(9_000), 5_000);
+        assert_eq!(owner.first_contact_per_call_max_msat("aa", 9_000), 5_000);
         let open = GrantBudget::from_terms(&GrantTerms::new(1_000_000));
-        assert_eq!(open.first_contact_per_call_max_msat(500_000), FIRST_CONTACT_MAX_MSAT);
+        assert_eq!(open.first_contact_per_call_max_msat("aa", 500_000), FIRST_CONTACT_MAX_MSAT);
     }
 }

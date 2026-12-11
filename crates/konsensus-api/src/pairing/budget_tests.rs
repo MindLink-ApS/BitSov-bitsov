@@ -845,16 +845,7 @@ fn console_first_contact_call_is_bounded_by_its_approved_total() {
     service
         .grant_first_contact(&client, "grant", &recipient, 9_000, None)
         .unwrap();
-    let parent = service
-        .reserve_spend(
-            &client,
-            1,
-            vec![Charge {
-                recipient: recipient.clone(),
-                amount_msat: 4_000,
-            }],
-        )
-        .unwrap();
+    let parent = first_contact_parent(&service, &client, &recipient, 4_000);
     // Message repricing and admission together must fit the approved total.
     assert!(matches!(
         service.reserve_quoted_readmission(&parent, &recipient, 5_000, 4_001, 4_000, None),
@@ -873,16 +864,7 @@ fn console_first_contact_at_default_fees_is_paid_within_its_approved_total() {
     service
         .grant_first_contact(&client, "grant", &recipient, 9_000, None)
         .unwrap();
-    let parent = service
-        .reserve_spend(
-            &client,
-            1,
-            vec![Charge {
-                recipient: recipient.clone(),
-                amount_msat: 4_000,
-            }],
-        )
-        .unwrap();
+    let parent = first_contact_parent(&service, &client, &recipient, 4_000);
     let (total, _) = service
         .reserve_quoted_readmission(&parent, &recipient, 4_500, 4_500, 4_000, None)
         .unwrap();
@@ -938,16 +920,7 @@ fn a_first_contact_above_its_approved_total_is_refused() {
     service
         .grant_first_contact(&client, "grant", &recipient, 8_000, None)
         .unwrap();
-    let parent = service
-        .reserve_spend(
-            &client,
-            1,
-            vec![Charge {
-                recipient: recipient.clone(),
-                amount_msat: 4_000,
-            }],
-        )
-        .unwrap();
+    let parent = first_contact_parent(&service, &client, &recipient, 4_000);
     assert!(matches!(
         service.reserve_quoted_readmission(&parent, &recipient, 4_000, 4_001, 4_000, None),
         Err(BudgetRefusal::PerCall { max_msat: 8_000 })
@@ -964,6 +937,20 @@ fn a_first_contact_above_its_approved_total_is_refused() {
         ),
         Err(BudgetRefusal::FirstContact(_))
     ));
+}
+
+/// The first-contact reservation of `amount_msat` to `recipient`, made from
+/// its consumed authorization: the parent of a widened re-admission.
+fn first_contact_parent(
+    service: &PairingService,
+    client: &str,
+    recipient: &str,
+    amount_msat: u64,
+) -> Reservation {
+    let approval = service.take_first_contact(client, 1, recipient).unwrap();
+    service
+        .reserve_first_contact(approval, Some(amount_msat))
+        .unwrap()
 }
 
 /// Budget `recipient` in the first-contact service's grant, as a known contact.
@@ -1074,10 +1061,14 @@ fn a_first_contact_confirmation_widens_one_call_only() {
     service
         .grant_first_contact(&client, "grant", &recipient, 8_000, Some(10_000))
         .unwrap();
-    let parent = message_parent(&service, &client, &recipient);
+    let parent = first_contact_parent(&service, &client, &recipient, 4_000);
     service
         .reserve_quoted_readmission(&parent, &recipient, 4_000, 4_000, 4_000, None)
         .unwrap();
+    // The same parent is not widened twice.
+    assert!(service
+        .reserve_quoted_readmission(&parent, &recipient, 4_000, 1, 8_000, None)
+        .is_err());
     assert!(matches!(
         service.reserve_spend(
             &client,
@@ -1120,6 +1111,96 @@ fn fan_out_is_not_widened_by_an_open_confirmation() {
         Err(BudgetRefusal::PerCall { max_msat: 6_000 })
     ));
     assert_eq!(service.grant_view_for(&client).unwrap().used_msat, 0);
+}
+
+#[test]
+fn a_fan_outs_readmission_is_not_widened_by_an_open_confirmation() {
+    // A room fan-out that includes the confirmed recipient: its later
+    // re-admission keeps the messaging cap, not the confirmed total.
+    let dir = tempfile::tempdir().unwrap();
+    let service = first_contact_service(dir.path());
+    let client = service.snapshot().clients[0].client_id.clone();
+    let (confirmed, other) = ("aa".repeat(32), "bb".repeat(32));
+    budget_contact(&service, &other, 10_000);
+    service
+        .grant_first_contact(&client, "grant", &confirmed, 9_000, None)
+        .unwrap();
+    let parent = service
+        .reserve_spend(
+            &client,
+            1,
+            vec![
+                Charge {
+                    recipient: confirmed.clone(),
+                    amount_msat: 2_500,
+                },
+                Charge {
+                    recipient: other,
+                    amount_msat: 2_500,
+                },
+            ],
+        )
+        .unwrap();
+    assert!(matches!(
+        service.reserve_quoted_readmission(&parent, &confirmed, 2_500, 3_000, 5_000, None),
+        Err(BudgetRefusal::PerCall { max_msat: 6_000 })
+    ));
+    assert_eq!(service.grant_view_for(&client).unwrap().used_msat, 5_000);
+    // A single-recipient message under the same open approval is not widened
+    // either; the refused re-admissions leave the approval unconsumed.
+    let single = message_parent(&service, &client, &confirmed);
+    assert!(matches!(
+        service.reserve_quoted_readmission(&single, &confirmed, 4_000, 2_001, 4_000, None),
+        Err(BudgetRefusal::PerCall { max_msat: 6_000 })
+    ));
+    assert!(service.take_first_contact(&client, 1, &confirmed).is_some());
+}
+
+#[test]
+fn a_relation_first_contacts_repriced_message_stays_within_its_envelope() {
+    // A first contact on a relation grant: the repriced message and its
+    // admission are held to the envelope's per-act maximum as one act, before
+    // anything is reserved, even when the whole call fits the confirmed total.
+    let dir = tempfile::tempdir().unwrap();
+    let service = first_contact_service(dir.path());
+    let client = service.snapshot().clients[0].client_id.clone();
+    let peer = "aa".repeat(32);
+    let envelope = |per_act: u64| {
+        let mut inner = service.lock();
+        let budget = inner.file.grants[0].budget.as_mut().unwrap();
+        if !budget.recipients_only {
+            *budget = GrantBudget::relations();
+        }
+        budget.open_envelope(&peer, 100_000, per_act, chrono::Utc::now().timestamp() + 600);
+        service.persist(&mut inner.file).unwrap();
+    };
+    // Confirmed under a wider envelope that is then renewed at 8,000.
+    envelope(20_000);
+    service
+        .grant_first_contact(&client, "grant", &peer, 11_000, None)
+        .unwrap();
+    let parent = first_contact_parent(&service, &client, &peer, 4_000);
+    envelope(8_000);
+    assert!(matches!(
+        service.reserve_quoted_readmission(&parent, &peer, 10_000, 1_000, 4_000, None),
+        Err(BudgetRefusal::PerCall { max_msat: 8_000 })
+    ));
+    assert_eq!(service.grant_view_for(&client).unwrap().used_msat, 4_000);
+    // A quote that fits is paid, exactly once.
+    let (total, _) = service
+        .reserve_quoted_readmission(&parent, &peer, 6_000, 1_000, 4_000, None)
+        .unwrap();
+    assert_eq!(total, 7_000);
+    assert_eq!(service.grant_view_for(&client).unwrap().used_msat, 7_000);
+    assert!(service
+        .reserve_quoted_readmission(&parent, &peer, 6_000, 1_000, 7_000, None)
+        .is_err());
+    assert_eq!(service.grant_view_for(&client).unwrap().used_msat, 7_000);
+    // A new confirmation is bounded by the envelope as well.
+    assert!(matches!(
+        service.grant_first_contact(&client, "grant", &peer, 11_000, None),
+        Err(BudgetRefusal::PerCall { max_msat: 8_000 })
+    ));
 }
 
 #[test]
