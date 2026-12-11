@@ -355,6 +355,9 @@ struct PauseAfterMark {
     /// Pause right after the wallet paid an invoice, before the payer hears
     /// of it (the payment is out; the call can be dropped there).
     armed_payment: std::sync::atomic::AtomicBool,
+    /// Admission proofs never reach the payee (the payer thinks it sent
+    /// them): the payee keeps refusing on the link the payer paid for.
+    lose_admission_proof: std::sync::atomic::AtomicBool,
     /// The wallet answers no payment-status query (outcome unknown).
     hide_payment_status: std::sync::atomic::AtomicBool,
     /// Before a price rise, wait until this payee has admitted this payer's
@@ -424,6 +427,9 @@ impl MessageTransport for Hooked {
     ) -> Result<(), konsensus_core::traits::transport::TransportError> {
         if envelope.kind == konsensus_core::kind::KIND_PAGE_REQUEST {
             self.pause.hold(&self.pause.armed_page_send).await;
+        }
+        if envelope.is_admission_proof() && self.pause.lose_admission_proof.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
         }
         if envelope.kind == konsensus_core::kind::KIND_CHAT && !envelope.is_admission_proof() {
             let raise = {
@@ -534,6 +540,9 @@ impl MessageTransport for Hooked {
         since: Option<std::time::Instant>,
         envelope: &konsensus_core::UkmEnvelope,
     ) -> Result<(), konsensus_core::traits::transport::TransportError> {
+        if envelope.is_admission_proof() && self.pause.lose_admission_proof.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
         let sent = self.inner.send_on_connection(peer, since, envelope).await;
         if sent.is_ok()
             && self
@@ -2741,11 +2750,16 @@ async fn m17_readmissions_stop_at_the_contact_limit_and_the_envelope_ceiling() {
     assert!(net.payer.storage.get_pending_for_peer(&payee).await.unwrap().is_empty(), "no pending delivery left");
     net.payer.pause.drop_after_admission.store(0, std::sync::atomic::Ordering::SeqCst);
     net.redial().await;
+    // Another message admits the new link: a pending delivery left behind
+    // would now be taken. Only the new message arrives.
+    let (status, body) = net.payer.compose(&payee, "a new message").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    net.payee.delivered_once("a new message").await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(net.payee.delivered.try_recv().is_err(), "a reconnect does not deliver a failed_paid envelope");
+    assert!(net.payee.delivered.try_recv().is_err(), "an admitted link never takes a failed_paid envelope");
     let (_, body) = net.payer.compose_op(&payee, text, &op).await;
     assert_eq!(body["state"], "failed_paid", "{body}");
-    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 6]);
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 8], "then only the new message's admission and price");
     net.stop();
 }
 
@@ -2827,21 +2841,23 @@ async fn m20_a_readmission_refused_before_payment_counts_against_nothing() {
     net.stop();
 }
 
-/// One re-admission per link, however many retries: the payee never gets
-/// the resent envelope and the link stays up. Retrying on that same link
-/// buys nothing and is not counted again; the envelope is not made final.
+/// One re-admission per link, however many retries: its admission proof
+/// never reaches the payee, which keeps refusing the resent envelope on that
+/// same link. Retrying on it buys nothing more and counts that refusal once;
+/// the envelope is not made final.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn m21_retries_on_the_same_link_buy_one_readmission() {
     let net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::FlapAfterMessagePayment, Wallet::Plain).await;
     let payee = net.payee.id;
     let op = uuid::Uuid::new_v4().to_string();
-    let text = "lost resend";
+    let text = "lost proof";
     let _ = net.payer.compose_op(&payee, text, &op).await;
-    net.payer.pause.lose_after_admission.store(true, std::sync::atomic::Ordering::SeqCst);
+    net.payer.pause.lose_admission_proof.store(true, std::sync::atomic::Ordering::SeqCst);
     net.redial().await;
     let _ = net.payer.compose_op(&payee, text, &op).await;
     assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 3], "admission, message, one re-admission");
     for round in 0..5 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
         let (_, body) = net.payer.compose_op(&payee, text, &op).await;
         assert_ne!(body["state"], "failed_paid", "round {round}: the same link is counted once: {body}");
     }
