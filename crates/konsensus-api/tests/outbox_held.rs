@@ -1440,8 +1440,12 @@ async fn audit_mark(fx: &Fixture, event: &str) {
         .bind(event).execute(fx.db.pool()).await.unwrap();
 }
 
+/// One `held_audit` row: seq, at, event, old state, new state, new version,
+/// refusal triggers present.
+type AuditRow = (i64, String, String, Option<String>, Option<String>, Option<i64>, i64);
+
 async fn audit_log(fx: &Fixture) -> String {
-    let rows: Vec<(i64, String, String, Option<String>, Option<String>, Option<i64>, i64)> = sqlx::query_as(
+    let rows: Vec<AuditRow> = sqlx::query_as(
         "SELECT seq, at, event, old_state, new_state, new_version, refusals FROM held_audit ORDER BY seq",
     ).fetch_all(fx.db.pool()).await.unwrap();
     format!("{rows:?}")
