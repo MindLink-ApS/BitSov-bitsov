@@ -130,8 +130,10 @@ impl PeerPriceEntry {
 /// endpoint (reader). Uses `RwLock` for read-heavy access pattern.
 /// How long a peer's answer for a kind with a tariff of its own is carried
 /// into a later table of its that lacks the kind's own key: long enough for
-/// a table and the answer it crossed on the wire (twice a query's wait), no
-/// longer, so a price raised since is asked again rather than paid stale.
+/// a table that crosses the answer on the wire, no longer, so a price raised
+/// since is asked again rather than paid stale. A call never outlives it: each
+/// block asks again and reads the answer at once (a shared query of at most
+/// 2 s plus a 5 s wait), so a call's length never ages the answer it pays.
 const CARRIED_ANSWER_MAX_AGE_SECS: u64 = 10;
 
 pub struct PeerPriceCache {

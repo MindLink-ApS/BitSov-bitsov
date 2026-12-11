@@ -846,7 +846,7 @@ async fn an_answer_is_not_carried_once_the_category_price_changed() {
 }
 
 #[tokio::test]
-async fn an_answer_older_than_the_table_max_age_is_not_carried() {
+async fn an_answer_older_than_the_carry_bound_is_dropped() {
     let cache = PeerPriceCache::new();
     let peer = test_node_id(14);
     cache.update(peer, categories_only(), 886_000, 0, 0.0).await;
@@ -885,4 +885,24 @@ async fn a_long_form_answer_is_carried_only_while_seconds_old() {
     cache.kind_answers.write().await.insert((peer, konsensus_core::kind::KIND_LONGFORM), past);
     cache.update(peer, categories_only(), 886_002, 0, 0.0).await;
     assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_LONGFORM).await, None, "asked again");
+}
+
+#[tokio::test]
+async fn a_call_running_past_the_carry_bound_keeps_each_blocks_answer() {
+    // Each block of a call asks again: its fresh answer survives a
+    // categories-only table crossing it, however long the call has run.
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(17);
+    let block = konsensus_core::kind::KIND_CALL_BLOCK;
+    cache.update(peer, categories_only(), 886_000, 0, 0.0).await;
+    cache.update_kind_price(peer, block, 10_000, 886_000).await;
+    // The call's first answer is now past the bound...
+    let past = Instant::now() - std::time::Duration::from_secs(CARRIED_ANSWER_MAX_AGE_SECS + 1);
+    cache.kind_answers.write().await.insert((peer, block), past);
+    for (seq, height) in [(1u64, 886_001u64), (2, 886_002), (3, 886_003)] {
+        // ...and each later block's answer is crossed by a table.
+        cache.update_kind_price(peer, block, 10_000, height).await;
+        cache.update(peer, categories_only(), height, 0, 0.0).await;
+        assert_eq!(cache.get_peer_price(&peer, block).await, Some(10_000), "block {seq}");
+    }
 }

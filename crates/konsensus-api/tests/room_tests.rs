@@ -988,6 +988,8 @@ async fn room_fanout_charges_single_discounted_price_per_member() {
 
     let mut prices_a = HashMap::new();
     prices_a.insert("communication".to_string(), BASE_A);
+    // Kind 1 (long-form) has a tariff of its own: priced only at its own key.
+    prices_a.insert("kind:1".to_string(), BASE_A);
     state
         .peer_prices
         .update(member_a, prices_a, 850_000, 144, DISCOUNT_A)
@@ -995,6 +997,8 @@ async fn room_fanout_charges_single_discounted_price_per_member() {
 
     let mut prices_b = HashMap::new();
     prices_b.insert("communication".to_string(), BASE_B);
+    // Kind 1 (long-form) has a tariff of its own: priced only at its own key.
+    prices_b.insert("kind:1".to_string(), BASE_B);
     state
         .peer_prices
         .update(member_b, prices_b, 850_000, 144, DISCOUNT_B)
