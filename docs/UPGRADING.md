@@ -2138,5 +2138,9 @@ No SQL migrations are added beyond PR-1's 031/032. New LDK channel records retai
 initial-push evidence in optional TLV fields; older channels without that evidence
 cannot be automatically verified as starter gifts. Ordinary channels and balances
 remain usable. Automatic retries preserve an uncertain operation's UUID, and only
-a proven hub refusal allows a bounded successor. No automatic onboarding opens
-are enabled: each starter still requires an explicit owner request and hub invite.
+a proven hub refusal allows a bounded successor. The node never opens an
+onboarding channel by itself: each starter still requires an owner request and a
+hub invite. An app built for a test network (`BITSOV_BUILD_NETWORK=signet` or
+`regtest`, which turns on `VITE_STARTER_AUTO`) sends that request on the owner's
+behalf once, only right after a local box is set up on that Mac, and never after
+the owner chose "Not now". Builds for any other network cannot send it.

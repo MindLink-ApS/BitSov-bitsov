@@ -1057,28 +1057,30 @@ impl LdkProvider {
             );
             let node = builder.build().map_err(startup_build_error)?;
             let baseline = node.status();
-            node.start()
-                .map_err(|_| LightningError::ChainSourceUnavailable {
-                    network: config.network.clone(),
-                    service: "bitcoind".into(),
-                    attempts: 1,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    cause: "Bitcoin Core RPC startup failed".into(),
-                })?;
+            node.start().map_err(|error| {
+                local_chain_start_error(
+                    error,
+                    &config.network,
+                    "bitcoind",
+                    "Bitcoin Core RPC startup failed",
+                    started,
+                )
+            })?;
             tokio::task::yield_now().await;
             (node, String::new(), baseline)
         } else if let Some(server) = &config.electrum {
             builder.set_chain_source_electrum(server.server_url.clone(), None);
             let node = builder.build().map_err(startup_build_error)?;
             let baseline = node.status();
-            node.start()
-                .map_err(|_| LightningError::ChainSourceUnavailable {
-                    network: config.network.clone(),
-                    service: "electrum".into(),
-                    attempts: 1,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    cause: "Electrum startup failed".into(),
-                })?;
+            node.start().map_err(|error| {
+                local_chain_start_error(
+                    error,
+                    &config.network,
+                    "electrum",
+                    "Electrum startup failed",
+                    started,
+                )
+            })?;
             tokio::task::yield_now().await;
             (node, String::new(), baseline)
         } else {
@@ -2717,6 +2719,37 @@ fn validate_startup_url(field: &str, value: &str) -> Result<(), LightningError> 
         )));
     }
     Ok(())
+}
+
+/// Maps a failed `start()` on the bitcoind and Electrum paths. Only errors
+/// raised before `start()` spawns its sync tasks (the chain source's own
+/// start and the first fee update) are retryable. Later phases, such as
+/// binding the listening port, fail with those tasks already running, and
+/// `stop()` cannot reach them. Never retry them: a new node on the same store
+/// would run beside a stale ChainMonitor. The Esplora path already does this.
+fn local_chain_start_error(
+    error: ldk_node::NodeError,
+    network: &str,
+    service: &str,
+    cause: &str,
+    started: Instant,
+) -> LightningError {
+    match error {
+        ldk_node::NodeError::ConnectionFailed
+        | ldk_node::NodeError::FeerateEstimationUpdateFailed
+        | ldk_node::NodeError::FeerateEstimationUpdateTimeout
+        | ldk_node::NodeError::ChainRateLimited => LightningError::ChainSourceUnavailable {
+            network: network.to_string(),
+            service: service.into(),
+            attempts: 1,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            cause: cause.into(),
+        },
+        ldk_node::NodeError::InvalidSocketAddress => LightningError::InvalidStartupConfig(
+            "listening_address could not be resolved or bound; use a local address and an available port".into(),
+        ),
+        error => LightningError::Backend(format!("failed to start LDK node: {error}")),
+    }
 }
 
 fn startup_build_error(error: ldk_node::BuildError) -> LightningError {
