@@ -161,10 +161,7 @@ async fn compose_and_operation_replay_report_fee_without_repaying() {
     ] {
         let (mut state, wallet) = fixture(backend, fee);
         let peer = setup_e2ee_session(&state.session_manager).await;
-        Arc::get_mut(&mut state).unwrap().transport = Arc::new(ConnectedStubTransport::new(
-            vec![peer],
-            state.invoice_requests.clone(),
-        ));
+        Arc::get_mut(&mut state).unwrap().transport = Arc::new(ConnectedStubTransport::answering(vec![peer], &state));
         state.peer_ln_pubkeys.lock().await.insert(
             peer,
             konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "aa".repeat(32))),
@@ -209,10 +206,7 @@ async fn file_send_reports_the_actual_ldk_fee_and_omits_an_unknown_one() {
     ] {
         let (mut state, wallet) = fixture(backend, fee);
         let peer = setup_e2ee_session(&state.session_manager).await;
-        Arc::get_mut(&mut state).unwrap().transport = Arc::new(ConnectedStubTransport::new(
-            vec![peer],
-            state.invoice_requests.clone(),
-        ));
+        Arc::get_mut(&mut state).unwrap().transport = Arc::new(ConnectedStubTransport::answering(vec![peer], &state));
         state.peer_ln_pubkeys.lock().await.insert(
             peer,
             konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "aa".repeat(32))),
@@ -253,10 +247,7 @@ async fn room_fee_is_complete_sum_or_omitted_if_any_payment_is_unknown() {
             "legal winner thank year wave sausage worth useful legal winner thank yellow",
         )
         .await;
-        Arc::get_mut(&mut state).unwrap().transport = Arc::new(ConnectedStubTransport::new(
-            vec![first, second],
-            state.invoice_requests.clone(),
-        ));
+        Arc::get_mut(&mut state).unwrap().transport = Arc::new(ConnectedStubTransport::answering(vec![first, second], &state));
         let room = konsensus_storage::Room::new("fee room".into(), *state.identity.node_id());
         state.storage.create_room(&room).await.unwrap();
         for peer in [first, second] {
@@ -302,10 +293,7 @@ async fn room_fee_is_complete_sum_or_omitted_if_any_payment_is_unknown() {
 async fn changing_backend_does_not_turn_mock_history_into_ldk_fee_evidence() {
     let (mut state, _) = fixture("mock", 400);
     let peer = setup_e2ee_session(&state.session_manager).await;
-    Arc::get_mut(&mut state).unwrap().transport = Arc::new(ConnectedStubTransport::new(
-        vec![peer],
-        state.invoice_requests.clone(),
-    ));
+    Arc::get_mut(&mut state).unwrap().transport = Arc::new(ConnectedStubTransport::answering(vec![peer], &state));
     state.peer_ln_pubkeys.lock().await.insert(
         peer,
         konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "aa".repeat(32))),

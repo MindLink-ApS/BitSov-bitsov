@@ -180,7 +180,7 @@ async fn fixture() -> Fixture {
         .initiate_session(&peer, &target.prekey_bundle().await)
         .await
         .unwrap();
-    let transport = common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
+    let transport = common::ConnectedStubTransport::answering(vec![peer], &state)
         .with_invoice_responder(|_, _| panic!("no path may ask this contact for an invoice"));
     Arc::get_mut(&mut state).unwrap().transport = Arc::new(transport);
     Fixture {

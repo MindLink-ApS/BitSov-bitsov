@@ -134,6 +134,8 @@ async fn operation_retry_preserves_prior_paid_readmission_receipt() {
         admitted: AtomicBool::new(false), proofs: AtomicUsize::new(0),
         refusals: AtomicUsize::new(0), refuse_after_admission: AtomicBool::new(true),
     });
+    // The contact's price is known from before the reconnect.
+    common::contact_price_table(&state, peer).await;
     let mutable = Arc::get_mut(&mut state).unwrap();
     mutable.storage = db.clone();
     mutable.transport = transport.clone();

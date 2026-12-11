@@ -2626,6 +2626,7 @@ async fn compose_happy_path_keysend() {
         recovery_dir: None,
         gossip_validator: None,
     });
+    transport.answer_for(&state);
 
     // Step 3: Register peer's Lightning pubkey (enables keysend path).
     state.peer_ln_pubkeys.lock().await.insert(
@@ -2790,6 +2791,7 @@ async fn compose_happy_path_invoice_flow() {
         recovery_dir: None,
         gossip_validator: None,
     });
+    transport.answer_for(&state);
 
     let auth = auth_header(&state);
     let app = build_router(Arc::clone(&state));
@@ -2879,7 +2881,7 @@ async fn compose_rejects_invoice_amount_mismatch() {
         pricing: Arc::new(StubPricing),
         gate: Arc::new(PaymentGate::new()),
         peer_registry: Arc::new(tokio::sync::RwLock::new(PeerRegistry::new())),
-        transport: transport as Arc<dyn MessageTransport>,
+        transport: transport.clone() as Arc<dyn MessageTransport>,
         session_manager: Arc::clone(&session_manager),
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
         message_runtime: Default::default(),
@@ -2924,6 +2926,7 @@ async fn compose_rejects_invoice_amount_mismatch() {
         recovery_dir: None,
         gossip_validator: None,
     });
+    transport.answer_for(&state);
 
     let auth = auth_header(&state);
     let app = build_router(Arc::clone(&state));
@@ -3122,6 +3125,7 @@ async fn compose_keysend_fallback_to_invoice() {
         recovery_dir: None,
         gossip_validator: None,
     });
+    transport.answer_for(&state);
 
     // Register peer LN pubkey so keysend is attempted first.
     let invoice_payee = create_test_bolt11(1000)
@@ -3275,6 +3279,9 @@ async fn compose_queues_when_transport_send_fails() {
         peer_id,
         konsensus_api::state::PeerLightningKey::Verified("02cccc".repeat(5)),
     );
+    // The contact's price table, as sent on connect (this transport answers
+    // no price query).
+    contact_price_table(&state, peer_id).await;
 
     let auth = auth_header(&state);
     let app = build_router(Arc::clone(&state));
@@ -3390,6 +3397,7 @@ async fn compose_room_delivers_to_all_connected_members() {
         recovery_dir: None,
         gossip_validator: None,
     });
+    transport.answer_for(&state);
 
     // Register LN pubkey for keysend (avoids invoice flow complexity).
     state.peer_ln_pubkeys.lock().await.insert(
@@ -3497,7 +3505,7 @@ async fn compose_broadcasts_to_websocket() {
         pricing: Arc::new(StubPricing),
         gate: Arc::new(PaymentGate::new()),
         peer_registry: Arc::new(tokio::sync::RwLock::new(PeerRegistry::new())),
-        transport: transport as Arc<dyn MessageTransport>,
+        transport: transport.clone() as Arc<dyn MessageTransport>,
         session_manager: Arc::clone(&session_manager),
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
         message_runtime: Default::default(),
@@ -3542,6 +3550,7 @@ async fn compose_broadcasts_to_websocket() {
         recovery_dir: None,
         gossip_validator: None,
     });
+    transport.answer_for(&state);
 
     state.peer_ln_pubkeys.lock().await.insert(
         peer_id,
@@ -3610,7 +3619,7 @@ async fn compose_records_send_timestamp_for_stdp() {
         pricing: Arc::new(StubPricing),
         gate: Arc::new(PaymentGate::new()),
         peer_registry: Arc::new(tokio::sync::RwLock::new(PeerRegistry::new())),
-        transport: transport as Arc<dyn MessageTransport>,
+        transport: transport.clone() as Arc<dyn MessageTransport>,
         session_manager: Arc::clone(&session_manager),
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
         message_runtime: Default::default(),
@@ -3655,6 +3664,7 @@ async fn compose_records_send_timestamp_for_stdp() {
         recovery_dir: None,
         gossip_validator: None,
     });
+    transport.answer_for(&state);
 
     state.peer_ln_pubkeys.lock().await.insert(
         peer_id,
@@ -3767,6 +3777,7 @@ async fn compose_room_all_members_fail_returns_explicit_refusals() {
         recovery_dir: None,
         gossip_validator: None,
     });
+    transport.answer_for(&state);
 
     // Create a room with our node + the peer as members.
     let auth = auth_header(&state);

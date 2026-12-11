@@ -354,10 +354,7 @@ async fn console_room_fanout_is_capped_as_one_call() {
         members.push(peer);
     }
     fx.state = Arc::new(AppState {
-        transport: Arc::new(ConnectedStubTransport::new(
-            members.clone(),
-            fx.state.invoice_requests.clone(),
-        )),
+        transport: Arc::new(ConnectedStubTransport::answering(members.clone(), &fx.state)),
         ..(*fx.state).clone()
     });
     let owner = auth_header(&fx.state);
@@ -464,7 +461,7 @@ async fn direct_channel_payment_never_falls_back_to_a_fee_paying_route() {
     let peer = fx.peer;
     fx.state = Arc::new(AppState {
         transport: Arc::new(
-            ConnectedStubTransport::new(vec![peer], fx.state.invoice_requests.clone())
+            ConnectedStubTransport::answering(vec![peer], &fx.state)
                 .with_invoice_responder(move |_, amount| {
                     let bolt11 = create_test_bolt11(amount);
                     let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();

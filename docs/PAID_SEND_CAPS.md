@@ -25,6 +25,29 @@ returns HTTP 409 with `{"code":"price_cap_exceeded","error":"…"}` and no
 invoice or payment dispatch. Existing errors retain their numeric HTTP code.
 Omitting total/recipient caps leaves principal uncapped; the routing policy still applies.
 
+A paid send to a contact is priced by that contact, never by this node's own
+tariff: a payment below the contact's price is refused by its gate, and a
+keysend settles before that gate runs. Without a fresh price table from the
+contact, compose asks it (`PriceQuery`) and pays its answer. With no answer it
+refuses with HTTP 409 `reason: peer_price_unknown`, `state: released`, and
+nothing paid; an offline contact keeps the 400 "Recipient is offline" refusal.
+A node answers a price query only from a contact it has listed or that paid
+admission on the current connection, so after a reconnect, chat to an unlisted
+price-open contact is refused this way until that contact lists the sender. A
+first contact is priced by the target's admission quote; if a session opens
+while it is being priced, so no admission runs, the send is refused the same
+way before anything is paid. In a room, a member that cannot give its price
+(no session, offline, or no answer) is refused on its own row with nothing
+paid; the other members are unaffected. Such a member counts as 0 toward the
+room's `max_total_msat`, `max_recipient_msat` and budget debit, so it never
+blocks the members that can be paid.
+
+A price answer applies to the exact kind it was asked for, never to the other
+kinds in its category: kinds in one category can have different tariffs
+(chat and long-form mail are both communication). A price table carries the
+category prices plus a `kind:<n>` entry for every kind whose tariff differs
+from its category's, and that entry wins over the category price.
+
 First-contact compose checks the aggregate admission/message principal and
 both fee ceilings against the confirmed cap. The app confirms `quote.total_msat`
 and displays `quote.max_routing_fee_msat` separately (already included in total).

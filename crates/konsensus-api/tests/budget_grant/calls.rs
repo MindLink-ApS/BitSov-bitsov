@@ -105,10 +105,7 @@ async fn call_ready(mut fx: Fx) -> Fx {
     let peer = fx.peer;
     fx.state = Arc::new(AppState {
         storage: Arc::new(EncryptedStorage::new(store, &[7; 32])),
-        transport: Arc::new(ConnectedStubTransport::new(
-            vec![fx.peer],
-            fx.state.invoice_requests.clone(),
-        ).with_invoice_responder(move |_, amount| {
+        transport: Arc::new(ConnectedStubTransport::answering(vec![fx.peer], &fx.state).with_invoice_responder(move |_, amount| {
             let bolt11 = create_test_bolt11(amount);
             let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
             Some(konsensus_api::state::InvoiceResponseData {
@@ -421,7 +418,7 @@ async fn expired_offer_cannot_dispatch_after_journal_wait() {
         let gate = Arc::new(common::PeerWriteGate::default());
         *store.call_offer_dispatch_gate.lock().unwrap() = Some(gate.clone());
         let peer = fx.peer;
-        let transport = ConnectedStubTransport::new(vec![peer], fx.state.invoice_requests.clone())
+        let transport = ConnectedStubTransport::answering(vec![peer], &fx.state)
             .with_invoice_responder(move |_, amount| {
                 let bolt11 = create_test_bolt11(amount);
                 let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
@@ -653,7 +650,7 @@ async fn recovered_failed_block_ends_the_call_and_releases_the_hold() {
     assert_eq!(send(&fx, &token, 400, 7_000, 0).await.0, StatusCode::OK);
     answer(&fx).await;
     let peer = fx.peer;
-    let transport = ConnectedStubTransport::new(vec![peer], fx.state.invoice_requests.clone())
+    let transport = ConnectedStubTransport::answering(vec![peer], &fx.state)
         .with_invoice_responder(move |_, amount| {
             let bolt11 = create_test_bolt11(amount);
             let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
@@ -705,7 +702,7 @@ async fn recovered_failure_cannot_repay_when_call_cleanup_write_fails() {
     assert_eq!(send(&fx, &token, 400, 7_000, 0).await.0, StatusCode::OK);
     answer(&fx).await;
     let peer = fx.peer;
-    let transport = ConnectedStubTransport::new(vec![peer], fx.state.invoice_requests.clone())
+    let transport = ConnectedStubTransport::answering(vec![peer], &fx.state)
         .with_invoice_responder(move |_, amount| {
             let bolt11 = create_test_bolt11(amount);
             let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
@@ -1448,7 +1445,7 @@ async fn relation_call_with_held_invoice(per_act: u64)
     let held = Arc::new(HeldInvoice::default());
     let (peer, gate) = (fx.peer, held.clone());
     fx.state = Arc::new(AppState {
-        transport: Arc::new(ConnectedStubTransport::new(vec![peer], fx.state.invoice_requests.clone())
+        transport: Arc::new(ConnectedStubTransport::answering(vec![peer], &fx.state)
             .with_invoice_responder(move |id, amount| {
                 if gate.armed.swap(false, Ordering::SeqCst) {
                     *gate.request.lock().unwrap() = Some((id, amount));
