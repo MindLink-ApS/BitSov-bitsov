@@ -1569,8 +1569,9 @@ async fn whitelist_read_guard_released_before_gate_await() {
 
     // PROOF: a registry writer acquires the write lock while verify() is pending.
     // If the read guard were held across the await, this would block until the
-    // gate finished; assert it completes well within a generous timeout.
-    let write_acquired = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    // gate finished, and the gate is only released below; assert it completes
+    // within the hang guard.
+    let write_acquired = tokio::time::timeout(EVENT_GUARD, async {
         let mut w = registry.write().await;
         w.remove(&sender); // a real mutation: revoke the peer mid-verification
     })
@@ -1724,10 +1725,13 @@ async fn rejected_envelope_disclosures(privileged: bool) {
         .send_frame(bob.node_id(), &Frame::Message(Box::new(envelope.clone())))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), checked_price.notified())
+    tokio::time::timeout(EVENT_GUARD, checked_price.notified())
         .await
         .unwrap();
-    let response = tokio::time::timeout(Duration::from_millis(200), source.recv_control()).await;
+    // A privileged peer must get its rejection: an event wait. An unpaid
+    // stranger must get nothing: a short wait that should time out.
+    let wait = if privileged { EVENT_GUARD } else { Duration::from_millis(200) };
+    let response = tokio::time::timeout(wait, source.recv_control()).await;
     shutdown.send(true).unwrap();
     worker.await.unwrap();
     source.shutdown();
@@ -1965,7 +1969,6 @@ async fn paid_acceptance_retry_case(
     queued_price_rise: bool,
 ) {
     use konsensus_message::{ControlEvent, ReachabilityMode, TransportConfig};
-    use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
     let alice = alice_identity();
     let bob = bob_identity();
@@ -2093,7 +2096,7 @@ async fn paid_acceptance_retry_case(
         let mut forged = env.clone();
         forged.signature = Signature::from_bytes([0; 64]);
         source.send(bob.node_id(), &forged).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(EVENT_GUARD, async {
             while audit
                 .membrane()
                 .read(None, 100)
@@ -2115,7 +2118,7 @@ async fn paid_acceptance_retry_case(
     sqlx::query("CREATE TRIGGER fail_message BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk fault'); END")
         .execute(db.pool()).await.unwrap();
     source.send(bob.node_id(), &env).await.unwrap();
-    let rejected = tokio::time::timeout(Duration::from_secs(5), source.recv_control())
+    let rejected = tokio::time::timeout(EVENT_GUARD, source.recv_control())
         .await
         .unwrap()
         .unwrap();
@@ -2133,7 +2136,7 @@ async fn paid_acceptance_retry_case(
         .await
         .unwrap();
     source.send(bob.node_id(), &env).await.unwrap();
-    let ack = tokio::time::timeout(Duration::from_secs(5), async {
+    let ack = tokio::time::timeout(EVENT_GUARD, async {
         loop {
             match source.recv_control().await.unwrap() {
                 event @ ControlEvent::MessageAcked { .. } => break event,
@@ -2152,7 +2155,7 @@ async fn paid_acceptance_retry_case(
             ..
         }
     ));
-    let message = tokio::time::timeout(Duration::from_secs(5), ws_rx.recv())
+    let message = tokio::time::timeout(EVENT_GUARD, ws_rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -2200,7 +2203,7 @@ async fn paid_acceptance_retry_case(
     }
     // Treat the first ACK as dropped. Reconnect so a second promotion would be observable.
     source.disconnect(bob.node_id()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         while target.is_connected(alice.node_id()).await {
             tokio::task::yield_now().await;
         }
@@ -2216,7 +2219,7 @@ async fn paid_acceptance_retry_case(
         ControlEvent::PeerConnected { .. }
     ) {}
     source.send(bob.node_id(), &env).await.unwrap();
-    let ack = tokio::time::timeout(Duration::from_secs(5), async {
+    let ack = tokio::time::timeout(EVENT_GUARD, async {
         loop {
             match source.recv_control().await.unwrap() {
                 event @ ControlEvent::MessageAcked { .. } => break event,
@@ -2259,7 +2262,7 @@ async fn paid_acceptance_retry_case(
     let mut tampered = env.clone();
     tampered.signature = Signature::from_bytes([0; 64]);
     source.send(bob.node_id(), &tampered).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         while audit.membrane().read(None, 100).0.first().unwrap().code
             != konsensus_api::membrane::Code::BadSignature
         {
@@ -2285,7 +2288,7 @@ async fn paid_acceptance_retry_case(
     .build();
     reused.signature = Signature::from_ed25519(&alice.sign(&reused.signable_bytes()));
     source.send(bob.node_id(), &reused).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         while audit.membrane().read(None, 100).0.first().unwrap().code
             != konsensus_api::membrane::Code::ProofReused
         {
@@ -3323,19 +3326,7 @@ async fn paid_call_signalling_is_single_use_and_forwarded_only_for_a_live_call()
             env
         }
     };
-    let outcome = |source: Arc<NoiseTransport>| async move {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match source.recv_control().await.unwrap() {
-                    ControlEvent::MessageAcked { duplicate, .. } => break Ok(duplicate),
-                    ControlEvent::MessageRejected { reason, .. } => break Err(reason),
-                    _ => {}
-                }
-            }
-        })
-        .await
-        .unwrap()
-    };
+    let outcome = send_answer;
     let id = format!("{:032x}", rand::random::<u128>());
     let offer = format!(
         r#"{{"v":1,"call_id":"{id}","media":"audio","sdp":"v=0\r\no=- 1 1 IN IP4 127.0.0.1"}}"#
@@ -3351,7 +3342,7 @@ async fn paid_call_signalling_is_single_use_and_forwarded_only_for_a_live_call()
     // Paid at Bob's call_msat (10 000 msat default): rings Bob's app once.
     let env = signal(400, 10_000, offer.clone()).await;
     source.send(bob.node_id(), &env).await.unwrap();
-    let rung = tokio::time::timeout(Duration::from_secs(5), ws_rx.recv())
+    let rung = tokio::time::timeout(EVENT_GUARD, ws_rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -3419,7 +3410,7 @@ async fn paid_call_signalling_is_single_use_and_forwarded_only_for_a_live_call()
     source.send(bob.node_id(), &env).await.unwrap();
     assert_eq!(outcome(source.clone()).await, Ok(false));
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), ws_rx.recv())
+        tokio::time::timeout(EVENT_GUARD, ws_rx.recv())
             .await
             .unwrap()
             .unwrap()
@@ -3444,7 +3435,7 @@ async fn paid_call_signalling_is_single_use_and_forwarded_only_for_a_live_call()
     source.send(bob.node_id(), &env).await.unwrap();
     assert_eq!(outcome(source.clone()).await, Ok(false));
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), ws_rx.recv())
+        tokio::time::timeout(EVENT_GUARD, ws_rx.recv())
             .await
             .unwrap()
             .unwrap()
@@ -3510,7 +3501,7 @@ async fn paid_call_signalling_is_single_use_and_forwarded_only_for_a_live_call()
         Arc::new(crate::call_media::PaidCallAdmission::new(db.clone())));
     use konsensus_api::call_media::CallMediaPort;
     drop(media.attach(alice.node_id(), cut_id, None).await.unwrap());
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         loop {
             if db.call_get(alice.node_id(), cut_id).await.unwrap().unwrap().phase == Phase::Ended { break; }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3554,7 +3545,7 @@ async fn paid_call_signalling_is_single_use_and_forwarded_only_for_a_live_call()
     };
     db.call_put(alice.node_id(), &overdue_id, &overdue).await.unwrap();
     drop(attachment);
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         loop {
             if db.call_get(alice.node_id(), &overdue_id).await.unwrap().unwrap().paid_until_ms == Some(0) { break; }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3602,7 +3593,7 @@ async fn paid_call_signalling_is_single_use_and_forwarded_only_for_a_live_call()
         assert!(calls::receive_block(Some(expired.clone()), 1, now).is_ok());
         db.call_put(alice.node_id(), &unpaid_id, &expired).await.unwrap();
         if socket_drop { drop(attachment.take()); }
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(EVENT_GUARD, async {
             loop {
                 let ended = db.call_get(alice.node_id(), &unpaid_id).await.unwrap().unwrap();
                 if calls::receive_block(Some(ended), 1, chrono::Utc::now().timestamp_millis() as u64).is_err() { break; }
@@ -3713,7 +3704,7 @@ async fn paid_call_signalling_is_single_use_and_forwarded_only_for_a_live_call()
     db.call_put(alice.node_id(), &block_id, &ended).await.unwrap();
     let env = signal(404, 10_000, block(1)).await;
     source.send(bob.node_id(), &env).await.unwrap();
-    let grant = tokio::time::timeout(Duration::from_secs(5), source.recv_control()).await.unwrap().unwrap();
+    let grant = tokio::time::timeout(EVENT_GUARD, source.recv_control()).await.unwrap().unwrap();
     let granted_until = match grant {
         ControlEvent::MessageAcked { message_id, paid_until_ms: Some(paid_until_ms), duplicate: false, .. } => {
             assert_eq!(message_id, env.id);
@@ -3760,7 +3751,7 @@ async fn paid_call_signalling_is_single_use_and_forwarded_only_for_a_live_call()
     sqlx::query("CREATE TRIGGER fail_second_plaintext BEFORE UPDATE OF plaintext_enc ON messages WHEN OLD.plaintext_enc IS NOT NULL BEGIN SELECT RAISE(ABORT, 'injected second plaintext write failure'); END")
         .execute(db.pool()).await.unwrap();
     let grant_outcome = |source: Arc<NoiseTransport>, id: MessageId| async move {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(EVENT_GUARD, async {
             loop {
                 match source.recv_control().await.unwrap() {
                     ControlEvent::MessageAcked { message_id, duplicate, paid_until_ms, .. } if message_id == id => break Ok((duplicate, paid_until_ms)),
@@ -3983,7 +3974,6 @@ async fn paid_call_signalling_is_single_use_and_forwarded_only_for_a_live_call()
 async fn room_chats_stay_hidden_until_their_binding_is_admitted() {
     use konsensus_core::payloads::room::RoomBinding;
     use konsensus_message::{ControlEvent, ReachabilityMode, TransportConfig};
-    use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
     let alice = alice_identity();
     let bob = bob_identity();
@@ -4082,19 +4072,7 @@ async fn room_chats_stay_hidden_until_their_binding_is_admitted() {
             env
         }
     };
-    let outcome = |source: Arc<NoiseTransport>| async move {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match source.recv_control().await.unwrap() {
-                    ControlEvent::MessageAcked { duplicate, .. } => break Ok(duplicate),
-                    ControlEvent::MessageRejected { reason, .. } => break Err(reason),
-                    _ => {}
-                }
-            }
-        })
-        .await
-        .unwrap()
-    };
+    let outcome = send_answer;
     let room_chat = |room: &RoomBinding, text: &str| {
         serde_json::json!({"v": 1, "room": room, "msg": format!("{:032x}", rand::random::<u128>()), "text": text}).to_string()
     };
@@ -4131,7 +4109,7 @@ async fn room_chats_stay_hidden_until_their_binding_is_admitted() {
     let env = chat(text.clone()).await;
     source.send(bob.node_id(), &env).await.unwrap();
     assert_eq!(outcome(source.clone()).await, Ok(false));
-    let got = tokio::time::timeout(Duration::from_secs(5), ws_rx.recv())
+    let got = tokio::time::timeout(EVENT_GUARD, ws_rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -4438,6 +4416,45 @@ async fn held_invite_receipt_is_not_a_device_delivery_ack() {
     assert!(!InviteReceipts(&db).is_paid_envelope_accepted(&env).await.unwrap());
 }
 
+/// Hang guard for a wait that ends on a real event (a frame, a channel message,
+/// a notify, a state change). The wait ends on that event, so passing runs are
+/// as fast as before; the bound only stops a hung test. A full workspace run on
+/// a loaded machine took over 5 s for one network-and-SQLite round trip, so it
+/// is generous. Waits that assert nothing arrives keep their own short bound.
+const EVENT_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Hang guard for one paid send's answer: an ack or a reject frame. A timeout
+/// names the waiting line and how long it waited.
+#[track_caller]
+fn send_answer(
+    source: Arc<NoiseTransport>,
+) -> impl std::future::Future<Output = Result<bool, String>> {
+    let at = std::panic::Location::caller();
+    async move {
+        let started = std::time::Instant::now();
+        tokio::time::timeout(EVENT_GUARD, async {
+            loop {
+                match source.recv_control().await.unwrap() {
+                    konsensus_message::ControlEvent::MessageAcked { duplicate, .. } => {
+                        break Ok(duplicate)
+                    }
+                    konsensus_message::ControlEvent::MessageRejected { reason, .. } => {
+                        break Err(reason)
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "no ack or reject for the paid send awaited at {at} after {:?}",
+                started.elapsed()
+            )
+        })
+    }
+}
+
 // ── inbound calendar caps ───────────────────────────────────────────
 
 /// Alice encrypts `plaintext` for Bob and Bob's node runs `decrypt_and_process`
@@ -4678,7 +4695,6 @@ async fn calendar_caps_do_not_apply_to_other_kinds() {
 async fn over_cap_calendar_invite_is_refused_withdrawn_and_terminal_for_the_sender() {
     use konsensus_core::payloads::calendar::{CalendarPayloadError, MAX_CALENDAR_PAYLOAD_BYTES};
     use konsensus_message::{ControlEvent, ReachabilityMode, TransportConfig};
-    use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
     let alice = alice_identity();
     let bob = bob_identity();
@@ -4780,19 +4796,7 @@ async fn over_cap_calendar_invite_is_refused_withdrawn_and_terminal_for_the_send
         }
     };
     let invite = |plaintext: Vec<u8>| paid(konsensus_core::kind::KIND_CALENDAR_EVENT, plaintext);
-    let outcome = |source: Arc<NoiseTransport>| async move {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match source.recv_control().await.unwrap() {
-                    ControlEvent::MessageAcked { duplicate, .. } => break Ok(duplicate),
-                    ControlEvent::MessageRejected { reason, .. } => break Err(reason),
-                    _ => {}
-                }
-            }
-        })
-        .await
-        .unwrap()
-    };
+    let outcome = send_answer;
     let hidden = |env: konsensus_core::UkmEnvelope| {
         let db = db.clone();
         async move {
@@ -4922,7 +4926,7 @@ async fn over_cap_calendar_invite_is_refused_withdrawn_and_terminal_for_the_send
     assert!(!db.call_admission_held(&ok.id).await.unwrap());
     assert!(db.get_message(&ok.id).await.unwrap().is_some());
     assert_eq!(receipt_accepted(ok.clone()).await, 1);
-    let shown = tokio::time::timeout(Duration::from_secs(5), ws_rx.recv())
+    let shown = tokio::time::timeout(EVENT_GUARD, ws_rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -4971,7 +4975,7 @@ async fn over_cap_calendar_invite_is_refused_withdrawn_and_terminal_for_the_send
     );
     assert!(db.get_message(&retried.id).await.unwrap().is_some());
     assert_eq!(receipt_accepted(retried.clone()).await, 1);
-    let shown = tokio::time::timeout(Duration::from_secs(5), ws_rx.recv())
+    let shown = tokio::time::timeout(EVENT_GUARD, ws_rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -5196,7 +5200,6 @@ async fn burned_replay_reply_fails_closed_when_the_withdrawal_status_is_unreadab
 #[tokio::test]
 async fn uncertain_paid_acceptance_keeps_the_calendar_hold() {
     use konsensus_message::{ControlEvent, ReachabilityMode, TransportConfig};
-    use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
     let alice = alice_identity();
     let bob = bob_identity();
@@ -5295,19 +5298,7 @@ async fn uncertain_paid_acceptance_keeps_the_calendar_hold() {
             env
         }
     };
-    let outcome = |source: Arc<NoiseTransport>| async move {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match source.recv_control().await.unwrap() {
-                    ControlEvent::MessageAcked { duplicate, .. } => break Ok(duplicate),
-                    ControlEvent::MessageRejected { reason, .. } => break Err(reason),
-                    _ => {}
-                }
-            }
-        })
-        .await
-        .unwrap()
-    };
+    let outcome = send_answer;
 
     // Acceptance commits, the backend reports an error: the hold is kept.
     fixture
@@ -5356,7 +5347,7 @@ async fn uncertain_paid_acceptance_keeps_the_calendar_hold() {
     assert_eq!(outcome(source.clone()).await, Ok(false));
     assert!(!fixture.call_admission_held(&ok.id).await.unwrap());
     assert_eq!(fixture.calendar_event_count(), 1);
-    let shown = tokio::time::timeout(Duration::from_secs(5), ws_rx.recv())
+    let shown = tokio::time::timeout(EVENT_GUARD, ws_rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -5380,7 +5371,6 @@ async fn uncertain_paid_acceptance_keeps_the_calendar_hold() {
 #[tokio::test]
 async fn sweep_winning_against_opaque_admission_or_replay_check_never_acknowledges() {
     use konsensus_message::{ControlEvent, ReachabilityMode, TransportConfig};
-    use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
     let alice = alice_identity();
     let bob = bob_identity();
@@ -5474,19 +5464,7 @@ async fn sweep_winning_against_opaque_admission_or_replay_check_never_acknowledg
             env
         }
     };
-    let outcome = |source: Arc<NoiseTransport>| async move {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match source.recv_control().await.unwrap() {
-                    ControlEvent::MessageAcked { duplicate, .. } => break Ok(duplicate),
-                    ControlEvent::MessageRejected { reason, .. } => break Err(reason),
-                    _ => {}
-                }
-            }
-        })
-        .await
-        .unwrap()
-    };
+    let outcome = send_answer;
 
     // 1. Undecryptable: refused before paid acceptance (this fixture cannot
     //    record a deferral, so the reject is the transient storage error).
@@ -5691,7 +5669,7 @@ impl ReceiveLoop {
     async fn verdict(&self, env: &konsensus_core::UkmEnvelope) -> konsensus_message::ControlEvent {
         use konsensus_message::ControlEvent;
         self.source.send(self.bob.node_id(), env).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(EVENT_GUARD, async {
             loop {
                 // Prekey offers and the like are not delivery verdicts.
                 if let event @ (ControlEvent::MessageAcked { .. }
@@ -5782,7 +5760,7 @@ async fn envelope_from_before_the_session_settled_does_not_remove_it() {
     let next = net.paid_envelope(konsensus_core::kind::KIND_CHAT, ciphertext).await;
     let verdict = net.verdict(&next).await;
     assert!(matches!(verdict, ControlEvent::MessageAcked { message_id, .. } if message_id == next.id), "got {verdict:?}");
-    let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), net.ws_rx.recv()).await.unwrap().unwrap();
+    let delivered = tokio::time::timeout(EVENT_GUARD, net.ws_rx.recv()).await.unwrap().unwrap();
     assert_eq!(delivered.plaintext.as_deref(), Some("still readable"));
     // A duplicate of a read envelope is acknowledged again without a decrypt; its
     // message key is spent, so reaching the decrypt would fail.
@@ -5803,7 +5781,7 @@ async fn unreadable_envelope_after_the_session_settled_keeps_it_and_offers() {
 
     net.source.send(net.bob.node_id(), &env).await.unwrap();
     let mut offered = false;
-    let rejected = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let rejected = tokio::time::timeout(EVENT_GUARD, async {
         loop {
             match net.source.recv_control().await.unwrap() {
                 ControlEvent::PrekeyOffer { .. } => offered = true,
@@ -6135,7 +6113,7 @@ async fn corrupted_file_is_failed_to_the_app_and_the_sender() {
     ));
     assert_eq!(net.db.list_files(10).await.unwrap().len(), 1);
     assert_eq!(net.receipt_state(&env).await, Some(1));
-    let shown = tokio::time::timeout(std::time::Duration::from_secs(5), net.ws_rx.recv())
+    let shown = tokio::time::timeout(EVENT_GUARD, net.ws_rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -6253,7 +6231,7 @@ async fn plaintext_store_failure_is_refused_not_acknowledged() {
             ..
         }
     ));
-    let shown = tokio::time::timeout(std::time::Duration::from_secs(5), net.ws_rx.recv())
+    let shown = tokio::time::timeout(EVENT_GUARD, net.ws_rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -6532,7 +6510,7 @@ async fn any_kind_withdrawal_failure_keeps_the_message_hidden_and_refuses_a_rese
         net.db.get_message(&env.id).await.unwrap().map(|m| m.id),
         Some(env.id)
     );
-    let shown = tokio::time::timeout(std::time::Duration::from_secs(5), net.ws_rx.recv())
+    let shown = tokio::time::timeout(EVENT_GUARD, net.ws_rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -6650,7 +6628,7 @@ async fn inherited_hold_is_released_before_a_retry_is_acknowledged() {
             !net.db.call_admission_held(&env.id).await.unwrap(),
             "kind {kind}: released before the ACK"
         );
-        let shown = tokio::time::timeout(std::time::Duration::from_secs(5), net.ws_rx.recv())
+        let shown = tokio::time::timeout(EVENT_GUARD, net.ws_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -6708,7 +6686,7 @@ async fn reply_is_not_sent_when_its_save_fails() {
 
     store.fail(false);
     reply("sent").await;
-    let envelope = tokio::time::timeout(std::time::Duration::from_secs(5), net.source.recv()).await.unwrap().unwrap();
+    let envelope = tokio::time::timeout(EVENT_GUARD, net.source.recv()).await.unwrap().unwrap();
     let message = konsensus_crypto::ratchet_message_from_bytes(&envelope.ciphertext).unwrap();
     assert_eq!(message.header.message_number, 0, "the withheld reply left no gap");
     assert_eq!(requester.decrypt(net.bob.node_id(), &message).await.unwrap(), b"\"sent\"");
@@ -6794,7 +6772,7 @@ async fn web_manifest_is_not_sent_without_a_chain_tip() {
     )
     .await;
     assert_eq!(served, Some("[web manifest request]".to_string()));
-    let envelope = tokio::time::timeout(std::time::Duration::from_secs(5), net.source.recv())
+    let envelope = tokio::time::timeout(EVENT_GUARD, net.source.recv())
         .await
         .unwrap()
         .unwrap();
@@ -6991,7 +6969,7 @@ async fn recovery_handover_stale_high_counter_chat_reencrypts_without_repaying()
         if *message_id == replacement.id),
         "{verdict:?}"
     );
-    let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), net.ws_rx.recv())
+    let delivered = tokio::time::timeout(EVENT_GUARD, net.ws_rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -7170,7 +7148,7 @@ async fn recovery_handover_lower_id_block_keeps_one_grant_after_reencryption() {
         (1, Some(until))
     );
     assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(5), net.ws_rx.recv())
+        tokio::time::timeout(EVENT_GUARD, net.ws_rx.recv())
             .await
             .unwrap()
             .unwrap()
@@ -7332,7 +7310,7 @@ fn recovery_reconnect_pricing() -> Arc<dyn konsensus_core::traits::pricing::Pric
 }
 
 async fn recovery_reconnect_next_control(transport: &NoiseTransport) -> konsensus_message::ControlEvent {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         loop {
             let event = transport.recv_control().await.unwrap();
             if !matches!(event, konsensus_message::ControlEvent::PeerConnected { .. }) { return event; }
@@ -7363,11 +7341,11 @@ async fn recovery_reconnect_lost_session_envelope(net: &ReceiveLoop) -> konsensu
 async fn recovery_reconnect_reconnect(net: &ReceiveLoop) {
     let previous = net.target.connected_since(net.alice.node_id()).await.unwrap();
     net.source.disconnect(net.bob.node_id()).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         while net.target.is_connected(net.alice.node_id()).await { tokio::task::yield_now().await; }
     }).await.unwrap();
     net.source.connect(net.bob.node_id(), &net.target.listen_addr().unwrap().to_string()).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         while net.target.connected_since(net.alice.node_id()).await.is_none_or(|now| now == previous) {
             tokio::task::yield_now().await;
         }
@@ -7461,7 +7439,7 @@ async fn recovery_reconnect_verification_on_replaced_connection_cannot_grant_rep
     let net = recovery_reconnect_receive_loop(Arc::new(BlockingPricing { entered: entered.clone(), release: release.clone() }), true).await;
     let env = recovery_reconnect_lost_session_envelope(&net).await;
     net.source.send(net.bob.node_id(), &env).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified()).await.unwrap();
+    tokio::time::timeout(EVENT_GUARD, entered.notified()).await.unwrap();
     recovery_reconnect_reconnect(&net).await;
     release.add_permits(1);
     let event = recovery_reconnect_next_control(&net.source).await;
@@ -7572,7 +7550,9 @@ async fn unpaid_repair_wait_keeps_control_loop_live(hold_connection: bool) {
     healthy.send_frame(net.bob.node_id(), &Frame::RequestInvoice {
         request_id: "other-peer".into(), amount_msat: 1000, purpose: "konsensus message".into(),
     }).await.unwrap();
-    let response = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    // The blocked query is only released below, so a stall here would last
+    // until then: the hang guard is enough to catch it.
+    let response = tokio::time::timeout(EVENT_GUARD, async {
         loop {
             if let Some(ControlEvent::InvoiceErrorReceived { request_id, reason, .. }) = healthy.recv_control().await {
                 assert_eq!(request_id, "other-peer");
@@ -7583,7 +7563,7 @@ async fn unpaid_repair_wait_keeps_control_loop_live(hold_connection: bool) {
     }).await;
     // Shutdown must also finish with the reconnect query still blocked.
     net.shutdown.send(true).unwrap();
-    let stopped = tokio::time::timeout(std::time::Duration::from_secs(1), worker).await;
+    let stopped = tokio::time::timeout(EVENT_GUARD, worker).await;
     drop(held);
     if let Some(task) = blocked { task.abort(); let _ = task.await; }
     healthy.shutdown();
@@ -7601,7 +7581,7 @@ async fn unpaid_repair_wait_keeps_control_loop_live(hold_connection: bool) {
         net.source.send_frame(net.bob.node_id(), &Frame::MessageAck {
             id: env.id, duplicate: true, paid_until_ms: None,
         }).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(EVENT_GUARD, async {
             loop {
                 let after = net.db.get_outbox_operation(&operation).await.unwrap().unwrap();
                 if after.state == "acked" {
@@ -7640,7 +7620,7 @@ async fn recovery_reconnect_queued_rejection_keeps_a_newer_session_usable() {
     net.source.send_frame(net.bob.node_id(), &Frame::RequestInvoice {
         request_id: "queued-barrier".into(), amount_msat: 1000, purpose: "konsensus message".into(),
     }).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         loop {
             if let Some(ControlEvent::InvoiceErrorReceived { request_id, .. }) = net.source.recv_control().await {
                 assert_eq!(request_id, "queued-barrier"); break;
@@ -7661,7 +7641,7 @@ async fn recovery_reconnect_queued_rejection_keeps_a_newer_session_usable() {
     net.source.send_frame(net.bob.node_id(), &Frame::MessageAck {
         id: env.id, duplicate: false, paid_until_ms: None,
     }).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         while net.db.get_outbox_operation(&operation).await.unwrap().unwrap().state != "acked" { tokio::task::yield_now().await; }
     }).await.expect("following ACK completes after the queued rejection");
     let marked = net.sessions_b.needs_renegotiation(net.alice.node_id()).await;
@@ -7688,14 +7668,14 @@ async fn recovery_reconnect_both_unprivileged_sides_recover_a_paid_keysend_witho
     let target_worker = recovery_reconnect_start_session_handler(net.bob.clone(), net.sessions_b.clone(), net.target.clone(),
         net.db.clone(), net.wallet.clone(), net._dir.path().join("target-session.jsonl"), net.shutdown.subscribe()).await;
     net.source.send(net.bob.node_id(), &env).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         loop {
             if net.source.connected_session_peers().await.contains(net.bob.node_id())
                 && net.target.connected_session_peers().await.contains(net.alice.node_id()) { break; }
             tokio::task::yield_now().await;
         }
     }).await.expect("both ends admit repair on the matched paid proof");
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         loop {
             if sessions_a.can_send(net.bob.node_id()).await && net.sessions_b.can_send(net.alice.node_id()).await
                 && !sessions_a.needs_renegotiation(net.bob.node_id()).await
@@ -7711,7 +7691,7 @@ async fn recovery_reconnect_both_unprivileged_sides_recover_a_paid_keysend_witho
     let ciphertext = konsensus_crypto::ratchet_message_to_bytes(&sessions_a.encrypt(net.bob.node_id(), b"paid cached-keysend recovery").await.unwrap());
     let replacement = recovery_handover_replacement(&net, &env, ciphertext);
     net.source.send(net.bob.node_id(), &replacement).await.unwrap();
-    let shown = tokio::time::timeout(std::time::Duration::from_secs(5), net.ws_rx.recv()).await.unwrap().unwrap();
+    let shown = tokio::time::timeout(EVENT_GUARD, net.ws_rx.recv()).await.unwrap().unwrap();
     assert_eq!(shown.plaintext.as_deref(), Some("paid cached-keysend recovery"));
     assert_eq!(net.receipt_state(&replacement).await, Some(1));
     assert_eq!(net.wallet.list_payments(100).await.unwrap().len(), 1, "no second payment or readmission");
@@ -7765,7 +7745,7 @@ async fn recovery_reconnect_pending_paid_act_reauthorizes_repair_after_drop_befo
         net.db.clone(), net.wallet.clone(), net._dir.path().join("target-obligation.jsonl"), net.shutdown.subscribe()).await;
     // Start the sender loop after the recipient revalidates. This fixes the
     // schedule without sleeps; its offer then reaches a repair-eligible reader.
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         while !net.target.connected_session_peers().await.contains(net.alice.node_id()) {
             tokio::task::yield_now().await;
         }
@@ -7773,14 +7753,14 @@ async fn recovery_reconnect_pending_paid_act_reauthorizes_repair_after_drop_befo
     let source_worker = recovery_reconnect_start_session_handler(net.alice.clone(), sessions_a.clone(), net.source.clone(),
         source_db.clone(), Arc::new(konsensus_lightning::MockLightningProvider::new()),
         net._dir.path().join("source-obligation.jsonl"), net.shutdown.subscribe()).await;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         loop {
             if net.source.connected_session_peers().await.contains(net.bob.node_id())
                 && net.target.connected_session_peers().await.contains(net.alice.node_id()) { break; }
             tokio::task::yield_now().await;
         }
     }).await.expect("PeerConnected revalidates both unfinished paid obligations");
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         loop {
             if sessions_a.can_send(net.bob.node_id()).await && net.sessions_b.can_send(net.alice.node_id()).await
                 && !sessions_a.needs_renegotiation(net.bob.node_id()).await
@@ -7806,9 +7786,9 @@ async fn recovery_reconnect_pending_paid_act_reauthorizes_repair_after_drop_befo
     assert!(source_db.replace_outbox_envelope(&next, &env.id, &replacement, None).await.unwrap());
     source_db.mark_pending_sent(&replacement.id, net.bob.node_id()).await.unwrap();
     net.source.send(net.bob.node_id(), &replacement).await.unwrap();
-    let shown = tokio::time::timeout(std::time::Duration::from_secs(5), net.ws_rx.recv()).await.unwrap().unwrap();
+    let shown = tokio::time::timeout(EVENT_GUARD, net.ws_rx.recv()).await.unwrap().unwrap();
     assert_eq!(shown.plaintext.as_deref(), Some("paid cached-keysend recovery"));
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         while source_db.get_outbox_operation(&operation).await.unwrap().unwrap().state != "acked" {
             tokio::task::yield_now().await;
         }
