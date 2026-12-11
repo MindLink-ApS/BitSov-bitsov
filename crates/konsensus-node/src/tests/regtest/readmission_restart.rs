@@ -5,6 +5,7 @@
 //! delivered once for admission + message. A follow-up on the same, admitted
 //! link may pay the message alone, by keysend.
 use super::{app, infra, wait};
+use konsensus_core::traits::lightning::LightningProvider;
 use konsensus_core::traits::transport::MessageTransport;
 use konsensus_core::NodeIdentity;
 use konsensus_lightning::LdkProvider;
