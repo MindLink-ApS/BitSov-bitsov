@@ -18,7 +18,7 @@ Original design baseline. Source read at `origin/main` `e8ed587` (v0.3.0-rc19 pr
 | `POST /payments/open-channel` with `push_sats` | Spends the **executing** node's own funds; `ScopedAuth<Spend>` with unpaired authority; paired budget grants cannot open or push | `handlers/payments.rs:991-1075`; `docs/UPGRADING.md:115-121` |
 | Status | No request object exists, so there is no status to poll | — |
 
-`docs/UPGRADING.md:119-120`: "No automatic onboarding opens are enabled." This design keeps that sentence true: every open is an explicit owner request admitted by an explicitly enabled hub policy (§9).
+`docs/UPGRADING.md` (starter section): the node never opens an onboarding channel by itself. Every open is an owner request admitted by an explicitly enabled hub policy (§9). The owner makes the request by hand in the wallet or, in an app built for a test network (signet or regtest), the app sends it once on the owner's behalf right after local setup, never after "Not now".
 
 ## 2. Roles
 
@@ -325,7 +325,7 @@ Verification runs before the owner can have spent anything from the channel, and
 | No Cashu default | No ecash code path is touched or added |
 | No cloud AI | The node contacts only its configured hub, over the mesh and LN. No HTTP client is added |
 | No Admin to the app | The app uses `receive` + a verified pairing binding only; Admin tokens are refused on the POST |
-| "No automatic onboarding opens" | Still true: an open needs an owner request, a hub-issued invite **and** `[starter_hub] enabled`. Both sides default off |
+| No node-initiated onboarding opens | Still true: an open needs an owner request (by hand, or sent once by a test-network app build after local setup), a hub-issued invite **and** `[starter_hub] enabled`. Both sides default off |
 | T4a | Opt-in per node, exit-able (close any time), never the only path (direct channels, LSPS2 top-up and own funds remain) |
 
 ## 10. Tests

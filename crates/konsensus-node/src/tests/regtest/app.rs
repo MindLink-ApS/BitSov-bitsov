@@ -238,7 +238,7 @@ impl App {
         wallet: Arc<LdkProvider>,
         options: Option<Options>,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, options, None, None, None, None, None).await
+        Self::start_configured(dir, chain, wallet, options, None, None, None, None, None, None).await
     }
 
     /// A legacy-setup node playing a starter-channel role.
@@ -248,7 +248,7 @@ impl App {
         wallet: Arc<LdkProvider>,
         role: StarterRole,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, None, None, None, None, None, Some(role)).await
+        Self::start_configured(dir, chain, wallet, None, None, None, None, None, None, Some(role)).await
     }
 
     /// Opt in to the production Porch handlers without changing legacy fixtures.
@@ -270,6 +270,7 @@ impl App {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -282,7 +283,7 @@ impl App {
         wallet: Arc<LdkProvider>,
         every: Duration,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, None, None, None, Some(every), None, None).await
+        Self::start_configured(dir, chain, wallet, None, None, None, Some(every), None, None, None).await
     }
 
     /// A legacy-setup node whose own chat tariff is `chat_msat`.
@@ -292,7 +293,20 @@ impl App {
         wallet: Arc<LdkProvider>,
         chat_msat: u64,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, None, None, None, None, Some(chat_msat), None).await
+        Self::start_configured(dir, chain, wallet, None, None, None, None, Some(chat_msat), None, None).await
+    }
+
+    /// As [`App::start`] (or with `reshare`, as
+    /// [`App::start_with_route_hop_reshare`]), pricing with `pricing` instead
+    /// of the fixture's static tariff.
+    pub async fn start_with_pricing(
+        dir: &std::path::Path,
+        chain: &infra::Chain,
+        wallet: Arc<LdkProvider>,
+        reshare: Option<Duration>,
+        pricing: Arc<dyn konsensus_core::traits::pricing::PricingEngine>,
+    ) -> Self {
+        Self::start_configured(dir, chain, wallet, None, None, None, reshare, None, Some(pricing), None).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -305,6 +319,7 @@ impl App {
         web_content_msat: Option<u64>,
         reshare: Option<Duration>,
         chat_msat: Option<u64>,
+        pricing: Option<Arc<dyn konsensus_core::traits::pricing::PricingEngine>>,
         starter: Option<StarterRole>,
     ) -> Self {
         let content_server = content_dir.as_ref().map(|dir| {
@@ -434,18 +449,20 @@ impl App {
                     .unwrap(),
                 ),
             },
-            pricing: Arc::new(konsensus_pricing::StaticPricingEngine::new(
-                konsensus_pricing::StaticPricingConfig {
-                    chat_msat: calls.map_or(chat_msat.unwrap_or(2_001), |c| c.chat_msat),
-                    call_block_msat: calls.map_or(10_000, |c| c.block_msat),
-                    // Tests choose offer and block tariffs independently.
-                    call_msat: calls.map_or(10_000, |c| c.offer_msat),
-                    web_content_msat: web_content_msat.unwrap_or_else(|| {
-                        konsensus_pricing::StaticPricingConfig::default().web_content_msat
-                    }),
-                    ..Default::default()
-                },
-            )),
+            pricing: pricing.unwrap_or_else(|| {
+                Arc::new(konsensus_pricing::StaticPricingEngine::new(
+                    konsensus_pricing::StaticPricingConfig {
+                        chat_msat: calls.map_or(chat_msat.unwrap_or(2_001), |c| c.chat_msat),
+                        call_block_msat: calls.map_or(10_000, |c| c.block_msat),
+                        // Tests choose offer and block tariffs independently.
+                        call_msat: calls.map_or(10_000, |c| c.offer_msat),
+                        web_content_msat: web_content_msat.unwrap_or_else(|| {
+                            konsensus_pricing::StaticPricingConfig::default().web_content_msat
+                        }),
+                        ..Default::default()
+                    },
+                ))
+            }),
             gate: Arc::new(konsensus_core::PaymentGate::with_config(konsensus_core::gate::GateConfig {
                 verify_lightning_settlement: readiness_gated,
                 ..Default::default()
@@ -864,5 +881,74 @@ impl App {
         assert_ne!(message.envelope.ciphertext, text.as_bytes());
         println!("compose {text:?}: {:?} {body}", started.elapsed());
         body
+    }
+}
+
+/// The fixture's static tariff with an adjustable chat price, so a test can
+/// change what a node asks while it runs (e.g. while a contact is away).
+pub struct AdjustableChatPricing {
+    engine: std::sync::RwLock<Arc<konsensus_pricing::StaticPricingEngine>>,
+}
+
+impl AdjustableChatPricing {
+    pub fn new(chat_msat: u64) -> Self {
+        Self {
+            engine: std::sync::RwLock::new(Self::tariff(chat_msat)),
+        }
+    }
+
+    pub fn set_chat_msat(&self, chat_msat: u64) {
+        *self.engine.write().unwrap() = Self::tariff(chat_msat);
+    }
+
+    fn tariff(chat_msat: u64) -> Arc<konsensus_pricing::StaticPricingEngine> {
+        Arc::new(konsensus_pricing::StaticPricingEngine::new(
+            konsensus_pricing::StaticPricingConfig {
+                chat_msat,
+                call_block_msat: 10_000,
+                call_msat: 10_000,
+                ..Default::default()
+            },
+        ))
+    }
+
+    fn current(&self) -> Arc<konsensus_pricing::StaticPricingEngine> {
+        self.engine.read().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl konsensus_core::traits::pricing::PricingEngine for AdjustableChatPricing {
+    async fn get_price_msat(
+        &self,
+        kind: u16,
+    ) -> Result<u64, konsensus_core::traits::pricing::PricingError> {
+        self.current().get_price_msat(kind).await
+    }
+
+    async fn get_price_msat_with_chain_height(
+        &self,
+        kind: u16,
+        height: u64,
+        observed_at: std::time::Instant,
+    ) -> Result<u64, konsensus_core::traits::pricing::PricingError> {
+        self.current()
+            .get_price_msat_with_chain_height(kind, height, observed_at)
+            .await
+    }
+
+    async fn get_category_price_msat(
+        &self,
+        category: konsensus_core::kind::KindCategory,
+    ) -> Result<u64, konsensus_core::traits::pricing::PricingError> {
+        self.current().get_category_price_msat(category).await
+    }
+
+    fn category_price_overrides(&self) -> Option<Vec<u16>> {
+        self.current().category_price_overrides()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }

@@ -173,7 +173,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/regress/regtest_e2e.sh 2>&1 | tee private-forwarding.log
-      - name: Three private hops, contacts, a stranger's first contact and held delivery (N5)
+      - name: Three private hops, contacts, a stranger's first contact and held delivery, its outages and its cap (N5)
         shell: bash
         env:
           REGTEST_TEST: 'regtest_e2e::real_ldk_regtest_three_hop_'
@@ -193,14 +193,18 @@ jobs:
           grep -q '^test regtest_e2e::real_ldk_regtest_three_hop_line_recovers ' three-hop.log
           grep -q '^test regtest_e2e::real_ldk_regtest_three_hop_first_contact_from_a_stranger ' three-hop.log
           grep -q '^test regtest_e2e::real_ldk_regtest_three_hop_held_delivery ' three-hop.log
+          grep -q '^test regtest_e2e::real_ldk_regtest_three_hop_held_delivery_lightning_outage ' three-hop.log
+          grep -q '^test regtest_e2e::real_ldk_regtest_three_hop_held_price_above_cap ' three-hop.log
           grep -q '^THREE-HOP LINE PASS ' three-hop.log
           grep -q '^THREE-HOP RECOVERY PASS ' three-hop.log
           grep -q '^STRANGER FIRST CONTACT status=200 ' three-hop.log
-          grep -q '^THREE-HOP HELD PASS held=1 paid=1 delivered=1 ' three-hop.log
+          grep -q '^THREE-HOP HELD PASS case=MessagingOutage held=1 paid=1 delivered=1 ' three-hop.log
+          grep -q '^THREE-HOP HELD PASS case=LightningOutage held=1 paid=1 delivered=1 ' three-hop.log
+          grep -q '^THREE-HOP HELD ABOVE CAP PASS held=1 paid=0 delivered=0 ' three-hop.log
           # Each first contact was an invoice paid with at least one contact hop.
           grep -Eq '^FIRST CONTACT INVOICE hops_added=\[.*[1-9]' three-hop.log
           grep -Eq '^STRANGER FIRST CONTACT INVOICE hops_added=\[.*[1-9]' three-hop.log
-          grep -q '^test result: ok\. 4 passed; 0 failed;' three-hop.log
+          grep -q '^test result: ok\. 6 passed; 0 failed;' three-hop.log
       - name: Three-node paid E2E (skip is a CI failure)
         shell: bash
         run: |
