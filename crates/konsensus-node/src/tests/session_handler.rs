@@ -3090,10 +3090,14 @@ async fn unpaid_request_flood_does_not_stall_other_peers() {
     // The attacker never drains its control receiver. Unbounded replies would
     // eventually stop its reader and fill the recipient's TCP send buffer.
     // Completion requires all requests to be handled and the healthy peer's
-    // reply. The outer hang guard tolerates low throughput on slow runners;
-    // the separate per-call bound catches finite socket-write stalls (e.g. an
-    // inline send_frame waiting for its 30 s timeout instead of queueing).
-    let max_handling_time = tokio::time::timeout(Duration::from_secs(120), async {
+    // reply. The outer hang guard tolerates low throughput on slow runners
+    // (the flood alone takes ~50 s; on a loaded 2-core runner in the full
+    // suite, ~120 s); the separate per-call bound catches finite socket-write
+    // stalls (e.g. an inline send_frame waiting for its 30 s timeout instead
+    // of queueing).
+    let started = Instant::now();
+    let healthy_sent = std::sync::atomic::AtomicBool::new(false);
+    let max_handling_time = tokio::time::timeout(Duration::from_secs(300), async {
         for i in 0..FLOOD_REQUESTS {
             attacker
                 .send_frame(
@@ -3119,6 +3123,7 @@ async fn unpaid_request_flood_does_not_stall_other_peers() {
             lightning.list_payments(100).await.unwrap().is_empty(),
             "unpaid flood must issue no invoices"
         );
+        healthy_sent.store(true, Ordering::Release);
         healthy
             .send_frame(
                 &recipient,
@@ -3143,7 +3148,15 @@ async fn unpaid_request_flood_does_not_stall_other_peers() {
         handler.await.expect("invoice request handler panicked")
     })
     .await
-    .expect("unpaid flood stalled the global control loop or another peer");
+    .unwrap_or_else(|_| {
+        panic!(
+            "unpaid flood stalled the global control loop or another peer: \
+             handled {} of {FLOOD_REQUESTS} flood requests in {:?}; healthy request sent: {}",
+            handled.load(Ordering::Acquire),
+            started.elapsed(),
+            healthy_sent.load(Ordering::Acquire),
+        )
+    });
     assert!(
         max_handling_time < MAX_HANDLING_TIME,
         "single invoice request stalled the global control loop: {max_handling_time:?} (limit {MAX_HANDLING_TIME:?})"
