@@ -2704,7 +2704,7 @@ mod node_state_isolation_tests {
         let mut op = konsensus_storage::OutboxOperation::prepared("op".into(), "peer".into(), 0, "h".into());
         op.state = "rejected_retryable".into();
         op.settled_msat = 2_001;
-        op.recovery = b"{}".to_vec();
+        op.recovery = serde_json::to_vec(&super::Recovery::default()).unwrap();
         op.last_error = Some("session_handover: session recovery is pending; retry the existing operation".into());
         let ttl = konsensus_storage::ENVELOPE_DEFERRAL_TTL_MS;
         assert!(!super::handover_deferral_expired(&op, op.updated_at + ttl - 1));
