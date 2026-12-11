@@ -95,6 +95,10 @@ pub(crate) const LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
 // The timeout after which we give up waiting on a background task to exit on shutdown.
 pub(crate) const BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 
+// How long a failed `start()` waits for blocking chain syncs it started to return. Longer than
+// the slowest healthy wallet sync (`BDK_WALLET_SYNC_TIMEOUT_SECS`).
+pub(crate) const FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS: u64 = 30;
+
 // The timeout after which we abort a fee rate cache update operation.
 pub(crate) const FEE_RATE_CACHE_UPDATE_TIMEOUT_SECS: u64 = 5;
 

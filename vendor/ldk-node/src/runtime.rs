@@ -23,6 +23,9 @@ pub(crate) struct Runtime {
 	background_tasks: Mutex<JoinSet<()>>,
 	cancellable_background_tasks: Mutex<CancellableBackgroundTasks>,
 	background_processor_task: Mutex<Option<JoinHandle<()>>>,
+	/// Counts every `spawn_blocking` closure until it returns. Dropping or aborting the
+	/// `JoinHandle` does not stop a blocking closure, so this is the only way to know it ended.
+	blocking_tasks: TaskTracker,
 	logger: Arc<Logger>,
 }
 
@@ -65,6 +68,7 @@ impl Runtime {
 			background_tasks,
 			cancellable_background_tasks,
 			background_processor_task,
+			blocking_tasks: TaskTracker::new(),
 			logger,
 		})
 	}
@@ -80,6 +84,7 @@ impl Runtime {
 			background_tasks,
 			cancellable_background_tasks,
 			background_processor_task,
+			blocking_tasks: TaskTracker::new(),
 			logger,
 		}
 	}
@@ -167,7 +172,22 @@ impl Runtime {
 		R: Send + 'static,
 	{
 		let handle = self.handle();
-		handle.spawn_blocking(func)
+		let token = self.blocking_tasks.token();
+		handle.spawn_blocking(move || {
+			let _token = token;
+			func()
+		})
+	}
+
+	/// Waits up to `timeout` for every closure passed to [`Self::spawn_blocking`] to return, and
+	/// says whether they all did. Blocking closures cannot be aborted, only waited for.
+	pub fn wait_on_blocking_tasks(&self, timeout: Duration) -> bool {
+		self.blocking_tasks.close();
+		let tracker = self.blocking_tasks.clone();
+		let finished =
+			self.block_on(async move { tokio::time::timeout(timeout, tracker.wait()).await.is_ok() });
+		self.blocking_tasks.reopen();
+		finished
 	}
 
 	pub fn block_on<F: Future>(&self, future: F) -> F::Output {

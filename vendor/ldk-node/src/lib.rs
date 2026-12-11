@@ -127,6 +127,7 @@ pub use chain::{BitcoindCredentialsReload, BitcoindNetworkMismatch};
 use chain::ChainSource;
 use config::{
 	default_user_config, may_announce_channel, AsyncPaymentsRole, ChannelConfig, Config,
+	FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS,
 	MAX_CONCURRENT_INBOUND_CONNECTIONS, NODE_ANN_BCAST_INTERVAL, PEER_RECONNECTION_INTERVAL,
 	RGS_SYNC_INTERVAL,
 };
@@ -477,8 +478,7 @@ impl Node {
 							listening_addr,
 							e,
 						);
-						self.stop_failed_start();
-						return Err(Error::InvalidSocketAddress);
+						return Err(self.stop_failed_start(Error::InvalidSocketAddress));
 					},
 				};
 
@@ -512,10 +512,7 @@ impl Node {
 			});
 			let listeners = match listeners {
 				Ok(listeners) => listeners,
-				Err(e) => {
-					self.stop_failed_start();
-					return Err(e);
-				},
+				Err(e) => return Err(self.stop_failed_start(e)),
 			};
 
 			// Shared by all listeners, so the limit holds across listening addresses.
@@ -815,13 +812,32 @@ impl Node {
 	/// tasks keep a wallet, ChannelManager and ChainMonitor alive beside any new node on the same
 	/// store. This sends the stop signal and ends them the way `stop()` does. The background
 	/// processor is spawned only after the last fallible step, so it is not running yet.
-	fn stop_failed_start(&self) {
+	///
+	/// Aborting a task does not stop blocking work it started: Electrum's syncs run in
+	/// `spawn_blocking` and hold the wallet, ChannelManager and ChainMonitor until they return,
+	/// and may persist through them. So this also waits for every blocking task. If one is still
+	/// running after [`FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS`], it returns
+	/// [`Error::StartCleanupTimeout`] instead of `error`: this node's storage must not be opened
+	/// again in this process.
+	///
+	/// The chain source is left started, so a later `start()` on this node keeps the transactions
+	/// and outputs its channel monitors registered with it.
+	fn stop_failed_start(&self, error: Error) -> Error {
 		log_error!(self.logger, "Startup failed after spawning background tasks; stopping them.");
 		let _ = self.stop_sender.send(());
 		self.runtime.abort_cancellable_background_tasks();
 		self.peer_manager.disconnect_all_peers();
 		self.runtime.wait_on_background_tasks();
-		self.chain_source.stop();
+		let drain = Duration::from_secs(FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS);
+		if !self.runtime.wait_on_blocking_tasks(drain) {
+			log_error!(
+				self.logger,
+				"A blocking chain sync from the failed start is still running after {}s; this node's storage is not safe to open again in this process.",
+				FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS
+			);
+			return Error::StartCleanupTimeout;
+		}
+		error
 	}
 
 	/// Disconnects all peers, stops all running background tasks, and shuts down [`Node`].

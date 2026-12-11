@@ -139,6 +139,9 @@ pub enum Error {
 	InvalidBlindedPaths,
 	/// Asynchronous payment services are disabled.
 	AsyncPaymentServicesDisabled,
+	/// A failed start could not confirm that the chain syncs it started have ended, so this
+	/// node's storage must not be opened again in this process.
+	StartCleanupTimeout,
 }
 
 impl fmt::Display for Error {
@@ -223,6 +226,10 @@ impl fmt::Display for Error {
 			Self::AsyncPaymentServicesDisabled => {
 				write!(f, "Asynchronous payment services are disabled.")
 			},
+			Self::StartCleanupTimeout => write!(
+				f,
+				"A failed start could not confirm its chain syncs ended; do not reopen this node's storage."
+			),
 		}
 	}
 }

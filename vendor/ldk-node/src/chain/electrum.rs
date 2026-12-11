@@ -34,7 +34,7 @@ use crate::fee_estimator::{
 	ConfirmationTarget, OnchainFeeEstimator,
 };
 use crate::io::utils::write_node_metrics;
-use crate::logger::{log_bytes, log_error, log_info, log_trace, LdkLogger, Logger};
+use crate::logger::{log_bytes, log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
 use crate::runtime::Runtime;
 use crate::types::{ChainMonitor, ChannelManager, DynStore, Sweeper, Wallet};
 use crate::NodeMetrics;
@@ -379,7 +379,9 @@ impl ElectrumRuntimeStatus {
 				*self = Self::Started(client);
 			},
 			Self::Started(_) => {
-				debug_assert!(false, "We shouldn't call start if we're already started")
+				// Only a failed `Node::start()` leaves the client started (`stop()` stops it).
+				// Keep it: its sync client holds the transactions and outputs registered so far.
+				log_debug!(logger, "Electrum client already started; keeping it.");
 			},
 		}
 		Ok(())
