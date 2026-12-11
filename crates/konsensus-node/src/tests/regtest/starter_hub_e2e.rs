@@ -244,6 +244,20 @@ async fn invited_newcomer_gets_a_starter_channel_and_pays_its_first_message() {
 
     // The hub's records: one ready grant for this request, the open operation
     // under the same id, and the invite it was admitted under.
+    // The hub marks its grant ready on its own 15 s reconcile tick, which can
+    // come after the newcomer has verified the channel: wait for it, bounded.
+    const HUB_GRANT_WAIT: Duration = Duration::from_secs(45);
+    tokio::time::timeout(HUB_GRANT_WAIT, async {
+        loop {
+            let grants = hub.state.storage.starter_grants().await.unwrap();
+            if grants.iter().any(|g| g.request_id == request_id && g.state == "ready") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("hub grant not ready after {}s", HUB_GRANT_WAIT.as_secs()));
     let grants = hub.state.storage.starter_grants().await.unwrap();
     assert_eq!(grants.len(), 1, "{grants:?}");
     let grant = &grants[0];
