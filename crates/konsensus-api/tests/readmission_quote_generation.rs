@@ -238,16 +238,28 @@ impl Net {
 }
 
 /// An unlisted contact after a reconnect, whose price this node does not know:
-/// it answers no price query on an unpaid connection, so the send is refused
-/// before any quote or payment (`peer_price_unknown`), never re-admitted at
-/// this node's own price.
+/// it answers no price query on an unpaid connection. The send never pays an
+/// invoice for an amount this node chose: it buys admission from the
+/// contact's signed quote and pays the message at the price that quote
+/// states, never at this node's own price.
 #[tokio::test]
-async fn an_unknown_price_after_a_reconnect_is_refused_before_any_quote() {
+async fn an_unknown_price_after_a_reconnect_is_paid_at_the_quoted_price() {
     let net = net_with(false).await;
     let (status, body) = net.compose(&uuid::Uuid::new_v4().to_string(), 4_000).await;
-    assert_eq!((status, body["reason"].as_str()), (409, Some("peer_price_unknown")), "{body}");
-    assert_eq!(body["state"], "released", "{body}");
-    assert_eq!(net.contact.quotes.load(Ordering::SeqCst), 0, "no admission quote was asked");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(net.contact.quotes.load(Ordering::SeqCst), 1, "the contact's quote set the price");
+    assert_eq!(net.spent().await, 4_000, "admission 2,000 plus the quoted 2,000 for the message");
+}
+
+/// The same, under a cap the quote does not fit: refused after the quote,
+/// before anything is paid.
+#[tokio::test]
+async fn an_unknown_price_whose_quote_exceeds_the_cap_pays_nothing() {
+    let net = net_with(false).await;
+    let (status, body) = net.compose(&uuid::Uuid::new_v4().to_string(), 3_999).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], "price_cap_exceeded", "{body}");
+    assert_eq!(net.contact.quotes.load(Ordering::SeqCst), 1);
     assert_eq!(net.spent().await, 0, "nothing was paid");
 }
 
