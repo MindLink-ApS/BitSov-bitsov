@@ -174,15 +174,17 @@ async fn peer_price(state: &AppState, peer: &NodeId, kind: u16, height: u64, fir
             "Recipient is offline. The message was not sent; try again when they are online.".into(),
         ));
     }
-    let unknown = || {
-        ApiError::Conflict(
-            "their node did not tell us its current price for this message, so nothing was paid; \
-             try again shortly"
-                .into(),
-        )
-        .with_reason(REASON_PEER_PRICE_UNKNOWN)
-    };
-    crate::calls::ask_peer_price(state, peer, kind, Some(height), &unknown).await
+    crate::calls::ask_peer_price(state, peer, kind, Some(height), &peer_price_unknown).await
+}
+
+/// The recipient's price for this send is not known here; nothing was paid.
+fn peer_price_unknown() -> ApiError {
+    ApiError::Conflict(
+        "their node did not tell us its current price for this message, so nothing was paid; \
+         try again shortly"
+            .into(),
+    )
+    .with_reason(REASON_PEER_PRICE_UNKNOWN)
 }
 
 /// A paid send whose recipient's price is not known here: nothing was paid.
@@ -570,6 +572,12 @@ pub(crate) struct Readmission {
     /// re-admission quote that prices it at zero is refused before admission
     /// is paid, so no admission is ever settled for a message left unsent.
     paid_message_only: bool,
+    /// The recipient did not answer our price query (it does not answer one
+    /// from a link it has not admitted). Neither keysend nor a plain invoice
+    /// for a guessed amount: admission is bought from its signed quote, which
+    /// prices the message, and that price is checked against the caps before
+    /// anything is paid. No quoted price: `peer_price_unknown`, nothing paid.
+    price_unknown: bool,
 }
 
 impl Readmission {
@@ -648,6 +656,12 @@ pub(crate) async fn create_metered_payment_proof(
     // When message prices are sub-sat, round up to the minimum.
     // The payment gate accepts overpayment, so this is safe.
     let payment_amount_msat = price_msat.max(MIN_INVOICE_AMOUNT_MSAT);
+
+    // An unknown price is never paid by keysend nor by an invoice for an
+    // amount we chose: only at the price the recipient's quote states.
+    if readmission.price_unknown {
+        return readmit_then_pay(state, payment_amount_msat, peer_id, debit, readmission, kind, charge, tip).await;
+    }
 
     // Call blocks require the callee's stop-early check and invoice binding.
     // A caller that forbids re-admission also needs the recipient's invoice
@@ -1000,6 +1014,9 @@ async fn readmit_then_pay(
     let quoted_msat = if kind == Some(konsensus_core::kind::KIND_CHAT) {
         charge.message_price.unwrap_or(amount_msat)
     } else { amount_msat };
+    if readmission.price_unknown && charge.message_price.is_none() {
+        return Err(peer_price_unknown());
+    }
     let reserved_msat = amount_msat;
     let amount_msat = quoted_msat;
     if amount_msat == 0 { return Ok(generate_valid_proof(0)); }
@@ -4421,6 +4438,7 @@ pub(super) async fn compose_peer(
         // Read once (review P1): pricing, the admission branch and the guard
         // before paying must agree on whether this is a first contact.
         let first_contact = !state.session_manager.has_session(&peer_id).await;
+        let mut price_unknown = false;
         let mut tip = if state.lightning.money_ready().await && first_contact {
             Some(crate::error::observe_tip(&state).await?)
         } else { None };
@@ -4438,7 +4456,27 @@ pub(super) async fn compose_peer(
             }
             price_msat
         } else {
-            quoted_price(&state, &peer_id, req.kind, &mut tip, first_contact).await?
+            match quoted_price(&state, &peer_id, req.kind, &mut tip, first_contact).await {
+                // A contact that has not admitted this link answers no price
+                // query. A single-recipient chat then pays at the price its
+                // admission quote states (see `price_unknown`), within the
+                // caller's caps and grant as any re-admission: the quoted
+                // message and admission are reserved against the grant before
+                // anything is dispatched. Our own tariff is never paid.
+                Err(ApiError::Reasoned { reason: REASON_PEER_PRICE_UNKNOWN, .. })
+                    if req.kind == konsensus_core::kind::KIND_CHAT
+                        && room.is_none()
+                        && policy.allow_readmission
+                        // The owner's uncapped send has no bound to check a
+                        // quote against: it keeps the 409. A paired caller's
+                        // grant reserves the quoted price before paying.
+                        && (auth.is_metered() || req.max_total_msat.is_some() || req.max_recipient_msat.is_some()) =>
+                {
+                    price_unknown = true;
+                    super::caps::payable(state.pricing.get_price_msat(req.kind).await.map_err(crate::error::pricing_error)?)
+                }
+                other => other?,
+            }
         };
         let mut cap = req.max_total_msat;
         if let Some(per) = &req.max_recipient_msat {
@@ -4615,7 +4653,11 @@ pub(super) async fn compose_peer(
             cap = Some(cap.map_or(confirmed.max_total_msat, |asked| asked.min(confirmed.max_total_msat)));
         }
         if !first_contact {
-            super::caps::check_payment(&state, price_msat, req.max_routing_fee_msat, cap)?;
+            // An unknown price is checked against the caps once the quote
+            // states it, before anything is paid (`readmit_connection`).
+            if !price_unknown {
+                super::caps::check_payment(&state, price_msat, req.max_routing_fee_msat, cap)?;
+            }
         } else if cap.is_none() {
             auth.refuse_unpriced("first contact requires an aggregate cap")?;
             // The owner's key too: a payment to a peer without an open session
@@ -4841,6 +4883,7 @@ pub(super) async fn compose_peer(
         let readmission = Readmission {
             lock_held: true,
             forbidden: !policy.allow_readmission,
+            price_unknown,
             ..Readmission::for_cap(readmission_cap)
         };
         let (payment_hash, preimage_bytes, amount_msat) = if free_reply {
