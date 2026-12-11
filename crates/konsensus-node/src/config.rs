@@ -1966,7 +1966,42 @@ impl NodeConfig {
     /// server URL on another network. Reads no file and contacts no source.
     pub(crate) fn validate_bitcoin_network(&self) -> anyhow::Result<()> {
         self.refuse_unapproved_mainnet()?;
+        self.refuse_starter_liquidity_on_mainnet()?;
         self.refuse_known_chain_url_on_another_network()
+    }
+
+    /// The starter path and its liquidity settings are signet and regtest
+    /// only, so a mainnet node refuses them at start, `allow_mainnet` or not:
+    /// a selected liquidity provider (its channels opened for us) and a
+    /// provider trusted without our anchor reserve, as well as an enabled
+    /// starter or starter hub. The owner removes them to start on mainnet.
+    pub(crate) fn refuse_starter_liquidity_on_mainnet(&self) -> anyhow::Result<()> {
+        if self.lightning.chain_source_network() != Some(bitcoin::Network::Bitcoin) {
+            return Ok(());
+        }
+        if let LightningConfig::Ldk { liquidity, .. } = &self.lightning {
+            if liquidity.providers.iter().any(|provider| provider.trust_no_reserve) {
+                anyhow::bail!(
+                    "{MAINNET_LIQUIDITY_NOT_ALLOWED}: [lightning.liquidity] trusts a provider \
+                     without our anchor reserve (trust_no_reserve = true), which is signet and \
+                     regtest only. Remove trust_no_reserve before starting on mainnet"
+                );
+            }
+            if liquidity.enabled || liquidity.selected_provider.is_some() {
+                anyhow::bail!(
+                    "{MAINNET_LIQUIDITY_NOT_ALLOWED}: [lightning.liquidity] selects a liquidity \
+                     provider, which is signet and regtest only. Set enabled = false and remove \
+                     selected_provider before starting on mainnet"
+                );
+            }
+        }
+        if self.starter.enabled || self.starter_hub.enabled {
+            anyhow::bail!(
+                "{MAINNET_LIQUIDITY_NOT_ALLOWED}: [starter] or [starter_hub] is enabled, which \
+                 is signet and regtest only. Disable it before starting on mainnet"
+            );
+        }
+        Ok(())
     }
 
     /// Mainnet is not supported in this beta: `start` refuses it unless the
@@ -2731,6 +2766,10 @@ pub const DEFAULT_INIT_NETWORK: &str = "signet";
 
 /// Stable refusal code: `start` on mainnet without `[node] allow_mainnet`.
 pub const MAINNET_NOT_APPROVED: &str = "mainnet_not_approved";
+
+/// Stable refusal code: `start` on mainnet with the starter path's liquidity
+/// settings (a selected or no-reserve provider, an enabled starter or hub).
+pub const MAINNET_LIQUIDITY_NOT_ALLOWED: &str = "mainnet_liquidity_not_allowed";
 
 /// The Esplora servers a fresh config names for one network.
 struct FreshEndpoints {
