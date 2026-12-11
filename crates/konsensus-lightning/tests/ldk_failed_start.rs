@@ -1,8 +1,9 @@
 //! LDK's `start()` spawns the wallet sync before it binds the listening port.
 //! When the bind fails, the tasks it started must not keep polling, and a
-//! retry on the same node must keep its chain watches.
+//! retry on the same node must keep its chain watches. A sync cut off by a
+//! stop must not keep later syncs waiting.
 use std::str::FromStr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,10 +22,17 @@ fn genesis_header() -> String {
     ldk_node::bitcoin::consensus::encode::serialize_hex(&block.header)
 }
 
+/// How long a held `blockchain.headers.subscribe` (the first call of both
+/// wallet syncs) waits: longer than the 5 s task-shutdown timeout.
+const HELD_SYNC: Duration = Duration::from_secs(7);
+
 /// A local Electrum server that counts connections and records requests.
+/// While `hold_syncs` is set, it answers `blockchain.headers.subscribe` only
+/// after [`HELD_SYNC`].
 struct Server {
     url: String,
     connections: Arc<AtomicUsize>,
+    hold_syncs: Arc<AtomicBool>,
     requests: Arc<Mutex<Vec<(Instant, Value)>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -34,15 +42,21 @@ impl Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("tcp://{}", listener.local_addr().unwrap());
         let connections = Arc::new(AtomicUsize::new(0));
+        let hold_syncs = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let header = genesis_header();
-        let (count, recorded) = (Arc::clone(&connections), Arc::clone(&requests));
+        let (count, recorded, hold) = (
+            Arc::clone(&connections),
+            Arc::clone(&requests),
+            Arc::clone(&hold_syncs),
+        );
         let task = tokio::spawn(async move {
             let mut open = tokio::task::JoinSet::new();
             loop {
                 let (socket, _) = listener.accept().await.unwrap();
                 count.fetch_add(1, Ordering::SeqCst);
-                let (recorded, header) = (Arc::clone(&recorded), header.clone());
+                let (recorded, header, hold) =
+                    (Arc::clone(&recorded), header.clone(), Arc::clone(&hold));
                 open.spawn(async move {
                     let (read, mut write) = socket.into_split();
                     let mut lines = BufReader::new(read).lines();
@@ -53,6 +67,9 @@ impl Server {
                             .unwrap()
                             .push((Instant::now(), request.clone()));
                         let method = request["method"].as_str().unwrap_or_default();
+                        if method == "blockchain.headers.subscribe" && hold.load(Ordering::SeqCst) {
+                            tokio::time::sleep(HELD_SYNC).await;
+                        }
                         let mut response = match method {
                             "server.version" => json!({"result": ["bitsov-fixture", "1.4"]}),
                             "blockchain.estimatefee" => json!({"result": 0.00002}),
@@ -75,9 +92,19 @@ impl Server {
         Self {
             url,
             connections,
+            hold_syncs,
             requests,
             task,
         }
+    }
+
+    fn sync_requests(&self) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, request)| request["method"] == "blockchain.headers.subscribe")
+            .count()
     }
 
     fn requests_after(&self, moment: Instant) -> Vec<Value> {
@@ -192,6 +219,68 @@ async fn retry_on_the_same_node_keeps_its_electrum_client() {
         server.connections.load(Ordering::SeqCst),
         connections,
         "the retry built a new Electrum client, without the watches registered with the old one"
+    );
+    node.stop().unwrap();
+}
+
+/// A stop aborts the task of a sync still running after the 5 s shutdown
+/// timeout. That sync owned the wallet's sync status; if the abort leaves it
+/// owned, every later sync on the restarted node waits on an owner that is
+/// gone, and syncing never resumes. (A failed start cuts a sync off the same
+/// way, but only when one has begun within the few ms before the bind fails,
+/// which a test cannot arrange; a stop of a running node can.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sync_cut_off_by_stop_does_not_block_later_syncs() {
+    let server = Server::new().await;
+    server.hold_syncs.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let mut builder = Builder::new();
+    builder.set_network(ldk_node::bitcoin::Network::Regtest);
+    builder.set_storage_dir_path(dir.path().to_str().unwrap().into());
+    builder.set_chain_source_electrum(
+        server.url.clone(),
+        Some(ElectrumSyncConfig {
+            background_sync_config: Some(BackgroundSyncConfig {
+                onchain_wallet_sync_interval_secs: INTERVAL,
+                lightning_wallet_sync_interval_secs: INTERVAL,
+                fee_rate_cache_update_interval_secs: INTERVAL,
+            }),
+        }),
+    );
+    let node = Arc::new(builder.build().unwrap());
+    node.start().unwrap();
+    // Both wallet syncs (on-chain and Lightning) are held, past the stop's 5 s wait.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.sync_requests() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the wallet syncs did not reach the server"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    node.stop().unwrap();
+
+    server.hold_syncs.store(false, Ordering::SeqCst);
+    let before = server.sync_requests();
+    node.start().unwrap();
+    // The restarted node syncs at once, unless an old owner still holds the status.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while server.sync_requests() <= before {
+        assert!(
+            Instant::now() < deadline,
+            "no sync after the restart: the sync cut off by stop() still owns the status"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let syncing = Arc::clone(&node);
+    let synced = tokio::time::timeout(
+        Duration::from_secs(40),
+        tokio::task::spawn_blocking(move || syncing.sync_wallets()),
+    )
+    .await;
+    assert!(
+        synced.is_ok(),
+        "sync_wallets() never returned after the restart"
     );
     node.stop().unwrap();
 }

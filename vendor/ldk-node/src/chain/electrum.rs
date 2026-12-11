@@ -23,7 +23,7 @@ use lightning::chain::{Confirm, Filter, WatchedOutput};
 use lightning::util::ser::Writeable;
 use lightning_transaction_sync::ElectrumSyncClient;
 
-use super::{periodically_archive_fully_resolved_monitors, WalletSyncStatus};
+use super::{periodically_archive_fully_resolved_monitors, WalletSyncGuard, WalletSyncStatus};
 use crate::config::{
 	Config, ElectrumSyncConfig, BDK_CLIENT_STOP_GAP, BDK_WALLET_SYNC_TIMEOUT_SECS,
 	FEE_RATE_CACHE_UPDATE_TIMEOUT_SECS, LDK_WALLET_SYNC_TIMEOUT_SECS, TX_BROADCAST_TIMEOUT_SECS,
@@ -112,11 +112,14 @@ impl ElectrumChainSource {
 			})?;
 		}
 
-		let res = self.sync_onchain_wallet_inner(onchain_wallet).await;
-
-		self.onchain_wallet_sync_status.lock().unwrap().propagate_result_to_subscribers(res);
-
-		res
+		// Releases ownership also when this future is dropped (a stop aborts the sync task), so
+		// a later sync does not wait on an owner that is gone.
+		let mut guard = WalletSyncGuard {
+			status: &self.onchain_wallet_sync_status,
+			result: Err(Error::WalletOperationFailed),
+		};
+		guard.result = self.sync_onchain_wallet_inner(onchain_wallet).await;
+		guard.result
 	}
 
 	async fn sync_onchain_wallet_inner(&self, onchain_wallet: Arc<Wallet>) -> Result<(), Error> {
@@ -203,12 +206,15 @@ impl ElectrumChainSource {
 			})?;
 		}
 
-		let res =
+		// Releases ownership also when this future is dropped (a stop aborts the sync task), so
+		// a later sync does not wait on an owner that is gone.
+		let mut guard = WalletSyncGuard {
+			status: &self.lightning_wallet_sync_status,
+			result: Err(Error::TxSyncFailed),
+		};
+		guard.result =
 			self.sync_lightning_wallet_inner(channel_manager, chain_monitor, output_sweeper).await;
-
-		self.lightning_wallet_sync_status.lock().unwrap().propagate_result_to_subscribers(res);
-
-		res
+		guard.result
 	}
 
 	async fn sync_lightning_wallet_inner(
