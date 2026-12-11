@@ -290,10 +290,7 @@ async fn capped_send_refusal_is_an_outbound_membrane_event() {
     let lightning = Arc::new(CountingLightning::default());
     let mut state = test_state_with_lightning(lightning.clone());
     let peer = setup_e2ee_session(&state.session_manager).await;
-    Arc::get_mut(&mut state).unwrap().transport = Arc::new(ConnectedStubTransport::new(
-        vec![peer],
-        state.invoice_requests.clone(),
-    ));
+    Arc::get_mut(&mut state).unwrap().transport = Arc::new(ConnectedStubTransport::answering(vec![peer], &state));
     state.peer_ln_pubkeys.lock().await.insert(
         peer,
         konsensus_api::state::PeerLightningKey::Verified("02aaaa".repeat(5)),

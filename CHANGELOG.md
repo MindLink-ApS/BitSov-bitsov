@@ -5,6 +5,20 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- A paid message to a contact is no longer priced at this node's own tariff
+  when no fresh price from the contact is held. Compose now asks the contact
+  for its price and pays that; with no answer it refuses with HTTP 409
+  `peer_price_unknown` and nothing paid (an offline contact still gets 400).
+  Before, a tariff below the contact's could be paid by keysend and then be
+  refused by the contact's gate, with the payment settled. Behaviour change:
+  after a reconnect, chat to an unlisted price-open contact is refused this way
+  instead of paying re-admission, until that contact lists the sender. A room
+  member that cannot give its price is refused on its own row, and counts
+  as 0 toward the room's caps and budget debit. A price answer applies only
+  to the kind it was asked for, and price tables now carry each kind whose
+  tariff differs from its category's (such as long-form mail), so one kind is
+  never paid at a sibling kind's tariff. See
+  `docs/PAID_SEND_CAPS.md`.
 - A contact's invoice is now paid only to a Lightning key the contact's
   identity signed. Every invoice a node issues to a peer (admission, message,
   call block, call hangup) carries an optional `payee_binding` (the same

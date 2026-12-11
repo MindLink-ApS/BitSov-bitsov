@@ -103,10 +103,7 @@ async fn calendar_encryption_failure_case(mixed: bool) {
             } else {
                 vec![peer]
             };
-            let transport = Arc::new(common::ConnectedStubTransport::new(
-                attendees.clone(),
-                state.invoice_requests.clone(),
-            ));
+            let transport = Arc::new(common::ConnectedStubTransport::answering(attendees.clone(), &state));
             let mutable = Arc::get_mut(&mut state).unwrap();
             mutable.storage = db.clone();
             mutable.session_manager = sessions;

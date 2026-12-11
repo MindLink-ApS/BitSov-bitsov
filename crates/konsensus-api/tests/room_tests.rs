@@ -25,10 +25,7 @@ async fn porch_room_compose_refuses_page_and_manifest_kinds_before_payment() {
         "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
     )
     .await;
-    let transport = Arc::new(ConnectedStubTransport::new(
-        vec![member],
-        state.invoice_requests.clone(),
-    ));
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![member], &state));
     Arc::get_mut(&mut state).unwrap().transport = transport.clone();
     state.peer_ln_pubkeys.lock().await.insert(
         member,
@@ -1097,10 +1094,7 @@ async fn room_compose_without_a_chain_tip_pays_nothing() {
         "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
     )
     .await;
-    let transport = Arc::new(ConnectedStubTransport::new(
-        vec![member],
-        state.invoice_requests.clone(),
-    ));
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![member], &state));
     let chain = Arc::new(TipDownChain::down());
     {
         let state = Arc::get_mut(&mut state).unwrap();

@@ -333,10 +333,7 @@ async fn suspended_room_members_stop_on_revoke() {
         members.push(peer);
     }
     fx.state = Arc::new(AppState {
-        transport: Arc::new(ConnectedStubTransport::new(
-            members.clone(),
-            fx.state.invoice_requests.clone(),
-        )),
+        transport: Arc::new(ConnectedStubTransport::answering(members.clone(), &fx.state)),
         ..(*fx.state).clone()
     });
     let owner = auth_header(&fx.state);
@@ -612,7 +609,7 @@ impl konsensus_core::traits::transport::MessageTransport for PartialFrameTranspo
 async fn revoke_finishes_started_invoice_frame_but_never_pays() {
     let mut fx = fixture().await;
     let transport = Arc::new(PartialFrameTransport {
-        inner: ConnectedStubTransport::new(vec![fx.peer], fx.state.invoice_requests.clone()),
+        inner: ConnectedStubTransport::answering(vec![fx.peer], &fx.state),
         started: tokio::sync::Notify::new(),
         resume: tokio::sync::Notify::new(),
         completed: AtomicBool::new(false),

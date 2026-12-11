@@ -29,7 +29,7 @@ async fn owner_compose(kind: u16, plaintext: &str, cap: Option<u64>) -> (StatusC
     let requests = Arc::new(AtomicUsize::new(0));
     let counted = requests.clone();
     Arc::get_mut(&mut state).unwrap().transport = Arc::new(
-        common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone()).with_invoice_responder(
+        common::ConnectedStubTransport::answering(vec![peer], &state).with_invoice_responder(
             move |request_id, _| {
                 counted.fetch_add(1, Ordering::SeqCst);
                 let invoice = futures::executor::block_on(

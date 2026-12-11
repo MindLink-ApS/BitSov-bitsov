@@ -198,6 +198,9 @@ impl Probe {
             fee_limits: Default::default(),
         });
         fx.state = Arc::new(AppState { transport: contact.clone(), lightning: wallet.clone(), ..(*fx.state).clone() });
+        // The contact's price is known from before the reconnect; re-admission
+        // reprices chat from its quote.
+        common::contact_price_table(&fx.state, peer).await;
         fx.peer = peer;
         let token = if let Some(terms) = grant {
             let terms = if terms.per_recipient_msat.is_empty() {

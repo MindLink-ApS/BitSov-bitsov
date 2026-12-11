@@ -669,7 +669,7 @@ async fn device_approved_first_contact_compose_pays_and_consumes_once() {
     let (_, identity) = konsensus_core::NodeIdentity::generate().unwrap();
     let peer = *identity.node_id();
     let target = receiver.clone();
-    let transport = ConnectedStubTransport::new(vec![peer], f.state.invoice_requests.clone())
+    let transport = ConnectedStubTransport::answering(vec![peer], &f.state)
         .with_invoice_responder(move |request_id, _hint| {
             let invoice = futures::executor::block_on(target.create_invoice(
                 2000,

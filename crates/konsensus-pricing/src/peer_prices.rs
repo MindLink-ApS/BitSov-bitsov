@@ -58,11 +58,12 @@ impl PeerPriceEntry {
     /// Maps the kind to a category name and looks up the price in the table.
     /// Returns `None` if the kind's category isn't in the peer's table.
     pub fn get_price_for_kind(&self, kind: u16) -> Option<u64> {
-        // A per-kind price (the peer's call offer price) wins over its category.
-        if matches!(kind, konsensus_core::kind::KIND_CALL_INVITE | konsensus_core::kind::KIND_CALL_BLOCK) {
-            if let Some(price) = self.prices.get(&kind_key(kind)) {
-                return Some(*price);
-            }
+        // A per-kind price (a call offer's price, or a PriceQuery answer for
+        // exactly this kind) wins over its category. Kinds in one category can
+        // have different tariffs, so an answer for one kind never prices
+        // another.
+        if let Some(price) = self.prices.get(&kind_key(kind)) {
+            return Some(*price);
         }
         let category = KindCategory::from_kind(kind);
         let category_name = category_to_string(category);
@@ -124,16 +125,28 @@ pub struct PeerPriceCache {
     /// own `received_at` moves with any table or kind update, so it cannot
     /// tell whether *this* kind was answered.
     kind_answers: RwLock<HashMap<(NodeId, u16), Instant>>,
+    /// Unique per cache for the life of the process (see [`Self::id`]).
+    id: u64,
 }
 
 impl PeerPriceCache {
     /// Create a new empty cache.
     pub fn new() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Self {
             entries: RwLock::new(HashMap::new()),
             current_height: AtomicU64::new(0),
             kind_answers: RwLock::new(HashMap::new()),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         }
+    }
+
+    /// This cache's id, never reused within the process (unlike its address).
+    /// Per-node bookkeeping kept outside the node (e.g. which price queries a
+    /// node has in flight) is keyed by it, so two nodes in one process (tests)
+    /// never share it.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     fn keep_cached_price(&self, old: &PeerPriceEntry, height: u64, valid_blocks: u32) -> bool {
@@ -293,10 +306,12 @@ impl PeerPriceCache {
 
     /// Update a single kind's price for a peer (from PriceResponse frames).
     ///
-    /// If the peer already has a cached price table, this updates just the
-    /// category for the given kind. If no table exists yet, creates a new
-    /// entry with just this one price. This allows fine-grained price updates
-    /// from PriceQuery/PriceResponse exchanges without replacing the whole table.
+    /// The answer is stored for exactly this kind (`kind:<n>`), never for its
+    /// category: kinds in one category can have different tariffs, and an
+    /// answer for one must not reprice its siblings. If the peer already has
+    /// a cached price table, its category prices are kept. If no table exists
+    /// yet, this creates an entry with just this one price. A later full
+    /// table replaces the entry, per-kind answers included.
     pub async fn update_kind_price(
         &self,
         peer_id: NodeId,
@@ -304,13 +319,8 @@ impl PeerPriceCache {
         price_msat: u64,
         block_height: u64,
     ) {
-        // A call offer's price is per kind: never overwrite the category the
-        // call's answers and ICE are priced at.
-        let category_name = if matches!(kind, konsensus_core::kind::KIND_CALL_INVITE | konsensus_core::kind::KIND_CALL_BLOCK) {
-            kind_key(kind)
-        } else {
-            category_to_string(KindCategory::from_kind(kind))
-        };
+        // Per kind, never per category (see above).
+        let category_name = kind_key(kind);
         let mut entries = self.entries.write().await;
         let valid_blocks = compute_valid_blocks(block_height);
         let known_tip = self.current_height.load(Ordering::Relaxed);
@@ -321,6 +331,14 @@ impl PeerPriceCache {
             return;
         }
         if let Some(entry) = entries.get_mut(&peer_id) {
+            // Bound what one peer's unsolicited answers can add. A kind not
+            // stored is asked again, and refused if still unanswered: never
+            // priced at a sibling's tariff.
+            if !entry.prices.contains_key(&category_name)
+                && entry.prices.keys().filter(|k| k.starts_with("kind:")).count() >= MAX_KIND_ANSWERS_PER_PEER
+            {
+                return;
+            }
             entry.prices.insert(category_name.clone(), price_msat);
             entry.block_height = block_height;
             entry.received_at = Instant::now();
@@ -542,6 +560,9 @@ pub struct PriceTableMetadata {
     pub trust_level: konsensus_core::traits::chain::TrustLevel,
 }
 
+/// Most per-kind prices (`kind:<n>` keys) kept for one peer.
+pub const MAX_KIND_ANSWERS_PER_PEER: usize = 64;
+
 /// Price-table key for a per-kind price (`kind:400`), as the durable
 /// delivery-offer store names it.
 pub fn kind_key(kind: u16) -> String {
@@ -573,13 +594,12 @@ pub async fn build_price_table(
         }
     }
 
-    // Call setup and paid blocks have separate per-kind tariffs when they
-    // differ from the realtime category.
-    for call in [konsensus_core::kind::KIND_CALL_INVITE, konsensus_core::kind::KIND_CALL_BLOCK] {
-        if pricing.category_price_overrides().is_some_and(|k| k.contains(&call)) {
-            if let Ok(price) = pricing.get_price_msat(call).await {
-                prices.insert(kind_key(call), price);
-            }
+    // A kind whose tariff differs from its category's (long-form mail, call
+    // setup, paid call blocks) is published under its own key, so a sender
+    // holding this table never prices it at the category's tariff.
+    for kind in pricing.category_price_overrides().unwrap_or_default() {
+        if let Ok(price) = pricing.get_price_msat(kind).await {
+            prices.insert(kind_key(kind), price);
         }
     }
     prices
