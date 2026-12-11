@@ -379,6 +379,14 @@ impl NoiseTransport {
         privileged
     }
 
+    /// Whether the current connection to `peer` is open, privileged, and
+    /// delivered the peer's Lightning info. The peer sends that only to a
+    /// connection it privileges, so a key it advertised on an earlier
+    /// connection says nothing about whether it still admits us.
+    pub async fn lightning_info_live(&self, peer: &NodeId) -> bool {
+        self.peers.read().await.get(peer).is_some_and(|conn| conn.lightning_info_live())
+    }
+
     /// Settled peers and their connection generation, without waiting on any
     /// writer. Reconnects and newly privileged contacts need the current share.
     pub async fn privileged_connections(&self) -> Vec<(NodeId, Instant)> {

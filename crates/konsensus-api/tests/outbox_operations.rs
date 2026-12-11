@@ -1008,6 +1008,11 @@ impl konsensus_core::traits::transport::MessageTransport for PacedTransport {
     async fn is_connected(&self, peer: &NodeId) -> bool {
         peer == &self.peer && self.online.load(Ordering::SeqCst)
     }
+    /// Online, the peer's link delivered its Lightning key (this mock models
+    /// resends, not admission).
+    async fn peer_lightning_key_live(&self, peer: &NodeId) -> bool {
+        self.is_connected(peer).await
+    }
     async fn connected_peers(&self) -> Vec<NodeId> {
         if self.online.load(Ordering::SeqCst) { vec![self.peer] } else { Vec::new() }
     }
@@ -1199,6 +1204,10 @@ impl konsensus_core::traits::transport::MessageTransport for ReceiptTransport {
         Ok(())
     }
     async fn is_connected(&self, peer: &NodeId) -> bool {
+        peer == &self.peer
+    }
+    /// The peer is connected on the link that delivered its Lightning key.
+    async fn peer_lightning_key_live(&self, peer: &NodeId) -> bool {
         peer == &self.peer
     }
     async fn connected_peers(&self) -> Vec<NodeId> {

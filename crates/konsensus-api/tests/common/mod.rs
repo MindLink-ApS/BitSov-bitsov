@@ -1958,6 +1958,11 @@ pub struct ConnectedStubTransport {
     /// Invoice requests whose purpose starts with one of these are sent, but
     /// their pending answer channel is dropped without an answer.
     pub drop_answer_for: std::sync::Mutex<Vec<String>>,
+    /// Connected peers whose current link has not delivered their Lightning
+    /// key: as after a reconnect on which the peer sent no fresh Lightning
+    /// info. Every other connected peer models a live, privileged link that
+    /// delivered its key.
+    pub stale_lightning_keys: std::sync::Mutex<std::collections::HashSet<NodeId>>,
 }
 
 type InvoiceRefuser = dyn Fn(&str) -> Option<Option<String>> + Send + Sync;
@@ -1986,7 +1991,19 @@ impl ConnectedStubTransport {
             invoice_refuser: None,
             fail_send_for: std::sync::Mutex::new(Vec::new()),
             drop_answer_for: std::sync::Mutex::new(Vec::new()),
+            stale_lightning_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// `peer` reconnected without sending its Lightning info again: a key kept
+    /// from its earlier link is no longer live.
+    pub fn reconnect_without_lightning_info(&self, peer: NodeId) {
+        self.stale_lightning_keys.lock().unwrap().insert(peer);
+    }
+
+    /// `peer` sent its Lightning info on the current link.
+    pub fn deliver_lightning_info(&self, peer: NodeId) {
+        self.stale_lightning_keys.lock().unwrap().remove(&peer);
     }
 
     /// See [`ConnectedStubTransport::invoice_refuser`].
@@ -2045,6 +2062,11 @@ impl MessageTransport for ConnectedStubTransport {
 
     async fn is_connected(&self, peer: &NodeId) -> bool {
         self.connected.lock().unwrap().contains(peer)
+    }
+
+    async fn peer_lightning_key_live(&self, peer: &NodeId) -> bool {
+        self.connected.lock().unwrap().contains(peer)
+            && !self.stale_lightning_keys.lock().unwrap().contains(peer)
     }
 
     async fn connected_since(&self, peer: &NodeId) -> Option<std::time::Instant> {

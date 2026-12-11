@@ -184,6 +184,10 @@ impl konsensus_core::traits::transport::MessageTransport for AnsweringTransport 
     async fn disconnect(&self, peer: &konsensus_core::NodeId) -> Result<(), konsensus_core::traits::transport::TransportError> {
         self.inner.disconnect(peer).await
     }
+    /// Passes through: the wrapped stub models the link.
+    async fn peer_lightning_key_live(&self, peer: &konsensus_core::NodeId) -> bool {
+        self.inner.peer_lightning_key_live(peer).await
+    }
     async fn is_connected(&self, peer: &konsensus_core::NodeId) -> bool {
         self.inner.is_connected(peer).await
     }
@@ -285,6 +289,10 @@ impl konsensus_core::traits::transport::MessageTransport for PorchTransport {
     async fn disconnect(&self, p: &konsensus_core::NodeId) -> Result<(), konsensus_core::traits::transport::TransportError> {
         self.inner.disconnect(p).await
     }
+    /// Passes through: the wrapped stub models the link.
+    async fn peer_lightning_key_live(&self, peer: &konsensus_core::NodeId) -> bool {
+        self.inner.peer_lightning_key_live(peer).await
+    }
     async fn is_connected(&self, p: &konsensus_core::NodeId) -> bool {
         self.inner.is_connected(p).await
     }
@@ -374,6 +382,10 @@ impl konsensus_core::traits::transport::MessageTransport for PromotingTransport 
     }
     async fn disconnect(&self, peer: &konsensus_core::NodeId) -> Result<(), konsensus_core::traits::transport::TransportError> {
         self.inner.disconnect(peer).await
+    }
+    /// Passes through: the wrapped stub models the link.
+    async fn peer_lightning_key_live(&self, peer: &konsensus_core::NodeId) -> bool {
+        self.inner.peer_lightning_key_live(peer).await
     }
     async fn is_connected(&self, peer: &konsensus_core::NodeId) -> bool {
         self.inner.is_connected(peer).await
@@ -526,6 +538,10 @@ impl konsensus_core::traits::transport::MessageTransport for WaitingTransport {
     }
     async fn disconnect(&self, p: &konsensus_core::NodeId) -> Result<(), konsensus_core::traits::transport::TransportError> {
         self.inner.disconnect(p).await
+    }
+    /// Passes through: the wrapped stub models the link.
+    async fn peer_lightning_key_live(&self, peer: &konsensus_core::NodeId) -> bool {
+        self.inner.peer_lightning_key_live(peer).await
     }
     async fn is_connected(&self, p: &konsensus_core::NodeId) -> bool {
         if !self.delay_invoice {

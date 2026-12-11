@@ -1177,6 +1177,10 @@ impl MessageTransport for NoiseTransport {
         self.retain_reconnect(peer)
     }
 
+    async fn peer_lightning_key_live(&self, peer: &NodeId) -> bool {
+        self.lightning_info_live(peer).await
+    }
+
     async fn reconnect_for(&self, peer: &NodeId, duration: Duration) {
         self.extend_reconnect(peer, duration);
     }

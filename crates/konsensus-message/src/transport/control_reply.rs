@@ -53,6 +53,10 @@ pub(super) struct Connection {
     /// first, so a held frame is delivered before any frame read after the
     /// promotion, and never after one.
     held_lightning_info: Mutex<Option<HeldLightningInfo>>,
+    /// This connection delivered a Lightning info frame as privileged. The
+    /// peer sends one only to a connection it privileges, so a key learned
+    /// here may be paid directly only while this connection lives.
+    lightning_info_delivered: AtomicBool,
     pub(super) admission_paid: AtomicBool,
     /// Only E2EE repair after a verified paid deferral on this connection.
     session_repair: std::sync::Mutex<Option<Instant>>,
@@ -89,6 +93,8 @@ impl Connection {
             .and_then(|h| lightning_info_event(*peer, h.frame, true))
         {
             debug!(peer = %peer, "delivering the Lightning info this connection sent before its promotion");
+            // Marked before the send, so whoever sees the event sees it live.
+            self.lightning_info_delivered.store(true, Ordering::Release);
             if control_tx.send(event).await.is_err() {
                 debug!(peer = %peer, "control channel closed; held Lightning info dropped");
             }
@@ -124,7 +130,17 @@ impl Connection {
             *held = None;
         }
         let Some(event) = lightning_info_event(*peer, frame, privileged) else { return true };
+        if privileged {
+            // Marked before the send, so whoever sees the event sees it live.
+            self.lightning_info_delivered.store(true, Ordering::Release);
+        }
         control_tx.send(event).await.is_ok()
+    }
+
+    /// Whether this open, privileged connection delivered the peer's
+    /// Lightning info. A key from an earlier connection does not count.
+    pub(super) fn lightning_info_live(&self) -> bool {
+        self.lightning_info_delivered.load(Ordering::Acquire) && self.is_privileged() && !self.is_closed()
     }
 
     pub(super) fn session_repair_active(&self) -> bool {
@@ -156,6 +172,7 @@ impl Connection {
             connected_at,
             privileged: AtomicBool::new(state.privileged),
             held_lightning_info: Mutex::new(None),
+            lightning_info_delivered: AtomicBool::new(false),
             state: Mutex::new(state),
             replies,
             socket,
