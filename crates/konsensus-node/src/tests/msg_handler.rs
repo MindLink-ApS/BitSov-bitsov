@@ -2126,7 +2126,7 @@ async fn paid_acceptance_retry_case(
         // failed acceptance is not observable here; an unadmitted link never
         // reaches acceptance (admission_required_first tests). An admitted
         // sender is told its forged envelope was refused.
-        let told = tokio::time::timeout(Duration::from_secs(5), source.recv_control()).await.unwrap().unwrap();
+        let told = tokio::time::timeout(EVENT_GUARD, source.recv_control()).await.unwrap().unwrap();
         assert!(matches!(told, ControlEvent::MessageRejected { .. }), "{told:?}");
     }
     sqlx::query("CREATE TRIGGER fail_message BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk fault'); END")
@@ -7378,7 +7378,7 @@ async fn recovery_relay(net: &ReceiveLoop) -> Arc<NoiseTransport> {
 async fn recovery_relayed_verdict(net: &ReceiveLoop, relay: &NoiseTransport, env: &konsensus_core::UkmEnvelope) -> konsensus_message::ControlEvent {
     use konsensus_message::ControlEvent;
     relay.send(net.bob.node_id(), env).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         loop {
             if let event @ (ControlEvent::MessageAcked { .. } | ControlEvent::MessageRejected { .. }) =
                 net.source.recv_control().await.unwrap()
@@ -7790,7 +7790,7 @@ async fn recovery_reconnect_readmitted_link_recovers_a_paid_keysend_once() {
             tokio::task::yield_now().await;
         }
     }).await.expect("both ends allow repair once the link is admitted again");
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         loop {
             if sessions_a.can_send(net.bob.node_id()).await && net.sessions_b.can_send(net.alice.node_id()).await
                 && !sessions_a.needs_renegotiation(net.bob.node_id()).await
@@ -7803,7 +7803,7 @@ async fn recovery_reconnect_readmitted_link_recovers_a_paid_keysend_once() {
     let ciphertext = konsensus_crypto::ratchet_message_to_bytes(&sessions_a.encrypt(net.bob.node_id(), b"paid cached-keysend recovery").await.unwrap());
     let replacement = recovery_handover_replacement(&net, &env, ciphertext);
     net.source.send(net.bob.node_id(), &replacement).await.unwrap();
-    let shown = tokio::time::timeout(std::time::Duration::from_secs(5), net.ws_rx.recv()).await.unwrap().unwrap();
+    let shown = tokio::time::timeout(EVENT_GUARD, net.ws_rx.recv()).await.unwrap().unwrap();
     assert_eq!(shown.plaintext.as_deref(), Some("paid cached-keysend recovery"));
     assert_eq!(net.receipt_state(&replacement).await, Some(1));
     assert_eq!(net.wallet.list_payments(100).await.unwrap().len(), 1, "the message is never paid again");
@@ -7831,7 +7831,7 @@ async fn recovery_reconnect_relayed_paid_keysend_recovers_without_readmission() 
     let target_worker = recovery_reconnect_start_session_handler(net.bob.clone(), net.sessions_b.clone(), net.target.clone(),
         net.db.clone(), net.wallet.clone(), net._dir.path().join("target-session.jsonl"), net.shutdown.subscribe()).await;
     relay.send(net.bob.node_id(), &env).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(EVENT_GUARD, async {
         loop {
             if net.source.connected_session_peers().await.contains(net.bob.node_id())
                 && net.target.connected_session_peers().await.contains(net.alice.node_id()) { break; }
