@@ -475,4 +475,61 @@ mod tests {
 		});
 		assert!(dropped, "dropping the runtime should cancel tracked tasks");
 	}
+
+	#[test]
+	fn blocking_closure_is_waited_for_after_its_handle_is_aborted() {
+		// What a stop meets: the task awaiting a blocking sync is aborted, but the closure
+		// keeps running and still holds what it borrowed.
+		use std::sync::atomic::{AtomicBool, Ordering};
+
+		let runtime = test_runtime();
+		let (release, released) = std::sync::mpsc::channel::<()>();
+		let (running, is_running) = std::sync::mpsc::channel::<()>();
+		let finished = Arc::new(AtomicBool::new(false));
+		let flag = Arc::clone(&finished);
+		let handle = runtime.spawn_blocking(move || {
+			running.send(()).expect("the test waits for the closure to start");
+			released.recv().expect("the test releases the closure");
+			flag.store(true, Ordering::SeqCst);
+		});
+		// Aborting before the closure starts would cancel it outright; a sync in flight has started.
+		is_running.recv_timeout(Duration::from_secs(5)).expect("closure started");
+		handle.abort();
+		drop(handle);
+
+		assert!(
+			!runtime.wait_on_blocking_tasks(Duration::from_millis(200)),
+			"a closure still running must not count as finished"
+		);
+		assert!(!finished.load(Ordering::SeqCst));
+		release.send(()).expect("closure is waiting");
+		assert!(runtime.wait_on_blocking_tasks(Duration::from_secs(5)));
+		assert!(finished.load(Ordering::SeqCst), "the wait returned before the closure did");
+	}
+
+	#[test]
+	fn blocking_closure_is_waited_for_past_the_task_shutdown_timeout() {
+		// Longer than the background-task shutdown timeout, within the failed-start bound.
+		let runtime = test_runtime();
+		let run_for = Duration::from_secs(BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS + 1);
+		let started = std::time::Instant::now();
+		drop(runtime.spawn_blocking(move || std::thread::sleep(run_for)));
+		assert!(runtime.wait_on_blocking_tasks(Duration::from_secs(
+			crate::config::FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS
+		)));
+		assert!(started.elapsed() >= run_for, "returned after {:?}", started.elapsed());
+	}
+
+	#[test]
+	fn blocking_closures_spawned_after_a_wait_are_tracked() {
+		let runtime = test_runtime();
+		assert!(runtime.wait_on_blocking_tasks(Duration::from_millis(10)), "nothing is running");
+		let (release, released) = std::sync::mpsc::channel::<()>();
+		drop(runtime.spawn_blocking(move || {
+			let _ = released.recv();
+		}));
+		assert!(!runtime.wait_on_blocking_tasks(Duration::from_millis(100)));
+		release.send(()).expect("closure is waiting");
+		assert!(runtime.wait_on_blocking_tasks(Duration::from_secs(5)));
+	}
 }
