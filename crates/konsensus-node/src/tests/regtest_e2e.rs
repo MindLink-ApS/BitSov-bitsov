@@ -2683,28 +2683,49 @@ async fn real_ldk_regtest_three_hop_line_recovers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
 async fn real_ldk_regtest_three_hop_first_contact_from_a_stranger() {
-    let _line = three_hop_contacts(None, None, false, true).await;
+    let _line = three_hop_contacts(LineOptions {
+        stranger: true,
+        ..Default::default()
+    })
+    .await;
 }
 
 /// The private line A--B--C--D of four real LDK nodes (unannounced channels,
 /// reverse liquidity), every pair an explicitly admitted, connected contact
-/// with proven Lightning keys and one settled first contact each way. `reshare`
-/// shortens the periodic route-hop re-share; `d_admission` is D's work gate.
-/// With `gate_ad`, A and D reach each other's messaging listener only
-/// through a [`Gate`] each (A's view of D, D's view of A). With `stranger`,
-/// D never admits A: the helper checks A's paid first contact to D and
-/// returns right after it, with no other contact settled.
+/// with proven Lightning keys and one settled first contact each way, set up
+/// as [`LineOptions`] asks.
 ///
 /// Fields drop in declaration order, so a `Line` dropped whole stops the apps
 /// and nodes before their data directories are removed and before the chain
 /// they sync from stops. The other way round, LDK fails to persist during
 /// shutdown and panics in its destructor.
 struct Line {
+    /// A's gate in front of D's messaging listener, D's in front of A's.
     ad_gates: Option<[Gate; 2]>,
+    /// C's gate in front of D's Lightning listener.
+    d_lightning_gate: Option<Gate>,
     apps: Vec<app::App>,
     wallets: Vec<Arc<LdkProvider>>,
     _dirs: [tempfile::TempDir; 4],
     _chain: infra::Chain,
+}
+
+#[derive(Default)]
+struct LineOptions {
+    /// Shortens the periodic route-hop re-share.
+    reshare: Option<Duration>,
+    /// D's work admission gate.
+    d_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// A and D reach each other's messaging listener only through a [`Gate`].
+    gate_ad: bool,
+    /// C reaches D's Lightning listener only through a [`Gate`]; C is D's only
+    /// Lightning peer, so closing it takes D off Lightning.
+    gate_d_lightning: bool,
+    /// D's tariff instead of the fixture's static one.
+    d_pricing: Option<Arc<dyn konsensus_core::traits::pricing::PricingEngine>>,
+    /// D never admits A as a contact. The helper checks A's paid first contact
+    /// to D and returns right after it, with no other contact settled.
+    stranger: bool,
 }
 
 /// A loopback TCP gate in front of one node's messaging listener. Open, it
@@ -2764,12 +2785,15 @@ impl Drop for Gate {
     }
 }
 
-async fn three_hop_contacts(
-    reshare: Option<Duration>,
-    d_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-    gate_ad: bool,
-    stranger: bool,
-) -> Line {
+async fn three_hop_contacts(options: LineOptions) -> Line {
+    let LineOptions {
+        reshare,
+        d_admission,
+        gate_ad,
+        gate_d_lightning,
+        d_pricing,
+        stranger,
+    } = options;
     use axum::http::StatusCode;
     use konsensus_core::traits::transport::MessageTransport;
     let chain = infra::Chain::start().await;
@@ -2791,11 +2815,20 @@ async fn three_hop_contacts(
         wallets.push(wallet);
     }
     let nodes: Vec<_> = wallets.iter().map(|w| w.node()).collect();
+    let d_lightning_gate = if gate_d_lightning {
+        Some(Gate::start(addresses[3].parse().unwrap()).await)
+    } else {
+        None
+    };
     for i in 0..3 {
+        let address = match &d_lightning_gate {
+            Some(gate) if i == 2 => gate.addr.clone(),
+            _ => addresses[i + 1].clone(),
+        };
         wallets[i]
             .open_channel(
                 &nodes[i + 1].node_id().to_string(),
-                &addresses[i + 1],
+                &address,
                 1_000_000,
                 false,
                 None,
@@ -2827,6 +2860,19 @@ async fn three_hop_contacts(
         .all(|c| !c.is_announced && c.is_usable)));
     let mut apps = Vec::new();
     for i in 0..4 {
+        if let (3, Some(pricing)) = (i, &d_pricing) {
+            apps.push(
+                app::App::start_with_pricing(
+                    dirs[i].path(),
+                    &chain,
+                    wallets[i].clone(),
+                    reshare,
+                    pricing.clone(),
+                )
+                .await,
+            );
+            continue;
+        }
         apps.push(match reshare {
             Some(every) => {
                 app::App::start_with_route_hop_reshare(
@@ -3024,6 +3070,7 @@ async fn three_hop_contacts(
                     wallets,
                     apps,
                     ad_gates,
+                    d_lightning_gate,
                 };
             }
             left[i]
@@ -3051,6 +3098,7 @@ async fn three_hop_contacts(
         wallets,
         apps,
         ad_gates,
+        d_lightning_gate,
     }
 }
 
@@ -3108,7 +3156,12 @@ async fn three_hop_line(recover: bool) {
         wallets,
         mut apps,
         ..
-    } = three_hop_contacts(recover.then_some(reshare), admission, false, false).await;
+    } = three_hop_contacts(LineOptions {
+        reshare: recover.then_some(reshare),
+        d_admission: admission,
+        ..Default::default()
+    })
+    .await;
     let nodes: Vec<_> = wallets.iter().map(|w| w.node()).collect();
     // Allow every initial watcher snapshot to finish before deliberately
     // withdrawing D's proof; the unchanged list must then stay withheld.
@@ -3417,23 +3470,69 @@ async fn three_hop_line(recover: bool) {
     }
 }
 
+/// How D is away while A holds a message for it, and what it asks on return.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HeldCase {
+    /// D's messaging link to A is down; D's Lightning node stays up.
+    MessagingOutage,
+    /// As `MessagingOutage`, and D also drops off Lightning: C, its only
+    /// Lightning peer, cannot reach it until it is back.
+    LightningOutage,
+    /// As `MessagingOutage`, and D raises its chat price above A's consented
+    /// total while away.
+    PriceAboveCap,
+}
+
 /// N5 held delivery over the private line A--B--C--D. D drops off A's
 /// messaging transport; A holds a chat for D (sealed, unpaid, nothing sent)
-/// and the hold survives a recovery sweep. D comes back: A's sweep re-quotes
+/// and the hold survives recovery sweeps. D comes back: A's sweep re-quotes
 /// D's fresh price and pays it once over the three private hops, and D
 /// receives and acknowledges the message once. Later sweeps change nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
 async fn real_ldk_regtest_three_hop_held_delivery() {
+    three_hop_held(HeldCase::MessagingOutage).await;
+}
+
+/// As the held delivery above, but D is off Lightning too while away (its
+/// only Lightning peer cannot reach it). After D returns the message is still
+/// paid once and delivered once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
+async fn real_ldk_regtest_three_hop_held_delivery_lightning_outage() {
+    three_hop_held(HeldCase::LightningOutage).await;
+}
+
+/// D raises its price above the total A consented to while A holds the
+/// message. On D's return the re-quote breaks the cap: the message ends
+/// `abandoned`, unpaid and unsent, and stays so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
+async fn real_ldk_regtest_three_hop_held_price_above_cap() {
+    three_hop_held(HeldCase::PriceAboveCap).await;
+}
+
+async fn three_hop_held(case: HeldCase) {
     use axum::http::StatusCode;
     use konsensus_core::traits::transport::MessageTransport;
+    // The most A consents to pay for the held message, all in.
+    const MAX_TOTAL_MSAT: u64 = 50_000;
+    let d_pricing = Arc::new(app::AdjustableChatPricing::new(2_001));
     let Line {
         _chain,
         _dirs,
         wallets,
         mut apps,
         ad_gates,
-    } = three_hop_contacts(None, None, true, false).await;
+        d_lightning_gate,
+    } = three_hop_contacts(LineOptions {
+        gate_ad: true,
+        gate_d_lightning: case == HeldCase::LightningOutage,
+        d_pricing: (case == HeldCase::PriceAboveCap)
+            .then(|| d_pricing.clone() as Arc<dyn konsensus_core::traits::pricing::PricingEngine>),
+        ..Default::default()
+    })
+    .await;
     let gates = ad_gates.expect("A and D reach each other through gates");
     let nodes: Vec<_> = wallets.iter().map(|w| w.node()).collect();
     let a_id = *apps[0].state.identity.node_id();
@@ -3448,6 +3547,19 @@ async fn real_ldk_regtest_three_hop_held_delivery() {
             .map(|p| p.payment_hash)
             .collect()
     }
+    async fn outgoing(wallet: &LdkProvider) -> std::collections::HashSet<String> {
+        settled_outgoing(wallet)
+            .await
+            .into_iter()
+            .map(|p| p.payment_hash)
+            .collect()
+    }
+    let c_to_d_usable = || {
+        nodes[2]
+            .list_channels()
+            .iter()
+            .any(|c| c.counterparty_node_id == nodes[3].node_id() && c.is_usable)
+    };
     let outbound = || {
         (0..3)
             .map(|i| {
@@ -3474,44 +3586,23 @@ async fn real_ldk_regtest_three_hop_held_delivery() {
     })
     .await;
     let before = outbound();
-    let paid_before: std::collections::HashSet<_> = settled_outgoing(&wallets[0])
-        .await
-        .into_iter()
-        .map(|p| p.payment_hash)
-        .collect();
+    let paid_before = outgoing(&wallets[0]).await;
     let received_before = incoming(&wallets[3]).await;
 
-    // A's outbox recovery at the production interval (15 s), as the node runs
-    // it: the only path that pays a held message. The test App does not start
-    // it on its own. Each completed sweep is counted.
-    let sweeps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let recovery = {
-        let (state, sweeps) = (apps[0].state.clone(), sweeps.clone());
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(15));
-            loop {
-                tick.tick().await;
-                if let Err(error) =
-                    konsensus_api::handlers::messages::reconcile_operations(&state).await
-                {
-                    println!("HELD RECOVERY error={error}");
-                }
-                sweeps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-        })
-    };
-    // Waits until `n` whole sweeps have completed after the call.
-    let swept = |n: usize| {
-        let sweeps = sweeps.clone();
+    // A's outbox recovery, started as the node starts it (the regtest App does
+    // not): the only path that pays a held message. It counts its sweeps.
+    let (stop_recovery, stop) = tokio::sync::watch::channel(false);
+    let sweeps = konsensus_api::spawn_operation_recovery(apps[0].state.clone(), stop);
+    // Waits until `n` more sweeps have completed, so at least `n - 1` whole
+    // sweeps ran after the call.
+    let swept = |n: u64| {
+        let mut sweeps = sweeps.clone();
         async move {
-            let start = sweeps.load(std::sync::atomic::Ordering::SeqCst);
-            tokio::time::timeout(Duration::from_secs(60), async {
-                while sweeps.load(std::sync::atomic::Ordering::SeqCst) < start + n {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-            })
-            .await
-            .expect("outbox recovery sweeps ran");
+            let start = *sweeps.borrow_and_update();
+            tokio::time::timeout(Duration::from_secs(60), sweeps.wait_for(|done| *done >= start + n))
+                .await
+                .expect("outbox recovery sweeps ran")
+                .expect("outbox recovery running");
         }
     };
 
@@ -3524,6 +3615,15 @@ async fn real_ldk_regtest_three_hop_held_delivery() {
         "the A--D link runs through the gates"
     );
     gates.iter().for_each(Gate::close);
+    if let Some(gate) = &d_lightning_gate {
+        assert!(c_to_d_usable(), "C--D usable before D leaves");
+        gate.close();
+        wait("D is off Lightning: C--D unusable", || {
+            let down = !c_to_d_usable();
+            async move { down }
+        })
+        .await;
+    }
     wait("A sees D offline", || async {
         !apps[0].transport.is_connected(&d_id).await
     })
@@ -3536,7 +3636,7 @@ async fn real_ldk_regtest_three_hop_held_delivery() {
             "/api/v1/messages/compose",
             json!({
                 "operation_id": op, "recipient": d_id.to_hex(), "kind": 0, "plaintext": text,
-                "max_total_msat": 50_000, "deliver_when_reachable": true, "wait_ack_ms": 0,
+                "max_total_msat": MAX_TOTAL_MSAT, "deliver_when_reachable": true, "wait_ack_ms": 0,
             }),
             true,
         )
@@ -3546,37 +3646,46 @@ async fn real_ldk_regtest_three_hop_held_delivery() {
     assert_eq!(held["delivered"], false, "{held}");
     let message_id = held["message_id"].as_str().expect("message id fixed at hold").to_string();
     let uri = format!("/api/v1/messages/operations/{op}");
+    if case == HeldCase::PriceAboveCap {
+        // D's chat price, discount and all, now exceeds A's consented total.
+        d_pricing.set_chat_msat(2 * MAX_TOTAL_MSAT);
+    }
 
-    // Two whole recovery sweeps while D is away: still held, nothing paid.
-    swept(2).await;
+    // Recovery sweeps while D is away: still held, nothing paid.
+    swept(3).await;
     assert!(!apps[0].transport.is_connected(&d_id).await, "D stayed away");
     let (status, view) = apps[0].get(&uri, true).await;
     assert_eq!(status, StatusCode::OK, "{view}");
     assert_eq!(view["state"], "held", "held while D is away: {view}");
-    let paid_while_away: std::collections::HashSet<_> = settled_outgoing(&wallets[0])
-        .await
-        .into_iter()
-        .map(|p| p.payment_hash)
-        .collect();
-    assert_eq!(paid_while_away, paid_before, "nothing paid while held");
+    assert_eq!(outgoing(&wallets[0]).await, paid_before, "nothing paid while held");
     assert_eq!(outbound(), before, "no HTLC left A while held");
 
     let mut acks = apps[0].state.ws_delivery_broadcast.subscribe();
     apps[3].received = apps[3].state.ws_broadcast.subscribe();
-    // D comes back: nothing is told to redial; A's supervisor reconnects.
+    // D comes back: nothing is told to redial; the supervisors reconnect.
     let returned = std::time::Instant::now();
     gates.iter().for_each(Gate::reopen);
-    let view = tokio::time::timeout(Duration::from_secs(120), async {
+    if let Some(gate) = &d_lightning_gate {
+        gate.reopen();
+    }
+    let end = if case == HeldCase::PriceAboveCap { "abandoned" } else { "acked" };
+    // Every state the operation passes through after D returns.
+    let mut states: Vec<String> = Vec::new();
+    let view = tokio::time::timeout(Duration::from_secs(240), async {
         loop {
             let (status, view) = apps[0].get(&uri, true).await;
             assert_eq!(status, StatusCode::OK, "{view}");
-            assert!(
-                !matches!(view["state"].as_str(), Some("abandoned" | "expired_unpaid" | "failed_paid")),
-                "held message ended without delivery: {view}"
-            );
-            if view["state"] == "acked" {
+            let state = view["state"].as_str().unwrap_or_default().to_string();
+            if states.last() != Some(&state) {
+                states.push(state.clone());
+            }
+            if state == end {
                 break view;
             }
+            assert!(
+                !matches!(state.as_str(), "abandoned" | "expired_unpaid" | "failed_paid" | "acked"),
+                "held message ended {state}, not {end}: {view}"
+            );
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     })
@@ -3585,131 +3694,163 @@ async fn real_ldk_regtest_three_hop_held_delivery() {
         Ok(view) => view,
         Err(_) => {
             let (_, view) = apps[0].get(&uri, true).await;
-            let key = apps[0].state.peer_ln_pubkeys.lock().await.get(&d_id).map(|k| {
-                matches!(k, konsensus_api::state::PeerLightningKey::Verified(_))
-            });
             panic!(
-                "D's return did not deliver the held message: view={view} connected={} \
-                 ln_key_verified={key:?} price_entry={} money_ready={} diag={}",
+                "held message did not end {end} after D returned: states={states:?} view={view} \
+                 connected={} c_to_d_usable={} diag={}",
                 apps[0].transport.is_connected(&d_id).await,
-                apps[0].state.peer_prices.get_peer_entry(&d_id).await.is_some(),
-                apps[0].state.lightning.money_ready().await,
+                c_to_d_usable(),
                 apps[0].transport.reconnect_diagnostics(&d_id).await,
             );
         }
     };
-    let delivered_ms = returned.elapsed().as_millis();
+    let elapsed_ms = returned.elapsed().as_millis();
     assert_eq!(view["message_id"], message_id.as_str(), "same message as at hold: {view}");
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let ack = acks.recv().await.unwrap();
-            if ack.message_id == message_id {
-                assert_eq!(ack.status, "delivered");
-                break;
+
+    let outcome = if case == HeldCase::PriceAboveCap {
+        // Abandoned on the re-quote: unpaid, unsent, and A now knows D's price.
+        let quoted = apps[0]
+            .state
+            .peer_prices
+            .get_discounted_peer_price(&d_id, 0)
+            .await
+            .expect("D's fresh price at A");
+        assert!(quoted > MAX_TOTAL_MSAT, "D's re-quoted price {quoted} breaks the cap");
+        swept(2).await;
+        let (_, view) = apps[0].get(&uri, true).await;
+        assert_eq!(view["state"], "abandoned", "{view}");
+        assert_eq!(outgoing(&wallets[0]).await, paid_before, "nothing paid");
+        assert_eq!(incoming(&wallets[3]).await, received_before, "nothing received at D");
+        assert_eq!(outbound(), before, "no HTLC left A");
+        let stored = apps[3]
+            .state
+            .storage
+            .get_messages_for_recipient(&konsensus_core::Recipient::Node(d_id), 50, None)
+            .await
+            .unwrap();
+        assert!(
+            stored.iter().all(|m| m.id.to_hex() != message_id),
+            "the held message never reached D"
+        );
+        while let Ok(message) = apps[3].received.try_recv() {
+            assert!(
+                message.envelope.id.to_hex() != message_id,
+                "the held message never reached D"
+            );
+        }
+        format!(
+            "THREE-HOP HELD ABOVE CAP PASS held=1 paid=0 delivered=0 quoted_msat={quoted} \
+             cap_msat={MAX_TOTAL_MSAT} states={states:?} abandoned_ms={elapsed_ms}"
+        )
+    } else {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let ack = acks.recv().await.unwrap();
+                if ack.message_id == message_id {
+                    assert_eq!(ack.status, "delivered");
+                    break;
+                }
             }
-        }
-    })
-    .await
-    .expect("A sees D's delivery ACK");
+        })
+        .await
+        .expect("A sees D's delivery ACK");
 
-    // Paid once: one new payment at A, settled at D.
-    let new_paid: Vec<_> = settled_outgoing(&wallets[0])
-        .await
-        .into_iter()
-        .filter(|p| !paid_before.contains(&p.payment_hash))
-        .collect();
-    assert_eq!(new_paid.len(), 1, "one payment for the held message: {new_paid:?}");
-    let hash = new_paid[0].payment_hash.clone();
-    let received_new: Vec<_> = incoming(&wallets[3])
-        .await
-        .difference(&received_before)
-        .cloned()
-        .collect();
-    assert_eq!(received_new, vec![hash.clone()], "D received exactly that payment");
-    // Paid at D's fresh price as A re-quoted it on reconnect (D's signed
-    // table, discount applied), never the compose-time one; D got exactly it.
-    let quoted = apps[0]
-        .state
-        .peer_prices
-        .get_discounted_peer_price(&d_id, 0)
-        .await
-        .expect("D's fresh price at A");
-    let price = wallets[3].get_payment_status(&hash).await.unwrap().amount_msat;
-    assert_eq!(price, quoted, "paid at D's re-quoted price");
-    assert_eq!(new_paid[0].amount_msat, price, "A paid what D received");
-    // Over the three private hops, by the reconciled debit on every channel.
-    let b_fee = hop_fee(
-        hop_policy(nodes[2], nodes[1]).unwrap(),
-        price + hop_fee(hop_policy(nodes[3], nodes[2]).unwrap(), price),
-    );
-    let c_fee = hop_fee(hop_policy(nodes[3], nodes[2]).unwrap(), price);
-    let expected = vec![price + b_fee + c_fee, price + c_fee, price];
-    wait("three settled channel debits", || async {
-        before
-            .iter()
-            .zip(outbound())
-            .map(|(before, after)| before.saturating_sub(after))
-            .collect::<Vec<_>>()
-            == expected
-    })
-    .await;
-    assert_eq!(
-        wallets[0].get_payment_status(&hash).await.unwrap().fee_msat,
-        Some(b_fee + c_fee)
-    );
-
-    // Delivered once: one stored envelope at D, carrying that payment.
-    let stored = apps[3]
-        .state
-        .storage
-        .get_messages_for_recipient(&konsensus_core::Recipient::Node(d_id), 50, None)
-        .await
-        .unwrap();
-    let ours: Vec<_> = stored
-        .iter()
-        .filter(|m| m.id.to_hex() == message_id)
-        .collect();
-    assert_eq!(ours.len(), 1, "one envelope for the held message at D");
-    assert_eq!(hex::encode(ours[0].payment_proof.payment_hash), hash);
-    let mut shown = 0;
-    while let Ok(message) = apps[3].received.try_recv() {
-        if message.envelope.sender == a_id && message.envelope.id.to_hex() == message_id {
-            assert_eq!(message.plaintext.as_deref(), Some(text));
-            shown += 1;
-        }
-    }
-    assert_eq!(shown, 1, "D shows the held message once");
-
-    // Two more sweeps with D connected: no second payment, no resend.
-    swept(2).await;
-    let (_, view) = apps[0].get(&uri, true).await;
-    assert_eq!(view["state"], "acked", "{view}");
-    assert_eq!(
-        settled_outgoing(&wallets[0])
+        // Paid once: one new payment at A, settled at D.
+        let new_paid: Vec<_> = settled_outgoing(&wallets[0])
             .await
             .into_iter()
             .filter(|p| !paid_before.contains(&p.payment_hash))
-            .count(),
-        1,
-        "no second payment"
-    );
-    assert_eq!(incoming(&wallets[3]).await.difference(&received_before).count(), 1);
-    while let Ok(message) = apps[3].received.try_recv() {
-        assert!(
-            message.envelope.id.to_hex() != message_id || message.envelope.sender != a_id,
-            "no second delivery of the held message"
+            .collect();
+        assert_eq!(new_paid.len(), 1, "one payment for the held message: {new_paid:?}");
+        let hash = new_paid[0].payment_hash.clone();
+        let received_new: Vec<_> = incoming(&wallets[3])
+            .await
+            .difference(&received_before)
+            .cloned()
+            .collect();
+        assert_eq!(received_new, vec![hash.clone()], "D received exactly that payment");
+        // Paid at D's fresh price as A re-quoted it on reconnect (D's signed
+        // table, discount applied), never the compose-time one; D got exactly it.
+        let quoted = apps[0]
+            .state
+            .peer_prices
+            .get_discounted_peer_price(&d_id, 0)
+            .await
+            .expect("D's fresh price at A");
+        let price = wallets[3].get_payment_status(&hash).await.unwrap().amount_msat;
+        assert_eq!(price, quoted, "paid at D's re-quoted price");
+        assert_eq!(new_paid[0].amount_msat, price, "A paid what D received");
+        // Over the three private hops, by the reconciled debit on every channel.
+        let b_fee = hop_fee(
+            hop_policy(nodes[2], nodes[1]).unwrap(),
+            price + hop_fee(hop_policy(nodes[3], nodes[2]).unwrap(), price),
         );
-    }
-    recovery.abort();
+        let c_fee = hop_fee(hop_policy(nodes[3], nodes[2]).unwrap(), price);
+        let expected = vec![price + b_fee + c_fee, price + c_fee, price];
+        wait("three settled channel debits", || async {
+            before
+                .iter()
+                .zip(outbound())
+                .map(|(before, after)| before.saturating_sub(after))
+                .collect::<Vec<_>>()
+                == expected
+        })
+        .await;
+        assert_eq!(
+            wallets[0].get_payment_status(&hash).await.unwrap().fee_msat,
+            Some(b_fee + c_fee)
+        );
+        assert!(price + b_fee + c_fee <= MAX_TOTAL_MSAT, "within the consented total");
+
+        // Delivered once: one stored envelope at D, carrying that payment.
+        let stored = apps[3]
+            .state
+            .storage
+            .get_messages_for_recipient(&konsensus_core::Recipient::Node(d_id), 50, None)
+            .await
+            .unwrap();
+        let ours: Vec<_> = stored
+            .iter()
+            .filter(|m| m.id.to_hex() == message_id)
+            .collect();
+        assert_eq!(ours.len(), 1, "one envelope for the held message at D");
+        assert_eq!(hex::encode(ours[0].payment_proof.payment_hash), hash);
+        let mut shown = 0;
+        while let Ok(message) = apps[3].received.try_recv() {
+            if message.envelope.sender == a_id && message.envelope.id.to_hex() == message_id {
+                assert_eq!(message.plaintext.as_deref(), Some(text));
+                shown += 1;
+            }
+        }
+        assert_eq!(shown, 1, "D shows the held message once");
+
+        // More sweeps with D connected: no second payment, no resend.
+        swept(3).await;
+        let (_, view) = apps[0].get(&uri, true).await;
+        assert_eq!(view["state"], "acked", "{view}");
+        assert_eq!(
+            outgoing(&wallets[0]).await.difference(&paid_before).count(),
+            1,
+            "no second payment"
+        );
+        assert_eq!(incoming(&wallets[3]).await.difference(&received_before).count(), 1);
+        while let Ok(message) = apps[3].received.try_recv() {
+            assert!(
+                message.envelope.id.to_hex() != message_id || message.envelope.sender != a_id,
+                "no second delivery of the held message"
+            );
+        }
+        format!(
+            "THREE-HOP HELD PASS case={case:?} held=1 paid=1 delivered=1 hops=3 price_msat={price} \
+             fee_msat={} states={states:?} delivered_ms={elapsed_ms}",
+            b_fee + c_fee
+        )
+    };
+    let _ = stop_recovery.send(true);
     for app in apps {
         app.stop().await;
     }
     for wallet in &wallets {
         wallet.shutdown().await.unwrap();
     }
-    println!(
-        "THREE-HOP HELD PASS held=1 paid=1 delivered=1 hops=3 price_msat={price} \
-         fee_msat={} delivered_ms={delivered_ms}",
-        b_fee + c_fee
-    );
+    println!("{outcome}");
 }
