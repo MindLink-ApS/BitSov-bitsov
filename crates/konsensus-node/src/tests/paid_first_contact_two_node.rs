@@ -2579,3 +2579,36 @@ async fn m14_a_price_rise_between_refusal_and_resend_leaves_it_paid_not_delivere
     assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 3]);
     net.stop();
 }
+
+/// A long gap between the refusal and the re-admission: the stored paid
+/// envelope is 10 minutes old by the retry. Its wrapper is signed again on
+/// resend (ciphertext, nonce and proof unchanged) and it is delivered
+/// exactly once, with no second message payment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m15_a_long_readmission_gap_still_delivers_the_same_paid_envelope_once() {
+    let mut net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::FlapAfterMessagePayment, Wallet::Plain).await;
+    let payee = net.payee.id;
+    let op = uuid::Uuid::new_v4().to_string();
+
+    let (_status, body) = net.payer.compose_op(&payee, "after a long gap", &op).await;
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT, CHAT_MSAT], "{body}");
+    let id = konsensus_core::types::MessageId::from_hex(body["message_id"].as_str().expect("message id")).unwrap();
+    let mut stored = net.payer.storage.get_message(&id).await.unwrap().expect("paid envelope kept");
+    let proof = stored.payment_proof.clone();
+    stored.timestamp -= 600_000;
+    stored.signature = konsensus_core::Signature::from_ed25519(&net.payer.identity.sign(&stored.signable_bytes()));
+    net.payer.storage.update_message_wrapper(&stored).await.unwrap();
+
+    wait_until("the payee sees the drop", Duration::from_secs(5), || async {
+        !net.payee.transport.is_connected(&net.payer.id).await
+    }).await;
+    net.dial(Shape::CardOnly).await;
+    let (status, body) = net.payer.compose_op(&payee, "after a long gap", &op).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    net.payee.delivered_once("after a long gap").await;
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT; 3], "admission, message, re-admission");
+    let resent = net.payer.storage.get_message(&id).await.unwrap().expect("kept");
+    assert!(resent.timestamp > stored.timestamp + 500_000, "wrapper renewed on resend");
+    assert_eq!(resent.payment_proof, proof, "same proof");
+    net.stop();
+}
