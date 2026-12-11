@@ -349,6 +349,36 @@ pub(super) async fn list_contact(from: &app::App, to: &app::App, incident: &str)
     );
 }
 
+/// A node's succeeded outgoing payments: (BOLT11, keysend).
+fn outgoing_kinds(node: &ldk_node::Node) -> (usize, usize) {
+    use ldk_node::payment::{PaymentDirection, PaymentKind, PaymentStatus};
+    node.list_payments_with_filter(|p| {
+        p.direction == PaymentDirection::Outbound && p.status == PaymentStatus::Succeeded
+    })
+    .iter()
+    .fold((0, 0), |(bolt11, keysend), p| match p.kind {
+        PaymentKind::Bolt11 { .. } => (bolt11 + 1, keysend),
+        PaymentKind::Spontaneous { .. } => (bolt11, keysend + 1),
+        _ => (bolt11, keysend),
+    })
+}
+
+/// The send paid a re-admission, and paid it and the message by invoice:
+/// no keysend to a key kept from an earlier link.
+fn paid_by_invoice_after_readmission(
+    reply: &Value,
+    before: (usize, usize),
+    after: (usize, usize),
+    incident: &str,
+) {
+    assert!(
+        reply["readmission_msat"].as_u64().is_some_and(|msat| msat > 0),
+        "{incident}: the send paid a re-admission: {reply}"
+    );
+    assert_eq!(after.1, before.1, "{incident}: no keysend: {reply}");
+    assert_eq!(after.0 - before.0, 2, "{incident}: admission and message paid by BOLT11 invoice: {reply}");
+}
+
 async fn paid(from: &app::App, to: &mut app::App, text: &str, incident: &str) -> Value {
     to.received = to.state.ws_broadcast.subscribe();
     let used = from.used();
@@ -882,13 +912,11 @@ async fn three_node_paid_e2e() {
         "{READMISSION}"
     );
     reconnect(&alice, &carol, "re-admission without recipient allowance").await;
+    // A may still hold C's key from the earlier link (invoice binding and fee
+    // estimates use it), but C has not sent it on this link, so it is not
+    // paid directly: the sends below must go through invoice and admission.
     assert!(
-        !alice
-            .state
-            .peer_ln_pubkeys
-            .lock()
-            .await
-            .contains_key(carol.state.identity.node_id()),
+        alice.transport.live_lightning_key(carol.state.identity.node_id()).is_none(),
         "{READMISSION}: fixture must exercise invoice/admission, not a cached keysend route"
     );
     let before = (
@@ -954,7 +982,8 @@ async fn three_node_paid_e2e() {
     )
     .await;
     let used = alice.used();
-    paid(
+    let kinds = outgoing_kinds(a.node());
+    let reply = paid(
         &alice,
         &mut carol,
         "owner authorizes C re-admission",
@@ -963,14 +992,20 @@ async fn three_node_paid_e2e() {
     .await;
     log_reconnect(&alice, &carol, "paid with recipient allowance").await;
     assert_eq!(alice.used() - used, 4_002, "{READMISSION}");
+    paid_by_invoice_after_readmission(&reply, kinds, outgoing_kinds(a.node()), READMISSION);
     reconnect(
         &alice,
         &carol,
         "re-admission with standing recipient allowance",
     )
     .await;
+    assert!(
+        alice.transport.live_lightning_key(carol.state.identity.node_id()).is_none(),
+        "{READMISSION}: the key C sent on the previous link is not live on this one"
+    );
     let used = alice.used();
-    paid(
+    let kinds = outgoing_kinds(a.node());
+    let reply = paid(
         &alice,
         &mut carol,
         "C allowance alone authorizes re-admission",
@@ -982,6 +1017,7 @@ async fn three_node_paid_e2e() {
         4_002,
         "{READMISSION}: admission 2001 + message 2001"
     );
+    paid_by_invoice_after_readmission(&reply, kinds, outgoing_kinds(a.node()), READMISSION);
     steps.pass(
         "Re-admission: absent recipient cap refuses without spend; standing cap pays exactly 4002",
     );
@@ -1179,15 +1215,11 @@ async fn three_node_paid_e2e() {
         "{RESTART}: reconnect itself is not a payment"
     );
     assert!(
-        !alice
-            .state
-            .peer_ln_pubkeys
-            .lock()
-            .await
-            .contains_key(&bob_id),
+        alice.transport.live_lightning_key(&bob_id).is_none(),
         "{RESTART}: fixture must exercise re-admission rather than cached keysend"
     );
-    paid(
+    let kinds = outgoing_kinds(a.node());
+    let reply = paid(
         &alice,
         &mut bob,
         "A keeps its paired client across B restart",
@@ -1199,6 +1231,7 @@ async fn three_node_paid_e2e() {
         4_002,
         "{RESTART}: exactly one re-admission plus one message"
     );
+    paid_by_invoice_after_readmission(&reply, kinds, outgoing_kinds(a.node()), RESTART);
     steps.pass(
         "TEST5 run 4 restart: same keys/channels/session storage, A's existing client sends again",
     );

@@ -381,6 +381,10 @@ pub enum ControlEvent {
         /// drive the durable onboarding write or queue an auto-channel open
         /// (spends our sats) before paying.
         privileged: bool,
+        /// The generation (`connected_since`) of the connection the frame
+        /// arrived on. A key verified from it is confirmed live on that
+        /// connection only ([`NoiseTransport::confirm_lightning_key`]).
+        generation: Instant,
     },
 
     // ── Real-time Signaling (KIND range 400–499) ──────────────────────────
@@ -1175,6 +1179,10 @@ impl MessageTransport for NoiseTransport {
 
     async fn retain_peer(&self, peer: &NodeId) -> Option<Arc<()>> {
         self.retain_reconnect(peer)
+    }
+
+    fn peer_lightning_key_live(&self, peer: &NodeId, key: &str) -> bool {
+        self.live_lightning_key(peer).as_deref() == Some(key)
     }
 
     async fn reconnect_for(&self, peer: &NodeId, duration: Duration) {

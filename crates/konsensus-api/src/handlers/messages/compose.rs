@@ -598,8 +598,17 @@ pub(crate) async fn create_metered_payment_proof(
     // version that does not sign bindings yet. Neither path pays them: keysend
     // would target an unbound key and the invoice fallback would pay the same
     // unbound node. Refuse out loud until the contact updates.
+    //
+    // A verified key is paid directly only if the connection that is live now
+    // delivered it: the contact sends its key only to a connection it
+    // privileges. A key kept from an earlier connection (the contact
+    // restarted, or the link dropped) goes through the invoice path, where the
+    // contact checks admission and asks for re-admission if needed.
+    // `try_keysend` enforces the same; checking here first keeps the ordinary
+    // case out of its not-dispatched fallback.
     let peer_ln_pubkey = match state.peer_ln_pubkeys.lock().await.get(peer_id) {
-        Some(PeerLightningKey::Verified(key)) => Some(key.clone()),
+        Some(PeerLightningKey::Verified(key)) if state.transport.peer_lightning_key_live(peer_id, key) => Some(key.clone()),
+        Some(PeerLightningKey::Verified(_)) => None,
         // A key learned only from an invoice binding is paid by invoice: the
         // contact may not privilege us, and keysend would skip the admission
         // and re-admission checks it makes before issuing an invoice.
@@ -749,6 +758,9 @@ const READMIT_PROMOTION_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Stable `reason` on the 409 `price_cap_exceeded` that refuses a capped
 /// reconnect re-admission (clients match this, not the English message).
 pub(crate) const READMISSION_REQUIRED: &str = "readmission_required";
+/// A keysend whose key the live connection did not deliver (or no longer
+/// does) is not dispatched; the send falls back to an invoice.
+const REASON_KEY_NOT_LIVE: &str = "key_not_live";
 
 /// Start of the message of the error for an `admission_required` refusal.
 const ADMISSION_REFUSAL_MESSAGE: &str = "the recipient requires admission on this connection";
@@ -1008,6 +1020,14 @@ async fn try_keysend(
     // early, before any journal or budget bookkeeping, when the caller's
     // destination is not the contact's verified key.
     require_verified_keysend_destination(state, peer_id, ln_pubkey).await?;
+    // Only a key the live connection delivered: the contact sends its key
+    // only to a connection it privileges. A key kept from an earlier link is
+    // positively not dispatched, before any bookkeeping, so the caller asks
+    // for an invoice and the contact checks admission.
+    if !state.transport.peer_lightning_key_live(peer_id, ln_pubkey) {
+        tracing::debug!(peer = %peer_id, "keysend not dispatched: the live link did not deliver this key");
+        return Ok(KeysendOutcome::NotDispatched);
+    }
     let updates = SettlementUpdates::subscribe(state.lightning.as_ref());
     let fee_limit = debit.fee_limit(state, amount_msat);
     let destination = ln_pubkey.to_owned();
@@ -1022,6 +1042,13 @@ async fn try_keysend(
     let dispatch = async {
         if let Err(reason) = keysend_destination_reason_now(state, peer_id, &destination) {
             return Err(LightningError::PaymentNotDispatched(reason.to_owned()));
+        }
+        // Liveness is read again here, in the same step that hands the
+        // payment to the wallet: a reconnect or a key rotation during the
+        // bookkeeping awaits leaves this key not live, and the positive
+        // not-dispatched sends the caller to the invoice path.
+        if !state.transport.peer_lightning_key_live(peer_id, &destination) {
+            return Err(LightningError::PaymentNotDispatched(REASON_KEY_NOT_LIVE.to_owned()));
         }
         state
             .lightning

@@ -28,7 +28,7 @@ pub(super) struct HeldLightningInfo {
 }
 
 /// The control event for a Lightning info frame; `None` for any other frame.
-fn lightning_info_event(peer_id: NodeId, frame: Frame, privileged: bool) -> Option<ControlEvent> {
+fn lightning_info_event(peer_id: NodeId, frame: Frame, privileged: bool, generation: Instant) -> Option<ControlEvent> {
     let Frame::LightningInfo { ln_pubkey, ln_addr, identity_sig, ln_key_sig, route_hops } = frame else {
         return None;
     };
@@ -39,7 +39,7 @@ fn lightning_info_event(peer_id: NodeId, frame: Frame, privileged: bool) -> Opti
         privileged,
         "received Lightning info for keysend"
     );
-    Some(ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, ln_key_sig, route_hops, privileged })
+    Some(ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, ln_key_sig, route_hops, privileged, generation })
 }
 
 pub(super) struct Connection {
@@ -53,6 +53,11 @@ pub(super) struct Connection {
     /// first, so a held frame is delivered before any frame read after the
     /// promotion, and never after one.
     held_lightning_info: Mutex<Option<HeldLightningInfo>>,
+    /// The peer's Lightning key that this connection delivered as privileged
+    /// and the session handler verified and installed. The peer sends its key
+    /// only to a connection it privileges, so only this key, and only while
+    /// this connection lives, may be paid directly.
+    live_lightning_key: std::sync::Mutex<Option<String>>,
     pub(super) admission_paid: AtomicBool,
     /// Only E2EE repair after a verified paid deferral on this connection.
     session_repair: std::sync::Mutex<Option<Instant>>,
@@ -86,7 +91,7 @@ impl Connection {
         if let Some(event) = held
             .take()
             .filter(|h| changed && !self.is_closed() && h.received.elapsed() <= HELD_LIGHTNING_INFO_MAX_AGE)
-            .and_then(|h| lightning_info_event(*peer, h.frame, true))
+            .and_then(|h| lightning_info_event(*peer, h.frame, true, self.connected_at))
         {
             debug!(peer = %peer, "delivering the Lightning info this connection sent before its promotion");
             if control_tx.send(event).await.is_err() {
@@ -123,8 +128,23 @@ impl Connection {
         } else {
             *held = None;
         }
-        let Some(event) = lightning_info_event(*peer, frame, privileged) else { return true };
+        let Some(event) = lightning_info_event(*peer, frame, privileged, self.connected_at) else { return true };
         control_tx.send(event).await.is_ok()
+    }
+
+    /// The key this open, privileged connection delivered and that was
+    /// verified; none for a key from an earlier connection.
+    pub(super) fn live_lightning_key(&self) -> Option<String> {
+        if !self.is_privileged() || self.is_closed() {
+            return None;
+        }
+        self.live_lightning_key.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Record the key verified from a frame this connection delivered, or
+    /// none when that frame's key was not verified.
+    pub(super) fn set_live_lightning_key(&self, key: Option<&str>) {
+        *self.live_lightning_key.lock().unwrap_or_else(|e| e.into_inner()) = key.map(str::to_owned);
     }
 
     pub(super) fn session_repair_active(&self) -> bool {
@@ -156,6 +176,7 @@ impl Connection {
             connected_at,
             privileged: AtomicBool::new(state.privileged),
             held_lightning_info: Mutex::new(None),
+            live_lightning_key: std::sync::Mutex::new(None),
             state: Mutex::new(state),
             replies,
             socket,

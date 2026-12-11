@@ -3249,6 +3249,7 @@ fn demo_pre_payment_frames_count_without_retaining_strangers() {
                     ln_key_sig: String::new(),
                     route_hops: Vec::new(),
                     privileged,
+                    generation: std::time::Instant::now(),
                 },
                 ControlEvent::PeerExchangeRequested {
                     peer_id,
