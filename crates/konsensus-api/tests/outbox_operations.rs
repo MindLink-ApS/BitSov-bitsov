@@ -35,10 +35,7 @@ async fn concurrent_operation_posts_pay_once_and_mismatch_never_pays() {
         peer,
         konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "ab".repeat(32))),
     );
-    let transport = Arc::new(common::ConnectedStubTransport::new(
-        vec![peer],
-        state.invoice_requests.clone(),
-    ));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state));
     let mutable = Arc::get_mut(&mut state).unwrap();
     mutable.storage = db;
     mutable.transport = transport;
@@ -113,10 +110,7 @@ async fn paid_web_request_reply_row_is_committed_and_restored_on_resend() {
         peer,
         konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "ab".repeat(32))),
     );
-    let transport = Arc::new(common::ConnectedStubTransport::new(
-        vec![peer],
-        state.invoice_requests.clone(),
-    ));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state));
     let mutable = Arc::get_mut(&mut state).unwrap();
     mutable.storage = db.clone();
     mutable.transport = transport;
@@ -322,10 +316,10 @@ impl Fixture {
             peer,
             konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "ab".repeat(32))),
         );
-        let transport = Arc::new(common::ConnectedStubTransport::new(
-            vec![peer],
-            state.invoice_requests.clone(),
-        ));
+        let transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state));
+        // The contact's table, as sent on connect: tests below swap in
+        // transports that answer no price query.
+        common::contact_price_table(&state, peer).await;
         let mutable = Arc::get_mut(&mut state).unwrap();
         mutable.storage = db.clone();
         mutable.transport = transport;
@@ -346,10 +340,8 @@ impl Fixture {
                 .unwrap(),
         );
         let mut state = common::test_state_with_lightning(self.wallet.clone());
-        let transport = Arc::new(common::ConnectedStubTransport::new(
-            vec![self.peer],
-            state.invoice_requests.clone(),
-        ));
+        let transport = Arc::new(common::ConnectedStubTransport::answering(vec![self.peer], &state));
+        common::contact_price_table(&state, self.peer).await;
         let mutable = Arc::get_mut(&mut state).unwrap();
         mutable.storage = db.clone();
         mutable.transport = transport;
@@ -1283,7 +1275,7 @@ async fn invoice_hash_saved_before_dispatch_recovers_a_lost_settlement_response(
     let peer = f.peer;
     let payee = Arc::new(konsensus_lightning::MockLightningProvider::new());
     let transport =
-        common::ConnectedStubTransport::new(vec![peer], f.state.invoice_requests.clone())
+        common::ConnectedStubTransport::answering(vec![peer], &f.state)
             .with_invoice_responder(move |_, amount| {
                 let invoice =
                     futures::executor::block_on(payee.create_invoice(amount, "crash invoice", 60))
@@ -2029,7 +2021,7 @@ impl Fixture {
     async fn offline_after_older_admission(&mut self) -> usize {
         let paid = self.wallet_paid_hash().await;
         self.journal(Some(&older_operations_admission(&paid)));
-        let transport = Arc::new(common::ConnectedStubTransport::new(vec![], self.state.invoice_requests.clone()));
+        let transport = Arc::new(common::ConnectedStubTransport::answering(vec![], &self.state));
         Arc::get_mut(&mut self.state).unwrap().transport = transport;
         self.wallet.calls.load(Ordering::SeqCst)
     }
@@ -2082,7 +2074,7 @@ async fn a_minute_refused_by_a_callee_catching_up_is_released_despite_an_older_o
     const CALL: &str = "0123456789abcdef0123456789abcdef";
     let mut f = Fixture::new().await;
     let dispatches = f.offline_after_older_admission().await;
-    let transport = Arc::new(common::ConnectedStubTransport::new(vec![f.peer], f.state.invoice_requests.clone()));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![f.peer], &f.state));
     Arc::get_mut(&mut f.state).unwrap().transport = transport;
     let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
     f.db.call_put(&f.peer, CALL, &konsensus_core::payloads::call::CallEntry {
@@ -2146,7 +2138,7 @@ async fn a_row_left_prepared_by_an_older_operations_admission_recovers() {
 async fn an_older_operations_admission_does_not_hide_this_operations_payment() {
     let mut f = Fixture::new().await;
     f.offline_after_older_admission().await;
-    let transport = Arc::new(common::ConnectedStubTransport::new(vec![f.peer], f.state.invoice_requests.clone()));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![f.peer], &f.state));
     Arc::get_mut(&mut f.state).unwrap().transport = transport;
     f.wallet.mode.store(3, Ordering::SeqCst); // the wallet paid; its reply was lost
     let (status, body) = f.post().await;

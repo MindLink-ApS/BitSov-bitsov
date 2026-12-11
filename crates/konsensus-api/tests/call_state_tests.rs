@@ -241,7 +241,7 @@ async fn an_unrelated_price_response_is_not_a_call_quote() {
     let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new());
     let mut state = common::test_state_with_lightning(wallet);
     let peer = NodeId::from_bytes([82; 32]);
-    let transport = Arc::new(common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone()));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state));
     Arc::get_mut(&mut state).unwrap().transport = transport;
     state.peer_prices.update_kind_price(peer, 400, 10_000, 850_000).await;
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -268,7 +268,7 @@ async fn price_queries_to_one_peer_are_rate_limited() {
     let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new());
     let mut state = common::test_state_with_lightning(wallet);
     let peer = NodeId::from_bytes([85; 32]);
-    let transport = Arc::new(common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone()));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state));
     Arc::get_mut(&mut state).unwrap().transport = Arc::clone(&transport) as _;
     let answer = async {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -294,7 +294,7 @@ async fn a_price_query_that_was_not_sent_does_not_hold_the_slot() {
     let err = calls::peer_call_price(&state, &peer).await.unwrap_err();
     assert!(format!("{err:?}").contains("call_price_unknown"), "{err:?}");
     assert!(started.elapsed() < std::time::Duration::from_secs(1), "no wait for an unsent query");
-    let transport = Arc::new(common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone()));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state));
     Arc::get_mut(&mut state).unwrap().transport = Arc::clone(&transport) as _;
     let answer = async {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -449,7 +449,7 @@ async fn a_call_quote_without_a_chain_tip_is_not_ready() {
     let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new());
     let mut state = common::test_state_with_lightning(wallet.clone());
     let peer = NodeId::from_bytes([71; 32]);
-    let transport = Arc::new(common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone()));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state));
     let chain = Arc::new(common::TipDownChain::down());
     {
         let state = Arc::get_mut(&mut state).unwrap();
@@ -484,7 +484,7 @@ async fn the_call_price_route_refuses_when_the_second_tip_read_fails() {
     let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new());
     let mut state = common::test_state_with_lightning(wallet.clone());
     let peer = NodeId::from_bytes([72; 32]);
-    let transport = Arc::new(common::ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone()));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state));
     // Up for the offer's two reads (before the query, after the answer).
     let chain = Arc::new(common::TipDownChain::after(2));
     {

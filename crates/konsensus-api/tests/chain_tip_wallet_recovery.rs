@@ -62,7 +62,7 @@ async fn send_with_wallet(is_room: bool, chain: Arc<dyn ChainProvider>, peer_pri
         "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
     )
     .await;
-    let transport = Arc::new(common::ConnectedStubTransport::new(vec![peer], base.invoice_requests.clone()));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &base));
     let pricing = if peer_price == 0 { Arc::new(FreePricing) as Arc<dyn konsensus_core::traits::pricing::PricingEngine> } else { base.pricing.clone() };
     let state = Arc::new(AppState { transport, chain, pricing, ..(*base).clone() });
     state.peer_ln_pubkeys.lock().await.insert(peer, konsensus_api::state::PeerLightningKey::Verified("02aaaa".repeat(5)));
@@ -213,7 +213,7 @@ async fn a_resumed_admission_checks_the_target_price_against_a_real_tip() {
     let wallet = Arc::new(RecoveringWallet::default());
     let base = common::test_state_with_data_dir(dir.path().to_path_buf());
     let peer = konsensus_core::NodeId::from_bytes([0x5a; 32]);
-    let stub = Arc::new(common::ConnectedStubTransport::new(vec![peer], base.invoice_requests.clone()));
+    let stub = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &base));
     let transport = Arc::new(AnsweringTransport { inner: stub.clone(), prices: base.peer_prices.clone() });
     let chain = Arc::new(common::TipDownChain::down());
     let state = Arc::new(AppState {
@@ -325,7 +325,7 @@ async fn a_porch_page_request_without_a_chain_tip_asks_and_pays_nothing() {
     let base = common::test_state_with_lightning(wallet.clone());
     let peer = common::setup_e2ee_session(&base.session_manager).await;
     let stub = Arc::new(
-        common::ConnectedStubTransport::new(vec![peer], base.invoice_requests.clone()).with_invoice_responder(move |_, amount| {
+        common::ConnectedStubTransport::answering(vec![peer], &base).with_invoice_responder(move |_, amount| {
             let bolt11 = common::create_test_bolt11(amount);
             let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
             Some(konsensus_api::state::InvoiceResponseData { payee_binding: None, recipient: peer, payment_hash: invoice.payment_hash().to_string(), bolt11 })
@@ -410,7 +410,7 @@ async fn a_resumed_admission_with_a_kept_quote_pays_nothing_without_a_tip() {
     let wallet = Arc::new(RecoveringWallet::default());
     let base = common::test_state_with_data_dir(dir.path().to_path_buf());
     let peer = *konsensus_core::identity::NodeIdentity::from_mnemonic("zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong", "").unwrap().node_id();
-    let stub = Arc::new(common::ConnectedStubTransport::new(vec![peer], base.invoice_requests.clone()));
+    let stub = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &base));
     let transport = Arc::new(PromotingTransport { inner: stub.clone(), sessions: base.session_manager.clone() });
     let chain = Arc::new(common::TipDownChain::down());
     let state = Arc::new(AppState {
@@ -471,7 +471,7 @@ async fn the_payment_path_itself_needs_a_chain_tip() {
     let wallet = Arc::new(common::CountingLightning::default());
     let base = common::test_state_with_lightning(wallet.clone());
     let peer = konsensus_core::NodeId::from_bytes([0x6b; 32]);
-    let stub = Arc::new(common::ConnectedStubTransport::new(vec![peer], base.invoice_requests.clone()));
+    let stub = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &base));
     let chain = Arc::new(common::TipDownChain::down());
     let state = Arc::new(AppState { transport: stub.clone(), chain: chain.clone(), ..(*base).clone() });
     state.peer_ln_pubkeys.lock().await.insert(peer, konsensus_api::state::PeerLightningKey::Verified("02aaaa".repeat(5)));
@@ -567,7 +567,7 @@ async fn a_payment_refreshes_its_tip_after_waiting() {
             let wallet = Arc::new(common::CountingLightning::default());
             let base = common::test_state_with_lightning(wallet.clone());
             let peer = konsensus_core::NodeId::from_bytes([0x6c; 32]);
-            let stub = Arc::new(common::ConnectedStubTransport::new(vec![peer], base.invoice_requests.clone())
+            let stub = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &base)
                 .with_invoice_responder(move |_, amount| {
                     let bolt11 = common::create_test_bolt11(amount);
                     let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
@@ -600,7 +600,7 @@ async fn journal_wait(cancel_refresh: bool) {
         let storage = Arc::new(common::MemStorage::new());
         let base = common::test_state_with_lightning_and_storage(wallet.clone(), storage.clone());
         let peer = common::setup_e2ee_session(&base.session_manager).await;
-        let transport = Arc::new(common::ConnectedStubTransport::new(vec![peer], base.invoice_requests.clone())
+        let transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &base)
             .with_invoice_responder(move |_, amount| {
                 let bolt11 = common::create_test_bolt11(amount);
                 let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();

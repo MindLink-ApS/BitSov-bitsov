@@ -454,7 +454,7 @@ async fn staged_send_consumes_success_and_failure_but_cap_refusal_preserves_uplo
     let mut state = test_state_with_lightning(payer.clone());
     let (_, identity) = NodeIdentity::generate().unwrap();
     let peer = *identity.node_id();
-    let transport = ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
+    let transport = ConnectedStubTransport::answering(vec![peer], &state)
         .with_invoice_responder(move |_, amount| {
             let invoice =
                 futures::executor::block_on(payee.create_invoice(amount, "file", 60)).unwrap();
@@ -604,7 +604,7 @@ async fn stalled_staged_send_times_out_unknown_and_releases_blob() {
     let (_, identity) = NodeIdentity::generate().unwrap();
     let peer = *identity.node_id();
     Arc::get_mut(&mut state).unwrap().transport = Arc::new(
-        ConnectedStubTransport::new(vec![peer], state.invoice_requests.clone())
+        ConnectedStubTransport::answering(vec![peer], &state)
             .with_invoice_responder(move |_, amount| {
                 let invoice =
                     futures::executor::block_on(payee.create_invoice(amount, "file", 60)).unwrap();

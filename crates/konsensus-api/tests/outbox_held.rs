@@ -198,7 +198,7 @@ async fn fixture_on(
             konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "ab".repeat(32))),
         );
     }
-    let transport = Arc::new(common::ConnectedStubTransport::new(vec![], state.invoice_requests.clone()));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![], &state));
     let mutable = Arc::get_mut(&mut state).unwrap();
     mutable.storage = db.clone();
     mutable.transport = transport.clone();
@@ -1444,6 +1444,16 @@ async fn audit_mark(fx: &Fixture, event: &str) {
 /// refusal triggers present.
 type AuditRow = (i64, String, String, Option<String>, Option<String>, Option<i64>, i64);
 
+/// This operation's audited updates and the markers, one line each.
+async fn audit_rows(fx: &Fixture, op: &str) -> String {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT seq || ' ' || at || ' ' || event || ' ' || coalesce(old_state, '-') || '->' || \
+         coalesce(new_state, '-') || ' v' || coalesce(new_version, '-') || ' refusals=' || refusals \
+         FROM held_audit WHERE operation_id = ? OR operation_id IS NULL ORDER BY seq",
+    ).bind(op).fetch_all(fx.db.pool()).await.unwrap();
+    rows.into_iter().map(|(row,)| row).collect::<Vec<_>>().join("; ")
+}
+
 async fn audit_log(fx: &Fixture) -> String {
     let rows: Vec<AuditRow> = sqlx::query_as(
         "SELECT seq, at, event, old_state, new_state, new_version, refusals FROM held_audit ORDER BY seq",
@@ -1518,8 +1528,10 @@ async fn a_retry_ends_an_unsealed_hold_unpaid_when_the_session_is_gone() {
     unsealed_hold(&fx, &op, "no session", 50_000).await;
     assert!(fx.state.session_manager.remove_session(&fx.peer).await);
     let (status, body) = fx.compose(&op, "no session", true, 50_000).await;
-    assert!(status.is_client_error(), "{status} {body}");
-    assert_eq!(body["reason"], "held_session_lost", "{body}");
+    // On failure, the audit names every write to this row, so a late writer
+    // (one that updated the row while the retry was ending it) shows up.
+    assert!(status.is_client_error(), "{status} {body}; audit {}", audit_rows(&fx, &op).await);
+    assert_eq!(body["reason"], "held_session_lost", "{body}; audit {}", audit_rows(&fx, &op).await);
     let row = fx.row(&op).await.unwrap();
     assert_eq!(row.state, "abandoned", "{row:?}");
     assert!(row.message_id.is_none() && row.payment_hash.is_none() && row.settled_msat == 0, "{row:?}");

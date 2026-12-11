@@ -161,7 +161,13 @@ struct Net {
 
 const START_MSAT: u64 = 100_000;
 
+/// A contact whose price this node learned before the connection dropped
+/// (re-admission reprices chat from the target's quote either way).
 async fn net() -> Net {
+    net_with(true).await
+}
+
+async fn net_with(price_known: bool) -> Net {
     let dir = tempfile::tempdir().unwrap();
     let payer = Arc::new(SharedMockProvider::new(&dir.path().join("ledger.db"), "payer", START_MSAT).unwrap());
     let payee = Arc::new(SharedMockProvider::new(&dir.path().join("ledger.db"), "payee", 0).unwrap());
@@ -188,6 +194,9 @@ async fn net() -> Net {
         connected_since_calls: AtomicUsize::new(0),
         quote_delay_secs: AtomicUsize::new(0),
     });
+    if price_known {
+        common::contact_price_table(&state, peer).await;
+    }
     Arc::get_mut(&mut state).unwrap().transport = contact.clone();
     let token = auth::create_token(&state.identity.node_id().to_hex(), &state.jwt_secret, auth::Scope::all()).unwrap();
     Net { state, contact, payer, token, _dir: dir }
@@ -226,6 +235,20 @@ impl Net {
     async fn spent(&self) -> u64 {
         START_MSAT - self.payer.get_balance_msat().await.unwrap()
     }
+}
+
+/// An unlisted contact after a reconnect, whose price this node does not know:
+/// it answers no price query on an unpaid connection, so the send is refused
+/// before any quote or payment (`peer_price_unknown`), never re-admitted at
+/// this node's own price.
+#[tokio::test]
+async fn an_unknown_price_after_a_reconnect_is_refused_before_any_quote() {
+    let net = net_with(false).await;
+    let (status, body) = net.compose(&uuid::Uuid::new_v4().to_string(), 4_000).await;
+    assert_eq!((status, body["reason"].as_str()), (409, Some("peer_price_unknown")), "{body}");
+    assert_eq!(body["state"], "released", "{body}");
+    assert_eq!(net.contact.quotes.load(Ordering::SeqCst), 0, "no admission quote was asked");
+    assert_eq!(net.spent().await, 0, "nothing was paid");
 }
 
 #[tokio::test]
