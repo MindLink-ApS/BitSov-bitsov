@@ -402,6 +402,23 @@ impl NoiseTransport {
         true
     }
 
+    /// Receive the next envelope together with the connection it arrived on.
+    pub async fn recv_arrival(&self) -> Result<super::Arrival, TransportError> {
+        let mut rx = self.incoming_rx.lock().await;
+        rx.recv()
+            .await
+            .ok_or_else(|| TransportError::Other("transport shut down".into()))
+    }
+
+    /// Whether the current, open connection to `peer` is privileged.
+    pub async fn is_privileged_now(&self, peer: &NodeId) -> bool {
+        self.peers
+            .read()
+            .await
+            .get(peer)
+            .is_some_and(|c| c.is_privileged() && !c.is_closed())
+    }
+
     /// Settled peers and their connection generation, without waiting on any
     /// writer. Reconnects and newly privileged contacts need the current share.
     pub async fn privileged_connections(&self) -> Vec<(NodeId, Instant)> {
@@ -639,7 +656,8 @@ pub(super) fn spawn_reader_task(
             match frame {
                 Frame::Message(envelope) => {
                     debug!(peer = %peer_id, msg_id = %envelope.id, "received envelope");
-                    if incoming_tx.send(*envelope).await.is_err() {
+                    let arrival = super::Arrival { envelope: *envelope, from_peer: peer_id, privileged };
+                    if incoming_tx.send(arrival).await.is_err() {
                         debug!(peer = %peer_id, "incoming channel closed, stopping reader");
                         break;
                     }

@@ -80,6 +80,13 @@ pub struct ComposeRequest {
     /// and pay and deliver it once the contact is reachable again.
     #[serde(default)]
     pub deliver_when_reachable: bool,
+    /// The owner's explicit request to buy admission again for a paid message
+    /// waiting for admission although this contact's re-admissions in the
+    /// last hour are spent. Honoured only for the owner's own session: a
+    /// metered caller (paired app, AI peer, grant) with it buys nothing. No
+    /// caller, owner included, passes the per-contact limit without it.
+    #[serde(default)]
+    pub readmit_after_cap: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -127,6 +134,10 @@ pub struct ComposeResponse {
     /// Deadline (unix ms) of a sender-held operation; absent for other sends.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held_until: Option<i64>,
+    /// Why a message paid for (`amount_msat`) was never delivered, when that
+    /// is final: e.g. `price_changed`. Its message is never paid again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paid_not_delivered: Option<String>,
 }
 
 /// One room recipient's payment result. Unknown is never retry permission.
@@ -572,6 +583,12 @@ pub(crate) struct Readmission {
     /// re-admission quote that prices it at zero is refused before admission
     /// is paid, so no admission is ever settled for a message left unsent.
     paid_message_only: bool,
+    /// The message is already paid and only needs admission on this
+    /// connection: re-admission never quotes, reserves or pays the message.
+    message_paid: bool,
+    /// Who authorizes the spend: a send now, or the recovery of a stored
+    /// operation, which never uses or consumes a first-contact approval.
+    basis: crate::pairing::ReadmissionBasis,
     /// The recipient did not answer our price query (it does not answer one
     /// from a link it has not admitted). Neither keysend nor a plain invoice
     /// for a guessed amount: admission is bought from its signed quote, which
@@ -606,6 +623,15 @@ impl Readmission {
     pub(crate) fn requiring_paid_message(mut self) -> Self {
         self.paid_message_only = true;
         self
+    }
+    /// Who authorizes this re-admission's spend (default: a send now).
+    pub(crate) fn with_basis(mut self, basis: crate::pairing::ReadmissionBasis) -> Self {
+        self.basis = basis;
+        self
+    }
+    #[cfg(test)]
+    pub(crate) fn basis(&self) -> crate::pairing::ReadmissionBasis {
+        self.basis
     }
 
     /// Admission paid again during this send, if any, msat.
@@ -901,8 +927,10 @@ fn invoice_refused(peer_id: &NodeId, refusal: Option<String>) -> ApiError {
 /// is refused before payment. An uncapped request may use existing admission
 /// authority under the same G1 contact/call/grant limits. Mark and proof send
 /// stay generation-bound (#100).
+/// Buy admission again on the current connection (the first half of
+/// [`readmit_then_pay`]). Returns whether the connection was already covered.
 #[allow(clippy::too_many_arguments)]
-async fn readmit_then_pay(
+async fn readmit_connection(
     state: &AppState,
     amount_msat: u64,
     peer_id: &NodeId,
@@ -910,8 +938,7 @@ async fn readmit_then_pay(
     readmission: &Readmission,
     kind: Option<u16>,
     charge: &mut FirstContactCharge,
-    tip: &crate::error::ObservedTip,
-) -> Result<([u8; 32], [u8; 32], u64), ApiError> {
+) -> Result<bool, ApiError> {
     let peer_key = peer_id.to_hex();
     if readmission.forbidden {
         return Err(ApiError::PriceCapExceeded(format!(
@@ -947,7 +974,7 @@ async fn readmit_then_pay(
              admission plus the message (single-recipient chat only)."
         )).with_reason(READMISSION_REQUIRED));
     }
-    debit.readmission_allowed(&peer_key)?;
+    debit.readmission_allowed(&peer_key, readmission.basis)?;
     tracing::info!(
         peer = %peer_id,
         "recipient requires admission — checking payment on the current connection"
@@ -971,10 +998,15 @@ async fn readmit_then_pay(
         let mut attempt = FirstContactCharge { operation: charge.operation.clone(), ..Default::default() };
         let mut readmit = Readmit {
             parent: debit, reserved: None, fee_ceiling: &readmission.fee_ceiling_msat,
-            reprice_message: kind == Some(konsensus_core::kind::KIND_CHAT),
+            reprice_message: kind == Some(konsensus_core::kind::KIND_CHAT) && !readmission.message_paid,
+            basis: readmission.basis,
             message_ceiling_msat: readmission.message_ceiling_msat,
-            message_all_in_msat: (kind != Some(konsensus_core::kind::KIND_CHAT)).then_some(message_all_in),
-            message_principal_msat: (kind != Some(konsensus_core::kind::KIND_CHAT)).then_some(amount_msat),
+            message_all_in_msat: if readmission.message_paid { Some(0) } else {
+                (kind != Some(konsensus_core::kind::KIND_CHAT)).then_some(message_all_in)
+            },
+            message_principal_msat: if readmission.message_paid { Some(0) } else {
+                (kind != Some(konsensus_core::kind::KIND_CHAT)).then_some(amount_msat)
+            },
             paid_message_only: readmission.paid_message_only,
         };
         charge.readmission_blocks_message = true;
@@ -1004,6 +1036,21 @@ async fn readmit_then_pay(
         result?;
         charge.readmission_blocks_message = false;
     }
+    Ok(covered)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn readmit_then_pay(
+    state: &AppState,
+    amount_msat: u64,
+    peer_id: &NodeId,
+    debit: &Debit,
+    readmission: &Readmission,
+    kind: Option<u16>,
+    charge: &mut FirstContactCharge,
+    tip: &crate::error::ObservedTip,
+) -> Result<([u8; 32], [u8; 32], u64), ApiError> {
+    let covered = readmit_connection(state, amount_msat, peer_id, debit, readmission, kind, charge).await?;
     if covered {
         if let Some((quoted_kind, price)) = lock_admission_ledger(state).quotes.get(peer_id) {
             if Some(*quoted_kind) == kind { charge.message_price = Some(*price); }
@@ -1075,6 +1122,44 @@ async fn readmit_then_pay(
             other => return other,
         }
     }
+}
+
+/// Buy admission on the current connection for an envelope that is already
+/// paid and was refused with `admission_required`, so the SAME envelope and
+/// proof can be resent. Only the admission is quoted, reserved and paid; the
+/// message never is. Returns the admission paid now, msat (0 when the
+/// connection was already covered).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn readmit_for_paid_envelope(
+    state: &AppState,
+    auth: &crate::metered::MeteredSpend,
+    operation: super::operations::Operation,
+    peer_id: &NodeId,
+    kind: u16,
+    cap_left_msat: u64,
+    max_routing_fee_msat: Option<u64>,
+    basis: crate::pairing::ReadmissionBasis,
+) -> Result<u64, ApiError> {
+    let peer_key = peer_id.to_hex();
+    // Held to the first send's caps (`cap_left_msat`: what they leave after
+    // everything this operation paid) and its routing-fee ceiling.
+    let debit = auth
+        .debit_operation(state, vec![Charge { recipient: peer_key.clone(), amount_msat: 0 }], None, Some(cap_left_msat), &operation)?
+        .with_fee_limit(max_routing_fee_msat)
+        .with_operation(operation.clone());
+    // Any kind: its message is already paid, so the cap covers admission only.
+    let readmission = Readmission {
+        message_paid: true,
+        caller_cap: Some(cap_left_msat),
+        non_chat_within_cap: true,
+        basis,
+        ..Readmission::default()
+    };
+    let mut charge = FirstContactCharge::for_operation(operation);
+    let result = readmit_connection(state, 0, peer_id, &debit, &readmission, Some(kind), &mut charge).await;
+    // The message reservation is zero: nothing of the message is paid here.
+    debit.settled(&peer_key, 0);
+    result.map(|_| charge.readmission_msat)
 }
 
 /// Attempt a keysend (spontaneous) payment to a peer's Lightning node.
@@ -1936,6 +2021,8 @@ struct Readmit<'a> {
     message_principal_msat: Option<u64>,
     /// See [`Readmission::requiring_paid_message`].
     paid_message_only: bool,
+    /// See [`crate::pairing::ReadmissionBasis`].
+    basis: crate::pairing::ReadmissionBasis,
 }
 
 /// Record of one admission attempt to one peer.
@@ -3211,7 +3298,7 @@ pub(super) async fn clear_undispatched_admission(state: &AppState, peer_id: &Nod
     if let Some(attempt) = super::admission_journal::load(state, peer_id)? {
         if !attempt.dispatch_started && attempt.payment_hash == hash {
             if let Some(link) = &attempt.operation {
-                super::operations::record_undispatched_admission(state, peer_id, link, attempt.original_reservation.as_ref()).await?;
+                super::operations::record_undispatched_admission(state, peer_id, link, attempt.original_reservation.as_ref(), hash).await?;
             }
         }
     }
@@ -3223,6 +3310,13 @@ pub(super) async fn clear_undispatched_admission(state: &AppState, peer_id: &Nod
 async fn recover_admission_attempt(state: &AppState, peer_id: &NodeId) -> Result<(), ApiError> {
     if let Some(attempt) = super::admission_journal::load(state, peer_id)? {
         clear_undispatched_admission(state, peer_id, &attempt.payment_hash).await?;
+        // A dispatched re-admission of a paid envelope: its cost is recorded
+        // on that operation before its proof is reused for anything.
+        if attempt.dispatch_started {
+            if let Some(link) = &attempt.operation {
+                super::operations::record_linked_readmission(state, link).await?;
+            }
+        }
     }
     // Reload a durable attempt before considering any new dispatch. An unknown
     // backend result (including PaymentNotFound) never authorizes a new invoice.
@@ -3671,6 +3765,7 @@ async fn first_contact_admission_at(
                 &peer_id.to_hex(),
                 if r.reprice_message { message_all_in } else { 0 },
                 admission_all_in,
+                r.basis,
             )?);
             if r.reprice_message && r.parent.is_metered() {
                 charge.message_reserved_all_in = Some(message_all_in);
@@ -4220,7 +4315,7 @@ pub(super) async fn compose_message_with_policy(
                 operation_id: None, state: "untracked".into(), accepted: false, payment_hash: None, retry_allowed: false,
                 fee_paid_msat: None,
                 max_routing_fee_msat: 0, member_outcomes: Some(skipped), message_id: String::new(),
-                delivered: false, amount_msat: 0, readmission_msat: None, held_until: None,
+                delivered: false, amount_msat: 0, readmission_msat: None, held_until: None, paid_not_delivered: None,
             }));
         }
         // A member certain to be refused stays in the lists (membership and
@@ -4367,6 +4462,7 @@ pub(super) async fn compose_message_with_policy(
             amount_msat: total_amount_msat,
             readmission_msat: readmission.paid_msat(),
             held_until: None,
+            paid_not_delivered: None,
         }));
     }
     // A room-bound chat to one member: checked before any quote or payment.
@@ -4652,6 +4748,8 @@ pub(super) async fn compose_peer(
         if let Some(confirmed) = &confirmation {
             cap = Some(cap.map_or(confirmed.max_total_msat, |asked| asked.min(confirmed.max_total_msat)));
         }
+        // Saved on the operation: its recovery may re-admit within this total.
+        let first_contact_cap = confirmation.as_ref().and(cap);
         if !first_contact {
             // An unknown price is checked against the caps once the quote
             // states it, before anything is paid (`readmit_connection`).
@@ -4712,7 +4810,7 @@ pub(super) async fn compose_peer(
         } else if req.kind == konsensus_core::kind::KIND_CALL_INVITE && auth.is_metered() {
             debit.for_call_offer(peer_id, req.plaintext.clone())
         } else { debit };
-        if let Err(error) = operation.attach_debit(&debit).await {
+        if let Err(error) = operation.attach_debit(&debit, first_contact_cap).await {
             // No payment/invoice future has been polled under this debit.
             debit.released(&peer_key);
             return Err(error);
@@ -5025,6 +5123,7 @@ pub(super) async fn compose_peer(
             amount_msat: admission.settled_msat.saturating_sub(admission.readmission_msat) + amount_msat,
             readmission_msat: readmission.paid_msat(),
             held_until: None,
+            paid_not_delivered: None,
         }))
         }.await;
         // Told apart here: `admission.error` turns this into the settled class below,

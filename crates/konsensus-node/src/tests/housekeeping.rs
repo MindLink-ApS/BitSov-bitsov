@@ -36,7 +36,7 @@ async fn nonce_cleanup_shuts_down_on_signal() {
     let storage = Arc::new(SqliteStorage::in_memory().await.unwrap());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let handle = tokio::spawn(run_nonce_cleanup(storage, shutdown_rx));
+    let handle = tokio::spawn(run_nonce_cleanup(storage, None, shutdown_rx));
 
     shutdown_tx.send(true).unwrap();
 
@@ -659,7 +659,7 @@ async fn nonce_cleanup_reclaims_expired_envelope_deferrals_at_startup() {
     assert!(storage.defer_unreadable_envelope(&env).await.unwrap());
     sqlx::query("UPDATE envelope_deferrals SET expires_at_ms = 0").execute(storage.pool()).await.unwrap();
     let (shutdown, rx) = watch::channel(false);
-    let task = tokio::spawn(run_nonce_cleanup(storage.clone(), rx));
+    let task = tokio::spawn(run_nonce_cleanup(storage.clone(), None, rx));
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM envelope_deferrals").fetch_one(storage.pool()).await.unwrap();

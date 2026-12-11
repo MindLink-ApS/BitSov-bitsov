@@ -38,11 +38,30 @@ pub(crate) async fn sweep_outstanding_web_requests(storage: &dyn konsensus_stora
 }
 
 /// Reclaim a bounded batch; permission expires independently of this sweep.
-pub(crate) async fn sweep_envelope_deferrals(storage: &dyn konsensus_storage::Storage) -> u64 {
+/// Each expired paid deferral is recorded once (id, hash, amount, reason;
+/// never a preimage): its proof was never burned, the sender's retry with
+/// the same proof is still accepted once.
+pub(crate) async fn sweep_envelope_deferrals(storage: &dyn konsensus_storage::Storage, audit: Option<&konsensus_api::AuditLog>) -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis().min(i64::MAX as u128) as i64).unwrap_or(0);
-    match storage.cleanup_expired_deferrals(now, konsensus_storage::DEFERRAL_CLEANUP_BATCH).await {
-        Ok(removed) => removed,
+    match storage.take_expired_deferrals(now, konsensus_storage::DEFERRAL_CLEANUP_BATCH).await {
+        Ok(expired) => {
+            for row in &expired {
+                let detail = serde_json::json!({
+                    "message_id": row.message_id, "payment_hash": row.payment_hash,
+                    "amount_msat": row.amount_msat, "reason": "deferral_expired",
+                });
+                if let Some(audit) = audit {
+                    if let Err(e) = audit.record_durable(konsensus_api::audit::events::MESSAGE_DEFERRAL_EXPIRED, "node", detail) {
+                        error!(error = %e, message_id = %row.message_id, "cannot record an expired paid deferral");
+                    }
+                }
+            }
+            if !expired.is_empty() {
+                info!(removed = expired.len(), "paid envelope deferrals expired; their proofs stay unredeemed for the sender's retry");
+            }
+            expired.len() as u64
+        }
         Err(e) => { warn!(error = %e, "envelope deferral sweep failed"); 0 }
     }
 }
@@ -54,18 +73,19 @@ pub(crate) async fn sweep_envelope_deferrals(storage: &dyn konsensus_storage::St
 /// UKM envelope timestamp check already rejects messages older than 5 minutes.
 pub(crate) async fn run_nonce_cleanup(
     storage: Arc<dyn konsensus_storage::Storage>,
+    audit: Option<Arc<konsensus_api::AuditLog>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let cleanup_interval = std::time::Duration::from_secs(300); // every 5 minutes
     let max_nonce_age_secs: u64 = 3600; // 1 hour
     // Expired paid web requests (#129 R2): once at startup, then every tick.
     sweep_outstanding_web_requests(storage.as_ref()).await;
-    sweep_envelope_deferrals(storage.as_ref()).await;
+    sweep_envelope_deferrals(storage.as_ref(), audit.as_deref()).await;
     loop {
         tokio::select! {
             _ = tokio::time::sleep(cleanup_interval) => {
                 sweep_outstanding_web_requests(storage.as_ref()).await;
-                sweep_envelope_deferrals(storage.as_ref()).await;
+                sweep_envelope_deferrals(storage.as_ref(), audit.as_deref()).await;
                 // Held call signals whose handler never finished: fail closed.
                 if let Err(e) = konsensus_api::calls::withdraw_held(storage.as_ref(), false).await {
                     warn!(error = %e, "held call signal sweep failed; they stay invisible");

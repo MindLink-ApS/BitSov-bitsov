@@ -256,6 +256,7 @@ pub(crate) async fn fetch_for(
             plaintext,
             references: vec![],
             deliver_when_reachable: false,
+            readmit_after_cap: false,
         },
     )
     .await?;

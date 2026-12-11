@@ -26,7 +26,7 @@ use lightning_block_sync::{
 };
 use serde::Serialize;
 
-use super::{periodically_archive_fully_resolved_monitors, WalletSyncStatus};
+use super::{periodically_archive_fully_resolved_monitors, WalletSyncGuard, WalletSyncStatus};
 use crate::config::{
 	BitcoindRestClientConfig, Config, FEE_RATE_CACHE_UPDATE_TIMEOUT_SECS, TX_BROADCAST_TIMEOUT_SECS,
 };
@@ -152,6 +152,10 @@ impl BitcoindChainSource {
 				debug_assert!(false, "Sync already in progress. This should never happen.");
 			}
 		}
+		// Releases ownership on every exit from the initial sync, including the early returns
+		// on stop and an aborted task, so a restarted node can register again.
+		let mut initial_sync =
+			WalletSyncGuard { status: &self.wallet_polling_status, result: Err(Error::WalletOperationFailed) };
 
 		log_info!(
 			self.logger,
@@ -284,7 +288,8 @@ impl BitcoindChainSource {
 		}
 
 		// Now propagate the initial result to unblock waiting subscribers.
-		self.wallet_polling_status.lock().unwrap().propagate_result_to_subscribers(Ok(()));
+		initial_sync.result = Ok(());
+		drop(initial_sync);
 
 		let mut chain_polling_interval =
 			tokio::time::interval(Duration::from_secs(CHAIN_POLLING_INTERVAL_SECS));
@@ -396,6 +401,9 @@ impl BitcoindChainSource {
 			})?;
 		}
 
+		// Releases ownership also when this future is dropped (a stop aborts the polling task).
+		let mut guard =
+			WalletSyncGuard { status: &self.wallet_polling_status, result: Err(Error::WalletOperationFailed) };
 		let res = self
 			.poll_and_update_listeners_inner(
 				onchain_wallet,
@@ -406,8 +414,7 @@ impl BitcoindChainSource {
 			.await;
 
 		self.sync_health.write().unwrap().record(0, res.is_ok());
-		self.wallet_polling_status.lock().unwrap().propagate_result_to_subscribers(res);
-
+		guard.result = res;
 		res
 	}
 

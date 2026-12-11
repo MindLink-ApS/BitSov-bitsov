@@ -29,12 +29,15 @@ use crate::spend_budget::{BudgetRefusal, Charge, Reservation};
 use crate::state::AppState;
 
 /// An authenticated caller holding `spend`, with the meter that applies to it.
+/// Cloned only to finish the same request (see `operations::readmit_and_resend`).
+#[derive(Clone)]
 pub struct MeteredSpend {
     /// The caller.
     pub user: AuthUser,
     meter: Meter,
 }
 
+#[derive(Clone)]
 enum Meter {
     /// The owner's own key: not metered.
     Owner,
@@ -114,6 +117,16 @@ impl MeteredSpend {
         Self {
             user: AuthUser { node_id: state.identity.node_id().to_hex(), scopes: vec![Scope::Spend], pairing: None },
             meter: Meter::Owner,
+        }
+    }
+
+    /// The owner (`client_id: None`) or a paired client spending from its
+    /// grant, for unit tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(client_id: Option<&str>) -> Self {
+        Self {
+            user: AuthUser { node_id: "test".into(), scopes: vec![Scope::Spend], pairing: None },
+            meter: client_id.map_or(Meter::Owner, |id| Meter::Grant { client_id: id.into(), epoch: 1 }),
         }
     }
 
@@ -642,12 +655,12 @@ impl Debit {
     /// Whether the grant behind this debit may pay admission to `recipient`
     /// again (see [`PairingService::reserve_readmission`]). Always for the
     /// owner's own key, which is not metered. Reserves nothing.
-    pub(crate) fn readmission_allowed(&self, recipient: &str) -> Result<(), ApiError> {
+    pub(crate) fn readmission_allowed(&self, recipient: &str, basis: crate::pairing::ReadmissionBasis) -> Result<(), ApiError> {
         let Some((service, reservation)) = &self.held else {
             return Ok(());
         };
         service
-            .readmission_allowed(reservation, recipient)
+            .readmission_allowed(reservation, recipient, basis)
             .map_err(ApiError::BudgetExceeded)
     }
 
@@ -665,6 +678,7 @@ impl Debit {
         recipient: &str,
         quoted_message_all_in: u64,
         admission_all_in: u64,
+        basis: crate::pairing::ReadmissionBasis,
     ) -> Result<Debit, ApiError> {
         let Some((service, reservation)) = &self.held else {
             return Ok(Debit::unmetered().with_fee_limit(self.max_routing_fee_msat).with_direct_channel(self.direct));
@@ -678,6 +692,7 @@ impl Debit {
                 admission_all_in,
                 *call_total,
                 self.operation.as_ref().map(|op| op.reservation_link(true)),
+                basis,
             )
             .map_err(ApiError::BudgetExceeded)?;
         *call_total = new_total; // checked against the grant limit under its ledger lock

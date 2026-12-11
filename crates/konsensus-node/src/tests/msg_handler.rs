@@ -522,6 +522,17 @@ fn make_envelope(
     env
 }
 
+/// Admit `peer`'s link at `target`, as a paid admission would: a paid
+/// envelope on an unadmitted price-open link is refused for admission before
+/// the stages these tests exercise.
+async fn admit_link(target: &konsensus_message::NoiseTransport, peer: &NodeId) {
+    for _ in 0..250 {
+        if target.promote_to_privileged(peer).await { return; }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the link from {peer} was admitted");
+}
+
 fn make_audit_log() -> Arc<AuditLog> {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     Arc::new(AuditLog::open(tmp.path()).unwrap())
@@ -1998,6 +2009,7 @@ async fn paid_acceptance_retry_case(
             ..
         }
     ));
+    admit_link(&target, alice.node_id()).await;
     if queued_price_rise {
         while !matches!(
             target.recv_control().await.unwrap(),
@@ -2110,10 +2122,12 @@ async fn paid_acceptance_retry_case(
         .await
         .unwrap();
         assert!(db.get_message(&env.id).await.unwrap().is_none());
-        assert!(!target
-            .connected_privileged_peers()
-            .await
-            .contains(alice.node_id()));
+        // The link was admitted first (strict admission), so promotion on a
+        // failed acceptance is not observable here; an unadmitted link never
+        // reaches acceptance (admission_required_first tests). An admitted
+        // sender is told its forged envelope was refused.
+        let told = tokio::time::timeout(EVENT_GUARD, source.recv_control()).await.unwrap().unwrap();
+        assert!(matches!(told, ControlEvent::MessageRejected { .. }), "{told:?}");
     }
     sqlx::query("CREATE TRIGGER fail_message BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk fault'); END")
         .execute(db.pool()).await.unwrap();
@@ -2127,10 +2141,9 @@ async fn paid_acceptance_retry_case(
     );
     assert_eq!(db.has_nonce(&env.nonce).await.unwrap(), legacy);
     assert_eq!(audit.membrane().read(None, 100).1.admitted, 0);
-    assert!(!target
-        .connected_privileged_peers()
-        .await
-        .contains(alice.node_id()));
+    // The link was admitted first (strict admission), so promotion on a
+    // failed acceptance is not observable here; an unadmitted link never
+    // reaches acceptance (admission_required_first tests).
     sqlx::query("DROP TRIGGER fail_message")
         .execute(db.pool())
         .await
@@ -2218,6 +2231,7 @@ async fn paid_acceptance_retry_case(
         source.recv_control().await.unwrap(),
         ControlEvent::PeerConnected { .. }
     ) {}
+    admit_link(&target, alice.node_id()).await;
     source.send(bob.node_id(), &env).await.unwrap();
     let ack = tokio::time::timeout(EVENT_GUARD, async {
         loop {
@@ -2238,10 +2252,9 @@ async fn paid_acceptance_retry_case(
             ..
         }
     ));
-    assert!(!target
-        .connected_privileged_peers()
-        .await
-        .contains(alice.node_id()));
+    // The link was admitted first (strict admission), so promotion on a
+    // failed acceptance is not observable here; an unadmitted link never
+    // reaches acceptance (admission_required_first tests).
     assert!(ws_rx.try_recv().is_err());
     assert_eq!(audit.membrane().read(None, 100).1.admitted, 1);
     assert_eq!(
@@ -2271,10 +2284,9 @@ async fn paid_acceptance_retry_case(
     })
     .await
     .unwrap();
-    assert!(!target
-        .connected_privileged_peers()
-        .await
-        .contains(alice.node_id()));
+    // The link was admitted first (strict admission), so promotion on a
+    // failed acceptance is not observable here; an unadmitted link never
+    // reaches acceptance (admission_required_first tests).
     assert!(ws_rx.try_recv().is_err());
     pricing.0.store(1_000, std::sync::atomic::Ordering::SeqCst);
     // A different valid id cannot reuse that payment or be promoted.
@@ -2297,10 +2309,9 @@ async fn paid_acceptance_retry_case(
     })
     .await
     .unwrap();
-    assert!(!target
-        .connected_privileged_peers()
-        .await
-        .contains(alice.node_id()));
+    // The link was admitted first (strict admission), so promotion on a
+    // failed acceptance is not observable here; an unadmitted link never
+    // reaches acceptance (admission_required_first tests).
     shutdown.send(true).unwrap();
     worker.await.unwrap();
     source.shutdown();
@@ -3338,6 +3349,9 @@ async fn paid_call_signalling_is_single_use_and_forwarded_only_for_a_live_call()
     source.send(bob.node_id(), &env).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(ws_rx.try_recv().is_err());
+    // Admitted from here on: a paid signal on an unadmitted link is refused
+    // for admission before the checks below.
+    admit_link(&target, alice.node_id()).await;
 
     // Paid at Bob's call_msat (10 000 msat default): rings Bob's app once.
     let env = signal(400, 10_000, offer.clone()).await;
@@ -4000,6 +4014,7 @@ async fn room_chats_stay_hidden_until_their_binding_is_admitted() {
         source.recv_control().await.unwrap(),
         ControlEvent::PeerConnected { .. }
     ) {}
+    admit_link(&target, alice.node_id()).await;
     let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new());
     let sessions_a = SessionManager::new(alice.clone());
     let sessions_b = Arc::new(SessionManager::new(bob.clone()));
@@ -4721,6 +4736,7 @@ async fn over_cap_calendar_invite_is_refused_withdrawn_and_terminal_for_the_send
         source.recv_control().await.unwrap(),
         ControlEvent::PeerConnected { .. }
     ) {}
+    admit_link(&target, alice.node_id()).await;
     let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new());
     let sessions_a = SessionManager::new(alice.clone());
     let sessions_b = Arc::new(SessionManager::new(bob.clone()));
@@ -5226,6 +5242,7 @@ async fn uncertain_paid_acceptance_keeps_the_calendar_hold() {
         source.recv_control().await.unwrap(),
         ControlEvent::PeerConnected { .. }
     ) {}
+    admit_link(&target, alice.node_id()).await;
     let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new());
     let sessions_a = SessionManager::new(alice.clone());
     let sessions_b = Arc::new(SessionManager::new(bob.clone()));
@@ -5397,6 +5414,9 @@ async fn sweep_winning_against_opaque_admission_or_replay_check_never_acknowledg
         source.recv_control().await.unwrap(),
         ControlEvent::PeerConnected { .. }
     ) {}
+    // Alice's link is admitted: a paid envelope on an unadmitted link is
+    // refused for admission before any of the checks below.
+    admit_link(&target, alice.node_id()).await;
     let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new());
     // No E2EE session on Bob's side: every calendar envelope is undecryptable
     // and refused, never admitted.
@@ -5575,6 +5595,7 @@ async fn receive_loop_ordered(lower_sender: bool) -> ReceiveLoop {
         source.recv_control().await.unwrap(),
         ControlEvent::PeerConnected { .. }
     ));
+    admit_link(&target, alice.node_id()).await;
     let wallet = Arc::new(konsensus_lightning::MockLightningProvider::new());
     let sessions_a = SessionManager::new(alice.clone());
     let sessions_b = Arc::new(SessionManager::new(bob.clone()));
@@ -7338,6 +7359,79 @@ async fn recovery_reconnect_lost_session_envelope(net: &ReceiveLoop) -> konsensu
     net.paid_envelope(konsensus_core::kind::KIND_CHAT, ciphertext).await
 }
 
+/// A third node relaying Alice's envelopes to Bob: they arrive on its link,
+/// not on Alice's own.
+async fn recovery_relay(net: &ReceiveLoop) -> Arc<NoiseTransport> {
+    use konsensus_message::{ControlEvent, ReachabilityMode, TransportConfig};
+    let carol = test_identity("legal winner thank year wave sausage worth useful legal winner thank yellow");
+    let relay = Arc::new(NoiseTransport::new(carol, TransportConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        admission_mode: ReachabilityMode::PriceOpen,
+        ..Default::default()
+    }));
+    relay.connect(net.bob.node_id(), &net.target.listen_addr().unwrap().to_string()).await.unwrap();
+    while !matches!(relay.recv_control().await.unwrap(), ControlEvent::PeerConnected { .. }) {}
+    relay
+}
+
+/// Bob's verdict, sent to Alice, on `env` relayed through `relay`.
+async fn recovery_relayed_verdict(net: &ReceiveLoop, relay: &NoiseTransport, env: &konsensus_core::UkmEnvelope) -> konsensus_message::ControlEvent {
+    use konsensus_message::ControlEvent;
+    relay.send(net.bob.node_id(), env).await.unwrap();
+    tokio::time::timeout(EVENT_GUARD, async {
+        loop {
+            if let event @ (ControlEvent::MessageAcked { .. } | ControlEvent::MessageRejected { .. }) =
+                net.source.recv_control().await.unwrap()
+            {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("Bob answers every paid envelope")
+}
+
+/// A DIRECT paid keysend on Alice's own unadmitted link, session lost: refused
+/// for admission before any deferral, repair standing, receipt or nonce.
+#[tokio::test]
+async fn recovery_reconnect_direct_paid_keysend_on_an_unadmitted_link_gets_no_standing() {
+    use konsensus_message::ControlEvent;
+    let net = recovery_reconnect_receive_loop(recovery_reconnect_pricing(), true).await;
+    let env = recovery_reconnect_lost_session_envelope(&net).await;
+    assert!(matches!(net.verdict(&env).await, ControlEvent::MessageRejected { reason, .. } if reason == "konsensus:admission_required"));
+    assert!(net.target.connected_session_peers().await.is_empty());
+    assert!(!net.target.session_repair_on_connection(net.alice.node_id()).await);
+    assert!(!net.db.is_envelope_deferred(&env).await.unwrap());
+    assert!(!net.db.session_repair_pending(net.bob.node_id(), net.alice.node_id()).await.unwrap());
+    assert_eq!(net.receipt_state(&env).await, None);
+    assert!(!net.db.has_nonce(&env.nonce).await.unwrap());
+    net.stop().await;
+}
+
+/// Repair standing opened by a relayed deferral never lets a DIRECT paid
+/// envelope be accepted on the unadmitted link: neither the deferred one nor
+/// a fresh one. Both are refused for admission; nothing is shown or burned.
+#[tokio::test]
+async fn recovery_reconnect_repair_standing_never_accepts_a_direct_paid_envelope() {
+    use konsensus_message::ControlEvent;
+    let mut net = recovery_reconnect_receive_loop(recovery_reconnect_pricing(), true).await;
+    let env = recovery_reconnect_lost_session_envelope(&net).await;
+    let relay = recovery_relay(&net).await;
+    assert!(matches!(recovery_relayed_verdict(&net, &relay, &env).await, ControlEvent::MessageRejected { reason, .. } if reason.starts_with("session_handover:")));
+    assert_eq!(net.target.connected_session_peers().await, vec![*net.alice.node_id()], "standing is open");
+    assert!(net.target.connected_privileged_peers().await.is_empty());
+    assert!(matches!(net.verdict(&env).await, ControlEvent::MessageRejected { reason, .. } if reason == "konsensus:admission_required"));
+    let fresh = net.paid_envelope(konsensus_core::kind::KIND_CHAT, net.ciphertext(b"direct under standing").await).await;
+    assert!(matches!(net.verdict(&fresh).await, ControlEvent::MessageRejected { reason, .. } if reason == "konsensus:admission_required"));
+    assert_eq!(net.receipt_state(&env).await, None);
+    assert_eq!(net.receipt_state(&fresh).await, None);
+    assert!(!net.db.has_nonce(&fresh.nonce).await.unwrap());
+    assert!(net.ws_rx.try_recv().is_err(), "nothing shown");
+    assert!(net.target.connected_privileged_peers().await.is_empty(), "standing never admits");
+    relay.shutdown();
+    net.stop().await;
+}
+
 async fn recovery_reconnect_reconnect(net: &ReceiveLoop) {
     let previous = net.target.connected_since(net.alice.node_id()).await.unwrap();
     net.source.disconnect(net.bob.node_id()).await.unwrap();
@@ -7357,7 +7451,9 @@ async fn recovery_reconnect_verified_keysend_deferral_opens_only_session_control
     use konsensus_message::{ControlEvent, Frame};
     let net = recovery_reconnect_receive_loop(recovery_reconnect_pricing(), true).await;
     let env = recovery_reconnect_lost_session_envelope(&net).await;
-    assert!(matches!(net.verdict(&env).await, ControlEvent::MessageRejected { reason, .. } if reason.starts_with("session_handover:")));
+    // Relayed: not on Alice's own link, so not refused for admission.
+    let relay = recovery_relay(&net).await;
+    assert!(matches!(recovery_relayed_verdict(&net, &relay, &env).await, ControlEvent::MessageRejected { reason, .. } if reason.starts_with("session_handover:")));
     assert_eq!(net.target.connected_session_peers().await, vec![*net.alice.node_id()],
         "a verified deferred keysend must permit session recovery on this connection");
     assert!(net.target.connected_privileged_peers().await.is_empty());
@@ -7407,10 +7503,11 @@ async fn recovery_reconnect_verified_keysend_deferral_opens_only_session_control
     net.source.send_frame(net.bob.node_id(), &Frame::SessionAck).await.unwrap();
     assert!(!recovery_reconnect_next_stamp(&net.target).await);
     // The same durable, still-unspent proof can open repair on the new connection.
-    assert!(matches!(net.verdict(&env).await, ControlEvent::MessageRejected { reason, .. } if reason.starts_with("session_handover:")));
+    assert!(matches!(recovery_relayed_verdict(&net, &relay, &env).await, ControlEvent::MessageRejected { reason, .. } if reason.starts_with("session_handover:")));
     assert_eq!(net.target.connected_session_peers().await, vec![*net.alice.node_id()]);
     assert!(net.target.connected_privileged_peers().await.is_empty());
     assert_eq!(net.wallet.list_payments(100).await.unwrap().len(), 1);
+    relay.shutdown();
     net.stop().await;
 }
 
@@ -7419,15 +7516,18 @@ async fn recovery_reconnect_failed_durable_deferral_grants_no_repair() {
     use konsensus_message::ControlEvent;
     let net = recovery_reconnect_receive_loop(recovery_reconnect_pricing(), true).await;
     let env = recovery_reconnect_lost_session_envelope(&net).await;
+    // Relayed: not on Alice's own link, so not refused for admission.
+    let relay = recovery_relay(&net).await;
     sqlx::query("CREATE TRIGGER no_repair_fence BEFORE INSERT ON envelope_deferrals BEGIN SELECT RAISE(ABORT, 'disk fault'); END")
         .execute(net.db.pool()).await.unwrap();
-    assert!(matches!(net.verdict(&env).await, ControlEvent::MessageRejected { reason, .. } if reason == "storage error"));
+    assert!(matches!(recovery_relayed_verdict(&net, &relay, &env).await, ControlEvent::MessageRejected { reason, .. } if reason == "storage error"));
     assert!(net.target.connected_session_peers().await.is_empty());
     assert!(net.target.connected_privileged_peers().await.is_empty());
     assert!(!net.target.admission_paid_on_connection(net.alice.node_id()).await);
     assert!(!net.db.is_envelope_deferred(&env).await.unwrap());
     assert_eq!(net.receipt_state(&env).await, None);
     assert!(!net.db.has_nonce(&env.nonce).await.unwrap());
+    relay.shutdown();
     net.stop().await;
 }
 
@@ -7438,7 +7538,9 @@ async fn recovery_reconnect_verification_on_replaced_connection_cannot_grant_rep
     let release = Arc::new(tokio::sync::Semaphore::new(0));
     let net = recovery_reconnect_receive_loop(Arc::new(BlockingPricing { entered: entered.clone(), release: release.clone() }), true).await;
     let env = recovery_reconnect_lost_session_envelope(&net).await;
-    net.source.send(net.bob.node_id(), &env).await.unwrap();
+    // Relayed: not on Alice's own link, so not refused for admission.
+    let relay = recovery_relay(&net).await;
+    relay.send(net.bob.node_id(), &env).await.unwrap();
     tokio::time::timeout(EVENT_GUARD, entered.notified()).await.unwrap();
     recovery_reconnect_reconnect(&net).await;
     release.add_permits(1);
@@ -7449,8 +7551,9 @@ async fn recovery_reconnect_verification_on_replaced_connection_cannot_grant_rep
     assert!(net.target.connected_privileged_peers().await.is_empty());
     assert!(!net.target.admission_paid_on_connection(net.alice.node_id()).await);
     assert!(net.db.is_envelope_deferred(&env).await.unwrap(), "only the ciphertext deferral survives");
-    assert!(matches!(net.verdict(&env).await, ControlEvent::MessageRejected { reason, .. } if reason.starts_with("session_handover:")));
+    assert!(matches!(recovery_relayed_verdict(&net, &relay, &env).await, ControlEvent::MessageRejected { reason, .. } if reason.starts_with("session_handover:")));
     assert_eq!(net.target.connected_session_peers().await, vec![*net.alice.node_id()]);
+    relay.shutdown();
     net.stop().await;
 }
 
@@ -7654,10 +7757,22 @@ async fn recovery_reconnect_queued_rejection_keeps_a_newer_session_usable() {
     assert!(net.sessions_b.encrypt(net.alice.node_id(), b"still usable").await.is_ok());
 }
 
+/// Strict admission after a reconnect: a paid keysend whose session was lost
+/// arrives on the new, unadmitted link. It is refused for admission before
+/// any deferral, repair standing, receipt or nonce; once the link is admitted
+/// again (one admission, see the two-node m13), the same paid proof is
+/// deferred, the session repaired and the message accepted exactly once.
 #[tokio::test]
-async fn recovery_reconnect_both_unprivileged_sides_recover_a_paid_keysend_without_readmission() {
+async fn recovery_reconnect_readmitted_link_recovers_a_paid_keysend_once() {
+    use konsensus_message::ControlEvent;
     let mut net = recovery_reconnect_receive_loop(recovery_reconnect_pricing(), true).await;
     let env = recovery_reconnect_lost_session_envelope(&net).await;
+    assert!(matches!(net.verdict(&env).await, ControlEvent::MessageRejected { reason, .. } if reason == "konsensus:admission_required"));
+    assert!(net.target.connected_session_peers().await.is_empty(), "no repair standing on an unadmitted link");
+    assert!(!net.db.is_envelope_deferred(&env).await.unwrap());
+    assert_eq!(net.receipt_state(&env).await, None, "the proof stays unredeemed");
+    assert!(!net.db.has_nonce(&env.nonce).await.unwrap());
+    admit_link(&net.target, net.alice.node_id()).await;
     let sessions_a = Arc::new(std::mem::replace(&mut net.sessions_a, SessionManager::new(net.alice.clone())));
     let source_db = Arc::new(konsensus_storage::SqliteStorage::in_memory().await.unwrap());
     source_db.store_message(&env).await.unwrap();
@@ -7668,6 +7783,54 @@ async fn recovery_reconnect_both_unprivileged_sides_recover_a_paid_keysend_witho
     let target_worker = recovery_reconnect_start_session_handler(net.bob.clone(), net.sessions_b.clone(), net.target.clone(),
         net.db.clone(), net.wallet.clone(), net._dir.path().join("target-session.jsonl"), net.shutdown.subscribe()).await;
     net.source.send(net.bob.node_id(), &env).await.unwrap();
+    tokio::time::timeout(EVENT_GUARD, async {
+        loop {
+            if net.source.connected_session_peers().await.contains(net.bob.node_id())
+                && net.target.connected_session_peers().await.contains(net.alice.node_id()) { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("both ends allow repair once the link is admitted again");
+    tokio::time::timeout(EVENT_GUARD, async {
+        loop {
+            if sessions_a.can_send(net.bob.node_id()).await && net.sessions_b.can_send(net.alice.node_id()).await
+                && !sessions_a.needs_renegotiation(net.bob.node_id()).await
+                && !sessions_a.replacement_pending(net.bob.node_id()).await
+                && !net.sessions_b.awaiting_confirmation(net.alice.node_id()).await { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("the real control handlers complete X3DH and ratchet initialization");
+    assert_eq!(net.target.connected_privileged_peers().await, vec![*net.alice.node_id()]);
+    let ciphertext = konsensus_crypto::ratchet_message_to_bytes(&sessions_a.encrypt(net.bob.node_id(), b"paid cached-keysend recovery").await.unwrap());
+    let replacement = recovery_handover_replacement(&net, &env, ciphertext);
+    net.source.send(net.bob.node_id(), &replacement).await.unwrap();
+    let shown = tokio::time::timeout(EVENT_GUARD, net.ws_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(shown.plaintext.as_deref(), Some("paid cached-keysend recovery"));
+    assert_eq!(net.receipt_state(&replacement).await, Some(1));
+    assert_eq!(net.wallet.list_payments(100).await.unwrap().len(), 1, "the message is never paid again");
+    net.stop().await;
+    source_worker.await.unwrap();
+    target_worker.await.unwrap();
+}
+
+/// A RELAYED paid keysend whose session was lost: it does not arrive on the
+/// sender's own link, so it is not refused for admission. Its durable deferral
+/// opens repair standing on the sender's unadmitted direct link; the
+/// replacement, relayed again, is accepted once. No admission is bought.
+#[tokio::test]
+async fn recovery_reconnect_relayed_paid_keysend_recovers_without_readmission() {
+    let mut net = recovery_reconnect_receive_loop(recovery_reconnect_pricing(), true).await;
+    let env = recovery_reconnect_lost_session_envelope(&net).await;
+    let relay = recovery_relay(&net).await;
+    let sessions_a = Arc::new(std::mem::replace(&mut net.sessions_a, SessionManager::new(net.alice.clone())));
+    let source_db = Arc::new(konsensus_storage::SqliteStorage::in_memory().await.unwrap());
+    source_db.store_message(&env).await.unwrap();
+    source_db.prepare_delivery(&env.id, net.bob.node_id()).await.unwrap();
+    let source_worker = recovery_reconnect_start_session_handler(net.alice.clone(), sessions_a.clone(), net.source.clone(),
+        source_db, Arc::new(konsensus_lightning::MockLightningProvider::new()),
+        net._dir.path().join("source-session.jsonl"), net.shutdown.subscribe()).await;
+    let target_worker = recovery_reconnect_start_session_handler(net.bob.clone(), net.sessions_b.clone(), net.target.clone(),
+        net.db.clone(), net.wallet.clone(), net._dir.path().join("target-session.jsonl"), net.shutdown.subscribe()).await;
+    relay.send(net.bob.node_id(), &env).await.unwrap();
     tokio::time::timeout(EVENT_GUARD, async {
         loop {
             if net.source.connected_session_peers().await.contains(net.bob.node_id())
@@ -7690,11 +7853,12 @@ async fn recovery_reconnect_both_unprivileged_sides_recover_a_paid_keysend_witho
     assert!(!net.target.admission_paid_on_connection(net.alice.node_id()).await);
     let ciphertext = konsensus_crypto::ratchet_message_to_bytes(&sessions_a.encrypt(net.bob.node_id(), b"paid cached-keysend recovery").await.unwrap());
     let replacement = recovery_handover_replacement(&net, &env, ciphertext);
-    net.source.send(net.bob.node_id(), &replacement).await.unwrap();
+    relay.send(net.bob.node_id(), &replacement).await.unwrap();
     let shown = tokio::time::timeout(EVENT_GUARD, net.ws_rx.recv()).await.unwrap().unwrap();
     assert_eq!(shown.plaintext.as_deref(), Some("paid cached-keysend recovery"));
     assert_eq!(net.receipt_state(&replacement).await, Some(1));
     assert_eq!(net.wallet.list_payments(100).await.unwrap().len(), 1, "no second payment or readmission");
+    relay.shutdown();
     net.stop().await;
     source_worker.await.unwrap();
     target_worker.await.unwrap();
@@ -7723,9 +7887,11 @@ async fn recovery_reconnect_pending_paid_act_reauthorizes_repair_after_drop_befo
     use konsensus_message::ControlEvent;
     let mut net = recovery_reconnect_receive_loop(recovery_reconnect_pricing(), true).await;
     let env = recovery_reconnect_lost_session_envelope(&net).await;
+    // Relayed: not on Alice's own link, so not refused for admission.
+    let relay = recovery_relay(&net).await;
     let source_db = Arc::new(konsensus_storage::SqliteStorage::in_memory().await.unwrap());
     let operation = recovery_reconnect_journal_paid(&source_db, &env).await;
-    let verdict = net.verdict(&env).await;
+    let verdict = recovery_relayed_verdict(&net, &relay, &env).await;
     let ControlEvent::MessageRejected { reason, .. } = verdict else { panic!("expected paid deferral") };
     assert!(reason.starts_with("session_handover:"));
     // These are the same durable match and mark as the sender's control loop.
@@ -7785,7 +7951,7 @@ async fn recovery_reconnect_pending_paid_act_reauthorizes_repair_after_drop_befo
     next.last_sent_at = None;
     assert!(source_db.replace_outbox_envelope(&next, &env.id, &replacement, None).await.unwrap());
     source_db.mark_pending_sent(&replacement.id, net.bob.node_id()).await.unwrap();
-    net.source.send(net.bob.node_id(), &replacement).await.unwrap();
+    relay.send(net.bob.node_id(), &replacement).await.unwrap();
     let shown = tokio::time::timeout(EVENT_GUARD, net.ws_rx.recv()).await.unwrap().unwrap();
     assert_eq!(shown.plaintext.as_deref(), Some("paid cached-keysend recovery"));
     tokio::time::timeout(EVENT_GUARD, async {
@@ -7802,6 +7968,7 @@ async fn recovery_reconnect_pending_paid_act_reauthorizes_repair_after_drop_befo
     recovery_reconnect_reconnect(&net).await;
     assert!(net.source.connected_session_peers().await.is_empty(), "fulfilled act grants no future repair standing");
     assert!(net.target.connected_session_peers().await.is_empty(), "durable receipt retired the deferral");
+    relay.shutdown();
     net.stop().await;
     source_worker.await.unwrap();
     target_worker.await.unwrap();
@@ -7861,16 +8028,19 @@ async fn recovery_reconnect_outgoing_repair_standing_checks_generation_and_frame
     use konsensus_message::{Frame, Standing};
     let net = recovery_reconnect_receive_loop(recovery_reconnect_pricing(), true).await;
     let env = recovery_reconnect_lost_session_envelope(&net).await;
+    // Relayed: not on Alice's own link, so not refused for admission.
+    let relay = recovery_relay(&net).await;
     let since = net.target.connected_since(net.alice.node_id()).await.unwrap();
     let control = Frame::SessionAck.to_bytes().unwrap();
     assert!(net.target.send_raw_frame_on(net.alice.node_id(), since, Standing::SessionRepair, &control).await.is_err());
-    assert!(matches!(net.verdict(&env).await, konsensus_message::ControlEvent::MessageRejected { reason, .. } if reason.starts_with("session_handover:")));
+    assert!(matches!(recovery_relayed_verdict(&net, &relay, &env).await, konsensus_message::ControlEvent::MessageRejected { reason, .. } if reason.starts_with("session_handover:")));
     net.target.send_raw_frame_on(net.alice.node_id(), since, Standing::SessionRepair, &control).await.unwrap();
     let metadata = Frame::PriceQuery { kind: 1 }.to_bytes().unwrap();
     assert!(net.target.send_raw_frame_on(net.alice.node_id(), since, Standing::SessionRepair, &metadata).await.is_err());
     recovery_reconnect_reconnect(&net).await;
     assert!(!net.target.allow_session_repair(net.alice.node_id(), since, std::time::Instant::now() + std::time::Duration::from_secs(60)).await);
     assert!(net.target.send_raw_frame_on(net.alice.node_id(), since, Standing::SessionRepair, &control).await.is_err());
+    relay.shutdown();
     net.stop().await;
 }
 
@@ -7879,7 +8049,9 @@ async fn recovery_reconnect_deferral_expiry_ends_live_and_reconnected_standing()
     use konsensus_message::{ControlEvent, Frame, Standing};
     let net = recovery_reconnect_receive_loop(recovery_reconnect_pricing(), true).await;
     let env = recovery_reconnect_lost_session_envelope(&net).await;
-    assert!(matches!(net.verdict(&env).await, ControlEvent::MessageRejected { reason, .. } if reason.starts_with("session_handover:")));
+    // Relayed: not on Alice's own link, so not refused for admission.
+    let relay = recovery_relay(&net).await;
+    assert!(matches!(recovery_relayed_verdict(&net, &relay, &env).await, ControlEvent::MessageRejected { reason, .. } if reason.starts_with("session_handover:")));
     let since = net.target.connected_since(net.alice.node_id()).await.unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
     sqlx::query("UPDATE envelope_deferrals SET expires_at_ms = ?")
@@ -7899,6 +8071,7 @@ async fn recovery_reconnect_deferral_expiry_ends_live_and_reconnected_standing()
     assert!(!crate::session_handler::allow_paid_session_repair(net.db.as_ref(), net.bob.node_id(), net.alice.node_id(), &net.target, since).await);
     assert!(net.target.connected_session_peers().await.is_empty());
     assert!(!net.db.has_nonce(&env.nonce).await.unwrap());
+    relay.shutdown();
     net.stop().await;
 }
 
@@ -8117,4 +8290,53 @@ async fn free_call_reply_passes_the_receive_gate_only_when_bound_and_switched_on
     verify(true).await.expect("a bound free answer passes the receive gate");
     // Once only.
     assert!(verify(true).await.is_err(), "the same free reply was admitted twice");
+}
+
+/// A paid envelope from an unadmitted sender on its own link is refused for
+/// admission before anything takes its receipt (D7 P2).
+#[test]
+fn admission_required_first_only_for_the_senders_own_unadmitted_link() {
+    use konsensus_message::ReachabilityMode::{PriceOpen, Whitelist};
+    let alice = NodeIdentity::generate().unwrap().1;
+    let bob = NodeIdentity::generate().unwrap().1;
+    let relay = NodeIdentity::generate().unwrap().1;
+    let us = *bob.node_id();
+    let from = *alice.node_id();
+    let chat = make_envelope(&alice, us, konsensus_core::kind::KIND_CHAT, b"hi".to_vec());
+    let check = |mode, env: &konsensus_core::UkmEnvelope, from: &NodeId, at, now, relay_control| {
+        admission_required_first(mode, env, &us, from, at, now, relay_control)
+    };
+    assert!(check(PriceOpen, &chat, &from, false, false, false));
+    // Admitted when it arrived, or since: accepted as before.
+    assert!(!check(PriceOpen, &chat, &from, true, false, false));
+    assert!(!check(PriceOpen, &chat, &from, false, true, false));
+    // Only the sender's own link; relayed deliveries and relay control keep their rules.
+    assert!(!check(PriceOpen, &chat, relay.node_id(), false, false, false));
+    assert!(!check(PriceOpen, &chat, &from, false, false, true));
+    // Not in a whitelist mode.
+    assert!(!check(Whitelist, &chat, &from, false, false, false));
+    // Call blocks and hangups are exempt.
+    for kind in [konsensus_core::kind::KIND_CALL_BLOCK, konsensus_core::kind::KIND_CALL_HANGUP] {
+        let env = make_envelope(&alice, us, kind, b"{}".to_vec());
+        assert!(!check(PriceOpen, &env, &from, false, false, false), "kind {kind}");
+    }
+    // Free envelopes and envelopes for someone else are not this branch's.
+    let mut free = chat.clone();
+    free.payment_proof.amount_msat = 0;
+    assert!(!check(PriceOpen, &free, &from, false, false, false));
+    let other = make_envelope(&alice, *relay.node_id(), konsensus_core::kind::KIND_CHAT, b"hi".to_vec());
+    assert!(!check(PriceOpen, &other, &from, false, false, false));
+}
+
+/// A resend loop on one link writes one audit entry; a new link writes one more.
+#[test]
+fn admission_refusals_are_recorded_once_per_envelope_per_link() {
+    let mut refusals = AdmissionRefusals::default();
+    let id = MessageId::from_bytes([7; 32]);
+    let first = Some(std::time::Instant::now());
+    assert!(refusals.first(id, first));
+    for _ in 0..100 { assert!(!refusals.first(id, first)); }
+    let next = first.map(|t| t + std::time::Duration::from_secs(1));
+    assert!(refusals.first(id, next));
+    assert!(refusals.first(MessageId::from_bytes([8; 32]), next));
 }

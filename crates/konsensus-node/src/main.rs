@@ -2511,6 +2511,7 @@ async fn start_node_services<'a>(
 
     let nonce_cleanup_handle = tokio::spawn(housekeeping::run_nonce_cleanup(
         Arc::clone(node.storage()),
+        Some(Arc::clone(&audit_log)),
         node.shutdown_rx(),
     ));
 

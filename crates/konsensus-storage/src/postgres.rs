@@ -1190,6 +1190,39 @@ impl Storage for PostgresStorage {
             .execute(&self.pool).await?.rows_affected() == 1)
     }
 
+    async fn update_outbox_operation_dropping_pending(&self, op: &crate::OutboxOperation, message_id: &MessageId, recipient: &NodeId) -> Result<bool, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let applied = sqlx::query("UPDATE outbox_operations SET state = $1, payment_hash = $2, admission_payment_hash = $3, message_id = $4, settled_msat = $5, readmission_msat = $6, updated_at = $7, last_sent_at = $8, attempts = $9, last_error = $10, recovery = $11, accounting_pending = $12, recovery_compacted = $13, version = version + 1 WHERE operation_id = $14 AND version = $15")
+            .bind(&op.state)
+            .bind(&op.payment_hash)
+            .bind(&op.admission_payment_hash)
+            .bind(&op.message_id)
+            .bind(op.settled_msat)
+            .bind(op.readmission_msat)
+            .bind(op.updated_at)
+            .bind(op.last_sent_at)
+            .bind(op.attempts)
+            .bind(&op.last_error)
+            .bind(&op.recovery)
+            .bind(op.accounting_pending)
+            .bind(op.recovery_compacted)
+            .bind(&op.operation_id).bind(op.version)
+            .execute(&mut *tx).await?.rows_affected() == 1;
+        if !applied {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM pending_deliveries WHERE message_id = $1 AND recipient_id = $2")
+            .bind(message_id.to_hex())
+            .bind(recipient.to_hex())
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn list_outbox_operations_changed_since(&self, recipient: &str, since_ms: i64) -> Result<Vec<crate::OutboxOperation>, StorageError> {
+        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE updated_at >= $1 AND recipient = $2").bind(since_ms).bind(recipient).fetch_all(&self.pool).await?)
+    }
     async fn get_outbox_operation(&self, id: &str) -> Result<Option<crate::OutboxOperation>, StorageError> {
         Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE operation_id = $1").bind(id).fetch_optional(&self.pool).await?)
     }
@@ -1463,7 +1496,7 @@ impl Storage for PostgresStorage {
     }
 
     async fn defer_unreadable_envelope(&self, envelope: &UkmEnvelope) -> Result<bool, StorageError> {
-        use crate::traits::{deferral_now_ms, DEFERRAL_CLEANUP_BATCH, ENVELOPE_DEFERRAL_TTL_MS, MAX_DEFERRALS_PER_PROOF, MAX_DEFERRALS_PER_SENDER};
+        use crate::traits::{deferral_now_ms, ENVELOPE_DEFERRAL_TTL_MS, MAX_DEFERRALS_PER_PROOF, MAX_DEFERRALS_PER_SENDER};
         let id = envelope.id.to_hex();
         let sender = envelope.sender.to_hex();
         let ph = hex::encode(envelope.payment_proof.payment_hash);
@@ -1481,8 +1514,8 @@ impl Storage for PostgresStorage {
             .bind(&ph).execute(&mut *tx).await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 1))")
             .bind(&sender).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM envelope_deferrals WHERE message_id IN (SELECT message_id FROM envelope_deferrals WHERE expires_at_ms <= $1 ORDER BY expires_at_ms, message_id LIMIT $2)")
-            .bind(now).bind(i64::from(DEFERRAL_CLEANUP_BATCH)).execute(&mut *tx).await?;
+        // Expired rows are removed only by the recorded sweep
+        // (`take_expired_deferrals`); the limits below count live rows only.
         // Exact retries keep their original deadline and signed terms.
         sqlx::query("INSERT INTO envelope_deferrals (message_id, sender, payment_hash, recipient_type, recipient_id, amount_msat, expires_at_ms)
                 SELECT $1, $2, $3, $4, $5, $6, $7
@@ -1520,10 +1553,11 @@ impl Storage for PostgresStorage {
             .fetch_one(&self.pool).await.map_err(Into::into)
     }
 
-    async fn cleanup_expired_deferrals(&self, now_ms: i64, max: u32) -> Result<u64, StorageError> {
-        Ok(sqlx::query("DELETE FROM envelope_deferrals WHERE message_id IN (SELECT message_id FROM envelope_deferrals WHERE expires_at_ms <= $1 ORDER BY expires_at_ms, message_id LIMIT $2)")
+    async fn take_expired_deferrals(&self, now_ms: i64, max: u32) -> Result<Vec<crate::ExpiredDeferral>, StorageError> {
+        let rows: Vec<(String, String, i64)> = sqlx::query_as("DELETE FROM envelope_deferrals WHERE message_id IN (SELECT message_id FROM envelope_deferrals WHERE expires_at_ms <= $1 ORDER BY expires_at_ms, message_id LIMIT $2) RETURNING message_id, payment_hash, amount_msat")
             .bind(now_ms).bind(i64::from(max.min(crate::DEFERRAL_CLEANUP_BATCH)))
-            .execute(&self.pool).await?.rows_affected())
+            .fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(|(message_id, payment_hash, amount_msat)| crate::ExpiredDeferral { message_id, payment_hash, amount_msat }).collect())
     }
 
     async fn paid_envelope_status(&self, envelope: &UkmEnvelope) -> Result<Option<crate::PaidAcceptance>, StorageError> {
@@ -1560,6 +1594,12 @@ impl Storage for PostgresStorage {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn set_pending_retry_after(&self, peer: &NodeId, id: Option<&MessageId>, reason: &str, retry_after_ms: i64) -> Result<u64, StorageError> {
+        Ok(sqlx::query("UPDATE pending_deliveries SET retry_after_ms = $1 WHERE recipient_id = $2 AND ($3::TEXT IS NULL OR message_id = $3) AND state = 'pending' AND dispatched = 1 AND rejection_reason = $4")
+            .bind(retry_after_ms).bind(peer.to_hex()).bind(id.map(|id| id.to_hex())).bind(reason)
+            .execute(&self.pool).await?.rows_affected())
     }
 
     async fn is_pending_dispatched(&self, id: &MessageId, peer: &NodeId, sender: &NodeId) -> Result<bool, StorageError> {

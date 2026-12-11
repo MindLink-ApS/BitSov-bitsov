@@ -967,6 +967,21 @@ struct ReservationAuthority<'a> {
     in_memory: bool,
 }
 
+/// Who authorizes a re-admission's spend. Set only by server code, never
+/// from a request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReadmissionBasis {
+    /// The caller's own send (today's path): an open first-contact approval
+    /// for the recipient may authorize it, and is consumed only on success.
+    #[default]
+    Send,
+    /// Recovery of a stored operation: never reads or consumes approvals.
+    /// Allowed if the recipient has a grant budget OR `confirmed_first_contact`
+    /// (from the operation's stored record: its first send consumed an
+    /// approval). Always within the messaging per-call cap, never widened.
+    Operation { confirmed_first_contact: bool },
+}
+
 /// Consumed, single-use authorization. Its grant identity survives the handoff
 /// to reservation; neither replacement nor a different client can reuse it.
 #[derive(Debug, PartialEq, Eq)]
@@ -4088,12 +4103,14 @@ impl PairingService {
     /// again (after a reconnect), and for at most how much. `Ok(None)` for a
     /// contact the grant already budgets (a per-contact cap bounds it);
     /// `Ok(Some(max))` when the owner's one-time confirmation for exactly this
-    /// contact is pending. A stranger to this grant, with neither, is refused.
+    /// contact is pending (a send only, see [`ReadmissionBasis`]). A stranger
+    /// to this grant, with neither, is refused.
     fn readmission_basis(
         inner: &Inner,
         parent: &Reservation,
         recipient: &str,
         now: i64,
+        basis: ReadmissionBasis,
     ) -> Result<(u64, Option<u64>), BudgetRefusal> {
         let grant = inner
             .file
@@ -4107,7 +4124,8 @@ impl PairingService {
             })
             .ok_or(BudgetRefusal::NoGrant)?;
         let confirmed = inner.first_contact.get(&parent.client_id).filter(|p| {
-            !p.consumed
+            basis == ReadmissionBasis::Send
+                && !p.consumed
                 && p.grant.recipient == recipient
                 && p.epoch == grant.epoch
                 && p.budget_op_id == grant.op_id
@@ -4120,7 +4138,11 @@ impl PairingService {
             .budget
             .as_ref()
             .is_some_and(|b| b.per_recipient_msat.contains_key(recipient));
-        if !budgeted {
+        let own_first_contact = matches!(
+            basis,
+            ReadmissionBasis::Operation { confirmed_first_contact: true }
+        );
+        if !budgeted && !own_first_contact {
             return Err(BudgetRefusal::FirstContact(
                 "this contact has no budget in your grant, so paying admission to them again \
                  needs your one-time confirmation (POST /api/v1/pair/first-contact-grant) — \
@@ -4134,15 +4156,16 @@ impl PairingService {
     /// Check, without reserving, that the grant behind `parent` may pay a
     /// re-admission to `recipient` (see [`Self::reserve_readmission`]). Lets a
     /// send refuse before it asks the recipient for a quote.
-    pub fn readmission_allowed(
+    pub(crate) fn readmission_allowed(
         &self,
         parent: &Reservation,
         recipient: &str,
+        basis: ReadmissionBasis,
     ) -> Result<(), BudgetRefusal> {
         let recipient =
             crate::spend_budget::canonical_recipient(recipient).ok_or(BudgetRefusal::NoGrant)?;
         let inner = self.lock();
-        Self::readmission_basis(&inner, parent, &recipient, chrono::Utc::now().timestamp())
+        Self::readmission_basis(&inner, parent, &recipient, chrono::Utc::now().timestamp(), basis)
             .map(|_| ())
     }
 
@@ -4181,6 +4204,7 @@ impl PairingService {
             amount_msat,
             call_reserved_msat,
             operation,
+            ReadmissionBasis::Send,
         )
         .map(|(_, admission)| admission)
     }
@@ -4192,6 +4216,7 @@ impl PairingService {
     /// refused before any payment and a crash never keeps half of it.
     ///
     /// Returns the new call-reserved total and the admission reservation.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reserve_quoted_readmission(
         &self,
         parent: &Reservation,
@@ -4200,12 +4225,18 @@ impl PairingService {
         admission_all_in: u64,
         call_reserved_msat: u64,
         operation: Option<crate::spend_budget::OperationReservationLink>,
+        basis: ReadmissionBasis,
     ) -> Result<(u64, Reservation), BudgetRefusal> {
         let recipient =
             crate::spend_budget::canonical_recipient(recipient).ok_or(BudgetRefusal::NoGrant)?;
         let mut inner = self.lock();
-        let (epoch, confirmed) =
-            Self::readmission_basis(&inner, parent, &recipient, chrono::Utc::now().timestamp())?;
+        let (epoch, confirmed) = Self::readmission_basis(
+            &inner,
+            parent,
+            &recipient,
+            chrono::Utc::now().timestamp(),
+            basis,
+        )?;
         let grant_idx = inner
             .file
             .grants

@@ -461,7 +461,7 @@ pub(super) fn unpaid(op: &OutboxOperation, data: &Recovery) -> bool {
 /// payment (`Recovery::readmission_spent_msat`). A row written before that
 /// ledger existed falls back to the aggregate estimate; the larger of the two
 /// is used, so the remaining budget is never overstated.
-fn readmission_spent(state: &AppState, op: &OutboxOperation, data: &Recovery) -> u64 {
+pub(super) fn readmission_spent(state: &AppState, op: &OutboxOperation, data: &Recovery) -> u64 {
     let principal = u64::try_from(op.readmission_msat).unwrap_or(u64::MAX);
     if principal == 0 {
         return 0;
@@ -598,10 +598,8 @@ async fn deliver(state: &Arc<AppState>, mut op: OutboxOperation, peer: NodeId) -
     // its own price counts against that total before admission is paid.
     // A re-admission quote that prices the message at zero is refused before
     // admission is paid: no admission is settled for a message left unsent.
-    let readmission = super::super::compose::Readmission::for_cap(Some(total_left))
-        .with_message_ceiling(terms.max_recipient_msat)
-        .requiring_paid_message();
-    let readmission = if kind == konsensus_core::kind::KIND_CHAT { readmission } else { readmission.allow_non_chat_within_cap() };
+    let confirmed_first_contact = data.spend_limits.as_ref().is_some_and(|l| l.confirmed_first_contact);
+    let readmission = held_readmission(kind, total_left, terms.max_recipient_msat, confirmed_first_contact);
     let mut charge = super::super::compose::FirstContactCharge::for_operation(operation.clone());
     let paid = super::super::compose::create_metered_payment_proof(
         state, price, &peer, &debit, &readmission, Some(kind), &mut charge, Some(&tip),
@@ -699,6 +697,44 @@ async fn payment_failed(state: &AppState, operation: &Operation, error: ApiError
     op.last_error = Some(error.to_string());
     encode(&mut op, &data)?;
     save(state, &mut op).await
+}
+
+/// How a held message pays admission again at delivery. Delivery is a
+/// background sweep of a message consented at compose, so its spend is
+/// authorized by the operation, never by an open first-contact approval
+/// (which only the owner's next send may use).
+fn held_readmission(
+    kind: u16,
+    total_left: u64,
+    message_ceiling: Option<u64>,
+    confirmed_first_contact: bool,
+) -> super::super::compose::Readmission {
+    let readmission = super::super::compose::Readmission::for_cap(Some(total_left))
+        .with_message_ceiling(message_ceiling)
+        .requiring_paid_message()
+        .with_basis(crate::pairing::ReadmissionBasis::Operation { confirmed_first_contact });
+    if kind == konsensus_core::kind::KIND_CHAT { readmission } else { readmission.allow_non_chat_within_cap() }
+}
+
+#[cfg(test)]
+mod readmission_basis_tests {
+    use super::*;
+    use crate::pairing::ReadmissionBasis;
+
+    #[test]
+    fn held_delivery_readmits_as_its_operation_never_as_a_send() {
+        for kind in [konsensus_core::kind::KIND_CHAT, konsensus_core::kind::KIND_FILE_REF] {
+            assert_eq!(
+                held_readmission(kind, 10_000, Some(2_000), false).basis(),
+                ReadmissionBasis::Operation { confirmed_first_contact: false },
+                "kind {kind}"
+            );
+        }
+        assert_eq!(
+            held_readmission(konsensus_core::kind::KIND_CHAT, 10_000, None, true).basis(),
+            ReadmissionBasis::Operation { confirmed_first_contact: true },
+        );
+    }
 }
 
 #[cfg(test)]
