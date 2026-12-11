@@ -869,3 +869,20 @@ async fn an_answer_before_any_table_is_carried_into_the_first() {
     cache.update(peer, categories_only(), 886_001, 0, 0.0).await;
     assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_CALL_BLOCK).await, Some(50));
 }
+
+#[tokio::test]
+async fn a_long_form_answer_is_carried_only_while_seconds_old() {
+    // Long-form goes by keysend at the price the sender holds, and an older
+    // peer's long-form tariff is not in its table: only a table crossing the
+    // answer on the wire keeps it. Past that it is asked again.
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(16);
+    cache.update(peer, categories_only(), 886_000, 0, 0.0).await;
+    cache.update_kind_price(peer, konsensus_core::kind::KIND_LONGFORM, 3_000, 886_000).await;
+    cache.update(peer, categories_only(), 886_001, 0, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_LONGFORM).await, Some(3_000), "crossed on the wire");
+    let past = Instant::now() - std::time::Duration::from_secs(CARRIED_ANSWER_MAX_AGE_SECS + 1);
+    cache.kind_answers.write().await.insert((peer, konsensus_core::kind::KIND_LONGFORM), past);
+    cache.update(peer, categories_only(), 886_002, 0, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_LONGFORM).await, None, "asked again");
+}

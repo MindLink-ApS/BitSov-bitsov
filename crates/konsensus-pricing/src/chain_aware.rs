@@ -789,6 +789,10 @@ impl PricingEngine for ChainAwarePricingEngine {
         self.base_engine.category_price_overrides()
     }
 
+    fn publishes_every_own_tariff_key(&self) -> bool {
+        self.base_engine.publishes_every_own_tariff_key()
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
