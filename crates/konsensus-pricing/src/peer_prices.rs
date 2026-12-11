@@ -205,7 +205,16 @@ impl PeerPriceCache {
         // into) and the kind's category price is unchanged. Otherwise it is
         // dropped and asked again.
         let mut prices = prices;
+        // Clamp trust_discount to valid range [0.0, MAX_TRUST_DISCOUNT]
+        let clamped_discount = trust_discount.clamp(0.0, MAX_TRUST_DISCOUNT);
         if let Some(old) = entries.get(&peer_id) {
+            // The payable price is the answer under the entry's discount and
+            // floor: carried under different ones it would be a price the
+            // peer never quoted (paid, then refused). Fail closed: carry only
+            // while both are unchanged (a call block takes no discount).
+            let floor_unchanged = old.prices.get(ADMISSION_FLOOR_KEY) == prices.get(ADMISSION_FLOOR_KEY);
+            #[allow(clippy::float_cmp)]
+            let discount_unchanged = old.trust_discount == clamped_discount;
             let answers = self.kind_answers.read().await;
             for kind in crate::static_pricing::OWN_TARIFF_KINDS {
                 let key = kind_key(kind);
@@ -216,15 +225,15 @@ impl PeerPriceCache {
                 // An entry made from the answer alone has no category price to
                 // compare: nothing shows a change, and the age bound holds.
                 let category_unchanged = old.prices.get(&category).is_none_or(|was| prices.get(&category) == Some(was));
-                if !prices.contains_key(&key) && fresh && category_unchanged {
+                let context_unchanged =
+                    floor_unchanged && (discount_unchanged || kind == konsensus_core::kind::KIND_CALL_BLOCK);
+                if !prices.contains_key(&key) && fresh && category_unchanged && context_unchanged {
                     if let Some(price) = old.prices.get(&key) {
                         prices.insert(key, *price);
                     }
                 }
             }
         }
-        // Clamp trust_discount to valid range [0.0, MAX_TRUST_DISCOUNT]
-        let clamped_discount = trust_discount.clamp(0.0, MAX_TRUST_DISCOUNT);
         let entry = PeerPriceEntry {
             prices,
             block_height,
