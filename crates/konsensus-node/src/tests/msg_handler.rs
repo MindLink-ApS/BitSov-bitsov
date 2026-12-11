@@ -1569,8 +1569,9 @@ async fn whitelist_read_guard_released_before_gate_await() {
 
     // PROOF: a registry writer acquires the write lock while verify() is pending.
     // If the read guard were held across the await, this would block until the
-    // gate finished; assert it completes well within a generous timeout.
-    let write_acquired = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    // gate finished, and the gate is only released below; assert it completes
+    // within the hang guard.
+    let write_acquired = tokio::time::timeout(EVENT_GUARD, async {
         let mut w = registry.write().await;
         w.remove(&sender); // a real mutation: revoke the peer mid-verification
     })
@@ -1727,7 +1728,10 @@ async fn rejected_envelope_disclosures(privileged: bool) {
     tokio::time::timeout(EVENT_GUARD, checked_price.notified())
         .await
         .unwrap();
-    let response = tokio::time::timeout(Duration::from_millis(200), source.recv_control()).await;
+    // A privileged peer must get its rejection: an event wait. An unpaid
+    // stranger must get nothing: a short wait that should time out.
+    let wait = if privileged { EVENT_GUARD } else { Duration::from_millis(200) };
+    let response = tokio::time::timeout(wait, source.recv_control()).await;
     shutdown.send(true).unwrap();
     worker.await.unwrap();
     source.shutdown();
@@ -7546,7 +7550,9 @@ async fn unpaid_repair_wait_keeps_control_loop_live(hold_connection: bool) {
     healthy.send_frame(net.bob.node_id(), &Frame::RequestInvoice {
         request_id: "other-peer".into(), amount_msat: 1000, purpose: "konsensus message".into(),
     }).await.unwrap();
-    let response = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    // The blocked query is only released below, so a stall here would last
+    // until then: the hang guard is enough to catch it.
+    let response = tokio::time::timeout(EVENT_GUARD, async {
         loop {
             if let Some(ControlEvent::InvoiceErrorReceived { request_id, reason, .. }) = healthy.recv_control().await {
                 assert_eq!(request_id, "other-peer");
@@ -7557,7 +7563,7 @@ async fn unpaid_repair_wait_keeps_control_loop_live(hold_connection: bool) {
     }).await;
     // Shutdown must also finish with the reconnect query still blocked.
     net.shutdown.send(true).unwrap();
-    let stopped = tokio::time::timeout(std::time::Duration::from_secs(1), worker).await;
+    let stopped = tokio::time::timeout(EVENT_GUARD, worker).await;
     drop(held);
     if let Some(task) = blocked { task.abort(); let _ = task.await; }
     healthy.shutdown();
