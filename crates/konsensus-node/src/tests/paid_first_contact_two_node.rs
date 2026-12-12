@@ -1158,7 +1158,7 @@ async fn pair_with_prices(
     .await;
     let payee = start_node(NodeSpec {
         identity: payee_id, whitelist: payee_list, ledger: &ledger_path, name: "payee",
-        balance_msat: 0, wallet: payee_wallet, peer: None, data_dir: None, session_store: None, pricing: payee_pricing,
+        balance_msat: 0, wallet: payee_wallet, peer: None, data_dir: None, session_store: None, pricing: payee_pricing.clone(),
     })
     .await;
     // The payee issues no admission quote in its first second (F1 quarantine).
@@ -1176,9 +1176,12 @@ async fn pair_with_prices(
     .await
     .unwrap();
     if prices_known {
-        for (node, contact) in [(&payer, payee_node), (&payee, payer_node)] {
-            crate::session_handler::seed_contact_prices(&node.peer_prices, contact, &pricing, height).await;
-        }
+        // The payer holds the payee's table as the payee publishes it: from
+        // its own engine when it runs one (an older contact's included).
+        let payee_table: &dyn konsensus_core::traits::pricing::PricingEngine =
+            payee_pricing.as_deref().unwrap_or(&pricing);
+        crate::session_handler::seed_contact_prices(&payer.peer_prices, payee_node, payee_table, height).await;
+        crate::session_handler::seed_contact_prices(&payee.peer_prices, payer_node, &pricing, height).await;
     }
     let pair = Pair {
         payer,
@@ -2897,6 +2900,54 @@ async fn o1_long_form_to_an_older_contact_pays_its_own_tariff_and_is_delivered()
         vec![CHAT_MSAT, CHAT_MSAT, LEGACY_LONGFORM_MSAT, LEGACY_LONGFORM_MSAT, RAISED_LONGFORM_MSAT],
         "asked again and paid the raised tariff"
     );
+    assert_eq!(net.payee.received_in().await, net.payer.paid_out().await, "paid is received");
+    net.stop();
+}
+
+/// A pair that starts with the older contact's table already held (the
+/// fixture fills it from the contact's own engine): that table has no
+/// long-form key even though long-form has a tariff of its own there, so the
+/// sender asks the contact before it pays, pays exactly its answer, and the
+/// message is delivered once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn o2_a_held_older_contact_table_still_makes_the_sender_ask_for_long_form() {
+    let legacy = Arc::new(LegacyPricing {
+        inner: konsensus_pricing::StaticPricingEngine::new(konsensus_pricing::StaticPricingConfig {
+            chat_msat: CHAT_MSAT,
+            ..Default::default()
+        }),
+        longform: Arc::new(std::sync::atomic::AtomicU64::new(LEGACY_LONGFORM_MSAT)),
+    });
+    // The case that matters: long-form IS one of the contact's overridden
+    // kinds, and its table still names no long-form key.
+    assert!(
+        konsensus_core::traits::pricing::PricingEngine::category_price_overrides(legacy.as_ref())
+            .unwrap()
+            .contains(&konsensus_core::kind::KIND_LONGFORM),
+        "long-form differs from chat at the older contact"
+    );
+    let mut net = pair_with_prices(Shape::CardOnly, Order::PayerHigher, Wallet::Plain, Wallet::Plain, None, true, Some(legacy.clone())).await;
+    let payee = net.payee.id;
+    let held = net.payer.peer_prices.get_peer_entry(&payee).await.expect("the payee's table is held");
+    assert!(!held.prices.contains_key("kind:1"), "held as the older contact publishes it, no long-form key: {:?}", held.prices);
+    let published = konsensus_pricing::peer_prices::build_price_table(legacy.as_ref()).await;
+    for (key, price) in &published {
+        assert_eq!(held.prices.get(key), Some(price), "held {key} as published");
+    }
+    assert!(net.payer.peer_prices.kind_answered_at(&payee, konsensus_core::kind::KIND_LONGFORM).await.is_none());
+
+    let (status, body) = net.payer.compose(&payee, "hello").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    net.payee.delivered_once("hello").await;
+    let (status, body) = net.payer.compose_kind(&payee, "long form", konsensus_core::kind::KIND_LONGFORM).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(body["state"], "failed_paid", "{body}");
+    net.payee.delivered_once("long form").await;
+    assert!(
+        net.payer.peer_prices.kind_answered_at(&payee, konsensus_core::kind::KIND_LONGFORM).await.is_some(),
+        "the sender asked the older contact for long-form"
+    );
+    assert_eq!(net.payer.paid_out().await.last(), Some(&LEGACY_LONGFORM_MSAT), "its own tariff, never chat's");
     assert_eq!(net.payee.received_in().await, net.payer.paid_out().await, "paid is received");
     net.stop();
 }

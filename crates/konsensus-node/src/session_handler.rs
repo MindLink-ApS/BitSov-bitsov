@@ -3699,28 +3699,15 @@ pub(crate) async fn seed_contact_prices(
     contact_pricing: &dyn konsensus_core::traits::pricing::PricingEngine,
     height: u64,
 ) {
-    use konsensus_core::kind::KindCategory::*;
-    let mut prices = std::collections::HashMap::new();
-    for category in [
-        Communication, StructuredData, FilesMedia, Collaboration, RealTimeSignaling,
-        WebContent, Storage, Control, AppExtension,
-    ] {
-        let price = contact_pricing.get_category_price_msat(category).await.unwrap();
-        prices.insert(konsensus_pricing::peer_prices::category_to_string(category), price);
-    }
-    // As the contact publishes it (see `build_price_table`): each kind with a
-    // tariff of its own under its key, never priced at its category. A
-    // contact on the older scheme publishes only its overridden kinds.
-    let own_tariff_kinds: Vec<u16> = if contact_pricing.publishes_every_own_tariff_key() {
-        konsensus_pricing::static_pricing::OWN_TARIFF_KINDS.to_vec()
-    } else {
-        contact_pricing.category_price_overrides().unwrap_or_default()
-    };
-    for kind in own_tariff_kinds {
-        if let Ok(price) = contact_pricing.get_price_msat(kind).await {
-            prices.insert(konsensus_pricing::peer_prices::kind_key(kind), price);
-        }
-    }
+    // Exactly the table the contact publishes (`build_price_table`): every
+    // own-tariff kind under its key, or, for a contact on an older release,
+    // a call kind only when it differs and never long-form, so a sender
+    // still asks such a contact for long-form.
+    let mut prices = konsensus_pricing::peer_prices::build_price_table(contact_pricing).await;
+    // The fixtures also held the storage category's price; keep it.
+    let storage = konsensus_core::kind::KindCategory::Storage;
+    let price = contact_pricing.get_category_price_msat(storage).await.unwrap();
+    prices.insert(konsensus_pricing::peer_prices::category_to_string(storage), price);
     cache.update(peer, prices, height, 0, 0.0).await;
 }
 
