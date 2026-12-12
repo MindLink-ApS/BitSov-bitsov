@@ -510,7 +510,7 @@ async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Durat
                     ControlEvent::PorchQuote { peer_id, frame, privileged, source_ip } => {
                         match *frame {
                             Frame::PorchQuoteRequest { request_id, path } => {
-                                use konsensus_core::payloads::content::{is_porch_path, PageStatus, PORCH_CARD_PATH};
+                                use konsensus_core::payloads::content::{is_porch_path, PageStatus, PORCH_CARD_PATH, SURF_BUNDLE_PATH};
                                 if request_id.len() > 64 || !is_porch_path(&path) { continue; }
                                 if !privileged {
                                     if porch_refusals.permit(source_ip, tokio::time::Instant::now()) {
@@ -531,6 +531,10 @@ async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Durat
                                 entry.1 += 1;
                                 let mut status = if path == PORCH_CARD_PATH {
                                     if front_door.card.lock().await.is_some() { PageStatus::Ok } else { PageStatus::NotFound }
+                                } else if path == SURF_BUNDLE_PATH {
+                                    // Mesh surf v0: contacts only (the owner's peer list).
+                                    let is_contact = peer_registry.read().await.contains(&peer_id);
+                                    content_server.as_ref().map_or(PageStatus::NotFound, |cs| cs.surf_status(is_contact))
                                 } else {
                                     content_server.as_ref().map_or(PageStatus::NotFound, |cs| cs.page_status(&path))
                                 };

@@ -19,8 +19,9 @@ use tracing::{debug, warn};
 
 use konsensus_core::front_door::FrontDoorCard;
 use konsensus_core::payloads::content::{
-    is_site_page, ManifestPage, PageRequest, PageResponse, PageStatus, WebManifest,
-    MAX_PORCH_BODY_BYTES,
+    is_site_page, surf_page_type, ManifestPage, PageRequest, PageResponse, PageStatus,
+    SurfBundle, SurfBundleError, SurfPage, WebManifest, MAX_PORCH_BODY_BYTES, MAX_SURF_PAGES,
+    MAX_SURF_TITLE_BYTES, SURF_BUNDLE_CONTENT_TYPE, SURF_BUNDLE_VERSION, SURF_INDEX_PATH,
 };
 
 /// Default and largest file size served: the porch body cap.
@@ -87,6 +88,18 @@ pub struct ContentServerConfig {
     pub cache_seconds: u64,
     /// Site name for the web manifest.
     pub site_name: String,
+    /// Mesh surf v0 (docs/design/MESH-SURF-V0.md): the bundle served to
+    /// contacts at `/surf.json`. `None` (the default) serves no bundle.
+    pub surf: Option<SurfServeConfig>,
+}
+
+/// Where the surf bundle comes from.
+#[derive(Debug, Clone)]
+pub struct SurfServeConfig {
+    /// Directory of flat `.md` / `.txt` pages; `index.md` is required.
+    pub dir: PathBuf,
+    /// Title shown in the reader's header (cut to the bundle's title cap).
+    pub title: String,
 }
 
 impl Default for ContentServerConfig {
@@ -96,6 +109,7 @@ impl Default for ContentServerConfig {
             max_file_size: DEFAULT_MAX_FILE_SIZE,
             cache_seconds: 300,
             site_name: "BitSov Node".to_string(),
+            surf: None,
         }
     }
 }
@@ -370,6 +384,149 @@ impl ContentServer {
         manifest
     }
 
+    /// Mesh surf v0: the bundle this node serves, built fresh from its
+    /// directory, or the status a read of it gets. Metadata is checked before
+    /// any file is read, so an oversize directory is refused without reading
+    /// it; at most one porch reply's worth of bytes is ever read.
+    ///
+    /// `NotFound` when surf is off, the directory is missing, or there is no
+    /// `index.md`; `PayloadTooLarge` when the pages do not fit one porch reply
+    /// or there are more than [`MAX_SURF_PAGES`].
+    pub fn surf_bundle(&self) -> Result<SurfBundle, PageStatus> {
+        let Some(surf) = &self.config.surf else {
+            return Err(PageStatus::NotFound);
+        };
+        let Ok(entries) = std::fs::read_dir(&surf.dir) else {
+            return Err(PageStatus::NotFound);
+        };
+        // Pass 1, metadata only: which pages, and do their raw bytes fit?
+        let mut found: Vec<(String, PathBuf)> = Vec::new();
+        let mut raw_total: u64 = 0;
+        for entry in entries.flatten() {
+            let path = format!("/{}", entry.file_name().to_string_lossy());
+            if surf_page_type(&path).is_none() {
+                continue;
+            }
+            let Ok(resolved) = resolve_in(&surf.dir, &path) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(&resolved) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 {
+                continue;
+            }
+            if found.len() >= MAX_SURF_PAGES {
+                return Err(PageStatus::PayloadTooLarge);
+            }
+            raw_total = raw_total.saturating_add(meta.len());
+            if raw_total > MAX_PORCH_BODY_BYTES as u64 {
+                return Err(PageStatus::PayloadTooLarge);
+            }
+            found.push((path, resolved));
+        }
+        // The index first, the rest by name, so the bundle is deterministic.
+        found.sort_by(|(a, _), (b, _)| {
+            (a != SURF_INDEX_PATH, a.as_str()).cmp(&(b != SURF_INDEX_PATH, b.as_str()))
+        });
+        if found.first().map(|(p, _)| p.as_str()) != Some(SURF_INDEX_PATH) {
+            return Err(PageStatus::NotFound);
+        }
+        // Pass 2: read the pages (together at most one porch reply).
+        let mut pages = Vec::with_capacity(found.len());
+        for (path, resolved) in found {
+            let mut body = String::new();
+            let read = std::fs::File::open(&resolved).and_then(|f| {
+                f.take(MAX_PORCH_BODY_BYTES as u64 + 1)
+                    .read_to_string(&mut body)
+            });
+            if let Err(error) = read {
+                warn!(%path, %error, "surf page unreadable");
+                return Err(PageStatus::InternalError);
+            }
+            let content_type = surf_page_type(&path).unwrap_or("text/plain").to_string();
+            pages.push(SurfPage {
+                path,
+                content_type,
+                body,
+            });
+        }
+        let bundle = SurfBundle {
+            v: SURF_BUNDLE_VERSION,
+            title: truncate_utf8(&surf.title, MAX_SURF_TITLE_BYTES),
+            pages,
+        };
+        match bundle.to_body() {
+            Ok(_) => Ok(bundle),
+            Err(SurfBundleError::TooLarge(_) | SurfBundleError::TooManyPages) => {
+                Err(PageStatus::PayloadTooLarge)
+            }
+            Err(error) => {
+                warn!(%error, "surf bundle not servable");
+                Err(PageStatus::InternalError)
+            }
+        }
+    }
+
+    /// Mesh surf v0 availability for one reader, before payment. Contacts
+    /// only: a reader the owner has not listed is `Forbidden`, without
+    /// reading the directory.
+    pub fn surf_status(&self, is_contact: bool) -> PageStatus {
+        if self.config.surf.is_none() {
+            return PageStatus::NotFound;
+        }
+        if !is_contact {
+            return PageStatus::Forbidden;
+        }
+        match self.surf_bundle() {
+            Ok(_) => PageStatus::Ok,
+            Err(status) => status,
+        }
+    }
+
+    /// Mesh surf v0 reply to a paid read of the bundle. A reader that is not
+    /// a contact, or a bundle that stopped fitting after the quote, gets the
+    /// status and no pages.
+    pub fn surf_response(&self, request_id: String, is_contact: bool) -> PageResponse {
+        let refusal = |status: PageStatus, body: &str| PageResponse {
+            request_id: request_id.clone(),
+            status,
+            content_type: String::new(),
+            body: body.to_string(),
+            cache_seconds: 0,
+            is_complete: true,
+            chunk_index: 0,
+            total_chunks: 1,
+        };
+        if self.config.surf.is_none() {
+            return not_found(request_id);
+        }
+        if !is_contact {
+            return refusal(PageStatus::Forbidden, "Contacts only");
+        }
+        let bundle = match self.surf_bundle() {
+            Ok(bundle) => bundle,
+            Err(PageStatus::NotFound) => return not_found(request_id),
+            Err(PageStatus::PayloadTooLarge) => {
+                return refusal(PageStatus::PayloadTooLarge, "Content too large")
+            }
+            Err(status) => return refusal(status, "Internal error"),
+        };
+        match bundle.to_body() {
+            Ok(body) => PageResponse {
+                request_id,
+                status: PageStatus::Ok,
+                content_type: SURF_BUNDLE_CONTENT_TYPE.to_string(),
+                body,
+                cache_seconds: self.config.cache_seconds,
+                is_complete: true,
+                chunk_index: 0,
+                total_chunks: 1,
+            },
+            Err(_) => refusal(PageStatus::PayloadTooLarge, "Content too large"),
+        }
+    }
+
     /// Validate a request path for traversal attacks.
     ///
     /// Defense-in-depth: checks for `..` in both raw and percent-decoded forms.
@@ -420,47 +577,7 @@ impl ContentServer {
     /// Resolve a request path to a filesystem path, verifying it stays
     /// within the content directory.
     fn resolve_path(&self, path: &str) -> Result<PathBuf, PageStatus> {
-        let normalized = path.trim_start_matches('/');
-
-        // Build the candidate path
-        let candidate = self.config.content_dir.join(normalized);
-
-        // Canonicalize both paths and verify containment
-        let root = match self.config.content_dir.canonicalize() {
-            Ok(r) => r,
-            Err(_) => return Err(PageStatus::InternalError),
-        };
-
-        let resolved = match candidate.canonicalize() {
-            Ok(r) => r,
-            Err(_) => {
-                // If the candidate is a symlink that can't be resolved
-                // (broken symlink or target doesn't exist), treat as
-                // Forbidden — it's a symlink pointing outside or to a
-                // non-existent target, not a missing content file.
-                if candidate.is_symlink() {
-                    warn!(
-                        path = %path,
-                        candidate = %candidate.display(),
-                        "symlink target unresolvable — blocked"
-                    );
-                    return Err(PageStatus::Forbidden);
-                }
-                return Err(PageStatus::NotFound);
-            }
-        };
-
-        if !resolved.starts_with(&root) {
-            warn!(
-                path = %path,
-                resolved = %resolved.display(),
-                root = %root.display(),
-                "path resolved outside content root — blocked"
-            );
-            return Err(PageStatus::Forbidden);
-        }
-
-        Ok(resolved)
+        resolve_in(&self.config.content_dir, path)
     }
 
     /// Extract the H1 title from a markdown file.
@@ -497,6 +614,52 @@ impl ContentServer {
             _ => "text/plain".to_string(),
         }
     }
+}
+
+/// Resolve a request path to a file under `root`, verifying it stays within
+/// `root` after symlinks are followed.
+fn resolve_in(root_dir: &Path, path: &str) -> Result<PathBuf, PageStatus> {
+    let normalized = path.trim_start_matches('/');
+
+    // Build the candidate path
+    let candidate = root_dir.join(normalized);
+
+    // Canonicalize both paths and verify containment
+    let root = match root_dir.canonicalize() {
+        Ok(r) => r,
+        Err(_) => return Err(PageStatus::InternalError),
+    };
+
+    let resolved = match candidate.canonicalize() {
+        Ok(r) => r,
+        Err(_) => {
+            // If the candidate is a symlink that can't be resolved
+            // (broken symlink or target doesn't exist), treat as
+            // Forbidden — it's a symlink pointing outside or to a
+            // non-existent target, not a missing content file.
+            if candidate.is_symlink() {
+                warn!(
+                    path = %path,
+                    candidate = %candidate.display(),
+                    "symlink target unresolvable — blocked"
+                );
+                return Err(PageStatus::Forbidden);
+            }
+            return Err(PageStatus::NotFound);
+        }
+    };
+
+    if !resolved.starts_with(&root) {
+        warn!(
+            path = %path,
+            resolved = %resolved.display(),
+            root = %root.display(),
+            "path resolved outside content root — blocked"
+        );
+        return Err(PageStatus::Forbidden);
+    }
+
+    Ok(resolved)
 }
 
 fn truncate_utf8(value: &str, max_bytes: usize) -> String {
