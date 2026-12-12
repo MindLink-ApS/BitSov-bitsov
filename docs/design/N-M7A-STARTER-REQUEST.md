@@ -311,7 +311,7 @@ Verification runs before the owner can have spent anything from the channel, and
 | Layer | Rule |
 |---|---|
 | Startup, both roles | `[starter] enabled` or `[starter_hub] enabled` requires an LDK backend with `bitcoin_network()` ∈ {`signet`, `regtest`} (`konsensus-node/src/config.rs:820`). Anything else (mainnet, testnet, or a backend that states no network) is a startup config error, `starter_network_not_allowed` |
-| Mainnet flag | `allow_mainnet` exists in both sections and defaults to `false`. `true` is **rejected at startup** in this release with `starter_mainnet_not_approved`. Lifting it is a code change after the owner says GO, and it also requires idle reclaim to exist |
+| Mainnet flag | `allow_mainnet` exists in both sections and defaults to `false`. `true` is **rejected at startup** in this release with `starter_mainnet_not_approved`. Lifting it is a code change after a maintainer decision, and it also requires idle reclaim to exist |
 | Newcomer POST | Re-checks the network → `not_dispatched / network_not_allowed` |
 | Hub, per request | `request.network` must equal the hub's network; checked again immediately before `open_channel_with_funding` |
 | Regtest | Allowed only so the E2E fixtures can run; documented as test-only |
@@ -388,12 +388,12 @@ Out of scope: idle reclaim (not needed on signet, **required before mainnet**), 
 
 ## 12. Decision log
 
-| Date (CST) | Question | Decision | By |
-|---|---|---|---|
-| 21 Oct 2026, 10:38 | **Signet hub and funder** (was open question 1) | The dedicated, non-lockable signet hub is the GCP `beta` signet VM, which already hubs the beta/Carol/Dave mesh. If beta is gone or unfit, fall back to a new small GCP VM. **Never** the Pi (the owner's lockable node) and **never** the Umbrel. MindLink funds it from signet faucets plus its own signet wallets; operators may top it up on their own (signet coins have no value). Budget: the 2,000,000-sat lifetime cap + 25,000-sat anchor reserve per channel + fees. | Owner-delegated (explicit GO 10:33) |
-| 21 Oct 2026, 10:38 | **Mainnet** (was open question 2) | `allow_mainnet` stays hard-refused; this lane changes nothing. Shape for later: (a) the funding vehicle is MindLink's own hub node wallet, never a user's; (b) the gift is 10,000 sats per new person, one channel per node, daily cap unchanged; (c) **cooperative-only** reclaim (as T4a defines it, so it stays non-custodial) after 90 days with no outbound activity, and reclaim must be built and tested on signet before any mainnet switch; (d) going live on mainnet is a separate owner GO, because it sends sats to external nodes. | Owner-delegated (explicit GO 10:33) |
+| Date | Question | Decision |
+|---|---|---|
+| 21 Oct 2026 | **Signet hub and funder** (was open question 1) | The dedicated, non-lockable signet hub is the GCP `beta` signet VM, which already hubs the beta/Carol/Dave mesh. If beta is gone or unfit, fall back to a new small GCP VM. **Never** an operator's personal node and **never** a home appliance node. MindLink funds it from signet faucets plus its own signet wallets; operators may top it up on their own (signet coins have no value). Budget: the 2,000,000-sat lifetime cap + 25,000-sat anchor reserve per channel + fees. |
+| 21 Oct 2026 | **Mainnet** (was open question 2) | `allow_mainnet` stays hard-refused; this change does not alter it. Shape for later: (a) the funding vehicle is MindLink's own hub node wallet, never a user's; (b) the gift is 10,000 sats per new person, one channel per node, daily cap unchanged; (c) **cooperative-only** reclaim (as T4a defines it, so it stays non-custodial) after 90 days with no outbound activity, and reclaim must be built and tested on signet before any mainnet switch; (d) going live on mainnet is a separate maintainer decision, because it sends sats to external nodes. |
 
-No open questions remain for signet. Mainnet stays behind (c) and (d), and the 20-per-day cap is re-checked at the mainnet GO.
+No open questions remain for signet. Mainnet stays behind (c) and (d), and the 20-per-day cap is re-checked at the mainnet decision.
 
 ### PR-2 implementation follow-ups: channel evidence and retries
 

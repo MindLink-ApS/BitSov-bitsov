@@ -128,7 +128,7 @@ lnd::tests::verify_payment_settled_returns_ok
 
 An independent read-only review found and prompted fixes for startup 429 retry
 classification, reservation-lookup cooldown sharing, and aborted broadcast worker
-retention. Subsequent review verdicts rejected the unbounded shared
+retention. Later review rejected the unbounded shared
 cooldown; one review also identified the incorrect funding-status endpoint. The fix
 round below supersedes the initial review outcome.
 
@@ -138,8 +138,7 @@ was relaxed, and no live incident resolution is asserted.
 
 ## Review fix round (3 October 2026)
 
-The two supplied verdicts and the existing d9ef270 sanity-log item 22 were read
-locally. No live backend checks were performed. The corrected fixtures first
+No live backend checks were performed. The corrected fixtures first
 failed on the old endpoint, unbounded header, and sequential broadcast worker.
 
 Changes verified:
