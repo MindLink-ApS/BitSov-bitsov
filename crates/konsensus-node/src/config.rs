@@ -1972,14 +1972,22 @@ impl NodeConfig {
 
     /// The starter path and its liquidity settings are signet and regtest
     /// only, so a mainnet node refuses them at start, `allow_mainnet` or not:
-    /// a selected liquidity provider (its channels opened for us) and a
-    /// provider trusted without our anchor reserve, as well as an enabled
-    /// starter or starter hub. The owner removes them to start on mainnet.
+    /// a selected liquidity provider (its channels opened for us), a provider
+    /// trusted without our anchor reserve, our own LSPS2 service (channels we
+    /// fund for others), and an enabled starter or starter hub. The owner removes them to start on mainnet.
     pub(crate) fn refuse_starter_liquidity_on_mainnet(&self) -> anyhow::Result<()> {
         if self.lightning.chain_source_network() != Some(bitcoin::Network::Bitcoin) {
             return Ok(());
         }
-        if let LightningConfig::Ldk { liquidity, .. } = &self.lightning {
+        if let LightningConfig::Ldk { liquidity, lsps2_service, .. } = &self.lightning {
+            // Serving JIT channels funds other nodes' channels with our sats.
+            if lsps2_service.enabled {
+                anyhow::bail!(
+                    "{MAINNET_LIQUIDITY_NOT_ALLOWED}: [lightning.lsps2_service] is enabled: this \
+                     node would open channels to its clients with its own sats, which is signet \
+                     and regtest only. Set enabled = false before starting on mainnet"
+                );
+            }
             if liquidity.providers.iter().any(|provider| provider.trust_no_reserve) {
                 anyhow::bail!(
                     "{MAINNET_LIQUIDITY_NOT_ALLOWED}: [lightning.liquidity] trusts a provider \
