@@ -655,7 +655,11 @@ impl Debit {
     /// Whether the grant behind this debit may pay admission to `recipient`
     /// again (see [`PairingService::reserve_readmission`]). Always for the
     /// owner's own key, which is not metered. Reserves nothing.
-    pub(crate) fn readmission_allowed(&self, recipient: &str, basis: crate::pairing::ReadmissionBasis) -> Result<(), ApiError> {
+    pub(crate) fn readmission_allowed(
+        &self,
+        recipient: &str,
+        basis: crate::pairing::ReadmissionBasis,
+    ) -> Result<(), ApiError> {
         let Some((service, reservation)) = &self.held else {
             return Ok(());
         };

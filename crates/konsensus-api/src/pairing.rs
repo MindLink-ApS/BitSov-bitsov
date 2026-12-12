@@ -942,6 +942,12 @@ struct Inner {
     // One-time first-contact confirmations, by client id. Memory only: never
     // serialized, dropped on restart (fail closed). See `FirstContactGrant`.
     first_contact: HashMap<String, PendingFirstContact>,
+    // Reservations made from a consumed first-contact authorization, by
+    // reservation id: the one recipient and the approved total. Set when the
+    // reservation is created, never by a caller. Memory only, like
+    // `first_contact`: after a restart their re-admission keeps the messaging
+    // cap (fail closed). One widened re-admission each.
+    first_contact_parents: HashMap<String, (String, u64)>,
     // Call media ownership is memory only; missing bindings fail closed after restart.
     call_media_clients: HashMap<(String, String), auth::PairingBinding>,
     pending_call_media_clients: HashMap<(String, String), call_spend::PendingMediaClient>,
@@ -965,6 +971,10 @@ struct ReservationAuthority<'a> {
     /// Change the ledger in memory only: the caller persists (or rolls back)
     /// this reservation together with others under the same lock.
     in_memory: bool,
+    /// A first contact the owner confirmed at this total: the call is bounded
+    /// by that total instead of the messaging cap
+    /// (`GrantBudget::first_contact_per_call_max_msat`).
+    first_contact_total_msat: Option<u64>,
 }
 
 /// Who authorizes a re-admission's spend. Set only by server code, never
@@ -1261,6 +1271,7 @@ impl PairingService {
                 owner_approvals: approval::OwnerApprovals::default(),
                 cancelled_ops: std::collections::HashMap::new(),
                 first_contact: HashMap::new(),
+                first_contact_parents: HashMap::new(),
                 call_media_clients: HashMap::new(),
                 pending_call_media_clients: HashMap::new(),
             }),
@@ -3783,7 +3794,14 @@ impl PairingService {
         } else if authority.payment {
             Ok(())
         } else {
-            let max_msat = offer_limit.unwrap_or_else(|| budget.messaging_per_call_max_msat());
+            let max_msat = offer_limit.unwrap_or_else(|| {
+                match (authority.first_contact_total_msat, charges.as_slice()) {
+                    (Some(total), [only]) => {
+                        budget.first_contact_per_call_max_msat(&only.recipient, total)
+                    }
+                    _ => budget.messaging_per_call_max_msat(),
+                }
+            });
             charges
                 .iter()
                 .try_fold(0u64, |total, charge| {
@@ -3797,6 +3815,9 @@ impl PairingService {
         let reserved = purpose_limit.and_then(|()| match (hold_ceiling, offer_limit) {
             (Some(ceiling), _) => budget.reserve_call_at(&charges, ceiling, now),
             (None, Some(_)) => budget.reserve_call_at(&charges, offer_msat, now),
+            (None, None) if authority.first_contact_total_msat.is_some() => {
+                budget.reserve_first_contact_at(&charges, now)
+            }
             (None, None) => budget.reserve_at(&charges, now),
         });
         if let Err(refusal) = reserved {
@@ -3967,7 +3988,9 @@ impl PairingService {
         };
         let epoch = grant.epoch;
         let budget = grant.budget.as_ref().ok_or(BudgetRefusal::NoGrant)?;
-        let max_msat = budget.messaging_per_call_max_msat();
+        // The confirmed total is this call's ceiling (never above the first
+        // contact maximum or the grant's per-call term), not the messaging cap.
+        let max_msat = budget.first_contact_per_call_max_msat(&recipient, max_total_msat);
         if max_total_msat > max_msat {
             return Err(BudgetRefusal::PerCall { max_msat });
         }
@@ -4123,8 +4146,44 @@ impl PairingService {
                     && g.is_live(now)
             })
             .ok_or(BudgetRefusal::NoGrant)?;
+        // On the caller's own send, a parent itself paid on a consumed
+        // first-contact authorization for this recipient: that authorization
+        // covers its re-admission.
+        if basis == ReadmissionBasis::Send
+            && inner
+                .first_contact_parents
+                .get(&parent.id)
+                .is_some_and(|(to, _)| to == recipient)
+        {
+            return Ok((grant.epoch, None));
+        }
+        let budgeted = grant
+            .budget
+            .as_ref()
+            .is_some_and(|b| b.per_recipient_msat.contains_key(recipient));
+        if let ReadmissionBasis::Operation {
+            confirmed_first_contact,
+        } = basis
+        {
+            // A recovery never looks at the owner's open approvals.
+            if budgeted || confirmed_first_contact {
+                return Ok((grant.epoch, None));
+            }
+            return Err(BudgetRefusal::FirstContact(
+                "this contact has no budget in your grant and this message was not a confirmed \
+                 first contact, so its admission is not paid again — nothing was requested or paid"
+                    .into(),
+            ));
+        }
+        // An open approval authorizes only a message to that one recipient:
+        // never a room member's re-admission inside a fan-out.
+        let single_recipient = grant
+            .budget
+            .as_ref()
+            .and_then(|b| b.pending.get(&parent.id))
+            .is_some_and(|to| to.len() == 1 && to.contains_key(recipient));
         let confirmed = inner.first_contact.get(&parent.client_id).filter(|p| {
-            basis == ReadmissionBasis::Send
+            single_recipient
                 && !p.consumed
                 && p.grant.recipient == recipient
                 && p.epoch == grant.epoch
@@ -4134,15 +4193,7 @@ impl PairingService {
         if let Some(pending) = confirmed {
             return Ok((grant.epoch, Some(pending.grant.max_total_msat)));
         }
-        let budgeted = grant
-            .budget
-            .as_ref()
-            .is_some_and(|b| b.per_recipient_msat.contains_key(recipient));
-        let own_first_contact = matches!(
-            basis,
-            ReadmissionBasis::Operation { confirmed_first_contact: true }
-        );
-        if !budgeted && !own_first_contact {
+        if !budgeted {
             return Err(BudgetRefusal::FirstContact(
                 "this contact has no budget in your grant, so paying admission to them again \
                  needs your one-time confirmation (POST /api/v1/pair/first-contact-grant) — \
@@ -4230,6 +4281,14 @@ impl PairingService {
         let recipient =
             crate::spend_budget::canonical_recipient(recipient).ok_or(BudgetRefusal::NoGrant)?;
         let mut inner = self.lock();
+        // Widened only for the caller's own send whose parent was created from
+        // a consumed first-contact authorization for exactly this recipient
+        // (recorded at creation); a recovery is never widened.
+        let parent_total = inner
+            .first_contact_parents
+            .get(&parent.id)
+            .filter(|(to, _)| basis == ReadmissionBasis::Send && *to == recipient)
+            .map(|(_, total)| *total);
         let (epoch, confirmed) = Self::readmission_basis(
             &inner,
             parent,
@@ -4258,7 +4317,18 @@ impl PairingService {
             return Err(BudgetRefusal::NoGrant);
         };
         let message_top_up = quoted_message_all_in.saturating_sub(old_message);
-        let max_msat = budget.messaging_per_call_max_msat();
+        // A first contact's parent (one recipient, this one) is bounded by its
+        // approved total; any other re-admission, a fan-out's or one under an
+        // open confirmation included, keeps the messaging cap.
+        let single_recipient = budget
+            .pending
+            .get(&parent.id)
+            .is_some_and(|recipients| recipients.len() == 1);
+        let widened = parent_total.filter(|_| single_recipient);
+        let max_msat = match widened {
+            Some(total) => budget.first_contact_per_call_max_msat(&recipient, total),
+            None => budget.messaging_per_call_max_msat(),
+        };
         let need = message_top_up
             .checked_add(admission_all_in)
             .ok_or(BudgetRefusal::PerCall { max_msat })?;
@@ -4268,10 +4338,15 @@ impl PairingService {
         if total > max_msat {
             return Err(BudgetRefusal::PerCall { max_msat });
         }
+        // A relation envelope's per-act maximum bounds the whole repriced
+        // message and its admission, not only the top-up; checked before
+        // anything is reserved.
+        let act = old_message
+            .max(quoted_message_all_in)
+            .checked_add(admission_all_in)
+            .ok_or(BudgetRefusal::PerCall { max_msat })?;
+        budget.check_envelope_act(&recipient, act, chrono::Utc::now().timestamp())?;
         if let Some(max_msat) = confirmed {
-            if let Some(pending) = inner.first_contact.get_mut(&parent.client_id) {
-                pending.consumed = true;
-            }
             if need > max_msat {
                 return Err(BudgetRefusal::FirstContact(format!(
                     "the recipient asks {need} msat to admit you again, more than the {max_msat} msat you confirmed — nothing was paid"
@@ -4287,13 +4362,17 @@ impl PairingService {
                 .budget
                 .as_mut()
                 .ok_or(BudgetRefusal::NoGrant)?;
-            if let Err(e) = budget.reserve_at(
-                &[Charge {
-                    recipient: recipient.clone(),
-                    amount_msat: message_top_up,
-                }],
-                chrono::Utc::now().timestamp(),
-            ) {
+            let top_up = [Charge {
+                recipient: recipient.clone(),
+                amount_msat: message_top_up,
+            }];
+            let now = chrono::Utc::now().timestamp();
+            let reserved = if widened.is_some() {
+                budget.reserve_first_contact_at(&top_up, now)
+            } else {
+                budget.reserve_at(&top_up, now)
+            };
+            if let Err(e) = reserved {
                 inner.file.grants[grant_idx].budget = before;
                 return Err(e);
             }
@@ -4317,12 +4396,24 @@ impl PairingService {
             ReservationAuthority {
                 expected_op_id: Some(&parent.op_id),
                 operation,
+                first_contact_total_msat: widened,
                 ..Default::default()
             },
             || chrono::Utc::now().timestamp(),
         );
         match admission {
-            Ok(admission) => Ok((total, admission)),
+            Ok(admission) => {
+                // Single use, and only once every check has passed.
+                if confirmed.is_some() {
+                    if let Some(pending) = inner.first_contact.get_mut(&parent.client_id) {
+                        pending.consumed = true;
+                    }
+                }
+                if widened.is_some() {
+                    inner.first_contact_parents.remove(&parent.id);
+                }
+                Ok((total, admission))
+            }
             Err(e) => {
                 if let Some(g) = inner
                     .file
@@ -4360,21 +4451,27 @@ impl PairingService {
         if approval.expires_at <= chrono::Utc::now().timestamp() {
             return Err(BudgetRefusal::NoGrant);
         }
-        self.reserve_spend_locked(
+        let reservation = self.reserve_spend_locked(
             &mut inner,
             &approval.client_id,
             approval.epoch,
             vec![Charge {
-                recipient: approval.recipient,
+                recipient: approval.recipient.clone(),
                 amount_msat,
             }],
             ReservationAuthority {
                 expected_op_id: Some(&approval.budget_op_id),
                 operation,
+                first_contact_total_msat: Some(approval.max_total_msat),
                 ..Default::default()
             },
             || chrono::Utc::now().timestamp(),
-        )
+        )?;
+        inner.first_contact_parents.insert(
+            reservation.id.clone(),
+            (approval.recipient, approval.max_total_msat),
+        );
+        Ok(reservation)
     }
 
     /// Consume this client's first-contact grant for `recipient`, returning
