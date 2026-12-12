@@ -3699,23 +3699,15 @@ pub(crate) async fn seed_contact_prices(
     contact_pricing: &dyn konsensus_core::traits::pricing::PricingEngine,
     height: u64,
 ) {
-    use konsensus_core::kind::KindCategory::*;
-    let mut prices = std::collections::HashMap::new();
-    for category in [
-        Communication, StructuredData, FilesMedia, Collaboration, RealTimeSignaling,
-        WebContent, Storage, Control, AppExtension,
-    ] {
-        let price = contact_pricing.get_category_price_msat(category).await.unwrap();
-        prices.insert(konsensus_pricing::peer_prices::category_to_string(category), price);
-    }
-    // A kind with its own tariff (long-form mail, call setup and blocks) is in
-    // the table the contact publishes under its own key, as
-    // `build_price_table` does: never priced at its category's tariff.
-    for kind in contact_pricing.category_price_overrides().unwrap_or_default() {
-        if let Ok(price) = contact_pricing.get_price_msat(kind).await {
-            prices.insert(konsensus_pricing::peer_prices::kind_key(kind), price);
-        }
-    }
+    // Exactly the table the contact publishes (`build_price_table`): every
+    // own-tariff kind under its key, or, for a contact on an older release,
+    // a call kind only when it differs and never long-form, so a sender
+    // still asks such a contact for long-form.
+    let mut prices = konsensus_pricing::peer_prices::build_price_table(contact_pricing).await;
+    // The fixtures also held the storage category's price; keep it.
+    let storage = konsensus_core::kind::KindCategory::Storage;
+    let price = contact_pricing.get_category_price_msat(storage).await.unwrap();
+    prices.insert(konsensus_pricing::peer_prices::category_to_string(storage), price);
     cache.update(peer, prices, height, 0, 0.0).await;
 }
 

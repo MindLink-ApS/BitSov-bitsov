@@ -653,6 +653,8 @@ struct NodeSpec<'a> {
     data_dir: Option<PathBuf>,
     /// Keep E2EE sessions in this store.
     session_store: Option<Arc<dyn konsensus_crypto::SessionStore>>,
+    /// This node's tariff, if not the shared one.
+    pricing: Option<Arc<dyn konsensus_core::traits::pricing::PricingEngine>>,
 }
 
 async fn start_node(spec: NodeSpec<'_>) -> Node {
@@ -703,13 +705,13 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         konsensus_api::audit::AuditLog::open(data_dir.join(format!("audit-{id}.log"))).unwrap(),
     );
     let price_rise = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let pricing: Arc<dyn konsensus_core::traits::pricing::PricingEngine> = Arc::new(RaisablePricing {
+    let pricing: Arc<dyn konsensus_core::traits::pricing::PricingEngine> = spec.pricing.clone().unwrap_or_else(|| Arc::new(RaisablePricing {
         inner: konsensus_pricing::StaticPricingEngine::new(konsensus_pricing::StaticPricingConfig {
             chat_msat: CHAT_MSAT,
             ..Default::default()
         }),
         rise: Arc::clone(&price_rise),
-    });
+    }));
     let chain: Arc<dyn konsensus_core::traits::chain::ChainProvider> =
         Arc::new(konsensus_chain::mock::MockChainProvider::new());
     let peer_prices = Arc::new(konsensus_pricing::PeerPriceCache::new());
@@ -956,6 +958,20 @@ impl Node {
         .await
     }
 
+    /// The owner's message of `kind` to `to`, as [`Self::compose`].
+    async fn compose_kind(&self, to: &NodeId, text: &str, kind: u16) -> (StatusCode, serde_json::Value) {
+        self.post(
+            "/api/v1/messages/compose",
+            serde_json::json!({
+                "recipient": to.to_hex(),
+                "kind": kind,
+                "plaintext": text,
+                "max_total_msat": OWNER_TOTAL_CAP_MSAT,
+            }),
+        )
+        .await
+    }
+
     /// Compose under a caller-chosen operation id (a retry reuses it).
     async fn compose_op(&self, to: &NodeId, text: &str, operation_id: &str) -> (StatusCode, serde_json::Value) {
         self.compose_op_with(to, text, operation_id, false).await
@@ -1112,7 +1128,7 @@ async fn pair_with_payer_store(
     payee_wallet: Wallet,
     payer_store: Option<Arc<dyn konsensus_crypto::SessionStore>>,
 ) -> Pair {
-    pair_with_prices(shape, order, payer_wallet, payee_wallet, payer_store, true).await
+    pair_with_prices(shape, order, payer_wallet, payee_wallet, payer_store, true, None).await
 }
 
 /// `prices_known: false` starts with no price tables: each node learns the
@@ -1124,6 +1140,7 @@ async fn pair_with_prices(
     payee_wallet: Wallet,
     payer_store: Option<Arc<dyn konsensus_crypto::SessionStore>>,
     prices_known: bool,
+    payee_pricing: Option<Arc<dyn konsensus_core::traits::pricing::PricingEngine>>,
 ) -> Pair {
     let (payer_id, payee_id) = identities(order);
     let (payer_node, payee_node) = (*payer_id.node_id(), *payee_id.node_id());
@@ -1136,12 +1153,12 @@ async fn pair_with_prices(
     let ledger_path = ledger.path().join("ledger.db");
     let payer = start_node(NodeSpec {
         identity: payer_id, whitelist: payer_list, ledger: &ledger_path, name: "payer",
-        balance_msat: 1_000_000, wallet: payer_wallet, peer: Some(payee_node), data_dir: None, session_store: payer_store,
+        balance_msat: 1_000_000, wallet: payer_wallet, peer: Some(payee_node), data_dir: None, session_store: payer_store, pricing: None,
     })
     .await;
     let payee = start_node(NodeSpec {
         identity: payee_id, whitelist: payee_list, ledger: &ledger_path, name: "payee",
-        balance_msat: 0, wallet: payee_wallet, peer: None, data_dir: None, session_store: None,
+        balance_msat: 0, wallet: payee_wallet, peer: None, data_dir: None, session_store: None, pricing: payee_pricing.clone(),
     })
     .await;
     // The payee issues no admission quote in its first second (F1 quarantine).
@@ -1159,9 +1176,12 @@ async fn pair_with_prices(
     .await
     .unwrap();
     if prices_known {
-        for (node, contact) in [(&payer, payee_node), (&payee, payer_node)] {
-            crate::session_handler::seed_contact_prices(&node.peer_prices, contact, &pricing, height).await;
-        }
+        // The payer holds the payee's table as the payee publishes it: from
+        // its own engine when it runs one (an older contact's included).
+        let payee_table: &dyn konsensus_core::traits::pricing::PricingEngine =
+            payee_pricing.as_deref().unwrap_or(&pricing);
+        crate::session_handler::seed_contact_prices(&payer.peer_prices, payee_node, payee_table, height).await;
+        crate::session_handler::seed_contact_prices(&payee.peer_prices, payer_node, &pricing, height).await;
     }
     let pair = Pair {
         payer,
@@ -1296,7 +1316,7 @@ async fn first_contact_delivers_once(shape: Shape, order: Order) {
 
 async fn first_contact_delivers_once_with(shape: Shape, order: Order, prices_known: bool) {
     let mark = log_mark();
-    let mut net = pair_with_prices(shape, order, Wallet::Plain, Wallet::Plain, None, prices_known).await;
+    let mut net = pair_with_prices(shape, order, Wallet::Plain, Wallet::Plain, None, prices_known, None).await;
     let payee = net.payee.id;
 
     // Snapshot the payer's refusals the moment our admission is marked paid
@@ -1543,7 +1563,7 @@ async fn m11_payer_restart_inside_the_window_pays_once_per_connection() {
     let restarted = start_node(NodeSpec {
         identity: Arc::clone(&net.payer.identity), whitelist: vec![], ledger: &net.ledger(),
         name: "payer", balance_msat: 1_000_000, wallet: Wallet::Plain, peer: None,
-        data_dir: Some(net.payer.data_dir.clone()), session_store: None,
+        data_dir: Some(net.payer.data_dir.clone()), session_store: None, pricing: None,
     })
     .await;
     let old = std::mem::replace(&mut net.payer, restarted);
@@ -2747,6 +2767,190 @@ async fn failed_save_after_admission_keeps_it_paid_payee_initiates() {
 
 #[path = "session_recovery_two_node.rs"]
 mod session_recovery;
+
+// ── An older contact: categories only, long-form at its own tariff ──────
+
+/// Long-form's tariff at the older contact, above its chat price.
+const LEGACY_LONGFORM_MSAT: u64 = 3_000;
+/// The same tariff after the contact raised it.
+const RAISED_LONGFORM_MSAT: u64 = 4_000;
+
+/// A contact on a release before every own-tariff kind was published: its
+/// table names categories only (a call kind only when it differs, never
+/// long-form), while its gate and its answers price long-form at its own
+/// tariff, which can be raised.
+struct LegacyPricing {
+    inner: konsensus_pricing::StaticPricingEngine,
+    longform: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[async_trait::async_trait]
+impl konsensus_core::traits::pricing::PricingEngine for LegacyPricing {
+    async fn get_price_msat(&self, kind: u16) -> Result<u64, konsensus_core::traits::pricing::PricingError> {
+        if kind == konsensus_core::kind::KIND_LONGFORM {
+            return Ok(self.longform.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        self.inner.get_price_msat(kind).await
+    }
+    async fn get_category_price_msat(&self, category: konsensus_core::kind::KindCategory) -> Result<u64, konsensus_core::traits::pricing::PricingError> {
+        self.inner.get_category_price_msat(category).await
+    }
+    fn category_price_overrides(&self) -> Option<Vec<u16>> {
+        let mut kinds = self.inner.category_price_overrides()?;
+        kinds.retain(|k| *k != konsensus_core::kind::KIND_LONGFORM);
+        if self.longform.load(std::sync::atomic::Ordering::SeqCst) != CHAT_MSAT {
+            kinds.push(konsensus_core::kind::KIND_LONGFORM);
+        }
+        Some(kinds)
+    }
+    fn publishes_every_own_tariff_key(&self) -> bool {
+        false
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Deliver `table` to the sender's cache as the contact's next table frame
+/// would: with the trust discount and admission floor its frames carry.
+async fn as_table_frame(
+    cache: &konsensus_pricing::PeerPriceCache,
+    contact: NodeId,
+    mut table: HashMap<String, u64>,
+    height: u64,
+) {
+    let floor_key = konsensus_pricing::peer_prices::ADMISSION_FLOOR_KEY;
+    let current = cache.get_peer_entry(&contact).await;
+    let discount = current.as_ref().map_or(0.0, |entry| entry.trust_discount);
+    if let Some(floor) = current.as_ref().and_then(|entry| entry.prices.get(floor_key)) {
+        table.insert(floor_key.to_string(), *floor);
+    }
+    cache.update(contact, table, height, 0, discount).await;
+}
+
+/// Long-form to an older contact whose table has no long-form key, and whose
+/// gate prices long-form above chat. The sender never pays the chat price
+/// (paid, then refused as insufficient): it asks the contact, pays exactly
+/// its answer and the message is delivered. The contact then raises the
+/// tariff. A table crossing the answer on the wire keeps the seconds-old
+/// answer, which the contact honours: paid and delivered. Once the answer is
+/// older, the next table drops it: the sender asks again and pays the raised
+/// tariff, delivered. What was paid is what the contact received, each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn o1_long_form_to_an_older_contact_pays_its_own_tariff_and_is_delivered() {
+    let longform = Arc::new(std::sync::atomic::AtomicU64::new(LEGACY_LONGFORM_MSAT));
+    let legacy = Arc::new(LegacyPricing {
+        inner: konsensus_pricing::StaticPricingEngine::new(konsensus_pricing::StaticPricingConfig {
+            chat_msat: CHAT_MSAT,
+            ..Default::default()
+        }),
+        longform: Arc::clone(&longform),
+    });
+    let mut net = pair_with_prices(Shape::CardOnly, Order::PayerHigher, Wallet::Plain, Wallet::Plain, None, false, Some(legacy.clone())).await;
+    let payee = net.payee.id;
+
+    let (status, body) = net.payer.compose(&payee, "hello").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    net.payee.delivered_once("hello").await;
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT, CHAT_MSAT], "admission and the first message");
+    // The contact's table reaches the sender as its table frame would: an
+    // older release's, with no long-form key.
+    let height = konsensus_core::traits::chain::ChainProvider::get_block_height(&konsensus_chain::mock::MockChainProvider::new()).await.unwrap();
+    let table = konsensus_pricing::peer_prices::build_price_table(legacy.as_ref()).await;
+    assert!(!table.contains_key("kind:1"), "an older contact's table has no long-form key: {table:?}");
+    assert!(table["communication"] < LEGACY_LONGFORM_MSAT, "long-form costs more than chat there: {table:?}");
+    as_table_frame(&net.payer.peer_prices, payee, table, height).await;
+
+    let (status, body) = net.payer.compose_kind(&payee, "long form", konsensus_core::kind::KIND_LONGFORM).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(body["state"], "failed_paid", "{body}");
+    net.payee.delivered_once("long form").await;
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT, CHAT_MSAT, LEGACY_LONGFORM_MSAT], "its own tariff, never chat's");
+    assert_eq!(net.payee.received_in().await, net.payer.paid_out().await, "paid is received");
+
+    // The contact raises long-form. A table of its (still no long-form key)
+    // that crosses the answer on the wire keeps that answer: the contact
+    // quoted it seconds ago, and honours its own quotes (an hour), so it is
+    // paid and delivered, never paid and refused.
+    longform.store(RAISED_LONGFORM_MSAT, std::sync::atomic::Ordering::SeqCst);
+    let next = konsensus_pricing::peer_prices::build_price_table(legacy.as_ref()).await;
+    assert!(!next.contains_key("kind:1"));
+    as_table_frame(&net.payer.peer_prices, payee, next.clone(), height).await;
+    let (status, body) = net.payer.compose_kind(&payee, "long form at the quote", konsensus_core::kind::KIND_LONGFORM).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(body["state"], "failed_paid", "{body}");
+    net.payee.delivered_once("long form at the quote").await;
+    assert_eq!(
+        net.payer.paid_out().await,
+        vec![CHAT_MSAT, CHAT_MSAT, LEGACY_LONGFORM_MSAT, LEGACY_LONGFORM_MSAT],
+        "the answer the contact quoted, which it honours"
+    );
+    assert_eq!(net.payee.received_in().await, net.payer.paid_out().await, "paid is received");
+
+    // Once that answer is no longer seconds old, the contact's next table
+    // drops it: the sender asks again and pays the raised tariff.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    as_table_frame(&net.payer.peer_prices, payee, next, height).await;
+    let (status, body) = net.payer.compose_kind(&payee, "long form again", konsensus_core::kind::KIND_LONGFORM).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(body["state"], "failed_paid", "{body}");
+    net.payee.delivered_once("long form again").await;
+    assert_eq!(
+        net.payer.paid_out().await,
+        vec![CHAT_MSAT, CHAT_MSAT, LEGACY_LONGFORM_MSAT, LEGACY_LONGFORM_MSAT, RAISED_LONGFORM_MSAT],
+        "asked again and paid the raised tariff"
+    );
+    assert_eq!(net.payee.received_in().await, net.payer.paid_out().await, "paid is received");
+    net.stop();
+}
+
+/// A pair that starts with the older contact's table already held (the
+/// fixture fills it from the contact's own engine): that table has no
+/// long-form key even though long-form has a tariff of its own there, so the
+/// sender asks the contact before it pays, pays exactly its answer, and the
+/// message is delivered once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn o2_a_held_older_contact_table_still_makes_the_sender_ask_for_long_form() {
+    let legacy = Arc::new(LegacyPricing {
+        inner: konsensus_pricing::StaticPricingEngine::new(konsensus_pricing::StaticPricingConfig {
+            chat_msat: CHAT_MSAT,
+            ..Default::default()
+        }),
+        longform: Arc::new(std::sync::atomic::AtomicU64::new(LEGACY_LONGFORM_MSAT)),
+    });
+    // The case that matters: long-form IS one of the contact's overridden
+    // kinds, and its table still names no long-form key.
+    assert!(
+        konsensus_core::traits::pricing::PricingEngine::category_price_overrides(legacy.as_ref())
+            .unwrap()
+            .contains(&konsensus_core::kind::KIND_LONGFORM),
+        "long-form differs from chat at the older contact"
+    );
+    let mut net = pair_with_prices(Shape::CardOnly, Order::PayerHigher, Wallet::Plain, Wallet::Plain, None, true, Some(legacy.clone())).await;
+    let payee = net.payee.id;
+    let held = net.payer.peer_prices.get_peer_entry(&payee).await.expect("the payee's table is held");
+    assert!(!held.prices.contains_key("kind:1"), "held as the older contact publishes it, no long-form key: {:?}", held.prices);
+    let published = konsensus_pricing::peer_prices::build_price_table(legacy.as_ref()).await;
+    for (key, price) in &published {
+        assert_eq!(held.prices.get(key), Some(price), "held {key} as published");
+    }
+    assert!(net.payer.peer_prices.kind_answered_at(&payee, konsensus_core::kind::KIND_LONGFORM).await.is_none());
+
+    let (status, body) = net.payer.compose(&payee, "hello").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    net.payee.delivered_once("hello").await;
+    let (status, body) = net.payer.compose_kind(&payee, "long form", konsensus_core::kind::KIND_LONGFORM).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(body["state"], "failed_paid", "{body}");
+    net.payee.delivered_once("long form").await;
+    assert!(
+        net.payer.peer_prices.kind_answered_at(&payee, konsensus_core::kind::KIND_LONGFORM).await.is_some(),
+        "the sender asked the older contact for long-form"
+    );
+    assert_eq!(net.payer.paid_out().await.last(), Some(&LEGACY_LONGFORM_MSAT), "its own tariff, never chat's");
+    assert_eq!(net.payee.received_in().await, net.payer.paid_out().await, "paid is received");
+    net.stop();
+}
 
 // ── D7 P2: a paid envelope on an unadmitted link ─────────────────────────
 

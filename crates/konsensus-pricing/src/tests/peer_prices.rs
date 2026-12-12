@@ -615,10 +615,12 @@ async fn issue204_zero_height_cannot_build_a_price_table() {
 async fn issue204_bad_updates_preserve_cached_good_price_and_age() {
     let cache = PeerPriceCache::new();
     let peer = NodeId::from_bytes([204; 32]);
-    cache.update(peer, HashMap::from([("communication".into(), 2000)]), 850_000, 144, 0.25).await;
+    // Long-form (kind 1) has a tariff of its own: a table prices it only
+    // under its own key.
+    cache.update(peer, HashMap::from([("communication".into(), 2000), ("kind:1".into(), 2000)]), 850_000, 144, 0.25).await;
     let original = cache.get_peer_entry(&peer).await.unwrap();
     for bad_height in [0, 800_000] {
-        cache.update(peer, HashMap::from([("communication".into(), 9000)]), bad_height, 72, 0.0).await;
+        cache.update(peer, HashMap::from([("communication".into(), 9000), ("kind:1".into(), 9000)]), bad_height, 72, 0.0).await;
         cache.update_kind_price(peer, 1, 8000, bad_height).await;
         assert_eq!(cache.get_fresh_discounted_peer_price(&peer, 1, 850_010, std::time::Duration::from_secs(3600)).await, Some(1500));
         assert_eq!(cache.get_peer_entry(&peer).await.unwrap().received_at, original.received_at);
@@ -651,10 +653,11 @@ async fn issue204_zero_height_never_becomes_an_unlimited_cached_price() {
 async fn issue204_stale_updates_cannot_displace_valid_prices_but_rollbacks_recover() {
     let cache = PeerPriceCache::new();
     let peer = test_node_id(205);
-    let prices = || HashMap::from([("communication".into(), 2000)]);
+    // Long-form (kind 1) is priced only under its own key.
+    let prices = || HashMap::from([("communication".into(), 2000), ("kind:1".into(), 2000)]);
     cache.update(peer, prices(), 850_000, 144, 0.0).await;
     assert_eq!(cache.get_fresh_peer_price(&peer, 1, 850_100, std::time::Duration::from_secs(3600)).await, Some(2000));
-    cache.update(peer, HashMap::from([("communication".into(), 9000)]), 850_010, 36, 0.0).await;
+    cache.update(peer, HashMap::from([("communication".into(), 9000), ("kind:1".into(), 9000)]), 850_010, 36, 0.0).await;
     assert_eq!(cache.get_fresh_peer_price(&peer, 1, 850_100, std::time::Duration::from_secs(3600)).await, Some(2000));
     // A fresh table at a lower tip after a short rollback is usable.
     cache.update(peer, prices(), 849_999, 144, 0.0).await;
@@ -760,4 +763,216 @@ async fn per_kind_answers_per_peer_are_bounded() {
     assert_eq!(cache.get_peer_price(&peer, 1_000).await, Some(6_000));
     // A kind over the bound is not stored, so it is asked again.
     assert_eq!(cache.get_peer_price(&peer, 1_000 + MAX_KIND_ANSWERS_PER_PEER as u16 + 5).await, None);
+}
+
+/// A table as an older contact publishes it: categories only, no key for a
+/// kind with a tariff of its own.
+fn categories_only() -> HashMap<String, u64> {
+    HashMap::from([
+        ("communication".to_string(), 2_000),
+        ("realtime_signaling".to_string(), 50),
+    ])
+}
+
+#[tokio::test]
+async fn a_kind_with_its_own_tariff_is_never_priced_at_its_category() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(9);
+    cache.update(peer, categories_only(), 886_000, 0, 0.0).await;
+    let entry = cache.get_peer_entry(&peer).await.unwrap();
+    for kind in crate::static_pricing::OWN_TARIFF_KINDS {
+        assert_eq!(entry.get_price_for_kind(kind), None, "kind {kind}");
+        assert_eq!(entry.get_discounted_price_for_kind(kind), None, "kind {kind}");
+        assert_eq!(cache.get_peer_price(&peer, kind).await, None, "kind {kind}");
+        assert_eq!(cache.get_discounted_peer_price(&peer, kind).await, None, "kind {kind}");
+        let max_age = std::time::Duration::from_secs(3_600);
+        assert_eq!(cache.get_fresh_peer_price(&peer, kind, 886_000, max_age).await, None, "kind {kind}");
+        assert_eq!(cache.get_fresh_discounted_peer_price(&peer, kind, 886_000, max_age).await, None, "kind {kind}");
+    }
+    // Its siblings keep the category's price.
+    assert_eq!(entry.get_price_for_kind(konsensus_core::kind::KIND_CHAT), Some(2_000));
+    assert_eq!(entry.get_price_for_kind(konsensus_core::kind::KIND_CALL_ANSWER), Some(50));
+}
+
+#[tokio::test]
+async fn a_kind_with_its_own_tariff_is_priced_at_its_own_key() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(10);
+    let mut prices = categories_only();
+    for (i, kind) in crate::static_pricing::OWN_TARIFF_KINDS.into_iter().enumerate() {
+        prices.insert(kind_key(kind), 3_000 + i as u64);
+    }
+    cache.update(peer, prices, 886_000, 0, 0.0).await;
+    for (i, kind) in crate::static_pricing::OWN_TARIFF_KINDS.into_iter().enumerate() {
+        assert_eq!(cache.get_peer_price(&peer, kind).await, Some(3_000 + i as u64), "kind {kind}");
+    }
+    // A price query's answer is that key too.
+    let answered = test_node_id(11);
+    cache.update(answered, categories_only(), 886_000, 0, 0.0).await;
+    cache.update_kind_price(answered, konsensus_core::kind::KIND_LONGFORM, 3_001, 886_000).await;
+    assert_eq!(cache.get_peer_price(&answered, konsensus_core::kind::KIND_LONGFORM).await, Some(3_001));
+}
+
+#[tokio::test]
+async fn an_answered_own_tariff_kind_survives_a_categories_only_table() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(12);
+    cache.update(peer, categories_only(), 886_000, 0, 0.0).await;
+    cache.update_kind_price(peer, konsensus_core::kind::KIND_CALL_BLOCK, 7_000, 886_000).await;
+    // The same peer's next table, still without the kind's own key.
+    cache.update(peer, categories_only(), 886_001, 0, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_CALL_BLOCK).await, Some(7_000), "its answer, never the category");
+    // A kind it never answered is not invented from the category.
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_LONGFORM).await, None);
+    // A table with the kind's own key wins over the earlier answer.
+    let mut own = categories_only();
+    own.insert(kind_key(konsensus_core::kind::KIND_CALL_BLOCK), 8_000);
+    cache.update(peer, own, 886_002, 0, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_CALL_BLOCK).await, Some(8_000));
+}
+
+#[tokio::test]
+async fn an_answer_is_not_carried_once_the_category_price_changed() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(13);
+    cache.update(peer, categories_only(), 886_000, 0, 0.0).await;
+    cache.update_kind_price(peer, konsensus_core::kind::KIND_CALL_BLOCK, 50, 886_000).await;
+    // An older peer answers with its category price: a raised category
+    // means that answer is outdated.
+    let mut raised = categories_only();
+    raised.insert("realtime_signaling".to_string(), 80);
+    cache.update(peer, raised, 886_001, 0, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_CALL_BLOCK).await, None, "dropped: asked again");
+}
+
+#[tokio::test]
+async fn an_answer_older_than_the_carry_bound_is_dropped() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(14);
+    cache.update(peer, categories_only(), 886_000, 0, 0.0).await;
+    cache.update_kind_price(peer, konsensus_core::kind::KIND_CALL_BLOCK, 50, 886_000).await;
+    // Carried while fresh, by any number of tables...
+    cache.update(peer, categories_only(), 886_001, 0, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_CALL_BLOCK).await, Some(50));
+    // ...but never past its own answer time plus the max age.
+    let past = Instant::now() - std::time::Duration::from_secs(CARRIED_ANSWER_MAX_AGE_SECS + 1);
+    cache.kind_answers.write().await.insert((peer, konsensus_core::kind::KIND_CALL_BLOCK), past);
+    cache.update(peer, categories_only(), 886_002, 0, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_CALL_BLOCK).await, None, "dropped: asked again");
+}
+
+#[tokio::test]
+async fn an_answer_before_any_table_is_carried_into_the_first() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(15);
+    cache.update_kind_price(peer, konsensus_core::kind::KIND_CALL_BLOCK, 50, 886_000).await;
+    cache.update(peer, categories_only(), 886_001, 0, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_CALL_BLOCK).await, Some(50));
+}
+
+#[tokio::test]
+async fn a_long_form_answer_is_carried_only_while_seconds_old() {
+    // Long-form goes by keysend at the price the sender holds, and an older
+    // peer's long-form tariff is not in its table: only a table crossing the
+    // answer on the wire keeps it. Past that it is asked again.
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(16);
+    cache.update(peer, categories_only(), 886_000, 0, 0.0).await;
+    cache.update_kind_price(peer, konsensus_core::kind::KIND_LONGFORM, 3_000, 886_000).await;
+    cache.update(peer, categories_only(), 886_001, 0, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_LONGFORM).await, Some(3_000), "crossed on the wire");
+    let past = Instant::now() - std::time::Duration::from_secs(CARRIED_ANSWER_MAX_AGE_SECS + 1);
+    cache.kind_answers.write().await.insert((peer, konsensus_core::kind::KIND_LONGFORM), past);
+    cache.update(peer, categories_only(), 886_002, 0, 0.0).await;
+    assert_eq!(cache.get_peer_price(&peer, konsensus_core::kind::KIND_LONGFORM).await, None, "asked again");
+}
+
+#[tokio::test]
+async fn a_call_running_past_the_carry_bound_keeps_each_blocks_answer() {
+    // Each block of a call asks again: its fresh answer survives a
+    // categories-only table crossing it, however long the call has run.
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(17);
+    let block = konsensus_core::kind::KIND_CALL_BLOCK;
+    cache.update(peer, categories_only(), 886_000, 0, 0.0).await;
+    cache.update_kind_price(peer, block, 10_000, 886_000).await;
+    // The call's first answer is now past the bound...
+    let past = Instant::now() - std::time::Duration::from_secs(CARRIED_ANSWER_MAX_AGE_SECS + 1);
+    cache.kind_answers.write().await.insert((peer, block), past);
+    for (seq, height) in [(1u64, 886_001u64), (2, 886_002), (3, 886_003)] {
+        // ...and each later block's answer is crossed by a table.
+        cache.update_kind_price(peer, block, 10_000, height).await;
+        cache.update(peer, categories_only(), height, 0, 0.0).await;
+        assert_eq!(cache.get_peer_price(&peer, block).await, Some(10_000), "block {seq}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_is_not_carried_under_a_new_trust_discount() {
+    // The review probe: a 3,001-msat long-form answer under no discount must
+    // not be carried into a table that offers 10%: paid at 2,701, an amount
+    // the peer never quoted, it is refused after it settles. Asked again.
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(18);
+    let longform = konsensus_core::kind::KIND_LONGFORM;
+    let max_age = std::time::Duration::from_secs(60);
+    cache.update(peer, categories_only(), 886_000, 0, 0.0).await;
+    cache.update_kind_price(peer, longform, 3_001, 886_000).await;
+    assert_eq!(cache.get_fresh_discounted_peer_price(&peer, longform, 886_000, max_age).await, Some(3_001));
+    cache.update(peer, categories_only(), 886_001, 0, 0.10).await;
+    assert_eq!(
+        cache.get_fresh_discounted_peer_price(&peer, longform, 886_001, max_age).await,
+        None,
+        "asked again, never paid at 2,701"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_under_the_same_discount_is_still_carried() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(19);
+    let longform = konsensus_core::kind::KIND_LONGFORM;
+    let max_age = std::time::Duration::from_secs(60);
+    cache.update(peer, categories_only(), 886_000, 0, 0.10).await;
+    cache.update_kind_price(peer, longform, 3_001, 886_000).await;
+    let quoted = cache.get_fresh_discounted_peer_price(&peer, longform, 886_000, max_age).await;
+    cache.update(peer, categories_only(), 886_001, 0, 0.10).await;
+    assert_eq!(cache.get_fresh_discounted_peer_price(&peer, longform, 886_001, max_age).await, quoted);
+}
+
+#[tokio::test]
+async fn a_long_form_answer_is_not_carried_under_a_new_floor() {
+    // Long-form goes by keysend: its payable price is floored by the table's
+    // admission floor, so a changed floor drops the answer.
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(20);
+    let longform = konsensus_core::kind::KIND_LONGFORM;
+    let max_age = std::time::Duration::from_secs(60);
+    let with_floor = |floor: u64| {
+        let mut table = categories_only();
+        table.insert(ADMISSION_FLOOR_KEY.to_string(), floor);
+        table
+    };
+    cache.update(peer, with_floor(1_000), 886_000, 0, 0.0).await;
+    cache.update_kind_price(peer, longform, 3_001, 886_000).await;
+    cache.update(peer, with_floor(1_000), 886_001, 0, 0.0).await;
+    assert_eq!(cache.get_fresh_discounted_peer_price(&peer, longform, 886_001, max_age).await, Some(3_001));
+    cache.update(peer, with_floor(3_500), 886_002, 0, 0.0).await;
+    assert_eq!(cache.get_fresh_discounted_peer_price(&peer, longform, 886_002, max_age).await, None, "asked again");
+}
+
+#[tokio::test]
+async fn a_call_block_answer_is_carried_whatever_the_new_context() {
+    // A minute invoice is minted by the callee only at its current price, so
+    // a carried minute price that no longer matches is refused before payment;
+    // a live call keeps its answer when the callee's next table follows it.
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(21);
+    let block = konsensus_core::kind::KIND_CALL_BLOCK;
+    let max_age = std::time::Duration::from_secs(60);
+    cache.update_kind_price(peer, block, 2_000, 886_000).await;
+    let mut table = categories_only();
+    table.insert(ADMISSION_FLOOR_KEY.to_string(), 1_000);
+    cache.update(peer, table, 886_001, 0, 0.10).await;
+    assert_eq!(cache.get_fresh_discounted_peer_price(&peer, block, 886_001, max_age).await, Some(2_000));
 }

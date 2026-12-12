@@ -66,6 +66,13 @@ pub trait PricingEngine: Send + Sync {
     /// This applicability is persisted with an offer, never recomputed at redemption.
     fn category_price_overrides(&self) -> Option<Vec<u16>> { None }
 
+    /// Whether this node's price table names every kind that can have a
+    /// tariff of its own under its own key (long-form, call setup, call
+    /// blocks), equal to its category's or not. Always, for a real engine.
+    /// `false` publishes as releases before that did (categories, plus a call
+    /// kind only when it differs): a test seam for a contact on such a release.
+    fn publishes_every_own_tariff_key(&self) -> bool { true }
+
     /// Downcast to concrete type for engine-specific operations.
     ///
     /// Used by the node runtime to access chain-aware features (EMA snapshot

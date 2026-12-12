@@ -10,6 +10,18 @@ use serde::{Deserialize, Serialize};
 use konsensus_core::kind::KindCategory;
 use konsensus_core::traits::pricing::{PricingEngine, PricingError};
 
+/// Kinds that can carry a tariff of their own, apart from their category's:
+/// long-form mail, call setup and paid call blocks. A node publishes each
+/// one whose tariff differs ([`PricingEngine::category_price_overrides`]).
+/// A sender never prices one of these at its category's tariff: a contact
+/// whose table lacks the kind's own key (an older node publishes categories
+/// only) is asked for it, or the send is refused unpaid.
+pub const OWN_TARIFF_KINDS: [u16; 3] = [
+    konsensus_core::kind::KIND_LONGFORM,
+    konsensus_core::kind::KIND_CALL_INVITE,
+    konsensus_core::kind::KIND_CALL_BLOCK,
+];
+
 /// Static pricing configuration — fixed msat per kind category.
 ///
 /// Matches the `[pricing]` section in `konsensus.toml`.
@@ -127,20 +139,30 @@ impl StaticPricingEngine {
     }
 }
 
+impl StaticPricingEngine {
+    /// The tariff of one of [`OWN_TARIFF_KINDS`]; `None` for any other kind.
+    fn own_tariff(&self, kind: u16) -> Option<u64> {
+        match kind {
+            // Long-form mail carries more data than chat (email-style).
+            konsensus_core::kind::KIND_LONGFORM => Some(self.config.longform_msat),
+            // A call offer pays for setup; the rest of the call's signalling
+            // stays at the realtime category price.
+            konsensus_core::kind::KIND_CALL_INVITE => Some(self.config.call_msat),
+            konsensus_core::kind::KIND_CALL_BLOCK => Some(self.config.call_block_msat),
+            _ => None,
+        }
+    }
+}
+
 #[async_trait]
 impl PricingEngine for StaticPricingEngine {
     fn category_price_overrides(&self) -> Option<Vec<u16>> {
-        let mut kinds = Vec::new();
-        if self.config.longform_msat != self.config.chat_msat {
-            kinds.push(konsensus_core::kind::KIND_LONGFORM);
-        }
-        if self.config.call_msat != self.config.realtime_signal_msat {
-            kinds.push(konsensus_core::kind::KIND_CALL_INVITE);
-        }
-        if self.config.call_block_msat != self.config.realtime_signal_msat {
-            kinds.push(konsensus_core::kind::KIND_CALL_BLOCK);
-        }
-        Some(kinds)
+        Some(
+            OWN_TARIFF_KINDS
+                .into_iter()
+                .filter(|kind| self.own_tariff(*kind) != self.price_for_category(KindCategory::from_kind(*kind)).ok())
+                .collect(),
+        )
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -152,20 +174,10 @@ impl PricingEngine for StaticPricingEngine {
         if matches!(category, KindCategory::Unknown) {
             return Err(PricingError::NotPriceable(kind));
         }
-        // Per-kind overrides within categories: long-form messages cost
-        // more than chat because they carry more data (email-style).
-        if kind == konsensus_core::kind::KIND_LONGFORM {
-            return Ok(self.config.longform_msat);
+        match self.own_tariff(kind) {
+            Some(price) => Ok(price),
+            None => self.price_for_category(category),
         }
-        // A call offer pays for setup; the rest of the call's
-        // signalling stays at the realtime category price.
-        if kind == konsensus_core::kind::KIND_CALL_INVITE {
-            return Ok(self.config.call_msat);
-        }
-        if kind == konsensus_core::kind::KIND_CALL_BLOCK {
-            return Ok(self.config.call_block_msat);
-        }
-        self.price_for_category(category)
     }
 
     async fn get_category_price_msat(&self, category: KindCategory) -> Result<u64, PricingError> {

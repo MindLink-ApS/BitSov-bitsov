@@ -2681,6 +2681,11 @@ pub async fn contact_price_table(state: &AppState, peer: NodeId) {
         let price = state.pricing.get_category_price_msat(category).await.unwrap();
         prices.insert(konsensus_pricing::peer_prices::category_to_string(category), price);
     }
+    // As a node publishes it: each kind with a tariff of its own under its key.
+    for kind in konsensus_pricing::static_pricing::OWN_TARIFF_KINDS {
+        let price = state.pricing.get_price_msat(kind).await.unwrap();
+        prices.insert(konsensus_pricing::peer_prices::kind_key(kind), price);
+    }
     let tip = state.chain.get_block_height().await.unwrap();
     state.peer_prices.update(peer, prices, tip, 0, 0.0).await;
 }

@@ -172,14 +172,139 @@ async fn the_recipients_answer_is_the_price_paid() {
 #[tokio::test]
 async fn a_fresh_price_table_is_paid_without_asking() {
     let (state, stub, wallet, peer) = contact().await;
+    // As a node publishes it: long-form under its own key.
     state
         .peer_prices
-        .update(peer, std::collections::HashMap::from([("communication".to_string(), PEER_PRICE_MSAT)]), TIP, 0, 0.0)
+        .update(peer, std::collections::HashMap::from([
+            ("communication".to_string(), 1_500),
+            ("kind:1".to_string(), PEER_PRICE_MSAT),
+        ]), TIP, 0, 0.0)
         .await;
     let (status, body) = compose(&state, &peer).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(price_queries(&stub), 0, "a fresh table needs no query");
-    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), PEER_PRICE_MSAT);
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), PEER_PRICE_MSAT, "its own key, never the category");
+}
+
+/// Long-form's tariff at an older contact, above its chat price.
+const OLD_CONTACT_LONGFORM_MSAT: u64 = 3_001;
+
+/// A fresh table as an older contact publishes it: categories only, no key
+/// for long-form or a call offer, which have tariffs of their own.
+async fn categories_only(state: &AppState, peer: NodeId) {
+    state
+        .peer_prices
+        .update(peer, std::collections::HashMap::from([
+            ("communication".to_string(), PEER_PRICE_MSAT),
+            ("realtime_signaling".to_string(), 50),
+        ]), TIP, 0, 0.0)
+        .await;
+}
+
+fn queries_for(stub: &common::ConnectedStubTransport, kind: u16) -> usize {
+    stub.raw_frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| matches!(Frame::from_bytes(f), Ok(Frame::PriceQuery { kind: k }) if k == kind))
+        .count()
+}
+
+/// Paying the chat price for long-form to such a contact is paid and then
+/// refused by its gate when long-form costs more (money lost per send); it
+/// is asked for long-form's own price instead, and paid that.
+#[tokio::test]
+async fn longform_to_a_categories_only_contact_is_paid_its_own_tariff() {
+    let (state, stub, wallet, peer) = contact().await;
+    categories_only(&state, peer).await;
+    let (prices, answering) = (state.peer_prices.clone(), stub.clone());
+    tokio::spawn(async move {
+        while price_queries(&answering) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        prices.update_kind_price(peer, 1, OLD_CONTACT_LONGFORM_MSAT, TIP).await;
+    });
+    let (status, body) = compose(&state, &peer).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(price_queries(&stub), 1, "asked for long-form's own price");
+    assert_eq!(wallet.inner.money(), 1, "one payment");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), OLD_CONTACT_LONGFORM_MSAT, "never the chat price");
+    assert_eq!(body["amount_msat"], OLD_CONTACT_LONGFORM_MSAT, "{body}");
+    assert_eq!(stub.sent_envelopes.lock().unwrap().len(), 1, "sent once");
+}
+
+#[tokio::test]
+async fn longform_to_a_categories_only_contact_that_does_not_answer_pays_nothing() {
+    let (state, stub, wallet, peer) = contact().await;
+    categories_only(&state, peer).await;
+    let (status, body) = compose(&state, &peer).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["reason"], "peer_price_unknown", "{body}");
+    assert_eq!(price_queries(&stub), 1, "asked once");
+    assert_eq!(wallet.inner.money(), 0, "nothing was paid");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 0);
+    assert_eq!(wallet.inner.invoices(), 0);
+    assert!(stub.sent_envelopes.lock().unwrap().is_empty(), "nothing was sent");
+}
+
+#[tokio::test]
+async fn a_call_offer_to_a_categories_only_contact_is_never_priced_at_the_realtime_rate() {
+    let (state, stub, wallet, peer) = contact().await;
+    categories_only(&state, peer).await;
+    let offer = serde_json::json!({"v": 1, "call_id": "0123456789abcdef0123456789abcdef", "media": "audio", "sdp": "v=0 offer"});
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/messages/compose")
+        .header("authorization", common::auth_header(&state))
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({
+            "recipient": peer.to_hex(), "kind": konsensus_core::kind::KIND_CALL_INVITE,
+            "plaintext": offer.to_string(), "wait_ack_ms": 0, "max_total_msat": 20_000,
+        }).to_string()))
+        .unwrap();
+    let response = common::test_router(state.clone()).oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), 65_536).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_ne!(status, 200, "{body}");
+    assert_eq!(queries_for(&stub, konsensus_core::kind::KIND_CALL_INVITE), 1, "asked for the call offer's own price: {body}");
+    assert_eq!(wallet.inner.money(), 0, "nothing was paid: {body}");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 0);
+    assert!(stub.sent_envelopes.lock().unwrap().is_empty(), "nothing was sent");
+}
+
+/// Only the shared lookup (`PeerPriceEntry::get_price_for_kind`) reads a
+/// contact's table: no send path takes a category's price itself.
+#[test]
+fn no_send_path_reads_a_contacts_category_price_directly() {
+    // This node's own table is built in these two (never a contact's).
+    let own_table = ["konsensus-api/src/handlers/pricing.rs", "konsensus-node/src/session_handler.rs"];
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut found = Vec::new();
+    let mut dirs = vec![crates.join("konsensus-api/src"), crates.join("konsensus-node/src")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n != "tests") {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let name = path.strip_prefix(crates).unwrap().to_string_lossy().replace('\\', "/");
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                let reads = line.contains(".prices.get(") || line.contains(".prices[") || line.contains("category_to_string(");
+                if reads && !own_table.contains(&name.as_str()) {
+                    found.push(format!("{name}:{}: {}", n + 1, line.trim()));
+                }
+            }
+        }
+    }
+    assert!(found.is_empty(), "a contact's price must come from the shared lookup: {found:#?}");
 }
 
 /// A recipient whose tariff for everything is [`PEER_PRICE_MSAT`].
