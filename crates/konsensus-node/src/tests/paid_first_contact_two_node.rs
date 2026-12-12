@@ -51,6 +51,11 @@ const OWNER_TOTAL_CAP_MSAT: u64 = 1_000_000;
 /// Longest a session may take to form: one self-heal tick (15 s) plus round
 /// trips, inside compose's own 25 s session wait.
 const SESSION_DEADLINE: Duration = Duration::from_secs(40);
+/// Deadline for a wait on something that must happen (a connection, a drop,
+/// a delivery, a hook reached). It returns as soon as the condition holds, so
+/// a passing run is not slowed; it is long so a loaded runner does not fail
+/// it. Windows that check something does NOT happen are separate and unchanged.
+const LOAD_WAIT: Duration = Duration::from_secs(60);
 
 // ── Log capture: what each node's P2 gate dropped ────────────────────────
 
@@ -159,12 +164,15 @@ struct Faulty {
     pause: Arc<PauseAfterMark>,
 }
 
+/// Whether the payment with this index triggers a fault.
+type PaymentRule = fn(usize) -> bool;
+
 impl Faulty {
     /// `FlapAfterFirstPayment`: drop the payee right after the first payment settles.
     /// Returns whether this payment's answer is lost (`LoseOutcome`).
     async fn after_payment(&self) -> bool {
         self.pause.hold(&self.pause.armed_payment).await;
-        let (flap, lose): (fn(usize) -> bool, fn(usize) -> bool) = match self.kind {
+        let (flap, lose): (PaymentRule, PaymentRule) = match self.kind {
             Wallet::FlapAfterFirstPayment => (|i| i == 0, |_| false),
             Wallet::FlapAfterMessagePayment => (|i| i == 1, |_| false),
             Wallet::FlapAfter(when) => (when, |_| false),
@@ -406,7 +414,7 @@ impl PauseAfterMark {
         }
     }
     async fn reached(&self) {
-        tokio::time::timeout(Duration::from_secs(10), self.reached.notified())
+        tokio::time::timeout(LOAD_WAIT, self.reached.notified())
             .await
             .expect("compose reached mark_admission_paid");
     }
@@ -1045,7 +1053,7 @@ impl Node {
     /// The next plaintext this node delivers, and nothing else behind it.
     async fn delivered_once(&mut self, text: &str) {
         // Generous: a loaded runner can take seconds to hand a delivery to the feed.
-        let got = tokio::time::timeout(Duration::from_secs(15), self.delivered.recv()).await;
+        let got = tokio::time::timeout(LOAD_WAIT, self.delivered.recv()).await;
         assert_eq!(got.ok().flatten().as_deref(), Some(text));
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
@@ -1170,12 +1178,20 @@ impl Pair {
     }
 
     /// Wait until the payee saw the link drop, then dial a card-only link again.
+    ///
+    /// The payer's supervisor redials within a second of a drop, so both ends
+    /// may never be seen disconnected at the same poll (on a loaded runner the
+    /// polls stretch and the gap falls between them). As `flap` does, wait for
+    /// each end's connection to CHANGE: gone, or a newer one.
     async fn redial(&self) {
+        let payee_before = self.payee.transport.connected_since(&self.payer.id).await;
+        let payer_before = self.payer.transport.connected_since(&self.payee.id).await;
         // A link still up is dropped by the payee, as a draining payee would.
         let _ = self.payee.transport.disconnect(&self.payer.id).await;
-        wait_until("both ends see the drop", Duration::from_secs(5), || async {
-            !self.payee.transport.is_connected(&self.payer.id).await
-                && !self.payer.transport.is_connected(&self.payee.id).await
+        wait_until("both ends see the drop", LOAD_WAIT, || async {
+            let payee_now = self.payee.transport.connected_since(&self.payer.id).await;
+            let payer_now = self.payer.transport.connected_since(&self.payee.id).await;
+            (payee_before.is_none() || payee_now != payee_before) && (payer_before.is_none() || payer_now != payer_before)
         }).await;
         self.dial(Shape::CardOnly).await;
     }
@@ -1197,7 +1213,7 @@ impl Pair {
         }
         wait_until(
             "both sides see the connection",
-            Duration::from_secs(5),
+            LOAD_WAIT,
             || async {
                 self.payer.transport.is_connected(&self.payee.id).await
                     && self.payee.transport.is_connected(&self.payer.id).await
@@ -1223,7 +1239,7 @@ impl Pair {
         let saw_gap = std::sync::atomic::AtomicBool::new(false);
         wait_until(
             "the payer drops its old connection",
-            Duration::from_secs(5),
+            LOAD_WAIT,
             || async {
                 let now = self.payer.transport.connected_since(&self.payee.id).await;
                 if now.is_none() {
@@ -1451,7 +1467,7 @@ async fn retry_after_flap_readmits_once(order: Order) {
 
     wait_until(
         "the payee sees the drop",
-        Duration::from_secs(5),
+        LOAD_WAIT,
         || async { !net.payee.transport.is_connected(&net.payer.id).await },
     )
     .await;
@@ -1534,7 +1550,7 @@ async fn m11_payer_restart_inside_the_window_pays_once_per_connection() {
     net.payer._dir = old._dir;
     wait_until(
         "the payee sees the old connection go",
-        Duration::from_secs(5),
+        LOAD_WAIT,
         || async { !net.payee.transport.is_connected(&net.payer.id).await },
     )
     .await;
@@ -1718,7 +1734,7 @@ async fn m8_paid_payee_gets_no_peer_exchange_lightning_or_gossip() {
         .unwrap();
     wait_until(
         "the payer dropped all three",
-        Duration::from_secs(5),
+        LOAD_WAIT,
         || async {
             let after = net.payer.refused();
             refused_delta(&before, &after, PrePaymentReason::PeerExchangeBeforePayment) == 1
@@ -1835,7 +1851,7 @@ async fn m9_m10_reconnect_needs_readmission_then_acks_count() {
     net.payee.delivered_once("first").await;
     wait_until(
         "the payee's ack strengthens its weight",
-        Duration::from_secs(5),
+        LOAD_WAIT,
         || async { net.payer.weight(&payee).await > 0.0 },
     )
     .await;
@@ -1864,7 +1880,7 @@ async fn m9_m10_reconnect_needs_readmission_then_acks_count() {
         )
         .await
         .unwrap();
-    wait_until("the payer dropped both", Duration::from_secs(5), || async {
+    wait_until("the payer dropped both", LOAD_WAIT, || async {
         let after = net.payer.refused();
         refused_delta(&before, &after, PrePaymentReason::SessionBeforePayment) == 1
             && refused_delta(&before, &after, PrePaymentReason::DeliveryBeforePayment) == 1
@@ -1888,7 +1904,7 @@ async fn m9_m10_reconnect_needs_readmission_then_acks_count() {
     );
     wait_until(
         "the ack after re-admission strengthens its weight",
-        Duration::from_secs(5),
+        LOAD_WAIT,
         || async { net.payer.weight(&payee).await > weight },
     )
     .await;
@@ -2077,7 +2093,7 @@ async fn p2_paid_payee_gets_no_rejection_or_prices_for_an_unpaid_envelope() {
     };
     wait_until(
         "the payer's gate refused the unpaid envelope",
-        Duration::from_secs(5),
+        LOAD_WAIT,
         || async { gate_refusals() == 1 },
     )
     .await;
@@ -2096,7 +2112,7 @@ async fn p2_paid_payee_gets_no_rejection_or_prices_for_an_unpaid_envelope() {
     net.payee.transport.send(&payer, &control).await.unwrap();
     wait_until(
         "the privileged control is answered",
-        Duration::from_secs(5),
+        LOAD_WAIT,
         || async {
             !logged_since(
                 mark,
@@ -2147,7 +2163,7 @@ async fn p2_paid_payee_gets_no_rejection_or_prices_for_an_unpaid_envelope() {
     };
     wait_until(
         "the payee sees the control's MessageReject",
-        Duration::from_secs(5),
+        LOAD_WAIT,
         || async { rejects(&control.id) > 0 },
     )
     .await;
@@ -2243,7 +2259,7 @@ async fn sixteen_minute_flap_with_legacy_outbox_accepts_only_one_new_admission()
     net.payee.delivered_once("after sixteen minute flap").await;
     wait_until(
         "legacy admission is removed",
-        Duration::from_secs(5),
+        LOAD_WAIT,
         || async {
             net.payer
                 .storage
@@ -2319,7 +2335,7 @@ async fn first_contact_is_fast(order: Order) {
     z.connect(&payee, &net.payee.addr()).await.unwrap();
     wait_until(
         "the payee sees the stranger",
-        Duration::from_secs(5),
+        LOAD_WAIT,
         || async { net.payee.transport.is_connected(&z_id).await },
     )
     .await;
@@ -2433,7 +2449,7 @@ async fn speed_payer_higher_first_compose_delivers_while_ratchet_init_is_in_flig
     net.payee.transport.disconnect(&net.payer.id).await.unwrap();
     wait_until(
         "the payer sees the drop",
-        Duration::from_secs(5),
+        LOAD_WAIT,
         || async { !net.payer.transport.is_connected(&payee).await },
     )
     .await;
@@ -2441,7 +2457,7 @@ async fn speed_payer_higher_first_compose_delivers_while_ratchet_init_is_in_flig
     net.payer.transport.connect(&payee, &proxy).await.unwrap();
     wait_until(
         "both sides see the proxied connection",
-        Duration::from_secs(5),
+        LOAD_WAIT,
         || async {
             net.payer.transport.is_connected(&payee).await
                 && net.payee.transport.is_connected(&net.payer.id).await
@@ -2457,6 +2473,49 @@ async fn speed_payer_higher_first_compose_delivers_while_ratchet_init_is_in_flig
         net.payer.paid_out().await,
         vec![CHAT_MSAT, CHAT_MSAT],
         "one admission + the message"
+    );
+    net.stop();
+}
+
+/// D7 12 Dec (the payee side of #102): the payee's periodic self-heal lists
+/// the payer's admitted connection, the connection is replaced before the
+/// offer is written, and the replacement is unpaid. The offer goes to the
+/// listed generation or nowhere: the payer's gate refuses nothing from the
+/// payee. Deterministic: the loop is held between listing and writing. With
+/// the unbound send (`send_frame(peer)`) the offer lands on the replacement
+/// and the payer's gate refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn payee_self_heal_never_writes_to_an_unpaid_replacement() {
+    let mut net = pair(Shape::CardOnly, Order::PayerLower, Wallet::Plain, Wallet::Plain).await;
+    let (payer, payee) = (net.payer.id, net.payee.id);
+    let (status, body) = net.payer.compose(&payee, "first").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    net.payee.delivered_once("first").await;
+    let listed = net.payee.transport.connected_since(&payer).await.expect("the admitted connection");
+
+    // The payee wants a new session with the payer, so its self-heal will offer.
+    net.payee.sessions.mark_needs_renegotiation(&payer).await;
+    *crate::session_handler::HOLD_LISTED_SESSION_SEND.lock().unwrap() = Some((payer, false));
+    let heal = {
+        let (sessions, transport) = (Arc::clone(&net.payee.sessions), Arc::clone(&net.payee.transport));
+        tokio::spawn(async move { crate::session_handler::heal_connected_e2ee_sessions(&sessions, &transport).await })
+    };
+    wait_until("the self-heal listed the payer and is held before writing", Duration::from_secs(60), || async {
+        matches!(*crate::session_handler::HOLD_LISTED_SESSION_SEND.lock().unwrap(), Some((_, true)))
+    })
+    .await;
+    let before = net.payer.refused();
+    net.flap().await;
+    let replacement = net.payee.transport.connected_since(&payer).await.expect("a replacement");
+    assert_ne!(listed, replacement, "a new generation");
+    assert!(!net.payer.paid_on_connection(&payee).await, "the replacement is unpaid");
+    *crate::session_handler::HOLD_LISTED_SESSION_SEND.lock().unwrap() = None;
+    heal.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        refused_delta(&before, &net.payer.refused(), PrePaymentReason::SessionBeforePayment),
+        0,
+        "the PAYER's gate refused the PAYEE's self-heal offer on the unpaid replacement"
     );
     net.stop();
 }
@@ -2507,7 +2566,8 @@ async fn speed_eager_offer_never_reaches_an_unpaid_replacement() {
     assert_eq!(
         refused_delta(&payer_before, &net.payer.refused(), session),
         0,
-        "the payee offered on the unpaid replacement"
+        "the PAYER's gate refused session frames the PAYEE sent on the unpaid replacement \
+         (the payee wrote to a generation it had not admitted; the gate held, nothing was bought)"
     );
     assert!(
         logged_since(
@@ -2634,7 +2694,7 @@ async fn peer_exchange_payment_promoted_sender_still_requires_own_quote_and_paym
         .unwrap();
     wait_until(
         "promoted sender's unpaid discovery refused",
-        Duration::from_secs(5),
+        LOAD_WAIT,
         || async {
             refused_delta(
                 &before,
@@ -2704,7 +2764,7 @@ async fn m13_paid_envelope_on_an_unadmitted_link_is_refused_then_readmitted_once
 
     let (_status, body) = net.payer.compose_op(&payee, "paid then flapped", &op).await;
     assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT, CHAT_MSAT], "admission + message: {body}");
-    wait_until("the payee sees the drop", Duration::from_secs(5), || async {
+    wait_until("the payee sees the drop", LOAD_WAIT, || async {
         !net.payee.transport.is_connected(&net.payer.id).await
     }).await;
     net.dial(Shape::CardOnly).await;
@@ -2745,7 +2805,7 @@ async fn m14_a_price_rise_between_refusal_and_resend_leaves_it_paid_not_delivere
 
     let (_status, body) = net.payer.compose_op(&payee, "priced out", &op).await;
     assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT, CHAT_MSAT], "admission + message: {body}");
-    wait_until("the payee sees the drop", Duration::from_secs(5), || async {
+    wait_until("the payee sees the drop", LOAD_WAIT, || async {
         !net.payee.transport.is_connected(&net.payer.id).await
     }).await;
     net.dial(Shape::CardOnly).await;
@@ -3195,7 +3255,7 @@ async fn m15_a_long_readmission_gap_still_delivers_the_same_paid_envelope_once()
     stored.signature = konsensus_core::Signature::from_ed25519(&net.payer.identity.sign(&stored.signable_bytes()));
     net.payer.storage.update_message_wrapper(&stored).await.unwrap();
 
-    wait_until("the payee sees the drop", Duration::from_secs(5), || async {
+    wait_until("the payee sees the drop", LOAD_WAIT, || async {
         !net.payee.transport.is_connected(&net.payer.id).await
     }).await;
     net.dial(Shape::CardOnly).await;

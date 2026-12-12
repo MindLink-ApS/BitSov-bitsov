@@ -4079,6 +4079,96 @@ mod init_network_tests {
         }
     }
 
+    /// A provider as the starter path writes it: selected, trusted without
+    /// our anchor reserve.
+    fn with_starter_provider(config: &mut NodeConfig, trust_no_reserve: bool, enabled: bool) {
+        let LightningConfig::Ldk { liquidity, .. } = &mut config.lightning else {
+            panic!("full tier writes an LDK backend");
+        };
+        let node_id = "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619".to_string();
+        liquidity.providers = vec![toml::from_str(&format!(
+            "node_id = \"{node_id}\"\naddress = \"127.0.0.1:9735\"\ntrust_no_reserve = {trust_no_reserve}\n"
+        ))
+        .unwrap()];
+        liquidity.selected_provider = enabled.then_some(node_id);
+        liquidity.enabled = enabled;
+    }
+
+    #[test]
+    fn an_opted_in_mainnet_start_refuses_the_starter_liquidity_settings() {
+        let opted_in = || {
+            let (dir, mut config) = on(NodeTier::Full, "bitcoin");
+            config.node.allow_mainnet = true;
+            config.validate_bitcoin_network().unwrap();
+            (dir, config)
+        };
+        let refused = |config: &NodeConfig, names: &str| {
+            let error = config.validate_bitcoin_network().unwrap_err().to_string();
+            assert!(error.starts_with("mainnet_liquidity_not_allowed: "), "{error}");
+            assert!(error.contains(names), "{error}");
+        };
+        // A provider trusted without our anchor reserve, selected or not.
+        for enabled in [true, false] {
+            let (_d, mut config) = opted_in();
+            with_starter_provider(&mut config, true, enabled);
+            refused(&config, "trust_no_reserve");
+        }
+        // A selected provider, even one given our reserve.
+        let (_d, mut config) = opted_in();
+        with_starter_provider(&mut config, false, true);
+        refused(&config, "selected_provider");
+        // A listed but unselected, reserve-keeping provider opens nothing.
+        let (_d, mut config) = opted_in();
+        with_starter_provider(&mut config, false, false);
+        config.validate_bitcoin_network().unwrap();
+        // An enabled starter or starter hub.
+        let (_d, mut config) = opted_in();
+        config.starter.enabled = true;
+        refused(&config, "[starter]");
+        let (_d, mut config) = opted_in();
+        config.starter_hub.enabled = true;
+        refused(&config, "[starter_hub]");
+        // Without the opt-in, mainnet is refused first, as before.
+        let (_d, mut config) = on(NodeTier::Full, "bitcoin");
+        with_starter_provider(&mut config, true, true);
+        let error = config.validate_bitcoin_network().unwrap_err().to_string();
+        assert!(error.starts_with("mainnet_not_approved: "), "{error}");
+    }
+
+    fn with_lsps2_service(config: &mut NodeConfig) {
+        let LightningConfig::Ldk { lsps2_service, .. } = &mut config.lightning else {
+            panic!("full tier writes an LDK backend");
+        };
+        lsps2_service.enabled = true;
+    }
+
+    #[test]
+    fn an_opted_in_mainnet_start_refuses_our_own_lsps2_service() {
+        // Serving JIT channels opens channels to clients with our own sats.
+        let (_d, mut config) = on(NodeTier::Full, "bitcoin");
+        config.node.allow_mainnet = true;
+        config.validate_bitcoin_network().unwrap();
+        with_lsps2_service(&mut config);
+        let error = config.validate_bitcoin_network().unwrap_err().to_string();
+        assert!(error.starts_with("mainnet_liquidity_not_allowed: "), "{error}");
+        assert!(error.contains("[lightning.lsps2_service]"), "{error}");
+        for network in ["signet", "regtest"] {
+            let (_d, mut config) = on(NodeTier::Full, network);
+            with_lsps2_service(&mut config);
+            config.validate_bitcoin_network().unwrap();
+        }
+    }
+
+    #[test]
+    fn signet_and_regtest_keep_the_starter_liquidity_settings() {
+        for network in ["signet", "regtest"] {
+            let (_d, mut config) = on(NodeTier::Full, network);
+            with_starter_provider(&mut config, true, true);
+            config.starter.enabled = true;
+            config.validate_bitcoin_network().unwrap();
+        }
+    }
+
     #[test]
     fn the_mainnet_opt_in_is_read_from_node_and_never_written() {
         let (_d, config) = on(NodeTier::Full, "bitcoin");

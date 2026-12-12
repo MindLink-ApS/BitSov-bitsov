@@ -121,6 +121,26 @@ pub(crate) static HOLD_PREKEY_ANSWERS: std::sync::atomic::AtomicBool = std::sync
 #[cfg(test)]
 pub(crate) static HOLD_RECOVERY_RATCHET_INIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Test hook: hold the periodic session loops after they listed `peer`'s
+/// connection and before they write to it, so a test can replace the
+/// connection in between. Scoped to one peer so parallel tests are untouched.
+#[cfg(test)]
+pub(crate) static HOLD_LISTED_SESSION_SEND: std::sync::Mutex<Option<(NodeId, bool)>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+async fn hold_listed_session_send(peer: &NodeId) {
+    loop {
+        {
+            let mut held = HOLD_LISTED_SESSION_SEND.lock().unwrap_or_else(|e| e.into_inner());
+            match held.as_mut() {
+                Some((p, reached)) if p == peer => *reached = true,
+                _ => return,
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 /// Per-peer PeerExchange cooldown — prevents a peer from spamming
 /// PeerExchange requests/responses to trigger expensive registry writes.
 const PEER_EXCHANGE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
@@ -1427,6 +1447,17 @@ async fn handle_session_ack(
 /// the lower id sends it again on each new one, and a failure here is owed to the
 /// next self-heal tick.
 async fn send_ratchet_init(session_manager: &SessionManager, transport: &Arc<NoiseTransport>, peer_id: &NodeId) -> bool {
+    send_ratchet_init_on(session_manager, transport, peer_id, None).await
+}
+
+/// `on`: the connection generation a periodic loop listed; the frame is
+/// written only to that connection, never to a replacement.
+async fn send_ratchet_init_on(
+    session_manager: &SessionManager,
+    transport: &Arc<NoiseTransport>,
+    peer_id: &NodeId,
+    on: Option<std::time::Instant>,
+) -> bool {
     #[cfg(test)]
     while HOLD_RECOVERY_RATCHET_INIT.load(std::sync::atomic::Ordering::SeqCst) {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1435,7 +1466,11 @@ async fn send_ratchet_init(session_manager: &SessionManager, transport: &Arc<Noi
         Ok(ratchet_msg) => {
             let payload = konsensus_crypto::ratchet_message_to_bytes(&ratchet_msg);
             let frame = Frame::RatchetInit { payload };
-            if let Err(e) = transport.send_frame(peer_id, &frame).await {
+            let sent = match on {
+                Some(generation) => transport.send_session_frame_on(peer_id, generation, &frame).await,
+                None => transport.send_frame(peer_id, &frame).await,
+            };
+            if let Err(e) = sent {
                 warn!(peer = %peer_id, error = %e, "failed to send RatchetInit");
                 session_manager.owe_ratchet_init(peer_id).await;
                 return false;
@@ -1486,8 +1521,7 @@ async fn check_connected_e2ee_sessions(
     checked: &mut ConnectionsChecked,
 ) {
     session_manager.expire_retired_sessions().await;
-    for peer_id in transport.connected_session_peers().await {
-        let Some(since) = transport.connected_since(&peer_id).await else { continue };
+    for (peer_id, since) in transport.connected_session_generations().await {
         if since.elapsed() < SESSION_NEGOTIATION_COOLDOWN
             || last_negotiation.get(&peer_id).is_some_and(|last| last.elapsed() < SESSION_NEGOTIATION_COOLDOWN)
             || session_manager.replacement_pending(&peer_id).await
@@ -1498,7 +1532,9 @@ async fn check_connected_e2ee_sessions(
         let owed = session_manager.take_ratchet_init_owed(&peer_id).await;
         if owed || checked.get(&peer_id) != Some(&since) {
             checked.insert(peer_id, since);
-            let _ = send_ratchet_init(session_manager, transport, &peer_id).await;
+            #[cfg(test)]
+            hold_listed_session_send(&peer_id).await;
+            let _ = send_ratchet_init_on(session_manager, transport, &peer_id, Some(since)).await;
         }
     }
 }
@@ -1546,7 +1582,7 @@ async fn handle_ratchet_init(
     }
 }
 
-async fn heal_connected_e2ee_sessions(
+pub(crate) async fn heal_connected_e2ee_sessions(
     session_manager: &SessionManager,
     transport: &Arc<NoiseTransport>,
 ) {
@@ -1562,13 +1598,18 @@ async fn heal_connected_e2ee_sessions(
     // which stays strictly privileged for security callers). Offering it our
     // prekey is part of the act we bought, and it is how the session forms when
     // the payee is the X3DH initiator.
-    let connected_peers = transport.connected_session_peers().await;
-    for peer_id in connected_peers {
+    // Each connection is listed with its generation and the offer is written
+    // only to that connection: a replacement that connected meanwhile has not
+    // earned the standing this one had (D7 12 Dec, the payee side of #102).
+    let connected = transport.connected_session_generations().await;
+    for (peer_id, generation) in connected {
         if !e2ee_needs_self_heal(session_manager, &peer_id).await {
             continue;
         }
+        #[cfg(test)]
+        hold_listed_session_send(&peer_id).await;
 
-        match send_prekey_offer(session_manager, transport, &peer_id).await {
+        match send_prekey_offer_on(session_manager, transport, &peer_id, Some(generation)).await {
             Ok(()) => {
                 debug!(
                     peer = %peer_id,
@@ -1742,16 +1783,27 @@ async fn send_prekey_offer(
     transport: &Arc<NoiseTransport>,
     peer_id: &NodeId,
 ) -> Result<(), String> {
+    send_prekey_offer_on(session_manager, transport, peer_id, None).await
+}
+
+/// `on`: as for [`send_ratchet_init_on`].
+async fn send_prekey_offer_on(
+    session_manager: &SessionManager,
+    transport: &Arc<NoiseTransport>,
+    peer_id: &NodeId,
+    on: Option<std::time::Instant>,
+) -> Result<(), String> {
     let bundle = session_manager.prekey_bundle().await;
     let bundle_json =
         serde_json::to_value(&bundle).map_err(|e| format!("serialize prekey bundle: {e}"))?;
     let frame = Frame::PrekeyOffer {
         bundle: bundle_json,
     };
-    transport
-        .send_frame(peer_id, &frame)
-        .await
-        .map_err(|e| e.to_string())
+    match on {
+        Some(generation) => transport.send_session_frame_on(peer_id, generation, &frame).await,
+        None => transport.send_frame(peer_id, &frame).await,
+    }
+    .map_err(|e| e.to_string())
 }
 
 /// Wire reasons are the gate's stable Display prefixes; unknown reasons stay
