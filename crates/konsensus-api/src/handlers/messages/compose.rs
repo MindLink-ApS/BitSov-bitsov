@@ -36,6 +36,14 @@ use konsensus_core::lightning_binding::{
     REASON_CONTACT_MUST_UPDATE, REASON_DESTINATION_MISMATCH, REASON_NO_BINDING,
 };
 
+/// `call_minutes_request_v1`: a paired offer may ask for fewer paid minutes
+/// than the node's call limit (`ComposeRequest::max_call_minutes`).
+pub const CALL_MINUTES_CAPABILITY: &str = "call_minutes_request_v1";
+pub(crate) const CALL_MINUTES_OFFER_ONLY: &str = "call_minutes_offer_only";
+pub(crate) const CALL_MINUTES_NEED_GRANT: &str = "call_minutes_need_grant";
+pub(crate) const CALL_MINUTES_OUT_OF_RANGE: &str = "call_minutes_out_of_range";
+pub(crate) const CALL_MINUTES_ABOVE_REQUEST: &str = "call_minutes_above_request";
+
 /// Request to compose and send a message (node handles encryption + payment).
 ///
 /// This is the primary endpoint for the frontend. The plaintext only exists
@@ -59,6 +67,12 @@ pub struct ComposeRequest {
     /// Kind-400 consent ceiling for the complete block hold, including fees.
     #[serde(default)]
     pub max_hold_msat: Option<u64>,
+    /// Kind-400 only (`call_minutes_request_v1`): the most paid minutes this
+    /// call may last, 1 up to the node's `[calls] max_call_minutes`. The hold
+    /// is sized to it and pinned, and the call ends at it like at the node's
+    /// own limit. Absent: the node's limit, as before.
+    #[serde(default)]
+    pub max_call_minutes: Option<u16>,
     #[serde(default)]
     pub max_total_msat: Option<u64>,
     #[serde(default)]
@@ -4231,6 +4245,33 @@ pub(super) async fn compose_message_with_policy(
     if req.is_room && crate::calls::is_call_kind(req.kind) {
         return Err(ApiError::BadRequest("calls are 1:1; a room cannot be called".into()).with_reason("call_room"));
     }
+    // Asked minutes only ever shrink a new hold, below the node's own limit.
+    // Off a paired offer they are refused before any call state, hold or
+    // payment is touched: an owner call keeps no hold to pin them on.
+    if let Some(asked) = req.max_call_minutes {
+        if req.kind != konsensus_core::kind::KIND_CALL_INVITE {
+            return Err(ApiError::BadRequest("max_call_minutes applies to a call offer only".into())
+                .with_reason(CALL_MINUTES_OFFER_ONLY));
+        }
+        if !auth.is_metered() {
+            return Err(ApiError::NotDispatched(
+                "asked call minutes need a spending grant: an owner call keeps no hold to end it at them; nothing was paid".into(),
+            ).with_reason(CALL_MINUTES_NEED_GRANT));
+        }
+        // A retry of a journaled operation replays it, even after the node's
+        // limit was lowered: its offer may already be paid. A new hold is
+        // checked against the current limit where it is created, below.
+        if asked == 0 || asked > state.max_call_minutes {
+            let journaled = match req.operation_id.as_deref() {
+                Some(id) => state.storage.get_outbox_operation(&super::operations::operation_id(Some(id))?).await
+                    .map_err(|e| ApiError::Storage(e.to_string()))?.is_some(),
+                None => false,
+            };
+            if asked == 0 || !journaled {
+                return Err(call_minutes_out_of_range(state.max_call_minutes));
+            }
+        }
+    }
     if req.is_room
         && matches!(
             req.kind,
@@ -4489,6 +4530,12 @@ pub(super) async fn compose_message_with_policy(
     }
 }
 
+fn call_minutes_out_of_range(max_call_minutes: u16) -> ApiError {
+    ApiError::NotDispatched(format!(
+        "asked call minutes must be between 1 and this node's call limit of {max_call_minutes}; nothing was paid",
+    )).with_reason(CALL_MINUTES_OUT_OF_RANGE)
+}
+
 pub(super) async fn compose_peer(
     auth: MeteredSpend, state: Arc<AppState>, mut req: ComposeRequest,
     references: Vec<MessageId>, operation: super::operations::Operation,
@@ -4635,6 +4682,13 @@ pub(super) async fn compose_peer(
                 return Err(ApiError::BadRequest("call reservation is closed; start a new call".into())
                     .with_reason("call_reservation_closed"));
             }
+            // A retry cannot ask for fewer minutes than this call already pinned.
+            if let (Some(asked), Some(hold)) = (req.max_call_minutes, existing.as_ref()) {
+                if hold.max_call_minutes > asked {
+                    return Err(ApiError::NotDispatched("call reservation exceeds the asked minutes; nothing was paid".into())
+                        .with_reason(CALL_MINUTES_ABOVE_REQUEST));
+                }
+            }
             // A hold kept from before its grant's current per-payment value
             // never pays above it: the hold is closed and the call ends.
             if let (true, Some(service)) = (existing.is_some() && auth.is_metered(), state.pairing.as_ref()) {
@@ -4655,7 +4709,16 @@ pub(super) async fn compose_peer(
                     ).with_reason("call_block_not_direct"));
                 }
                 let fee = state.lightning.routing_fee_policy().ceiling(block_price, req.max_routing_fee_msat);
-                let minutes = crate::calls::call_max_minutes(&state, &peer_id, &signal.call_id);
+                // A new hold takes the asked minutes; an existing one keeps its own.
+                let minutes = match (&existing, req.max_call_minutes) {
+                    // A journaled retry that found nothing paid reaches here
+                    // with the minutes it first asked: never above today's limit.
+                    (None, Some(asked)) if asked > state.max_call_minutes => {
+                        return Err(call_minutes_out_of_range(state.max_call_minutes));
+                    }
+                    (None, Some(asked)) => asked,
+                    _ => crate::calls::call_max_minutes(&state, &peer_id, &signal.call_id),
+                };
                 // Check before any ledger reservation or offer payment. A retry
                 // cannot consent to less than either the live price or a hold
                 // already pinned by this call's earlier attempt.
@@ -4712,7 +4775,9 @@ pub(super) async fn compose_peer(
                     let terms = crate::spend_budget::CallSpendTerms::new(&peer_id.to_hex(), &signal.call_id, block_price, fee, minutes)
                         .and_then(|terms| if auth.is_metered() { terms.with_closing_signal(closing_price, closing_fee) } else { Ok(terms) })
                         .map_err(ApiError::BudgetExceeded)?
-                        .over_direct_channel(direct && fee == 0);
+                        .over_direct_channel(direct && fee == 0)
+                        // Fewer minutes than the node's limit: never renewed.
+                        .with_minutes_asked(req.max_call_minutes.is_some_and(|asked| asked < state.max_call_minutes));
                     // An offer's hold is reserved with the offer below, in one
                     // ledger transaction, so a refusal of either keeps neither.
                     if req.kind == konsensus_core::kind::KIND_CALL_INVITE && auth.is_metered() {

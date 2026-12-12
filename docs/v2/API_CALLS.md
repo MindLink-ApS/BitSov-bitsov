@@ -215,6 +215,36 @@ On success the answer is the hold (`CallSpendStatus`) with the new
 leaves the hold as it was: the call then ends at its paid boundary with
 `duration_cap`, as below. Blocks still draw from the one hold, each sequence
 paid once; the closing reserve does not change.
+### Asking for fewer minutes
+
+A node that lists `call_minutes_request_v1` in `/status` `api_capabilities`
+also accepts `max_call_minutes` (integer, minutes) on a kind-400 offer from a
+paired app with a spending grant:
+
+- The value must be from 1 up to the node's own `[calls] max_call_minutes`.
+  Outside that range the offer returns HTTP 400 with `code: "not_dispatched"`
+  and `reason: "call_minutes_out_of_range"`; nothing is held, paid or sent.
+- The new hold is sized to these minutes instead of the node's limit, and the
+  minutes are pinned on the hold, including across restart. The call ends at
+  them exactly as it ends at the node's limit: the next block is refused with
+  `call_duration_cap`, and the closing hangup carries `duration_cap`.
+- `max_hold_msat`, when supplied, is checked against the smaller hold.
+- An owner-authenticated offer keeps no hold to pin the minutes on, so it is
+  refused with `reason: "call_minutes_need_grant"`. On any kind other than 400
+  the field is refused with `reason: "call_minutes_offer_only"`.
+- A retry of an offer whose hold already pinned more minutes than asked is
+  refused with `reason: "call_minutes_above_request"`.
+- A call that asked for fewer minutes than the node's limit ends at them: its
+  hold is never renewed. `POST /api/v1/calls/renew` answers HTTP 409 with
+  `reason: "call_minutes_asked"` and reserves nothing. The hold
+  (`reservation` in `GET /api/v1/calls`, and the renew answer) shows
+  `"minutes_asked": true`; clients do not offer a renewal for it. Asking for
+  exactly the node's limit is not fewer minutes and renews as before.
+
+Absent, the node's own limit applies, as before. The field is between the app
+and its own node only: the offer sent to the other node is unchanged, so the
+callee's node version does not matter. A node without the capability refuses
+the unknown field, so clients send it only when the capability is listed.
 
 ### Settlement and release
 

@@ -730,6 +730,8 @@ async fn recovered_failure_cannot_repay_when_call_cleanup_write_fails() {
 
 #[path = "calls_consent.rs"]
 mod consent;
+#[path = "calls_minutes.rs"]
+mod minutes;
 #[path = "calls_settlement.rs"]
 mod settlement;
 #[path = "calls_continuity.rs"]

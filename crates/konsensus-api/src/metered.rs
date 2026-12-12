@@ -174,6 +174,9 @@ impl MeteredSpend {
                 CallRenewRefusal::Stale { max_call_minutes } => ApiError::Conflict(format!(
                     "this call's hold now covers {max_call_minutes} minutes, not the minutes named; nothing was reserved"))
                     .with_reason("call_hold_changed"),
+                CallRenewRefusal::MinutesAsked { max_call_minutes } => ApiError::Conflict(format!(
+                    "this call asked for {max_call_minutes} minutes and ends at them; nothing was reserved"))
+                    .with_reason("call_minutes_asked"),
                 CallRenewRefusal::TotalCap { max_minutes } => ApiError::Conflict(format!(
                     "this node ends a call at {max_minutes} minutes in all ([calls] max_renewed_call_minutes); nothing was reserved"))
                     .with_reason("call_total_cap"),
