@@ -1306,53 +1306,61 @@ async fn link_id(state: &AppState, peer: &NodeId) -> Option<u64> {
 }
 
 /// Link ids. A link is known by the instant the transport recorded when it
-/// connected, which never changes for that connection. Its id is assigned
-/// the first time it is asked for and never recomputed, so no clock reading
-/// (a millisecond boundary, NTP slewing, a clock step) can change it: a
-/// process-random epoch in the high 32 bits, a per-process counter in the
-/// low 32. A restart draws a new epoch, so an id stored before it never
-/// names a link after it.
+/// connected, which never changes for that connection. Its id is COMPUTED
+/// from that key, never stored: no clock is read (a millisecond boundary,
+/// NTP slewing or a clock step cannot change it), and there is no table to
+/// fill, so no live link can ever lose its id and be issued a new one.
+///
+/// The id is HMAC-SHA256 under a 32-byte key drawn once per process from
+/// the OS RNG, truncated to 64 bits. It is never sent anywhere, and the key
+/// is unknown outside the process, so no peer can aim a collision. A
+/// restart draws a new key, so an id stored before it names a link after
+/// it only by a 2^-64 chance. Two links sharing an id would make a new link
+/// look like the old one, which waits instead of buying, so a collision
+/// fails closed.
 pub(crate) mod link_ids {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::OnceLock;
     use std::time::Instant;
 
+    use hmac::{Hmac, Mac};
     use konsensus_core::NodeId;
+    use sha2::Sha256;
 
-    /// Links remembered at once; past it the oldest is forgotten (a link
-    /// that old has long been replaced).
-    const MAX_LINKS: usize = 4096;
-
-    struct Ids {
-        epoch: u64,
-        next: u32,
-        ids: HashMap<(NodeId, Instant), u64>,
+    struct Keys {
+        key: zeroize::Zeroizing<[u8; 32]>,
+        base: Instant,
     }
 
-    fn ids() -> &'static Mutex<Ids> {
-        static IDS: OnceLock<Mutex<Ids>> = OnceLock::new();
-        IDS.get_or_init(|| Mutex::new(Ids {
-            epoch: u64::from(rand::random::<u32>().max(1)) << 32,
-            next: 0,
-            ids: HashMap::new(),
-        }))
+    fn keys() -> &'static Keys {
+        static KEYS: OnceLock<Keys> = OnceLock::new();
+        KEYS.get_or_init(|| {
+            let mut key = zeroize::Zeroizing::new([0u8; 32]);
+            rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, key.as_mut()).expect("OS randomness unavailable");
+            Keys { key, base: Instant::now() }
+        })
     }
 
     /// The id of `peer`'s link that connected at `since`.
     pub(crate) fn id(peer: &NodeId, since: Instant) -> u64 {
-        let mut ids = ids().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(id) = ids.ids.get(&(*peer, since)) {
-            return *id;
-        }
-        if ids.ids.len() >= MAX_LINKS {
-            if let Some(oldest) = ids.ids.keys().min_by_key(|(_, at)| *at).copied() {
-                ids.ids.remove(&oldest);
-            }
-        }
-        ids.next = ids.next.wrapping_add(1);
-        let id = ids.epoch | u64::from(ids.next);
-        ids.ids.insert((*peer, since), id);
-        id
+        let k = keys();
+        // Exact signed offset from a fixed process instant: an `Instant` has
+        // no public value of its own, and an offset either side of `base`
+        // keeps distinct instants distinct.
+        let offset: i128 = match since.checked_duration_since(k.base) {
+            Some(after) => after.as_nanos() as i128,
+            None => -(k.base.duration_since(since).as_nanos() as i128),
+        };
+        keyed(&k.key, peer, offset)
+    }
+
+    /// The PRF itself, under an explicit key.
+    pub(super) fn keyed(key: &[u8; 32], peer: &NodeId, offset: i128) -> u64 {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
+        mac.update(b"konsensus link id v1");
+        mac.update(peer.as_bytes());
+        mac.update(&offset.to_be_bytes());
+        let out = mac.finalize().into_bytes();
+        u64::from_be_bytes(out[..8].try_into().expect("32-byte tag"))
     }
 }
 
@@ -3129,6 +3137,53 @@ mod link_id_tests {
         assert_ne!(link_ids::id(&peer, reconnect), id, "a reconnect is a new link");
         assert_ne!(link_ids::id(&NodeId::from_bytes([72; 32]), since), id, "another peer's link is another link");
         assert_eq!(link_ids::id(&peer, since), id);
-        assert_ne!(id >> 32, 0, "the process epoch is never zero");
+    }
+
+    /// The id is a PRF of a per-process random key: two key draws give
+    /// different ids for the same (peer, instant), so an id from another
+    /// process (or before a restart) does not name this link.
+    #[test]
+    fn two_key_draws_give_different_ids_for_the_same_link() {
+        let peer = NodeId::from_bytes([75; 32]);
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut a).expect("OS randomness");
+        rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut b).expect("OS randomness");
+        assert_ne!(a, b);
+        assert_ne!(link_ids::keyed(&a, &peer, 12_345), link_ids::keyed(&b, &peer, 12_345));
+        assert_eq!(link_ids::keyed(&a, &peer, 12_345), link_ids::keyed(&a, &peer, 12_345), "one key, one id");
+    }
+
+    /// Owner-closed review thread (#781): a full table used to evict the
+    /// EARLIEST-connected link, which is the longest-lived live one (a hub).
+    /// Its next lookup then issued a new id, so a second admission could be
+    /// bought on the same link. Ids are now computed, not stored: after any
+    /// number of other links, a live link keeps its id.
+    #[test]
+    fn a_live_link_keeps_its_id_after_any_number_of_other_links() {
+        let hub = NodeId::from_bytes([73; 32]);
+        let hub_since = Instant::now();
+        let id = link_ids::id(&hub, hub_since);
+        for i in 0..10_000u32 {
+            let mut b = [0u8; 32];
+            b[..4].copy_from_slice(&i.to_be_bytes());
+            b[31] = 0xee;
+            link_ids::id(&NodeId::from_bytes(b), hub_since + Duration::from_nanos(u64::from(i) + 1));
+        }
+        assert_eq!(link_ids::id(&hub, hub_since), id, "the hub's live link keeps its id past 4,096 other links");
+    }
+
+    /// An instant before the first lookup (a connection the transport
+    /// recorded earlier) gets a distinct, stable id too.
+    #[test]
+    fn links_connected_before_the_first_lookup_keep_distinct_ids() {
+        let peer = NodeId::from_bytes([74; 32]);
+        let now = Instant::now();
+        let Some(early) = now.checked_sub(Duration::from_secs(3600)) else { return };
+        let earlier = early - Duration::from_nanos(1);
+        let (a, b) = (link_ids::id(&peer, early), link_ids::id(&peer, earlier));
+        assert_ne!(a, b, "one nanosecond apart is another link");
+        assert_eq!(link_ids::id(&peer, early), a);
+        assert_eq!(link_ids::id(&peer, earlier), b);
     }
 }
