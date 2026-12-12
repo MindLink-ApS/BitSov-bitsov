@@ -244,3 +244,32 @@ async fn asking_for_the_node_limit_itself_keeps_the_hold_renewable() {
     assert_eq!(body["max_call_minutes"], 8, "{body}");
     assert!(body.get("minutes_asked").is_none(), "{body}");
 }
+
+#[tokio::test]
+async fn a_paid_offers_retry_replays_after_the_node_limit_is_lowered() {
+    // The 9-minute offer is paid but its answer never reaches the app. The
+    // node restarts with a 5-minute limit and the app retries the same
+    // operation: that must replay the paid offer, never claim nothing was
+    // paid, and never pay or hold again.
+    let (mut fx, token) = contact_call(100_000, 60).await;
+    let request = offer_asking(&fx, Some(json!(9)));
+    let (status, body) = send_request(&fx, &token, MINUTE, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let paid = fx.wallet.money();
+    assert_eq!((fx.used(), recipient_used(&fx)), (92_000, 92_000));
+    fx.restart();
+    fx.state = Arc::new(AppState { max_call_minutes: 5, ..(*fx.state).clone() });
+
+    let (status, body) = send_request(&fx, &token, MINUTE, request).await;
+    assert_ne!(body["reason"], "call_minutes_out_of_range", "a paid offer's retry was refused as unpaid: {body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fx.wallet.money(), paid, "the retry paid again");
+    assert_eq!((fx.used(), recipient_used(&fx)), (92_000, 92_000));
+    let hold = fx.service.call_spend_status(&fx.peer.to_hex(), CALL).unwrap();
+    assert_eq!((hold.max_call_minutes, hold.reserved_msat), (9, 91_000), "the pinned hold is kept");
+
+    // A new operation asking above today's limit is still refused unpaid.
+    let (status, body) = send_request(&fx, &token, MINUTE, offer_asking(&fx, Some(json!(9)))).await;
+    assert_eq!(body["reason"], "call_minutes_out_of_range", "{status} {body}");
+    assert_eq!(fx.wallet.money(), paid);
+}

@@ -4258,10 +4258,18 @@ pub(super) async fn compose_message_with_policy(
                 "asked call minutes need a spending grant: an owner call keeps no hold to end it at them; nothing was paid".into(),
             ).with_reason(CALL_MINUTES_NEED_GRANT));
         }
+        // A retry of a journaled operation replays it, even after the node's
+        // limit was lowered: its offer may already be paid. A new hold is
+        // checked against the current limit where it is created, below.
         if asked == 0 || asked > state.max_call_minutes {
-            return Err(ApiError::NotDispatched(format!(
-                "asked call minutes must be between 1 and this node's call limit of {}; nothing was paid", state.max_call_minutes,
-            )).with_reason(CALL_MINUTES_OUT_OF_RANGE));
+            let journaled = match req.operation_id.as_deref() {
+                Some(id) => state.storage.get_outbox_operation(&super::operations::operation_id(Some(id))?).await
+                    .map_err(|e| ApiError::Storage(e.to_string()))?.is_some(),
+                None => false,
+            };
+            if asked == 0 || !journaled {
+                return Err(call_minutes_out_of_range(state.max_call_minutes));
+            }
         }
     }
     if req.is_room
@@ -4522,6 +4530,12 @@ pub(super) async fn compose_message_with_policy(
     }
 }
 
+fn call_minutes_out_of_range(max_call_minutes: u16) -> ApiError {
+    ApiError::NotDispatched(format!(
+        "asked call minutes must be between 1 and this node's call limit of {max_call_minutes}; nothing was paid",
+    )).with_reason(CALL_MINUTES_OUT_OF_RANGE)
+}
+
 pub(super) async fn compose_peer(
     auth: MeteredSpend, state: Arc<AppState>, mut req: ComposeRequest,
     references: Vec<MessageId>, operation: super::operations::Operation,
@@ -4697,6 +4711,11 @@ pub(super) async fn compose_peer(
                 let fee = state.lightning.routing_fee_policy().ceiling(block_price, req.max_routing_fee_msat);
                 // A new hold takes the asked minutes; an existing one keeps its own.
                 let minutes = match (&existing, req.max_call_minutes) {
+                    // A journaled retry that found nothing paid reaches here
+                    // with the minutes it first asked: never above today's limit.
+                    (None, Some(asked)) if asked > state.max_call_minutes => {
+                        return Err(call_minutes_out_of_range(state.max_call_minutes));
+                    }
                     (None, Some(asked)) => asked,
                     _ => crate::calls::call_max_minutes(&state, &peer_id, &signal.call_id),
                 };
