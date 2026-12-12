@@ -2359,6 +2359,36 @@ async fn the_first_start_after_setup_finds_its_own_seals() {
     }
 }
 
+/// A setup that stops after it installed the first owner device and before
+/// it sealed the store (a crash, or a commit failure) has written nothing
+/// unsealed: the store already carries the seal the first keyed start checks,
+/// so that start finds the setup key as the starting point, not a key change
+/// with a pause the console cannot confirm away.
+#[tokio::test]
+async fn a_setup_stopped_after_the_device_install_leaves_a_sealed_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, token, client) = setup_mode(dir.path(), true);
+    let (_, p) = call(&state, &token, "POST", "/api/v1/identity/create-pending", json!({})).await;
+    let (body, _) = device_body(&p, &client);
+    let result = state.finalize(
+        &client,
+        serde_json::from_value(body).unwrap(),
+        bootstrap::CommitFault::AbortAfterDeviceInstall,
+    );
+    assert!(result.is_err());
+    assert!(!state.layout.marker().exists());
+    assert_eq!(state.pairing.device_keys().len(), 1);
+    drop(state);
+    let written: Value = serde_json::from_str(&store(dir.path())).unwrap();
+    assert!(written["owner_keys"]["seal"].is_string(), "{}", written["owner_keys"]);
+    let phrase = p["mnemonic"].as_str().unwrap();
+    let fingerprint = pairing::identity_fingerprint(p["node_id"].as_str().unwrap());
+    for device_root in [true, false] {
+        let keyed = keyed_start(dir.path(), phrase, &fingerprint, device_root);
+        assert_eq!(keyed.owner_key_cooldown_until(), None, "device_root={device_root}");
+    }
+}
+
 /// A start without the owner key (device approvals off) leaves the setup's
 /// seals as they are, so a later start with the key is still clean.
 #[tokio::test]
