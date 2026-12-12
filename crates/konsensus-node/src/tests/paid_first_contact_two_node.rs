@@ -2477,6 +2477,49 @@ async fn speed_payer_higher_first_compose_delivers_while_ratchet_init_is_in_flig
     net.stop();
 }
 
+/// D7 12 Dec (the payee side of #102): the payee's periodic self-heal lists
+/// the payer's admitted connection, the connection is replaced before the
+/// offer is written, and the replacement is unpaid. The offer goes to the
+/// listed generation or nowhere: the payer's gate refuses nothing from the
+/// payee. Deterministic: the loop is held between listing and writing. With
+/// the unbound send (`send_frame(peer)`) the offer lands on the replacement
+/// and the payer's gate refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn payee_self_heal_never_writes_to_an_unpaid_replacement() {
+    let mut net = pair(Shape::CardOnly, Order::PayerLower, Wallet::Plain, Wallet::Plain).await;
+    let (payer, payee) = (net.payer.id, net.payee.id);
+    let (status, body) = net.payer.compose(&payee, "first").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    net.payee.delivered_once("first").await;
+    let listed = net.payee.transport.connected_since(&payer).await.expect("the admitted connection");
+
+    // The payee wants a new session with the payer, so its self-heal will offer.
+    net.payee.sessions.mark_needs_renegotiation(&payer).await;
+    *crate::session_handler::HOLD_LISTED_SESSION_SEND.lock().unwrap() = Some((payer, false));
+    let heal = {
+        let (sessions, transport) = (Arc::clone(&net.payee.sessions), Arc::clone(&net.payee.transport));
+        tokio::spawn(async move { crate::session_handler::heal_connected_e2ee_sessions(&sessions, &transport).await })
+    };
+    wait_until("the self-heal listed the payer and is held before writing", Duration::from_secs(60), || async {
+        matches!(*crate::session_handler::HOLD_LISTED_SESSION_SEND.lock().unwrap(), Some((_, true)))
+    })
+    .await;
+    let before = net.payer.refused();
+    net.flap().await;
+    let replacement = net.payee.transport.connected_since(&payer).await.expect("a replacement");
+    assert_ne!(listed, replacement, "a new generation");
+    assert!(!net.payer.paid_on_connection(&payee).await, "the replacement is unpaid");
+    *crate::session_handler::HOLD_LISTED_SESSION_SEND.lock().unwrap() = None;
+    heal.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        refused_delta(&before, &net.payer.refused(), PrePaymentReason::SessionBeforePayment),
+        0,
+        "the PAYER's gate refused the PAYEE's self-heal offer on the unpaid replacement"
+    );
+    net.stop();
+}
+
 /// Review of 7af1bc8 (#102 P1): the connection is replaced after the
 /// payer's eager PrekeyOffer was found eligible (its proof went out on the
 /// paid connection) and before it is written. The offer is bound to the paid
@@ -2523,7 +2566,8 @@ async fn speed_eager_offer_never_reaches_an_unpaid_replacement() {
     assert_eq!(
         refused_delta(&payer_before, &net.payer.refused(), session),
         0,
-        "the payee offered on the unpaid replacement"
+        "the PAYER's gate refused session frames the PAYEE sent on the unpaid replacement \
+         (the payee wrote to a generation it had not admitted; the gate held, nothing was bought)"
     );
     assert!(
         logged_since(
