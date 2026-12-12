@@ -459,6 +459,17 @@ impl NoiseTransport {
     /// [`connected_privileged_peers`](NoiseTransport::connected_privileged_peers).
     /// It never adds an unpaid stranger.
     pub async fn connected_session_peers(&self) -> Vec<NodeId> {
+        self.connected_session_generations().await.into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// [`connected_session_peers`] with each connection's generation. A caller
+    /// that lists now and sends later must send with
+    /// [`send_session_frame_on`]: the connection may be replaced in between,
+    /// and its replacement has not earned the standing this one had.
+    ///
+    /// [`connected_session_peers`]: NoiseTransport::connected_session_peers
+    /// [`send_session_frame_on`]: NoiseTransport::send_session_frame_on
+    pub async fn connected_session_generations(&self) -> Vec<(NodeId, Instant)> {
         let conns: Vec<(NodeId, Arc<Connection>)> = {
             let peers = self.peers.read().await;
             peers.iter().map(|(id, c)| (*id, Arc::clone(c))).collect()
@@ -468,10 +479,55 @@ impl NoiseTransport {
             if conn.admission_paid.load(std::sync::atomic::Ordering::Acquire)
                 || conn.session_repair_active()
                 || conn.lock().await.privileged {
-                eligible.push(id);
+                eligible.push((id, conn.connected_at));
             }
         }
         eligible
+    }
+
+    /// Send an E2EE session frame on exactly the connection `generation`, and
+    /// only if that connection still has session standing when it is written
+    /// (privileged, admission paid, or session repair; repair carries only
+    /// E2EE control frames). A replacement is never written to.
+    pub async fn send_session_frame_on(
+        &self,
+        peer: &NodeId,
+        generation: Instant,
+        frame: &Frame,
+    ) -> Result<(), TransportError> {
+        let conn = {
+            let peers = self.peers.read().await;
+            peers
+                .get(peer)
+                .filter(|conn| conn.connected_at == generation)
+                .map(Arc::clone)
+                .ok_or_else(|| TransportError::NotConnected(format!(
+                    "{}: connection generation replaced or gone", peer.to_hex()
+                )))?
+        };
+        let e2ee_control = matches!(
+            frame,
+            Frame::PrekeyOffer { .. } | Frame::SessionInit { .. } | Frame::SessionAck | Frame::RatchetInit { .. }
+        );
+        let frame_bytes = frame
+            .to_bytes()
+            .map_err(|e| TransportError::WireProtocol(e.to_string()))?;
+        let mut state = conn.lock().await;
+        let standing = state.privileged
+            || conn.admission_paid.load(std::sync::atomic::Ordering::Acquire)
+            || (e2ee_control && conn.session_repair_active());
+        if conn.is_closed() || !standing {
+            return Err(TransportError::NotConnected(format!(
+                "{}: connection closed or without session standing", peer.to_hex()
+            )));
+        }
+        let encrypted = state
+            .noise
+            .encrypt(&frame_bytes)
+            .map_err(|e| TransportError::NoiseError(e.to_string()))?;
+        write_noise_message(&mut state.writer, &encrypted)
+            .await
+            .map_err(|e| TransportError::Other(e.to_string()))
     }
 
     /// Send raw bytes to a peer (for testing frame validation budget).
