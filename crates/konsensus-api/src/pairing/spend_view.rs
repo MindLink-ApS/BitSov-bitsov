@@ -121,14 +121,15 @@ impl PairingService {
         let mut parts = Vec::new();
         for grant in inner.file.grants.iter().filter(|g| g.client_id == client_id) {
             let live = grant.is_live(now) && self.permits_spend_grant(inner, grant);
-            // A grant replaced while a block was in flight is kept, inert,
-            // only until that block settles: what it still has reserved can
-            // still leave, so it is held until then.
-            let settling = continuity && grant.settles_replaced_call(now);
-            if !live && !settling && !(continuity && grant.continues_call(now)) {
+            // A grant replaced or revoked while a block was in flight is
+            // kept, inert, only until that block settles: what it still has
+            // reserved can still leave, so it is held until then.
+            let continuing = continuity && grant.continues_call(now);
+            let settling = !continuing && grant.settles_in_flight_block(now);
+            if !live && !settling && !continuing {
                 continue;
             }
-            // `is_live`, `continues_call` and `settles_replaced_call` all
+            // `is_live`, `continues_call` and `settles_in_flight_block` all
             // require a budget.
             let Some(budget) = grant.budget.as_ref() else { continue };
             seen = true;

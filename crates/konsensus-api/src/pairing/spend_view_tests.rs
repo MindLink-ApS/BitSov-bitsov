@@ -298,7 +298,7 @@ fn a_block_in_flight_on_a_replaced_grant_is_held_until_it_settles() {
         let now = chrono::Utc::now().timestamp();
         let old = inner.file.grants.iter().find(|g| g.op_id == first.op_id).expect("kept to settle");
         assert_eq!(old.ended, Some(GrantEnd::Replaced));
-        assert!(!old.is_live(now) && old.settles_replaced_call(now));
+        assert!(!old.is_live(now) && old.settles_in_flight_block(now));
         let new = inner.file.grants.iter().find(|g| g.op_id == next.op_id).unwrap();
         assert!(new.is_live(now));
         assert!(new.budget.as_ref().unwrap().call_reservations.is_empty(), "the call did not fit the successor");
@@ -320,4 +320,396 @@ fn a_block_in_flight_on_a_replaced_grant_is_held_until_it_settles() {
     assert_eq!(view.parts.len(), 1, "{view:?}");
     assert_eq!(view.held_msat, Some(0));
     assert_eq!(view.remaining_msat, Some(PRICE));
+}
+
+/// How a grant ends while a block of its call is already on its way.
+#[derive(Debug, Clone, Copy)]
+enum EndWith {
+    /// A new owner grant, with continuity off: nothing is carried.
+    Replace,
+    /// The owner revokes the pairing's grants.
+    Revoke,
+}
+
+/// With continuity off a replace, and with or without it a revoke, used to
+/// drop the old budget and with it the block already sent: it could still
+/// settle and pay, booked on nothing, and `held` read low. Now that block
+/// stays reserved on the grant that reserved it, which authorizes nothing
+/// else, and is booked there once when it settles.
+#[test]
+fn a_block_already_sent_stays_booked_on_its_grant_through_replace_and_revoke() {
+    for how in [EndWith::Replace, EndWith::Revoke] {
+        let fx = fixture(false);
+        let first = grant(&fx);
+        let call = CallSpendTerms::new(&peer(), "c1", PRICE, 0, 5).unwrap();
+        fx.service.reserve_call_spend(&fx.client, fx.epoch, call, 1_000_000).unwrap();
+        let in_flight = fx.service.draw_call_spend(&fx.client, fx.epoch, &peer(), "c1", 0, PRICE, 0, link("c1-0")).unwrap();
+        let next = match how {
+            EndWith::Replace => Some(grant_with(&fx, GrantTerms::new(PRICE))),
+            EndWith::Revoke => {
+                fx.service.revoke_grants(Some(&fx.client)).unwrap();
+                None
+            }
+        };
+        let case = format!("{how:?}");
+        // The old grant is kept only to settle the block: its call is
+        // closed, nothing new is drawn or dispatched on it.
+        {
+            let inner = fx.service.lock();
+            let now = chrono::Utc::now().timestamp();
+            let old = inner.file.grants.iter().find(|g| g.op_id == first.op_id).expect("kept to settle");
+            assert!(!old.is_live(now) && old.settles_in_flight_block(now), "{case}");
+            let budget = old.budget.as_ref().unwrap();
+            assert!(budget.call_reservations.values().all(|c| c.closed), "{case}: its call is closed");
+            assert_eq!(budget.pending.keys().collect::<Vec<_>>(), vec![&in_flight.id], "{case}: only the block");
+        }
+        assert!(fx.service.draw_call_spend(&fx.client, fx.epoch, &peer(), "c1", 1, PRICE, 0, link("c1-1")).is_err(), "{case}");
+        assert!(fx.service.with_call_spend_authority(&in_flight, Some((&peer(), "c1")), || ()).is_err(), "{case}");
+        let view = own(&fx);
+        assert_eq!(view.held_msat, Some(PRICE), "{case}: the block already sent can still leave");
+        let settling = view.parts.iter().find(|p| p.held_msat == PRICE).expect("the settling part");
+        assert_eq!(settling.remaining_msat, 0, "{case}");
+        assert_eq!(view.remaining_msat, Some(if next.is_some() { PRICE } else { 0 }), "{case}");
+        // The block is counted in `used` on the grant that reserved it from
+        // its draw, and nowhere else.
+        {
+            let inner = fx.service.lock_without_cleanup();
+            let used = |op: &str| inner.file.grants.iter().find(|g| g.op_id == op).and_then(|g| g.budget.as_ref()).map(|b| b.used_msat);
+            assert_eq!(used(&first.op_id), Some(PRICE), "{case}: the block is booked on the old grant");
+            if let Some(next) = &next {
+                assert_eq!(used(&next.op_id), Some(0), "{case}: and not on the new one");
+            }
+        }
+        // It settles at its price, once, on that grant: the settle clears its
+        // only reservation, so the grant goes at once; the new one is untouched.
+        fx.service.try_resolve_spend(&in_flight, &peer(), PRICE).unwrap();
+        fx.service.try_resolve_spend(&in_flight, &peer(), PRICE).unwrap();
+        {
+            let inner = fx.service.lock_without_cleanup();
+            assert!(inner.file.grants.iter().filter_map(|g| g.budget.as_ref()).all(|b| !b.pending.contains_key(&in_flight.id)),
+                "{case}: the block is in no pending entry anywhere");
+            if let Some(next) = &next {
+                let used = inner.file.grants.iter().find(|g| g.op_id == next.op_id).and_then(|g| g.budget.as_ref()).map(|b| b.used_msat);
+                assert_eq!(used, Some(0), "{case}: the settle never lands on the new grant");
+            }
+        }
+        // Settled, the old grant goes and nothing is held.
+        let view = fx.service.spend_for_row(ListViewer::Pairing(&fx.client), &fx.client).unwrap();
+        assert!(fx.service.lock().file.grants.iter().all(|g| g.op_id != first.op_id), "{case}: the ended grant went");
+        assert_eq!(view.map(|v| v.held_msat), match how {
+            EndWith::Replace => Some(Some(0)),
+            EndWith::Revoke => None,
+        }, "{case}");
+    }
+}
+
+/// A payment already sent can stay unresolved far past the longest call (an
+/// HTLC lives to its CLTV expiry). The ended grant that reserved it stays
+/// until it settles, however late, so the late outcome is still booked once.
+#[test]
+fn a_block_that_settles_after_the_longest_call_is_still_booked_on_its_grant() {
+    let fx = fixture(false);
+    let first = grant(&fx);
+    let call = CallSpendTerms::new(&peer(), "c1", PRICE, 0, 5).unwrap();
+    fx.service.reserve_call_spend(&fx.client, fx.epoch, call, 1_000_000).unwrap();
+    let in_flight = fx.service.draw_call_spend(&fx.client, fx.epoch, &peer(), "c1", 0, PRICE, 0, link("c1-0")).unwrap();
+    fx.service.revoke_grants(Some(&fx.client)).unwrap();
+    {
+        let mut inner = fx.service.lock_without_cleanup();
+        let now = chrono::Utc::now().timestamp();
+        let old = inner.file.grants.iter_mut().find(|g| g.op_id == first.op_id).expect("kept to settle");
+        let length = old.expires_at - old.granted_at;
+        old.expires_at = now - CALL_CONTINUITY_MAX_SECS - 3_600;
+        old.granted_at = old.expires_at - length;
+    }
+    assert!(fx.service.lock().file.grants.iter().any(|g| g.op_id == first.op_id), "kept past the longest call");
+    assert_eq!(own_or_none(&fx).map(|v| v.held_msat), Some(Some(PRICE)));
+    {
+        let inner = fx.service.lock_without_cleanup();
+        let old = inner.file.grants.iter().find(|g| g.op_id == first.op_id).and_then(|g| g.budget.as_ref());
+        assert_eq!(old.map(|b| b.used_msat), Some(PRICE), "the block is still booked on the grant that reserved it");
+    }
+    // The late settle finds it and clears its only reservation: it goes.
+    fx.service.try_resolve_spend(&in_flight, &peer(), PRICE).unwrap();
+    assert!(fx.service.lock_without_cleanup().file.grants.iter().filter_map(|g| g.budget.as_ref())
+        .all(|b| !b.pending.contains_key(&in_flight.id)),
+        "the block is in no pending entry anywhere");
+    assert!(fx.service.lock().file.grants.iter().all(|g| g.op_id != first.op_id), "then it goes");
+}
+
+fn own_or_none(fx: &Fx) -> Option<SpendView> {
+    fx.service.spend_for_row(ListViewer::Pairing(&fx.client), &fx.client).flatten()
+}
+
+/// A grant that simply runs out (continuity off) while a block of its call is
+/// already on its way: kept, inert, until that block settles, booked there
+/// once; its call is closed, so nothing new is drawn. One that runs out with
+/// nothing in flight goes as before.
+#[test]
+fn a_grant_that_expires_with_a_block_already_sent_keeps_it_until_it_settles() {
+    for in_flight in [true, false] {
+        let fx = fixture(false);
+        let first = grant(&fx);
+        let call = CallSpendTerms::new(&peer(), "c1", PRICE, 0, 5).unwrap();
+        fx.service.reserve_call_spend(&fx.client, fx.epoch, call, 1_000_000).unwrap();
+        let block = in_flight.then(|| {
+            fx.service.draw_call_spend(&fx.client, fx.epoch, &peer(), "c1", 0, PRICE, 0, link("c1-0")).unwrap()
+        });
+        {
+            let mut inner = fx.service.lock_without_cleanup();
+            let now = chrono::Utc::now().timestamp();
+            let g = inner.file.grants.iter_mut().find(|g| g.op_id == first.op_id).unwrap();
+            let length = g.expires_at - g.granted_at;
+            g.expires_at = now - 1;
+            g.granted_at = g.expires_at - length;
+        }
+        let case = format!("in_flight={in_flight}");
+        let Some(block) = block else {
+            assert!(fx.service.lock().file.grants.is_empty(), "{case}: nothing in flight, it goes as before");
+            assert!(fx.service.reload_from_disk().unwrap().grants.is_empty(), "{case}");
+            continue;
+        };
+        {
+            let inner = fx.service.lock();
+            let now = chrono::Utc::now().timestamp();
+            let kept = inner.file.grants.iter().find(|g| g.op_id == first.op_id).expect("kept to settle");
+            assert!(!kept.is_live(now) && kept.settles_in_flight_block(now), "{case}");
+            assert_eq!(kept.ended, Some(GrantEnd::Expired), "{case}");
+            let budget = kept.budget.as_ref().unwrap();
+            assert!(budget.call_reservations.values().all(|c| c.closed), "{case}: its call is closed");
+            assert_eq!(budget.pending.keys().collect::<Vec<_>>(), vec![&block.id], "{case}: only the block");
+            assert_eq!(budget.used_msat, PRICE, "{case}: the block is booked here");
+        }
+        let on_disk = fx.service.reload_from_disk().unwrap().grants;
+        assert!(on_disk.iter().any(|g| g.op_id == first.op_id), "{case}: the kept state is on disk");
+        assert!(fx.service.draw_call_spend(&fx.client, fx.epoch, &peer(), "c1", 1, PRICE, 0, link("c1-1")).is_err(), "{case}");
+        assert!(fx.service.with_call_spend_authority(&block, Some((&peer(), "c1")), || ()).is_err(), "{case}");
+        let view = own(&fx);
+        assert_eq!((view.held_msat, view.remaining_msat, view.continues_call_until), (Some(PRICE), Some(0), None), "{case}");
+        fx.service.try_resolve_spend(&block, &peer(), PRICE).unwrap();
+        fx.service.try_resolve_spend(&block, &peer(), PRICE).unwrap();
+        assert!(fx.service.lock().file.grants.iter().all(|g| g.op_id != first.op_id), "{case}: pruned only after the settle");
+    }
+}
+
+/// An allowance window renewed while a block of its call is on its way: the
+/// payment is reserved on exactly one window, before and after the renewal,
+/// and settles once; the donor ends up holding nothing.
+#[test]
+fn a_window_renewed_mid_block_holds_the_payment_on_exactly_one_window() {
+    for continuity in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let console = Console::default();
+        let service = PairingService::open(dir.path(), "identity".into(), true)
+            .unwrap()
+            .with_owner_console(Box::new(console.clone()))
+            .without_stdout_code()
+            .with_call_continuity(continuity)
+            .with_standing_allowance(true);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[31; 32]);
+        let terms = allowance::AllowanceTerms::owner_defaults(chrono::Utc::now().timestamp());
+        let client = service
+            .create_ticket_remote_pairing_with_allowance(
+                "app", &hex::encode(key.verifying_key().to_bytes()), &[32; 32], "ticket-code", Some(&terms))
+            .unwrap();
+        let fx = Fx { _dir: dir, service, console, client: client.client_id, other: String::new(), epoch: client.epoch };
+        let case = format!("continuity={continuity}");
+        let ask = || GrantTerms::new(10_000).per_call(10_000).for_secs(MAX_SPEND_GRANT_TTL_SECS);
+        let donor = fx.service.create_budget_elevation_request(&fx.client, vec![Scope::Spend], Some(ask())).unwrap();
+        let call = CallSpendTerms::new(&peer(), "c1", PRICE, 0, 5).unwrap();
+        fx.service.reserve_call_spend(&fx.client, fx.epoch, call, 1_000_000).unwrap();
+        let block = fx.service.draw_call_spend(&fx.client, fx.epoch, &peer(), "c1", 0, PRICE, 0, link("c1-0")).unwrap();
+        let renewed = fx.service.create_budget_elevation_request(&fx.client, vec![Scope::Spend], Some(ask())).unwrap();
+        assert_ne!(renewed.op_id, donor.op_id, "{case}: precondition, a new window");
+        let holders = |fx: &Fx| -> Vec<String> {
+            fx.service.lock().file.grants.iter()
+                .filter(|g| g.budget.as_ref().is_some_and(|b| b.pending.contains_key(&block.id)))
+                .map(|g| g.op_id.clone()).collect()
+        };
+        let on = holders(&fx);
+        assert_eq!(on.len(), 1, "{case}: the block is reserved on exactly one window: {on:?}");
+        {
+            let inner = fx.service.lock();
+            let now = chrono::Utc::now().timestamp();
+            // Without continuity the call stays on the donor, which keeps the
+            // block; with it, the call may move to the new window, and a
+            // donor that handed everything on holds nothing (or is gone).
+            let old = inner.file.grants.iter().find(|g| g.op_id == donor.op_id);
+            assert!(old.is_some() || on[0] != donor.op_id, "{case}");
+            assert!(!continuity || old.is_none_or(|g| !g.is_live(now)), "{case}");
+            if !continuity {
+                assert_eq!(on[0], donor.op_id, "{case}: without continuity the block stays on the donor");
+            }
+            if on[0] != donor.op_id {
+                let budget = old.and_then(|g| g.budget.as_ref());
+                assert!(budget.is_none_or(|b| b.pending.is_empty()), "{case}: the donor holds nothing it handed on");
+            }
+            exact_ledger(&inner.file, &case);
+            // Before the settle, exactly: without continuity the donor's call
+            // is closed and only the block (PRICE) stays on it; the new
+            // window has nothing. With it, the whole hold moved with the call.
+            let used = |op: &str| inner.file.grants.iter().find(|g| g.op_id == op).and_then(|g| g.budget.as_ref()).map(|b| b.used_msat);
+            if continuity {
+                assert_eq!(used(&renewed.op_id), Some(5 * PRICE), "{case}: the moved hold, block included");
+                assert!(used(&donor.op_id).is_none_or(|u| u == 0), "{case}: nothing left on the donor");
+            } else {
+                assert_eq!(used(&donor.op_id), Some(PRICE), "{case}: only the block, on the donor");
+                assert_eq!(used(&renewed.op_id), Some(0), "{case}: nothing on the new window");
+            }
+        }
+        fx.service.try_resolve_spend(&block, &peer(), PRICE).unwrap();
+        fx.service.try_resolve_spend(&block, &peer(), PRICE).unwrap();
+        assert!(holders(&fx).is_empty(), "{case}: settled once, held nowhere");
+        // Read before taking the lock below: the service lock is not reentrant.
+        let status = fx.service.call_spend_status(&peer(), "c1");
+        {
+            let inner = fx.service.lock();
+            exact_ledger(&inner.file, &case);
+            let used = |op: &str| inner.file.grants.iter().find(|g| g.op_id == op).and_then(|g| g.budget.as_ref()).map(|b| b.used_msat);
+            // Paid once at PRICE: with continuity it is the hold's spent part
+            // on the new window; without, it went with the donor it settled on.
+            assert_eq!(used(&renewed.op_id), Some(if continuity { 5 * PRICE } else { 0 }), "{case}");
+            if continuity {
+                assert_eq!(status.map(|s| s.spent_msat), Some(PRICE), "{case}: paid once");
+            }
+        }
+        let inner = fx.service.lock();
+        if let Some(old) = inner.file.grants.iter().find(|g| g.op_id == donor.op_id) {
+            assert!(old.budget.as_ref().is_none_or(|b| !b.has_payment_in_flight()), "{case}: nothing left to settle on the donor");
+        }
+    }
+}
+
+/// An allowance dropped from the record (a weekly budget whose seal fails, or
+/// whose approving owner device is gone) leaves its window an orphan. A block
+/// of that window's call already sent stays booked on it until it settles.
+#[test]
+fn an_orphaned_allowance_window_keeps_its_block_already_sent() {
+    for continuity in [false, true] {
+        let case = format!("continuity={continuity}");
+        let dir = tempfile::tempdir().unwrap();
+        let console = Console::default();
+        let service = PairingService::open(dir.path(), "identity".into(), true)
+            .unwrap()
+            .with_owner_console(Box::new(console.clone()))
+            .without_stdout_code()
+            .with_call_continuity(continuity)
+            .with_standing_allowance(true);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[31; 32]);
+        let terms = allowance::AllowanceTerms::owner_defaults(chrono::Utc::now().timestamp());
+        let client = service
+            .create_ticket_remote_pairing_with_allowance(
+                "app", &hex::encode(key.verifying_key().to_bytes()), &[32; 32], "ticket-code", Some(&terms))
+            .unwrap();
+        let fx = Fx { _dir: dir, service, console, client: client.client_id, other: String::new(), epoch: client.epoch };
+        let ask = GrantTerms::new(10_000).per_call(10_000).for_secs(MAX_SPEND_GRANT_TTL_SECS);
+        let window = fx.service.create_budget_elevation_request(&fx.client, vec![Scope::Spend], Some(ask)).unwrap();
+        let call = CallSpendTerms::new(&peer(), "c1", PRICE, 0, 5).unwrap();
+        fx.service.reserve_call_spend(&fx.client, fx.epoch, call, 1_000_000).unwrap();
+        let block = fx.service.draw_call_spend(&fx.client, fx.epoch, &peer(), "c1", 0, PRICE, 0, link("c1-0")).unwrap();
+        // What both removal paths do to the record.
+        assert!(fx.service.lock_without_cleanup().file.allowances.remove(&fx.client).is_some(), "precondition");
+        {
+            let inner = fx.service.lock();
+            let kept = inner.file.grants.iter().find(|g| g.op_id == window.op_id).expect("kept to settle");
+            let budget = kept.budget.as_ref().expect("its budget is kept");
+            assert!(budget.call_reservations.values().all(|c| c.closed), "its call is closed");
+            assert_eq!(budget.pending.keys().collect::<Vec<_>>(), vec![&block.id], "only the block");
+            assert!(!inner.file.has_orphan_allowance_window(), "no longer counted as an orphan to clean");
+            // Its allowance is gone: revoked, so never read as still funding the
+            // call, with continuity or without.
+            let now = chrono::Utc::now().timestamp();
+            assert_eq!(kept.ended, Some(GrantEnd::Revoked), "{case}");
+            assert!(!kept.continues_call(now), "{case}: not a continuing grant");
+        }
+        let view = own(&fx);
+        assert_eq!((view.held_msat, view.continues_call_until), (Some(PRICE), None), "{case}: settling, not continuing");
+        assert!(fx.service.draw_call_spend(&fx.client, fx.epoch, &peer(), "c1", 1, PRICE, 0, link("c1-1")).is_err());
+        assert!(fx.service.with_call_spend_authority(&block, Some((&peer(), "c1")), || ()).is_err());
+        fx.service.try_resolve_spend(&block, &peer(), PRICE).unwrap();
+        assert!(fx.service.lock().file.grants.iter().all(|g| g.op_id != window.op_id), "settled, then it goes");
+    }
+}
+
+/// Every grant's `used` is exactly what its calls still commit (reserved less
+/// released, which is spent plus still held) and its ordinary payments in
+/// flight; and the sum over grants is the sum of those parts.
+fn exact_ledger(file: &PairingFile, case: &str) {
+    let mut total_used = 0u64;
+    let mut total_parts = 0u64;
+    for grant in &file.grants {
+        let Some(budget) = grant.budget.as_ref() else { continue };
+        let calls: u64 = budget.call_reservations.values()
+            .map(|call| { let s = call.status(); s.reserved_msat - s.released_msat }).sum();
+        let ordinary: u64 = budget.pending.iter()
+            .filter(|(id, _)| !budget.call_reservations.contains_key(*id) && !budget.holds_draw(id))
+            .flat_map(|(_, r)| r.values()).sum();
+        assert_eq!(budget.used_msat, calls + ordinary, "{case}: grant {} used", grant.op_id);
+        total_used += budget.used_msat;
+        total_parts += calls + ordinary;
+    }
+    assert_eq!(total_used, total_parts, "{case}: the sum of used is the sum of holds and payments");
+}
+
+/// An ordinary payment (not a call's) already sent when the grant ends, by a
+/// revoke or by its allowance leaving the record: kept on that grant, with
+/// nothing new reserved or dispatched, held, and booked there once.
+#[test]
+fn an_ordinary_payment_already_sent_stays_booked_on_its_grant_through_revoke_and_orphan() {
+    for orphan in [false, true] {
+        let case = format!("orphan={orphan}");
+        let fx = if orphan {
+            let dir = tempfile::tempdir().unwrap();
+            let console = Console::default();
+            let service = PairingService::open(dir.path(), "identity".into(), true)
+                .unwrap()
+                .with_owner_console(Box::new(console.clone()))
+                .without_stdout_code()
+                .with_call_continuity(false)
+                .with_standing_allowance(true);
+            let key = ed25519_dalek::SigningKey::from_bytes(&[31; 32]);
+            let terms = allowance::AllowanceTerms::owner_defaults(chrono::Utc::now().timestamp());
+            let client = service
+                .create_ticket_remote_pairing_with_allowance(
+                    "app", &hex::encode(key.verifying_key().to_bytes()), &[32; 32], "ticket-code", Some(&terms))
+                .unwrap();
+            Fx { _dir: dir, service, console, client: client.client_id, other: String::new(), epoch: client.epoch }
+        } else {
+            fixture(false)
+        };
+        let first = if orphan {
+            let ask = GrantTerms::new(10_000).per_call(10_000).for_secs(MAX_SPEND_GRANT_TTL_SECS);
+            fx.service.create_budget_elevation_request(&fx.client, vec![Scope::Spend], Some(ask)).unwrap().op_id
+        } else {
+            grant(&fx).op_id
+        };
+        let charge = || vec![Charge { recipient: peer(), amount_msat: 10 }];
+        let payment = fx.service.reserve_operation_spend(&fx.client, fx.epoch, charge(), link("m")).unwrap();
+        if orphan {
+            assert!(fx.service.lock_without_cleanup().file.allowances.remove(&fx.client).is_some(), "{case}: precondition");
+        } else {
+            fx.service.revoke_grants(Some(&fx.client)).unwrap();
+        }
+        {
+            let inner = fx.service.lock();
+            let now = chrono::Utc::now().timestamp();
+            let kept = inner.file.grants.iter().find(|g| g.op_id == first).expect("kept to settle");
+            assert!(!kept.is_live(now) && kept.settles_in_flight_block(now), "{case}");
+            let budget = kept.budget.as_ref().unwrap();
+            assert_eq!(budget.pending.keys().collect::<Vec<_>>(), vec![&payment.id], "{case}: only the payment");
+            assert_eq!(budget.used_msat, 10, "{case}: booked here, exactly");
+            assert!(!inner.file.has_orphan_allowance_window(), "{case}");
+            exact_ledger(&inner.file, &case);
+        }
+        assert!(fx.service.reserve_operation_spend(&fx.client, fx.epoch, charge(), link("m2")).is_err(), "{case}: nothing new");
+        assert!(fx.service.with_spend_authority(&payment, || ()).is_err(), "{case}: no dispatch");
+        let view = fx.service.spend_for_row(ListViewer::Pairing(&fx.client), &fx.client).flatten();
+        assert_eq!(view.and_then(|v| v.held_msat), Some(10), "{case}: held");
+        fx.service.try_resolve_spend(&payment, &peer(), 10).unwrap();
+        fx.service.try_resolve_spend(&payment, &peer(), 10).unwrap();
+        let inner = fx.service.lock();
+        assert!(inner.file.grants.iter().filter_map(|g| g.budget.as_ref()).all(|b| !b.pending.contains_key(&payment.id)),
+            "{case}: settled, held nowhere");
+        assert!(inner.file.grants.iter().all(|g| g.op_id != first), "{case}: then it goes");
+    }
 }

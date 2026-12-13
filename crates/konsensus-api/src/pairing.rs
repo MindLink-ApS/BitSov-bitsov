@@ -512,20 +512,51 @@ impl SpendGrant {
             && self.budget.as_ref().is_some_and(GrantBudget::has_open_call)
     }
 
-    /// A grant replaced while one of its calls had a block in flight, and
-    /// whose hold did not fit the successor: kept, inert, only until that
-    /// block settles, so its outcome resolves once on the grant that
-    /// reserved it. It authorizes nothing. Used only with continuity on.
-    pub(crate) fn settles_replaced_call(&self, now: i64) -> bool {
-        self.ended == Some(GrantEnd::Replaced)
-            && now < self.expires_at.saturating_add(CALL_CONTINUITY_MAX_SECS)
-            && self.budget.as_ref().is_some_and(GrantBudget::has_unsettled_draw)
+    /// A grant that ended (expired, replaced or revoked) while a payment it
+    /// reserved was in flight and not handed on (a call's block or an
+    /// ordinary payment): kept, inert, only until that payment settles, so a
+    /// payment already sent is booked once on the grant that reserved it. Its calls are closed and it authorizes
+    /// nothing: no draw, no dispatch, no scope. Independent of the end
+    /// reason and of continuity, and not bounded in time: a payment already
+    /// sent can stay unresolved as long as its HTLC lives (up to its CLTV
+    /// expiry, far past the longest call), and an unknown outcome is never
+    /// released (see `metered::Debit`). It goes when the block settles or is
+    /// released.
+    pub(crate) fn settles_in_flight_block(&self, now: i64) -> bool {
+        !self.is_live(now) && self.budget.as_ref().is_some_and(GrantBudget::has_payment_in_flight)
     }
 
-    /// Live, or (with continuity on) still funding an admitted call or
-    /// settling a replaced one.
+    /// Ended, not still funding a call under continuity, yet holding a call
+    /// that is open: it must be closed, releasing what it has not drawn.
+    fn has_call_to_close(&self, now: i64, continuity: bool) -> bool {
+        !self.is_live(now)
+            && !(continuity && self.continues_call(now))
+            && self.budget.as_ref().is_some_and(|b| b.call_reservations.values().any(|c| !c.closed))
+    }
+
+    /// Live, settling a block already sent, or (with continuity on) still
+    /// funding an admitted call.
     fn is_kept(&self, now: i64, continuity: bool) -> bool {
-        self.is_live(now) || (continuity && (self.continues_call(now) || self.settles_replaced_call(now)))
+        self.is_live(now) || self.settles_in_flight_block(now) || (continuity && self.continues_call(now))
+    }
+
+    /// End this grant's authority now. A block already sent stays reserved
+    /// here until it settles (see [`Self::settles_in_flight_block`]): every
+    /// open call is closed, releasing what it has not drawn, and the window
+    /// ends now. Without such a block the budget is dropped, as before.
+    fn end_keeping_in_flight(&mut self, now: i64) {
+        let keep = self.budget.as_mut().is_some_and(|budget| {
+            if !budget.has_payment_in_flight() {
+                return false;
+            }
+            close_open_calls(budget);
+            true
+        });
+        if keep {
+            self.expires_at = self.expires_at.min(now);
+        } else {
+            self.budget = None;
+        }
     }
 }
 
@@ -668,10 +699,12 @@ impl PairingFile {
     /// prunes it from a candidate and only removes our record after success;
     /// failed writes leave it here for reads, sweeps and shutdown to retry.
     fn revoke_grants(&mut self, client_id: Option<&str>) -> usize {
+        let now = chrono::Utc::now().timestamp();
         let mut revoked = 0;
         for grant in &mut self.grants {
             if client_id.is_none_or(|id| grant.client_id == id) {
-                grant.budget = None;
+                // A block already sent still settles here, once.
+                grant.end_keeping_in_flight(now);
                 grant.ended = Some(GrantEnd::Revoked);
                 revoked += 1;
             }
@@ -699,6 +732,7 @@ impl PairingFile {
     fn has_dead_grant(&self, now: i64, continuity: bool) -> bool {
         self.has_orphan_allowance_window()
             || self.grants.iter().any(|g| !g.is_kept(now, continuity))
+            || self.grants.iter().any(|g| g.has_call_to_close(now, continuity))
             || self.front_door_grants.iter().any(|g| !g.is_live(now))
     }
 
@@ -709,6 +743,13 @@ impl PairingFile {
         self.grants.retain(|g| g.is_kept(now, continuity));
         for grant in self.grants.iter_mut().filter(|g| !g.is_live(now)) {
             grant.ended.get_or_insert(GrantEnd::Expired);
+        }
+        // An ended grant kept only to settle a block already sent pays no
+        // more of its calls: they close, releasing what they have not drawn.
+        for grant in self.grants.iter_mut().filter(|g| g.has_call_to_close(now, continuity)) {
+            if let Some(budget) = grant.budget.as_mut() {
+                close_open_calls(budget);
+            }
         }
         self.front_door_grants.retain(|g| g.is_live(now));
     }
@@ -743,17 +784,11 @@ impl PairingFile {
             {
                 moved.extend(budget.move_open_calls_to(next, now));
             }
-            // A call that did not fit was closed on this grant; one with a
-            // block still in flight keeps the grant until that settles.
-            let settling = carry_calls && same_pairing
-                && old.budget.as_ref().is_some_and(GrantBudget::has_unsettled_draw);
-            if settling {
-                // Closed to everything but settlement, also for a node that
-                // does not know the end reason: its window ends now.
-                old.expires_at = old.expires_at.min(now);
-            } else {
-                old.budget = None;
-            }
+            // A call that did not fit (or was not carried) is closed on this
+            // grant; one with a block still in flight keeps the grant until
+            // that settles, with or without continuity. Its window ends now,
+            // also for a node that does not know the end reason.
+            old.end_keeping_in_flight(now);
             if old.ended != Some(GrantEnd::Revoked) {
                 old.ended = Some(GrantEnd::Replaced);
             }
@@ -761,6 +796,16 @@ impl PairingFile {
         for key in moved {
             self.call_spend_grants.insert(key, successor.op_id.clone());
         }
+    }
+}
+
+/// Close every open call of `budget`, each releasing what it has not drawn.
+/// Blocks already drawn stay reserved until they settle.
+fn close_open_calls(budget: &mut GrantBudget) {
+    let open: Vec<String> =
+        budget.call_reservations.iter().filter(|(_, call)| !call.closed).map(|(id, _)| id.clone()).collect();
+    for id in open {
+        budget.close_call(&id);
     }
 }
 
@@ -3926,7 +3971,20 @@ impl PairingService {
         if in_memory {
             return Ok(reservation);
         }
-        if let Err(e) = self.persist_with_clock(&mut inner.file, &mut clock) {
+        // Persistence may have pruned this grant at the expiry boundary.
+        // Never return authority for a reservation that did not survive the
+        // transaction, or whose deadline passed while syncing the ledger.
+        let refusal = match self.persist_with_clock(&mut inner.file, &mut clock) {
+            // The reservation is undone below, so it is not saved, whatever
+            // the write managed (an undone change never "may have been saved").
+            Err(e) => Some(BudgetRefusal::Ledger(e.undone().to_string())),
+            Ok(()) => {
+                let now = clock();
+                (!inner.file.grants.iter().any(|g| g.op_id == op_id && g.is_live(now)))
+                    .then_some(BudgetRefusal::NoGrant)
+            }
+        };
+        if let Some(refusal) = refusal {
             if let (Some(offer), Some(previous)) = (&allowance_offer, previous_offers) {
                 Self::unrecord_allowance_offer(&mut inner.file, offer, previous);
             }
@@ -3942,19 +4000,16 @@ impl PairingService {
             if let Some(g) = inner.file.grants.iter_mut().find(|g| g.op_id == op_id) {
                 g.budget = before;
             }
-            return Err(BudgetRefusal::Ledger(e.undone().to_string()));
-        }
-        // Persistence may have pruned this grant at the expiry boundary.
-        // Never return authority for a reservation that did not survive the
-        // transaction, or whose deadline passed while syncing the ledger.
-        let now = clock();
-        if !inner
-            .file
-            .grants
-            .iter()
-            .any(|g| g.op_id == op_id && g.is_live(now))
-        {
-            return Err(BudgetRefusal::NoGrant);
+            // The refused reservation was written: it is never dispatched, so
+            // it must not stay booked as a payment in flight, which would keep
+            // the ended grant alive with nothing left to settle. Write the
+            // rollback; that write's prune then drops the ended grant.
+            if matches!(refusal, BudgetRefusal::NoGrant) {
+                if let Err(e) = self.persist_with_clock(&mut inner.file, &mut clock) {
+                    tracing::warn!(client_id, grant_op_id = %op_id, error = %e, "refused reservation stays on disk until the next write");
+                }
+            }
+            return Err(refusal);
         }
         tracing::info!(client_id, grant_op_id = %op_id, reservation_id = %reservation.id, "grant spend reserved");
         Ok(reservation)
@@ -4889,12 +4944,14 @@ impl PairingService {
     pub(crate) fn grant_cleanup_delay(&self) -> Duration {
         let inner = self.lock_without_cleanup();
         let now = chrono::Utc::now().timestamp_millis();
-        let continuing = |g: &SpendGrant| self.call_continuity
-            && (g.continues_call(now / 1000) || g.settles_replaced_call(now / 1000));
+        // A grant settling a block already sent has no deadline: it goes when
+        // that block resolves, which wakes the scheduler itself.
+        let continuing = |g: &SpendGrant| self.call_continuity && g.continues_call(now / 1000);
         let millis = inner
             .file
             .grants
             .iter()
+            .filter(|g| continuing(g) || !g.settles_in_flight_block(now / 1000))
             .map(|g| if continuing(g) { g.expires_at.saturating_add(CALL_CONTINUITY_MAX_SECS) } else { g.expires_at })
             .chain(inner.file.front_door_grants.iter().map(|g| g.expires_at))
             .map(|at| at.saturating_mul(1000).saturating_sub(now).max(0) as u64)

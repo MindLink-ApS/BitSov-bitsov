@@ -861,8 +861,18 @@ impl super::PairingFile {
         self.grants.iter().any(|g| {
             g.granted_by == ALLOWANCE_GRANTED_BY
                 && g.budget.is_some()
+                && !Self::only_settles(g)
                 && !Self::has_open_window(&self.allowances, g)
         })
+    }
+
+    /// Already ended as an orphan and kept only to settle a payment already
+    /// sent: it authorizes nothing more. Decided by the end it was given, not
+    /// by its budget's shape: a live window with no calls and a payment in
+    /// flight looks the same and must still be ended.
+    fn only_settles(grant: &super::SpendGrant) -> bool {
+        grant.ended == Some(super::GrantEnd::Revoked)
+            && grant.budget.as_ref().is_some_and(|b| b.has_payment_in_flight())
     }
 
     /// Bring every allowance's ledger up to date with its grants: an open
@@ -875,9 +885,14 @@ impl super::PairingFile {
         for grant in &mut self.grants {
             if grant.granted_by == ALLOWANCE_GRANTED_BY
                 && grant.budget.is_some()
+                && !Self::only_settles(grant)
                 && !Self::has_open_window(&self.allowances, grant)
             {
-                grant.budget = None;
+                // A block already sent still settles here, once. Its
+                // allowance is gone: the window is revoked, so it never
+                // reads as still funding a call, and never donates.
+                grant.end_keeping_in_flight(now);
+                grant.ended = Some(super::GrantEnd::Revoked);
             }
         }
         let Self { allowances, grants, .. } = self;
