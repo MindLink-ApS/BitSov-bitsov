@@ -51,15 +51,21 @@ fn fixture(continuity: bool) -> Fx {
         .with_owner_console(Box::new(console.clone()))
         .without_stdout_code()
         .with_call_continuity(continuity);
-    let pair = |seed: u8| {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
-        service
-            .create_verified_remote_pairing("app", &hex::encode(key.verifying_key().to_bytes()), &[seed + 1; 32])
-            .unwrap()
+    let key = ed25519_dalek::SigningKey::from_bytes(&[12; 32]);
+    let client = service
+        .create_verified_remote_pairing("app", &hex::encode(key.verifying_key().to_bytes()), &[13; 32])
+        .unwrap();
+    // The remote window takes one pairing; a second row goes straight into
+    // the store, as another device approved earlier would be.
+    let other = {
+        let mut inner = service.lock_without_cleanup();
+        let mut row = client.clone();
+        row.client_id = "other-device".into();
+        row.name = "other".into();
+        inner.file.clients.push(row.clone());
+        row.client_id
     };
-    let client = pair(12);
-    let other = pair(20);
-    Fx { _dir: dir, service, console, client: client.client_id, other: other.client_id, epoch: client.epoch }
+    Fx { _dir: dir, service, console, client: client.client_id, other, epoch: client.epoch }
 }
 
 fn grant(fx: &Fx) -> SpendGrant {
