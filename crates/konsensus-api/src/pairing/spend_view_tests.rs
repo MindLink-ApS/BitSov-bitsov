@@ -69,9 +69,14 @@ fn fixture(continuity: bool) -> Fx {
 }
 
 fn grant(fx: &Fx) -> SpendGrant {
+    grant_with(fx, GrantTerms::new(BUDGET))
+}
+
+/// The owner writes a spend grant on `terms`, replacing any earlier one.
+fn grant_with(fx: &Fx, terms: GrantTerms) -> SpendGrant {
     let op = fx.service.create_elevation_request(&fx.client, vec![Scope::Spend]).unwrap();
     let phrase = fx.console.confirmation(&grant_confirmation_phrase(&op));
-    fx.service.grant_elevation(&op.op_id, &phrase, GrantTerms::new(BUDGET)).unwrap()
+    fx.service.grant_elevation(&op.op_id, &phrase, terms).unwrap()
 }
 
 fn link(id: &str) -> OperationReservationLink {
@@ -274,4 +279,45 @@ fn a_call_still_held_by_an_expired_grant_and_an_allowance_window_are_two_parts_t
     assert_eq!(view.held_msat, Some(view.parts.iter().map(|p| p.held_msat).sum()));
     assert_eq!(view.expires_at, Some(window.expires_at), "only the window is live");
     assert_eq!(view.continues_call_until, Some(expired_at + CALL_CONTINUITY_MAX_SECS));
+}
+
+/// A grant replaced while a call block was in flight, by one too small to
+/// carry the call, stays only to settle that block. What it still has
+/// reserved can leave until then, so it is held, and goes when it settles.
+#[test]
+fn a_block_in_flight_on_a_replaced_grant_is_held_until_it_settles() {
+    let fx = fixture(true);
+    let first = grant(&fx);
+    let call = CallSpendTerms::new(&peer(), "c1", PRICE, 0, 5).unwrap();
+    fx.service.reserve_call_spend(&fx.client, fx.epoch, call, 1_000_000).unwrap();
+    let in_flight = fx.service.draw_call_spend(&fx.client, fx.epoch, &peer(), "c1", 0, PRICE, 0, link("c1-0")).unwrap();
+    let next = grant_with(&fx, GrantTerms::new(PRICE));
+    // Preconditions: the old grant is kept only to settle its block.
+    {
+        let inner = fx.service.lock();
+        let now = chrono::Utc::now().timestamp();
+        let old = inner.file.grants.iter().find(|g| g.op_id == first.op_id).expect("kept to settle");
+        assert_eq!(old.ended, Some(GrantEnd::Replaced));
+        assert!(!old.is_live(now) && old.settles_replaced_call(now));
+        let new = inner.file.grants.iter().find(|g| g.op_id == next.op_id).unwrap();
+        assert!(new.is_live(now));
+        assert!(new.budget.as_ref().unwrap().call_reservations.is_empty(), "the call did not fit the successor");
+    }
+    let view = own(&fx);
+    assert_eq!(view.parts.len(), 2, "{view:?}");
+    let settling = view.parts.iter().find(|p| p.remaining_msat == 0).expect("the settling part");
+    assert_eq!(settling.held_msat, PRICE);
+    let live = view.parts.iter().find(|p| p.remaining_msat > 0).expect("the new grant");
+    assert_eq!((live.remaining_msat, live.held_msat, live.expires_at), (PRICE, 0, next.expires_at));
+    assert_eq!(view.held_msat, Some(PRICE), "the block in flight can still leave");
+    assert_eq!(view.remaining_msat, Some(PRICE), "only the new grant can still reserve");
+    assert_eq!(view.expires_at, Some(next.expires_at));
+    assert_eq!(view.continues_call_until, None, "its call was closed");
+    // The block settles unpaid: the old grant goes, and nothing is held.
+    fx.service.try_resolve_spend(&in_flight, &peer(), 0).unwrap();
+    fx.service.try_resolve_spend(&in_flight, &peer(), 0).unwrap();
+    let view = own(&fx);
+    assert_eq!(view.parts.len(), 1, "{view:?}");
+    assert_eq!(view.held_msat, Some(0));
+    assert_eq!(view.remaining_msat, Some(PRICE));
 }

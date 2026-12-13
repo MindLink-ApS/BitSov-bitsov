@@ -121,10 +121,15 @@ impl PairingService {
         let mut parts = Vec::new();
         for grant in inner.file.grants.iter().filter(|g| g.client_id == client_id) {
             let live = grant.is_live(now) && self.permits_spend_grant(inner, grant);
-            if !live && !(continuity && grant.continues_call(now)) {
+            // A grant replaced while a block was in flight is kept, inert,
+            // only until that block settles: what it still has reserved can
+            // still leave, so it is held until then.
+            let settling = continuity && grant.settles_replaced_call(now);
+            if !live && !settling && !(continuity && grant.continues_call(now)) {
                 continue;
             }
-            // Both `is_live` and `continues_call` require a budget.
+            // `is_live`, `continues_call` and `settles_replaced_call` all
+            // require a budget.
             let Some(budget) = grant.budget.as_ref() else { continue };
             seen = true;
             let part_remaining = if live { budget.remaining_msat() } else { 0 };
@@ -144,7 +149,9 @@ impl PairingService {
                 held_msat: part_held,
                 expires_at: grant.expires_at,
             });
-            if continuity && budget.has_open_call() {
+            // A settling grant's call was closed or moved on: only its block
+            // in flight remains, which `held` already counts.
+            if continuity && !settling && budget.has_open_call() {
                 until = until.max(Some(grant.expires_at.saturating_add(CALL_CONTINUITY_MAX_SECS)));
             }
         }
