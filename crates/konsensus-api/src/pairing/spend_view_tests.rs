@@ -44,19 +44,13 @@ fn peer() -> String {
 }
 
 fn fixture(continuity: bool) -> Fx {
-    fixture_with(continuity, false)
-}
-
-/// With `allowance`, windows opened from a console allowance authorize spend.
-fn fixture_with(continuity: bool, allowance: bool) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let console = Console::default();
     let service = PairingService::open(dir.path(), "identity".into(), true)
         .unwrap()
         .with_owner_console(Box::new(console.clone()))
         .without_stdout_code()
-        .with_call_continuity(continuity)
-        .with_standing_allowance(allowance);
+        .with_call_continuity(continuity);
     let key = ed25519_dalek::SigningKey::from_bytes(&[12; 32]);
     let client = service
         .create_verified_remote_pairing("app", &hex::encode(key.verifying_key().to_bytes()), &[13; 32])
@@ -218,34 +212,50 @@ fn two_live_grants_are_summed() {
 
 #[test]
 fn an_owner_grant_and_an_allowance_window_are_two_parts_that_make_the_sum() {
-    let fx = fixture_with(false, true);
+    // A pairing whose ticket carried the owner's standing allowance, on a
+    // node that honours console allowances.
+    let dir = tempfile::tempdir().unwrap();
+    let console = Console::default();
+    let service = PairingService::open(dir.path(), "identity".into(), true)
+        .unwrap()
+        .with_owner_console(Box::new(console.clone()))
+        .without_stdout_code()
+        .with_standing_allowance(true);
+    let key = ed25519_dalek::SigningKey::from_bytes(&[31; 32]);
+    let terms = allowance::AllowanceTerms::owner_defaults(chrono::Utc::now().timestamp());
+    let client = service
+        .create_ticket_remote_pairing_with_allowance(
+            "app",
+            &hex::encode(key.verifying_key().to_bytes()),
+            &[32; 32],
+            "ticket-code",
+            Some(&terms),
+        )
+        .unwrap();
+    let fx = Fx { _dir: dir, service, console, client: client.client_id, other: String::new(), epoch: client.epoch };
+    // First the owner approves a grant at the console, then the app opens a
+    // window from its allowance. A window replaces only earlier windows.
     let g = grant(&fx);
     fx.service
         .reserve_operation_spend(&fx.client, fx.epoch, vec![Charge { recipient: peer(), amount_msat: 10 }], link("m"))
         .unwrap();
-    {
-        let mut inner = fx.service.lock_without_cleanup();
-        let mut window = g.clone();
-        window.op_id = "window".into();
-        window.granted_by = allowance::ALLOWANCE_GRANTED_BY.into();
-        window.owner_approval = None;
-        window.expires_at = g.expires_at - 60;
-        let budget = window.budget.as_mut().unwrap();
-        budget.budget_msat = 3_000;
-        budget.used_msat = 0;
-        budget.pending.clear();
-        budget.operation_links.clear();
-        inner.file.grants.push(window);
-    }
-    assert!(fx.service.allowance_windows_honoured(), "precondition: open windows authorize spend");
+    let ask = GrantTerms::new(3_000).per_call(3_000).for_secs(MAX_SPEND_GRANT_TTL_SECS);
+    let op = fx.service.create_budget_elevation_request(&fx.client, vec![Scope::Spend], Some(ask)).unwrap();
+    let window = {
+        let inner = fx.service.lock();
+        let live: Vec<_> = inner.file.grants.iter().filter(|x| x.client_id == fx.client && x.ended.is_none()).cloned().collect();
+        assert_eq!(live.len(), 2, "precondition: the owner grant and the window are both live");
+        live.into_iter().find(|x| x.op_id == op.op_id).expect("a window opened at once")
+    };
+    assert_eq!(window.granted_by, allowance::ALLOWANCE_GRANTED_BY);
     let view = own(&fx);
     let sources: Vec<_> = view.parts.iter().map(|p| p.source).collect();
     assert_eq!(view.parts.len(), 2, "{view:?}");
     assert!(sources.contains(&SpendSource::Grant) && sources.contains(&SpendSource::Allowance), "{sources:?}");
-    let window = view.parts.iter().find(|p| p.source == SpendSource::Allowance).unwrap();
-    assert_eq!((window.remaining_msat, window.held_msat, window.expires_at), (3_000, 0, g.expires_at - 60));
+    let part = view.parts.iter().find(|p| p.source == SpendSource::Allowance).unwrap();
+    assert_eq!((part.remaining_msat, part.held_msat, part.expires_at), (3_000, 0, window.expires_at));
     let owner = view.parts.iter().find(|p| p.source == SpendSource::Grant).unwrap();
-    assert_eq!((owner.held_msat, owner.expires_at), (10, g.expires_at));
+    assert_eq!((owner.remaining_msat, owner.held_msat, owner.expires_at), (BUDGET - 10, 10, g.expires_at));
     assert_eq!(view.remaining_msat, Some(view.parts.iter().map(|p| p.remaining_msat).sum()));
     assert_eq!(view.held_msat, Some(view.parts.iter().map(|p| p.held_msat).sum()));
 }

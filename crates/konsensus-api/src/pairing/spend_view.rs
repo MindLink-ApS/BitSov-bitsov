@@ -75,26 +75,18 @@ pub struct AllowanceRoom {
     pub ends_at: i64,
 }
 
-/// Reserved or held in `budget` and not yet settled or released, msat. A call
-/// block in flight is both an open reservation and part of its hold's
-/// remainder, so it is taken out of the hold. Never more than `used_msat`.
+/// Reserved or held in `budget` and not yet settled or released, msat: the
+/// sum of its open reservations. An open call hold is itself one (under the
+/// call's id), and a block drawn from it moves its amount out of the hold
+/// into its own reservation, so every msat is counted once. Never more than
+/// `used_msat`.
 pub(crate) fn held_msat(budget: &GrantBudget) -> u64 {
-    let reserved = |id: &str| -> u64 {
-        budget
-            .pending
-            .get(id)
-            .map_or(0, |by_recipient| by_recipient.values().fold(0u64, |s, m| s.saturating_add(*m)))
-    };
-    let pending = budget.pending.keys().fold(0u64, |s, id| s.saturating_add(reserved(id)));
-    let holds = budget
-        .call_reservations
+    budget
+        .pending
         .values()
-        .filter(|call| !call.closed)
-        .fold(0u64, |s, call| {
-            let in_flight = call.draws.keys().fold(0u64, |d, id| d.saturating_add(reserved(id)));
-            s.saturating_add(call.status().remaining_msat.saturating_sub(in_flight))
-        });
-    pending.saturating_add(holds).min(budget.used_msat)
+        .flat_map(|by_recipient| by_recipient.values())
+        .fold(0u64, |s, m| s.saturating_add(*m))
+        .min(budget.used_msat)
 }
 
 impl PairingService {
