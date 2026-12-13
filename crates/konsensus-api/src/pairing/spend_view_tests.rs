@@ -94,6 +94,18 @@ fn used(fx: &Fx) -> u64 {
 fn spend_shows_on_own_row_and_to_the_owner_only() {
     let fx = fixture(false);
     grant(&fx);
+    // Preconditions: a box with no owner device key, where the other device
+    // is a plain pairing that still sees the whole list, and the app holds a
+    // live grant.
+    {
+        let inner = fx.service.lock_without_cleanup();
+        assert_eq!(fx.service.owner_device_keys(&inner).count(), 0);
+        assert!(inner.file.clients.iter().any(|c| c.client_id == fx.other));
+        let now = chrono::Utc::now().timestamp();
+        assert!(inner.file.grants.iter().any(|g| g.client_id == fx.client && g.is_live(now)));
+        assert!(!inner.file.grants.iter().any(|g| g.client_id == fx.other));
+    }
+    assert!(fx.service.is_owner_view(ListViewer::Pairing(&fx.other)), "no key: the list stays open");
     assert!(fx.service.spend_for_row(ListViewer::Pairing(&fx.client), &fx.client).is_some());
     assert!(fx.service.spend_for_row(ListViewer::Owner, &fx.client).is_some());
     // A box with no owner device key: the list stays open, the spend does not.

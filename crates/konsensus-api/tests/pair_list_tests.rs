@@ -172,6 +172,22 @@ impl Box_ {
         ids.sort();
         ids
     }
+
+    /// The client ids whose row carries a `spend` field (even `null`) for
+    /// `token`, sorted.
+    async fn with_spend(&self, token: &str) -> Vec<String> {
+        let (status, body) = self.call("GET", "/api/v1/pair", None, Some(token)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut ids: Vec<String> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row.get("spend").is_some())
+            .map(|row| row["client_id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
 }
 
 fn sorted(clients: &[&PairedClient]) -> Vec<String> {
@@ -198,6 +214,13 @@ async fn with_an_owner_device_only_the_owner_sees_every_pairing() {
     assert_eq!(b.listed(&b.token(&agent, &agent_key).await).await, vec![agent.client_id.clone()]);
     // A loopback token bound to no pairing is not the owner.
     assert!(b.listed(&loopback_token(&b.state)).await.is_empty());
+
+    // What each row can still pay: every row for the owner and the owner-key
+    // pairing, a pairing's own row otherwise.
+    assert_eq!(b.with_spend(&auth_header(&b.state).replace("Bearer ", "")).await, all);
+    assert_eq!(b.with_spend(&b.token(&owner, &owner_key).await).await, all);
+    assert_eq!(b.with_spend(&b.token(&phone, &phone_key).await).await, vec![phone.client_id.clone()]);
+    assert_eq!(b.with_spend(&b.token(&agent, &agent_key).await).await, vec![agent.client_id.clone()]);
 }
 
 #[tokio::test]
@@ -213,4 +236,12 @@ async fn without_any_owner_device_every_pairing_keeps_the_whole_list() {
     assert_eq!(b.listed(&b.token(&phone, &phone_key).await).await, all);
     assert_eq!(b.listed(&b.token(&agent, &agent_key).await).await, all);
     assert_eq!(b.listed(&loopback_token(&b.state)).await, all);
+
+    // The open list does not open the spend: with no owner device key only the
+    // owner at the box sees every row's, a pairing only its own.
+    assert_eq!(b.with_spend(&auth_header(&b.state).replace("Bearer ", "")).await, all);
+    assert_eq!(b.with_spend(&b.token(&owner, &owner_key).await).await, vec![owner.client_id.clone()]);
+    assert_eq!(b.with_spend(&b.token(&phone, &phone_key).await).await, vec![phone.client_id.clone()]);
+    assert_eq!(b.with_spend(&b.token(&agent, &agent_key).await).await, vec![agent.client_id.clone()]);
+    assert!(b.with_spend(&loopback_token(&b.state)).await.is_empty());
 }
