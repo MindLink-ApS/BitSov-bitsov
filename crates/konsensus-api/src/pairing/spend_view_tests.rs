@@ -149,9 +149,18 @@ fn a_call_block_in_flight_is_held_once() {
     let admitted = own(&fx).held_msat.unwrap();
     assert!(admitted > 0);
     assert_eq!(admitted, used(&fx), "nothing settled yet: all of it is held");
-    fx.service.draw_call_spend(&fx.client, fx.epoch, &peer(), "c1", 0, PRICE, 0, link("c1-0")).unwrap();
+    let block0 = fx.service.draw_call_spend(&fx.client, fx.epoch, &peer(), "c1", 0, PRICE, 0, link("c1-0")).unwrap();
     assert_eq!(own(&fx).held_msat, Some(admitted), "a block in flight is part of its hold, not extra");
     assert!(own(&fx).continues_call_until.is_some());
+    // Block 0 settles at its price and leaves the hold. `held` is now below
+    // `used`, so the cap no longer hides a block in flight counted twice.
+    fx.service.with_call_spend_authority(&block0, Some((&peer(), "c1")), || ()).unwrap();
+    fx.service.try_resolve_spend(&block0, &peer(), PRICE).unwrap();
+    let settled = own(&fx).held_msat.unwrap();
+    assert_eq!(settled + PRICE, admitted, "the paid block left the hold once");
+    fx.service.draw_call_spend(&fx.client, fx.epoch, &peer(), "c1", 1, PRICE, 0, link("c1-1")).unwrap();
+    assert_eq!(own(&fx).held_msat, Some(settled), "the next block in flight is still counted once");
+    assert!(settled < used(&fx));
 }
 
 #[test]
