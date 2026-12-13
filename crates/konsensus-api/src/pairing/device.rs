@@ -76,6 +76,17 @@ pub const RELATION_INTENT_V2_CAPABILITY: &str = "relation_intent_v2";
 /// `level` values. Only Contact is accepted before step 4 (first contact).
 pub const LEVEL_CONTACT: u8 = 1;
 
+/// Who is reading the device list, as the token says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListViewer<'a> {
+    /// No pairing binding and the node's full authority (its own key proof).
+    Owner,
+    /// A paired client, by client id.
+    Pairing(&'a str),
+    /// No pairing binding and less than the owner's authority (`/auth/local`).
+    Unbound,
+}
+
 /// A registered device key.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceKey {
@@ -1163,19 +1174,48 @@ impl PairingService {
     /// epoch. Unverified, tampered and retired records do not count.
     pub fn owner_device_count(&self) -> usize {
         let inner = self.lock();
-        inner
-            .file
-            .device_keys
-            .iter()
-            .filter(|k| {
-                parse_public_key(&k.public_key).is_ok_and(|raw| key_id_for(&raw) == k.key_id)
-                    && self
-                        .intent_key(&inner, &k.client_id, k.epoch, &k.key_id)
-                        .is_ok()
-            })
+        self.owner_device_keys(&inner)
             .map(|k| &k.key_id)
             .collect::<std::collections::HashSet<_>>()
             .len()
+    }
+
+    /// Owner-approved keys that verify at their pairing's current epoch.
+    fn owner_device_keys<'a>(&'a self, inner: &'a Inner) -> impl Iterator<Item = &'a DeviceKey> {
+        inner.file.device_keys.iter().filter(move |k| {
+            parse_public_key(&k.public_key).is_ok_and(|raw| key_id_for(&raw) == k.key_id)
+                && self
+                    .intent_key(inner, &k.client_id, k.epoch, &k.key_id)
+                    .is_ok()
+        })
+    }
+
+    /// The pairings `viewer` may see in the device list (`GET /pair`).
+    ///
+    /// The owner (the node's own key proof) sees every pairing. A pairing
+    /// holding a verified owner device key sees every pairing too; any other
+    /// pairing sees only its own, and a loopback token bound to no pairing
+    /// sees none. On a box with no verified owner device key at all the node
+    /// cannot tell the owner's app from any other caller, so every caller
+    /// keeps the whole list there.
+    pub fn clients_visible_to(&self, viewer: ListViewer<'_>) -> Vec<super::PairedClient> {
+        let inner = self.lock();
+        let caller = match viewer {
+            ListViewer::Owner => return inner.file.clients.clone(),
+            ListViewer::Pairing(id) => Some(id),
+            ListViewer::Unbound => None,
+        };
+        let mut owners = self.owner_device_keys(&inner).peekable();
+        if owners.peek().is_none() || owners.any(|k| Some(k.client_id.as_str()) == caller) {
+            return inner.file.clients.clone();
+        }
+        inner
+            .file
+            .clients
+            .iter()
+            .filter(|c| Some(c.client_id.as_str()) == caller)
+            .cloned()
+            .collect()
     }
 
     /// Registered device keys (all clients), for the owner.

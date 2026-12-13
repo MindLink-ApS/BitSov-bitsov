@@ -79,7 +79,8 @@ use crate::spend_budget::{
     MAX_SPEND_GRANT_TTL_SECS,
 };
 pub use device::{
-    device_confirmation_phrase, DeviceKey, DeviceKeyStatus, PendingDeviceKey, RelationIntent,
+    device_confirmation_phrase, DeviceKey, DeviceKeyStatus, ListViewer, PendingDeviceKey,
+    RelationIntent,
 };
 
 /// Length of the pairing challenge written under `data_dir`.

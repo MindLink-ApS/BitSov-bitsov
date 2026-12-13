@@ -294,14 +294,22 @@ pub struct PairedClientView {
 ///
 /// Behind `read`: authority the owner cannot see is authority they cannot
 /// manage. Public keys are not listed — the owner manages pairings by name and
-/// id, and the key adds nothing they can act on.
+/// id, and the key adds nothing they can act on. A pairing that is not the
+/// owner's sees only its own row (see `PairingService::clients_visible_to`).
 async fn list_pairings(
-    _auth: ScopedAuth<Read>,
+    auth: ScopedAuth<Read>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<PairedClientView>>, ApiError> {
+    // Only the node's own key proof is unbound with Admin; `/auth/local` is
+    // unbound with read + receive and is no owner here.
+    let viewer = match &auth.pairing {
+        Some(p) => pairing::ListViewer::Pairing(&p.client_id),
+        None if auth.has(Scope::Admin) => pairing::ListViewer::Owner,
+        None => pairing::ListViewer::Unbound,
+    };
     Ok(Json(
         service(&state)?
-            .list_clients()
+            .clients_visible_to(viewer)
             .into_iter()
             .map(|c| PairedClientView {
                 client_id: c.client_id,

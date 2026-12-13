@@ -1341,3 +1341,62 @@ fn a_key_change_stops_an_open_weekly_window_on_a_device_root_start() {
     f.set_history(&[&key], None);
     assert!(f.granted());
 }
+
+fn visible(f: &Fixture, viewer: ListViewer<'_>) -> Vec<String> {
+    let mut ids: Vec<String> = f
+        .svc
+        .clients_visible_to(viewer)
+        .into_iter()
+        .map(|c| c.client_id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// A device-key record that does not verify (no owner signature for this
+/// pairing) does not make its pairing the owner's.
+#[test]
+fn a_forged_owner_device_record_does_not_widen_the_device_list() {
+    let f = Fixture::new(false, "local_first_run");
+    let mut all = vec![f.owner.client_id.clone(), f.requester.client_id.clone()];
+    all.sort();
+    let mut forged = f.svc.lock().file.device_keys[0].clone();
+    forged.client_id = f.requester.client_id.clone();
+    forged.epoch = f.requester.epoch;
+    f.svc.lock().file.device_keys.push(forged);
+    assert_eq!(visible(&f, ListViewer::Pairing(&f.requester.client_id)), vec![f.requester.client_id.clone()]);
+    assert_eq!(visible(&f, ListViewer::Pairing(&f.owner.client_id)), all);
+    assert_eq!(visible(&f, ListViewer::Owner), all);
+}
+
+/// A key retired by its pairing's epoch is no owner device: with no other key
+/// the box is one without owner devices, and every pairing sees the list.
+#[test]
+fn a_retired_owner_device_key_counts_as_none() {
+    let f = Fixture::new(false, "local_first_run");
+    let mut all = vec![f.owner.client_id.clone(), f.requester.client_id.clone()];
+    all.sort();
+    assert_eq!(visible(&f, ListViewer::Pairing(&f.requester.client_id)), vec![f.requester.client_id.clone()]);
+    f.svc.lock().file.device_keys[0].epoch += 1;
+    assert_eq!(visible(&f, ListViewer::Pairing(&f.requester.client_id)), all);
+    assert_eq!(visible(&f, ListViewer::Pairing(&f.owner.client_id)), all);
+}
+
+/// An unknown caller (a pairing no longer on the box) is shown nothing.
+#[test]
+fn an_unknown_pairing_sees_no_row() {
+    let f = Fixture::new(false, "local_first_run");
+    assert!(visible(&f, ListViewer::Pairing("not-a-pairing")).is_empty());
+}
+
+/// A loopback token bound to no pairing is no owner: with an owner device on
+/// the box it sees no row; without one it keeps the whole list.
+#[test]
+fn an_unbound_loopback_token_sees_no_row_once_an_owner_device_exists() {
+    let f = Fixture::new(false, "local_first_run");
+    let mut all = vec![f.owner.client_id.clone(), f.requester.client_id.clone()];
+    all.sort();
+    assert!(visible(&f, ListViewer::Unbound).is_empty());
+    f.svc.lock().file.device_keys.clear();
+    assert_eq!(visible(&f, ListViewer::Unbound), all);
+}
