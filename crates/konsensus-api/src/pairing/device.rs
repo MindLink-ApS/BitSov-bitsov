@@ -1203,7 +1203,7 @@ impl PairingService {
     }
 
     /// Owner-approved keys that verify at their pairing's current epoch.
-    fn owner_device_keys<'a>(&'a self, inner: &'a Inner) -> impl Iterator<Item = &'a DeviceKey> {
+    pub(super) fn owner_device_keys<'a>(&'a self, inner: &'a Inner) -> impl Iterator<Item = &'a DeviceKey> {
         inner.file.device_keys.iter().filter(move |k| {
             parse_public_key(&k.public_key).is_ok_and(|raw| key_id_for(&raw) == k.key_id)
                 && self

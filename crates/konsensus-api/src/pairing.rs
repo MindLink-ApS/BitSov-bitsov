@@ -71,6 +71,7 @@ pub mod device;
 pub mod owner_keys;
 pub mod state_seal;
 pub mod second_device;
+pub mod spend_view;
 #[cfg(test)]
 mod second_device_tests;
 pub mod ticket;

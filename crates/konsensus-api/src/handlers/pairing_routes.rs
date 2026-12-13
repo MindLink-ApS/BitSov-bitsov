@@ -288,6 +288,10 @@ pub struct PairedClientView {
     pub created_at: i64,
     /// Last token issuance (Unix seconds), if any.
     pub last_seen: Option<i64>,
+    /// What this pairing can still pay. Absent when the caller may not see it
+    /// (`PairingService::spend_for_row`); `null` when there is nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spend: Option<Option<pairing::spend_view::SpendView>>,
 }
 
 /// `GET /api/v1/pair` — list paired clients.
@@ -300,11 +304,14 @@ async fn list_pairings(
     auth: ScopedAuth<Read>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<PairedClientView>>, ApiError> {
+    let service = service(&state)?;
+    let viewer = pairing::ListViewer::of(&auth);
     Ok(Json(
-        service(&state)?
-            .clients_visible_to(pairing::ListViewer::of(&auth))
+        service
+            .clients_visible_to(viewer)
             .into_iter()
             .map(|c| PairedClientView {
+                spend: service.spend_for_row(viewer, &c.client_id),
                 client_id: c.client_id,
                 name: c.name,
                 scopes: c.scopes,
