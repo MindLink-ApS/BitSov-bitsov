@@ -210,16 +210,19 @@ fn two_live_grants_are_summed() {
     assert_eq!(view.expires_at, Some(g.expires_at), "the latest end");
 }
 
+/// Two grants pay at once only one way: a live owner grant blocks windows
+/// (`NoWindow::OwnerWindow`) and replaces every earlier grant, so the second
+/// part is an owner grant that expired while its call still holds (continuity
+/// on), next to a window the app opened from its standing allowance after.
 #[test]
-fn an_owner_grant_and_an_allowance_window_are_two_parts_that_make_the_sum() {
-    // A pairing whose ticket carried the owner's standing allowance, on a
-    // node that honours console allowances.
+fn a_call_still_held_by_an_expired_grant_and_an_allowance_window_are_two_parts_that_make_the_sum() {
     let dir = tempfile::tempdir().unwrap();
     let console = Console::default();
     let service = PairingService::open(dir.path(), "identity".into(), true)
         .unwrap()
         .with_owner_console(Box::new(console.clone()))
         .without_stdout_code()
+        .with_call_continuity(true)
         .with_standing_allowance(true);
     let key = ed25519_dalek::SigningKey::from_bytes(&[31; 32]);
     let terms = allowance::AllowanceTerms::owner_defaults(chrono::Utc::now().timestamp());
@@ -233,29 +236,42 @@ fn an_owner_grant_and_an_allowance_window_are_two_parts_that_make_the_sum() {
         )
         .unwrap();
     let fx = Fx { _dir: dir, service, console, client: client.client_id, other: String::new(), epoch: client.epoch };
-    // First the owner approves a grant at the console, then the app opens a
-    // window from its allowance. A window replaces only earlier windows.
     let g = grant(&fx);
-    fx.service
-        .reserve_operation_spend(&fx.client, fx.epoch, vec![Charge { recipient: peer(), amount_msat: 10 }], link("m"))
-        .unwrap();
+    let call = CallSpendTerms::new(&peer(), "c1", PRICE, 0, 5).unwrap();
+    fx.service.reserve_call_spend(&fx.client, fx.epoch, call, 1_000_000).unwrap();
+    let held = own(&fx).held_msat.unwrap();
+    assert!(held > 0);
+    // The owner grant runs out while the call still holds.
+    let expired_at = {
+        let mut inner = fx.service.lock_without_cleanup();
+        let now = chrono::Utc::now().timestamp();
+        let grant = inner.file.grants.iter_mut().find(|x| x.op_id == g.op_id).unwrap();
+        let length = grant.expires_at - grant.granted_at;
+        grant.expires_at = now - 1;
+        grant.granted_at = grant.expires_at - length;
+        grant.expires_at
+    };
     let ask = GrantTerms::new(3_000).per_call(3_000).for_secs(MAX_SPEND_GRANT_TTL_SECS);
     let op = fx.service.create_budget_elevation_request(&fx.client, vec![Scope::Spend], Some(ask)).unwrap();
     let window = {
         let inner = fx.service.lock();
-        let live: Vec<_> = inner.file.grants.iter().filter(|x| x.client_id == fx.client && x.ended.is_none()).cloned().collect();
-        assert_eq!(live.len(), 2, "precondition: the owner grant and the window are both live");
-        live.into_iter().find(|x| x.op_id == op.op_id).expect("a window opened at once")
+        let mine: Vec<_> = inner.file.grants.iter().filter(|x| x.client_id == fx.client).cloned().collect();
+        let now = chrono::Utc::now().timestamp();
+        let owner = mine.iter().find(|x| x.op_id == g.op_id).expect("precondition: the expired grant is kept");
+        assert!(owner.continues_call(now), "precondition: it still funds the call");
+        let window = mine.into_iter().find(|x| x.op_id == op.op_id).expect("precondition: a window opened at once");
+        assert!(window.is_live(now));
+        assert_eq!(window.granted_by, allowance::ALLOWANCE_GRANTED_BY);
+        window
     };
-    assert_eq!(window.granted_by, allowance::ALLOWANCE_GRANTED_BY);
     let view = own(&fx);
-    let sources: Vec<_> = view.parts.iter().map(|p| p.source).collect();
     assert_eq!(view.parts.len(), 2, "{view:?}");
-    assert!(sources.contains(&SpendSource::Grant) && sources.contains(&SpendSource::Allowance), "{sources:?}");
-    let part = view.parts.iter().find(|p| p.source == SpendSource::Allowance).unwrap();
+    let part = view.parts.iter().find(|p| p.source == SpendSource::Allowance).expect("the window");
     assert_eq!((part.remaining_msat, part.held_msat, part.expires_at), (3_000, 0, window.expires_at));
-    let owner = view.parts.iter().find(|p| p.source == SpendSource::Grant).unwrap();
-    assert_eq!((owner.remaining_msat, owner.held_msat, owner.expires_at), (BUDGET - 10, 10, g.expires_at));
+    let owner = view.parts.iter().find(|p| p.source == SpendSource::Grant).expect("the owner grant");
+    assert_eq!((owner.remaining_msat, owner.held_msat, owner.expires_at), (0, held, expired_at));
     assert_eq!(view.remaining_msat, Some(view.parts.iter().map(|p| p.remaining_msat).sum()));
     assert_eq!(view.held_msat, Some(view.parts.iter().map(|p| p.held_msat).sum()));
+    assert_eq!(view.expires_at, Some(window.expires_at), "only the window is live");
+    assert_eq!(view.continues_call_until, Some(expired_at + CALL_CONTINUITY_MAX_SECS));
 }
