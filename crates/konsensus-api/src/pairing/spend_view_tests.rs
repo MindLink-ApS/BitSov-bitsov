@@ -1,6 +1,6 @@
 //! The `spend` of a device-list row (`PairingService::spend_for_row`): who
 //! sees it, and that every figure is an upper bound that counts each msat once.
-use super::spend_view::SpendView;
+use super::spend_view::{SpendSource, SpendView};
 use super::*;
 use crate::spend_budget::{CallSpendTerms, OperationReservationLink};
 
@@ -44,13 +44,19 @@ fn peer() -> String {
 }
 
 fn fixture(continuity: bool) -> Fx {
+    fixture_with(continuity, false)
+}
+
+/// With `allowance`, windows opened from a console allowance authorize spend.
+fn fixture_with(continuity: bool, allowance: bool) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let console = Console::default();
     let service = PairingService::open(dir.path(), "identity".into(), true)
         .unwrap()
         .with_owner_console(Box::new(console.clone()))
         .without_stdout_code()
-        .with_call_continuity(continuity);
+        .with_call_continuity(continuity)
+        .with_standing_allowance(allowance);
     let key = ed25519_dalek::SigningKey::from_bytes(&[12; 32]);
     let client = service
         .create_verified_remote_pairing("app", &hex::encode(key.verifying_key().to_bytes()), &[13; 32])
@@ -208,4 +214,38 @@ fn two_live_grants_are_summed() {
     let view = own(&fx);
     assert_eq!(view.remaining_msat, Some(2 * BUDGET));
     assert_eq!(view.expires_at, Some(g.expires_at), "the latest end");
+}
+
+#[test]
+fn an_owner_grant_and_an_allowance_window_are_two_parts_that_make_the_sum() {
+    let fx = fixture_with(false, true);
+    let g = grant(&fx);
+    fx.service
+        .reserve_operation_spend(&fx.client, fx.epoch, vec![Charge { recipient: peer(), amount_msat: 10 }], link("m"))
+        .unwrap();
+    {
+        let mut inner = fx.service.lock_without_cleanup();
+        let mut window = g.clone();
+        window.op_id = "window".into();
+        window.granted_by = allowance::ALLOWANCE_GRANTED_BY.into();
+        window.owner_approval = None;
+        window.expires_at = g.expires_at - 60;
+        let budget = window.budget.as_mut().unwrap();
+        budget.budget_msat = 3_000;
+        budget.used_msat = 0;
+        budget.pending.clear();
+        budget.operation_links.clear();
+        inner.file.grants.push(window);
+    }
+    assert!(fx.service.allowance_windows_honoured(), "precondition: open windows authorize spend");
+    let view = own(&fx);
+    let sources: Vec<_> = view.parts.iter().map(|p| p.source).collect();
+    assert_eq!(view.parts.len(), 2, "{view:?}");
+    assert!(sources.contains(&SpendSource::Grant) && sources.contains(&SpendSource::Allowance), "{sources:?}");
+    let window = view.parts.iter().find(|p| p.source == SpendSource::Allowance).unwrap();
+    assert_eq!((window.remaining_msat, window.held_msat, window.expires_at), (3_000, 0, g.expires_at - 60));
+    let owner = view.parts.iter().find(|p| p.source == SpendSource::Grant).unwrap();
+    assert_eq!((owner.held_msat, owner.expires_at), (10, g.expires_at));
+    assert_eq!(view.remaining_msat, Some(view.parts.iter().map(|p| p.remaining_msat).sum()));
+    assert_eq!(view.held_msat, Some(view.parts.iter().map(|p| p.held_msat).sum()));
 }

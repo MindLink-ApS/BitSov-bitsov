@@ -36,6 +36,32 @@ pub struct SpendView {
     /// The standing allowance, when the node can open windows from one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowance: Option<AllowanceRoom>,
+    /// Each grant behind the sums, so the app can say when each part ends:
+    /// `remaining_msat` and `held_msat` are exactly the sums of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<SpendPart>,
+}
+
+/// Where a part of the spend comes from.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SpendSource {
+    /// A grant the owner approved.
+    Grant,
+    /// A window opened from the standing allowance.
+    Allowance,
+}
+
+/// One grant that can still pay.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct SpendPart {
+    pub source: SpendSource,
+    /// Budget not yet reserved, msat; `0` when only a continuing call is left.
+    pub remaining_msat: u64,
+    /// Reserved or held, msat, as in [`SpendView::held_msat`].
+    pub held_msat: u64,
+    /// When this grant ends (unix seconds).
+    pub expires_at: i64,
 }
 
 /// What a standing allowance can still open, at most, until it ends.
@@ -100,6 +126,7 @@ impl PairingService {
         let mut seen = false;
         let (mut remaining, mut held) = (0u64, 0u64);
         let (mut expires, mut until) = (None::<i64>, None::<i64>);
+        let mut parts = Vec::new();
         for grant in inner.file.grants.iter().filter(|g| g.client_id == client_id) {
             let live = grant.is_live(now) && self.permits_spend_grant(inner, grant);
             if !live && !(continuity && grant.continues_call(now)) {
@@ -108,11 +135,23 @@ impl PairingService {
             // Both `is_live` and `continues_call` require a budget.
             let Some(budget) = grant.budget.as_ref() else { continue };
             seen = true;
+            let part_remaining = if live { budget.remaining_msat() } else { 0 };
+            let part_held = held_msat(budget);
             if live {
-                remaining = remaining.saturating_add(budget.remaining_msat());
                 expires = expires.max(Some(grant.expires_at));
             }
-            held = held.saturating_add(held_msat(budget));
+            remaining = remaining.saturating_add(part_remaining);
+            held = held.saturating_add(part_held);
+            parts.push(SpendPart {
+                source: if grant.granted_by == super::allowance::ALLOWANCE_GRANTED_BY {
+                    SpendSource::Allowance
+                } else {
+                    SpendSource::Grant
+                },
+                remaining_msat: part_remaining,
+                held_msat: part_held,
+                expires_at: grant.expires_at,
+            });
             if continuity && budget.has_open_call() {
                 until = until.max(Some(grant.expires_at.saturating_add(CALL_CONTINUITY_MAX_SECS)));
             }
@@ -128,6 +167,7 @@ impl PairingService {
             expires_at: expires,
             continues_call_until: until,
             allowance,
+            parts,
         })
     }
 
