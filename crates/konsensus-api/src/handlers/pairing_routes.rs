@@ -300,16 +300,9 @@ async fn list_pairings(
     auth: ScopedAuth<Read>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<PairedClientView>>, ApiError> {
-    // Only the node's own key proof is unbound with Admin; `/auth/local` is
-    // unbound with read + receive and is no owner here.
-    let viewer = match &auth.pairing {
-        Some(p) => pairing::ListViewer::Pairing(&p.client_id),
-        None if auth.has(Scope::Admin) => pairing::ListViewer::Owner,
-        None => pairing::ListViewer::Unbound,
-    };
     Ok(Json(
         service(&state)?
-            .clients_visible_to(viewer)
+            .clients_visible_to(pairing::ListViewer::of(&auth))
             .into_iter()
             .map(|c| PairedClientView {
                 client_id: c.client_id,

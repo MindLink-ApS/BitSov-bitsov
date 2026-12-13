@@ -1400,3 +1400,21 @@ fn an_unbound_loopback_token_sees_no_row_once_an_owner_device_exists() {
     f.svc.lock().file.device_keys.clear();
     assert_eq!(visible(&f, ListViewer::Unbound), all);
 }
+
+/// One rule for every owner-only surface: the owner and an owner-key pairing
+/// read as the owner; another pairing and an unbound loopback token do not;
+/// on a box with no verified owner device key everyone does.
+#[test]
+fn the_owner_view_is_the_owner_and_owner_key_pairings_only() {
+    let f = Fixture::new(false, "local_first_run");
+    assert!(f.svc.is_owner_view(ListViewer::Owner));
+    assert!(f.svc.is_owner_view(ListViewer::Pairing(&f.owner.client_id)));
+    assert!(!f.svc.is_owner_view(ListViewer::Pairing(&f.requester.client_id)));
+    assert!(!f.svc.is_owner_view(ListViewer::Unbound));
+    assert!(!f.svc.is_owner_view(ListViewer::Pairing("not-a-pairing")));
+    // A retired key is none: the no-key fallback.
+    f.svc.lock().file.device_keys[0].epoch += 1;
+    assert!(f.svc.is_owner_view(ListViewer::Pairing(&f.requester.client_id)));
+    assert!(f.svc.is_owner_view(ListViewer::Unbound));
+    assert!(f.svc.is_owner_view(ListViewer::Owner));
+}

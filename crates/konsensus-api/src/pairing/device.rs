@@ -87,6 +87,28 @@ pub enum ListViewer<'a> {
     Unbound,
 }
 
+/// Whether the caller `user` reads `state` as its owner does (see
+/// [`PairingService::is_owner_view`]). A node without pairing has no owner
+/// device key, so every caller does there, as before pairing existed.
+pub fn owner_view(state: &crate::state::AppState, user: &crate::auth::AuthUser) -> bool {
+    state
+        .pairing
+        .as_ref()
+        .is_none_or(|p| p.is_owner_view(ListViewer::of(user)))
+}
+
+impl<'a> ListViewer<'a> {
+    /// The viewer a verified token names. Only the node's own key proof is
+    /// unbound with Admin; `/auth/local` is unbound with read + receive.
+    pub fn of(user: &'a crate::auth::AuthUser) -> Self {
+        match &user.pairing {
+            Some(p) => ListViewer::Pairing(&p.client_id),
+            None if user.has(Scope::Admin) => ListViewer::Owner,
+            None => ListViewer::Unbound,
+        }
+    }
+}
+
 /// A registered device key.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceKey {
@@ -1200,15 +1222,13 @@ impl PairingService {
     /// keeps the whole list there.
     pub fn clients_visible_to(&self, viewer: ListViewer<'_>) -> Vec<super::PairedClient> {
         let inner = self.lock();
-        let caller = match viewer {
-            ListViewer::Owner => return inner.file.clients.clone(),
-            ListViewer::Pairing(id) => Some(id),
-            ListViewer::Unbound => None,
-        };
-        let mut owners = self.owner_device_keys(&inner).peekable();
-        if owners.peek().is_none() || owners.any(|k| Some(k.client_id.as_str()) == caller) {
+        if self.owner_view_in(&inner, viewer) {
             return inner.file.clients.clone();
         }
+        let caller = match viewer {
+            ListViewer::Pairing(id) => Some(id),
+            ListViewer::Owner | ListViewer::Unbound => None,
+        };
         inner
             .file
             .clients
@@ -1216,6 +1236,28 @@ impl PairingService {
             .filter(|c| Some(c.client_id.as_str()) == caller)
             .cloned()
             .collect()
+    }
+
+    /// Whether `viewer` reads the box as its owner does: every pairing in the
+    /// device list, and the money and peer fields of `/status`, `/calls` and
+    /// call receipts. The owner (the node's own key proof) and a pairing
+    /// holding a verified owner device key do. On a box with no verified owner
+    /// device key at all the node cannot tell the owner's app from any other
+    /// caller, so every caller does there. Anyone else does not.
+    pub fn is_owner_view(&self, viewer: ListViewer<'_>) -> bool {
+        let inner = self.lock();
+        self.owner_view_in(&inner, viewer)
+    }
+
+    /// [`Self::is_owner_view`] under a lock the caller already holds.
+    fn owner_view_in(&self, inner: &Inner, viewer: ListViewer<'_>) -> bool {
+        let caller = match viewer {
+            ListViewer::Owner => return true,
+            ListViewer::Pairing(id) => Some(id),
+            ListViewer::Unbound => None,
+        };
+        let mut owners = self.owner_device_keys(inner).peekable();
+        owners.peek().is_none() || owners.any(|k| Some(k.client_id.as_str()) == caller)
     }
 
     /// Registered device keys (all clients), for the owner.
