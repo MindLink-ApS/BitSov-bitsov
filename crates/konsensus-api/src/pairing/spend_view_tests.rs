@@ -1,0 +1,184 @@
+//! The `spend` of a device-list row (`PairingService::spend_for_row`): who
+//! sees it, and that every figure is an upper bound that counts each msat once.
+use super::spend_view::SpendView;
+use super::*;
+use crate::spend_budget::{CallSpendTerms, OperationReservationLink};
+
+#[derive(Clone, Default)]
+struct Console(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl io::Write for Console {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Console {
+    fn confirmation(&self, label: &str) -> String {
+        let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        text.lines()
+            .rfind(|line| line.starts_with(&format!("{label} CODE ")))
+            .expect("owner confirmation")
+            .to_owned()
+    }
+}
+
+const BUDGET: u64 = 100_000;
+const PRICE: u64 = 1_000;
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    service: PairingService,
+    console: Console,
+    client: String,
+    other: String,
+    epoch: u64,
+}
+
+fn peer() -> String {
+    "aa".repeat(32)
+}
+
+fn fixture(continuity: bool) -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let console = Console::default();
+    let service = PairingService::open(dir.path(), "identity".into(), true)
+        .unwrap()
+        .with_owner_console(Box::new(console.clone()))
+        .without_stdout_code()
+        .with_call_continuity(continuity);
+    let pair = |seed: u8| {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        service
+            .create_verified_remote_pairing("app", &hex::encode(key.verifying_key().to_bytes()), &[seed + 1; 32])
+            .unwrap()
+    };
+    let client = pair(12);
+    let other = pair(20);
+    Fx { _dir: dir, service, console, client: client.client_id, other: other.client_id, epoch: client.epoch }
+}
+
+fn grant(fx: &Fx) -> SpendGrant {
+    let op = fx.service.create_elevation_request(&fx.client, vec![Scope::Spend]).unwrap();
+    let phrase = fx.console.confirmation(&grant_confirmation_phrase(&op));
+    fx.service.grant_elevation(&op.op_id, &phrase, GrantTerms::new(BUDGET)).unwrap()
+}
+
+fn link(id: &str) -> OperationReservationLink {
+    OperationReservationLink { operation_id: id.into(), execution_id: "attempt".into(), readmission: false }
+}
+
+fn own(fx: &Fx) -> SpendView {
+    fx.service
+        .spend_for_row(ListViewer::Pairing(&fx.client), &fx.client)
+        .expect("own row shows spend")
+        .expect("a live grant")
+}
+
+fn used(fx: &Fx) -> u64 {
+    let inner = fx.service.lock_without_cleanup();
+    inner.file.grants.iter().filter(|g| g.client_id == fx.client).filter_map(|g| g.budget.as_ref()).map(|b| b.used_msat).sum()
+}
+
+#[test]
+fn spend_shows_on_own_row_and_to_the_owner_only() {
+    let fx = fixture(false);
+    grant(&fx);
+    assert!(fx.service.spend_for_row(ListViewer::Pairing(&fx.client), &fx.client).is_some());
+    assert!(fx.service.spend_for_row(ListViewer::Owner, &fx.client).is_some());
+    // A box with no owner device key: the list stays open, the spend does not.
+    assert_eq!(fx.service.spend_for_row(ListViewer::Pairing(&fx.other), &fx.client), None);
+    assert_eq!(fx.service.spend_for_row(ListViewer::Unbound, &fx.client), None);
+    // Shown but nothing to pay: null, not absent.
+    assert_eq!(fx.service.spend_for_row(ListViewer::Pairing(&fx.other), &fx.other), Some(None));
+}
+
+#[test]
+fn a_fresh_grant_shows_its_whole_budget_and_nothing_held() {
+    let fx = fixture(false);
+    let g = grant(&fx);
+    let view = own(&fx);
+    assert_eq!(view.remaining_msat, Some(BUDGET));
+    assert_eq!(view.held_msat, Some(0));
+    assert_eq!(view.expires_at, Some(g.expires_at));
+    assert_eq!(view.continues_call_until, None);
+    assert_eq!(view.allowance, None);
+}
+
+#[test]
+fn a_pending_payment_is_held_and_no_longer_remaining() {
+    let fx = fixture(false);
+    grant(&fx);
+    fx.service
+        .reserve_operation_spend(&fx.client, fx.epoch, vec![Charge { recipient: peer(), amount_msat: 10 }], link("m"))
+        .unwrap();
+    let view = own(&fx);
+    assert_eq!(view.held_msat, Some(10));
+    assert_eq!(view.remaining_msat, Some(BUDGET - used(&fx)));
+    assert!(view.held_msat.unwrap() <= used(&fx));
+}
+
+#[test]
+fn a_call_block_in_flight_is_held_once() {
+    let fx = fixture(true);
+    grant(&fx);
+    let terms = CallSpendTerms::new(&peer(), "c1", PRICE, 0, 5).unwrap();
+    fx.service.reserve_call_spend(&fx.client, fx.epoch, terms, 1_000_000).unwrap();
+    let admitted = own(&fx).held_msat.unwrap();
+    assert!(admitted > 0);
+    assert_eq!(admitted, used(&fx), "nothing settled yet: all of it is held");
+    fx.service.draw_call_spend(&fx.client, fx.epoch, &peer(), "c1", 0, PRICE, 0, link("c1-0")).unwrap();
+    assert_eq!(own(&fx).held_msat, Some(admitted), "a block in flight is part of its hold, not extra");
+    assert!(own(&fx).continues_call_until.is_some());
+}
+
+#[test]
+fn a_call_past_its_grant_shows_only_what_it_still_holds() {
+    for continuity in [true, false] {
+        let fx = fixture(continuity);
+        let g = grant(&fx);
+        let terms = CallSpendTerms::new(&peer(), "c1", PRICE, 0, 5).unwrap();
+        fx.service.reserve_call_spend(&fx.client, fx.epoch, terms, 1_000_000).unwrap();
+        let held = own(&fx).held_msat.unwrap();
+        let expires_at;
+        {
+            let mut inner = fx.service.lock_without_cleanup();
+            let now = chrono::Utc::now().timestamp();
+            let grant = inner.file.grants.iter_mut().find(|x| x.op_id == g.op_id).unwrap();
+            let length = grant.expires_at - grant.granted_at;
+            grant.expires_at = now - 1;
+            grant.granted_at = grant.expires_at - length;
+            expires_at = grant.expires_at;
+        }
+        let row = fx.service.spend_for_row(ListViewer::Pairing(&fx.client), &fx.client).unwrap();
+        if continuity {
+            let view = row.expect("the call still holds");
+            assert_eq!(view.remaining_msat, Some(0));
+            assert_eq!(view.held_msat, Some(held));
+            assert_eq!(view.expires_at, None);
+            assert_eq!(view.continues_call_until, Some(expires_at + CALL_CONTINUITY_MAX_SECS));
+        } else {
+            assert_eq!(row, None, "without continuity an expired grant pays nothing");
+        }
+    }
+}
+
+#[test]
+fn two_live_grants_are_summed() {
+    let fx = fixture(false);
+    let g = grant(&fx);
+    {
+        let mut inner = fx.service.lock_without_cleanup();
+        let mut second = g.clone();
+        second.op_id = "second".into();
+        second.expires_at = g.expires_at - 60;
+        inner.file.grants.push(second);
+    }
+    let view = own(&fx);
+    assert_eq!(view.remaining_msat, Some(2 * BUDGET));
+    assert_eq!(view.expires_at, Some(g.expires_at), "the latest end");
+}

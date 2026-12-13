@@ -5539,6 +5539,9 @@ mod budget_transaction_tests;
 #[cfg(test)]
 #[path = "pairing/continuity_tests.rs"]
 mod continuity_tests;
+#[cfg(test)]
+#[path = "pairing/spend_view_tests.rs"]
+mod spend_view_tests;
 
 #[cfg(all(test, unix))]
 #[path = "pairing/headless_tests.rs"]
