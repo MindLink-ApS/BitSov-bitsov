@@ -9,7 +9,7 @@
 
 use serde::Serialize;
 
-use super::{Inner, ListViewer, PairingService, SpendGrant, CALL_CONTINUITY_MAX_SECS};
+use super::{Inner, ListViewer, PairingService, CALL_CONTINUITY_MAX_SECS};
 use crate::spend_budget::GrantBudget;
 
 const DAY_SECS: i64 = 24 * 60 * 60;
@@ -19,8 +19,8 @@ const DAY_SECS: i64 = 24 * 60 * 60;
 pub struct SpendView {
     /// Node unix seconds when this was read.
     pub as_of: i64,
-    /// The grant's budget not yet reserved, msat. `0` once only a call
-    /// continuing past the grant's end is left.
+    /// Budget not yet reserved, msat, summed over the pairing's live grants.
+    /// `0` once only a call continuing past its grant's end is left.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remaining_msat: Option<u64>,
     /// Reserved or held and not yet settled or released, msat: open payment
@@ -92,27 +92,39 @@ impl PairingService {
         Some(self.spend_view_in(&inner, client_id, now))
     }
 
+    /// Sums every grant of the pairing that can still pay: a standing
+    /// allowance window replaces only earlier windows, so an owner-approved
+    /// grant and a window can both be live. Each sum is an upper bound.
     fn spend_view_in(&self, inner: &Inner, client_id: &str, now: i64) -> Option<SpendView> {
         let continuity = self.call_continuity_enabled();
-        let ends = |g: &SpendGrant| g.expires_at.saturating_add(CALL_CONTINUITY_MAX_SECS);
-        let mine = || inner.file.grants.iter().filter(|g| g.client_id == client_id);
-        let live = mine().find(|g| g.is_live(now) && self.permits_spend_grant(inner, g));
-        let kept = live.or_else(|| mine().find(|g| continuity && g.continues_call(now)));
-        let allowance = self.allowance_room_in(inner, client_id, now);
-        let (remaining, held, expires, until) = match kept {
-            Some(grant) => {
-                let budget = grant.budget.as_ref()?;
-                let open = continuity && budget.has_open_call();
-                let remaining = if live.is_some() { budget.remaining_msat() } else { 0 };
-                (Some(remaining), Some(held_msat(budget)), Some(grant.expires_at), open.then(|| ends(grant)))
+        let mut seen = false;
+        let (mut remaining, mut held) = (0u64, 0u64);
+        let (mut expires, mut until) = (None::<i64>, None::<i64>);
+        for grant in inner.file.grants.iter().filter(|g| g.client_id == client_id) {
+            let live = grant.is_live(now) && self.permits_spend_grant(inner, grant);
+            if !live && !(continuity && grant.continues_call(now)) {
+                continue;
             }
-            None if allowance.is_none() => return None,
-            None => (None, None, None, None),
-        };
+            // Both `is_live` and `continues_call` require a budget.
+            let Some(budget) = grant.budget.as_ref() else { continue };
+            seen = true;
+            if live {
+                remaining = remaining.saturating_add(budget.remaining_msat());
+                expires = expires.max(Some(grant.expires_at));
+            }
+            held = held.saturating_add(held_msat(budget));
+            if continuity && budget.has_open_call() {
+                until = until.max(Some(grant.expires_at.saturating_add(CALL_CONTINUITY_MAX_SECS)));
+            }
+        }
+        let allowance = self.allowance_room_in(inner, client_id, now);
+        if !seen && allowance.is_none() {
+            return None;
+        }
         Some(SpendView {
             as_of: now,
-            remaining_msat: remaining,
-            held_msat: held,
+            remaining_msat: seen.then_some(remaining),
+            held_msat: seen.then_some(held),
             expires_at: expires,
             continues_call_until: until,
             allowance,
