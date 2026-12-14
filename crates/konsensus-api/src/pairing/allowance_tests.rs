@@ -1923,8 +1923,10 @@ fn a_creation_stopped_after_its_rename_is_kept_and_reported_as_maybe_saved() {
     fail_next_write(PersistFault::AfterRename);
     let attempt = f.svc.create_budget_elevation_request(&f.client, vec![Scope::Spend], Some(proposal(400_000, 300_000)));
     assert!(matches!(attempt, Err(PairingError::MaybeSaved(_))), "{attempt:?}");
-    assert_eq!(allowance_grants(&f).len(), 1, "kept in force, as on disk");
+    // Checked before any access: the next one does the owed write.
     assert!(f.svc.store_unsaved(), "the directory sync is owed");
+    assert_eq!(allowance_grants(&f).len(), 1, "kept in force, as on disk");
+    assert!(!f.svc.store_unsaved(), "the next access wrote it again");
     let f = memory_matches_disk(f);
     assert_eq!(allowance_grants(&f).len(), 1);
 }
@@ -1939,10 +1941,10 @@ fn a_draw_stopped_after_its_rename_is_undone_on_disk_by_the_next_write() {
     let before = f.svc.snapshot();
     fail_next_write(PersistFault::AfterRename);
     assert!(ln_payment(&f, "stopped", 100_000).is_err());
-    assert_eq!(f.svc.snapshot().grants, before.grants, "undone in memory");
+    // Checked before any access: the next one takes the undo to disk.
     assert!(f.svc.store_unsaved(), "the disk is ahead of memory");
-    f.svc.prune_expired_grants().unwrap();
-    assert!(!f.svc.store_unsaved());
+    assert_eq!(f.svc.snapshot().grants, before.grants, "undone in memory");
+    assert!(!f.svc.store_unsaved(), "the next access wrote the undo");
     memory_matches_disk(f);
 }
 
