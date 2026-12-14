@@ -525,9 +525,8 @@ async fn while_the_store_cannot_be_written_no_draw_passes_and_the_next_write_sav
         "a live grant still cannot draw while its debit cannot be saved"
     );
     assert_eq!(disk_grants(&fx)[0]["budget"]["used_msat"], json!(0), "nothing booked");
-    assert!(fx.service.store_unsaved());
+    assert!(!fx.service.store_unsaved(), "a refused draw was rolled back and owes no write");
     std::fs::remove_dir(&blocker).unwrap();
     fx.service.reserve_spend(&fx.client_id, epoch, charge()).unwrap();
-    assert!(!fx.service.store_unsaved());
     assert_eq!(fx.wallet.money(), 0);
 }

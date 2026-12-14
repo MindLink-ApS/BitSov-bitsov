@@ -882,8 +882,9 @@ pub struct PairingService {
     file_path: PathBuf,
     box_transport_secret: zeroize::Zeroizing<[u8; 32]>,
     inner: Mutex<Inner>,
-    /// The last write of the store failed: something in force here may not be
-    /// on disk yet. Cleared by the next successful write.
+    /// An end of authority in force here failed to save and is owed to disk.
+    /// Set only by a failed `persist_ending` (a failed write that was rolled
+    /// back owes nothing); cleared by the next successful write.
     store_unsaved: std::sync::atomic::AtomicBool,
     grant_changes: tokio::sync::Notify,
     authority_changes: tokio::sync::watch::Sender<u64>,
@@ -4975,12 +4976,14 @@ impl PairingService {
         clock: impl FnMut() -> i64,
     ) -> Result<(), PairingError> {
         let result = self.persist_sealed_once(file, state_seal, clock);
-        self.store_unsaved.store(result.is_err(), std::sync::atomic::Ordering::SeqCst);
+        if result.is_ok() {
+            self.store_unsaved.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         result
     }
 
-    /// Whether the last write of the store failed, so that something in force
-    /// on this box (such as a revoke) may not be on disk yet.
+    /// Whether an end of authority in force on this box (such as a revoke)
+    /// failed to save and may not be on disk yet.
     pub fn store_unsaved(&self) -> bool {
         self.store_unsaved.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -4988,9 +4991,12 @@ impl PairingService {
     /// Write an end of authority already applied in memory. A failed write
     /// leaves it in force here and reports it as not saved yet.
     fn persist_ending(&self, file: &mut PairingFile) -> Result<(), PairingError> {
-        self.persist(file).map_err(|e| match e {
-            PairingError::Io(message) => PairingError::NotSaved(message),
-            other => other,
+        self.persist(file).map_err(|e| {
+            self.store_unsaved.store(true, std::sync::atomic::Ordering::SeqCst);
+            match e {
+                PairingError::Io(message) => PairingError::NotSaved(message),
+                other => other,
+            }
         })
     }
 
