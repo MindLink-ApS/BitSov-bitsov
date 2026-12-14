@@ -1898,3 +1898,223 @@ fn a_reservation_stopped_after_its_rename_is_undone_and_reported_as_not_saved() 
     let budget = reopened.lock_without_cleanup().file.grants[0].budget.clone().unwrap();
     assert_eq!((budget.used_msat, budget.pending.len()), (0, 0), "and so after a restart");
 }
+
+/// A service with one paired client ("client") and one live grant `op_id`.
+fn one_grant_service(dir: &Path, op_id: &str, budget_msat: u64) -> PairingService {
+    let service = PairingService::open(dir, "identity".into(), true).unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let mut inner = service.lock();
+    inner.file.clients.push(PairedClient {
+        client_id: "client".into(),
+        name: "test".into(),
+        client_pubkey: "00".repeat(32),
+        remote_transport_pubkey: None,
+        scopes: default_pairing_scopes(),
+        epoch: 1,
+        identity_fingerprint: "identity".into(),
+        created_at: now,
+        last_seen: None,
+    });
+    inner.file.grants.push(SpendGrant {
+        owner_approval: None,
+        op_id: op_id.into(),
+        client_id: "client".into(),
+        scopes: vec![Scope::Spend],
+        granted_at: now,
+        expires_at: now + 3_600,
+        identity_fingerprint: "identity".into(),
+        epoch: 1,
+        granted_by: "cli".into(),
+        budget: Some(GrantBudget::from_terms(&GrantTerms::new(budget_msat))),
+        ended: None,
+    });
+    service.persist(&mut inner.file).unwrap();
+    drop(inner);
+    service
+}
+
+/// Grant "first" (1000 msat) reserves 300 to `"aa" * 32`, then ends with that
+/// payment in flight, so it is kept only until the payment settles. With
+/// `second_budget`, a live grant "second" of the same pairing follows it.
+fn settle_after_the_grant_ended(dir: &Path, second_budget: Option<u64>) -> (PairingService, Reservation) {
+    let service = one_grant_service(dir, "first", 1000);
+    let recipient = "aa".repeat(32);
+    let reservation = service
+        .reserve_spend_with_clock(
+            "client",
+            1,
+            vec![Charge { recipient: recipient.clone(), amount_msat: 300 }],
+            || chrono::Utc::now().timestamp(),
+        )
+        .unwrap();
+    {
+        let mut inner = service.lock();
+        let now = chrono::Utc::now().timestamp();
+        let first = &mut inner.file.grants[0];
+        first.end_keeping_in_flight(now);
+        first.ended = Some(GrantEnd::Replaced);
+        first.expires_at = now - 1;
+        first.granted_at = now - 61;
+        assert!(first.budget.is_some(), "kept for the payment in flight");
+        if let Some(budget_msat) = second_budget {
+            let second = SpendGrant {
+                op_id: "second".into(),
+                granted_at: now,
+                expires_at: now + 3_600,
+                budget: Some(GrantBudget::from_terms(&GrantTerms::new(budget_msat))),
+                ended: None,
+                ..inner.file.grants[0].clone()
+            };
+            inner.file.grants.push(second);
+        }
+        service.persist(&mut inner.file).unwrap();
+    }
+    (service, reservation)
+}
+
+// The old code wrote first's old budget back onto grants[0], which after the prune is "second".
+#[test]
+fn a_settlement_that_may_have_been_saved_keeps_another_grants_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, reservation) = settle_after_the_grant_ended(dir.path(), Some(5000));
+    let second = {
+        let inner = service.lock_without_cleanup();
+        assert_eq!(inner.file.grants.len(), 2);
+        assert_eq!(inner.file.grants[1].op_id, "second");
+        inner.file.grants[1].budget.clone()
+    };
+    assert!(second.is_some());
+    PERSIST_FAULT.with(|f| f.set(Some(PersistFault::AfterRename)));
+    let result = service.try_resolve_spend(&reservation, &"aa".repeat(32), 300);
+    assert!(PERSIST_FAULT.with(|f| f.get()).is_none(), "the fault fired, on the settlement's write");
+    assert!(matches!(result, Err(PairingError::MaybeSaved(_))), "{result:?}");
+    {
+        let inner = service.lock_without_cleanup();
+        let ids: Vec<&str> = inner.file.grants.iter().map(|g| g.op_id.as_str()).collect();
+        assert_eq!(ids, ["second"], "the settled grant was pruned");
+        assert_eq!(inner.file.grants[0].budget, second, "second's budget is untouched in memory");
+    }
+    drop(service.lock()); // the owed write
+    assert!(!service.store_unsaved());
+    drop(service);
+    let reopened = PairingService::open(dir.path(), "identity".into(), true).unwrap();
+    let inner = reopened.lock_without_cleanup();
+    let ids: Vec<&str> = inner.file.grants.iter().map(|g| g.op_id.as_str()).collect();
+    assert_eq!(ids, ["second"]);
+    assert_eq!(inner.file.grants[0].budget, second, "and on disk");
+}
+
+// The old code indexed grants[0] of a list the prune had emptied, and panicked.
+#[test]
+fn a_settlement_that_may_have_been_saved_with_no_grant_left_does_not_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, reservation) = settle_after_the_grant_ended(dir.path(), None);
+    PERSIST_FAULT.with(|f| f.set(Some(PersistFault::AfterRename)));
+    let result = service.try_resolve_spend(&reservation, &"aa".repeat(32), 300);
+    assert!(PERSIST_FAULT.with(|f| f.get()).is_none(), "the fault fired, on the settlement's write");
+    assert!(matches!(result, Err(PairingError::MaybeSaved(_))), "{result:?}");
+    assert!(service.lock_without_cleanup().file.grants.is_empty(), "the settled grant was pruned");
+    drop(service.lock()); // the owed write
+    drop(service);
+    let reopened = PairingService::open(dir.path(), "identity".into(), true).unwrap();
+    assert!(reopened.lock_without_cleanup().file.grants.is_empty(), "and on disk");
+}
+
+// The old code put the pre-cap budget back on grants[1], out of range once the prune removed grants[0].
+#[test]
+fn a_first_contact_cap_that_may_have_been_saved_stays_on_its_own_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = first_contact_service(dir.path());
+    let client = service.snapshot().clients[0].client_id.clone();
+    let recipient = "aa".repeat(32);
+    let before = {
+        let mut inner = service.lock();
+        let mut old = inner.file.grants[0].clone();
+        old.op_id = "old".into();
+        old.budget = Some(GrantBudget::from_terms(&GrantTerms::new(3000)));
+        inner.file.grants.insert(0, old);
+        service.persist(&mut inner.file).unwrap();
+        let ids: Vec<&str> = inner.file.grants.iter().map(|g| g.op_id.as_str()).collect();
+        assert_eq!(ids, ["old", "grant"]);
+        inner.file.grants[1].budget.clone()
+    };
+    assert!(before.as_ref().is_some_and(|b| !b.per_recipient_msat.contains_key(&recipient)));
+    PERSIST_FAULT.with(|f| f.set(Some(PersistFault::ExpireFirstThenAfterRename)));
+    let result = service.grant_first_contact(&client, "grant", &recipient, 4000, Some(5000));
+    assert!(PERSIST_FAULT.with(|f| f.get()).is_none(), "the fault fired, on the cap's write");
+    assert!(
+        matches!(&result, Err(BudgetRefusal::Ledger(m)) if m.starts_with("may have been saved")),
+        "{result:?}"
+    );
+    let check = |grants: &[SpendGrant], place: &str| {
+        let ids: Vec<&str> = grants.iter().map(|g| g.op_id.as_str()).collect();
+        assert_eq!(ids, ["grant"], "the first grant was pruned ({place})");
+        let budget = grants[0].budget.as_ref().unwrap();
+        assert_eq!(budget.per_recipient_msat.get(&recipient), Some(&5000), "the cap is on its grant ({place})");
+        assert!(grants.iter().all(|g| g.budget != before), "the pre-cap budget is nowhere ({place})");
+    };
+    check(&service.lock_without_cleanup().file.grants, "memory");
+    drop(service.lock()); // the owed write
+    drop(service);
+    let reopened = PairingService::open(dir.path(), "identity".into(), true).unwrap();
+    check(&reopened.lock_without_cleanup().file.grants, "disk");
+}
+
+// The old code rolled memory back after the write, and the owed write then erased the refusal from disk.
+#[test]
+fn a_breaker_refusal_that_may_have_been_saved_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = breaker_service(dir.path(), 1, 100, 10_000);
+    let client = service.snapshot().clients[0].clone();
+    let pay = || vec![Charge { recipient: "aa".repeat(32), amount_msat: 1000 }];
+    service.reserve_spend(&client.client_id, client.epoch, pay()).unwrap();
+    let last_refusal = |budget: &GrantBudget| {
+        serde_json::to_value(&budget.breaker_state).unwrap()["last_refusal"].clone()
+    };
+    assert!(last_refusal(service.lock_without_cleanup().file.grants[0].budget.as_ref().unwrap()).is_null());
+    PERSIST_FAULT.with(|f| f.set(Some(PersistFault::AfterRename)));
+    let result = service.reserve_spend(&client.client_id, client.epoch, pay());
+    assert!(PERSIST_FAULT.with(|f| f.get()).is_none(), "the fault fired, on the refusal's write");
+    assert!(
+        matches!(&result, Err(BudgetRefusal::Ledger(m)) if m.starts_with("may have been saved")),
+        "{result:?}"
+    );
+    let memory = last_refusal(service.lock_without_cleanup().file.grants[0].budget.as_ref().unwrap());
+    assert_eq!(memory[0], "rate_limit_minute", "the refusal is kept in memory: {memory}");
+    drop(service.lock()); // the owed write
+    drop(service);
+    let reopened = PairingService::open(dir.path(), "identity".into(), true).unwrap();
+    let disk = last_refusal(reopened.lock_without_cleanup().file.grants[0].budget.as_ref().unwrap());
+    assert_eq!(disk[0], "rate_limit_minute", "and on disk: {disk}");
+}
+
+// The old code put the tripped breakers back in memory, and the owed write then put them back on disk.
+#[test]
+fn an_owner_breaker_reset_that_may_have_been_saved_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = breaker_service(dir.path(), 100, 1, 10_000);
+    let client = service.snapshot().clients[0].clone();
+    let peer = "aa".repeat(32);
+    let a = service
+        .reserve_spend(&client.client_id, client.epoch, vec![Charge { recipient: peer.clone(), amount_msat: 1000 }])
+        .unwrap();
+    service.resolve_spend(&a, &peer, 0);
+    assert!(service.grant_views()[0].breakers.paused);
+    let generation = service.lock_without_cleanup().file.grants[0].budget.as_ref().unwrap().breaker_reset_generation;
+    PERSIST_FAULT.with(|f| f.set(Some(PersistFault::AfterRename)));
+    let result = service.reset_grant_breakers(&client.client_id, "grant");
+    assert!(PERSIST_FAULT.with(|f| f.get()).is_none(), "the fault fired, on the reset's write");
+    assert!(matches!(result, Err(PairingError::MaybeSaved(_))), "{result:?}");
+    let check = |budget: &GrantBudget, place: &str| {
+        let status = budget.breaker_status(chrono::Utc::now().timestamp());
+        assert!(!status.paused, "the reset is kept ({place})");
+        assert_eq!(status.consecutive_failures, 0, "({place})");
+        assert_eq!(budget.breaker_reset_generation, generation + 1, "({place})");
+    };
+    check(service.lock_without_cleanup().file.grants[0].budget.as_ref().unwrap(), "memory");
+    drop(service.lock()); // the owed write
+    drop(service);
+    let reopened = PairingService::open(dir.path(), "identity".into(), true).unwrap();
+    check(reopened.lock_without_cleanup().file.grants[0].budget.as_ref().unwrap(), "disk");
+    assert!(!reopened.grant_views()[0].breakers.paused);
+}
