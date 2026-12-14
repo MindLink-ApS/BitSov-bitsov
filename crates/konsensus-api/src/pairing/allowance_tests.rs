@@ -1983,3 +1983,19 @@ fn a_ticket_allowance_stopped_after_its_rename_is_kept() {
     let f = memory_matches_disk(f);
     assert!(f.svc.snapshot().allowances.contains_key(&f.client), "the same after a restart");
 }
+
+/// The window an undone draw leaves: its write stopped after the rename, so
+/// until the next write the disk may still hold the debit. A restart inside
+/// that window can only count more spent than memory did, never less, so
+/// what is left to spend after it is never more than before the draw.
+#[test]
+fn a_restart_before_an_undone_draw_is_rewritten_never_frees_more_to_spend() {
+    let f = day_fixture(true, DAY);
+    ask(&f, proposal(400_000, 300_000)).unwrap();
+    let before = day_total(&f);
+    fail_next_write(PersistFault::AfterRename);
+    assert!(ln_payment(&f, "stopped", 100_000).is_err());
+    // No further access: restart straight away, inside the window.
+    let f = reopen_with(f, true);
+    assert!(day_total(&f) >= before, "counted spent after restart {} < before {before}", day_total(&f));
+}
