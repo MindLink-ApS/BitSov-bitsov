@@ -3119,6 +3119,41 @@ mod node_state_isolation_tests {
         }
     }
 
+    /// A price that rose after payment leaves the operation `failed_paid`
+    /// with an "insufficient payment:" reason. That row never reopens to a
+    /// payment in flight (only the two legacy reasons do), so the in-flight
+    /// guard can never refuse its paid-not-delivered write: the pending
+    /// delivery is dropped and nothing is paid again.
+    #[tokio::test]
+    async fn a_price_changed_refusal_keeps_its_pending_drop() {
+        use konsensus_core::{NodeIdentity, PaymentProof, Recipient, UkmEnvelopeBuilder};
+        let state = crate::test_common::test_state_with_storage(Arc::new(
+            konsensus_storage::SqliteStorage::in_memory().await.unwrap()));
+        let (_, peer) = NodeIdentity::generate().unwrap();
+        let envelope = UkmEnvelopeBuilder::new(1, *state.identity.node_id(), Recipient::Node(*peer.node_id()), vec![1], PaymentProof::new([0; 32], [0; 32], 1000)).build();
+        state.storage.store_message(&envelope).await.unwrap();
+        state.storage.prepare_delivery(&envelope.id, peer.node_id()).await.unwrap();
+        let mut op = OutboxOperation::prepared("price".into(), peer.node_id().to_hex(), 1, "request".into());
+        op.message_id = Some(envelope.id.to_hex());
+        op.settled_msat = 1000;
+        assert!(state.storage.insert_outbox_operation(&op).await.unwrap());
+        op.state = "failed_paid".into();
+        op.last_error = Some("insufficient payment: price rose to 2000 msat".into());
+        assert!(state.storage.update_outbox_operation(&op).await.unwrap());
+        op.version += 1;
+        assert!(super::price_changed_after_payment(&op));
+        assert!(!super::incomplete_settled_recovery(&op), "a price change never reopens to payment_unknown");
+        assert_eq!(state.storage.count_pending_deliveries().await.unwrap(), 1);
+        let Ok(reply) = super::paid_not_delivered(&state, op, "price_changed").await else {
+            panic!("the price-changed refusal must be written");
+        };
+        assert_eq!(reply.0.paid, Some(true), "the 1000 msat paid stays reported");
+        assert_eq!(state.storage.count_pending_deliveries().await.unwrap(), 0, "the paid envelope is never sent later");
+        let stored = state.storage.get_outbox_operation("price").await.unwrap().unwrap();
+        assert_eq!(stored.state, "failed_paid");
+        assert_eq!(stored.settled_msat, 1000, "nothing paid again or topped up");
+    }
+
     #[tokio::test]
     async fn resend_pacing_is_isolated_between_app_states() {
         let a = test_state();
