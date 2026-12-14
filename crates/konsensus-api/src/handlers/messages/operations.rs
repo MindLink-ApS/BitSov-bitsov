@@ -3072,7 +3072,10 @@ mod node_state_isolation_tests {
     /// in flight for recovery to settle. Both write paths of `paid_not_delivered`.
     #[tokio::test]
     async fn a_final_refusal_over_a_payment_in_flight_is_a_conflict_not_a_loop() {
-        let state = test_state();
+        // The real SQLite store: both write paths, including the one that
+        // drops the pending delivery, which the in-memory store lacks.
+        let state = crate::test_common::test_state_with_storage(Arc::new(
+            konsensus_storage::SqliteStorage::in_memory().await.unwrap()));
         for (i, (in_flight, with_message)) in [("paying", false), ("payment_unknown", false), ("paying", true), ("payment_unknown", true)].into_iter().enumerate() {
             let id = format!("guarded-{i}");
             let mut op = OutboxOperation::prepared(id.clone(), konsensus_core::NodeId::from_bytes([3; 32]).to_hex(), 0, "request".into());

@@ -458,7 +458,9 @@ impl Storage for MemStorage {
         let mut rows = self.outbox.lock().unwrap();
         if rows
             .get(&op.operation_id)
-            .is_none_or(|p| p.version != op.version)
+            .is_none_or(|p| p.version != op.version
+                // As the real stores: never a final refusal over a payment in flight.
+                || (op.state == "failed_paid" && matches!(p.state.as_str(), "paying" | "payment_unknown")))
         {
             return Ok(false);
         }
