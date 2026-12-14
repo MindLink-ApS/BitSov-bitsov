@@ -693,6 +693,7 @@ async fn device_rings(
 /// realtime price (1,000 msat after the 1-sat floor). A reused call id and a
 /// signal after hangup are refused by the sender's own node before paying.
 /// Media (WebRTC) never touches the node and is not part of this test.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
 async fn real_ldk_regtest_calls() {
@@ -940,13 +941,16 @@ async fn real_ldk_regtest_calls() {
     let bob_hex = bob_id.to_hex();
     let alice_hex = alice_id.to_hex();
 
-    // Offer: paid once at B's call price; B's app is rung.
+    // Offer: paid once at B's call price; B's app is rung. B was added by a
+    // first contact with a 100,000 msat contact budget, which cannot hold the
+    // node's 60 minutes, so the offer asks for fewer (as the app does).
     let offer = format!(r#"{{"v":1,"call_id":"{call_id}","media":"audio","sdp":"{sdp}"}}"#);
     let started = std::time::Instant::now();
-    let (status, body) = signal(&alice, &bob_hex, 400, offer.clone()).await;
+    let (status, body) = offer_minutes(&alice, &bob_hex, &offer, Some(FIRST_CONTACT_CALL_MINUTES)).await;
     assert_eq!(status, axum::http::StatusCode::OK, "{body}");
     assert_eq!(body["amount_msat"], 10_000, "{body}");
-    let rung = recv_kind(&mut bob, &alice_id, 400).await;
+    // B's paired device fetches the invite, which rings it (an answer needs a ringing call).
+    let rung = device_rings(&mut bob, &alice_id, &call_id).await;
     assert_eq!(rung.plaintext.as_deref(), Some(offer.as_str()));
     println!(
         "offer paid 10000 msat and rang B in {:?}: {body}",
@@ -1019,6 +1023,15 @@ async fn real_ldk_regtest_calls() {
             && capacity(&c) == c_cap0 + fee_b10k + fee_b1k + 2 * fee_a1k
     })
     .await;
+    // A's offer reserved the call's minutes from its grant. B's hangup ends the
+    // call; the node's call timer (driven here, as these apps run without the
+    // production API server) releases the unused hold, so only what was paid
+    // stays charged.
+    wait("A's call hold released after B's hangup", || async {
+        konsensus_api::calls::maintain_calls(&alice.state, paid_call::now_ms()).await.unwrap();
+        alice.service.call_spend_status(&bob_hex, &call_id).is_none_or(|hold| hold.closed)
+    })
+    .await;
     assert_eq!(
         alice.used() - a_used0,
         a_paid,
@@ -1065,7 +1078,7 @@ async fn real_ldk_regtest_calls() {
     let pays = a.list_payments(200).await.unwrap().len();
     let fresh = format!("{:032x}", rand::random::<u128>());
     let offer2 = format!(r#"{{"v":1,"call_id":"{fresh}","media":"audio","sdp":"{sdp}"}}"#);
-    let (status, body) = signal(&alice, &bob_hex, 400, offer2.clone()).await;
+    let (status, body) = offer_minutes(&alice, &bob_hex, &offer2, Some(FIRST_CONTACT_CALL_MINUTES)).await;
     assert_eq!(status, axum::http::StatusCode::OK, "{body}");
     assert_eq!(
         (
@@ -1103,6 +1116,281 @@ async fn real_ldk_regtest_calls() {
     b.shutdown().await.unwrap();
     c.stop().unwrap();
     println!("REGTEST-CALLS complete in {:?}", steps.started.elapsed());
+}
+
+/// Minutes a call to a first-contact contact asks for in `real_ldk_regtest_calls`:
+/// 5 × (10,000 + 100) plus the offer and closing fit its 100,000 msat budget.
+const FIRST_CONTACT_CALL_MINUTES: u16 = 5;
+
+/// How many outgoing payments this wallet lists (received ones, such as the
+/// callee's paid answer, are not the caller's spending).
+#[cfg(unix)]
+async fn payment_count(wallet: &LdkProvider) -> usize {
+    wallet.list_payments(500).await.unwrap().iter()
+        .filter(|p| p.direction == PaymentDirection::Outgoing)
+        .count()
+}
+
+/// A call offer asking for `minutes` paid minutes (`max_call_minutes`).
+async fn offer_minutes(
+    from: &app::App,
+    to: &str,
+    plaintext: &str,
+    minutes: Option<u16>,
+) -> (axum::http::StatusCode, Value) {
+    let mut request = json!({"recipient": to, "kind": 400, "plaintext": plaintext});
+    if let Some(minutes) = minutes {
+        request["max_call_minutes"] = json!(minutes);
+    }
+    from.post("/api/v1/messages/compose", request, false).await
+}
+
+/// A contact added through a first contact can be called, for the minutes
+/// its contact budget holds. Same A -- C -- B topology as
+/// `real_ldk_regtest_calls`. The first-contact grant gives B a 100,000 msat
+/// contact budget, below a 60-minute hold, so an offer without asked minutes
+/// is refused as before. The offer asks for the most whole minutes N that fit
+/// what is left; N + 1 is refused by the same contact budget. The call then
+/// runs N real minutes, block N is refused, the node ends the call at N with
+/// its paid closing hangup, and every block is paid exactly once, never
+/// more than the hold.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
+async fn real_ldk_regtest_first_contact_call_minutes() {
+    use axum::http::StatusCode;
+    use konsensus_core::payloads::call::{HangupReason, Phase};
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+    let mut steps = Steps::new();
+    let chain = infra::Chain::start().await;
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (a, _) = routed_lightning(dirs[0].path(), &chain).await;
+    let (b, addr_b) = routed_lightning(dirs[1].path(), &chain).await;
+    let (c, addr_c) = infra::router(dirs[2].path(), &chain).await;
+    let c_pubkey = c.node_id().to_string();
+    chain.fund(b.node()).await;
+    chain.fund(a.node()).await;
+    chain.fund(&c).await;
+    a.open_channel(&c_pubkey, &addr_c, 1_000_000, false, None)
+        .await
+        .unwrap();
+    chain.confirm_channel(a.node(), &c, &[b.node()]).await;
+    c.open_channel(b.node().node_id(), addr_b.parse().unwrap(), 1_000_000, None, None)
+        .unwrap();
+    chain.confirm_channel(&c, b.node(), &[a.node()]).await;
+    router_tariff(&c);
+    wait("C's channel_update reaches A and B", || async {
+        hop_policy(a.node(), &c).is_some() && hop_policy(b.node(), &c).is_some()
+    })
+    .await;
+    let to_b = hop_policy(b.node(), &c).unwrap();
+    assert_fee_fits(hop_fee(to_b, 2_001));
+    // B needs outbound liquidity to answer.
+    let liquidity = 50_000_000;
+    let inv = b.create_invoice(liquidity, "regtest answer liquidity", 600).await.unwrap();
+    a.pay_invoice_with_fee_limit(&inv.bolt11, hop_fee(to_b, liquidity)).await.unwrap();
+    settle(&a, &inv.payment_hash).await;
+    settle(&b, &inv.payment_hash).await;
+    wait("liquidity committed", || async { capacity(b.node()) > 10_000_000 }).await;
+    steps.pass("A -- C -- B routed, C on the private tariff, B funded to answer");
+
+    let mut alice = app::App::start(dirs[0].path(), &chain, a.clone()).await;
+    let mut bob = app::App::start(dirs[1].path(), &chain, b.clone()).await;
+    let bob_id = *bob.state.identity.node_id();
+    let alice_id = *alice.state.identity.node_id();
+    let (bob_hex, alice_hex) = (bob_id.to_hex(), alice_id.to_hex());
+    use konsensus_core::traits::transport::MessageTransport;
+    alice
+        .transport
+        .connect(&bob_id, &bob.transport.listen_addr().unwrap().to_string())
+        .await
+        .unwrap();
+    wait("Noise connected", || bob.transport.is_connected(&alice_id)).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (status, quote) = alice
+        .post("/api/v1/messages/first-contact/quote", json!({"recipient": bob_hex}), false)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{quote}");
+    assert_eq!(quote["total_msat"], ROUTED_FIRST_CONTACT_MSAT);
+    let grant = alice.service.grant_view_for(&alice.client).unwrap();
+    const CONTACT_BUDGET: u64 = 100_000;
+    let (status, body) = alice
+        .post(
+            "/api/v1/pair/first-contact-grant",
+            json!({
+                "client_id": alice.client, "grant_op_id": grant.op_id, "recipient": bob_hex,
+                "max_total_msat": quote["total_msat"], "contact_budget_msat": CONTACT_BUDGET
+            }),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    alice.compose(&mut bob, "hello stranger").await;
+    // As in the launcher reply case: A's owner lists B, so B may answer.
+    let (status, body) = alice
+        .post(
+            "/api/v1/peers",
+            json!({"node_id": bob_hex, "addr": bob.transport.listen_addr().unwrap().to_string(), "auto_connect": false}),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    steps.pass("first contact under a 100,000 msat contact budget, delivered via C");
+
+    let contact_left = |app: &app::App| {
+        let stored = app.service.reload_from_disk().unwrap();
+        let budget = stored.grants.iter().find(|g| g.client_id == app.client).unwrap().budget.clone().unwrap();
+        let cap = budget.per_recipient_msat[&bob_hex];
+        assert_eq!(cap, CONTACT_BUDGET);
+        cap - budget.used_by_recipient.get(&bob_hex).copied().unwrap_or(0)
+    };
+    // What the app computes before Ring: the offer, the closing hangup and N
+    // minutes, each with its routing allowance, inside what is left.
+    let policy = routed_fee_policy();
+    let (offer_price, block_price, closing_price) = (10_000, 10_000, 1_000);
+    let per_minute = block_price + policy.ceiling(block_price, None);
+    let fixed = offer_price + policy.ceiling(offer_price, None)
+        + (closing_price + policy.ceiling(closing_price, None)).max(1_000);
+    let left = contact_left(&alice);
+    let n = u16::try_from((left - fixed) / per_minute).unwrap().min(60);
+    assert!((1..60).contains(&n), "N = {n} from {left} msat left");
+    println!("contact budget left {left} msat; per minute {per_minute}; fixed {fixed}; N = {n}");
+
+    let (a_pays0, used0) = (payment_count(&a).await, alice.used());
+    let sdp = r"v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n";
+    let call_id = format!("{:032x}", rand::random::<u128>());
+    let offer = format!(r#"{{"v":1,"call_id":"{call_id}","media":"audio","sdp":"{sdp}"}}"#);
+    // An older caller asks no minutes: the node's 60 are held and refused, as before.
+    let (status, body) = offer_minutes(&alice, &bob_hex, &offer, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!((body["code"].as_str(), body["reason"].as_str()), (Some("budget_exceeded"), Some("recipient")), "{body}");
+    // One minute more than fits is refused by the same contact budget.
+    let call_id = format!("{:032x}", rand::random::<u128>());
+    let offer = format!(r#"{{"v":1,"call_id":"{call_id}","media":"audio","sdp":"{sdp}"}}"#);
+    let (status, body) = offer_minutes(&alice, &bob_hex, &offer, Some(n + 1)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reason"], "recipient", "{body}");
+    assert_eq!((payment_count(&a).await, alice.used()), (a_pays0, used0), "refusals pay and hold nothing");
+    assert!(alice.service.call_spend_status(&bob_hex, &call_id).is_none());
+    steps.pass("no minutes asked, or N + 1, refused by the contact budget; nothing paid or held");
+
+    let call_id = format!("{:032x}", rand::random::<u128>());
+    let offer = format!(r#"{{"v":1,"call_id":"{call_id}","media":"audio","sdp":"{sdp}"}}"#);
+    let (status, body) = offer_minutes(&alice, &bob_hex, &offer, Some(n)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["amount_msat"], offer_price, "{body}");
+    let offer_hash = body["payment_hash"].as_str().unwrap().to_owned();
+    settle(&a, &offer_hash).await;
+    let held = alice.service.call_spend_status(&bob_hex, &call_id).unwrap();
+    assert_eq!(held.max_call_minutes, n);
+    assert_eq!(held.per_block_msat, block_price);
+    assert!(held.reserved_msat <= left - offer_price - policy.ceiling(offer_price, None));
+    println!("offer paid; hold {held:?}");
+    device_rings(&mut bob, &alice_id, &call_id).await;
+    let answer = format!(r#"{{"v":1,"call_id":"{call_id}","sdp":"{sdp}"}}"#);
+    let (status, body) = signal(&bob, &alice_hex, 401, answer).await;
+    assert_eq!(status, StatusCode::OK, "answer: {body}");
+    recv_kind(&mut alice, &bob_id, 401).await;
+    steps.pass(&format!("offer asking N = {n} minutes paid once; hold pinned at N; B answered"));
+
+    let entry = |app: &app::App, peer: konsensus_core::NodeId| {
+        let storage = app.state.storage.clone();
+        let id = call_id.clone();
+        async move { storage.call_get(&peer, &id).await.unwrap().unwrap() }
+    };
+    let mut hashes = std::collections::BTreeSet::from([offer_hash.clone()]);
+    for seq in 0..u32::from(n) {
+        if seq > 0 {
+            let due = entry(&alice, bob_id).await.next_block_due_ms().unwrap();
+            tokio::time::sleep(Duration::from_millis(due.saturating_sub(paid_call::now_ms()) + 20)).await;
+        }
+        let (status, body) = signal(&alice, &bob_hex, 404, json!({"call_id": call_id, "seq": seq}).to_string()).await;
+        assert_eq!(status, StatusCode::OK, "block {seq}: {body}");
+        assert_eq!(body["amount_msat"], block_price, "{body}");
+        let hash = body["payment_hash"].as_str().unwrap().to_owned();
+        settle(&a, &hash).await;
+        settle(&b, &hash).await;
+        assert!(hashes.insert(hash), "each block is its own payment");
+        let state = entry(&alice, bob_id).await;
+        assert_eq!((state.phase, state.next_block_seq), (Phase::Live, seq + 1));
+        println!("block {seq} paid; spent {}", alice.service.call_spend_status(&bob_hex, &call_id).unwrap().spent_msat);
+    }
+    // Block N would be minute N + 1: refused before any payment.
+    let before = payment_count(&a).await;
+    let (status, body) = signal(&alice, &bob_hex, 404, json!({"call_id": call_id, "seq": n}).to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["reason"], "call_duration_cap", "{body}");
+    assert_eq!(payment_count(&a).await, before);
+    steps.pass(&format!("{n} real minutes paid, one block each; block N refused unpaid"));
+
+    // The node ends the call at N with its paid closing hangup. These apps run
+    // without the production API server, so its one-second call timer
+    // (`maintain_calls`) is driven here at the same cadence.
+    let paid_until = entry(&alice, bob_id).await.paid_until_ms.unwrap();
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while entry(&alice, bob_id).await.phase != Phase::Ended {
+            for app in [&alice, &bob] {
+                konsensus_api::calls::maintain_calls(&app.state, paid_call::now_ms()).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(1_000)).await;
+        }
+    })
+    .await
+    .expect("the node ends the call at its asked minutes");
+    assert!(paid_call::now_ms() + 1_000 >= paid_until, "not ended before the paid minutes ran out");
+    assert_eq!(entry(&alice, bob_id).await.end_reason, Some(HangupReason::DurationCap));
+    let notice = recv_kind(&mut bob, &alice_id, 403).await;
+    let notice_body: Value = serde_json::from_str(notice.plaintext.as_deref().unwrap()).unwrap();
+    assert_eq!(notice_body["reason"], "duration_cap");
+    let closing_hash = hex::encode(notice.envelope.payment_proof.payment_hash);
+    settle(&a, &closing_hash).await;
+    settle(&b, &closing_hash).await;
+    wait("B ended too", || async {
+        konsensus_api::calls::maintain_calls(&bob.state, paid_call::now_ms()).await.unwrap();
+        entry(&bob, alice_id).await.phase == Phase::Ended
+    })
+    .await;
+    wait("hold closed", || async {
+        konsensus_api::calls::maintain_calls(&alice.state, paid_call::now_ms()).await.unwrap();
+        alice.service.call_spend_status(&bob_hex, &call_id).unwrap().closed
+    })
+    .await;
+    let receipt = alice.service.call_spend_status(&bob_hex, &call_id).unwrap();
+    println!("final hold {receipt:?}");
+    assert_eq!(receipt.remaining_msat, 0);
+    assert!(receipt.spent_msat <= receipt.reserved_msat, "never more than the hold");
+    assert_eq!(receipt.released_msat, receipt.reserved_msat - receipt.spent_msat);
+    // Each settled payment of the call (offer, N blocks, closing) once, at its principal.
+    let mut principal = 0;
+    for hash in hashes.iter().chain([&closing_hash]) {
+        let payment = a.get_payment_status(hash).await.unwrap();
+        assert_eq!(payment.status, PaymentStatus::Settled);
+        assert_eq!(payment.direction, PaymentDirection::Outgoing);
+        principal += payment.amount_msat;
+    }
+    assert_eq!(principal, offer_price + u64::from(n) * block_price + closing_price);
+    assert_eq!(payment_count(&a).await, a_pays0 + 1 + usize::from(n) + 1, "offer, N blocks and the closing hangup: no hidden extra payment");
+    let used = alice.used() - used0;
+    assert_eq!(used, receipt.spent_msat + offer_price + hop_fee(to_b, offer_price), "budget = offer + what the hold spent");
+    assert!(contact_left(&alice) < CONTACT_BUDGET, "the call counted against the contact budget");
+    for _ in 0..3 {
+        konsensus_api::calls::maintain_calls(&alice.state, paid_call::now_ms()).await.unwrap();
+        assert_eq!(alice.service.call_spend_status(&bob_hex, &call_id).unwrap(), receipt, "cleanup cannot release twice");
+        assert_eq!(alice.used() - used0, used);
+    }
+    println!(
+        "REGTEST FIRST-CONTACT CALL PASS minutes={n} reserved_msat={} spent_msat={} released_msat={} principal_msat={principal} budget_used_msat={used}",
+        receipt.reserved_msat, receipt.spent_msat, receipt.released_msat
+    );
+    steps.pass("ended cleanly at N with duration_cap; paid exactly once; remainder released once");
+    drop(alice);
+    drop(bob);
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    c.stop().unwrap();
+    println!("REGTEST-FIRST-CONTACT-CALL complete in {:?}", steps.started.elapsed());
 }
 
 /// Mesh meeting of three over real LDK on regtest (small group meetings,

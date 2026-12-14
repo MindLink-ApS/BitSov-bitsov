@@ -1729,3 +1729,57 @@ fn a_call_signal_is_held_to_the_message_cap_and_media_to_the_call_limit() {
     assert!(relation.check_call_debit(&charge(3_001), CallPayment::Signal).is_err());
     assert!(relation.check_call_debit(&charge(3_001), CallPayment::Media).is_err());
 }
+
+#[test]
+fn a_first_contact_calls_renewal_never_uses_the_approval_or_its_ceiling() {
+    // A call to a contact the owner confirmed as a first contact is bounded by
+    // the call's own limits: the caller's consent, the renewal cap and the
+    // budget left. The approved total widens one message's re-admission
+    // only; a call hold or its renewal never uses, consumes or inherits it.
+    let renew = |service: &PairingService, client: &str, peer: &str, add: u16, consent: u64| {
+        service.renew_call_spend(client, 1, peer, "call", 60, add, consent, 1_000_000)
+    };
+
+    // (a) An open approval: the hold and its renewal leave it untouched.
+    let dir = tempfile::tempdir().unwrap();
+    let service = first_contact_service(dir.path());
+    let client = service.snapshot().clients[0].client_id.clone();
+    let peer = "aa".repeat(32);
+    service.grant_first_contact(&client, "grant", &peer, 9_000, None).unwrap();
+    let terms = crate::spend_budget::CallSpendTerms::new(&peer, "call", 60, 10, 60).unwrap();
+    service.reserve_call_spend(&client, 1, terms, 1_000_000).unwrap();
+    assert!(matches!(
+        renew(&service, &client, &peer, 60, 8_000),
+        Err(CallRenewRefusal::AboveConsent { reserved_msat: 8_400, max_hold_msat: 8_000 })
+    ), "the approved total is not the call's consent");
+    assert!(matches!(
+        renew(&service, &client, &peer, 61, 1_000_000),
+        Err(CallRenewRefusal::TotalCap { max_minutes: 120 })
+    ));
+    renew(&service, &client, &peer, 60, 1_000_000).unwrap_or_else(|r| panic!("renewal: {r:?}"));
+    assert_eq!(service.call_spend_status(&peer, "call").unwrap().reserved_msat, 8_400);
+    assert!(service.lock().first_contact_parents.is_empty(), "a call hold is never a first-contact parent");
+    let approval = service.take_first_contact(&client, 1, &peer).expect("the open approval was never consumed");
+    assert_eq!(approval.max_total_msat, 9_000);
+
+    // (b) A consumed approval: its parent keeps the approved total, the
+    // call's renewal is refused once the budget left cannot cover it.
+    let dir = tempfile::tempdir().unwrap();
+    let service = first_contact_service(dir.path());
+    let client = service.snapshot().clients[0].client_id.clone();
+    service.grant_first_contact(&client, "grant", &peer, 9_000, None).unwrap();
+    let parent = first_contact_parent(&service, &client, &peer, 4_000);
+    let terms = crate::spend_budget::CallSpendTerms::new(&peer, "call", 60, 10, 60).unwrap();
+    service.reserve_call_spend(&client, 1, terms, 1_000_000).unwrap();
+    let before = service.reload_from_disk().unwrap().grants[0].budget.clone().unwrap();
+    assert!(matches!(
+        renew(&service, &client, &peer, 60, 1_000_000),
+        Err(CallRenewRefusal::Budget(_))
+    ), "4,000 + 4,200 held of 10,000: another 4,200 must not fit");
+    let after = service.reload_from_disk().unwrap().grants[0].budget.clone().unwrap();
+    assert_eq!((after.used_msat, after.pending.clone()), (before.used_msat, before.pending.clone()));
+    assert_eq!(service.call_spend_status(&peer, "call").unwrap().reserved_msat, 4_200);
+    let parents = service.lock().first_contact_parents.clone();
+    assert_eq!(parents.len(), 1, "only the message is a first-contact parent");
+    assert_eq!(parents.get(&parent.id), Some(&(peer.clone(), 9_000)));
+}
