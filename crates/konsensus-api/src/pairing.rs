@@ -3970,9 +3970,12 @@ impl PairingService {
         if let Err(refusal) = reserved {
             if budget.record_breaker_refusal(&refusal, now) && !in_memory {
                 if let Err(e) = self.persist(&mut inner.file) {
-                    if let Some(g) = inner.file.grants.iter_mut().find(|g| g.op_id == op_id) {
-                        g.budget = before;
+                    // May have been saved: the store with the breaker on it is
+                    // on disk and installed here; keep it. Otherwise undo.
+                    if matches!(e, PairingError::MaybeSaved(_)) {
+                        return Err(BudgetRefusal::Ledger(e.to_string()));
                     }
+                    restore_budget(&mut inner.file, client_id, &op_id, before);
                     return Err(BudgetRefusal::Ledger(e.undone().to_string()));
                 }
             }
@@ -4207,7 +4210,13 @@ impl PairingService {
             }
             if inner.file.grants[idx].budget != before {
                 if let Err(e) = self.persist(&mut inner.file) {
-                    inner.file.grants[idx].budget = before;
+                    // May have been saved: the store on disk carries the cap and
+                    // is installed here, pruned, so `idx` may name another
+                    // grant. Keep it. Otherwise undo by the grant's id.
+                    if matches!(e, PairingError::MaybeSaved(_)) {
+                        return Err(BudgetRefusal::Ledger(e.to_string()));
+                    }
+                    restore_budget(&mut inner.file, client_id, &budget_op_id, before);
                     return Err(BudgetRefusal::Ledger(e.undone().to_string()));
                 }
             }
@@ -4889,6 +4898,7 @@ impl PairingService {
             return Ok(());
         };
         let grant = &mut inner.file.grants[index];
+        let grant_op_id = grant.op_id.clone();
         let Some(budget) = grant.budget.as_mut() else {
             return Ok(());
         };
@@ -4911,9 +4921,13 @@ impl PairingService {
             budget.record_resolution(reserved, actual_msat, chrono::Utc::now().timestamp(), refused_unpaid);
         }
         if let Err(e) = self.persist(&mut inner.file) {
-            // A failed write leaves the in-memory file as it was, so the
-            // grant is still at `index`.
-            inner.file.grants[index].budget = Some(before);
+            // May have been saved: the settled store is on disk and installed
+            // here, pruned, so `index` may now name another grant. The payment
+            // is settled; keep it. Otherwise nothing was published: undo, by
+            // the grant's id, never by its old place in the list.
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                restore_budget(&mut inner.file, &reservation.client_id, &grant_op_id, Some(before));
+            }
             return Err(e);
         }
         tracing::info!(client_id = %reservation.client_id, grant_op_id = %reservation.op_id,
@@ -4949,8 +4963,10 @@ impl PairingService {
         let before = budget.clone();
         budget.reset_breakers();
         if let Err(e) = self.persist(&mut inner.file) {
-            if let Some(g) = inner.file.grants.iter_mut().find(|g| g.op_id == op_id) {
-                g.budget = Some(before);
+            // May have been saved: the reset store is on disk and installed
+            // here; keep it. Otherwise undo, by the grant's id.
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                restore_budget(&mut inner.file, client_id, op_id, Some(before));
             }
             return Err(e);
         }
@@ -5179,6 +5195,15 @@ impl PairingService {
             return Err(PairingError::Io("injected write failure (test)".into()));
         }
         #[cfg(test)]
+        if fault == Some(PersistFault::ExpireFirstThenAfterRename) {
+            let now = clock();
+            if let Some(grant) = candidate.grants.first_mut() {
+                let length = grant.expires_at - grant.granted_at;
+                grant.expires_at = now - 1;
+                grant.granted_at = grant.expires_at - length;
+            }
+        }
+        #[cfg(test)]
         if fault == Some(PersistFault::ExpireBeforeWrite) {
             let now = clock();
             for grant in candidate.grants.iter_mut() {
@@ -5227,7 +5252,7 @@ impl PairingService {
             }
             let synced = fsync_dir(&self.dir).map_err(PairingError::from);
             #[cfg(test)]
-            let synced = if fault == Some(PersistFault::AfterRename) {
+            let synced = if matches!(fault, Some(PersistFault::AfterRename | PersistFault::ExpireFirstThenAfterRename)) {
                 // The new file is in place; the caller sees an error, as when
                 // syncing the directory fails or the process stops here.
                 Err(PairingError::Io("injected failure after the write (test)".into()))
@@ -5252,6 +5277,16 @@ impl PairingService {
     }
 }
 
+/// Undo a budget change a failed write did not publish: put `before` back on
+/// the grant with this id. A write that may have been saved installs its
+/// pruned candidate, so after any write a grant is found by its id, never by
+/// its old place in the list; a grant no longer here has nothing to undo.
+fn restore_budget(file: &mut PairingFile, client_id: &str, op_id: &str, before: Option<GrantBudget>) {
+    if let Some(grant) = file.grants.iter_mut().find(|g| g.client_id == client_id && g.op_id == op_id) {
+        grant.budget = before;
+    }
+}
+
 /// Test-only: make the next pairing-store write on this thread fail.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5263,6 +5298,10 @@ pub(crate) enum PersistFault {
     /// Every grant's window closes just before the write, as when the clock
     /// passes the expiry while the store is being written.
     ExpireBeforeWrite,
+    /// The first grant's window closes just before the write (so the prune
+    /// may remove it and every later grant moves down one place), then the
+    /// write fails after its rename, as [`PersistFault::AfterRename`].
+    ExpireFirstThenAfterRename,
 }
 
 #[cfg(test)]
