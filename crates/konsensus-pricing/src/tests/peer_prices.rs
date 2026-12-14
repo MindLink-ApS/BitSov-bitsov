@@ -976,3 +976,20 @@ async fn a_call_block_answer_is_carried_whatever_the_new_context() {
     cache.update(peer, table, 886_001, 0, 0.10).await;
     assert_eq!(cache.get_fresh_discounted_peer_price(&peer, block, 886_001, max_age).await, Some(2_000));
 }
+
+/// A new answer for the same kind replaces the cached one at the price
+/// compose reads, so a lower quote is paid, never the stale higher one. An
+/// answer of 0 is the gate's one-sat floor, never more.
+#[tokio::test]
+async fn a_new_quote_replaces_the_cached_one_and_zero_pays_the_one_sat_floor() {
+    let cache = PeerPriceCache::new();
+    let peer = test_node_id(1);
+    let invite = konsensus_core::kind::KIND_CALL_INVITE;
+    let max_age = std::time::Duration::from_secs(600);
+    cache.update_kind_price(peer, invite, 5_000, 886_000).await;
+    assert_eq!(cache.get_fresh_discounted_peer_price(&peer, invite, 886_000, max_age).await, Some(5_000));
+    cache.update_kind_price(peer, invite, 2_000, 886_000).await;
+    assert_eq!(cache.get_fresh_discounted_peer_price(&peer, invite, 886_000, max_age).await, Some(2_000), "the old 5000 was kept");
+    cache.update_kind_price(peer, invite, 0, 886_000).await;
+    assert_eq!(cache.get_fresh_discounted_peer_price(&peer, invite, 886_000, max_age).await, Some(1_000), "a 0 quote pays the one-sat floor only");
+}

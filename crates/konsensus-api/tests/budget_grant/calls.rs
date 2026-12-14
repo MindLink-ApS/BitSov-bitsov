@@ -1773,11 +1773,14 @@ async fn refusal_of_an_intact_older_operation_cannot_end_a_newer_offer() {
     assert_eq!(fx.state.storage.call_get(&fx.peer, CALL).await.unwrap().unwrap().phase, Phase::Ringing);
 }
 
-/// An invite the contact quotes at 0 goes out free: compose sends a 0-msat
-/// price without paying (no 1000-msat floor; that floor is only for sub-sat
-/// prices above 0). The quote is set before the send, not raced by a loop.
+/// An invite the contact quotes at 0 pays exactly the gate's one-sat floor
+/// (`gate::price_with_floor_msat`): every paid kind costs at least 1000 msat,
+/// and less would be refused by the recipient after the payment settled.
+/// Never more than that floor. The quote is set before the send, not raced
+/// by a loop. (Free call signals are the answer and decline only, on the
+/// free-reply switch.)
 #[tokio::test]
-async fn an_invite_quoted_at_zero_is_sent_free() {
+async fn an_invite_quoted_at_zero_pays_only_the_one_sat_floor() {
     let (fx, token) = prepared().await;
     fx.state.peer_prices.update_kind_price(fx.peer, 400, 0, 850_000).await;
     fx.state.peer_prices.update_kind_price(fx.peer, 404, 7_000, 850_000).await;
@@ -1788,6 +1791,5 @@ async fn an_invite_quoted_at_zero_is_sent_free() {
         "kind": 400, "plaintext": body.to_string(), "max_routing_fee_msat": 0, "wait_ack_ms": 0,
     })), Some(&token)).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    assert_eq!(reply["amount_msat"], 0, "an invite quoted at 0 was charged: {reply}");
-    assert!(reply["paid"].is_null(), "{reply}");
+    assert_eq!(reply["amount_msat"], 1_000, "a 0 quote pays the one-sat floor, never more: {reply}");
 }
