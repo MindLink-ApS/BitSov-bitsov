@@ -1834,3 +1834,64 @@ fn a_call_signal_is_held_to_the_message_cap_and_media_to_the_call_limit() {
     assert!(relation.check_call_debit(&charge(3_001), CallPayment::Signal).is_err());
     assert!(relation.check_call_debit(&charge(3_001), CallPayment::Media).is_err());
 }
+
+/// A reservation whose write stopped after its rename is undone here, so it
+/// is reported as not saved (never "may have been saved"); the disk may still
+/// hold it until the next write, which any access does, and a restart after
+/// that shows no reservation and the whole budget.
+#[test]
+fn a_reservation_stopped_after_its_rename_is_undone_and_reported_as_not_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = PairingService::open(dir.path(), "identity".into(), true).unwrap();
+    let now = chrono::Utc::now().timestamp();
+    {
+        let mut inner = service.lock();
+        inner.file.clients.push(PairedClient {
+            client_id: "client".into(),
+            name: "test".into(),
+            client_pubkey: "00".repeat(32),
+            remote_transport_pubkey: None,
+            scopes: default_pairing_scopes(),
+            epoch: 1,
+            identity_fingerprint: "identity".into(),
+            created_at: now,
+            last_seen: None,
+        });
+        inner.file.grants.push(SpendGrant {
+            owner_approval: None,
+            op_id: "grant".into(),
+            client_id: "client".into(),
+            scopes: vec![Scope::Spend],
+            granted_at: now,
+            expires_at: now + 3_600,
+            identity_fingerprint: "identity".into(),
+            epoch: 1,
+            granted_by: "cli".into(),
+            budget: Some(GrantBudget::from_terms(&GrantTerms::new(1000))),
+            ended: None,
+        });
+        service.persist(&mut inner.file).unwrap();
+    }
+    PERSIST_FAULT.with(|f| f.set(Some(PersistFault::AfterRename)));
+    let result = service.reserve_spend_with_clock(
+        "client",
+        1,
+        vec![Charge { recipient: "aa".repeat(32), amount_msat: 1000 }],
+        || chrono::Utc::now().timestamp(),
+    );
+    assert!(PERSIST_FAULT.with(|x| x.get()).is_none(), "the fault fired, on the reservation's write");
+    assert!(
+        matches!(&result, Err(BudgetRefusal::Ledger(m)) if m.starts_with("not saved yet")),
+        "{result:?}"
+    );
+    assert!(service.store_unsaved(), "the undo is owed to the disk");
+    let held = service.lock();
+    let budget = held.file.grants[0].budget.clone().unwrap();
+    assert_eq!((budget.used_msat, budget.pending.len()), (0, 0), "undone here");
+    drop(held);
+    assert!(!service.store_unsaved(), "that access wrote the undo");
+    drop(service);
+    let reopened = PairingService::open(dir.path(), "identity".into(), true).unwrap();
+    let budget = reopened.lock_without_cleanup().file.grants[0].budget.clone().unwrap();
+    assert_eq!((budget.used_msat, budget.pending.len()), (0, 0), "and so after a restart");
+}
