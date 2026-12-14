@@ -15,7 +15,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::scoped::{Read, ScopedAuth};
+use crate::auth::scoped::{Read, ScopedAuth, WalletRead};
 use crate::freshness::DataFreshness;
 use crate::state::AppState;
 
@@ -34,10 +34,16 @@ pub struct HealthResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery: Option<konsensus_lightning::recover::Status>,
     /// Active channel admission policy; null when backend enforcement is unavailable.
-    pub channel_safety: Option<konsensus_core::traits::lightning::ChannelSafetyStatus>,
+    /// Money field: omitted (the key, not only the value) without `wallet_read`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_safety: Option<Option<konsensus_core::traits::lightning::ChannelSafetyStatus>>,
     /// Node-local, amount-free breach-window diagnostics. Null for unsupported backends.
-    pub offline_safety: Option<konsensus_core::offline_safety::OfflineSafetyStatus>,
-    pub local_spends: konsensus_core::traits::lightning::LocalSpendDiagnostics,
+    /// Money field: omitted without `wallet_read`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offline_safety: Option<Option<konsensus_core::offline_safety::OfflineSafetyStatus>>,
+    /// Money field: omitted without `wallet_read`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_spends: Option<konsensus_core::traits::lightning::LocalSpendDiagnostics>,
     /// Failed row reads since startup (repeat scans count again).
     pub storage_unreadable_rows: u64,
     /// Warning latched after a list has >=50% unreadable rows; clears on restart.
@@ -45,7 +51,9 @@ pub struct HealthResponse {
     pub disk_low: bool,
     pub disk_free_bytes: Option<u64>,
     pub disk_free_floor_bytes: Option<u64>,
-    pub money_ready: bool,
+    /// Money field: omitted without `wallet_read`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub money_ready: Option<bool>,
     pub readiness: konsensus_core::traits::lightning::LightningReadiness,
     pub api_capabilities: Vec<&'static str>,
     /// Always "ok" if the node is running.
@@ -56,17 +64,22 @@ pub struct HealthResponse {
     pub connected_peers: usize,
     /// Connected peer IDs (hex).
     pub connected_peer_ids: Vec<String>,
-    /// Number of active E2EE sessions.
-    pub e2ee_sessions: usize,
-    /// Number of messages queued for delivery to offline peers.
-    pub pending_deliveries: u64,
+    /// Number of active E2EE sessions. Omitted without `messages_read`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub e2ee_sessions: Option<usize>,
+    /// Number of messages queued for delivery to offline peers. Omitted
+    /// without `messages_read`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_deliveries: Option<u64>,
     /// Whether Lightning provider is available (backend reachable).
     pub lightning_available: bool,
     /// Whether this node can send outbound Lightning payments.
     ///
     /// `false` when the wallet is a VoidWallet, has no channels, or a
     /// previous payment failed with a funding-source error.
-    pub lightning_payment_capable: bool,
+    /// Money field: omitted without `wallet_read`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lightning_payment_capable: Option<bool>,
     /// Lightning wallet balance in millisatoshis (`null` if unavailable).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lightning_balance_msat: Option<u64>,
@@ -121,8 +134,33 @@ pub struct HealthResponse {
     pub peer_endpoint_reason: Option<String>,
     /// Where the seed lives: `local_seed`, `encrypted_seed`, `hosted_custody`,
     /// `money_signer` or `remote_signer` (`docs/protocol/REMOTE-SIGNER.md` §2).
-    /// Owner-only.
-    pub custody_mode: crate::custody::CustodyMode,
+    /// Owner-only. Money field: omitted without `wallet_read`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custody_mode: Option<crate::custody::CustodyMode>,
+}
+
+impl HealthResponse {
+    /// Omit the fields `scopes` does not cover. The one place `/status`'s
+    /// omission is written. Money fields need `wallet_read`; the message
+    /// counts need `messages_read`. Keys are left out, not zeroed, and an
+    /// owner (every scope) gets the response unchanged.
+    pub fn redact_for(&mut self, scopes: &[crate::auth::Scope]) {
+        if !scopes.contains(&crate::auth::Scope::WalletRead) {
+            self.lightning_balance_msat = None;
+            self.local_spends = None;
+            self.money_ready = None;
+            self.lightning_payment_capable = None;
+            self.channel_safety = None;
+            self.offline_safety = None;
+            self.recovery = None;
+            self.custody_mode = None;
+            self.lightning_node_pubkey = None;
+        }
+        if !scopes.contains(&crate::auth::Scope::MessagesRead) {
+            self.e2ee_sessions = None;
+            self.pending_deliveries = None;
+        }
+    }
 }
 
 /// `stun:host:port` for the STUN responder at the host of the node's
@@ -322,7 +360,32 @@ async fn status(
     Query(query): Query<StatusQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<HealthResponse>, axum::http::StatusCode> {
-    if auth.node_id != state.identity.node_id().to_hex() {
+    let mut response = build_status(&auth, query, &state).await?;
+    response.redact_for(&auth.scopes);
+    Ok(Json(response))
+}
+
+/// `/api/v1/status` as `user` is served it (without compound readiness):
+/// built, then omitted down to `user`'s scopes, exactly as the route does.
+/// Public so the omission can be pinned without a route-level caller that
+/// holds `read` alone, which step 1 of the read split cannot mint.
+#[doc(hidden)]
+pub async fn status_for(
+    user: &crate::auth::AuthUser,
+    state: &Arc<AppState>,
+) -> Result<Json<HealthResponse>, axum::http::StatusCode> {
+    let mut response = build_status(user, StatusQuery::default(), state).await?;
+    response.redact_for(&user.scopes);
+    Ok(Json(response))
+}
+
+/// The full status, before any omission.
+async fn build_status(
+    user: &crate::auth::AuthUser,
+    query: StatusQuery,
+    state: &Arc<AppState>,
+) -> Result<HealthResponse, axum::http::StatusCode> {
+    if user.node_id != state.identity.node_id().to_hex() {
         return Err(axum::http::StatusCode::FORBIDDEN);
     }
     let correlation = if query.compound_readiness {
@@ -336,7 +399,7 @@ async fn status(
                 Some(crate::compound_readiness::ConnectionBinding {
                     generation,
                     request_id,
-                    client_context: auth
+                    client_context: user
                         .pairing
                         .as_ref()
                         .map(|p| p.client_id.clone())
@@ -410,12 +473,12 @@ async fn status(
             node_id: state.identity.node_id().to_hex(),
             network: state.introduction.network.clone(),
             connection,
-            role: if auth.pairing.is_some() {
+            role: if user.pairing.is_some() {
                 crate::compound_readiness::Role::Reader
             } else {
                 crate::compound_readiness::Role::Owner
             },
-            enrollment_epoch: auth.pairing.as_ref().map_or(0, |p| p.epoch),
+            enrollment_epoch: user.pairing.as_ref().map_or(0, |p| p.epoch),
             device_approvals: state
                 .pairing
                 .as_ref()
@@ -424,22 +487,24 @@ async fn status(
             payment_ready: readiness.money_ready && ln_payment_capable,
         })
     });
-    Ok(Json(HealthResponse {
+    Ok(HealthResponse {
         compound_readiness,
         network: state.introduction.network.clone(),
         recovery,
-        channel_safety: state.lightning.channel_safety(),
-        offline_safety: state
-            .lightning
-            .offline_safety()
-            .map(|shared| shared.read().unwrap().clone()),
-        local_spends: state.lightning.local_spend_diagnostics(),
+        channel_safety: Some(state.lightning.channel_safety()),
+        offline_safety: Some(
+            state
+                .lightning
+                .offline_safety()
+                .map(|shared| shared.read().unwrap().clone()),
+        ),
+        local_spends: Some(state.lightning.local_spend_diagnostics()),
         storage_unreadable_rows: storage_health.storage_unreadable_rows,
         storage_key_mismatch: storage_health.storage_key_mismatch,
         disk_low: disk.is_some_and(|s| s.disk_low),
         disk_free_bytes: disk.and_then(|s| s.disk_free_bytes),
         disk_free_floor_bytes: disk.map(|s| s.disk_free_floor_bytes),
-        money_ready: readiness.money_ready,
+        money_ready: Some(readiness.money_ready),
         readiness,
         api_capabilities: {
             let mut capabilities = vec![
@@ -504,10 +569,10 @@ async fn status(
         node_id: state.identity.node_id().to_hex(),
         connected_peers: connected.len(),
         connected_peer_ids: connected.iter().map(|id| id.to_hex()).collect(),
-        e2ee_sessions: session_count,
-        pending_deliveries: pending,
+        e2ee_sessions: Some(session_count),
+        pending_deliveries: Some(pending),
         lightning_available: ln_available,
-        lightning_payment_capable: ln_payment_capable,
+        lightning_payment_capable: Some(ln_payment_capable),
         lightning_balance_msat: ln_balance,
         uptime_secs: uptime,
         version: 2,
@@ -525,8 +590,8 @@ async fn status(
         peer_endpoint: peer.endpoint,
         peer_endpoint_source: peer.source.map(String::from),
         peer_endpoint_reason: peer.reason.map(String::from),
-        custody_mode: state.custody_mode,
-    }))
+        custody_mode: Some(state.custody_mode),
+    })
 }
 
 /// Cheap liveness response for deploy/keepalive probes.
@@ -585,7 +650,7 @@ struct TowerResponse {
 /// Cached local diagnostics only. TODO(W2b): decide HTLC-gap UX before any
 /// broader guarded claim or HUB_ONLY_WHILE_LOCKABLE relaxation.
 async fn tower_status(
-    _auth: ScopedAuth<Read>,
+    _auth: ScopedAuth<WalletRead>,
     State(state): State<Arc<AppState>>,
 ) -> Json<TowerResponse> {
     let mut status = state.lightning.tower_status();

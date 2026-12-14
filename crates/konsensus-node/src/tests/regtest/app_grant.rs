@@ -115,7 +115,7 @@ async fn approve(app: &mut app::App, root: &OwnerApprovalKey, requested_max: u64
     assert!(service.device_keys_for(&app.client).is_empty());
     assert_eq!(
         app.refresh_token().await,
-        json!(["read", "receive", "spend"])
+        json!(["read", "wallet_read", "messages_read", "receive", "spend"])
     );
     let (status, view) = app.get("/api/v1/pair/grant", false).await;
     assert_eq!(status, StatusCode::OK, "grant view: {view}");

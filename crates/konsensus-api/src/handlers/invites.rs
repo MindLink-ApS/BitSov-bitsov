@@ -152,13 +152,31 @@ pub struct InviteListEntry {
     pub id: String,
     pub invitee_pubkey: String,
     pub expiry_unix: u64,
-    pub channel_size_hint_sats: Option<u32>,
+    /// Money field: null when the invite has none; the key is omitted
+    /// without `wallet_read` (see [`InviteListEntry::redact_for`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_size_hint_sats: Option<Option<u32>>,
     pub addr: String,
-    pub max_fee_rate_sat_per_vb: Option<u32>,
+    /// Money field, as `channel_size_hint_sats`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_fee_rate_sat_per_vb: Option<Option<u32>>,
     pub channel_open_intent_expiry_unix: Option<u64>,
     pub state: String,
     pub created_at: u64,
     pub invite_token_b64: String,
+}
+
+impl InviteListEntry {
+    /// Omit `channel_size_hint_sats` and `max_fee_rate_sat_per_vb` unless
+    /// `scopes` holds `wallet_read`. The one place this entry's omission is
+    /// written. The signed `invite_token_b64` still carries both values,
+    /// since the token is what the owner shares.
+    pub fn redact_for(&mut self, scopes: &[crate::auth::Scope]) {
+        if !scopes.contains(&crate::auth::Scope::WalletRead) {
+            self.channel_size_hint_sats = None;
+            self.max_fee_rate_sat_per_vb = None;
+        }
+    }
 }
 
 fn invite_capabilities_response(
@@ -195,7 +213,7 @@ async fn invite_capabilities(
 
 /// `GET /api/v1/invites` — list all invites issued by this node.
 async fn list_invites(
-    _auth: ScopedAuth<Read>,
+    auth: ScopedAuth<Read>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<InviteListEntry>>, ApiError> {
     let records = state
@@ -233,14 +251,17 @@ async fn list_invites(
             id: r.id.to_string(),
             invitee_pubkey: hex::encode(r.invitee_pubkey),
             expiry_unix: r.expiry_unix,
-            channel_size_hint_sats: r.channel_size_hint_sats,
+            channel_size_hint_sats: Some(r.channel_size_hint_sats),
             addr: r.addr,
-            max_fee_rate_sat_per_vb: r.max_fee_rate_sat_per_vb,
+            max_fee_rate_sat_per_vb: Some(r.max_fee_rate_sat_per_vb),
             channel_open_intent_expiry_unix: r.channel_open_intent_expiry_unix,
             state: r.state.to_string(),
             created_at: r.created_at,
             invite_token_b64: token,
         });
+        if let Some(entry) = entries.last_mut() {
+            entry.redact_for(&auth.scopes);
+        }
     }
 
     Ok(Json(entries))

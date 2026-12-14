@@ -1,5 +1,5 @@
 use crate::auth::Scope;
-use crate::auth::scoped::{ScopedAuth, Read, Receive};
+use crate::auth::scoped::{ScopedAuth, Receive, WalletRead};
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -216,7 +216,7 @@ async fn start_onboarding(
 }
 
 async fn onboarding_state(
-    _auth: ScopedAuth<Read>,
+    _auth: ScopedAuth<WalletRead>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<OnboardingStateResponse>, ApiError> {
     let record = state

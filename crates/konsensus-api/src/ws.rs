@@ -50,18 +50,21 @@ async fn ws_handler(
     // Validate JWT before upgrading — reject with 401 if invalid
     match auth::validate_token(&token, &state.jwt_secret) {
         Ok(claims) => {
-            match auth::check_pairing_binding(&state, &claims) {
-                Ok(Some(_)) => {}
-                Ok(None) => return (StatusCode::FORBIDDEN, "local paired read required").into_response(),
+            // The caller's scope set is the token's `scp` after the read
+            // expansion, computed with the binding check (`authorize_claims`).
+            let scopes = match auth::authorize_claims(&state, &claims) {
+                Ok((Some(_), scopes)) => scopes,
+                Ok((None, _)) => return (StatusCode::FORBIDDEN, "local paired read required").into_response(),
                 Err(_) => return (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
-            }
+            };
             // This endpoint authenticates itself rather than going through the
             // `ScopedAuth` extractor, so it was silently exempt from the #72
             // authorization migration: a token the REST routes refused was still
             // upgraded here and then subscribed to plaintext message and delivery
             // broadcasts. Authorize explicitly, before the upgrade, for both the
-            // subprotocol and the legacy query-parameter form.
-            if !claims.scp.contains(&auth::Scope::Read) {
+            // subprotocol and the legacy query-parameter form. `read` or
+            // `messages_read` admits; which events are sent is decided per event.
+            if !scopes.contains(&auth::Scope::Read) && !scopes.contains(&auth::Scope::MessagesRead) {
                 warn!(
                     node_id = %claims.sub,
                     "WebSocket rejected: token lacks the read scope"
@@ -168,7 +171,8 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
                         if ws_msg.envelope.is_admission_proof() {
                             continue;
                         }
-                        if !stream_authorized(&state, &claims) { break; }
+                        let Some(scopes) = stream_authorized(&state, &claims) else { break };
+                        if !scopes.contains(&auth::Scope::MessagesRead) { continue; }
                         // A waiting invite's ticket holds off its expiry until this
                         // write has finished and, if it completed, left its evidence.
                         let mut ticket = if ws_msg.envelope.sender != *state.identity.node_id() {
@@ -203,7 +207,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
                                 // stream lost its authorization meanwhile.
                                 if let Some(ticket) = ticket.as_mut() { ticket.written(written_ms); }
                                 drop(ticket);
-                                if !stream_authorized(&state, &claims) { break; }
+                                if stream_authorized(&state, &claims).is_none() { break; }
                                 if let Err(e) = state.call_devices.fetched(state.storage.as_ref(), &ws_msg.envelope, || written_ms).await {
                                     warn!(error = %e, "could not record call device delivery; the sweep reconciles it");
                                     break;
@@ -228,7 +232,8 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
             WsEvent::Delivery(result) => {
                 match result {
                     Ok(status) => {
-                        if !stream_authorized(&state, &claims) { break; }
+                        let Some(scopes) = stream_authorized(&state, &claims) else { break };
+                        if !scopes.contains(&auth::Scope::MessagesRead) { continue; }
                         match serde_json::to_string(status.as_ref()) {
                             Ok(json) => {
                                 if socket.send(Message::Text(json)).await.is_err() {
@@ -254,8 +259,11 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
             WsEvent::Membrane(result) => {
                 match result {
                     Ok(event) => {
-                        if !stream_authorized(&state, &claims) { break; }
-                        match serde_json::to_string(event.as_ref()) {
+                        let Some(scopes) = stream_authorized(&state, &claims) else { break };
+                        if !scopes.contains(&auth::Scope::MessagesRead) { continue; }
+                        let mut event = event.as_ref().clone();
+                        event.redact_for(&scopes);
+                        match serde_json::to_string(&event) {
                             Ok(json) => {
                                 if socket.send(Message::Text(json)).await.is_err() {
                                     debug!("WebSocket client disconnected");
@@ -309,7 +317,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
 
             // Send keepalive pings to prevent idle connection timeouts
             WsEvent::Keepalive => {
-                if !stream_authorized(&state, &claims) { break; }
+                if stream_authorized(&state, &claims).is_none() { break; }
                 if socket.send(Message::Ping(vec![0x6b, 0x61])).await.is_err() {
                     debug!("WebSocket client disconnected during keepalive");
                     break;
@@ -321,10 +329,21 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
 
 // Re-check before each plaintext/delivery send, not just at upgrade: already
 // connected clients lose access when their pairing is revoked or rebound.
-fn stream_authorized(state: &Arc<AppState>, claims: &auth::Claims) -> bool {
-    claims.exp > chrono::Utc::now().timestamp()
-        && claims.scp.contains(&auth::Scope::Read)
-        && matches!(auth::check_pairing_binding(state, claims), Ok(Some(_)))
+// The caller's current scope set when the stream may still send, after the
+// read expansion; `None` closes the stream. Each event then checks the scope
+// it needs (`messages_read` for messages, deliveries and membrane events).
+fn stream_authorized(state: &Arc<AppState>, claims: &auth::Claims) -> Option<Vec<auth::Scope>> {
+    if claims.exp <= chrono::Utc::now().timestamp() {
+        return None;
+    }
+    match auth::authorize_claims(state, claims) {
+        Ok((Some(_), scopes))
+            if scopes.contains(&auth::Scope::Read) || scopes.contains(&auth::Scope::MessagesRead) =>
+        {
+            Some(scopes)
+        }
+        _ => None,
+    }
 }
 
 // Time left until `stream_authorized` starts refusing on expiry: from the

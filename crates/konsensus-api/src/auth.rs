@@ -140,8 +140,19 @@ fn sign_claims(claims: &Claims, secret: &str) -> Result<String, TokenError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
-    /// Observe state: status, identity, balances, history, peers, rooms, pricing.
+    /// Observe state: status without its money and message fields, identity,
+    /// peers, pricing, chain and gossip status, content and the caller's own
+    /// pairing row. Balances and payments need `wallet_read`; messages, rooms
+    /// and stored files need `messages_read`.
     Read,
+    /// Observe money: payments, balance, channels, liquidity, hosting and
+    /// sponsor funding, and the money fields of mixed responses. Moves nothing.
+    #[serde(rename = "wallet_read")]
+    WalletRead,
+    /// Observe conversations: messages, message operations, stored files,
+    /// open calls, rooms and the membrane, and their websocket events.
+    #[serde(rename = "messages_read")]
+    MessagesRead,
     /// Create the means to be paid: funding address, invoice.
     Receive,
     /// Move value: pay, keysend, on-chain send, channel open/close — and paid
@@ -169,6 +180,8 @@ impl Scope {
     pub fn as_str(self) -> &'static str {
         match self {
             Scope::Read => "read",
+            Scope::WalletRead => "wallet_read",
+            Scope::MessagesRead => "messages_read",
             Scope::Receive => "receive",
             Scope::Spend => "spend",
             Scope::Admin => "admin",
@@ -183,6 +196,8 @@ impl Scope {
     pub fn all() -> Vec<Scope> {
         vec![
             Scope::Read,
+            Scope::WalletRead,
+            Scope::MessagesRead,
             Scope::Receive,
             Scope::Spend,
             Scope::Admin,
@@ -194,8 +209,11 @@ impl Scope {
 
     /// What loopback presence alone may obtain. Deliberately NOT a subset that can be
     /// widened by the caller: this is the complete set `/auth/local` can mint.
+    ///
+    /// The two narrow read scopes are named here as well, so a fresh loopback
+    /// token reaches what a `[read, receive]` one reached before the split.
     pub fn loopback_only() -> Vec<Scope> {
-        vec![Scope::Read, Scope::Receive]
+        vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead, Scope::Receive]
     }
 }
 
@@ -463,6 +481,69 @@ impl AuthUser {
     pub fn has(&self, scope: Scope) -> bool {
         self.scopes.contains(&scope)
     }
+
+    /// Whether this caller is an agent-kind pairing. See [`caller_is_agent`].
+    pub fn is_agent(&self) -> bool {
+        caller_is_agent(self.pairing.as_ref())
+    }
+}
+
+/// Whether the caller behind `binding` is an agent-kind pairing.
+///
+/// Step 1 of the scope split: no pairing kind exists yet, so nothing is an
+/// agent and this is always false. Step 3 reads it from the pairing record's
+/// kind. Both [`expand_legacy_read`] and the [`NotAgent`] guard take their
+/// answer from here, so the two cannot disagree.
+pub fn caller_is_agent(_binding: Option<&PairingBinding>) -> bool {
+    false
+}
+
+/// P1-A: the scope set a token's `scp` gives its caller after the read split.
+///
+/// A token that holds `read` and was not issued to an agent-kind pairing also
+/// gets `wallet_read` and `messages_read`, so a token minted as
+/// `[read, receive]` (an old app, an old owner key-proof token, a loopback
+/// token) keeps every route it reached before the split.
+///
+/// - `permitted` is the paired caller's effective scopes, as the binding check
+///   computed them. Only the narrow scopes the pairing itself holds are added,
+///   so this never widens a caller past its record. `None` means an unpaired
+///   caller (owner key-proof or loopback), which gets both.
+/// - `is_agent` is always false in step 1 (see [`caller_is_agent`]). Step 3
+///   sets it from the record kind, and an agent never gets the expansion.
+///   R1-A: before step 3, the loopback-secret gate must stop unpaired loopback
+///   tokens from expanding; until then they expand like owner tokens.
+///
+/// This is the only place the expansion is written. Every path that turns a
+/// token's `scp` into a caller's scope set goes through `authorize_claims`,
+/// which calls it.
+pub fn expand_legacy_read(mut scp: Vec<Scope>, permitted: Option<&[Scope]>, is_agent: bool) -> Vec<Scope> {
+    if is_agent || !scp.contains(&Scope::Read) {
+        return scp;
+    }
+    for scope in [Scope::WalletRead, Scope::MessagesRead] {
+        if permitted.is_none_or(|held| held.contains(&scope)) && !scp.contains(&scope) {
+            scp.push(scope);
+        }
+    }
+    scp
+}
+
+/// Check a token's pairing binding and compute the caller's scope set.
+///
+/// The binding check is [`check_pairing_binding`]'s; the scope set is the
+/// token's `scp` after [`expand_legacy_read`].
+pub(crate) fn authorize_claims(
+    state: &Arc<AppState>,
+    claims: &Claims,
+) -> Result<(Option<PairingBinding>, Vec<Scope>), (String, &'static str)> {
+    let (binding, permitted) = match check_pairing_binding_with_reason(state, claims)? {
+        Some((binding, permitted)) => (Some(binding), Some(permitted)),
+        None => (None, None),
+    };
+    let is_agent = caller_is_agent(binding.as_ref());
+    let scopes = expand_legacy_read(claims.scp.clone(), permitted.as_deref(), is_agent);
+    Ok((binding, scopes))
 }
 
 #[axum::async_trait]
@@ -495,8 +576,8 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
             (StatusCode::UNAUTHORIZED, "invalid token").into_response()
         })?;
 
-        let pairing =
-            check_pairing_binding_with_reason(state, &claims).map_err(|(reason, code)| {
+        let (pairing, scopes) =
+            authorize_claims(state, &claims).map_err(|(reason, code)| {
                 metrics::counter!(crate::metrics::AUTH_FAILURES).increment(1);
                 tracing::warn!(reason = %reason, "paired token rejected");
                 crate::error::refusal_response((StatusCode::UNAUTHORIZED, "invalid token"), code)
@@ -504,7 +585,7 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
 
         Ok(AuthUser {
             node_id: claims.sub,
-            scopes: claims.scp,
+            scopes,
             pairing,
         })
     }
@@ -523,13 +604,17 @@ pub(crate) fn check_pairing_binding(
     state: &Arc<AppState>,
     claims: &Claims,
 ) -> Result<Option<PairingBinding>, String> {
-    check_pairing_binding_with_reason(state, claims).map_err(|(error, _)| error)
+    check_pairing_binding_with_reason(state, claims)
+        .map(|checked| checked.map(|(binding, _)| binding))
+        .map_err(|(error, _)| error)
 }
 
+/// The binding check, returning the paired caller's effective scopes with
+/// its binding, so [`authorize_claims`] can cap the read expansion at them.
 fn check_pairing_binding_with_reason(
     state: &Arc<AppState>,
     claims: &Claims,
-) -> Result<Option<PairingBinding>, (String, &'static str)> {
+) -> Result<Option<(PairingBinding, Vec<Scope>)>, (String, &'static str)> {
     // A bootstrap token has no business on the live router. Bootstrap uses an
     // ephemeral secret so these normally die at the signature check; this is
     // the independent second gate.
@@ -560,7 +645,7 @@ fn check_pairing_binding_with_reason(
         )
     })?;
 
-    service
+    let permitted = service
         .verify_token_binding_with_reason(
             &binding.client_id,
             binding.epoch,
@@ -569,8 +654,49 @@ fn check_pairing_binding_with_reason(
         )
         .map_err(|refusal| (refusal.error.to_string(), refusal.reason))?;
 
-    Ok(Some(binding))
+    Ok(Some((binding, permitted)))
 }
+
+/// P1-B: refuses an agent-kind pairing on a `read` route with side effects
+/// (a dial, a quote, a ledger write, an approval, a relation intent).
+///
+/// Composed into the handler's extractors next to its `ScopedAuth`. Refuses
+/// with 403 and code `agent_refused`. Inert in step 1: [`caller_is_agent`] is
+/// false for every caller until step 3 gives pairings a kind.
+pub struct NotAgent;
+
+#[axum::async_trait]
+impl FromRequestParts<Arc<AppState>> for NotAgent {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let user = AuthUser::from_request_parts(parts, state).await?;
+        if user.is_agent() {
+            metrics::counter!(crate::metrics::AUTH_FAILURES).increment(1);
+            tracing::warn!("agent pairing refused on a read route with side effects");
+            return Err(crate::error::refusal_response(
+                (
+                    StatusCode::FORBIDDEN,
+                    axum::Json(serde_json::json!({
+                        "error": "an agent pairing may not use this route",
+                        "code": AGENT_REFUSED,
+                    })),
+                ),
+                AGENT_REFUSED,
+            ));
+        }
+        Ok(NotAgent)
+    }
+}
+
+/// Error code of a [`NotAgent`] refusal.
+pub const AGENT_REFUSED: &str = "agent_refused";
+
+/// Error code of a `ScopedAuth` refusal for a missing narrow read scope.
+pub const MISSING_SCOPE: &str = "missing_scope";
 
 /// A read-capable pairing or a live provisional pairing on its own Noise session.
 /// Use only on the four own-operation enrollment routes.
@@ -652,6 +778,8 @@ pub mod scoped {
     }
 
     scope_marker!(Read, Scope::Read, "Requires `read`.");
+    scope_marker!(WalletRead, Scope::WalletRead, "Requires `wallet_read`.");
+    scope_marker!(MessagesRead, Scope::MessagesRead, "Requires `messages_read`.");
     scope_marker!(Receive, Scope::Receive, "Requires `receive`.");
     scope_marker!(Spend, Scope::Spend, "Requires `spend`.");
     scope_marker!(Admin, Scope::Admin, "Requires `admin`.");
@@ -706,11 +834,24 @@ pub mod scoped {
                 // 403, not 401: the caller authenticated successfully and simply is not
                 // permitted. Returning 401 would invite a client to re-authenticate in a
                 // loop for authority it can never obtain from its issuer.
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    format!("token lacks required scope: {}", S::SCOPE.as_str()),
-                )
-                    .into_response());
+                let message = format!("token lacks required scope: {}", S::SCOPE.as_str());
+                // The narrow read scopes answer with a machine code and the scope
+                // named, so a caller cannot read "no access" as "no data". The
+                // older scopes keep their plain-text body, which clients match.
+                if matches!(S::SCOPE, Scope::WalletRead | Scope::MessagesRead) {
+                    return Err(crate::error::refusal_response(
+                        (
+                            StatusCode::FORBIDDEN,
+                            axum::Json(serde_json::json!({
+                                "error": message,
+                                "code": super::MISSING_SCOPE,
+                                "scope": S::SCOPE.as_str(),
+                            })),
+                        ),
+                        super::MISSING_SCOPE,
+                    ));
+                }
+                return Err((StatusCode::FORBIDDEN, message).into_response());
             }
             // G1: a paired client's `spend` is a metered budget grant. A route
             // that takes `ScopedAuth<Spend>` does not debit a budget, so it
@@ -780,6 +921,75 @@ pub(crate) async fn enrollment_routes_only(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expand_legacy_read_adds_both_narrow_scopes_for_an_unpaired_caller() {
+        assert_eq!(
+            expand_legacy_read(vec![Scope::Read, Scope::Receive], None, false),
+            vec![Scope::Read, Scope::Receive, Scope::WalletRead, Scope::MessagesRead]
+        );
+    }
+
+    #[test]
+    fn expand_legacy_read_is_capped_at_the_pairing_effective_scopes() {
+        let permitted = [Scope::Read, Scope::MessagesRead, Scope::Receive];
+        assert_eq!(
+            expand_legacy_read(vec![Scope::Read, Scope::Receive], Some(&permitted[..]), false),
+            vec![Scope::Read, Scope::Receive, Scope::MessagesRead],
+            "never a scope the record lacks"
+        );
+        assert_eq!(
+            expand_legacy_read(vec![Scope::Read, Scope::Receive], Some(&[Scope::Read, Scope::Receive][..]), false),
+            vec![Scope::Read, Scope::Receive]
+        );
+        let full = crate::pairing::default_pairing_scopes();
+        assert_eq!(
+            expand_legacy_read(vec![Scope::Read, Scope::Receive], Some(full.as_slice()), false),
+            vec![Scope::Read, Scope::Receive, Scope::WalletRead, Scope::MessagesRead]
+        );
+    }
+
+    #[test]
+    fn expand_legacy_read_never_expands_an_agent() {
+        let full = crate::pairing::default_pairing_scopes();
+        for permitted in [None, Some(full.as_slice())] {
+            assert_eq!(
+                expand_legacy_read(vec![Scope::Read, Scope::Receive], permitted, true),
+                vec![Scope::Read, Scope::Receive]
+            );
+        }
+    }
+
+    #[test]
+    fn expand_legacy_read_needs_read_and_adds_nothing_twice() {
+        assert_eq!(
+            expand_legacy_read(vec![Scope::Receive, Scope::Spend], None, false),
+            vec![Scope::Receive, Scope::Spend]
+        );
+        assert_eq!(expand_legacy_read(Scope::all(), None, false), Scope::all());
+    }
+
+    #[test]
+    fn no_caller_is_an_agent_in_step_one() {
+        let binding = PairingBinding {
+            client_id: "c".into(),
+            epoch: 1,
+            fingerprint: "f".into(),
+        };
+        assert!(!caller_is_agent(None));
+        assert!(!caller_is_agent(Some(&binding)));
+    }
+
+    #[test]
+    fn narrow_read_scopes_use_their_wire_words() {
+        for (scope, wire) in [(Scope::WalletRead, "wallet_read"), (Scope::MessagesRead, "messages_read")] {
+            assert_eq!(scope.as_str(), wire);
+            assert_eq!(serde_json::to_value(scope).unwrap(), serde_json::json!(wire));
+            assert_eq!(serde_json::from_value::<Scope>(serde_json::json!(wire)).unwrap(), scope);
+            assert!(Scope::all().contains(&scope));
+            assert!(Scope::loopback_only().contains(&scope));
+        }
+    }
 
     #[test]
     fn create_and_validate_token() {

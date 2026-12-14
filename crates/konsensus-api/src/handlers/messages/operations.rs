@@ -1767,7 +1767,7 @@ pub(super) async fn abandon_operation(
 }
 
 pub(super) async fn get_operation(
-    _auth: crate::auth::scoped::ScopedAuth<crate::auth::scoped::Read>,
+    _auth: crate::auth::scoped::ScopedAuth<crate::auth::scoped::MessagesRead>,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<ComposeResponse>, ApiError> {

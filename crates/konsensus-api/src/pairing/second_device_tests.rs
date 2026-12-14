@@ -188,7 +188,7 @@ fn t3_approve_completes_provisional_and_t5_replay_fails() {
     );
     assert_eq!(
         f.svc.validate_remote_transport(&[2; 32]).unwrap().scopes,
-        vec![Scope::Read, Scope::Receive]
+        default_pairing_scopes()
     );
     f.svc.sweep_provisional_pairings().unwrap();
     assert!(f.svc.validate_remote_transport(&[2; 32]).is_ok());
@@ -781,7 +781,7 @@ fn d2_console_v2_completion_survives_sweep() {
     f.svc.sweep_provisional_pairings().unwrap();
     assert_eq!(
         f.svc.validate_remote_transport(&[2; 32]).unwrap().scopes,
-        vec![Scope::Read, Scope::Receive]
+        default_pairing_scopes()
     );
     assert!(!f
         .svc
@@ -1251,7 +1251,7 @@ async fn t16_console_socket_approve_status_revoke_cancel_and_reset() {
     service.sweep_provisional_pairings().unwrap();
     assert_eq!(
         service.validate_remote_transport(&[2; 32]).unwrap().scopes,
-        vec![Scope::Read, Scope::Receive]
+        default_pairing_scopes()
     );
     assert!(service.console_enrollment_status().provisional.is_empty());
     // A late QR rescan must survive transport serialization without deleting the device.

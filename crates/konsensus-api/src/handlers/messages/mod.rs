@@ -39,7 +39,7 @@ pub(crate) use compose::{
     create_metered_payment_proof, create_payment_proof_with_fee_report, FirstContactCharge,
     Readmission, SettlementPoll, SettlementUpdates,
 };
-pub use query::{ListMessagesQuery, MessageResponse};
+pub use query::{ListMessagesQuery, MessageResponse, RoomCopy};
 pub use send::{SendMessageRequest, SendMessageResponse};
 
 // Membrane (N2), outbound side: a paid send this node refused before any

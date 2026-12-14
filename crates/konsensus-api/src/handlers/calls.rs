@@ -11,7 +11,7 @@ use konsensus_core::{payloads::call::Side, NodeId};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    auth::scoped::{Read, ScopedAuth},
+    auth::scoped::{MessagesRead, ScopedAuth},
     error::ApiError,
     AppState,
 };
@@ -37,7 +37,7 @@ struct OpenCall {
 }
 
 async fn open_calls(
-    auth: ScopedAuth<Read>,
+    auth: ScopedAuth<MessagesRead>,
     State(state): State<Arc<AppState>>,
     query: Result<Query<CallsQuery>, QueryRejection>,
 ) -> Result<Json<Vec<OpenCall>>, ApiError> {

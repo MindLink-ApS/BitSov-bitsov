@@ -71,6 +71,7 @@ pub(crate) struct OwnerQuery {
 
 pub(crate) async fn ticket_challenge(
     auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     noise: Option<Extension<AuthenticatedNoise>>,
     Query(query): Query<OwnerQuery>,
@@ -104,6 +105,7 @@ pub(crate) struct TicketRequest {
 
 pub(crate) async fn mint_ticket(
     auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     noise: Option<Extension<AuthenticatedNoise>>,
     Json(body): Json<TicketRequest>,
@@ -186,6 +188,7 @@ pub(crate) async fn pending_device(
 
 pub(crate) async fn delegate(
     auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     Path(op): Path<String>,
     noise: Option<Extension<AuthenticatedNoise>>,
@@ -216,6 +219,7 @@ pub(crate) async fn delegate(
 
 pub(crate) async fn second_approve(
     auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     Path(op): Path<String>,
     noise: Option<Extension<AuthenticatedNoise>>,
@@ -238,6 +242,7 @@ pub(crate) async fn second_approve(
 }
 pub(crate) async fn second_reject(
     auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     Path(op): Path<String>,
     noise: Option<Extension<AuthenticatedNoise>>,
@@ -264,6 +269,7 @@ pub(crate) async fn second_reject(
 #[allow(clippy::result_large_err)]
 pub(crate) async fn relation_intent(
     auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     noise: Option<Extension<AuthenticatedNoise>>,
     Json(body): Json<RelationIntentRequest>,

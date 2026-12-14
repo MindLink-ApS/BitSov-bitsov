@@ -175,12 +175,15 @@ const OWNER_CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 // `spend_budget::MAX_SPEND_GRANT_TTL_SECS` (24 h). The 30-day unmetered grant
 // this replaced was a durable admission object; see `crate::spend_budget`.
 
-/// Scopes a pairing carries by default (policy lock A): `read` + `receive`.
+/// Scopes a pairing carries by default (policy lock A): `read`, the two
+/// narrow read scopes `wallet_read` and `messages_read`, and `receive`.
 ///
 /// First run works unattended, and a paired client is no more capable than
 /// today's loopback token — it is just the only caller that can get there.
+/// The narrow read scopes only split what `read` reached before; together
+/// they reach exactly that.
 pub fn default_pairing_scopes() -> Vec<Scope> {
-    vec![Scope::Read, Scope::Receive]
+    vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead, Scope::Receive]
 }
 
 /// Scopes a first-run bootstrap pairing carries.
@@ -190,7 +193,7 @@ pub fn default_pairing_scopes() -> Vec<Scope> {
 /// strips it back to [`default_pairing_scopes`] as part of the transition
 /// commit, so a pairing cannot carry first-run authority into a live node.
 pub fn bootstrap_pairing_scopes() -> Vec<Scope> {
-    vec![Scope::Read, Scope::Receive, Scope::Identity]
+    vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead, Scope::Receive, Scope::Identity]
 }
 
 /// The only scopes an owner may grant to a pairing after the fact (policy lock B).
@@ -2377,7 +2380,7 @@ impl PairingService {
             name: sanitize_name(name),
             client_pubkey: normalized_pubkey,
             remote_transport_pubkey: Some(remote_hex),
-            scopes: vec![Scope::Read, Scope::Receive],
+            scopes: default_pairing_scopes(),
             epoch,
             identity_fingerprint: fingerprint,
             created_at: now,
@@ -2733,16 +2736,19 @@ impl PairingService {
         scopes: &[Scope],
     ) -> Result<(), PairingError> {
         self.verify_token_binding_with_reason(client_id, epoch, fingerprint, scopes)
+            .map(|_| ())
             .map_err(|refusal| refusal.error)
     }
 
+    /// As [`Self::verify_token_binding`], returning the pairing's effective
+    /// scopes on success, so the caller's read expansion can be capped at them.
     pub(crate) fn verify_token_binding_with_reason(
         &self,
         client_id: &str,
         epoch: u64,
         fingerprint: &str,
         scopes: &[Scope],
-    ) -> Result<(), PairingRefusal> {
+    ) -> Result<Vec<Scope>, PairingRefusal> {
         let inner = self.lock();
         let now_unix = chrono::Utc::now().timestamp();
         if inner.identity_fingerprint != fingerprint {
@@ -2783,7 +2789,7 @@ impl PairingService {
             ))
             .into());
         }
-        Ok(())
+        Ok(permitted)
     }
 
     /// Identify the exact live spend grant for volatile staged-file ownership.
@@ -2827,6 +2833,18 @@ impl PairingService {
             return vec![];
         }
         let mut scopes = record.scopes.clone();
+        // Step-1 rule of the read split: a record that holds `read` also holds
+        // `wallet_read` and `messages_read`, so a v9 record stored as
+        // `[read, receive]` keeps every route it reached before the split.
+        // The store format is unchanged. Step 2 replaces this with the
+        // kind-based upgrade of stored records.
+        if let Some(at) = scopes.iter().position(|s| *s == Scope::Read) {
+            for (offset, narrow) in [Scope::WalletRead, Scope::MessagesRead].into_iter().enumerate() {
+                if !scopes.contains(&narrow) {
+                    scopes.insert((at + 1 + offset).min(scopes.len()), narrow);
+                }
+            }
+        }
         if !self.owner_control_enabled {
             scopes.retain(|s| !grantable_scopes().contains(s));
         }

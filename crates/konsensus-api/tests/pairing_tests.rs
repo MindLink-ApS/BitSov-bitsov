@@ -750,7 +750,7 @@ async fn live_pairing_flows_never_mint_admin() {
         let (client_id, token) = pair_and_token(&app, &service, &key).await;
         let claims = konsensus_api::auth::validate_token(&token, &state.jwt_secret).unwrap();
         assert!(!claims.scp.contains(&Scope::Admin));
-        assert_eq!(claims.scp, vec![Scope::Read, Scope::Receive]);
+        assert_eq!(claims.scp, konsensus_api::pairing::default_pairing_scopes());
 
         for scopes in [vec!["admin"], vec!["spend", "admin"]] {
             let (status, _) = post(
@@ -832,7 +832,7 @@ async fn bootstrap_pairing_never_mints_admin() {
     assert!(!claims.scp.contains(&Scope::Admin));
     assert_eq!(
         claims.scp,
-        vec![Scope::Read, Scope::Receive, Scope::Identity]
+        konsensus_api::pairing::bootstrap_pairing_scopes()
     );
 }
 

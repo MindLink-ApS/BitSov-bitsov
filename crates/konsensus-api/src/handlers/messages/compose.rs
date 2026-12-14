@@ -3159,6 +3159,7 @@ pub struct FirstContactQuoteResponse {
 /// quote rate limits still apply. Sending separately requires spend authority.
 pub(super) async fn first_contact_quote(
     _auth: crate::auth::scoped::ScopedAuth<crate::auth::scoped::Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     Json(req): Json<FirstContactQuoteRequest>,
 ) -> Result<Json<FirstContactQuoteResponse>, ApiError> {

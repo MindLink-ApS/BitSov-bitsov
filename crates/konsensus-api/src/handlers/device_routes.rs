@@ -222,6 +222,7 @@ pub struct DelegationRequest {
 
 async fn delegate_device_key(
     auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     Path(op_id): Path<String>,
     Json(body): Json<DelegationRequest>,
@@ -303,6 +304,7 @@ pub(crate) async fn list_device_keys(
 /// (a lost or wiped device). Its relation envelopes end with it.
 async fn revoke_own_device_key(
     auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     Path(key_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -353,6 +355,7 @@ pub(super) async fn accept_relation_intent(
 #[allow(clippy::result_large_err)]
 pub(crate) async fn relation_intent(
     auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     Json(body): Json<RelationIntentRequest>,
 ) -> Result<Json<RelationIntentResponse>, axum::response::Response> {
@@ -450,6 +453,7 @@ pub fn routes() -> Router<Arc<AppState>> {
 /// router entry).
 pub(crate) async fn cancel_elevation(
     auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     state: State<Arc<AppState>>,
     op_id: Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
