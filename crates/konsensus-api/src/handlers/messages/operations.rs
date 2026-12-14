@@ -722,6 +722,7 @@ fn reported_fee_paid_msat(backend: &str, op: &OutboxOperation, data: &Recovery) 
 
 fn response(backend: &str, op: &OutboxOperation, delivered: bool) -> Result<ComposeResponse, ApiError> {
     let data = recovery(op)?;
+    let amount_msat = (op.settled_msat.max(0) as u64).saturating_add(data.admission_msat);
     Ok(ComposeResponse {
         operation_id: Some(op.operation_id.clone()),
         // A paid envelope the recipient refused for admission waits for its
@@ -738,7 +739,8 @@ fn response(backend: &str, op: &OutboxOperation, delivered: bool) -> Result<Comp
         member_outcomes: None,
         message_id: op.message_id.clone().unwrap_or_default(),
         delivered,
-        amount_msat: (op.settled_msat as u64).saturating_add(data.admission_msat),
+        amount_msat,
+        paid: amount_msat > 0,
         readmission_msat: (op.readmission_msat > 0).then_some(op.readmission_msat as u64),
         held_until: op.held_until,
         paid_not_delivered: (op.state == "failed_paid")
@@ -769,6 +771,9 @@ fn contextual(error: ApiError, op: &OutboxOperation) -> ApiError {
         state: op.state.clone(),
         payment_hash: op.payment_hash.clone(),
         retry_allowed,
+        settled_msat: recovery(op)
+            .map(|data| (op.settled_msat.max(0) as u64).saturating_add(data.admission_msat))
+            .unwrap_or(op.settled_msat.max(0) as u64),
     }
 }
 
@@ -3061,6 +3066,46 @@ mod node_state_isolation_tests {
         );
         prune_paces(&a, &Default::default());
         assert!(!paces(&a_clone).contains_key(&key));
+    }
+
+    /// A final refusal is stored as `failed_paid` whatever was paid. The reply
+    /// says paid only when money was settled: a free or privileged send that
+    /// was refused reports `paid: false` and no paid-not-delivered reason.
+    #[test]
+    fn a_failed_paid_state_reports_paid_only_when_money_settled() {
+        for (settled, paid) in [(0i64, false), (1_000, true)] {
+            let mut op = konsensus_storage::OutboxOperation::prepared("op".into(), "peer".into(), 0, "h".into());
+            op.state = "failed_paid".into();
+            op.settled_msat = settled;
+            op.recovery = serde_json::to_vec(&super::Recovery::default()).unwrap();
+            op.last_error = Some("invalid signature: refused at the gate".into());
+            let shown = super::response("mock", &op, false).unwrap();
+            assert_eq!(shown.state, "failed_paid");
+            assert_eq!((shown.paid, shown.amount_msat), (paid, settled as u64), "settled {settled}");
+            assert!(!shown.retry_allowed);
+            assert_eq!(shown.paid_not_delivered, None, "a peer reason is never shown as paid-not-delivered");
+            let json = serde_json::to_value(&shown).unwrap();
+            assert_eq!(json["paid"], paid);
+        }
+    }
+
+    /// An operation error reports `paid` from the settled amount, so a final
+    /// refusal of a free send never reads as paid in the error body either.
+    #[tokio::test]
+    async fn an_operation_error_reports_paid_from_the_settled_amount() {
+        use axum::response::IntoResponse;
+        for (settled, paid) in [(0i64, false), (1_000, true)] {
+            let mut op = konsensus_storage::OutboxOperation::prepared("op".into(), "peer".into(), 0, "h".into());
+            op.state = "failed_paid".into();
+            op.settled_msat = settled;
+            op.recovery = serde_json::to_vec(&super::Recovery::default()).unwrap();
+            let response = super::contextual(ApiError::OperationConflict("failed_paid"), &op).into_response();
+            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], "failed_paid");
+            assert_eq!(body["paid"], paid, "settled {settled}");
+            assert_eq!(body["settled_msat"], settled);
+        }
     }
 
     /// A paid envelope held for session recovery past its deferral reads as

@@ -138,6 +138,11 @@ pub struct ComposeResponse {
     /// is final: e.g. `price_changed`. Its message is never paid again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paid_not_delivered: Option<String>,
+    /// Whether money was settled for this send (`amount_msat > 0`). A state
+    /// name never says it: a final refusal is stored as `failed_paid` even for
+    /// a free or privileged send, so a reader shows "paid" only when this is
+    /// true.
+    pub paid: bool,
 }
 
 /// One room recipient's payment result. Unknown is never retry permission.
@@ -4315,7 +4320,7 @@ pub(super) async fn compose_message_with_policy(
                 operation_id: None, state: "untracked".into(), accepted: false, payment_hash: None, retry_allowed: false,
                 fee_paid_msat: None,
                 max_routing_fee_msat: 0, member_outcomes: Some(skipped), message_id: String::new(),
-                delivered: false, amount_msat: 0, readmission_msat: None, held_until: None, paid_not_delivered: None,
+                delivered: false, amount_msat: 0, readmission_msat: None, held_until: None, paid_not_delivered: None, paid: false,
             }));
         }
         // A member certain to be refused stays in the lists (membership and
@@ -4460,6 +4465,7 @@ pub(super) async fn compose_message_with_policy(
             message_id,
             delivered: any_delivered,
             amount_msat: total_amount_msat,
+            paid: total_amount_msat > 0,
             readmission_msat: readmission.paid_msat(),
             held_until: None,
             paid_not_delivered: None,
@@ -5121,6 +5127,7 @@ pub(super) async fn compose_peer(
             message_id: envelope.id.to_hex(),
             delivered,
             amount_msat: admission.settled_msat.saturating_sub(admission.readmission_msat) + amount_msat,
+            paid: admission.settled_msat.saturating_sub(admission.readmission_msat) + amount_msat > 0,
             readmission_msat: readmission.paid_msat(),
             held_until: None,
             paid_not_delivered: None,
