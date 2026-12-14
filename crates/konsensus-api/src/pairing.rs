@@ -478,6 +478,12 @@ pub const CALL_CONTINUITY_CAPABILITY: &str = "call_continuity_v1";
 /// most two hours in all.
 pub const DEFAULT_MAX_RENEWED_CALL_MINUTES: u16 = 120;
 
+/// Longer than any payment can stay unresolved. An HTLC lives to its total
+/// CLTV, which LDK caps at 1008 blocks by default
+/// (vendor/lightning/src/routing/router.rs:789); this node never raises it.
+/// Twice that, at ten minutes a block, only names what is surely stale.
+pub(crate) const STALE_IN_FLIGHT_SECS: i64 = 2016 * 10 * 60;
+
 /// The longest an expired grant keeps funding calls admitted before its
 /// window closed: the longest call, plus a minute of grace.
 pub(crate) const CALL_CONTINUITY_MAX_SECS: i64 = 240 * 60 + 60;
@@ -1394,8 +1400,38 @@ impl PairingService {
             service.persist(&mut service.lock_without_cleanup().file)?;
         }
         service.prune_expired_grants()?;
+        service.warn_stale_in_flight(chrono::Utc::now().timestamp());
         service.sweep_provisional_pairings()?;
         Ok(service)
+    }
+
+    /// At reload, name each grant kept only to settle a payment that ended
+    /// longer ago than any payment can stay unresolved. A reservation on it is
+    /// older than its grant's end, so older than an HTLC's lifetime: most likely
+    /// never sent (a reservation refused at its grant's deadline whose rollback
+    /// writes failed before a restart). Logged only, never released: an outcome
+    /// not known is never released. Returns how many grants it named. Not named:
+    /// such a row that an allowance renewal moved into a live window, which looks
+    /// like any payment in flight (part of the accepted residual).
+    pub(crate) fn warn_stale_in_flight(&self, now: i64) -> usize {
+        let inner = self.lock_without_cleanup();
+        let mut named = 0;
+        for grant in &inner.file.grants {
+            let Some(budget) = &grant.budget else { continue };
+            if !grant.settles_in_flight_block(now) || now.saturating_sub(grant.expires_at) <= STALE_IN_FLIGHT_SECS {
+                continue;
+            }
+            named += 1;
+            let in_flight = budget.pending.keys().filter(|id| !budget.call_reservations.contains_key(*id)).count();
+            tracing::warn!(
+                client_id = %grant.client_id,
+                grant_op_id = %grant.op_id,
+                in_flight,
+                ended_secs_ago = now.saturating_sub(grant.expires_at),
+                "a payment kept in flight on an ended grant is older than any payment can stay unresolved; it may never have been sent"
+            );
+        }
+        named
     }
 
     /// Seed-independent Noise responder secret. Never send or log these bytes.

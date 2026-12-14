@@ -291,6 +291,85 @@ fn expiry_during_rename_sync_is_pruned_before_return() {
     expiry_during_reservation_persistence(3);
 }
 
+/// Named residual (accepted): a reservation refused at its grant's deadline is
+/// rolled back and written, but if that write and the next both fail before a
+/// restart, the never-sent row reloads as in flight. It is kept, it is named at
+/// reload once stale, and it authorizes nothing: no new draw on that grant.
+/// Also accepted, not pinned here: on an allowance window that was not revoked,
+/// a renewal at that deadline can move the row into the next live window
+/// (allowance.rs:1213), where it holds part of that window's budget and is not
+/// named. The durable fix reconciles such rows against the backend at reload.
+#[test]
+fn a_never_sent_reservation_that_survives_a_restart_is_kept_named_and_authorizes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let reservation = {
+        let service = PairingService::open(dir.path(), "identity".into(), true).unwrap();
+        {
+            let mut inner = service.lock();
+            inner.file.clients.push(PairedClient {
+                client_id: "client".into(),
+                name: "test".into(),
+                client_pubkey: "00".repeat(32),
+                remote_transport_pubkey: None,
+                scopes: default_pairing_scopes(),
+                epoch: 1,
+                identity_fingerprint: "identity".into(),
+                created_at: now,
+                last_seen: None,
+            });
+            inner.file.grants.push(SpendGrant {
+                owner_approval: None,
+                op_id: "grant".into(),
+                client_id: "client".into(),
+                scopes: vec![Scope::Spend],
+                granted_at: now,
+                expires_at: now + 60,
+                identity_fingerprint: "identity".into(),
+                epoch: 1,
+                granted_by: "cli".into(),
+                budget: Some(GrantBudget::from_terms(&GrantTerms::new(1000))),
+                ended: None,
+            });
+            service.persist(&mut inner.file).unwrap();
+        }
+        let charge = vec![Charge { recipient: "aa".repeat(32), amount_msat: 400 }];
+        let reservation = service.reserve_spend_with_clock("client", 1, charge, || now).unwrap();
+        // The disk as two failed rollback writes leave it: the deadline long
+        // passed, the never-sent row still pending.
+        let mut inner = service.lock_without_cleanup();
+        let grant = inner.file.grants.iter_mut().find(|g| g.op_id == "grant").unwrap();
+        grant.expires_at = now - STALE_IN_FLIGHT_SECS - 60;
+        grant.granted_at = grant.expires_at - 60;
+        service.persist(&mut inner.file).unwrap();
+        reservation
+    };
+    let service = PairingService::open(dir.path(), "identity".into(), true).unwrap();
+    {
+        let inner = service.lock_without_cleanup();
+        let kept = inner.file.grants.iter().find(|g| g.op_id == "grant").expect("kept: its outcome is not known");
+        assert!(!kept.is_live(now) && kept.settles_in_flight_block(now));
+        let budget = kept.budget.as_ref().unwrap();
+        assert_eq!(budget.pending.keys().collect::<Vec<_>>(), vec![&reservation.id]);
+        assert_eq!(budget.used_msat, 400, "held, not released");
+    }
+    assert_eq!(service.warn_stale_in_flight(now), 1, "named at reload");
+    // Still named on the next reload: logged only, never released.
+    assert_eq!(service.warn_stale_in_flight(now), 1);
+    let again = vec![Charge { recipient: "aa".repeat(32), amount_msat: 1 }];
+    assert_eq!(
+        service.reserve_spend_with_clock("client", 1, again, || now),
+        Err(BudgetRefusal::NoGrant),
+        "an ended grant authorizes no new draw, so the phantom can never be exceeded"
+    );
+    // A grant ended within the bound is not named.
+    {
+        let mut inner = service.lock_without_cleanup();
+        inner.file.grants.iter_mut().find(|g| g.op_id == "grant").unwrap().expires_at = now - 60;
+    }
+    assert_eq!(service.warn_stale_in_flight(now), 0);
+}
+
 #[test]
 fn local_device_grant_dispatch_and_staging_keep_deadlines_and_deployment_gates() {
     let dir = tempfile::tempdir().unwrap();
