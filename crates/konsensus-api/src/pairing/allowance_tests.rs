@@ -1910,7 +1910,16 @@ fn memory_matches_disk(f: Fixture) -> Fixture {
     let f = reopen_with(f, true);
     let loaded = f.svc.snapshot();
     assert_eq!(loaded.grants, held.grants, "grants in memory and on disk");
-    assert_eq!(loaded.allowances, held.allowances, "allowances in memory and on disk");
+    // `observed_at` is a clock high-water mark that memory raises on access
+    // and saves on the next write, so memory may be a second ahead of the
+    // disk. Compare everything else, and check the disk is never ahead.
+    let mut loaded_allowances = loaded.allowances.clone();
+    for (client, a) in loaded_allowances.iter_mut() {
+        let h = held.allowances.get(client).map_or(a.observed_at, |h| h.observed_at);
+        assert!(a.observed_at <= h, "disk clock mark ahead of memory for {client}");
+        a.observed_at = h;
+    }
+    assert_eq!(loaded_allowances, held.allowances, "allowances in memory and on disk");
     f
 }
 
