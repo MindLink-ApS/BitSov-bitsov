@@ -3167,7 +3167,7 @@ mod node_state_isolation_tests {
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["code"], "failed_paid");
             assert_eq!(body["paid"], paid, "settled {settled}");
-            assert_eq!(body["settled_msat"], settled);
+            assert_eq!(body["settled_msat"], settled.max(0), "a negative amount is shown as 0");
         }
     }
 

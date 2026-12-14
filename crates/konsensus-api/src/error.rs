@@ -166,7 +166,9 @@ impl ApiError {
             body["operation_id"] = operation_id.clone().into(); body["state"] = state.clone().into();
             body["payment_hash"] = serde_json::json!(payment_hash);
             body["accepted"] = false.into(); body["retry_allowed"] = (*retry_allowed).into();
-            body["settled_msat"] = (*settled_msat).into(); body["paid"] = serde_json::json!(paid);
+            // A negative stored amount (no writer makes one) is shown as 0, never as
+            // a negative balance; `paid` is then null.
+            body["settled_msat"] = (*settled_msat).max(0).into(); body["paid"] = serde_json::json!(paid);
             return (status, body);
         }
         if let Self::OperationConflict(code) = self {

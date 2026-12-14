@@ -544,3 +544,34 @@ async fn paid_web_request_commit_binds_its_reply_in_the_same_transaction() {
         .unwrap()
         .is_none());
 }
+
+/// A final refusal is never written over a payment still in flight or
+/// unresolved: the write itself refuses it, whichever caller tries. The same
+/// operation can still move on normally, and a paid one can still be refused.
+#[tokio::test]
+async fn a_final_refusal_is_never_written_over_a_payment_in_flight() {
+    use konsensus_core::{MessageId, NodeId};
+    let db = SqliteStorage::in_memory().await.unwrap();
+    for (i, in_flight) in ["paying", "payment_unknown"].into_iter().enumerate() {
+        let id = format!("op-{i}");
+        let mut op = OutboxOperation::prepared(id.clone(), "peer".into(), 1, "digest".into());
+        assert!(db.insert_outbox_operation(&op).await.unwrap());
+        op.state = in_flight.into();
+        assert!(db.update_outbox_operation(&op).await.unwrap());
+        op.version += 1;
+        let mut refused = op.clone();
+        refused.state = "failed_paid".into();
+        assert!(!db.update_outbox_operation(&refused).await.unwrap(), "{in_flight} -> failed_paid");
+        assert!(!db.update_outbox_operation_dropping_pending(&refused, &MessageId::from_bytes([7; 32]), &NodeId::from_bytes([8; 32])).await.unwrap(),
+            "{in_flight} -> failed_paid while dropping pending");
+        let stored = db.get_outbox_operation(&id).await.unwrap().unwrap();
+        assert_eq!((stored.state.as_str(), stored.version), (in_flight, op.version), "{in_flight} unchanged");
+        // The guard only blocks the final refusal: settling still works.
+        op.state = "paid".into();
+        assert!(db.update_outbox_operation(&op).await.unwrap(), "{in_flight} -> paid");
+        op.version += 1;
+        op.state = "failed_paid".into();
+        assert!(db.update_outbox_operation(&op).await.unwrap(), "paid -> failed_paid");
+        assert_eq!(db.get_outbox_operation(&id).await.unwrap().unwrap().state, "failed_paid");
+    }
+}

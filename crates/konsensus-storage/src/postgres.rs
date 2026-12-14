@@ -880,7 +880,7 @@ impl PostgresStorage {
             sqlx::query("DELETE FROM pending_deliveries WHERE message_id = $1 AND recipient_id = $2")
                 .bind(previous.to_hex()).bind(&op.recipient).execute(&mut *tx).await?;
         }
-        let changed = sqlx::query("UPDATE outbox_operations SET state = $1, payment_hash = $2, admission_payment_hash = $3, message_id = $4, settled_msat = $5, readmission_msat = $6, updated_at = $7, last_sent_at = $8, attempts = $9, last_error = $10, recovery = $11, accounting_pending = $12, recovery_compacted = $13, version = version + 1 WHERE operation_id = $14 AND version = $15")
+        let changed = sqlx::query("UPDATE outbox_operations SET state = $1, payment_hash = $2, admission_payment_hash = $3, message_id = $4, settled_msat = $5, readmission_msat = $6, updated_at = $7, last_sent_at = $8, attempts = $9, last_error = $10, recovery = $11, accounting_pending = $12, recovery_compacted = $13, version = version + 1 WHERE operation_id = $14 AND version = $15 AND NOT ($1 = 'failed_paid' AND state IN ('paying', 'payment_unknown'))")
             .bind(&op.state)
             .bind(&op.payment_hash)
             .bind(&op.admission_payment_hash)
@@ -1172,7 +1172,7 @@ impl Storage for PostgresStorage {
             .execute(&self.pool).await?.rows_affected() == 1)
     }
     async fn update_outbox_operation(&self, op: &crate::OutboxOperation) -> Result<bool, StorageError> {
-        Ok(sqlx::query("UPDATE outbox_operations SET state = $1, payment_hash = $2, admission_payment_hash = $3, message_id = $4, settled_msat = $5, readmission_msat = $6, updated_at = $7, last_sent_at = $8, attempts = $9, last_error = $10, recovery = $11, accounting_pending = $12, recovery_compacted = $13, version = version + 1 WHERE operation_id = $14 AND version = $15")
+        Ok(sqlx::query("UPDATE outbox_operations SET state = $1, payment_hash = $2, admission_payment_hash = $3, message_id = $4, settled_msat = $5, readmission_msat = $6, updated_at = $7, last_sent_at = $8, attempts = $9, last_error = $10, recovery = $11, accounting_pending = $12, recovery_compacted = $13, version = version + 1 WHERE operation_id = $14 AND version = $15 AND NOT ($1 = 'failed_paid' AND state IN ('paying', 'payment_unknown'))")
             .bind(&op.state)
             .bind(&op.payment_hash)
             .bind(&op.admission_payment_hash)
@@ -1192,7 +1192,7 @@ impl Storage for PostgresStorage {
 
     async fn update_outbox_operation_dropping_pending(&self, op: &crate::OutboxOperation, message_id: &MessageId, recipient: &NodeId) -> Result<bool, StorageError> {
         let mut tx = self.pool.begin().await?;
-        let applied = sqlx::query("UPDATE outbox_operations SET state = $1, payment_hash = $2, admission_payment_hash = $3, message_id = $4, settled_msat = $5, readmission_msat = $6, updated_at = $7, last_sent_at = $8, attempts = $9, last_error = $10, recovery = $11, accounting_pending = $12, recovery_compacted = $13, version = version + 1 WHERE operation_id = $14 AND version = $15")
+        let applied = sqlx::query("UPDATE outbox_operations SET state = $1, payment_hash = $2, admission_payment_hash = $3, message_id = $4, settled_msat = $5, readmission_msat = $6, updated_at = $7, last_sent_at = $8, attempts = $9, last_error = $10, recovery = $11, accounting_pending = $12, recovery_compacted = $13, version = version + 1 WHERE operation_id = $14 AND version = $15 AND NOT ($1 = 'failed_paid' AND state IN ('paying', 'payment_unknown'))")
             .bind(&op.state)
             .bind(&op.payment_hash)
             .bind(&op.admission_payment_hash)
