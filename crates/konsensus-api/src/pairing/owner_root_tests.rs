@@ -1466,14 +1466,15 @@ fn a_weekly_approval_that_may_have_been_saved_cannot_be_applied_again() {
     );
     assert!(f.allowance().is_some(), "the allowance that may be on disk is kept");
     assert!(f.window(1_000_000), "and it opens windows");
-    let kept = f.allowance().unwrap();
-    assert_eq!(kept.weekly_room(&Default::default()), Some(9_000_000));
+    assert_eq!(f.allowance().unwrap().weekly_room(&Default::default()), Some(9_000_000));
     // That window runs out, so the pairing has no live grant again, as when
     // the approval was asked for: only the used approval stands in the way.
+    // (Closing the unspent window gives its commitment back to the week.)
     for grant in f.svc.lock().file.grants.iter_mut() {
         grant.expires_at = now() - 1;
     }
     assert!(!f.granted());
+    let kept = f.allowance().unwrap();
     let again = f.approve(&op);
     assert!(
         matches!(again, Err(ApprovalError::Pairing(PairingError::BadProof))),
