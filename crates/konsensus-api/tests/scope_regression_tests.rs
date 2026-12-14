@@ -47,15 +47,15 @@ fn request(method: &str, uri: &str, tok: &str, body: &str) -> Request<Body> {
 
 // ─── 1. The app's funding flow must actually work ──────────────────────────────
 
-/// The app sends exactly this body from `fund_start`. Previously 403.
+/// The app sends exactly this body from `fund_start`, with its paired token.
 ///
 /// Asserted end to end on one state: the POST succeeds, hands back a funding address and
 /// the required amount, and the state the app then polls reflects it. A status-code-only
 /// test would not have distinguished "authorized" from "authorized and useless".
 #[tokio::test]
-async fn loopback_token_can_start_full_tier_funding() {
+async fn a_paired_token_starts_full_tier_funding() {
     let state = test_state();
-    let tok = loopback();
+    let tok = token(vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead, Scope::Receive]);
 
     let resp = build_router(Arc::clone(&state))
         .oneshot(request(
@@ -81,16 +81,9 @@ async fn loopback_token_can_start_full_tier_funding() {
         "funding start must return a funding address, got {json}"
     );
 
-    // The screen then polls this with the app's paired token, which reads
-    // the wallet; a loopback token may start funding but not read its state.
-    let resp = build_router(Arc::clone(&state))
-        .oneshot(request("GET", "/api/v1/onboarding/state", &tok, ""))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "onboarding state is a wallet read");
-    let wallet = token(vec![Scope::Read, Scope::WalletRead, Scope::Receive]);
+    // The screen then polls this. It must reflect the state just created.
     let resp = build_router(state)
-        .oneshot(request("GET", "/api/v1/onboarding/state", &wallet, ""))
+        .oneshot(request("GET", "/api/v1/onboarding/state", &tok, ""))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -98,6 +91,60 @@ async fn loopback_token_can_start_full_tier_funding() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["current_step"], "funding");
     assert_eq!(json["funding_amount_sats_required"], 50000);
+}
+
+/// Each funding start reveals a fresh on-chain address, so a receive-only loopback
+/// token could loop past a phrase restore's gap limit. It is refused before any
+/// address is asked for, and nothing is recorded.
+#[tokio::test]
+async fn a_loopback_token_cannot_start_full_tier_funding() {
+    let state = test_state();
+    let tok = loopback();
+    let resp = build_router(Arc::clone(&state))
+        .oneshot(request(
+            "POST",
+            "/api/v1/onboarding/start",
+            &tok,
+            r#"{"tier":"full","funding_amount_sats":50000}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("wallet_read"), "the refusal names the scope");
+    let owner = token(vec![Scope::Read, Scope::WalletRead, Scope::Receive]);
+    let resp = build_router(state)
+        .oneshot(request("GET", "/api/v1/onboarding/state", &owner, ""))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "a refused start records no onboarding");
+}
+
+/// An `admin` token (owner tooling) reaches both address routes; a loopback token
+/// reaches neither.
+#[tokio::test]
+async fn an_admin_token_reaches_the_address_routes_and_a_loopback_token_does_not() {
+    let admin = token(vec![Scope::Read, Scope::Receive, Scope::Spend, Scope::Admin]);
+    let resp = build_router(test_state())
+        .oneshot(request("GET", "/api/v1/payments/funding-address", &admin, ""))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = build_router(test_state())
+        .oneshot(request(
+            "POST",
+            "/api/v1/onboarding/start",
+            &admin,
+            r#"{"tier":"full","funding_amount_sats":50000}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = build_router(test_state())
+        .oneshot(request("GET", "/api/v1/payments/funding-address", &loopback(), ""))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
 /// The administrative half of the same route stays behind `admin`. Preserving funding must

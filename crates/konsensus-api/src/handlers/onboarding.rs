@@ -1,5 +1,5 @@
 use crate::auth::Scope;
-use crate::auth::scoped::{ScopedAuth, Receive, WalletRead};
+use crate::auth::scoped::{RequiredScope, ScopedAuth, Receive, WalletRead};
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -146,13 +146,15 @@ async fn spawn_funding_poll_if_needed(state: Arc<AppState>) {
 ///   address and records how much is expected — literally "create the means to be paid",
 ///   which is what `receive` is for. This is the path the shipped app uses, so requiring
 ///   `admin` here would have broken the funding flow this ticket claims to preserve.
+///   It also needs `wallet_read`: the backend reveals a fresh address on every call, so a
+///   receive-only caller (a loopback token) could loop past a phrase restore's gap limit.
+///   Every pairing the app holds carries `wallet_read`.
 /// - `light` is an **administrative** operation: it records an inviter and an invite as
 ///   the beginning of a relationship. That keeps requiring `admin`, checked below rather
 ///   than in the extractor because the tier is only known from the body.
 ///
-/// The extractor therefore states the floor (`receive`) and the administrative branch
-/// raises it. `/auth/local` is unchanged — it still mints `read` + `receive` and cannot
-/// reach the `light` path.
+/// The extractor therefore states the floor (`receive`) and each branch raises it.
+/// `/auth/local` mints `read` + `receive` and reaches neither branch.
 async fn start_onboarding(
     auth: ScopedAuth<Receive>,
     State(state): State<Arc<AppState>>,
@@ -185,6 +187,13 @@ async fn start_onboarding(
             Ok(Json(map_state(record)))
         }
         "full" => {
+            if !WalletRead::permits(&auth) {
+                return Err(ApiError::Forbidden(
+                    "token lacks required scope: wallet_read (each funding start reveals a \
+                     new on-chain address)"
+                        .into(),
+                ));
+            }
             let required = req
                 .funding_amount_sats
                 .ok_or_else(|| ApiError::BadRequest("funding_amount_sats required for full tier".into()))?;

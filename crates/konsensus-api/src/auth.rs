@@ -771,8 +771,9 @@ pub mod scoped {
     /// Marker trait: which scope an extractor demands.
     pub trait RequiredScope {
         const SCOPE: Scope;
-        /// Whether `user` satisfies this requirement. Only [`FrontDoorWrite`]
-        /// widens it (to `admin` as well); every other marker is exactly `SCOPE`.
+        /// Whether `user` satisfies this requirement. [`FrontDoorWrite`] and
+        /// [`WalletRead`] widen it (to `admin` as well); every other marker is
+        /// exactly `SCOPE`.
         fn permits(user: &AuthUser) -> bool {
             user.has(Self::SCOPE)
         }
@@ -789,7 +790,6 @@ pub mod scoped {
     }
 
     scope_marker!(Read, Scope::Read, "Requires `read`.");
-    scope_marker!(WalletRead, Scope::WalletRead, "Requires `wallet_read`.");
     scope_marker!(MessagesRead, Scope::MessagesRead, "Requires `messages_read`.");
     scope_marker!(Receive, Scope::Receive, "Requires `receive`.");
     scope_marker!(Spend, Scope::Spend, "Requires `spend`.");
@@ -805,6 +805,18 @@ pub mod scoped {
         const SCOPE: Scope = Scope::FrontDoor;
         fn permits(user: &AuthUser) -> bool {
             user.has(Scope::FrontDoor) || user.has(Scope::Admin)
+        }
+    }
+
+    /// Requires `wallet_read` or `admin`. `admin` already reaches every
+    /// configuration route, so it widens nothing here. No loopback token or
+    /// pairing can hold `admin`: `/auth/local` mints `read` + `receive`, and a
+    /// pairing is granted at most `spend` and `front_door` after the fact.
+    pub struct WalletRead;
+    impl RequiredScope for WalletRead {
+        const SCOPE: Scope = Scope::WalletRead;
+        fn permits(user: &AuthUser) -> bool {
+            user.has(Scope::WalletRead) || user.has(Scope::Admin)
         }
     }
 

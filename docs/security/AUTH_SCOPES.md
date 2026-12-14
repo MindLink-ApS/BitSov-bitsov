@@ -68,15 +68,20 @@ A plain paired `read` token is refused. The route is mounted on the owner-local 
 never behind the tunnel. See [owner claim-code display](pairing.md#owner-claim-code-display).
 
 ### receive
-`GET /payments/funding-address` · `POST /payments/invoice` ·
-`POST /onboarding/start` with `tier: "full"`
+`POST /payments/invoice` · `POST /onboarding/start` with `tier: "full"` (plus `wallet_read`)
+
+`GET /payments/funding-address` needs `wallet_read`. The backend reveals a fresh on-chain
+address on every call, so a receive-only caller could loop past a phrase restore's gap
+limit and strand funds sent to the later addresses.
 
 `/onboarding/start` is scoped per tier, because one route carries two different
 operations. `full` asks the Lightning backend for a funding address and records the amount
 expected — that is "create the means to be paid", which is `receive`, and it is the path
-the shipped app uses. `light` records an inviter and an invite, which begins a
-relationship, so it still requires `admin`. The extractor states the `receive` floor and
-the administrative branch raises it, because the tier is only known from the body.
+the shipped app uses. Because it reveals a fresh address too, it also needs `wallet_read`;
+every pairing the app holds carries it, and a loopback token does not. `light` records an
+inviter and an invite, which begins a relationship, so it still requires `admin`. The
+extractor states the `receive` floor and each branch raises it, because the tier is only
+known from the body.
 
 ### spend
 `POST /payments/pay` · `/payments/keysend` · `/payments/send-onchain` · `/payments/open-channel` ·

@@ -1292,9 +1292,13 @@ async fn send_onchain(
 ///
 /// Only available when the Lightning backend is LDK (embedded).
 /// Other backends (LNbits, LND) manage their own on-chain wallets.
+///
+/// Needs `wallet_read`: the backend reveals a fresh address on each call, so a
+/// caller that may only receive (a loopback token) could loop past a phrase
+/// restore's gap limit and strand funds sent to the later addresses.
 async fn get_funding_address(
     State(state): State<Arc<AppState>>,
-    _user: ScopedAuth<Receive>,
+    _user: ScopedAuth<WalletRead>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     crate::error::require_money_ready(&state).await?;
     match state.lightning.get_funding_address().await {

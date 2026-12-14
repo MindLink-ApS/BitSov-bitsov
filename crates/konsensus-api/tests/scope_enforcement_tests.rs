@@ -65,18 +65,19 @@ const ADMIN_ROUTES: &[Route] = &[
     ("POST", "/api/v1/gossip/publish", "{}"),
 ];
 
-/// What a loopback (`read` + `receive`) token still reaches: identity,
-/// status and a funding address (an address to be paid at, under `read`).
+/// What a loopback (`read` + `receive`) token still reaches: identity and
+/// status. The app's funding flow runs on its paired token.
 const FUNDING_FLOW_ROUTES: &[Route] = &[
     ("GET", "/api/v1/identity", ""),
     ("GET", "/api/v1/status", ""),
-    ("GET", "/api/v1/payments/funding-address", ""),
 ];
 
-/// The wallet read of the funding flow: a paired or key-proof caller's, never
-/// a loopback token's.
+/// Wallet routes of the funding flow: a paired or key-proof caller's, never a
+/// loopback token's. A funding address is one: each call reveals a fresh
+/// on-chain address, and a loop could pass a phrase restore's gap limit.
 const FUNDING_WALLET_ROUTES: &[Route] = &[
     ("GET", "/api/v1/payments/balance", ""),
+    ("GET", "/api/v1/payments/funding-address", ""),
 ];
 
 /// Exactly what `POST /auth/local` mints.
@@ -157,8 +158,8 @@ async fn loopback_token_cannot_administer() {
     .await;
 }
 
-/// What stays reachable is asserted as explicitly as the refusals: identity,
-/// status and a funding address (the local smoke path), but no balance.
+/// What stays reachable is asserted as explicitly as the refusals: identity
+/// and status (the local smoke path), but no balance or funding address.
 #[tokio::test]
 async fn loopback_token_reads_identity_and_status_but_no_wallet() {
     let (secret, node_id) = creds();
