@@ -40,7 +40,16 @@ A send reply and an operation error body carry `paid`, read from the operation's
 - `false`: proven unpaid, only for an operation never attempted (`prepared`, `released`, `abandoned`, `expired_unpaid`) or a final refusal (`failed_paid`) with nothing settled.
 - `null`: not proven either way: a payment in flight or unresolved (`paying`, `payment_unknown`, `held`), a free send that was sent or delivered, or an impossible negative stored amount. Show neither.
 
-A group reply is never `false`: it is `null` while any member's payment is unresolved, otherwise `true` only when something was settled. The error body also carries the stored `settled_msat` as is.
+A group reply is never `false`: it is `null` while any member's payment is unresolved, otherwise `true` only when something was settled. The error body also carries the stored `settled_msat`, shown as 0 if a stored amount is ever negative.
+
+## A final refusal while a payment is in flight (`payment_in_flight`)
+
+An operation is never marked `failed_paid` while its payment is still `paying`
+or `payment_unknown`: every operation write refuses it, in both stores. The
+request then answers 409 with `code` and `reason` both `payment_in_flight`, the
+operation's `state`, `retry_allowed: false` and `paid: null`. It is not the
+session-handover 409 (`reason: session_handover`): nothing failed, and recovery
+settles the payment. Read the operation again later.
 
 ## Abandoning an unused operation ID
 

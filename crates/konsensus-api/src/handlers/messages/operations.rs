@@ -1527,6 +1527,28 @@ pub(crate) async fn readmit_and_resend(
     Ok(response)
 }
 
+/// Why the store refused a `failed_paid` write. Its guard refuses one over a
+/// payment still in flight or unresolved: that is `payment_in_flight`, with
+/// the operation's context (`paid` null, no retry), so a client never reads
+/// it as the session-handover 409. Anything else is a plain concurrent change.
+async fn refused_final_write(state: &AppState, operation_id: &str) -> ApiError {
+    match state.storage.get_outbox_operation(operation_id).await {
+        Ok(Some(stored)) if matches!(stored.state.as_str(), "paying" | "payment_unknown") => contextual(
+            ApiError::OperationConflict(crate::error::PAYMENT_IN_FLIGHT).with_reason(crate::error::PAYMENT_IN_FLIGHT),
+            &stored,
+        ),
+        _ => ApiError::Conflict("operation changed concurrently; read its current state".into()),
+    }
+}
+
+/// [`save`] for a `failed_paid` write, naming a guarded refusal.
+async fn save_final_refusal(state: &AppState, op: &mut OutboxOperation) -> Result<(), ApiError> {
+    match save(state, op).await {
+        Err(ApiError::Conflict(_)) => Err(refused_final_write(state, &op.operation_id).await),
+        other => other,
+    }
+}
+
 /// Leave the envelope paid and undelivered, its amount shown to the owner.
 /// Its pending delivery is removed in the same write: a later link never
 /// sends an envelope whose operation already says it was not delivered.
@@ -1539,11 +1561,11 @@ async fn paid_not_delivered(state: &AppState, mut op: OutboxOperation, why: &str
             let recipient = NodeId::from_hex(&op.recipient).map_err(storage)?;
             op.updated_at = chrono::Utc::now().timestamp_millis();
             if !state.storage.update_outbox_operation_dropping_pending(&op, &message_id, &recipient).await.map_err(storage)? {
-                return Err(ApiError::Conflict("operation changed concurrently; read its current state".into()));
+                return Err(refused_final_write(state, &op.operation_id).await);
             }
             op.version += 1;
         }
-        None => save(state, &mut op).await?,
+        None => save_final_refusal(state, &mut op).await?,
     }
     state.audit_log.record(
         "message.paid_not_delivered",
@@ -1630,7 +1652,7 @@ async fn resend(state: &AppState, op: &OutboxOperation, retry_plaintext: Option<
         terminal.state = "failed_paid".into();
         terminal.last_error =
             Some("legacy admission proof belongs to its original connection".into());
-        save(state, &mut terminal).await?;
+        save_final_refusal(state, &mut terminal).await?;
         state.storage.delete_message(&id).await.map_err(storage)?;
         return Ok(false);
     }
@@ -3084,8 +3106,12 @@ mod node_state_isolation_tests {
             if with_message { op.message_id = Some(konsensus_core::MessageId::from_bytes([4; 32]).to_hex()); }
             assert!(state.storage.update_outbox_operation(&op).await.unwrap());
             op.version += 1;
-            let refused = super::paid_not_delivered(&state, op.clone(), "test").await;
-            assert!(matches!(refused, Err(ApiError::Conflict(_))), "{in_flight}, message {with_message}");
+            let refused = super::paid_not_delivered(&state, op.clone(), "test").await.unwrap_err();
+            let (status, body) = refused.response_parts();
+            assert_eq!(status, axum::http::StatusCode::CONFLICT, "{in_flight}, message {with_message}");
+            assert_eq!((body["code"].as_str(), body["reason"].as_str()), (Some("payment_in_flight"), Some("payment_in_flight")), "{body}");
+            assert_eq!((body["state"].as_str(), body["retry_allowed"].as_bool()), (Some(in_flight), Some(false)), "{body}");
+            assert!(body["paid"].is_null(), "money in flight is not proven either way: {body}");
             let stored = state.storage.get_outbox_operation(&id).await.unwrap().unwrap();
             assert_eq!((stored.state.as_str(), stored.version), (in_flight, op.version), "{in_flight} stays in flight");
         }
