@@ -5131,8 +5131,7 @@ pub(super) async fn compose_peer(
             message_id: envelope.id.to_hex(),
             delivered,
             amount_msat: admission.settled_msat.saturating_sub(admission.readmission_msat) + amount_msat,
-            // Any settled admission or readmission counts; a free send proves nothing.
-            paid: (admission.settled_msat > 0 || amount_msat > 0).then_some(true),
+            paid: sent_reply_paid(admission.settled_msat, amount_msat),
             readmission_msat: readmission.paid_msat(),
             held_until: None,
             paid_not_delivered: None,
@@ -6506,3 +6505,24 @@ mod node_state_isolation_tests {
 // Kept outside handlers/: the scope scanner reads every fn there as a route.
 #[path = "../../compose_principal_tests.rs"]
 mod principal_tests;
+
+/// `paid` for a sent reply. Any settled admission counts, readmission
+/// included (it is part of `settled_msat`), even when the reply's
+/// `amount_msat`, which leaves readmission out, is 0. A free send proves
+/// nothing about money, so it is `None`, never `false`.
+pub(crate) fn sent_reply_paid(admission_settled_msat: u64, amount_msat: u64) -> Option<bool> {
+    (admission_settled_msat > 0 || amount_msat > 0).then_some(true)
+}
+
+#[cfg(test)]
+mod sent_reply_paid_tests {
+    #[test]
+    fn a_readmission_alone_reads_paid_and_a_free_send_proves_nothing() {
+        // Admission settled exactly its readmission, message free: amount 0, paid.
+        let (settled, readmission, amount) = (300u64, 300u64, 0u64);
+        assert_eq!(settled.saturating_sub(readmission) + amount, 0, "the reply's amount leaves readmission out");
+        assert_eq!(super::sent_reply_paid(settled, amount), Some(true));
+        assert_eq!(super::sent_reply_paid(0, 5), Some(true));
+        assert_eq!(super::sent_reply_paid(0, 0), None, "a free send is not proof of no payment");
+    }
+}

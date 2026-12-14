@@ -871,7 +871,12 @@ async fn mistagged_failed_paid_incomplete_settlement_reopens_to_payment_unknown(
     op.recovery = serde_json::to_vec(&data).unwrap();
     op.state = "failed_paid".into();
     op.last_error = Some("settled payment has no valid proof".into());
-    assert!(f.db.update_outbox_operation(&op).await.unwrap());
+    // A pre-fix row: written straight to the table, since every operation
+    // write now refuses failed_paid over a payment still in flight.
+    let applied = sqlx::query("UPDATE outbox_operations SET state = ?, last_error = ?, recovery = ?, version = version + 1 WHERE operation_id = ? AND version = ?")
+        .bind(&op.state).bind(&op.last_error).bind(&op.recovery).bind(&op.operation_id).bind(op.version)
+        .execute(f.db.pool()).await.unwrap().rows_affected();
+    assert_eq!(applied, 1);
 
     f.restart().await;
     f.wallet.mode.store(7, Ordering::SeqCst);
@@ -904,7 +909,12 @@ async fn compacted_mistagged_failed_paid_retry_never_repays() {
     op.recovery = serde_json::to_vec(&data).unwrap();
     op.state = "failed_paid".into();
     op.last_error = Some("settled payment has no valid proof".into());
-    assert!(f.db.update_outbox_operation(&op).await.unwrap());
+    // A pre-fix row: written straight to the table, since every operation
+    // write now refuses failed_paid over a payment still in flight.
+    let applied = sqlx::query("UPDATE outbox_operations SET state = ?, last_error = ?, recovery = ?, version = version + 1 WHERE operation_id = ? AND version = ?")
+        .bind(&op.state).bind(&op.last_error).bind(&op.recovery).bind(&op.operation_id).bind(op.version)
+        .execute(f.db.pool()).await.unwrap().rows_affected();
+    assert_eq!(applied, 1);
     assert!(op.settled_msat > 0 || op.payment_hash.is_some());
 
     // Age past retention so the real compact_terminal_operations sweep runs.
