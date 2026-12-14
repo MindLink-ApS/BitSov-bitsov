@@ -1450,8 +1450,9 @@ fn a_spend_approval_that_may_have_been_saved_cannot_be_applied_again() {
     assert!(!f.granted(), "no fresh budget from the used approval");
 }
 
-/// The same for a weekly budget: applying the used approval again would
-/// restart the weekly total from zero.
+/// The same for a weekly budget: once the pairing has no live grant, applying
+/// the used approval again restarted the weekly total from zero, so windows
+/// could spend past the signed weekly limit.
 #[test]
 fn a_weekly_approval_that_may_have_been_saved_cannot_be_applied_again() {
     let f = Fixture::new(false, "console");
@@ -1467,6 +1468,12 @@ fn a_weekly_approval_that_may_have_been_saved_cannot_be_applied_again() {
     assert!(f.window(1_000_000), "and it opens windows");
     let kept = f.allowance().unwrap();
     assert_eq!(kept.weekly_room(&Default::default()), Some(9_000_000));
+    // That window runs out, so the pairing has no live grant again, as when
+    // the approval was asked for: only the used approval stands in the way.
+    for grant in f.svc.lock().file.grants.iter_mut() {
+        grant.expires_at = now() - 1;
+    }
+    assert!(!f.granted());
     let again = f.approve(&op);
     assert!(
         matches!(again, Err(ApprovalError::Pairing(PairingError::BadProof))),
