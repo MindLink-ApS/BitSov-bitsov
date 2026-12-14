@@ -738,7 +738,10 @@ fn response(backend: &str, op: &OutboxOperation, delivered: bool) -> Result<Comp
         member_outcomes: None,
         message_id: op.message_id.clone().unwrap_or_default(),
         delivered,
-        amount_msat: (op.settled_msat as u64).saturating_add(data.admission_msat),
+        // A negative stored amount (no writer makes one) is shown as 0, never
+        // wrapped into a huge one; `paid` is then null.
+        amount_msat: (op.settled_msat.max(0) as u64).saturating_add(data.admission_msat),
+        paid: paid_proven(op, data.admission_msat),
         readmission_msat: (op.readmission_msat > 0).then_some(op.readmission_msat as u64),
         held_until: op.held_until,
         paid_not_delivered: (op.state == "failed_paid")
@@ -758,6 +761,31 @@ fn handover_deferral_expired(op: &OutboxOperation, now_ms: i64) -> bool {
     handover_deferred(op)
         && now_ms.saturating_sub(op.updated_at) >= konsensus_storage::ENVELOPE_DEFERRAL_TTL_MS
 }
+/// Whether money left this node for `op`. `true` whenever an amount was
+/// settled (message, admission or readmission). `false` only where that is
+/// proven: a never-attempted state (`prepared`, `released`, `abandoned`,
+/// `expired_unpaid`, the unpaid side of `konsensus_core::payloads::call::settlement`)
+/// or a final refusal (`failed_paid`) whose own amounts are 0. Everything else,
+/// `paying` and `payment_unknown` above all, and a negative stored amount,
+/// which no writer produces, prove nothing: `None`.
+pub(crate) fn paid_proven(op: &OutboxOperation, admission_msat: u64) -> Option<bool> {
+    if op.settled_msat < 0 || op.readmission_msat < 0 {
+        tracing::warn!(operation_id = %op.operation_id, settled_msat = op.settled_msat, readmission_msat = op.readmission_msat, "operation stores a negative amount; paid is unknown");
+        return None;
+    }
+    let settled = op.settled_msat > 0 || admission_msat > 0 || op.readmission_msat > 0;
+    if settled {
+        // A settled amount on a never-paid state contradicts it: prove nothing,
+        // and say so, so the inconsistency is seen rather than hidden.
+        let never_paid = matches!(op.state.as_str(), "prepared" | "released" | "abandoned" | "expired_unpaid");
+        if never_paid {
+            tracing::warn!(operation_id = %op.operation_id, state = %op.state, "operation settled an amount in a state that never pays; paid is unknown");
+        }
+        return (!never_paid).then_some(true);
+    }
+    matches!(op.state.as_str(), "prepared" | "released" | "abandoned" | "expired_unpaid" | "failed_paid").then_some(false)
+}
+
 fn contextual(error: ApiError, op: &OutboxOperation) -> ApiError {
     let retry_allowed = !call_price_changed(&error) && !unpaid_hangup_ended(&error) && matches!(
         op.state.as_str(),
@@ -769,6 +797,9 @@ fn contextual(error: ApiError, op: &OutboxOperation) -> ApiError {
         state: op.state.clone(),
         payment_hash: op.payment_hash.clone(),
         retry_allowed,
+        settled_msat: op.settled_msat,
+        // An undecodable recovery record proves nothing about its admission.
+        paid: recovery(op).ok().and_then(|data| paid_proven(op, data.admission_msat)),
     }
 }
 
@@ -2883,7 +2914,7 @@ mod actual_fee_tests {
         let (op, data) = receipt(None);
         let old_result = json!({"operation_id":"fee-test", "state":"paid", "accepted":false,
             "payment_hash":"ab".repeat(32), "retry_allowed":true, "max_routing_fee_msat":5000,
-            "message_id":"", "delivered":false, "amount_msat":1000});
+            "message_id":"", "delivered":false, "amount_msat":1000, "paid":true});
         assert_eq!(wire("ldk", op, data), old_result);
         let (mut checkpoint, data) = receipt(Some(400));
         checkpoint.settled_msat = 0;
@@ -3061,6 +3092,83 @@ mod node_state_isolation_tests {
         );
         prune_paces(&a, &Default::default());
         assert!(!paces(&a_clone).contains_key(&key));
+    }
+
+    /// A final refusal is stored as `failed_paid` whatever was paid. The reply
+    /// says paid only when money was settled: a free or privileged send that
+    /// was refused reports `paid: false` and no paid-not-delivered reason.
+    #[test]
+    fn a_failed_paid_state_reports_paid_only_when_money_settled() {
+        for (settled, paid) in [(0i64, Some(false)), (1_000, Some(true))] {
+            let mut op = konsensus_storage::OutboxOperation::prepared("op".into(), "peer".into(), 0, "h".into());
+            op.state = "failed_paid".into();
+            op.settled_msat = settled;
+            op.recovery = serde_json::to_vec(&super::Recovery::default()).unwrap();
+            op.last_error = Some("invalid signature: refused at the gate".into());
+            let shown = super::response("mock", &op, false).unwrap();
+            assert_eq!(shown.state, "failed_paid");
+            assert_eq!((shown.paid, shown.amount_msat), (paid, settled as u64), "settled {settled}");
+            assert!(!shown.retry_allowed);
+            assert_eq!(shown.paid_not_delivered, None, "a peer reason is never shown as paid-not-delivered");
+            let json = serde_json::to_value(&shown).unwrap();
+            assert_eq!(json["paid"], serde_json::json!(paid));
+        }
+    }
+
+    /// `paid` is a proof, not an absence: unresolved states and impossible
+    /// amounts say nothing, a readmission alone counts as paid, and a
+    /// never-paid state is unpaid only while nothing was settled.
+    #[test]
+    fn paid_is_proven_only_where_settlement_is_over() {
+        let op = |state: &str, settled: i64, readmission: i64| {
+            let mut op = konsensus_storage::OutboxOperation::prepared("op".into(), "peer".into(), 0, "h".into());
+            op.state = state.into();
+            op.settled_msat = settled;
+            op.readmission_msat = readmission;
+            op
+        };
+        for state in ["paying", "payment_unknown", "held", "paid", "sent", "acked", "rejected_retryable"] {
+            assert_eq!(super::paid_proven(&op(state, 0, 0), 0), None, "{state} with 0 is not proof of no payment");
+            assert_eq!(super::paid_proven(&op(state, 1000, 0), 0), Some(true), "{state}");
+        }
+        for state in ["prepared", "released", "abandoned", "expired_unpaid"] {
+            assert_eq!(super::paid_proven(&op(state, 0, 0), 0), Some(false), "{state}");
+            assert_eq!(super::paid_proven(&op(state, 5, 0), 0), None, "{state} contradicting a settled amount");
+        }
+        assert_eq!(super::paid_proven(&op("failed_paid", 0, 0), 0), Some(false), "a final refusal with nothing settled");
+        for state in ["paid", "sent", "acked", "rejected_retryable", "failed_paid"] {
+            assert_eq!(super::paid_proven(&op(state, 0, 0), 1), Some(true), "{state}: admission alone");
+            assert_eq!(super::paid_proven(&op(state, 0, 300), 0), Some(true), "{state}: readmission alone");
+            assert_eq!(super::paid_proven(&op(state, 1, 0), 0), Some(true), "{state}");
+            assert_eq!(super::paid_proven(&op(state, -1, 0), 0), None, "{state}: a negative amount is not unpaid");
+        }
+        let mut negative = op("failed_paid", -5, 0);
+        negative.recovery = serde_json::to_vec(&super::Recovery::default()).unwrap();
+        let shown = super::response("mock", &negative, false).unwrap();
+        assert_eq!((shown.amount_msat, shown.paid), (0, None), "a negative amount is neither huge nor unpaid");
+        let mut undecodable = op("failed_paid", 0, 0);
+        undecodable.recovery = b"not a recovery record".to_vec();
+        let ApiError::Operation { paid, .. } = super::contextual(ApiError::OperationConflict("failed_paid"), &undecodable) else { panic!() };
+        assert_eq!(paid, None, "an undecodable recovery record proves nothing");
+    }
+
+    /// An operation error reports `paid` from the settled amount, so a final
+    /// refusal of a free send never reads as paid in the error body either.
+    #[tokio::test]
+    async fn an_operation_error_reports_paid_from_the_settled_amount() {
+        use axum::response::IntoResponse;
+        for (settled, paid) in [(0i64, serde_json::json!(false)), (1_000, serde_json::json!(true)), (-5, serde_json::Value::Null)] {
+            let mut op = konsensus_storage::OutboxOperation::prepared("op".into(), "peer".into(), 0, "h".into());
+            op.state = "failed_paid".into();
+            op.settled_msat = settled;
+            op.recovery = serde_json::to_vec(&super::Recovery::default()).unwrap();
+            let response = super::contextual(ApiError::OperationConflict("failed_paid"), &op).into_response();
+            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], "failed_paid");
+            assert_eq!(body["paid"], paid, "settled {settled}");
+            assert_eq!(body["settled_msat"], settled);
+        }
     }
 
     /// A paid envelope held for session recovery past its deferral reads as

@@ -8574,3 +8574,40 @@ async fn contact_hops_require_the_lightning_keys_proof_and_clear_on_key_change()
         "a key change without its proof withdraws old hops"
     );
 }
+
+/// An unpaid send refused with a final code is stored as `failed_paid` (no
+/// migration yet for a separate unpaid state) and, like a paid one, is never
+/// selected for another send: amount 0 is not re-sent and not re-charged.
+#[tokio::test]
+async fn an_unpaid_final_refusal_is_never_reselected() {
+    use konsensus_core::{PaymentProof, Recipient, UkmEnvelopeBuilder};
+    for amount_msat in [0u64, 1000] {
+        let own = NodeId::from_bytes([41; 32]);
+        let peer = NodeId::from_bytes([42; 32]);
+        let db = Arc::new(konsensus_storage::SqliteStorage::in_memory().await.unwrap());
+        let storage: Arc<dyn Storage> = db.clone();
+        let routing = konsensus_routing::RoutingTable::new(Default::default());
+        let timestamps = tokio::sync::Mutex::new(std::collections::HashMap::new());
+        let (ws, _updates) = broadcast::channel(16);
+        let dir = tempfile::tempdir().unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let mut limits = DeliveryConfirmationBudget::default();
+        let env = UkmEnvelopeBuilder::new(
+            0,
+            own,
+            Recipient::Node(peer),
+            vec![1],
+            PaymentProof::new(sha2::Sha256::digest([8; 32]).into(), [8; 32], amount_msat),
+        )
+        .build();
+        db.store_message(&env).await.unwrap();
+        db.prepare_delivery(&env.id, &peer).await.unwrap();
+        handle_delivery_confirmation(&peer, &env.id, Some("invalid signature: refused"), false, &own, &storage, &timestamps, &routing, &ws, &audit, &mut limits, None).await;
+        let state: String = sqlx::query_scalar("SELECT state FROM pending_deliveries").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(state, "failed_paid", "amount {amount_msat}");
+        sqlx::query("UPDATE pending_deliveries SET retry_after_ms = 1").execute(db.pool()).await.unwrap();
+        assert!(db.get_pending_for_peer(&peer).await.unwrap().is_empty(), "amount {amount_msat} re-selected");
+        assert!(db.get_pending_peers().await.unwrap().is_empty(), "amount {amount_msat} keeps its peer pending");
+        assert!(db.mark_pending_sent(&env.id, &peer).await.is_err(), "amount {amount_msat} could be re-sent");
+    }
+}
