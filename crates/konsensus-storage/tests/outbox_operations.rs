@@ -596,3 +596,30 @@ fn every_outbox_operation_update_carries_the_in_flight_guard() {
         }
     }
 }
+
+/// The paid-envelope commit path can never write a final refusal: it binds
+/// only a `paid` operation, so a `failed_paid` one over a payment in flight
+/// is an error before any write, with no envelope stored and the row unchanged.
+#[tokio::test]
+async fn the_envelope_commit_never_writes_a_final_refusal() {
+    use konsensus_core::{NodeIdentity, PaymentProof, Recipient, UkmEnvelopeBuilder};
+    let db = SqliteStorage::in_memory().await.unwrap();
+    let (_, sender) = NodeIdentity::generate().unwrap();
+    let (_, peer) = NodeIdentity::generate().unwrap();
+    let envelope = UkmEnvelopeBuilder::new(1, *sender.node_id(), Recipient::Node(*peer.node_id()), vec![1], PaymentProof::new([0; 32], [0; 32], 1000)).build();
+    for (i, in_flight) in ["paying", "payment_unknown"].into_iter().enumerate() {
+        let id = format!("envelope-op-{i}");
+        let mut op = OutboxOperation::prepared(id.clone(), peer.node_id().to_hex(), 1, "digest".into());
+        op.message_id = Some(envelope.id.to_hex());
+        assert!(db.insert_outbox_operation(&op).await.unwrap());
+        op.state = in_flight.into();
+        assert!(db.update_outbox_operation(&op).await.unwrap());
+        op.version += 1;
+        let mut refused = op.clone();
+        refused.state = "failed_paid".into();
+        assert!(db.commit_outbox_envelope(&refused, &envelope).await.is_err(), "{in_flight}: only a paid operation commits an envelope");
+        assert!(db.get_message(&envelope.id).await.unwrap().is_none(), "{in_flight}: no envelope stored");
+        let stored = db.get_outbox_operation(&id).await.unwrap().unwrap();
+        assert_eq!((stored.state.as_str(), stored.version), (in_flight, op.version), "{in_flight} unchanged");
+    }
+}
