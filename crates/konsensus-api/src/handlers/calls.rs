@@ -101,7 +101,20 @@ async fn open_calls(
             });
         }
     }
+    for call in &mut calls {
+        call.redact_for(&auth.scopes);
+    }
     Ok(Json(calls))
+}
+
+impl OpenCall {
+    /// The call's spend reservation is money: omitted unless `scopes` holds
+    /// `wallet_read`. An owner's output is unchanged.
+    fn redact_for(&mut self, scopes: &[crate::auth::Scope]) {
+        if !scopes.contains(&crate::auth::Scope::WalletRead) {
+            self.reservation = None;
+        }
+    }
 }
 
 /// `POST /api/v1/calls/renew`: reserve `add_minutes` more minutes for an
@@ -143,4 +156,46 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/v1/calls", get(open_calls))
         .route("/api/v1/calls/renew", post(renew_call))
+}
+
+#[cfg(test)]
+mod open_call_view_tests {
+    use super::*;
+    use crate::auth::Scope;
+
+    fn with_reservation() -> OpenCall {
+        OpenCall {
+            id: "c".into(),
+            state: "active",
+            direction: "outgoing",
+            unresolved_paid_admission: false,
+            created: None,
+            op_id: None,
+            paid_until_ms: Some(1),
+            next_block_seq: 2,
+            next_block_due_ms: None,
+            reservation: Some(crate::spend_budget::CallSpendStatus {
+                max_call_minutes: 10,
+                reserved_msat: 5000,
+                spent_msat: 1000,
+                remaining_msat: 4000,
+                per_block_msat: 500,
+                per_block_fee_msat: 0,
+                released_msat: 0,
+                closed: false,
+                direct: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_call_without_wallet_read_carries_no_reservation() {
+        let mut call = with_reservation();
+        call.redact_for(&[Scope::Read, Scope::MessagesRead]);
+        let text = serde_json::to_string(&call).unwrap();
+        assert!(!text.contains("reservation") && !text.contains("_msat"), "{text}");
+        let mut owner = with_reservation();
+        owner.redact_for(&Scope::all());
+        assert!(owner.reservation.is_some(), "an owner keeps it");
+    }
 }
