@@ -3066,6 +3066,28 @@ mod node_state_isolation_tests {
         drop(held);
     }
 
+    /// A refused final-refusal write over a payment in flight is a plain
+    /// conflict: the caller gets `ApiError::Conflict` (HTTP 409, "read its
+    /// current state") once, with no retry loop here, and the operation stays
+    /// in flight for recovery to settle. Both write paths of `paid_not_delivered`.
+    #[tokio::test]
+    async fn a_final_refusal_over_a_payment_in_flight_is_a_conflict_not_a_loop() {
+        let state = test_state();
+        for (i, (in_flight, with_message)) in [("paying", false), ("payment_unknown", false), ("paying", true), ("payment_unknown", true)].into_iter().enumerate() {
+            let id = format!("guarded-{i}");
+            let mut op = OutboxOperation::prepared(id.clone(), konsensus_core::NodeId::from_bytes([3; 32]).to_hex(), 0, "request".into());
+            assert!(state.storage.insert_outbox_operation(&op).await.unwrap());
+            op.state = in_flight.into();
+            if with_message { op.message_id = Some(konsensus_core::MessageId::from_bytes([4; 32]).to_hex()); }
+            assert!(state.storage.update_outbox_operation(&op).await.unwrap());
+            op.version += 1;
+            let refused = super::paid_not_delivered(&state, op.clone(), "test").await;
+            assert!(matches!(refused, Err(ApiError::Conflict(_))), "{in_flight}, message {with_message}");
+            let stored = state.storage.get_outbox_operation(&id).await.unwrap().unwrap();
+            assert_eq!((stored.state.as_str(), stored.version), (in_flight, op.version), "{in_flight} stays in flight");
+        }
+    }
+
     #[tokio::test]
     async fn resend_pacing_is_isolated_between_app_states() {
         let a = test_state();
