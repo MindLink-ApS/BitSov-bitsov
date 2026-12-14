@@ -61,6 +61,7 @@ pub(crate) fn map_err(e: PairingError) -> ApiError {
             ApiError::NotFound(e.to_string())
         }
         PairingError::Io(_) => ApiError::Internal(e.to_string()),
+        PairingError::NotSaved(_) => ApiError::Internal(e.to_string()).with_reason(crate::error::NOT_SAVED),
         _ => ApiError::Forbidden(e.to_string()),
     }
 }
@@ -848,6 +849,19 @@ pub fn remote_routes(pairing_enabled: bool) -> Router<Arc<AppState>> {
             "/api/v1/pair/relation-intent",
             post(super::owner_device_routes::relation_intent),
         )
+}
+
+#[cfg(test)]
+mod not_saved_tests {
+    use crate::pairing::PairingError;
+
+    #[test]
+    fn a_revoke_that_was_not_saved_is_named_in_the_http_reason() {
+        let body = format!("{:?}", super::map_err(PairingError::NotSaved("disk full".into())));
+        assert!(body.contains(crate::error::NOT_SAVED), "{body}");
+        let body = format!("{:?}", super::map_err(PairingError::Io("disk full".into())));
+        assert!(!body.contains(crate::error::NOT_SAVED), "{body}");
+    }
 }
 
 #[cfg(test)]

@@ -2366,8 +2366,25 @@ fn owner_ticket_signature_single_use_and_revocation() {
             )
             .is_err());
         if revoke {
-            svc.revoke_device_key(&key_id, Some(&client.client_id))
-                .unwrap();
+            // A removal whose write fails is in force at once, says it is not
+            // saved, and is written by the next access.
+            let blocked = svc.dir().join("clients.json.tmp");
+            std::fs::create_dir(&blocked).unwrap();
+            assert!(matches!(
+                svc.revoke_device_key(&key_id, Some(&client.client_id)),
+                Err(PairingError::NotSaved(_))
+            ));
+            assert!(svc.store_unsaved());
+            let on_disk = || {
+                let file: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(svc.dir().join("clients.json")).unwrap()).unwrap();
+                file["device_keys"].as_array().unwrap().iter().any(|k| k["key_id"] == key_id.as_str())
+            };
+            assert!(on_disk(), "the named residual: a restart now would bring the key back");
+            std::fs::remove_dir(&blocked).unwrap();
+            svc.prune_expired_grants().unwrap();
+            assert!(!svc.store_unsaved());
+            assert!(!on_disk(), "the next access saved the removal");
         }
         let target = SigningKey::from_bytes(&[93; 32]);
         let result = svc.consume_owner_ticket(

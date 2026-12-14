@@ -126,6 +126,11 @@ struct ErrorBody {
 /// `reason` of a send refused because the session state could not be saved.
 pub const SESSION_SAVE_FAILED: &str = "session_save_failed";
 
+/// `reason` of a revoke, removal or other end of authority that is in force on
+/// the box but may not be saved: a restart could bring back what it ended, so
+/// run it again.
+pub const NOT_SAVED: &str = "not_saved";
+
 impl ApiError {
     /// An E2EE encrypt failed. When only the save failed, its ciphertext was withheld
     /// and no payment was started for it. That says nothing about a whole operation:

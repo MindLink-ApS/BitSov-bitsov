@@ -23,6 +23,7 @@ async fn pending_devices_show_unix_expiry_then_utc() {
         let request: ControlRequest = serde_json::from_str(&line).unwrap();
         assert!(matches!(request, ControlRequest::Status));
         let response = ControlResponse::Status {
+            store_unsaved: false,
             enrollment: None,
             second_device_alerts: vec![],
             clients: vec![],

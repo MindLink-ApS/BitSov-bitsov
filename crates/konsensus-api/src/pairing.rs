@@ -305,6 +305,12 @@ pub enum PairingError {
     /// Durable state could not be read or written.
     #[error("pairing store error: {0}")]
     Io(String),
+    /// An end of authority (a revoke, an epoch bump, a removal, a key rotation
+    /// or a rebind) is in force on this box, but writing it failed: it may not
+    /// be on disk, so a restart could bring back what it ended. Running it
+    /// again is safe.
+    #[error("not saved yet: {0}")]
+    NotSaved(String),
 }
 
 /// Internal refusal classification. Keep the original error for existing callers
@@ -336,6 +342,7 @@ impl From<PairingError> for PairingRefusal {
             PairingError::Malformed(_) => "malformed",
             PairingError::TooManyPending => "rate_limited_client",
             PairingError::Io(_) => "storage_error",
+            PairingError::NotSaved(_) => "storage_not_saved",
             PairingError::Closed => "pairing_refused:Closed",
             PairingError::UnknownPending => "pairing_refused:UnknownPending",
             PairingError::UnknownOperation => "pairing_refused:UnknownOperation",
@@ -875,6 +882,9 @@ pub struct PairingService {
     file_path: PathBuf,
     box_transport_secret: zeroize::Zeroizing<[u8; 32]>,
     inner: Mutex<Inner>,
+    /// The last write of the store failed: something in force here may not be
+    /// on disk yet. Cleared by the next successful write.
+    store_unsaved: std::sync::atomic::AtomicBool,
     grant_changes: tokio::sync::Notify,
     authority_changes: tokio::sync::watch::Sender<u64>,
     /// Whether the owner control socket exists in this deployment. Console
@@ -1251,6 +1261,7 @@ impl PairingService {
         let box_transport_secret = load_box_transport_key(&dir)?;
         let (authority_changes, _) = tokio::sync::watch::channel(0);
         let service = Self {
+            store_unsaved: std::sync::atomic::AtomicBool::new(false),
             hosted_by: None,
             dir,
             file_path,
@@ -2764,7 +2775,7 @@ impl PairingService {
         // revocation drops the elevation with it rather than leaving a stale
         // `spend` waiting for the next pairing of the same key.
         inner.file.revoke_grants(Some(client_id));
-        self.persist(&mut inner.file)?;
+        self.persist_ending(&mut inner.file)?;
         self.notify_authority_change();
         Ok(epoch)
     }
@@ -2815,7 +2826,7 @@ impl PairingService {
             .map(|k| k.key_id.clone())
             .collect();
         inner.file.registered_ops.retain(|_, k| keys.contains(k));
-        self.persist(&mut inner.file)?;
+        self.persist_ending(&mut inner.file)?;
         inner.second_device.provisional.remove(client_id);
         self.notify_authority_change();
         Ok(())
@@ -2908,7 +2919,7 @@ impl PairingService {
         // Grants do not survive a key rotation: they were written against a
         // specific client id and epoch by a deliberate owner action.
         inner.file.revoke_grants(Some(client_id));
-        self.persist(&mut inner.file)?;
+        self.persist_ending(&mut inner.file)?;
         self.notify_authority_change();
         Ok(rotated)
     }
@@ -2943,7 +2954,7 @@ impl PairingService {
         inner.file.pending_device_keys.clear();
         inner.file.registered_ops.clear();
         inner.owner_confirmations.clear();
-        self.persist(&mut inner.file)?;
+        self.persist_ending(&mut inner.file)?;
         self.notify_authority_change();
         Ok(())
     }
@@ -3318,6 +3329,10 @@ impl PairingService {
             granted_by: "cli".to_string(),
             revoked: false,
         };
+        // A grant the store could not save is not granted: restore the file as
+        // it is on disk (the old grant as it was, the request still pending)
+        // rather than leave a new grant live here that the caller was told failed.
+        let before = inner.file.clone();
         inner.file.pending_elevations.retain(|e| e.op_id != op_id);
         for old in &mut inner.file.front_door_grants {
             if old.client_id == grant.client_id {
@@ -3325,7 +3340,10 @@ impl PairingService {
             }
         }
         inner.file.front_door_grants.push(grant.clone());
-        self.persist(&mut inner.file)?;
+        if let Err(e) = self.persist(&mut inner.file) {
+            inner.file = before;
+            return Err(e);
+        }
         inner.owner_confirmations.remove(op_id);
         tracing::info!(
             client_id = %grant.client_id,
@@ -4811,7 +4829,7 @@ impl PairingService {
     pub fn revoke_grants(&self, client_id: Option<&str>) -> Result<usize, PairingError> {
         let mut inner = self.lock();
         let removed = inner.file.revoke_grants(client_id);
-        self.persist(&mut inner.file)?;
+        self.persist_ending(&mut inner.file)?;
         Ok(removed)
     }
 
@@ -4827,7 +4845,10 @@ impl PairingService {
     fn prune_expired_locked(&self, file: &mut PairingFile) -> Result<usize, PairingError> {
         let now = chrono::Utc::now().timestamp();
         let before = file.grants.len() + file.front_door_grants.len();
-        if file.has_dead_grant(now, self.call_continuity) {
+        // A write that failed is owed too: something in force here (a removed
+        // device key, a deleted pairing) may not be on disk, and nothing else
+        // would write it again.
+        if file.has_dead_grant(now, self.call_continuity) || self.store_unsaved() {
             self.persist(file)?;
         }
         Ok(before - file.grants.len() - file.front_door_grants.len())
@@ -4951,6 +4972,32 @@ impl PairingService {
         &self,
         file: &mut PairingFile,
         state_seal: Option<&state_seal::StateSealKey>,
+        clock: impl FnMut() -> i64,
+    ) -> Result<(), PairingError> {
+        let result = self.persist_sealed_once(file, state_seal, clock);
+        self.store_unsaved.store(result.is_err(), std::sync::atomic::Ordering::SeqCst);
+        result
+    }
+
+    /// Whether the last write of the store failed, so that something in force
+    /// on this box (such as a revoke) may not be on disk yet.
+    pub fn store_unsaved(&self) -> bool {
+        self.store_unsaved.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Write an end of authority already applied in memory. A failed write
+    /// leaves it in force here and reports it as not saved yet.
+    fn persist_ending(&self, file: &mut PairingFile) -> Result<(), PairingError> {
+        self.persist(file).map_err(|e| match e {
+            PairingError::Io(message) => PairingError::NotSaved(message),
+            other => other,
+        })
+    }
+
+    fn persist_sealed_once(
+        &self,
+        file: &mut PairingFile,
+        state_seal: Option<&state_seal::StateSealKey>,
         mut clock: impl FnMut() -> i64,
     ) -> Result<(), PairingError> {
         // Owner key changes are recorded with the write that makes them, and
@@ -4985,9 +5032,25 @@ impl PairingService {
                 grant.granted_at = grant.expires_at - length;
             }
         }
+        // Each retry below follows a grant dying while the file was written,
+        // and the prune before it removes that grant: at most one retry per
+        // grant, plus margin. Past that the write is refused, whatever the time.
+        let mut tries = candidate.grants.len() + candidate.front_door_grants.len() + 3;
         loop {
+            tries = tries.checked_sub(1).ok_or_else(|| {
+                tracing::error!("pairing cleanup kept finding ended grants; the store was not written");
+                PairingError::Io("pairing cleanup did not converge".into())
+            })?;
             let now = clock();
             candidate.retain_live_grants(now, self.call_continuity);
+            // Pruning at `now` leaves nothing dead at that same instant; only
+            // time passing during the write may (the retry below). A flag the
+            // prune cannot clear would rewrite this file forever under the
+            // pairing lock: refuse the write instead.
+            if candidate.has_dead_grant(now, self.call_continuity) {
+                tracing::error!("pairing cleanup did not converge; the store was not written");
+                return Err(PairingError::Io("pairing cleanup did not converge".into()));
+            }
             if let Some(key) = state_seal {
                 candidate.seal_state(key);
             }

@@ -1408,7 +1408,7 @@ fn pairing_error_response(e: PairingError) -> BootstrapError {
         PairingError::Malformed(_) => StatusCode::BAD_REQUEST,
         PairingError::UnknownClient | PairingError::UnknownOperation => StatusCode::NOT_FOUND,
         PairingError::OwnerChannelUnavailable => StatusCode::FORBIDDEN,
-        PairingError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        PairingError::Io(_) | PairingError::NotSaved(_) => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::FORBIDDEN,
     };
     (status, e.to_string())

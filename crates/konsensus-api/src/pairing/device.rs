@@ -1218,7 +1218,7 @@ impl PairingService {
         inner.file.device_keys.retain(|k| k.key_id != key_id);
         inner.file.registered_ops.retain(|_, k| k != key_id);
         Self::end_relation_grants(&mut inner, &key.client_id);
-        self.persist(&mut inner.file)?;
+        self.persist_ending(&mut inner.file)?;
         Ok(())
     }
 
