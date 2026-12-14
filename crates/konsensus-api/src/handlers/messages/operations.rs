@@ -3154,6 +3154,39 @@ mod node_state_isolation_tests {
         assert_eq!(stored.settled_msat, 1000, "nothing paid again or topped up");
     }
 
+    /// D7's in-flight variant. No production path reaches it: a price-changed
+    /// refusal is only written after the operation was read as `failed_paid`,
+    /// and that row never reopens. Forced here anyway: over a payment still in
+    /// flight the refusal is the `payment_in_flight` 409, the row and its
+    /// pending delivery are untouched and nothing is settled or paid by it.
+    #[tokio::test]
+    async fn a_price_changed_refusal_over_a_payment_in_flight_changes_nothing() {
+        use konsensus_core::{NodeIdentity, PaymentProof, Recipient, UkmEnvelopeBuilder};
+        let state = crate::test_common::test_state_with_storage(Arc::new(
+            konsensus_storage::SqliteStorage::in_memory().await.unwrap()));
+        let (_, peer) = NodeIdentity::generate().unwrap();
+        let envelope = UkmEnvelopeBuilder::new(1, *state.identity.node_id(), Recipient::Node(*peer.node_id()), vec![1], PaymentProof::new([0; 32], [0; 32], 1000)).build();
+        state.storage.store_message(&envelope).await.unwrap();
+        state.storage.prepare_delivery(&envelope.id, peer.node_id()).await.unwrap();
+        for (i, in_flight) in ["paying", "payment_unknown"].into_iter().enumerate() {
+            let id = format!("price-in-flight-{i}");
+            let mut op = OutboxOperation::prepared(id.clone(), peer.node_id().to_hex(), 1, "request".into());
+            op.message_id = Some(envelope.id.to_hex());
+            assert!(state.storage.insert_outbox_operation(&op).await.unwrap());
+            op.state = in_flight.into();
+            assert!(state.storage.update_outbox_operation(&op).await.unwrap());
+            op.version += 1;
+            let Err(refused) = super::paid_not_delivered(&state, op.clone(), "price_changed").await else {
+                panic!("{in_flight}: a price-changed refusal over a payment in flight was written");
+            };
+            let (status, body) = refused.response_parts();
+            assert_eq!((status, body["code"].as_str()), (axum::http::StatusCode::CONFLICT, Some("payment_in_flight")), "{body}");
+            assert_eq!(state.storage.count_pending_deliveries().await.unwrap(), 1, "{in_flight}: the pending delivery is kept for recovery");
+            let stored = state.storage.get_outbox_operation(&id).await.unwrap().unwrap();
+            assert_eq!((stored.state.as_str(), stored.version, stored.settled_msat), (in_flight, op.version, 0), "{in_flight}: unchanged, nothing settled");
+        }
+    }
+
     #[tokio::test]
     async fn resend_pacing_is_isolated_between_app_states() {
         let a = test_state();
