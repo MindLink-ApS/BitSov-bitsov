@@ -1772,3 +1772,22 @@ async fn refusal_of_an_intact_older_operation_cannot_end_a_newer_offer() {
     ).await.unwrap());
     assert_eq!(fx.state.storage.call_get(&fx.peer, CALL).await.unwrap().unwrap().phase, Phase::Ringing);
 }
+
+/// An invite the contact quotes at 0 goes out free: compose sends a 0-msat
+/// price without paying (no 1000-msat floor; that floor is only for sub-sat
+/// prices above 0). The quote is set before the send, not raced by a loop.
+#[tokio::test]
+async fn an_invite_quoted_at_zero_is_sent_free() {
+    let (fx, token) = prepared().await;
+    fx.state.peer_prices.update_kind_price(fx.peer, 400, 0, 850_000).await;
+    fx.state.peer_prices.update_kind_price(fx.peer, 404, 7_000, 850_000).await;
+    fx.state.peer_prices.update_kind_price(fx.peer, 403, 0, 850_000).await;
+    let body = json!({"v": 1, "call_id": CALL, "sdp": "offer", "media": "audio"});
+    let (status, reply) = fx.call("POST", "/api/v1/messages/compose", Some(json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(), "recipient": fx.peer.to_hex(),
+        "kind": 400, "plaintext": body.to_string(), "max_routing_fee_msat": 0, "wait_ack_ms": 0,
+    })), Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["amount_msat"], 0, "an invite quoted at 0 was charged: {reply}");
+    assert!(reply["paid"].is_null(), "{reply}");
+}
