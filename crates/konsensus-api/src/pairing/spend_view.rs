@@ -172,12 +172,13 @@ impl PairingService {
     }
 
     fn allowance_room_in(&self, inner: &Inner, client_id: &str, now: i64) -> Option<AllowanceRoom> {
-        if !self.standing_allowance_enabled() {
-            return None;
-        }
         let client = inner.file.clients.iter().find(|c| c.client_id == client_id)?;
         let allowance = inner.file.allowances.get(client_id)?;
-        if allowance.epoch != client.epoch || allowance.terms.until <= now {
+        // Shown exactly when it can open a window: a weekly budget an owner
+        // device approved does so with the standing-allowance switch off too.
+        if allowance.terms.until <= now
+            || !self.allowance_opens_windows(inner, client, allowance, now)
+        {
             return None;
         }
         // A rolling daily cap admits at most `daily_msat` in any 24 hours, and

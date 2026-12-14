@@ -1029,6 +1029,25 @@ impl super::PairingService {
             && file.grants.iter().filter(|g| g.op_id == grant.op_id).count() == 1
     }
 
+    /// Whether `allowance` can open spend windows for `client` on this start:
+    /// a console allowance only with `standing_allowance_v1` on, a weekly
+    /// budget an owner device approved with the switch on or off, and either
+    /// only while honoured and bound to this pairing and this node. The spend
+    /// view shows an allowance exactly when this holds.
+    pub(super) fn allowance_opens_windows(
+        &self,
+        inner: &super::Inner,
+        client: &super::PairedClient,
+        allowance: &StandingAllowance,
+        now: i64,
+    ) -> bool {
+        (self.standing_allowance || allowance.owner_approval.is_some())
+            && self.allowance_honoured(inner, client, allowance, now)
+            && allowance.epoch == client.epoch
+            && allowance.identity_fingerprint == inner.identity_fingerprint
+            && client.identity_fingerprint == inner.identity_fingerprint
+    }
+
     /// The allowance on a pairing, as the owner set it.
     pub fn allowance_view(&self, client_id: &str) -> Option<AllowanceView> {
         let now = chrono::Utc::now().timestamp();
@@ -1059,11 +1078,7 @@ impl super::PairingService {
             return Ok(Err(NoWindow::OutsideTerms("only spend opens from an allowance")));
         }
         let observed_before = allowance.observed_at;
-        if !self.allowance_honoured(inner, client, allowance, now)
-            || allowance.epoch != client.epoch
-            || allowance.identity_fingerprint != inner.identity_fingerprint
-            || client.identity_fingerprint != inner.identity_fingerprint
-        {
+        if !self.allowance_opens_windows(inner, client, allowance, now) {
             return Ok(Err(NoWindow::Provenance));
         }
         // A live window the owner wrote (at the console, by device approval

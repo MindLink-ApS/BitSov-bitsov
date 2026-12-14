@@ -958,7 +958,11 @@ impl PairingService {
                 inner.file.replace_grants(&mut grant, self.call_continuity);
                 inner.file.grants.push(grant);
                 if let Err(e) = self.persist(&mut inner.file) {
-                    if !matches!(e, PairingError::MaybeSaved(_)) {
+                    if matches!(e, PairingError::MaybeSaved(_)) {
+                        // The new authority may be on disk, so it stays: the
+                        // approval that granted it is used up, like on success.
+                        Self::consume_approval(&mut inner.owner_approvals, op_id);
+                    } else {
                         inner.file = before;
                     }
                     return Err(e.into());
@@ -1000,7 +1004,11 @@ impl PairingService {
                     }
                 }
                 if let Err(e) = self.persist(&mut inner.file) {
-                    if !matches!(e, PairingError::MaybeSaved(_)) {
+                    if matches!(e, PairingError::MaybeSaved(_)) {
+                        // The new authority may be on disk, so it stays: the
+                        // approval that granted it is used up, like on success.
+                        Self::consume_approval(&mut inner.owner_approvals, op_id);
+                    } else {
                         inner.file = before;
                     }
                     return Err(e.into());
@@ -1033,13 +1041,21 @@ impl PairingService {
                 });
             }
         }
+        Self::consume_approval(&mut inner.owner_approvals, op_id);
         let pending = inner
             .owner_approvals
             .pending
-            .get_mut(op_id)
+            .get(op_id)
             .expect("locked operation");
-        pending.consumed = true;
         Ok(pending.view())
+    }
+
+    /// One signed approval grants its authority once: whenever that authority
+    /// is kept, the approval can't be applied again.
+    fn consume_approval(approvals: &mut OwnerApprovals, op_id: &str) {
+        if let Some(pending) = approvals.pending.get_mut(op_id) {
+            pending.consumed = true;
+        }
     }
 }
 
