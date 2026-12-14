@@ -1940,7 +1940,11 @@ fn a_draw_stopped_after_its_rename_is_undone_on_disk_by_the_next_write() {
     ask(&f, proposal(400_000, 300_000)).unwrap();
     let before = f.svc.snapshot();
     fail_next_write(PersistFault::AfterRename);
-    assert!(ln_payment(&f, "stopped", 100_000).is_err());
+    let refused = ln_payment(&f, "stopped", 100_000);
+    assert!(
+        matches!(&refused, Err(BudgetRefusal::Ledger(m)) if m.starts_with("not saved yet")),
+        "an undone draw is not saved, not maybe saved: {refused:?}"
+    );
     // Checked before any access: the next one takes the undo to disk.
     assert!(f.svc.store_unsaved(), "the disk is ahead of memory");
     assert_eq!(f.svc.snapshot().grants, before.grants, "undone in memory");

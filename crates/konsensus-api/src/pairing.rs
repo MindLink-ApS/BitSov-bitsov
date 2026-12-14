@@ -309,6 +309,8 @@ pub enum PairingError {
     /// or a rebind) is in force on this box, but writing it failed: it may not
     /// be on disk, so a restart could bring back what it ended. Running it
     /// again is safe.
+    /// Also the report of a change that was undone here after its write
+    /// stopped past the rename: the undo is not on disk until the next write.
     #[error("not saved yet: {0}")]
     NotSaved(String),
     /// The new store was put in place but finishing the write failed (the
@@ -363,6 +365,18 @@ impl From<PairingError> for PairingRefusal {
             PairingError::OwnerKeyCooldown { .. } => owner_keys::KEY_COOLDOWN,
         };
         Self::new(error, reason)
+    }
+}
+
+impl PairingError {
+    /// The error to report for a change its caller has just undone: a write
+    /// that may have been saved is not saved once undone here (the next write
+    /// takes the undo to disk).
+    pub(crate) fn undone(self) -> Self {
+        match self {
+            PairingError::MaybeSaved(message) => PairingError::NotSaved(message),
+            other => other,
+        }
     }
 }
 
@@ -3858,7 +3872,7 @@ impl PairingService {
                     if let Some(g) = inner.file.grants.iter_mut().find(|g| g.op_id == op_id) {
                         g.budget = before;
                     }
-                    return Err(BudgetRefusal::Ledger(e.to_string()));
+                    return Err(BudgetRefusal::Ledger(e.undone().to_string()));
                 }
             }
             tracing::warn!(client_id, grant_op_id = %op_id, reason = refusal.reason(), "grant reservation refused");
@@ -3926,7 +3940,7 @@ impl PairingService {
             if let Some(g) = inner.file.grants.iter_mut().find(|g| g.op_id == op_id) {
                 g.budget = before;
             }
-            return Err(BudgetRefusal::Ledger(e.to_string()));
+            return Err(BudgetRefusal::Ledger(e.undone().to_string()));
         }
         // Persistence may have pruned this grant at the expiry boundary.
         // Never return authority for a reservation that did not survive the
@@ -4083,7 +4097,7 @@ impl PairingService {
             if inner.file.grants[idx].budget != before {
                 if let Err(e) = self.persist(&mut inner.file) {
                     inner.file.grants[idx].budget = before;
-                    return Err(BudgetRefusal::Ledger(e.to_string()));
+                    return Err(BudgetRefusal::Ledger(e.undone().to_string()));
                 }
             }
         }

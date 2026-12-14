@@ -89,7 +89,7 @@ impl PairingService {
         let Some(refusal) = refused else { return Ok(()) };
         if let Err(error) = self.persist(&mut inner.file) {
             inner.file = before;
-            return Err(BudgetRefusal::Ledger(error.to_string()));
+            return Err(BudgetRefusal::Ledger(error.undone().to_string()));
         }
         Err(refusal)
     }
@@ -250,7 +250,7 @@ impl PairingService {
         };
         if let Err(error) = self.persist(&mut inner.file) {
             inner.file = before;
-            return Err(BudgetRefusal::Ledger(error.to_string()));
+            return Err(BudgetRefusal::Ledger(error.undone().to_string()));
         }
         // Persistence may have pruned this grant at the expiry boundary.
         let now = chrono::Utc::now().timestamp();
@@ -325,7 +325,7 @@ impl PairingService {
         if let Some(refusal) = budget.close_holds_over_limit(Some((peer, call_id))) {
             if let Err(error) = self.persist(&mut inner.file) {
                 inner.file = before;
-                return Err(CallRenewRefusal::Budget(BudgetRefusal::Ledger(error.to_string())));
+                return Err(CallRenewRefusal::Budget(BudgetRefusal::Ledger(error.undone().to_string())));
             }
             return Err(CallRenewRefusal::Budget(refusal));
         }
@@ -333,7 +333,7 @@ impl PairingService {
             if budget.record_breaker_refusal(&refusal, now) {
                 if let Err(error) = self.persist(&mut inner.file) {
                     inner.file = before;
-                    return Err(CallRenewRefusal::Budget(BudgetRefusal::Ledger(error.to_string())));
+                    return Err(CallRenewRefusal::Budget(BudgetRefusal::Ledger(error.undone().to_string())));
                 }
             }
             tracing::warn!(client_id = client, grant_op_id = %op_id, reason = refusal.reason(), "call hold renewal refused");
@@ -341,7 +341,7 @@ impl PairingService {
         }
         if let Err(error) = self.persist(&mut inner.file) {
             inner.file = before;
-            return Err(CallRenewRefusal::Budget(BudgetRefusal::Ledger(error.to_string())));
+            return Err(CallRenewRefusal::Budget(BudgetRefusal::Ledger(error.undone().to_string())));
         }
         // The renewal is durable. Report the hold as written: with continuity
         // on, a grant whose window closed during the write is kept, still
@@ -482,7 +482,7 @@ impl PairingService {
         if let Some(refusal) = budget.close_holds_over_limit(Some((peer, call_id))) {
             if let Err(error) = self.persist(&mut inner.file) {
                 inner.file = before;
-                return Err(BudgetRefusal::Ledger(error.to_string()));
+                return Err(BudgetRefusal::Ledger(error.undone().to_string()));
             }
             return Err(refusal);
         }
@@ -551,7 +551,7 @@ impl PairingService {
         };
         if let Err(error) = self.persist(&mut inner.file) {
             inner.file = before;
-            return Err(BudgetRefusal::Ledger(error.to_string()));
+            return Err(BudgetRefusal::Ledger(error.undone().to_string()));
         }
         Ok(reservation)
     }

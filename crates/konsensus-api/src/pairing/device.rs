@@ -737,9 +737,12 @@ impl PairingService {
             .retain(|p| !replaced.contains(&p.op_id));
         inner.file.pending_device_keys.push(op.clone());
         if let Err(e) = self.persist(&mut inner.file) {
-            inner.file = before;
-            inner.cancelled_ops = cancelled_before;
-            inner.owner_confirmations.remove(&op.op_id);
+            // A request already on disk is kept, as the disk has it.
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                inner.file = before;
+                inner.cancelled_ops = cancelled_before;
+                inner.owner_confirmations.remove(&op.op_id);
+            }
             return Err(e);
         }
         for id in &replaced {
@@ -984,7 +987,11 @@ impl PairingService {
             .registered_ops
             .insert(op_id.to_string(), key.key_id.clone());
         if let Err(e) = self.persist(&mut inner.file) {
-            inner.file = before;
+            // A device key already on disk is kept: undoing it here would let
+            // a restart pair a device the owner was told failed.
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                inner.file = before;
+            }
             return Err(e);
         }
         inner.owner_confirmations.remove(op_id);
@@ -1142,7 +1149,10 @@ impl PairingService {
             .registered_ops
             .insert(op_id.into(), key.key_id.clone());
         if let Err(e) = self.persist(&mut inner.file) {
-            inner.file = before;
+            // As for an owner-approved key: kept once it may be on disk.
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                inner.file = before;
+            }
             return Err(e);
         }
         inner.owner_confirmations.remove(op_id);

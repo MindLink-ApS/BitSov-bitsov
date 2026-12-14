@@ -1319,8 +1319,13 @@ impl super::PairingService {
         );
         inner.file.allowances.insert(record.client_id.clone(), allowance);
         if let Err(error) = self.persist(&mut inner.file) {
-            inner.file = before;
-            tracing::warn!(%error, "could not store the allowance from a pairing ticket; paired without it");
+            if matches!(error, super::PairingError::MaybeSaved(_)) {
+                // On disk already: keep it, so a restart does not differ.
+                tracing::warn!(%error, "the allowance from a pairing ticket may have been saved; kept");
+            } else {
+                inner.file = before;
+                tracing::warn!(%error, "could not store the allowance from a pairing ticket; paired without it");
+            }
         }
         Ok(record)
     }
