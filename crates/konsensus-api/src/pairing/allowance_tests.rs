@@ -1907,19 +1907,25 @@ fn a_store_from_before_the_paid_identity_record_still_refuses_replays() {
 /// What the box holds in memory and what a restart would load agree.
 fn memory_matches_disk(f: Fixture) -> Fixture {
     let held = f.svc.snapshot();
+    // The disk as written, read before the reopen: opening the store observes
+    // the time again (its sweep), which may be a second later than `held`, so
+    // a reopened mark is not the disk's mark.
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(f.svc.dir().join("clients.json")).unwrap()).unwrap();
     let f = reopen_with(f, true);
     let loaded = f.svc.snapshot();
     assert_eq!(loaded.grants, held.grants, "grants in memory and on disk");
     // `observed_at` is a clock high-water mark that memory raises on access
-    // and saves on the next write, so memory may be a second ahead of the
-    // disk. Compare everything else, and check the disk is never ahead.
+    // and saves on the next write. The disk is never ahead of memory and lags
+    // it by at most the one second a check can cross; a reopen may raise the
+    // mark, never lower it. Every other field must match.
     let mut loaded_allowances = loaded.allowances.clone();
     for (client, a) in loaded_allowances.iter_mut() {
         let h = held.allowances.get(client).map_or(a.observed_at, |h| h.observed_at);
-        assert!(a.observed_at <= h, "disk clock mark ahead of memory for {client}");
-        // Bounded, not only ordered: the mark is saved on every write, so the
-        // disk lags memory by at most the one second a check can cross.
-        assert!(h - a.observed_at <= 1, "disk clock mark {} lags memory {h} for {client}", a.observed_at);
+        let disk = raw["allowances"][client.as_str()]["observed_at"].as_i64().expect("clock mark on disk");
+        assert!(disk <= h, "disk clock mark {disk} ahead of memory {h} for {client}");
+        assert!(h - disk <= 1, "disk clock mark {disk} lags memory {h} for {client}");
+        assert!(a.observed_at >= disk, "a reopen lowered the clock mark for {client}");
         a.observed_at = h;
     }
     assert_eq!(loaded_allowances, held.allowances, "allowances in memory and on disk");
