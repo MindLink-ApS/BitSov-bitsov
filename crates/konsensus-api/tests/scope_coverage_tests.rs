@@ -425,12 +425,39 @@ fn is_cfg_test_pairing_module(pairing: &str, file: &str) -> bool {
         declares
             && lines[i.saturating_sub(2)..i]
                 .iter()
-                .any(|attr| attr.starts_with("#[cfg(") && attr.contains("test") && !attr.contains("not("))
+                .any(|attr| test_only_cfg(attr))
     })
+}
+
+/// Whether `attr` compiles its item only in test builds: exactly
+/// `#[cfg(test)]`, or `#[cfg(all(...))]` with `test` as one of its terms and
+/// no `any(`, `not(` or feature term, any of which could admit a non-test build.
+fn test_only_cfg(attr: &str) -> bool {
+    if attr == "#[cfg(test)]" {
+        return true;
+    }
+    let Some(inner) = attr.strip_prefix("#[cfg(all(").and_then(|r| r.strip_suffix("))]")) else { return false };
+    if inner.contains('(') || inner.contains('=') {
+        return false;
+    }
+    inner.split(',').map(str::trim).any(|term| term == "test")
 }
 
 #[test]
 fn only_cfg_test_store_modules_are_exempt_from_the_front_door_scan() {
+    assert!(test_only_cfg("#[cfg(test)]"));
+    assert!(test_only_cfg("#[cfg(all(test, unix))]"));
+    for wider in [
+        "#[cfg(not(test))]",
+        "#[cfg(any(test, feature = \"x\"))]",
+        "#[cfg(feature = \"testing\")]",
+        "#[cfg(all(feature = \"test\", unix))]",
+        "#[cfg(all(testing, unix))]",
+        "#[cfg(all(unix, any(test, feature = \"x\")))]",
+        "#[cfg(unix)]",
+    ] {
+        assert!(!test_only_cfg(wider), "{wider} can build outside tests");
+    }
     let pairing = std::fs::read_to_string(src_dir().join("pairing.rs")).expect("read pairing.rs");
     assert!(is_cfg_test_pairing_module(&pairing, "crates/konsensus-api/src/pairing/headless_tests.rs"));
     assert!(is_cfg_test_pairing_module(&pairing, "crates/konsensus-api/src/pairing/allowance_tests.rs"));
@@ -440,4 +467,5 @@ fn only_cfg_test_store_modules_are_exempt_from_the_front_door_scan() {
     assert!(!is_cfg_test_pairing_module(&pairing, "crates/konsensus-api/src/handlers/front_door_tests.rs"));
     assert!(!is_cfg_test_pairing_module("mod sneaky_tests;", "crates/konsensus-api/src/pairing/sneaky_tests.rs"));
     assert!(!is_cfg_test_pairing_module("#[cfg(not(test))]\nmod sneaky_tests;", "crates/konsensus-api/src/pairing/sneaky_tests.rs"));
+    assert!(!is_cfg_test_pairing_module("#[cfg(feature = \"testing\")]\nmod sneaky_tests;", "crates/konsensus-api/src/pairing/sneaky_tests.rs"));
 }
