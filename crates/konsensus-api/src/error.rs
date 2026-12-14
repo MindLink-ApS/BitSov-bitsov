@@ -26,7 +26,10 @@ pub enum ApiError {
     #[error("pairing invalid: contested")]
     PairingContested,
     #[error("{source}")]
-    Operation { source: Box<ApiError>, operation_id: String, state: String, payment_hash: Option<String>, retry_allowed: bool },
+    /// `settled_msat` is the stored settled amount, reported as is; `paid` is
+    /// proven from the amounts (see `operations::paid_proven`), never from the
+    /// state name: a free send can end `failed_paid`. `None` proves nothing.
+    Operation { source: Box<ApiError>, operation_id: String, state: String, payment_hash: Option<String>, retry_allowed: bool, settled_msat: i64, paid: Option<bool> },
     #[error("{0}")]
     OperationConflict(&'static str),
     #[error("Lightning is offline or synchronizing; retry when money_ready is true")]
@@ -168,11 +171,12 @@ impl ApiError {
         match self { Self::Reasoned { source, .. } => source.without_reason(), other => other }
     }
     fn response_parts(&self) -> (StatusCode, serde_json::Value) {
-        if let Self::Operation { source, operation_id, state, payment_hash, retry_allowed } = self {
+        if let Self::Operation { source, operation_id, state, payment_hash, retry_allowed, settled_msat, paid } = self {
             let (status, mut body) = source.response_parts();
             body["operation_id"] = operation_id.clone().into(); body["state"] = state.clone().into();
             body["payment_hash"] = serde_json::json!(payment_hash);
             body["accepted"] = false.into(); body["retry_allowed"] = (*retry_allowed).into();
+            body["settled_msat"] = (*settled_msat).into(); body["paid"] = serde_json::json!(paid);
             return (status, body);
         }
         if let Self::OperationConflict(code) = self {
