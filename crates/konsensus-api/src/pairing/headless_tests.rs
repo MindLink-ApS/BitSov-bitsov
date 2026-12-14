@@ -469,7 +469,8 @@ fn a_device_key_stopped_after_its_rename_is_kept_as_registered() {
 #[test]
 fn a_device_key_request_stopped_after_its_rename_is_kept_pending() {
     let dir = tempfile::tempdir().unwrap();
-    let service = service(dir.path());
+    let owner = konsensus_core::OwnerApprovalKey::from_seed(&[7; 64], &[9; 32]).unwrap();
+    let service = service(dir.path()).with_owner_approval_key(owner.verifying_key());
     // The helper pairs the device first; let that write through so the
     // fault lands on the request's own write.
     PERSIST_FAULT_SKIP.with(|n| n.set(1));
