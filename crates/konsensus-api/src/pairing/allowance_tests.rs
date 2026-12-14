@@ -1917,6 +1917,9 @@ fn memory_matches_disk(f: Fixture) -> Fixture {
     for (client, a) in loaded_allowances.iter_mut() {
         let h = held.allowances.get(client).map_or(a.observed_at, |h| h.observed_at);
         assert!(a.observed_at <= h, "disk clock mark ahead of memory for {client}");
+        // Bounded, not only ordered: the mark is saved on every write, so the
+        // disk lags memory by at most the one second a check can cross.
+        assert!(h - a.observed_at <= 1, "disk clock mark {} lags memory {h} for {client}", a.observed_at);
         a.observed_at = h;
     }
     assert_eq!(loaded_allowances, held.allowances, "allowances in memory and on disk");
@@ -2007,4 +2010,41 @@ fn a_restart_before_an_undone_draw_is_rewritten_never_frees_more_to_spend() {
     // No further access: restart straight away, inside the window.
     let f = reopen_with(f, true);
     assert!(day_total(&f) >= before, "counted spent after restart {} < before {before}", day_total(&f));
+}
+
+/// The anti-rollback clock survives a restart: an allowance the node saw
+/// close at a later time T stays closed when the node comes back with its
+/// clock an hour before T, because T was written to disk and `until` is
+/// compared against it.
+#[test]
+fn an_allowance_seen_closed_stays_closed_after_a_restart_with_the_clock_set_back() {
+    let real = now();
+    let until = real + 1_800;
+    let seen = until + 1_800;
+    let f = fixture(true, true, Some(AllowanceTerms { until, ..terms() }));
+    let open_at = |f: &Fixture, at: i64| {
+        let mut inner = f.svc.lock();
+        let client = inner.file.clients.iter().find(|c| c.client_id == f.client).unwrap().clone();
+        f.svc
+            .open_allowance_window(&mut inner, &client, &[Scope::Spend], &proposal(1_000, 1_000), at)
+            .unwrap()
+            .map(|op| op.op_id)
+    };
+    // Observed at T, after `until`: closed.
+    assert_eq!(open_at(&f, seen), Err(NoWindow::Ended));
+    // A clean write, then the disk holds T.
+    {
+        let mut inner = f.svc.lock();
+        f.svc.persist(&mut inner.file).unwrap();
+    }
+    let on_disk = PairingService::open(f._dir.path(), "identity".into(), true).unwrap();
+    assert!(on_disk.lock().file.allowances[&f.client].observed_at >= seen, "T is on disk");
+    drop(on_disk);
+    // Restart with the clock an hour before T (before `until`): still closed.
+    let f = reopen(f, true, true);
+    let back = seen - 3_600;
+    assert!(back < until, "the set-back clock alone would reopen it");
+    assert_eq!(open_at(&f, back), Err(NoWindow::Ended));
+    assert!(!ledger(&f).is_live(back), "closed by the clock it saw, not the clock it reads");
+    assert!(allowance_grants(&f).is_empty(), "no window opened");
 }
