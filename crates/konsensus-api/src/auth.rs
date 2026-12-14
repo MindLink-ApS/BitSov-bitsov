@@ -1012,7 +1012,7 @@ mod tests {
             assert_eq!(serde_json::to_value(scope).unwrap(), serde_json::json!(wire));
             assert_eq!(serde_json::from_value::<Scope>(serde_json::json!(wire)).unwrap(), scope);
             assert!(Scope::all().contains(&scope));
-            assert!(Scope::loopback_only().contains(&scope));
+            assert!(!Scope::loopback_only().contains(&scope), "a loopback token carries no {wire}");
         }
     }
 

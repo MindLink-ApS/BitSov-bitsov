@@ -81,9 +81,16 @@ async fn loopback_token_can_start_full_tier_funding() {
         "funding start must return a funding address, got {json}"
     );
 
-    // The screen then polls this. It must reflect the state just created.
-    let resp = build_router(state)
+    // The screen then polls this with the app's paired token, which reads
+    // the wallet; a loopback token may start funding but not read its state.
+    let resp = build_router(Arc::clone(&state))
         .oneshot(request("GET", "/api/v1/onboarding/state", &tok, ""))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "onboarding state is a wallet read");
+    let wallet = token(vec![Scope::Read, Scope::WalletRead, Scope::Receive]);
+    let resp = build_router(state)
+        .oneshot(request("GET", "/api/v1/onboarding/state", &wallet, ""))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
