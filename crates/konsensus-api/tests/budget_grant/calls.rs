@@ -1776,20 +1776,19 @@ async fn refusal_of_an_intact_older_operation_cannot_end_a_newer_offer() {
 /// An invite the contact quotes at 0 pays exactly the gate's one-sat floor
 /// (`gate::price_with_floor_msat`): every paid kind costs at least 1000 msat,
 /// and less would be refused by the recipient after the payment settled.
-/// Never more than that floor. The quote is set before the send, not raced
-/// by a loop. (Free call signals are the answer and decline only, on the
-/// free-reply switch.)
+/// Never more than that floor. A call price counts only as an answer newer
+/// than its own query (a quote set before the send is refused as
+/// `call_price_unknown`, nothing paid), so the contact answers 0 from the
+/// helper's quote loop. (Free call signals are the answer and decline only,
+/// on the free-reply switch.)
 #[tokio::test]
 async fn an_invite_quoted_at_zero_pays_only_the_one_sat_floor() {
     let (fx, token) = prepared().await;
-    fx.state.peer_prices.update_kind_price(fx.peer, 400, 0, 850_000).await;
-    fx.state.peer_prices.update_kind_price(fx.peer, 404, 7_000, 850_000).await;
-    fx.state.peer_prices.update_kind_price(fx.peer, 403, 0, 850_000).await;
     let body = json!({"v": 1, "call_id": CALL, "sdp": "offer", "media": "audio"});
-    let (status, reply) = fx.call("POST", "/api/v1/messages/compose", Some(json!({
+    let (status, reply) = send_priced(&fx, &token, 0, 7_000, json!({
         "operation_id": uuid::Uuid::new_v4().to_string(), "recipient": fx.peer.to_hex(),
         "kind": 400, "plaintext": body.to_string(), "max_routing_fee_msat": 0, "wait_ack_ms": 0,
-    })), Some(&token)).await;
+    })).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["amount_msat"], 1_000, "a 0 quote pays the one-sat floor, never more: {reply}");
 }
