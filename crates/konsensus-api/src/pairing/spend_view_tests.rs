@@ -170,11 +170,16 @@ fn a_call_block_in_flight_is_held_once() {
 
 #[test]
 fn a_call_past_its_grant_shows_only_what_it_still_holds() {
-    for continuity in [true, false] {
+    // With a block of that call already sent, the grant still continues the
+    // call: it is not merely settling, so the call's end is still shown.
+    for (continuity, block_sent) in [(true, false), (true, true), (false, false)] {
         let fx = fixture(continuity);
         let g = grant(&fx);
         let terms = CallSpendTerms::new(&peer(), "c1", PRICE, 0, 5).unwrap();
         fx.service.reserve_call_spend(&fx.client, fx.epoch, terms, 1_000_000).unwrap();
+        if block_sent {
+            fx.service.draw_call_spend(&fx.client, fx.epoch, &peer(), "c1", 0, PRICE, 0, link("c1-0")).unwrap();
+        }
         let held = own(&fx).held_msat.unwrap();
         let expires_at;
         {
@@ -192,7 +197,7 @@ fn a_call_past_its_grant_shows_only_what_it_still_holds() {
             assert_eq!(view.remaining_msat, Some(0));
             assert_eq!(view.held_msat, Some(held));
             assert_eq!(view.expires_at, None);
-            assert_eq!(view.continues_call_until, Some(expires_at + CALL_CONTINUITY_MAX_SECS));
+            assert_eq!(view.continues_call_until, Some(expires_at + CALL_CONTINUITY_MAX_SECS), "block sent: {block_sent}");
         } else {
             assert_eq!(row, None, "without continuity an expired grant pays nothing");
         }
@@ -711,5 +716,116 @@ fn an_ordinary_payment_already_sent_stays_booked_on_its_grant_through_revoke_and
         assert!(inner.file.grants.iter().filter_map(|g| g.budget.as_ref()).all(|b| !b.pending.contains_key(&payment.id)),
             "{case}: settled, held nowhere");
         assert!(inner.file.grants.iter().all(|g| g.op_id != first), "{case}: then it goes");
+    }
+}
+
+/// A settle whose write fails (as when cleanup cannot converge) keeps the
+/// payment booked in flight, records nothing as unpaid, and books it exactly
+/// once when retried.
+#[test]
+fn a_settle_that_cannot_be_written_stays_in_flight_and_books_once_on_retry() {
+    let fx = fixture(false);
+    let g = grant(&fx);
+    let charge = vec![Charge { recipient: peer(), amount_msat: 10 }];
+    let payment = fx.service.reserve_operation_spend(&fx.client, fx.epoch, charge, link("m")).unwrap();
+    let pending = |fx: &Fx| {
+        let inner = fx.service.lock_without_cleanup();
+        let b = inner.file.grants.iter().find(|x| x.op_id == g.op_id).unwrap().budget.clone().unwrap();
+        (b.pending.contains_key(&payment.id), b.used_msat)
+    };
+    PERSIST_FAULT.with(|f| f.set(Some(PersistFault::BeforeWrite)));
+    assert!(fx.service.try_resolve_spend(&payment, &peer(), 7).is_err());
+    assert_eq!(pending(&fx), (true, 10), "still in flight, nothing booked or released");
+    fx.service.try_resolve_spend(&payment, &peer(), 7).unwrap();
+    assert_eq!(pending(&fx), (false, 7), "booked once at what it cost");
+    fx.service.try_resolve_spend(&payment, &peer(), 7).unwrap();
+    assert_eq!(pending(&fx), (false, 7), "a repeat books nothing more");
+}
+
+/// A revoke whose write fails is refused to its caller, ends the grant in
+/// memory at once (no draw), and is written by the very next access. Only a
+/// restart before that access would find the grant live on disk, as with any
+/// write that fails; the owner was told the revoke failed.
+#[test]
+fn a_revoke_whose_write_fails_fails_closed_and_is_written_by_the_next_access() {
+    let fx = fixture(false);
+    let g = grant(&fx);
+    let on_disk = |fx: &Fx| {
+        let raw = std::fs::read(fx._dir.path().join("pairing").join("clients.json")).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        file["grants"].as_array().unwrap().iter().any(|x| x["op_id"] == g.op_id.as_str())
+    };
+    assert!(on_disk(&fx));
+    PERSIST_FAULT.with(|f| f.set(Some(PersistFault::BeforeWrite)));
+    assert!(fx.service.revoke_grants(Some(&fx.client)).is_err(), "the caller is told it failed");
+    assert!(on_disk(&fx), "the window: the disk still has the grant until the next write");
+    let charge = vec![Charge { recipient: peer(), amount_msat: 1 }];
+    assert_eq!(
+        fx.service.reserve_operation_spend(&fx.client, fx.epoch, charge, link("after")).map(|_| ()),
+        Err(BudgetRefusal::NoGrant),
+        "ended in memory: no draw"
+    );
+    assert!(!on_disk(&fx), "that access wrote the revocation");
+}
+
+/// The store's write retries only while time passes: a prune at `now` clears
+/// every flag `has_dead_grant` raises at that same `now`, so the write's
+/// "did not converge" refusal is unreachable. Each flag alone and all at once,
+/// with and without continuity: a dead grant, a settling grant whose call must
+/// close, an orphaned allowance window, an expired front-door grant.
+#[test]
+fn a_prune_at_an_instant_clears_every_dead_grant_flag_at_that_instant() {
+    for continuity in [false, true] {
+        let fx = fixture(continuity);
+        let g = grant(&fx);
+        let terms = CallSpendTerms::new(&peer(), "c1", PRICE, 0, 5).unwrap();
+        fx.service.reserve_call_spend(&fx.client, fx.epoch, terms, 1_000_000).unwrap();
+        fx.service.draw_call_spend(&fx.client, fx.epoch, &peer(), "c1", 0, PRICE, 0, link("c1-0")).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let base = fx.service.lock_without_cleanup().file.clone();
+        let call_grant = {
+            // Past any continuation: its open call must close, its block in flight keeps it.
+            let mut x = base.grants.iter().find(|x| x.op_id == g.op_id).unwrap().clone();
+            x.expires_at = now - CALL_CONTINUITY_MAX_SECS - 10;
+            x.granted_at = x.expires_at - 60;
+            x
+        };
+        let fresh = |op: &str, expires_at: i64, by: &str| SpendGrant {
+            op_id: op.into(),
+            granted_by: by.into(),
+            granted_at: expires_at - 60,
+            expires_at,
+            budget: Some(GrantBudget::from_terms(&GrantTerms::new(1000))),
+            ended: None,
+            ..call_grant.clone()
+        };
+        let dead = fresh("dead", now - 1, "cli");
+        let orphan = fresh("orphan", now + 600, super::allowance::ALLOWANCE_GRANTED_BY);
+        let front_door = FrontDoorGrant {
+            op_id: "fd".into(),
+            client_id: fx.client.clone(),
+            granted_at: now - 120,
+            expires_at: now - 60,
+            identity_fingerprint: call_grant.identity_fingerprint.clone(),
+            epoch: fx.epoch,
+            granted_by: "cli".into(),
+            revoked: false,
+        };
+        let cases: [(&str, Vec<SpendGrant>, Vec<FrontDoorGrant>); 5] = [
+            ("dead grant", vec![dead.clone()], vec![]),
+            ("call to close", vec![call_grant.clone()], vec![]),
+            ("orphan window", vec![orphan.clone()], vec![]),
+            ("front door", vec![], vec![front_door.clone()]),
+            ("all", vec![dead, call_grant, orphan], vec![front_door]),
+        ];
+        for (name, grants, doors) in cases {
+            let mut file = base.clone();
+            file.grants = grants;
+            file.front_door_grants = doors;
+            let case = format!("{name}, continuity {continuity}");
+            assert!(file.has_dead_grant(now, continuity), "{case}: flagged before the prune");
+            file.retain_live_grants(now, continuity);
+            assert!(!file.has_dead_grant(now, continuity), "{case}: the prune at that instant clears it");
+        }
     }
 }

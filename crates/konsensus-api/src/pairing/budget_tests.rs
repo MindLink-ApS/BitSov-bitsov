@@ -219,6 +219,12 @@ fn simultaneous_first_contact_consumers_get_exactly_one_authorization() {
 }
 
 fn expiry_during_reservation_persistence(live_reads: usize) {
+    expiry_during_reservation_persistence_then(live_reads, false);
+}
+
+/// With `restart`, the store is reopened straight after the refusal, before
+/// any other access could write the rollback: it must already be on disk.
+fn expiry_during_reservation_persistence_then(live_reads: usize, restart: bool) {
     let dir = tempfile::tempdir().unwrap();
     let service = PairingService::open(dir.path(), "identity".into(), true).unwrap();
     let now = chrono::Utc::now().timestamp();
@@ -268,12 +274,32 @@ fn expiry_during_reservation_persistence(live_reads: usize) {
             }
         },
     );
+    if restart {
+        assert_eq!(result, Err(BudgetRefusal::NoGrant));
+        drop(service);
+        // On disk itself, before anything reads it back through a cleanup.
+        let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("pairing").join("clients.json")).unwrap()).unwrap();
+        assert_eq!(disk["grants"], serde_json::json!([]), "no row of the refused reservation on disk");
+        let reopened = PairingService::open(dir.path(), "identity".into(), true).unwrap();
+        assert!(
+            reopened.lock_without_cleanup().file.grants.is_empty(),
+            "the refused reservation was rolled back on disk, not left in flight"
+        );
+        return;
+    }
     assert!(service.reload_from_disk().unwrap().grants.is_empty());
     assert_eq!(
         result,
         Err(BudgetRefusal::NoGrant),
         "expired reservation must not authorize dispatch"
     );
+}
+
+#[test]
+fn a_reservation_refused_at_its_deadline_is_rolled_back_on_disk_before_a_restart() {
+    for live_reads in 1..=3 {
+        expiry_during_reservation_persistence_then(live_reads, true);
+    }
 }
 
 #[test]
