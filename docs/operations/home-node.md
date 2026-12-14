@@ -1062,3 +1062,34 @@ never save the QR URI, ticket code, tokens, mnemonic or signing keys.
 
 A passing automated suite does not substitute for this hardware acceptance run.
 Record PASS only after these checks have been observed on the stated commits.
+
+## Pairing store version 10: the upgrade backup and old pairings
+
+The first start of a version-10 node on an older pairing store copies
+`pairing/clients.json` to `pairing/clients.v9.json.bak` (mode `0600`, the
+exact bytes, sealed records still sealed) before it writes anything, then
+upgrades the store. If that name already holds a different file, the copy goes
+to `clients.v9.<unix-seconds>.json.bak`; a backup is never overwritten. If the
+copy cannot be written, the node refuses to start and the old store is left as
+it was. The startup log names the backup.
+
+Every pairing from before the upgrade becomes `legacy` and keeps exactly what
+it could do: its `read` is stored as `read`, `wallet_read` and
+`messages_read`. A pairing that holds an owner-approved device key for its own
+client id and epoch becomes `owner_device` instead. Review the rest:
+
+    konsensus pair-review --config /path/to/konsensus.toml
+    konsensus pair-mark --client-id <id> --as app --config /path/to/konsensus.toml
+    konsensus pair-mark --client-id <id> --as owner_device --config /path/to/konsensus.toml
+    konsensus pair-narrow --client-id <id> --config /path/to/konsensus.toml
+
+`pair-mark` keeps the pairing's scopes. `pair-narrow` removes `wallet_read` and
+`messages_read` and bumps the pairing's epoch, so every live token for it stops
+at once. A client's name is what it calls itself, not proof of what it is.
+
+A version-9 node refuses a version-10 store ("written by a newer node").
+Going back means stopping the node and copying the backup over
+`clients.json` by hand. Restoring this backup un-revokes every pairing, device
+key and grant revoked since the upgrade, and drops every pairing made after
+it; re-revoke after a restore. Nothing refuses a restored backup. Keep the
+backup until you no longer need a way back, then delete it.

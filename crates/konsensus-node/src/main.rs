@@ -311,6 +311,19 @@ async fn main() -> Result<()> {
         Command::PairWindow { seconds, config } => {
             owner_cmd::cmd_pair_window(&config, seconds).await?;
         }
+        Command::PairReview { config } => {
+            owner_cmd::cmd_pair_review(&config).await?;
+        }
+        Command::PairMark {
+            client_id,
+            kind,
+            config,
+        } => {
+            owner_cmd::cmd_pair_mark(&config, &client_id, &kind).await?;
+        }
+        Command::PairNarrow { client_id, config } => {
+            owner_cmd::cmd_pair_narrow(&config, &client_id).await?;
+        }
         Command::Repair { command } => match command {
             RepairCommand::MarkInitialized { config, confirm } => {
                 owner_cmd::cmd_repair_mark_initialized(&config, confirm)?;

@@ -241,6 +241,7 @@ fn expiry_during_reservation_persistence_then(live_reads: usize, restart: bool) 
             identity_fingerprint: "identity".into(),
             created_at: now,
             last_seen: None,
+            kind: ClientKind::App,
         });
         inner.file.grants.push(SpendGrant {
             owner_approval: None,
@@ -343,6 +344,7 @@ fn a_never_sent_reservation_that_survives_a_restart_is_kept_named_and_authorizes
                 identity_fingerprint: "identity".into(),
                 created_at: now,
                 last_seen: None,
+                kind: ClientKind::App,
             });
             inner.file.grants.push(SpendGrant {
                 owner_approval: None,
@@ -1856,6 +1858,7 @@ fn a_reservation_stopped_after_its_rename_is_undone_and_reported_as_not_saved() 
             identity_fingerprint: "identity".into(),
             created_at: now,
             last_seen: None,
+            kind: ClientKind::App,
         });
         inner.file.grants.push(SpendGrant {
             owner_approval: None,

@@ -420,6 +420,52 @@ pub struct PairedClient {
     pub created_at: i64,
     /// Unix seconds of the last token issuance, if any.
     pub last_seen: Option<i64>,
+    /// What kind of client this pairing is. Absent in files written before
+    /// version 10, which load as [`ClientKind::Legacy`].
+    #[serde(default)]
+    pub kind: ClientKind,
+}
+
+/// What kind of client a pairing is. Set by the node when the pairing is
+/// made, or by the owner at the control socket; never by the client.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientKind {
+    /// One of the owner's own devices: bootstrap, second-device enrollment,
+    /// or a pairing holding an owner-approved device key.
+    OwnerDevice,
+    /// A human app paired through the pairing ceremony or remote access.
+    App,
+    /// An automated client with a narrower default reach. Nothing creates
+    /// this kind yet: step 3 adds the owner path that approves one.
+    Agent,
+    /// Paired before version 10, when no kind was recorded. Keeps exactly
+    /// the reach it had until the owner reviews it.
+    #[default]
+    Legacy,
+}
+
+impl ClientKind {
+    /// The kind a pairing made with `scopes` gets at creation: a first-run
+    /// pairing (it carries `identity`) is the owner's own device, any other
+    /// pairing ceremony makes an app.
+    pub fn for_new_pairing(scopes: &[Scope]) -> Self {
+        if scopes.contains(&Scope::Identity) {
+            ClientKind::OwnerDevice
+        } else {
+            ClientKind::App
+        }
+    }
+
+    /// The wire word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClientKind::OwnerDevice => "owner_device",
+            ClientKind::App => "app",
+            ClientKind::Agent => "agent",
+            ClientKind::Legacy => "legacy",
+        }
+    }
 }
 
 /// An owner-written grant adding a scope to a pairing.
@@ -703,6 +749,16 @@ pub struct PairingFile {
 }
 
 impl PairingFile {
+    /// An owner-approved device key makes the pairing it is bound to (the
+    /// same rule the version-10 upgrade applies) an owner device.
+    fn mark_owner_device(&mut self, key: &DeviceKey) {
+        for client in &mut self.clients {
+            if owner_device_proof_binds(key, client) {
+                client.kind = ClientKind::OwnerDevice;
+            }
+        }
+    }
+
     /// Revoke immediately without forgetting a deletion still owed to disk.
     /// A budgetless grant is inert even if the clock moves backwards. Persist
     /// prunes it from a candidate and only removes our record after success;
@@ -835,7 +891,131 @@ fn close_open_calls(budget: &mut GrantBudget) {
 /// 9: owner device key history (key-change cooldown) and weekly budgets an
 /// owner device approved. An older node must refuse the store: it would drop
 /// the history and could not read a device-approved budget.
-pub const PAIRING_FILE_VERSION: u32 = 9;
+/// 10: pairings carry a kind, and `read` is stored split as `read`,
+/// `wallet_read` and `messages_read`. The first load of an older file keeps a
+/// copy of it ([`V9_BACKUP_FILE`]) before upgrading it (see
+/// [`upgrade_to_v10`]); a version-9 node refuses the upgraded file.
+pub const PAIRING_FILE_VERSION: u32 = 10;
+
+/// The copy of a pre-10 store the upgrade keeps, next to `clients.json`.
+/// Restoring it is a manual owner action (see [`RESTORE_WARNING`]).
+pub const V9_BACKUP_FILE: &str = "clients.v9.json.bak";
+
+/// What restoring the pre-10 backup does, said in the upgrade's log line.
+pub const RESTORE_WARNING: &str = "restoring this backup un-revokes every pairing, device key and \
+                                   grant revoked since the upgrade; re-revoke after a restore";
+
+/// Whether `name` is a backup the version-10 upgrade wrote: [`V9_BACKUP_FILE`]
+/// or its time-suffixed form `clients.v9.<unix_secs>.json.bak`.
+fn is_pre_v10_backup_name(name: &str) -> bool {
+    name.starts_with("clients.v9.") && name.ends_with(".json.bak")
+}
+
+/// Keep `raw`, an older store exactly as it was read from disk, in `dir`
+/// before the upgrade writes anything. Returns the backup's file name.
+///
+/// The bytes are copied as they are: a sealed record stays sealed, and
+/// nothing is decrypted or re-encoded. The copy is written like the store
+/// itself: a temporary file at mode `0600`, fsynced, renamed into place, then
+/// the directory fsynced.
+///
+/// A backup is never overwritten:
+/// - one already holding exactly these bytes is kept and reused, so a start
+///   that stopped after the copy and before the upgrade was written repeats
+///   safely;
+/// - if [`V9_BACKUP_FILE`] holds other bytes, the copy goes to
+///   `clients.v9.<now>.json.bak` instead;
+/// - anything else in the way (a directory, a time-suffixed name already
+///   taken) is an error, and the caller does not start.
+fn keep_pre_v10_backup(dir: &Path, raw: &[u8], now: i64) -> io::Result<String> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_pre_v10_backup_name(&name)
+            && entry.file_type()?.is_file()
+            && std::fs::read(entry.path())? == raw
+        {
+            return Ok(name);
+        }
+    }
+    let name = match std::fs::symlink_metadata(dir.join(V9_BACKUP_FILE)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => V9_BACKUP_FILE.to_string(),
+        Err(e) => return Err(e),
+        Ok(meta) if meta.file_type().is_file() => format!("clients.v9.{now}.json.bak"),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{V9_BACKUP_FILE} exists and is not a regular file"),
+            ))
+        }
+    };
+    let path = dir.join(&name);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{name} exists with other contents; a backup is never overwritten"),
+            ))
+        }
+    }
+    let tmp = dir.join(format!("{name}.tmp"));
+    if let Err(e) = write_protected(&tmp, raw) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fsync_dir_strict(dir)?;
+    Ok(name)
+}
+
+/// Upgrade an older store to version 10 in memory. Returns the number of
+/// records upgraded. The caller has already kept the older bytes.
+///
+/// - A record holding `read` also gets `wallet_read` and `messages_read`,
+///   right after it: together they reach exactly what `read` reached before
+///   the split, so no pairing loses anything.
+/// - A record becomes [`ClientKind::OwnerDevice`] only if the store holds an
+///   owner-approved device key bound to it (see [`owner_device_proof_binds`]);
+///   every other record becomes [`ClientKind::Legacy`] and keeps its reach
+///   until the owner reviews it. A client's name is never consulted.
+fn upgrade_to_v10(file: &mut PairingFile) -> usize {
+    let device_keys = &file.device_keys;
+    for client in &mut file.clients {
+        if let Some(at) = client.scopes.iter().position(|s| *s == Scope::Read) {
+            for (offset, narrow) in [Scope::WalletRead, Scope::MessagesRead].into_iter().enumerate() {
+                if !client.scopes.contains(&narrow) {
+                    let index = (at + 1 + offset).min(client.scopes.len());
+                    client.scopes.insert(index, narrow);
+                }
+            }
+        }
+        client.kind = if device_keys.iter().any(|key| owner_device_proof_binds(key, client)) {
+            ClientKind::OwnerDevice
+        } else {
+            ClientKind::Legacy
+        };
+    }
+    file.clients.len()
+}
+
+/// Whether `key` is an owner-approved device key for exactly this pairing:
+/// the same client id, the same client public key and the same epoch the
+/// owner's approval names, with an approval present. A key for another
+/// client id, an older epoch or a rotated client key proves nothing here.
+///
+/// The approval's signature is not checked at load (the owner key is not
+/// known yet there); it is checked on every use of the key, as before.
+fn owner_device_proof_binds(key: &DeviceKey, client: &PairedClient) -> bool {
+    key.client_id == client.client_id
+        && key.client_pubkey == client.client_pubkey
+        && key.epoch == client.epoch
+        && !key.owner_approval.is_empty()
+}
 
 /// A pending pairing request. Held in memory; the challenge itself lives in the
 /// protected file under `data_dir`, which is the actual control.
@@ -1259,9 +1439,12 @@ impl PairingService {
             }
         }
         let file_path = dir.join("clients.json");
+        // Set when this load upgrades an older store: the backup's file name
+        // and the number of records upgraded, for the log line once written.
+        let mut upgraded: Option<(String, usize)> = None;
         let mut file = if file_path.exists() {
             let raw = std::fs::read(&file_path)?;
-            let parsed: PairingFile = serde_json::from_slice(&raw).map_err(|e| {
+            let mut parsed: PairingFile = serde_json::from_slice(&raw).map_err(|e| {
                 // Fail closed and demand repair. Treating an unreadable pairing
                 // file as "no pairings" would reopen the ceremony on a node
                 // that has a paired client — exactly the state an attacker
@@ -1282,6 +1465,26 @@ impl PairingService {
                     parsed.version,
                     PAIRING_FILE_VERSION
                 )));
+            }
+            if parsed.version < PAIRING_FILE_VERSION {
+                // The copy comes first: nothing is written to this directory
+                // before the older store's bytes are safely kept. If that
+                // fails, the node does not start and the store is untouched.
+                let backup = keep_pre_v10_backup(&dir, &raw, chrono::Utc::now().timestamp())
+                    .map_err(|e| {
+                        PairingError::Io(format!(
+                            "pairing store at {} needs an upgrade from version {} to {}, and \
+                             a copy of it could not be kept first ({e}). Nothing was changed. \
+                             Repair: make sure the pairing directory is writable and that \
+                             {V9_BACKUP_FILE} in it, if present, is a regular file, then start \
+                             again.",
+                            file_path.display(),
+                            parsed.version,
+                            PAIRING_FILE_VERSION
+                        ))
+                    })?;
+                let records = upgrade_to_v10(&mut parsed);
+                upgraded = Some((backup, records));
             }
             parsed
         } else {
@@ -1399,8 +1602,24 @@ impl PairingService {
             chrono::Utc::now().timestamp(),
             false,
         ) && service.file_path.exists();
-        if funding_upgraded || consumed_upgraded || owner_keys_noted || seals_failed {
+        if funding_upgraded
+            || consumed_upgraded
+            || owner_keys_noted
+            || seals_failed
+            || upgraded.is_some()
+        {
             service.persist(&mut service.lock_without_cleanup().file)?;
+        }
+        if let Some((backup, records)) = upgraded {
+            // The file name only: the full path would name the owner's home.
+            tracing::info!(
+                backup = %backup,
+                records,
+                "pairing store upgraded to version {}; the older store was kept as {}. {}",
+                PAIRING_FILE_VERSION,
+                backup,
+                RESTORE_WARNING
+            );
         }
         service.prune_expired_grants()?;
         service.warn_stale_in_flight(chrono::Utc::now().timestamp());
@@ -2204,6 +2423,7 @@ impl PairingService {
             *entry = entry.checked_add(1).ok_or(PairingError::Closed)?;
             *entry
         };
+        let kind = ClientKind::for_new_pairing(&scopes);
         let record = PairedClient {
             client_id: client_id.clone(),
             name: pending.name.clone(),
@@ -2214,6 +2434,7 @@ impl PairingService {
             identity_fingerprint: fingerprint,
             created_at: now,
             last_seen: None,
+            kind,
         };
         inner.file.clients.retain(|c| c.client_id != client_id);
         inner.file.clients.push(record.clone());
@@ -2281,6 +2502,7 @@ impl PairingService {
             identity_fingerprint: String::new(),
             created_at: chrono::Utc::now().timestamp(),
             last_seen: None,
+            kind: ClientKind::for_new_pairing(&bootstrap_pairing_scopes()),
         };
         inner.file.clients.push(record.clone());
         if let Err(error) = self.persist(&mut inner.file) {
@@ -2385,6 +2607,7 @@ impl PairingService {
             identity_fingerprint: fingerprint,
             created_at: now,
             last_seen: None,
+            kind: ClientKind::for_new_pairing(&default_pairing_scopes()),
         };
         inner.file.clients.push(record.clone());
         if let Err(error) = self.persist(&mut inner.file) {
@@ -2832,19 +3055,10 @@ impl PairingService {
         if record.scopes.is_empty() {
             return vec![];
         }
+        // The stored record is the whole base: a store older than version 10
+        // had `read` split into the narrow read scopes when it was loaded
+        // (see `upgrade_to_v10`), so nothing is widened here.
         let mut scopes = record.scopes.clone();
-        // Step-1 rule of the read split: a record that holds `read` also holds
-        // `wallet_read` and `messages_read`, so a v9 record stored as
-        // `[read, receive]` keeps every route it reached before the split.
-        // The store format is unchanged. Step 2 replaces this with the
-        // kind-based upgrade of stored records.
-        if let Some(at) = scopes.iter().position(|s| *s == Scope::Read) {
-            for (offset, narrow) in [Scope::WalletRead, Scope::MessagesRead].into_iter().enumerate() {
-                if !scopes.contains(&narrow) {
-                    scopes.insert((at + 1 + offset).min(scopes.len()), narrow);
-                }
-            }
-        }
         if !self.owner_control_enabled {
             scopes.retain(|s| !grantable_scopes().contains(s));
         }
@@ -2903,6 +3117,84 @@ impl PairingService {
         self.persist_ending(&mut inner.file)?;
         self.notify_authority_change();
         Ok(epoch)
+    }
+
+    /// Pairings still [`ClientKind::Legacy`]: made before version 10 and not
+    /// yet reviewed by the owner. Provisional enrollments are not listed.
+    pub fn legacy_pairings(&self) -> Vec<PairedClient> {
+        self.lock()
+            .file
+            .clients
+            .iter()
+            .filter(|c| c.kind == ClientKind::Legacy && !c.scopes.is_empty())
+            .cloned()
+            .collect()
+    }
+
+    /// Owner review: record that a legacy pairing is an app or one of the
+    /// owner's devices. Its scopes, epoch and grants stay as they are.
+    pub fn mark_legacy_pairing(&self, client_id: &str, kind: ClientKind) -> Result<(), PairingError> {
+        if !matches!(kind, ClientKind::App | ClientKind::OwnerDevice) {
+            return Err(PairingError::Malformed(format!(
+                "a legacy pairing is marked app or owner_device, not {}",
+                kind.as_str()
+            )));
+        }
+        let mut inner = self.lock();
+        let index = Self::legacy_index(&inner, client_id)?;
+        let previous = inner.file.clone();
+        inner.file.clients[index].kind = kind;
+        if let Err(e) = self.persist(&mut inner.file) {
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                inner.file = previous;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Owner review: take `wallet_read` and `messages_read` away from a legacy
+    /// pairing and bump its epoch, so every live token for it dies at once.
+    /// It stays [`ClientKind::Legacy`] with its other scopes; its grants are
+    /// not touched (a grant names the old epoch, so it no longer applies to
+    /// the pairing). Returns the new epoch.
+    pub fn narrow_legacy_pairing(&self, client_id: &str) -> Result<u64, PairingError> {
+        let mut inner = self.lock();
+        // The epoch moves, which retires the pairing's device keys: the same
+        // review as any epoch bump comes first.
+        self.guard_device_removal(&inner, |key| key.client_id == client_id)?;
+        let index = Self::legacy_index(&inner, client_id)?;
+        let record = &mut inner.file.clients[index];
+        record
+            .scopes
+            .retain(|s| !matches!(s, Scope::WalletRead | Scope::MessagesRead));
+        record.epoch += 1;
+        let epoch = record.epoch;
+        inner.file.last_epoch.insert(client_id.to_string(), epoch);
+        self.persist_ending(&mut inner.file)?;
+        self.notify_authority_change();
+        Ok(epoch)
+    }
+
+    /// The index of `client_id`'s record if it is a live legacy pairing.
+    fn legacy_index(inner: &Inner, client_id: &str) -> Result<usize, PairingError> {
+        let index = inner
+            .file
+            .clients
+            .iter()
+            .position(|c| c.client_id == client_id)
+            .ok_or(PairingError::UnknownClient)?;
+        let client = &inner.file.clients[index];
+        if client.scopes.is_empty() {
+            return Err(PairingError::PairingInvalid("provisional".into()));
+        }
+        if client.kind != ClientKind::Legacy {
+            return Err(PairingError::PairingInvalid(format!(
+                "this pairing was already reviewed: it is {}",
+                client.kind.as_str()
+            )));
+        }
+        Ok(index)
     }
 
     /// Remove a pairing entirely, including its grants and token challenges.
@@ -5477,6 +5769,137 @@ fn load_box_transport_key_with_io(
             .ok_or_else(|| io::Error::other("pairing directory has no parent"))?,
     )?;
     Ok(secret)
+}
+
+#[cfg(test)]
+mod store_v10_tests {
+    use super::*;
+
+    fn record(id: &str, scopes: Vec<Scope>) -> PairedClient {
+        PairedClient {
+            client_id: id.into(),
+            name: "Phone".into(),
+            client_pubkey: format!("pub-{id}"),
+            remote_transport_pubkey: None,
+            scopes,
+            epoch: 3,
+            identity_fingerprint: "identity".into(),
+            created_at: 1,
+            last_seen: None,
+            kind: ClientKind::Legacy,
+        }
+    }
+
+    fn device_key(client: &PairedClient) -> DeviceKey {
+        DeviceKey {
+            key_id: format!("key-{}", client.client_id),
+            client_id: client.client_id.clone(),
+            public_key: "04".into(),
+            name: "Phone".into(),
+            registered_at: 1,
+            epoch: client.epoch,
+            client_pubkey: client.client_pubkey.clone(),
+            owner_approval: "00".repeat(64),
+            enrolled_by: "console".into(),
+        }
+    }
+
+    #[test]
+    fn a_v9_record_loads_as_legacy() {
+        let mut value = serde_json::to_value(record("a", vec![Scope::Read])).unwrap();
+        value.as_object_mut().unwrap().remove("kind");
+        let loaded: PairedClient = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.kind, ClientKind::Legacy);
+        for (kind, wire) in [
+            (ClientKind::OwnerDevice, "owner_device"),
+            (ClientKind::App, "app"),
+            (ClientKind::Agent, "agent"),
+            (ClientKind::Legacy, "legacy"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(wire));
+            assert_eq!(kind.as_str(), wire);
+        }
+    }
+
+    #[test]
+    fn the_upgrade_splits_read_in_place_and_keeps_everything_else() {
+        let mut file = PairingFile {
+            clients: vec![
+                record("a", vec![Scope::Read, Scope::Receive]),
+                record("b", vec![Scope::Read, Scope::Receive, Scope::Spend]),
+                record("c", vec![Scope::Receive]),
+                record("d", vec![]),
+            ],
+            ..PairingFile::default()
+        };
+        assert_eq!(upgrade_to_v10(&mut file), 4);
+        let scopes: Vec<_> = file.clients.iter().map(|c| c.scopes.clone()).collect();
+        assert_eq!(
+            scopes,
+            vec![
+                vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead, Scope::Receive],
+                vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead, Scope::Receive, Scope::Spend],
+                vec![Scope::Receive],
+                vec![],
+            ]
+        );
+        assert!(file.clients.iter().all(|c| c.kind == ClientKind::Legacy));
+        // A second pass changes nothing.
+        let once = file.clone();
+        upgrade_to_v10(&mut file);
+        assert_eq!(file, once);
+    }
+
+    #[test]
+    fn owner_device_needs_a_device_key_bound_to_this_exact_pairing() {
+        let bound = record("bound", vec![Scope::Read]);
+        let other = record("other", vec![Scope::Read]);
+        let stale = record("stale", vec![Scope::Read]);
+        let unsigned = record("unsigned", vec![Scope::Read]);
+        let mut stale_key = device_key(&stale);
+        stale_key.epoch -= 1;
+        let mut unsigned_key = device_key(&unsigned);
+        unsigned_key.owner_approval.clear();
+        // A key approved for another client id proves nothing about `other`,
+        // even when it carries `other`'s public key and epoch.
+        let mut foreign_key = device_key(&other);
+        foreign_key.client_id = bound.client_id.clone();
+        let mut file = PairingFile {
+            clients: vec![bound.clone(), other, stale, unsigned],
+            device_keys: vec![device_key(&bound), foreign_key, stale_key, unsigned_key],
+            ..PairingFile::default()
+        };
+        upgrade_to_v10(&mut file);
+        let kinds: Vec<_> = file.clients.iter().map(|c| (c.client_id.as_str(), c.kind)).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("bound", ClientKind::OwnerDevice),
+                ("other", ClientKind::Legacy),
+                ("stale", ClientKind::Legacy),
+                ("unsigned", ClientKind::Legacy),
+            ]
+        );
+
+        // The device-key approval paths apply the same rule.
+        let mut file = PairingFile {
+            clients: vec![record("x", vec![Scope::Read]), record("y", vec![Scope::Read])],
+            ..PairingFile::default()
+        };
+        let key = device_key(&file.clients[0]);
+        file.mark_owner_device(&key);
+        assert_eq!(file.clients[0].kind, ClientKind::OwnerDevice);
+        assert_eq!(file.clients[1].kind, ClientKind::Legacy);
+    }
+
+    #[test]
+    fn new_pairings_are_apps_unless_they_are_the_first_run_pairing() {
+        assert_eq!(ClientKind::for_new_pairing(&default_pairing_scopes()), ClientKind::App);
+        assert_eq!(
+            ClientKind::for_new_pairing(&bootstrap_pairing_scopes()),
+            ClientKind::OwnerDevice
+        );
+    }
 }
 
 #[cfg(test)]

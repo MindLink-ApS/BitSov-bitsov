@@ -1934,3 +1934,16 @@ fn a_second_device_key_stopped_after_its_rename_is_kept() {
         "on disk too"
     );
 }
+
+#[test]
+fn a_second_device_pairing_is_an_owner_device_from_the_start() {
+    let f = Fixture::new();
+    assert_eq!(f.owner.kind, ClientKind::App, "a ticket remote pairing is an app");
+    let (c, op) = f.confirmed(2);
+    assert_eq!(c.kind, ClientKind::OwnerDevice, "the provisional record already is");
+    let sig = sign(&f.key, &f.message(&op, false));
+    f.approve(&op, &sig).unwrap();
+    let enrolled = f.svc.validate_remote_transport(&[2; 32]).unwrap();
+    assert_eq!(enrolled.kind, ClientKind::OwnerDevice);
+    assert_eq!(enrolled.scopes, default_pairing_scopes());
+}

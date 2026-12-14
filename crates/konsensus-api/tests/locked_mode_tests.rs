@@ -96,6 +96,7 @@ impl Fixture {
                 identity_fingerprint: fingerprint.clone(),
                 created_at: 1,
                 last_seen: None,
+                kind: konsensus_api::pairing::ClientKind::App,
             });
         }
         std::fs::create_dir(dir.path().join("pairing")).unwrap();

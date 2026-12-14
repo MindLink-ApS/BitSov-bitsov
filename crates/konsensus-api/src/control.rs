@@ -56,8 +56,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::pairing::{
-    grant_confirmation_phrase, replacement_confirmation_phrase, write_protected, PairingError,
-    PairingService,
+    grant_confirmation_phrase, replacement_confirmation_phrase, write_protected, ClientKind,
+    PairingError, PairingService,
 };
 use crate::spend_budget::{self, GrantTerms, GrantView};
 
@@ -206,6 +206,23 @@ pub enum ControlRequest {
         /// Window length in seconds.
         seconds: u64,
     },
+    /// List the pairings made before store version 10 that the owner has
+    /// not reviewed yet (kind `legacy`).
+    PairingsReview,
+    /// Owner review: mark a legacy pairing as an app or an owner device.
+    /// Its scopes are unchanged.
+    PairingMark {
+        /// Legacy pairing to mark.
+        client_id: String,
+        /// `app` or `owner_device`.
+        kind: ClientKind,
+    },
+    /// Owner review: take `wallet_read` and `messages_read` from a legacy
+    /// pairing and bump its epoch, so its live tokens die.
+    PairingNarrow {
+        /// Legacy pairing to narrow.
+        client_id: String,
+    },
 }
 
 /// A response to the owner CLI.
@@ -221,6 +238,11 @@ pub enum ControlResponse {
     /// The owner device keys and the confirmation state of the upgrade pause.
     OwnerDevices {
         review: crate::pairing::owner_keys::OwnerDeviceReview,
+    },
+    /// Legacy pairings awaiting the owner's review.
+    PairingsReview {
+        /// Each legacy pairing, without keys.
+        pairings: Vec<LegacyPairingSummary>,
     },
     /// Current pairing state.
     Status {
@@ -308,6 +330,21 @@ pub struct ClientSummary {
     pub scopes: Vec<String>,
     /// Revocation epoch.
     pub epoch: u64,
+}
+
+/// A legacy pairing as the owner reviews it. Carries no key material.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LegacyPairingSummary {
+    /// Client id.
+    pub client_id: String,
+    /// Name the client gave itself: a hint, never proof of what it is.
+    pub name: String,
+    /// Unix seconds when the pairing was confirmed.
+    pub created_at: i64,
+    /// Unix seconds of its last token issuance, if any.
+    pub last_seen: Option<i64>,
+    /// Scopes the pairing carries.
+    pub scopes: Vec<String>,
 }
 
 /// What the owner-approval key signs for one device registration.
@@ -746,6 +783,41 @@ pub fn handle(ctx: &ControlContext, req: ControlRequest) -> ControlResponse {
             let until = service.open_pairing_window(std::time::Duration::from_secs(seconds));
             ControlResponse::Ok {
                 detail: format!("pairing window open until {}", utc_and_unix(until)),
+            }
+        }
+        ControlRequest::PairingsReview => ControlResponse::PairingsReview {
+            pairings: service
+                .legacy_pairings()
+                .into_iter()
+                .map(|c| LegacyPairingSummary {
+                    scopes: c.scopes.iter().map(|s| s.as_str().to_string()).collect(),
+                    client_id: c.client_id,
+                    name: c.name,
+                    created_at: c.created_at,
+                    last_seen: c.last_seen,
+                })
+                .collect(),
+        },
+        ControlRequest::PairingMark { client_id, kind } => {
+            match service.mark_legacy_pairing(&client_id, kind) {
+                Ok(()) => ControlResponse::Ok {
+                    detail: format!(
+                        "marked pairing {client_id} as {}; its scopes are unchanged",
+                        kind.as_str()
+                    ),
+                },
+                Err(e) => error(e),
+            }
+        }
+        ControlRequest::PairingNarrow { client_id } => {
+            match service.narrow_legacy_pairing(&client_id) {
+                Ok(epoch) => ControlResponse::Ok {
+                    detail: format!(
+                        "narrowed pairing {client_id}: wallet_read and messages_read removed, \
+                         epoch bumped to {epoch}; every outstanding token for it is now rejected"
+                    ),
+                },
+                Err(e) => error(e),
             }
         }
     }
@@ -1388,6 +1460,11 @@ fn encode_request(req: &ControlRequest) -> Result<Zeroizing<Vec<u8>>, serde_json
             keep_pairing,
         } => fields!("revoke", client_id, keep_pairing),
         ControlRequest::OpenWindow { seconds } => fields!("open-window", seconds),
+        ControlRequest::PairingsReview => fields!("pairings-review"),
+        ControlRequest::PairingMark { client_id, kind } => {
+            fields!("pairing-mark", client_id, kind)
+        }
+        ControlRequest::PairingNarrow { client_id } => fields!("pairing-narrow", client_id),
     }
     map.end()?;
     Ok(bytes)
@@ -1565,6 +1642,10 @@ mod wire_tests {
             r#"{"op":"approve-replacement","op_id":"test","confirmation":"yes","mnemonic":"abandon \" \\ \n about"}"#,
             r#"{"op":"revoke","client_id":"client","keep_pairing":false}"#,
             r#"{"op":"open-window","seconds":60}"#,
+            r#"{"op":"pairings-review"}"#,
+            r#"{"op":"pairing-mark","client_id":"client","kind":"app"}"#,
+            r#"{"op":"pairing-mark","client_id":"client","kind":"owner_device"}"#,
+            r#"{"op":"pairing-narrow","client_id":"client"}"#,
         ];
         for fixture in fixtures {
             let request: ControlRequest = serde_json::from_str(fixture).unwrap();

@@ -1157,6 +1157,73 @@ pub async fn cmd_pair_window(config_path: &Path, seconds: u64) -> Result<()> {
     report(send(config_path, ControlRequest::OpenWindow { seconds }).await?)
 }
 
+/// `konsensus pair-review` — the pairings made before the version-10 store
+/// that the owner has not reviewed yet.
+pub async fn cmd_pair_review(config_path: &Path) -> Result<()> {
+    match send(config_path, ControlRequest::PairingsReview).await? {
+        ControlResponse::PairingsReview { pairings } => {
+            if pairings.is_empty() {
+                safe_println!("no pairings to review");
+            }
+            for p in &pairings {
+                let last_seen = p
+                    .last_seen
+                    .map(|t| format!("{t} ({})", utc_iso8601(t)))
+                    .unwrap_or_else(|| "never".into());
+                safe_println!(
+                    "LEGACY client {}  name={:?}  paired_at={} ({})  last_seen={}  scopes={}\n  \
+                     keep it with: konsensus pair-mark --client-id {} --as app (or --as owner_device)\n  \
+                     narrow it with: konsensus pair-narrow --client-id {}",
+                    p.client_id,
+                    p.name,
+                    p.created_at,
+                    utc_iso8601(p.created_at),
+                    last_seen,
+                    p.scopes.join("+"),
+                    p.client_id,
+                    p.client_id
+                );
+            }
+            Ok(())
+        }
+        other => report(other),
+    }
+}
+
+/// `konsensus pair-mark --client-id <id> --as app|owner_device` — record what
+/// a legacy pairing is; its scopes stay the same.
+pub async fn cmd_pair_mark(config_path: &Path, client_id: &str, kind: &str) -> Result<()> {
+    let kind = match kind {
+        "app" => konsensus_api::pairing::ClientKind::App,
+        "owner_device" => konsensus_api::pairing::ClientKind::OwnerDevice,
+        other => anyhow::bail!("--as takes app or owner_device, not {other:?}"),
+    };
+    report(
+        send(
+            config_path,
+            ControlRequest::PairingMark {
+                client_id: client_id.to_string(),
+                kind,
+            },
+        )
+        .await?,
+    )
+}
+
+/// `konsensus pair-narrow --client-id <id>` — take wallet and message reads
+/// from a legacy pairing and end its live tokens.
+pub async fn cmd_pair_narrow(config_path: &Path, client_id: &str) -> Result<()> {
+    report(
+        send(
+            config_path,
+            ControlRequest::PairingNarrow {
+                client_id: client_id.to_string(),
+            },
+        )
+        .await?,
+    )
+}
+
 /// `konsensus repair mark-initialized` — finish an interrupted transition.
 ///
 /// Writes the marker and nothing else, and only when identity material is

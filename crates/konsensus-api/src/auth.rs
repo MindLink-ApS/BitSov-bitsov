@@ -490,9 +490,9 @@ impl AuthUser {
 
 /// Whether the caller behind `binding` is an agent-kind pairing.
 ///
-/// Step 1 of the scope split: no pairing kind exists yet, so nothing is an
-/// agent and this is always false. Step 3 reads it from the pairing record's
-/// kind. Both [`expand_legacy_read`] and the [`NotAgent`] guard take their
+/// Pairings carry a kind from store version 10, but nothing creates an
+/// agent-kind pairing before step 3, so this is always false. Step 3 reads it
+/// from the pairing record's kind. Both [`expand_legacy_read`] and the [`NotAgent`] guard take their
 /// answer from here, so the two cannot disagree.
 pub fn caller_is_agent(_binding: Option<&PairingBinding>) -> bool {
     false

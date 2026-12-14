@@ -221,6 +221,8 @@ impl PairingService {
             identity_fingerprint: inner.identity_fingerprint.clone(),
             created_at: now,
             last_seen: None,
+            // Enrollment completes only with the owner's approval of its key.
+            kind: super::ClientKind::OwnerDevice,
         };
         inner.file.clients.push(record.clone());
         inner.second_device.provisional.insert(
@@ -712,13 +714,14 @@ impl PairingService {
             enrolled_by,
         };
         let before = inner.file.clone();
-        inner
+        let client = inner
             .file
             .clients
             .iter_mut()
             .find(|c| c.client_id == op.client_id)
-            .unwrap()
-            .scopes = super::default_pairing_scopes();
+            .unwrap();
+        client.scopes = super::default_pairing_scopes();
+        client.kind = super::ClientKind::OwnerDevice;
         inner.file.device_keys.push(key.clone());
         inner
             .file

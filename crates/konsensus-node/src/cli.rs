@@ -542,6 +542,42 @@ pub enum Command {
         config: PathBuf,
     },
 
+    /// List pairings made before the version-10 store that you have not
+    /// reviewed yet: name, when paired, last seen, and what they can read.
+    PairReview {
+        /// Path to the configuration file.
+        #[arg(short, long, default_value = "konsensus.toml")]
+        config: PathBuf,
+    },
+
+    /// Mark a reviewed pairing as an app or one of your devices. What it can
+    /// do stays the same.
+    PairMark {
+        /// Pairing to mark.
+        #[arg(long)]
+        client_id: String,
+
+        /// What the pairing is.
+        #[arg(long = "as", value_parser = ["app", "owner_device"])]
+        kind: String,
+
+        /// Path to the configuration file.
+        #[arg(short, long, default_value = "konsensus.toml")]
+        config: PathBuf,
+    },
+
+    /// Take wallet and message reads away from a reviewed pairing. Its live
+    /// tokens stop working at once; it must sign in again.
+    PairNarrow {
+        /// Pairing to narrow.
+        #[arg(long)]
+        client_id: String,
+
+        /// Path to the configuration file.
+        #[arg(short, long, default_value = "konsensus.toml")]
+        config: PathBuf,
+    },
+
     /// Repair a data directory the node refused to start from (#76).
     Repair {
         #[command(subcommand)]
@@ -1128,6 +1164,33 @@ mod second_device_console_tests {
             vec!["device", "revoke"],
             vec!["device", "revoke", "--key", "a", "--approved-by", "b"],
             vec!["device", "revoke", "--key", "a", "--keep", "a"],
+        ] {
+            assert!(
+                Cli::try_parse_from([vec!["konsensus"], args.clone()].concat()).is_err(),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_pairing_review_arguments() {
+        for args in [
+            vec!["pair-review"],
+            vec!["pair-mark", "--client-id", "c", "--as", "app"],
+            vec!["pair-mark", "--client-id", "c", "--as", "owner_device"],
+            vec!["pair-narrow", "--client-id", "c"],
+        ] {
+            assert!(
+                Cli::try_parse_from([vec!["konsensus"], args.clone()].concat()).is_ok(),
+                "{args:?}"
+            );
+        }
+        // Marking keeps what a pairing has; the narrower kind is not chosen here.
+        for args in [
+            vec!["pair-mark", "--client-id", "c", "--as", "agent"],
+            vec!["pair-mark", "--client-id", "c", "--as", "legacy"],
+            vec!["pair-mark", "--client-id", "c"],
+            vec!["pair-narrow"],
         ] {
             assert!(
                 Cli::try_parse_from([vec!["konsensus"], args.clone()].concat()).is_err(),

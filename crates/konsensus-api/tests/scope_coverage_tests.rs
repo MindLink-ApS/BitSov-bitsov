@@ -667,3 +667,37 @@ fn narrow_read_scopes_and_the_agent_guard_are_declared() {
         assert!(!src.contains("fn expand_legacy_read("), "{file} defines a second read expansion");
     }
 }
+
+/// §3.1: pairing creation takes its scopes from `default_pairing_scopes` or
+/// `bootstrap_pairing_scopes` only. A scope list written out by hand (as
+/// `create_remote_pairing_locked` and `complete_second_locked` once had)
+/// misses the next scope added to the defaults. Outside those two functions,
+/// no `vec![…]` in the pairing creation sources may name `Scope::Read`.
+#[test]
+fn pairing_creation_takes_scopes_from_the_shared_functions() {
+    for file in ["src/pairing.rs", "src/pairing/second_device.rs"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let mut src = std::fs::read_to_string(&path).expect("read pairing source");
+        for allowed in ["default_pairing_scopes", "bootstrap_pairing_scopes"] {
+            let Some(at) = src.find(&format!("pub fn {allowed}(")) else {
+                assert!(file != "src/pairing.rs", "{file}: `{allowed}` not found (renamed?)");
+                continue;
+            };
+            let body = function_body(&src, at);
+            src = src.replacen(&body, "", 1);
+        }
+        let flat: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+        let hand_written: Vec<&str> = flat
+            .match_indices("vec![")
+            .map(|(at, _)| {
+                let rest = &flat[at..];
+                &rest[..rest.find(']').map_or(rest.len(), |end| end + 1)]
+            })
+            .filter(|list| list.contains("Scope::Read,") || list.contains("Scope::Read]"))
+            .collect();
+        assert!(
+            hand_written.is_empty(),
+            "{file} writes a pairing scope list by hand; use default_pairing_scopes(): {hand_written:?}"
+        );
+    }
+}

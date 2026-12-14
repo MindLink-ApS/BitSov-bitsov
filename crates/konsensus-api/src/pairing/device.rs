@@ -506,6 +506,7 @@ impl PairingService {
         {
             return Err(PairingError::OwnerChannelUnavailable);
         }
+        inner.file.mark_owner_device(&record);
         inner.file.device_keys.push(record);
         self.persist(&mut inner.file)?;
         Ok(())
@@ -1014,6 +1015,7 @@ impl PairingService {
         let before = inner.file.clone();
         inner.file.pending_device_keys.retain(|p| p.op_id != op_id);
         inner.file.device_keys.retain(|k| k.key_id != key.key_id);
+        inner.file.mark_owner_device(&key);
         inner.file.device_keys.push(key.clone());
         inner
             .file
@@ -1176,6 +1178,7 @@ impl PairingService {
         };
         let before = inner.file.clone();
         inner.file.pending_device_keys.retain(|p| p.op_id != op_id);
+        inner.file.mark_owner_device(&key);
         inner.file.device_keys.push(key.clone());
         inner
             .file

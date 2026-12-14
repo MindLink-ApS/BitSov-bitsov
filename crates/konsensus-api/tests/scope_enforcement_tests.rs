@@ -17,6 +17,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{test_router as build_router, test_state};
 use konsensus_api::auth::{self, Scope};
+use konsensus_api::pairing::ClientKind;
 use tower::ServiceExt;
 
 type Route = (&'static str, &'static str, &'static str); // method, uri, body
@@ -368,13 +369,17 @@ fn paired_node() -> Paired {
 
 impl Paired {
     fn token(&self, scopes: Vec<Scope>) -> String {
+        self.token_at(self.epoch, scopes)
+    }
+
+    fn token_at(&self, epoch: u64, scopes: Vec<Scope>) -> String {
         let node_hex = self.state.identity.node_id().to_hex();
         auth::create_paired_token(
             &node_hex,
             &self.state.jwt_secret,
             scopes,
             &self.client_id,
-            self.epoch,
+            epoch,
             &konsensus_api::pairing::identity_fingerprint(&node_hex),
         )
         .unwrap()
@@ -457,37 +462,57 @@ async fn an_unpaired_read_token_keeps_wallet_and_message_routes() {
     }
 }
 
-/// P1-A pin: a v9 store record holding only `[read, receive]`, and a token
-/// minted against it as `[read, receive]`, still reach a wallet route and a
-/// message route. The record is written as an old node wrote it; the store
-/// version is not changed.
-#[tokio::test]
-async fn a_v9_read_receive_pairing_keeps_wallet_and_message_routes() {
-    let Paired { _dir: dir, state, client_id, epoch } = paired_node();
-    // Close the store before editing it, as a node upgrade would find it.
-    drop(state);
+// ─── Store v10: the one-way upgrade of a v9 store, and the owner review ───
 
-    let path = dir.path().join("pairing/clients.json");
+const STORE: &str = "pairing/clients.json";
+const SPENDER: &str = "v9-spender";
+
+/// Rewrite the paired node's store as a version-9 node left it: version 9,
+/// no `kind`, `read` not split. The paired client holds `[read, receive]`
+/// and a second record (`SPENDER`) holds `[read, receive, spend]`. Returns
+/// the exact bytes on disk.
+fn write_v9_store(dir: &std::path::Path) -> Vec<u8> {
+    let path = dir.join(STORE);
     let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(file["version"], 9, "this pin is for the v9 store: {}", file["version"]);
-    file["clients"][0]["scopes"] = serde_json::json!(["read", "receive"]);
-    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    file["version"] = 9.into();
+    let mut spender = file["clients"][0].clone();
+    spender["client_id"] = SPENDER.into();
+    spender["client_pubkey"] = "00".repeat(32).into();
+    spender.as_object_mut().unwrap().remove("remote_transport_pubkey");
+    spender["scopes"] = serde_json::json!(["read", "receive", "spend"]);
+    let clients = file["clients"].as_array_mut().unwrap();
+    clients[0]["scopes"] = serde_json::json!(["read", "receive"]);
+    clients.push(spender);
+    for client in clients.iter_mut() {
+        client.as_object_mut().unwrap().remove("kind");
+    }
+    let bytes = serde_json::to_vec_pretty(&file).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    bytes
+}
 
-    let base = test_state();
-    let node_hex = base.identity.node_id().to_hex();
-    let service = konsensus_api::pairing::PairingService::open(
-        dir.path(),
+/// Open the store in `dir` as a starting node does.
+fn open_store(
+    dir: &std::path::Path,
+) -> Result<konsensus_api::pairing::PairingService, konsensus_api::pairing::PairingError> {
+    let node_hex = test_state().identity.node_id().to_hex();
+    konsensus_api::pairing::PairingService::open(
+        dir,
         konsensus_api::pairing::identity_fingerprint(&node_hex),
         false,
     )
-    .unwrap()
-    .without_stdout_code();
-    assert_eq!(
-        service.validate_remote_transport(&[41; 32]).unwrap().scopes,
-        vec![Scope::Read, Scope::Receive],
-        "the stored record keeps its v9 scopes"
-    );
-    let reopened = Paired {
+    .map(|service| service.without_stdout_code())
+}
+
+/// A node serving `service`, for the pairing `client_id` at `epoch`.
+fn serve(
+    dir: tempfile::TempDir,
+    service: konsensus_api::pairing::PairingService,
+    client_id: String,
+    epoch: u64,
+) -> Paired {
+    let base = test_state();
+    Paired {
         _dir: dir,
         state: std::sync::Arc::new(konsensus_api::state::AppState {
             pairing: Some(std::sync::Arc::new(service)),
@@ -495,12 +520,368 @@ async fn a_v9_read_receive_pairing_keeps_wallet_and_message_routes() {
         }),
         client_id,
         epoch,
-    };
-    let token = reopened.token(vec![Scope::Read, Scope::Receive]);
+    }
+}
+
+/// The paired node, closed, with its store rewritten as v9 and then opened
+/// (and so upgraded). Returns the node and the v9 bytes.
+fn upgraded_node() -> (Paired, Vec<u8>) {
+    let Paired { _dir: dir, state, client_id, epoch } = paired_node();
+    drop(state);
+    let v9 = write_v9_store(dir.path());
+    let service = open_store(dir.path()).unwrap();
+    (serve(dir, service, client_id, epoch), v9)
+}
+
+/// Every backup the upgrade wrote, by file name, with its bytes.
+fn backups(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut found: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir.join("pairing"))
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (name.starts_with("clients.v9.") && name.ends_with(".json.bak"))
+                .then(|| (name, std::fs::read(entry.path()).unwrap()))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn record(node: &Paired, client_id: &str) -> konsensus_api::pairing::PairedClient {
+    node.state
+        .pairing
+        .as_ref()
+        .unwrap()
+        .list_clients()
+        .into_iter()
+        .find(|c| c.client_id == client_id)
+        .unwrap()
+}
+
+fn control_ctx(node: &Paired) -> konsensus_api::control::ControlContext {
+    let service = node.state.pairing.clone().unwrap();
+    let dir = node._dir.path();
+    konsensus_api::control::ControlContext {
+        identity_fingerprint: service.bound_fingerprint(),
+        service,
+        data_dir: dir.to_path_buf(),
+        mnemonic_path: dir.join("mnemonic.txt"),
+        replacement_guard: konsensus_api::control::ReplacementGuard {
+            layout: konsensus_api::bootstrap::DataDirLayout::new(dir),
+            uses_identity_derived_keys: false,
+            has_identity_passphrase: false,
+        },
+    }
+}
+
+/// P1-A and the v10 upgrade: a v9 store whose pairing holds only
+/// `[read, receive]` loads as version 10 with every record `legacy` and
+/// `read` split in place, keeps a byte-exact `0600` backup, and a token
+/// minted as `[read, receive]` still reaches a wallet route and a message
+/// route.
+#[tokio::test]
+async fn a_v9_read_receive_pairing_keeps_wallet_and_message_routes() {
+    let (node, v9) = upgraded_node();
+    let durable = node.state.pairing.as_ref().unwrap().reload_from_disk().unwrap();
+    assert_eq!(durable.version, 10);
+    assert_eq!(konsensus_api::pairing::PAIRING_FILE_VERSION, 10);
+    let upgraded: Vec<_> = durable
+        .clients
+        .iter()
+        .map(|c| (c.client_id.as_str(), c.kind, c.scopes.clone()))
+        .collect();
+    assert_eq!(
+        upgraded,
+        vec![
+            (
+                node.client_id.as_str(),
+                ClientKind::Legacy,
+                vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead, Scope::Receive]
+            ),
+            (
+                SPENDER,
+                ClientKind::Legacy,
+                vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead, Scope::Receive, Scope::Spend]
+            ),
+        ]
+    );
+    let on_disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(node._dir.path().join(STORE)).unwrap()).unwrap();
+    assert_eq!(on_disk["clients"][0]["kind"], "legacy", "the kind is written: {on_disk}");
+    assert_eq!(
+        backups(node._dir.path()),
+        vec![(konsensus_api::pairing::V9_BACKUP_FILE.to_string(), v9)],
+        "one backup, byte for byte the v9 store"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let backup = node._dir.path().join("pairing").join(konsensus_api::pairing::V9_BACKUP_FILE);
+        assert_eq!(std::fs::metadata(backup).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    let token = node.token(vec![Scope::Read, Scope::Receive]);
     for uri in ["/api/v1/payments/balance", "/api/v1/messages", "/api/v1/pair/grant"] {
-        let (status, text) = reopened.call(Mount::Local, "GET", uri, &token, "").await;
+        let (status, text) = node.call(Mount::Local, "GET", uri, &token, "").await;
         assert_eq!(status, StatusCode::OK, "{uri}: {text}");
     }
+}
+
+/// A backup that cannot be written refuses the start, and the v9 store is
+/// left exactly as it was.
+#[tokio::test]
+async fn a_backup_that_cannot_be_written_refuses_the_start_and_leaves_the_v9_store() {
+    let Paired { _dir: dir, state, .. } = paired_node();
+    drop(state);
+    let v9 = write_v9_store(dir.path());
+    // Something that is not a backup sits where the backup goes.
+    std::fs::create_dir(dir.path().join("pairing").join(konsensus_api::pairing::V9_BACKUP_FILE)).unwrap();
+
+    let error = open_store(dir.path()).err().expect("the start is refused").to_string();
+    assert!(error.contains("could not be kept first"), "{error}");
+    assert!(error.contains("Nothing was changed"), "{error}");
+    let after = std::fs::read(dir.path().join(STORE)).unwrap();
+    assert_eq!(after, v9, "the v9 store is untouched");
+    let after: serde_json::Value = serde_json::from_slice(&after).unwrap();
+    assert_eq!(after["version"], 9);
+}
+
+/// A backup already there with other bytes is never overwritten: the copy
+/// goes to a time-suffixed name instead.
+#[tokio::test]
+async fn an_existing_backup_with_other_bytes_is_never_overwritten() {
+    let Paired { _dir: dir, state, .. } = paired_node();
+    drop(state);
+    let v9 = write_v9_store(dir.path());
+    let first = dir.path().join("pairing").join(konsensus_api::pairing::V9_BACKUP_FILE);
+    std::fs::write(&first, b"an older copy the owner kept").unwrap();
+
+    let service = open_store(dir.path()).unwrap();
+    assert_eq!(service.reload_from_disk().unwrap().version, 10);
+    let found = backups(dir.path());
+    assert_eq!(found.len(), 2, "{:?}", found.iter().map(|(name, _)| name).collect::<Vec<_>>());
+    assert_eq!(std::fs::read(&first).unwrap(), b"an older copy the owner kept");
+    let (name, bytes) = found
+        .iter()
+        .find(|(name, _)| name != konsensus_api::pairing::V9_BACKUP_FILE)
+        .unwrap();
+    let secs = name
+        .strip_prefix("clients.v9.")
+        .and_then(|rest| rest.strip_suffix(".json.bak"))
+        .unwrap();
+    assert!(secs.parse::<i64>().is_ok(), "time-suffixed: {name}");
+    assert_eq!(bytes, &v9);
+}
+
+/// A start that stopped after the backup and before the upgraded store was
+/// renamed into place leaves the v9 store and its backup. The next start
+/// repeats the upgrade: one backup, the same result.
+#[tokio::test]
+async fn a_crash_after_the_backup_repeats_the_upgrade_safely() {
+    let Paired { _dir: dir, state, .. } = paired_node();
+    drop(state);
+    let v9 = write_v9_store(dir.path());
+    let first = open_store(dir.path()).unwrap().reload_from_disk().unwrap();
+
+    std::fs::write(dir.path().join(STORE), &v9).unwrap();
+    let second = open_store(dir.path()).unwrap().reload_from_disk().unwrap();
+
+    assert_eq!(backups(dir.path()), vec![(konsensus_api::pairing::V9_BACKUP_FILE.to_string(), v9)]);
+    assert_eq!(second.version, 10);
+    assert_eq!(second.clients, first.clients);
+}
+
+/// A version-9 node refuses a version-10 store with this message; the same
+/// check refuses a store from a node newer than this one, and keeps no
+/// backup of it.
+#[tokio::test]
+async fn a_store_from_a_newer_node_is_refused() {
+    let Paired { _dir: dir, state, .. } = paired_node();
+    drop(state);
+    let path = dir.path().join(STORE);
+    let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file["version"] = 11.into();
+    let bytes = serde_json::to_vec(&file).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+
+    let error = open_store(dir.path()).err().expect("the start is refused").to_string();
+    assert!(error.contains("written by a newer node (version 11 > 10)"), "{error}");
+    assert!(error.contains("upgrade the node"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(backups(dir.path()).is_empty());
+}
+
+/// C2, the documented effect of a restore: the backup is the store as it was
+/// before the upgrade, so writing it back brings back a pairing revoked since
+/// then, with its old reach. Nothing refuses it.
+#[tokio::test]
+async fn restoring_the_v9_backup_brings_back_what_was_revoked_since_the_upgrade() {
+    let (node, _) = upgraded_node();
+    let token = node.token(vec![Scope::Read, Scope::Receive]);
+    let service = node.state.pairing.clone().unwrap();
+    service.revoke(&node.client_id).unwrap();
+    let (status, text) = node.call(Mount::Local, "GET", "/api/v1/payments/balance", &token, "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "revoked: {text}");
+    drop(service);
+
+    // The owner restores the backup by hand.
+    let Paired { _dir: dir, state, client_id, epoch } = node;
+    drop(state);
+    let pairing = dir.path().join("pairing");
+    std::fs::copy(pairing.join(konsensus_api::pairing::V9_BACKUP_FILE), pairing.join("clients.json")).unwrap();
+    let service = open_store(dir.path()).unwrap();
+    assert!(service.validate_remote_transport(&[41; 32]).is_ok(), "the revoked pairing is back");
+    let restored = serve(dir, service, client_id, epoch);
+    for uri in ["/api/v1/payments/balance", "/api/v1/messages"] {
+        let (status, text) = restored.call(Mount::Local, "GET", uri, &token, "").await;
+        assert_eq!(status, StatusCode::OK, "the old token reaches {uri} again: {text}");
+    }
+}
+
+/// Owner review: the legacy list, then narrowing. Narrowing takes the two
+/// narrow read scopes, bumps the epoch (an old token is refused), and the
+/// pairing stays legacy with `read` and `receive`.
+#[tokio::test]
+async fn pairing_narrow_bumps_the_epoch_and_an_old_token_is_refused() {
+    use konsensus_api::control::{self, ControlRequest, ControlResponse};
+    let (node, _) = upgraded_node();
+    let ctx = control_ctx(&node);
+    let old = node.token(vec![Scope::Read, Scope::Receive]);
+    let (status, text) = node.call(Mount::Local, "GET", "/api/v1/payments/balance", &old, "").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+
+    let ControlResponse::PairingsReview { pairings } = control::handle(&ctx, ControlRequest::PairingsReview) else {
+        panic!("a review list")
+    };
+    let ids: Vec<_> = pairings.iter().map(|p| p.client_id.as_str()).collect();
+    assert_eq!(ids, vec![node.client_id.as_str(), SPENDER]);
+    assert_eq!(pairings[0].name, "Phone");
+    assert_eq!(pairings[0].scopes, vec!["read", "wallet_read", "messages_read", "receive"]);
+    let listed = serde_json::to_string(&pairings).unwrap();
+    assert!(!listed.contains("pubkey"), "no key material: {listed}");
+
+    let response = control::handle(&ctx, ControlRequest::PairingNarrow { client_id: node.client_id.clone() });
+    assert!(matches!(response, ControlResponse::Ok { .. }), "{response:?}");
+    let narrowed = record(&node, &node.client_id);
+    assert_eq!(narrowed.epoch, node.epoch + 1);
+    assert_eq!(narrowed.scopes, vec![Scope::Read, Scope::Receive]);
+    assert_eq!(narrowed.kind, ClientKind::Legacy);
+    let durable = node.state.pairing.as_ref().unwrap().reload_from_disk().unwrap();
+    assert!(durable.clients.iter().any(|c| c == &narrowed), "written to disk");
+
+    let (status, text) = node.call(Mount::Local, "GET", "/api/v1/payments/balance", &old, "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "the old token died: {text}");
+    // A new token reaches `read` routes, and is refused the wallet and messages.
+    let fresh = node.token_at(node.epoch + 1, vec![Scope::Read, Scope::Receive]);
+    let (status, text) = node.call(Mount::Local, "GET", "/api/v1/status", &fresh, "").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    for (uri, scope) in [("/api/v1/payments/balance", "wallet_read"), ("/api/v1/messages", "messages_read")] {
+        let (status, text) = node.call(Mount::Local, "GET", uri, &fresh, "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {text}");
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((json["code"].as_str(), json["scope"].as_str()), (Some("missing_scope"), Some(scope)), "{uri}");
+    }
+    // Still legacy, so still listed for review.
+    let ControlResponse::PairingsReview { pairings } = control::handle(&ctx, ControlRequest::PairingsReview) else {
+        panic!("a review list")
+    };
+    assert!(pairings.iter().any(|p| p.client_id == node.client_id));
+}
+
+/// Owner review: marking keeps the scopes and the epoch (live tokens keep
+/// working), takes the pairing off the review list, and happens once.
+#[tokio::test]
+async fn pairing_mark_keeps_scopes() {
+    use konsensus_api::control::{self, ControlRequest, ControlResponse};
+    let (node, _) = upgraded_node();
+    let ctx = control_ctx(&node);
+    let token = node.token(vec![Scope::Read, Scope::Receive]);
+    let before = record(&node, &node.client_id);
+
+    let response = control::handle(
+        &ctx,
+        ControlRequest::PairingMark { client_id: node.client_id.clone(), kind: ClientKind::App },
+    );
+    assert!(matches!(response, ControlResponse::Ok { .. }), "{response:?}");
+    let after = record(&node, &node.client_id);
+    assert_eq!(after.kind, ClientKind::App);
+    assert_eq!((after.scopes.clone(), after.epoch), (before.scopes, before.epoch));
+    let durable = node.state.pairing.as_ref().unwrap().reload_from_disk().unwrap();
+    assert!(durable.clients.iter().any(|c| c == &after), "written to disk");
+    let (status, text) = node.call(Mount::Local, "GET", "/api/v1/payments/balance", &token, "").await;
+    assert_eq!(status, StatusCode::OK, "a live token keeps working: {text}");
+
+    let ControlResponse::PairingsReview { pairings } = control::handle(&ctx, ControlRequest::PairingsReview) else {
+        panic!("a review list")
+    };
+    assert_eq!(pairings.iter().map(|p| p.client_id.as_str()).collect::<Vec<_>>(), vec![SPENDER]);
+
+    // Once only, and only as an app or an owner device.
+    for (client_id, kind) in [
+        (node.client_id.as_str(), ClientKind::OwnerDevice),
+        (SPENDER, ClientKind::Agent),
+        (SPENDER, ClientKind::Legacy),
+    ] {
+        let response = control::handle(&ctx, ControlRequest::PairingMark { client_id: client_id.into(), kind });
+        assert!(matches!(response, ControlResponse::Error { .. }), "{client_id} {kind:?}: {response:?}");
+    }
+    let response = control::handle(
+        &ctx,
+        ControlRequest::PairingMark { client_id: SPENDER.into(), kind: ClientKind::OwnerDevice },
+    );
+    assert!(matches!(response, ControlResponse::Ok { .. }), "{response:?}");
+    assert_eq!(record(&node, SPENDER).kind, ClientKind::OwnerDevice);
+}
+
+/// §3.1: a new pairing records what it is. Remote and ceremony pairings are
+/// apps; the first-run pairing, by ceremony or by bootstrap ticket, is the
+/// owner's device. (Second-device enrollment: `second_device_tests`.)
+#[tokio::test]
+async fn new_pairings_record_their_kind() {
+    fn ceremony(
+        service: &konsensus_api::pairing::PairingService,
+        seed: u8,
+        scopes: Vec<Scope>,
+    ) -> konsensus_api::pairing::PairedClient {
+        use ed25519_dalek::Signer;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let pubkey = hex::encode(key.verifying_key().to_bytes());
+        let outcome = service.request_pairing("Phone", &pubkey).unwrap();
+        let challenge = std::fs::read(service.dir().join(format!("challenge-{}", outcome.pair_id))).unwrap();
+        let message = konsensus_api::pairing::PairingService::proof_message(&outcome.pair_id, &pubkey, &challenge);
+        let signature = hex::encode(key.sign(&message).to_bytes());
+        service.confirm_pairing(&outcome.pair_id, &signature, scopes).unwrap()
+    }
+    fn first_run_service(dir: &std::path::Path) -> konsensus_api::pairing::PairingService {
+        konsensus_api::pairing::PairingService::open(dir, String::new(), false)
+            .unwrap()
+            .without_stdout_code()
+    }
+
+    let node = paired_node();
+    assert_eq!(record(&node, &node.client_id).kind, ClientKind::App, "remote ticket pairing");
+    let disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(node._dir.path().join(STORE)).unwrap()).unwrap();
+    assert_eq!((disk["version"].as_u64(), disk["clients"][0]["kind"].as_str()), (Some(10), Some("app")));
+
+    let dir = tempfile::tempdir().unwrap();
+    let live = open_store(dir.path()).unwrap();
+    let app = ceremony(&live, 51, konsensus_api::pairing::default_pairing_scopes());
+    assert_eq!(app.kind, ClientKind::App, "pairing ceremony");
+
+    let dir = tempfile::tempdir().unwrap();
+    let first_run = first_run_service(dir.path());
+    let owner = ceremony(&first_run, 52, konsensus_api::pairing::bootstrap_pairing_scopes());
+    assert_eq!(owner.kind, ClientKind::OwnerDevice, "first-run ceremony");
+
+    let dir = tempfile::tempdir().unwrap();
+    let first_run = first_run_service(dir.path());
+    let key = ed25519_dalek::SigningKey::from_bytes(&[53; 32]);
+    let owner = first_run
+        .create_bootstrap_ticket_pairing("Phone", &hex::encode(key.verifying_key().to_bytes()), &[53; 32])
+        .unwrap();
+    assert_eq!(owner.kind, ClientKind::OwnerDevice, "bootstrap ticket");
 }
 
 /// Every side-effect read route is mounted and demands `read`: a token
