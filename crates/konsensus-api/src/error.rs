@@ -26,7 +26,10 @@ pub enum ApiError {
     #[error("pairing invalid: contested")]
     PairingContested,
     #[error("{source}")]
-    Operation { source: Box<ApiError>, operation_id: String, state: String, payment_hash: Option<String>, retry_allowed: bool },
+    /// `settled_msat` is the stored settled amount, reported as is; `paid` is
+    /// proven from the amounts (see `operations::paid_proven`), never from the
+    /// state name: a free send can end `failed_paid`. `None` proves nothing.
+    Operation { source: Box<ApiError>, operation_id: String, state: String, payment_hash: Option<String>, retry_allowed: bool, settled_msat: i64, paid: Option<bool> },
     #[error("{0}")]
     OperationConflict(&'static str),
     #[error("Lightning is offline or synchronizing; retry when money_ready is true")]
@@ -125,6 +128,10 @@ struct ErrorBody {
 
 /// `reason` of a send refused because the session state could not be saved.
 pub const SESSION_SAVE_FAILED: &str = "session_save_failed";
+/// A final refusal the store refused because the operation's payment is
+/// still in flight or unresolved: 409 with `code` and `reason` both this,
+/// never the session-handover 409 (`not_dispatched`, `session_handover`).
+pub const PAYMENT_IN_FLIGHT: &str = "payment_in_flight";
 
 /// `reason` of a revoke, removal or other end of authority that is in force on
 /// the box but may not be saved: a restart could bring back what it ended, so
@@ -167,12 +174,15 @@ impl ApiError {
     pub(crate) fn without_reason(&self) -> &Self {
         match self { Self::Reasoned { source, .. } => source.without_reason(), other => other }
     }
-    fn response_parts(&self) -> (StatusCode, serde_json::Value) {
-        if let Self::Operation { source, operation_id, state, payment_hash, retry_allowed } = self {
+    pub(crate) fn response_parts(&self) -> (StatusCode, serde_json::Value) {
+        if let Self::Operation { source, operation_id, state, payment_hash, retry_allowed, settled_msat, paid } = self {
             let (status, mut body) = source.response_parts();
             body["operation_id"] = operation_id.clone().into(); body["state"] = state.clone().into();
             body["payment_hash"] = serde_json::json!(payment_hash);
             body["accepted"] = false.into(); body["retry_allowed"] = (*retry_allowed).into();
+            // A negative stored amount (no writer makes one) is shown as 0, never as
+            // a negative balance; `paid` is then null.
+            body["settled_msat"] = (*settled_msat).max(0).into(); body["paid"] = serde_json::json!(paid);
             return (status, body);
         }
         if let Self::OperationConflict(code) = self {
@@ -666,5 +676,26 @@ mod tests {
         let msg = "unicod\u{00e9} err\u{00f6}r m\u{00e8}ssage";
         let (_, json) = error_body(ApiError::BadRequest(msg.into())).await;
         assert_eq!(json["error"], msg);
+    }
+}
+
+#[cfg(test)]
+mod payment_in_flight_tests {
+    use super::*;
+
+    /// The write-guard 409 and the session-handover 409 are told apart by
+    /// both `code` and `reason`, so a client never books one as the other.
+    #[test]
+    fn a_payment_in_flight_conflict_is_distinguishable_from_a_handover_conflict() {
+        let handover = ApiError::Conflict("the existing payment is retained while the E2EE session recovers; retry this operation".into())
+            .with_reason("session_handover");
+        let in_flight = ApiError::OperationConflict(PAYMENT_IN_FLIGHT).with_reason(PAYMENT_IN_FLIGHT);
+        let (hs, hb) = handover.response_parts();
+        let (fs, fb) = in_flight.response_parts();
+        assert_eq!((hs, fs), (StatusCode::CONFLICT, StatusCode::CONFLICT));
+        assert_eq!((fb["code"].as_str(), fb["reason"].as_str()), (Some("payment_in_flight"), Some("payment_in_flight")), "{fb}");
+        assert_eq!(hb["reason"].as_str(), Some("session_handover"), "{hb}");
+        assert_ne!(hb["code"], fb["code"], "{hb} vs {fb}");
+        assert_ne!(hb["reason"], fb["reason"], "{hb} vs {fb}");
     }
 }

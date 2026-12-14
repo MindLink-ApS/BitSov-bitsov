@@ -138,6 +138,13 @@ pub struct ComposeResponse {
     /// is final: e.g. `price_changed`. Its message is never paid again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paid_not_delivered: Option<String>,
+    /// Whether money left this node for this send, proven from its settled
+    /// amounts, never from a state name (a final refusal is stored as
+    /// `failed_paid` even for a free or privileged send). `true`: some was
+    /// settled (message, admission or readmission). `false`: settlement is
+    /// finished and nothing was settled. `null`: not proven either way (a
+    /// payment still in flight or unresolved); a reader shows neither.
+    pub paid: Option<bool>,
 }
 
 /// One room recipient's payment result. Unknown is never retry permission.
@@ -4315,7 +4322,7 @@ pub(super) async fn compose_message_with_policy(
                 operation_id: None, state: "untracked".into(), accepted: false, payment_hash: None, retry_allowed: false,
                 fee_paid_msat: None,
                 max_routing_fee_msat: 0, member_outcomes: Some(skipped), message_id: String::new(),
-                delivered: false, amount_msat: 0, readmission_msat: None, held_until: None, paid_not_delivered: None,
+                delivered: false, amount_msat: 0, readmission_msat: None, held_until: None, paid_not_delivered: None, paid: Some(false),
             }));
         }
         // A member certain to be refused stays in the lists (membership and
@@ -4450,6 +4457,8 @@ pub(super) async fn compose_message_with_policy(
             // A bound room reports in roster order.
             receipts.sort_by(|a, b| a.recipient.cmp(&b.recipient));
         }
+        // Delivered free sends prove nothing about money; only a settled amount does.
+        let paid = if receipts.iter().any(|r| r.status == "unknown") { None } else { (total_amount_msat > 0).then_some(true) };
         return Ok(Json(ComposeResponse {
             operation_id: None, state: "untracked".into(), accepted: false, payment_hash: None, retry_allowed: false,
             fee_paid_msat: if state.lightning_backend == "ldk" && receipts.iter().all(|r| r.status != "unknown") {
@@ -4460,6 +4469,7 @@ pub(super) async fn compose_message_with_policy(
             message_id,
             delivered: any_delivered,
             amount_msat: total_amount_msat,
+            paid,
             readmission_msat: readmission.paid_msat(),
             held_until: None,
             paid_not_delivered: None,
@@ -5121,6 +5131,7 @@ pub(super) async fn compose_peer(
             message_id: envelope.id.to_hex(),
             delivered,
             amount_msat: admission.settled_msat.saturating_sub(admission.readmission_msat) + amount_msat,
+            paid: sent_reply_paid(admission.settled_msat, amount_msat),
             readmission_msat: readmission.paid_msat(),
             held_until: None,
             paid_not_delivered: None,
@@ -6494,3 +6505,24 @@ mod node_state_isolation_tests {
 // Kept outside handlers/: the scope scanner reads every fn there as a route.
 #[path = "../../compose_principal_tests.rs"]
 mod principal_tests;
+
+/// `paid` for a sent reply. Any settled admission counts, readmission
+/// included (it is part of `settled_msat`), even when the reply's
+/// `amount_msat`, which leaves readmission out, is 0. A free send proves
+/// nothing about money, so it is `None`, never `false`.
+pub(crate) fn sent_reply_paid(admission_settled_msat: u64, amount_msat: u64) -> Option<bool> {
+    (admission_settled_msat > 0 || amount_msat > 0).then_some(true)
+}
+
+#[cfg(test)]
+mod sent_reply_paid_tests {
+    #[test]
+    fn a_readmission_alone_reads_paid_and_a_free_send_proves_nothing() {
+        // Admission settled exactly its readmission, message free: amount 0, paid.
+        let (settled, readmission, amount) = (300u64, 300u64, 0u64);
+        assert_eq!(settled.saturating_sub(readmission) + amount, 0, "the reply's amount leaves readmission out");
+        assert_eq!(super::sent_reply_paid(settled, amount), Some(true));
+        assert_eq!(super::sent_reply_paid(0, 5), Some(true));
+        assert_eq!(super::sent_reply_paid(0, 0), None, "a free send is not proof of no payment");
+    }
+}

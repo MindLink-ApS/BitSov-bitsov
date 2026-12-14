@@ -32,6 +32,25 @@ Existing pending deliveries receive `legacy:<message_id>:<recipient_id>` status 
 
 Regression coverage includes persistent SQLite reopen, concurrent duplicate POSTs, prepared/dispatch/hash/settlement/message/queue/paid/send/ACK interruption boundaries, invoice response loss, unresolved keysend, positive failure release, invalid settled proof, rejection backoff, immediate ACK, encrypted recovery data, and paired-budget liability after journal failure. PostgreSQL parity is exercised by the repository's ignored PostgreSQL integration test and its dedicated CI workflow.
 
+## Whether money moved (`paid`)
+
+A send reply and an operation error body carry `paid`, read from the operation's settled amounts, never from its state name. A final refusal is stored as `failed_paid` even for a free or privileged send, so the state alone does not say money moved.
+
+- `true`: a message, admission or readmission amount was settled.
+- `false`: proven unpaid, only for an operation never attempted (`prepared`, `released`, `abandoned`, `expired_unpaid`) or a final refusal (`failed_paid`) with nothing settled.
+- `null`: not proven either way: a payment in flight or unresolved (`paying`, `payment_unknown`, `held`), a free send that was sent or delivered, or an impossible negative stored amount. Show neither.
+
+A group reply is never `false`: it is `null` while any member's payment is unresolved, otherwise `true` only when something was settled. The error body also carries the stored `settled_msat`, shown as 0 if a stored amount is ever negative.
+
+## A final refusal while a payment is in flight (`payment_in_flight`)
+
+An operation is never marked `failed_paid` while its payment is still `paying`
+or `payment_unknown`: every operation write refuses it, in both stores. The
+request then answers 409 with `code` and `reason` both `payment_in_flight`, the
+operation's `state`, `retry_allowed: false` and `paid: null`. It is not the
+session-handover 409 (`reason: session_handover`): nothing failed, and recovery
+settles the payment. Read the operation again later.
+
 ## Abandoning an unused operation ID
 
 Nodes advertising `message_operation_abandon_v1` in `/api/v1/status`

@@ -544,3 +544,82 @@ async fn paid_web_request_commit_binds_its_reply_in_the_same_transaction() {
         .unwrap()
         .is_none());
 }
+
+/// A final refusal is never written over a payment still in flight or
+/// unresolved: the write itself refuses it, whichever caller tries. The same
+/// operation can still move on normally, and a paid one can still be refused.
+#[tokio::test]
+async fn a_final_refusal_is_never_written_over_a_payment_in_flight() {
+    use konsensus_core::{MessageId, NodeId};
+    let db = SqliteStorage::in_memory().await.unwrap();
+    for (i, in_flight) in ["paying", "payment_unknown"].into_iter().enumerate() {
+        let id = format!("op-{i}");
+        let mut op = OutboxOperation::prepared(id.clone(), "peer".into(), 1, "digest".into());
+        assert!(db.insert_outbox_operation(&op).await.unwrap());
+        // Move the fresh operation into the in-flight state under test.
+        op.state = in_flight.into();
+        assert!(db.update_outbox_operation(&op).await.unwrap());
+        op.version += 1;
+        let mut refused = op.clone();
+        refused.state = "failed_paid".into();
+        assert!(!db.update_outbox_operation(&refused).await.unwrap(), "{in_flight} -> failed_paid");
+        assert!(!db.update_outbox_operation_dropping_pending(&refused, &MessageId::from_bytes([7; 32]), &NodeId::from_bytes([8; 32])).await.unwrap(),
+            "{in_flight} -> failed_paid while dropping pending");
+        let stored = db.get_outbox_operation(&id).await.unwrap().unwrap();
+        assert_eq!((stored.state.as_str(), stored.version), (in_flight, op.version), "{in_flight} unchanged");
+        // The guard only blocks the final refusal: settling still works.
+        op.state = "paid".into();
+        assert!(db.update_outbox_operation(&op).await.unwrap(), "{in_flight} -> paid");
+        op.version += 1;
+        op.state = "failed_paid".into();
+        assert!(db.update_outbox_operation(&op).await.unwrap(), "paid -> failed_paid");
+        assert_eq!(db.get_outbox_operation(&id).await.unwrap().unwrap().state, "failed_paid");
+    }
+}
+
+/// The PostgreSQL writes are not run here (no server in this suite), so
+/// their text is pinned: every full outbox-operation UPDATE in both backends
+/// carries the in-flight guard. Dropping it from any one statement fails this.
+#[test]
+fn every_outbox_operation_update_carries_the_in_flight_guard() {
+    for (name, source, tail) in [
+        ("sqlite", include_str!("../src/sqlite.rs"), "AND NOT (? = 'failed_paid' AND state IN ('paying', 'payment_unknown'))"),
+        ("postgres", include_str!("../src/postgres.rs"), "AND NOT ($1 = 'failed_paid' AND state IN ('paying', 'payment_unknown'))"),
+    ] {
+        let updates: Vec<&str> = source.split("UPDATE outbox_operations SET state = ").skip(1)
+            .filter(|rest| rest.starts_with("?, payment_hash") || rest.starts_with("$1, payment_hash"))
+            .map(|rest| &rest[..rest.find("\")").unwrap()])
+            .collect();
+        assert_eq!(updates.len(), 3, "{name}: the three full operation writes");
+        for update in updates {
+            assert!(update.ends_with(tail), "{name}: an operation write without the in-flight guard: ...{}", &update[update.len().saturating_sub(120)..]);
+        }
+    }
+}
+
+/// The paid-envelope commit path can never write a final refusal: it binds
+/// only a `paid` operation, so a `failed_paid` one over a payment in flight
+/// is an error before any write, with no envelope stored and the row unchanged.
+#[tokio::test]
+async fn the_envelope_commit_never_writes_a_final_refusal() {
+    use konsensus_core::{NodeIdentity, PaymentProof, Recipient, UkmEnvelopeBuilder};
+    let db = SqliteStorage::in_memory().await.unwrap();
+    let (_, sender) = NodeIdentity::generate().unwrap();
+    let (_, peer) = NodeIdentity::generate().unwrap();
+    let envelope = UkmEnvelopeBuilder::new(1, *sender.node_id(), Recipient::Node(*peer.node_id()), vec![1], PaymentProof::new([0; 32], [0; 32], 1000)).build();
+    for (i, in_flight) in ["paying", "payment_unknown"].into_iter().enumerate() {
+        let id = format!("envelope-op-{i}");
+        let mut op = OutboxOperation::prepared(id.clone(), peer.node_id().to_hex(), 1, "digest".into());
+        op.message_id = Some(envelope.id.to_hex());
+        assert!(db.insert_outbox_operation(&op).await.unwrap());
+        op.state = in_flight.into();
+        assert!(db.update_outbox_operation(&op).await.unwrap());
+        op.version += 1;
+        let mut refused = op.clone();
+        refused.state = "failed_paid".into();
+        assert!(db.commit_outbox_envelope(&refused, &envelope).await.is_err(), "{in_flight}: only a paid operation commits an envelope");
+        assert!(db.get_message(&envelope.id).await.unwrap().is_none(), "{in_flight}: no envelope stored");
+        let stored = db.get_outbox_operation(&id).await.unwrap().unwrap();
+        assert_eq!((stored.state.as_str(), stored.version), (in_flight, op.version), "{in_flight} unchanged");
+    }
+}
