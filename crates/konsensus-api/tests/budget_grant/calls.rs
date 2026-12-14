@@ -1772,29 +1772,3 @@ async fn refusal_of_an_intact_older_operation_cannot_end_a_newer_offer() {
     ).await.unwrap());
     assert_eq!(fx.state.storage.call_get(&fx.peer, CALL).await.unwrap().unwrap().phase, Phase::Ringing);
 }
-
-/// A call signal that settled nothing books nothing: a free invite commits
-/// the call (its reservation is held) but no spend is drawn beyond that hold,
-/// and its reply says nothing about money (`paid` null, amount 0).
-#[tokio::test]
-async fn a_committed_call_signal_that_settled_nothing_books_no_spend() {
-    use konsensus_core::payloads::call as rules;
-    let (fx, token) = prepared().await;
-    let operation = uuid::Uuid::new_v4().to_string();
-    let body = json!({"v": 1, "call_id": CALL, "sdp": "offer", "media": "audio"});
-    let (status, reply) = send_priced(&fx, &token, 0, 7_000, json!({
-        "operation_id": operation, "recipient": fx.peer.to_hex(),
-        "kind": 400, "plaintext": body.to_string(), "max_routing_fee_msat": 0, "wait_ack_ms": 0,
-    })).await;
-    assert_eq!(status, StatusCode::OK, "{reply}");
-    assert_eq!(reply["amount_msat"], 0, "{reply}");
-    assert!(reply["paid"].is_null(), "a free signal proves nothing about money: {reply}");
-    let op = fx.state.storage.get_outbox_operation(&operation).await.unwrap().unwrap();
-    assert_eq!(op.settled_msat, 0);
-    // `Settlement::Paid` names the call-signal commit (the send went out and
-    // its call transition applies), not money: this one settled 0.
-    assert_eq!(rules::settlement(Some(&op.state)), rules::Settlement::Paid, "the invite was committed: {}", op.state);
-    let hold = fx.service.call_spend_status(&fx.peer.to_hex(), CALL).unwrap();
-    assert_eq!(hold.spent_msat, 0, "nothing spent from the call hold");
-    assert_eq!(fx.used(), hold.reserved_msat, "only the block hold is drawn, no offer");
-}

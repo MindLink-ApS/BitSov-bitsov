@@ -3135,6 +3135,7 @@ mod node_state_isolation_tests {
         state.storage.prepare_delivery(&envelope.id, peer.node_id()).await.unwrap();
         let mut op = OutboxOperation::prepared("price".into(), peer.node_id().to_hex(), 1, "request".into());
         op.message_id = Some(envelope.id.to_hex());
+        super::encode(&mut op, &Recovery::default()).unwrap();
         op.settled_msat = 1000;
         assert!(state.storage.insert_outbox_operation(&op).await.unwrap());
         op.state = "failed_paid".into();
