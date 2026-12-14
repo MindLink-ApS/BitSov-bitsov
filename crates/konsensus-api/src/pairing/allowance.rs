@@ -714,23 +714,115 @@ pub fn read_ticket_allowance(pairing_dir: &Path, code: &str, now: i64) -> Option
     (matches && record.terms.validate(now).is_ok()).then_some(record.terms)
 }
 
+/// Device-approved budgets by pairing: each record and its window grants.
+pub(super) type DeviceBudgets =
+    std::collections::BTreeMap<String, (StandingAllowance, Vec<super::SpendGrant>)>;
+
+/// A window grant on `client_id` that carries an owner device receipt: one
+/// the seal of that pairing's device-approved budget covers.
+fn is_device_window(grant: &super::SpendGrant, client_id: &str) -> bool {
+    grant.client_id == client_id
+        && grant.granted_by == ALLOWANCE_GRANTED_BY
+        && grant.owner_approval.is_some()
+}
+
+/// A window grant with an owner device receipt on one of `clients`. Only
+/// these are kept as read with their budget; any other grant on the same
+/// pairing, such as a console window, is checked as usual.
+pub(super) fn is_device_window_of(
+    grant: &super::SpendGrant,
+    clients: &std::collections::BTreeSet<String>,
+) -> bool {
+    clients.contains(&grant.client_id) && is_device_window(grant, &grant.client_id)
+}
+
 impl super::PairingFile {
     /// What the seal of the device-approved budget on `client_id` covers:
     /// its whole record, and every window grant on that pairing that carries
     /// an owner device receipt, in store order.
     fn weekly_ledger_sealed(&self, client_id: &str, allowance: &StandingAllowance) -> serde_json::Value {
         let record = StandingAllowance { seal: None, ..allowance.clone() };
-        let grants: Vec<&super::SpendGrant> = self
-            .grants
-            .iter()
-            .filter(|g| {
-                g.client_id == client_id
-                    && g.granted_by == ALLOWANCE_GRANTED_BY
-                    && g.owner_approval.is_some()
-            })
-            .collect();
+        let grants: Vec<&super::SpendGrant> =
+            self.grants.iter().filter(|g| is_device_window(g, client_id)).collect();
         serde_json::json!({"client_id": client_id, "allowance": record, "grants": grants})
     }
+
+    /// Every device-approved budget as this store holds it: the record and
+    /// its window grants, in store order.
+    pub(super) fn device_budgets(&self) -> DeviceBudgets {
+        self.allowances
+            .iter()
+            .filter(|(_, a)| a.owner_approval.is_some())
+            .map(|(client, a)| {
+                let grants = self.grants.iter().filter(|g| is_device_window(g, client)).cloned().collect();
+                (client.clone(), (a.clone(), grants))
+            })
+            .collect()
+    }
+
+    /// For a store written at `now` by a start that cannot seal: a
+    /// device-approved budget that start changed only by settling it as
+    /// time passed (its record, and window grants no longer live) goes back
+    /// exactly as `read` held it, with its window grants, so its seal still
+    /// holds for the next start that checks it. Such a start honours none of
+    /// these budgets (see `device_allowances_honoured`), so nothing it
+    /// settled there was spent; without this, its routine settling would
+    /// break the seal and the next start would drop the budget, and with it
+    /// what the approval already counted. A budget this start ended, or
+    /// changed in any other way (a window grant removed while still live, a
+    /// grant added or changed), is written as it now is and fails closed at
+    /// the next start, as before; so is a budget in `changed` (see
+    /// `device_budgets_changed`). Returns the pairings kept as read.
+    pub(super) fn keep_device_budgets_as_read(
+        &mut self,
+        read: &DeviceBudgets,
+        now: i64,
+        changed: &std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        let mut kept = std::collections::BTreeSet::new();
+        for (client, (record, grants)) in read {
+            if changed.contains(client)
+                || !self.allowances.get(client).is_some_and(|a| a.owner_approval.is_some())
+            {
+                continue;
+            }
+            let settled_only = self.grants.iter().filter(|g| is_device_window(g, client)).all(|g| {
+                grants.iter().any(|r| r.op_id == g.op_id && (r == g || !r.is_live(now)))
+            }) && grants.iter().all(|r| {
+                !r.is_live(now)
+                    || self.grants.iter().any(|g| is_device_window(g, client) && g == r)
+            });
+            if !settled_only {
+                continue;
+            }
+            self.allowances.insert(client.clone(), record.clone());
+            self.grants.retain(|g| !is_device_window(g, client));
+            self.grants.extend(grants.iter().cloned());
+            kept.insert(client.clone());
+        }
+        kept
+    }
+
+    /// The pairings in `read` this store changed in any way, before expiry
+    /// settling: a record that is not the one read in any field (call
+    /// offers, payment identities, ledger windows, clock, breakers, terms),
+    /// or a window grant with a device receipt that is not one read in any
+    /// field (spent, pending, operation links, call holds, payment
+    /// identities, end), or one not read at all. Only expiry settling, which
+    /// runs on the copy being written, is undone by writing a budget back as
+    /// read; nothing a request changed may be. Such a budget is written as
+    /// it now is and fails closed at the next sealed start (see
+    /// `keep_device_budgets_as_read`).
+    pub(super) fn device_budgets_changed(&self, read: &DeviceBudgets) -> std::collections::BTreeSet<String> {
+        read.iter()
+            .filter(|(client, (record, grants))| {
+                self.allowances.get(*client) != Some(record)
+                    || self.grants.iter().filter(|g| is_device_window(g, client)).any(|g| !grants.contains(g))
+            })
+            .map(|(client, _)| client.clone())
+            .collect()
+    }
+
 
     /// Seal every device-approved budget and the owner key history with `key`.
     pub(super) fn seal_state(&mut self, key: &[u8; 32]) {
@@ -856,13 +948,12 @@ impl super::PairingFile {
         })
     }
 
-    /// A window opened from an allowance that no longer has it on record.
-    pub(super) fn has_orphan_allowance_window(&self) -> bool {
-        self.grants.iter().any(|g| {
-            g.granted_by == ALLOWANCE_GRANTED_BY
-                && g.budget.is_some()
-                && !Self::has_open_window(&self.allowances, g)
-        })
+    /// Whether `grant` is a window opened from an allowance that no longer
+    /// has it on record.
+    pub(super) fn is_orphan_allowance_window(&self, grant: &super::SpendGrant) -> bool {
+        grant.granted_by == ALLOWANCE_GRANTED_BY
+            && grant.budget.is_some()
+            && !Self::has_open_window(&self.allowances, grant)
     }
 
     /// Bring every allowance's ledger up to date with its grants: an open

@@ -1341,3 +1341,497 @@ fn a_key_change_stops_an_open_weekly_window_on_a_device_root_start() {
     f.set_history(&[&key], None);
     assert!(f.granted());
 }
+
+// ---- Writes the pause and the weekly ledger survive -------------------------
+
+/// Store writes less than a second apart still wear the pause down: the
+/// part of a second one write did not count carries into the next, so a busy
+/// node's pause ends on time instead of restarting its count at every write.
+#[test]
+fn writes_less_than_a_second_apart_still_count_down_the_pause() {
+    let f = Fixture::new(true, "console");
+    f.persist();
+    {
+        let mut inner = f.svc.lock();
+        let history = inner.file.owner_keys.as_mut().unwrap();
+        history.pause_left_secs = Some(100);
+        history.counted_from = Some(std::time::Instant::now());
+    }
+    // Ten writes, 300 ms of running time apart: three seconds in all.
+    for _ in 0..10 {
+        {
+            let mut inner = f.svc.lock();
+            let history = inner.file.owner_keys.as_mut().unwrap();
+            history.counted_from = history
+                .counted_from
+                .and_then(|t| t.checked_sub(std::time::Duration::from_millis(300)));
+        }
+        f.persist();
+    }
+    let written = f.svc.lock().file.owner_keys.clone().unwrap();
+    assert!(
+        written.pause_left_secs.is_some_and(|left| (96..=97).contains(&left)),
+        "three seconds of writes must count: {written:?}"
+    );
+    let until = f.svc.owner_key_cooldown_until().expect("still running");
+    assert!((until - now() - 97).abs() <= 2, "{until}");
+}
+
+/// A start that cannot seal (no device authority) honours no weekly budget,
+/// and the store it writes keeps every device-approved budget as it read it:
+/// the next start that checks seals keeps the budget and what the week
+/// already spent, instead of dropping it so that a new approval starts the
+/// weekly total from zero.
+#[test]
+fn a_start_that_cannot_seal_leaves_the_weekly_budget_and_its_total_intact() {
+    let f = Fixture::weekly_with_window(false, 3_000_000);
+    f.persist();
+    let remaining =
+        |f: &Fixture| f.svc.allowance_view(&f.requester.client_id).and_then(|v| v.weekly_remaining_msat);
+    assert_eq!(remaining(&f), Some(2_000_000));
+    let Fixture { dir, svc, owner, requester, key, key_id } = f;
+    drop(svc);
+    let unsealed = PairingService::open(dir.path(), NODE.into(), true)
+        .unwrap()
+        .with_device_authority_disabled(device::SEED_PASSWORD_NOT_TYPED);
+    {
+        // Two hours on: the window has expired, and this start's writes
+        // settle the store as they always do.
+        let mut inner = unsealed.lock();
+        let later = now() + 2 * 3_600;
+        unsealed.persist_with_clock(&mut inner.file, || later).unwrap();
+        unsealed.persist(&mut inner.file).unwrap();
+    }
+    drop(unsealed);
+    let f = Fixture { svc: open(dir.path(), false), dir, owner, requester, key, key_id };
+    let allowance = f.allowance().expect("the budget survives a start that could not seal it");
+    assert_eq!(allowance.weekly_msat, Some(3_000_000));
+    assert_eq!(remaining(&f), Some(2_000_000), "what the week spent still counts");
+}
+
+/// Only expiry settling is tolerated: an unsealed start that also removed a
+/// window grant still live writes the budget as it now is, so its original
+/// seal no longer holds and the next sealed start drops it (fail closed).
+#[test]
+fn a_start_that_cannot_seal_and_removes_a_live_window_still_fails_closed() {
+    let f = Fixture::weekly_with_window(false, 3_000_000);
+    f.persist();
+    let Fixture { dir, svc, owner, requester, key, key_id } = f;
+    drop(svc);
+    let unsealed = PairingService::open(dir.path(), NODE.into(), true)
+        .unwrap()
+        .with_device_authority_disabled(device::SEED_PASSWORD_NOT_TYPED);
+    {
+        let mut inner = unsealed.lock();
+        let client = requester.client_id.clone();
+        let before = inner.file.grants.len();
+        inner
+            .file
+            .grants
+            .retain(|g| !(g.client_id == client && g.granted_by == ALLOWANCE_GRANTED_BY && g.is_live(now())));
+        assert_eq!(inner.file.grants.len(), before - 1, "one live window grant removed");
+        unsealed.persist(&mut inner.file).unwrap();
+    }
+    drop(unsealed);
+    let f = Fixture { svc: open(dir.path(), false), dir, owner, requester, key, key_id };
+    assert!(f.allowance().is_none(), "a budget changed beyond expiry settling is dropped");
+    assert!(!f.granted());
+    assert!(!f.window(1_000_000));
+}
+
+/// A window grant kept on disk for the next sealed start is no work for the
+/// cleanup of a start that cannot seal: reads and the expiry sweep leave the
+/// store alone, the sweep does not wake at once for it, and the next sealed
+/// start still finds the budget intact.
+#[test]
+fn a_start_that_cannot_seal_does_not_rewrite_a_kept_window_again_and_again() {
+    let f = Fixture::weekly_with_window(false, 3_000_000);
+    let client = f.requester.client_id.clone();
+    {
+        // The window ended a minute ago, written by the sealed start that
+        // opened it before it ended.
+        let mut inner = f.svc.lock();
+        for grant in inner
+            .file
+            .grants
+            .iter_mut()
+            .filter(|g| g.client_id == client && g.granted_by == ALLOWANCE_GRANTED_BY)
+        {
+            let length = grant.expires_at - grant.granted_at;
+            grant.expires_at = now() - 60;
+            grant.granted_at = grant.expires_at - length;
+        }
+        let then = now() - 120;
+        f.svc.persist_with_clock(&mut inner.file, || then).unwrap();
+    }
+    let Fixture { dir, svc, owner, requester, key, key_id } = f;
+    drop(svc);
+    let unsealed = PairingService::open(dir.path(), NODE.into(), true)
+        .unwrap()
+        .with_device_authority_disabled(device::SEED_PASSWORD_NOT_TYPED);
+    let store = unsealed.file_path.clone();
+    let kept_on_disk = |store: &std::path::Path| {
+        let file: PairingFile = serde_json::from_slice(&std::fs::read(store).unwrap()).unwrap();
+        file.grants
+            .iter()
+            .any(|g| g.client_id == client && g.granted_by == ALLOWANCE_GRANTED_BY && !g.is_live(now()))
+    };
+    assert!(kept_on_disk(&store), "the ended window is kept on disk for the sealed start");
+    let written = || {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&store).unwrap().ino()
+    };
+    let before = written();
+    for _ in 0..3 {
+        unsealed.prune_expired_grants().unwrap();
+        drop(unsealed.lock());
+        assert!(
+            unsealed.grant_cleanup_delay() > std::time::Duration::ZERO,
+            "the sweep must not wake at once for a kept window"
+        );
+    }
+    assert_eq!(written(), before, "cleanup must not rewrite the store for a kept window");
+    assert!(unsealed.grant_view_for(&client).is_none());
+    // A real write still keeps the window on disk as it was read.
+    unsealed.persist(&mut unsealed.lock().file).unwrap();
+    assert!(kept_on_disk(&store));
+    drop(unsealed);
+    let f = Fixture { svc: open(dir.path(), false), dir, owner, requester, key, key_id };
+    let allowance = f.allowance().expect("the sealed start still verifies the kept budget");
+    assert_eq!(allowance.weekly_msat, Some(3_000_000));
+    assert!(!f.granted(), "the ended window authorises nothing");
+}
+
+/// A payment resolved on an ended window by a start that cannot seal is an
+/// accounting change, not expiry settling: the write keeps the resolution
+/// and drops the pending link, instead of putting the window back as read
+/// with the link that recovery would find and resolve again without end.
+/// The budget no longer matches its seal, so the next sealed start drops it
+/// (fail closed).
+#[test]
+fn a_start_that_cannot_seal_keeps_a_resolution_on_an_ended_window() {
+    let f = Fixture::weekly_with_window(false, 3_000_000);
+    let client = f.requester.client_id.clone();
+    let recipient = "bb".repeat(32);
+    let link = crate::spend_budget::OperationReservationLink {
+        operation_id: "payment-1".into(),
+        execution_id: "attempt".into(),
+        readmission: false,
+    };
+    let reservation = f
+        .svc
+        .reserve_operation_spend(
+            &client,
+            f.requester.epoch,
+            vec![Charge { recipient: recipient.clone(), amount_msat: 5_000 }],
+            link,
+        )
+        .unwrap();
+    {
+        // The window ended a minute ago, written by the sealed start that
+        // opened it before it ended, the payment still open.
+        let mut inner = f.svc.lock();
+        for grant in inner
+            .file
+            .grants
+            .iter_mut()
+            .filter(|g| g.client_id == client && g.granted_by == ALLOWANCE_GRANTED_BY)
+        {
+            let length = grant.expires_at - grant.granted_at;
+            grant.expires_at = now() - 60;
+            grant.granted_at = grant.expires_at - length;
+        }
+        let then = now() - 120;
+        f.svc.persist_with_clock(&mut inner.file, || then).unwrap();
+    }
+    let Fixture { dir, svc, owner, requester, key, key_id } = f;
+    drop(svc);
+    let unsealed = PairingService::open(dir.path(), NODE.into(), true)
+        .unwrap()
+        .with_device_authority_disabled(device::SEED_PASSWORD_NOT_TYPED);
+    let store = unsealed.file_path.clone();
+    let link_on_disk = |store: &std::path::Path| {
+        let file: PairingFile = serde_json::from_slice(&std::fs::read(store).unwrap()).unwrap();
+        file.grants.iter().any(|g| {
+            g.budget.as_ref().is_some_and(|b| b.operation_links.contains_key(&reservation.id))
+        })
+    };
+    assert!(link_on_disk(&store));
+    assert_eq!(unsealed.pending_operation_reservations().len(), 1);
+    unsealed.try_resolve_spend(&reservation, &recipient, 1_000).unwrap();
+    assert!(
+        unsealed.pending_operation_reservations().is_empty(),
+        "a resolved payment must not be found pending again"
+    );
+    assert!(!link_on_disk(&store), "the resolution is on disk");
+    // Resolving again changes nothing and finds nothing pending.
+    unsealed.try_resolve_spend(&reservation, &recipient, 1_000).unwrap();
+    assert!(unsealed.pending_operation_reservations().is_empty());
+    // A later write of this start does not put the window back as read.
+    unsealed.persist(&mut unsealed.lock().file).unwrap();
+    assert!(!link_on_disk(&store), "a later write must not undo the resolution");
+    assert!(unsealed.pending_operation_reservations().is_empty());
+    let written = || {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&store).unwrap().ino()
+    };
+    let before = written();
+    for _ in 0..3 {
+        unsealed.prune_expired_grants().unwrap();
+        assert!(unsealed.pending_operation_reservations().is_empty());
+        assert!(unsealed.grant_cleanup_delay() > std::time::Duration::ZERO);
+    }
+    assert_eq!(written(), before, "nothing left to rewrite");
+    drop(unsealed);
+    let f = Fixture { svc: open(dir.path(), false), dir, owner, requester, key, key_id };
+    assert!(f.allowance().is_none(), "a budget changed beyond expiry settling is dropped");
+    assert!(!f.granted());
+    assert!(!f.window(1_000_000));
+}
+
+/// A console allowance turned into a device-approved weekly budget keeps its
+/// open console window, which carries no device receipt. A start that cannot
+/// seal keeps that budget as read; checking the written store must not read
+/// the live console window as orphaned, or the write retries until the
+/// window ends, holding the pairing store the whole time.
+#[test]
+fn a_start_that_cannot_seal_writes_once_with_a_console_window_on_a_weekly_budget() {
+    let f = Fixture::new(false, "local_first_run");
+    f.persist();
+    let Fixture { dir, svc, owner, requester, key, key_id } = f;
+    drop(svc);
+    let f = Fixture {
+        svc: open(dir.path(), false).with_standing_allowance(true),
+        dir,
+        owner,
+        requester,
+        key,
+        key_id,
+    };
+    let client = f.requester.client_id.clone();
+    f.svc.lock().file.allowances.insert(
+        client.clone(),
+        allowance::StandingAllowance::new(
+            allowance::AllowanceTerms::owner_defaults(now()),
+            allowance::SET_BY_CLI,
+            None,
+            f.requester.epoch,
+            &f.requester.identity_fingerprint,
+            now(),
+        ),
+    );
+    f.persist();
+    assert!(f.window(1_000_000), "the console allowance opens a window");
+    let op = f.ask(weekly(3_000_000)).unwrap();
+    f.approve(&op).unwrap();
+    {
+        let inner = f.svc.lock();
+        assert!(inner.file.allowances[&client].owner_approval.is_some(), "now a weekly budget");
+        assert!(
+            inner.file.grants.iter().any(|g| g.client_id == client
+                && g.granted_by == ALLOWANCE_GRANTED_BY
+                && g.owner_approval.is_none()
+                && g.is_live(now())),
+            "the console window is still open"
+        );
+    }
+    let Fixture { dir, svc, .. } = f;
+    drop(svc);
+    let unsealed = PairingService::open(dir.path(), NODE.into(), true)
+        .unwrap()
+        .with_standing_allowance(true)
+        .with_device_authority_disabled(device::SEED_PASSWORD_NOT_TYPED);
+    // Count the clock reads of one write. A write that keeps retrying is
+    // let go after many reads, by moving the clock past every window.
+    let reads = std::cell::Cell::new(0u32);
+    let clock = || {
+        reads.set(reads.get() + 1);
+        if reads.get() > 200 { now() + 30 * 86_400 } else { now() }
+    };
+    {
+        let mut inner = unsealed.lock();
+        unsealed.persist_with_clock(&mut inner.file, clock).unwrap();
+        assert!(reads.get() < 20, "one write, not a retry loop: {} clock reads", reads.get());
+        assert!(
+            !inner.file.grants.iter().any(|g| inner.file.is_orphan_allowance_window(g)),
+            "the console window is not an orphan"
+        );
+    }
+    let store = unsealed.file_path.clone();
+    let written = || {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&store).unwrap().ino()
+    };
+    let before = written();
+    for _ in 0..3 {
+        unsealed.prune_expired_grants().unwrap();
+        assert!(unsealed.grant_cleanup_delay() > std::time::Duration::ZERO);
+    }
+    assert_eq!(written(), before, "cleanup finds nothing to rewrite");
+}
+
+/// A pairing whose console allowance opened a window (budget 1,000,000 msat,
+/// whole-call cap `per_call`), then became a device-approved weekly budget,
+/// reopened by a start that cannot seal (owner control and standing
+/// allowances on). Returns the store's directory, the pairing and the start.
+fn converted_console_window(per_call: u64) -> (tempfile::TempDir, String, PairingService) {
+    let f = Fixture::new(false, "local_first_run");
+    f.persist();
+    let Fixture { dir, svc, owner, requester, key, key_id } = f;
+    drop(svc);
+    let f = Fixture {
+        svc: open(dir.path(), false).with_standing_allowance(true),
+        dir,
+        owner,
+        requester,
+        key,
+        key_id,
+    };
+    let client = f.requester.client_id.clone();
+    f.svc.lock().file.allowances.insert(
+        client.clone(),
+        allowance::StandingAllowance::new(
+            allowance::AllowanceTerms::owner_defaults(now()),
+            allowance::SET_BY_CLI,
+            None,
+            f.requester.epoch,
+            &f.requester.identity_fingerprint,
+            now(),
+        ),
+    );
+    f.persist();
+    let console_window = f
+        .svc
+        .create_budget_elevation_request(
+            &client,
+            vec![Scope::Spend],
+            Some(GrantTerms::new(1_000_000).per_call(per_call).for_secs(3_600)),
+        )
+        .unwrap();
+    assert!(f.svc.lock().file.grants.iter().any(|g| g.op_id == console_window.op_id
+        && g.granted_by == ALLOWANCE_GRANTED_BY
+        && g.owner_approval.is_none()));
+    let op = f
+        .ask(ApprovalRequest::WeeklyBudget {
+            weekly_msat: 3_000_000,
+            daily_msat: None,
+            per_call_max_msat: Some(per_call),
+            days: None,
+        })
+        .unwrap();
+    f.approve(&op).unwrap();
+    assert!(f.allowance().unwrap().owner_approval.is_some(), "now a weekly budget");
+    let Fixture { dir, svc, .. } = f;
+    drop(svc);
+    let unsealed = PairingService::open(dir.path(), NODE.into(), true)
+        .unwrap()
+        .with_standing_allowance(true)
+        .with_device_authority_disabled(device::SEED_PASSWORD_NOT_TYPED);
+    (dir, client, unsealed)
+}
+
+/// A console window on a budget converted to a weekly one keeps paying on a
+/// start that cannot seal, and what it counts against the allowance record
+/// (here the whole-call offers) is accounting: no write of that start may
+/// put the record back as read and forget it, or one call could pay past
+/// its cap.
+#[test]
+fn a_start_that_cannot_seal_keeps_call_offers_counted_on_a_converted_budget() {
+    const PER_CALL: u64 = 700_000;
+    let (_dir, client, unsealed) = converted_console_window(PER_CALL);
+    let store = unsealed.file_path.clone();
+    let peer = "aa".repeat(32);
+    let offer = |msat| vec![Charge { recipient: peer.clone(), amount_msat: msat }];
+    let link = |id: &str| crate::spend_budget::OperationReservationLink {
+        operation_id: id.into(),
+        execution_id: "attempt".into(),
+        readmission: false,
+    };
+    let hold = crate::spend_budget::CallSpendTerms::new(&peer, "call", 3_000, 500, 199).unwrap();
+    let left = PER_CALL - hold.reserved_msat;
+    let key = format!("{peer}:call");
+    unsealed
+        .reserve_call_with_offer(&client, 1, hold, u64::MAX / 4, offer(left), None, link("offer-1"))
+        .expect("this start pays from the console window");
+    let counted = |file: &PairingFile| file.allowances.get(&client).and_then(|a| a.call_offers_msat.get(&key).copied());
+    let on_disk = || counted(&serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap());
+    assert_eq!(counted(&unsealed.lock().file), Some(left), "the offer is counted");
+    assert_eq!(on_disk(), Some(left), "and written");
+    // Any later write keeps it.
+    unsealed.persist(&mut unsealed.lock().file).unwrap();
+    unsealed.prune_expired_grants().unwrap();
+    assert_eq!(counted(&unsealed.lock().file), Some(left));
+    assert_eq!(on_disk(), Some(left));
+    // The call is at its cap: one more msat is refused.
+    let again = unsealed.reserve_call_offer_spend(&client, 1, offer(1), "call", None, link("offer-2"));
+    assert!(matches!(again, Err(BudgetRefusal::PerCall { max_msat: PER_CALL })), "{again:?}");
+}
+
+/// A payment the console window makes on a start that cannot seal is
+/// recorded in the shared allowance record. No write of that start may put
+/// the record back as read and forget the payment identity: the same
+/// payment is refused again.
+#[test]
+fn a_start_that_cannot_seal_and_spends_on_a_console_window_keeps_that_spend() {
+    let (_dir, client, unsealed) = converted_console_window(700_000);
+    let store = unsealed.file_path.clone();
+    let pay = |id: &str| {
+        unsealed.reserve_payment(
+            &client,
+            1,
+            vec![Charge { recipient: "bb".repeat(33), amount_msat: 2_000 }],
+            vec![id.into()],
+        )
+    };
+    let payment = pay("payment-1").expect("this start pays from the console window");
+    unsealed.try_resolve_spend(&payment, &"bb".repeat(33), 2_000).unwrap();
+    let consumed = |file: &PairingFile| {
+        file.allowances.get(&client).is_some_and(|a| a.consumed_payment_ids.contains_key("payment-1"))
+    };
+    let on_disk = || consumed(&serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap());
+    assert!(consumed(&unsealed.lock().file), "the record remembers the payment");
+    assert!(on_disk(), "and it is written");
+    unsealed.persist(&mut unsealed.lock().file).unwrap();
+    unsealed.prune_expired_grants().unwrap();
+    assert!(consumed(&unsealed.lock().file));
+    assert!(on_disk());
+    assert!(matches!(pay("payment-1"), Err(BudgetRefusal::DuplicatePayment)));
+}
+
+/// A budget dropped because a start that could not seal changed it beyond
+/// expiry settling must not let a new approval forget what the week already
+/// spent. Open: a dropped budget keeps no record of its week today, and
+/// which record to keep is still to be decided.
+#[test]
+#[ignore = "open design question: a new approval after a dropped budget starts the week again"]
+fn a_new_approval_after_a_dropped_budget_does_not_restart_the_week() {
+    let f = Fixture::weekly_with_window(false, 3_000_000);
+    f.persist();
+    let remaining =
+        |f: &Fixture| f.svc.allowance_view(&f.requester.client_id).and_then(|v| v.weekly_remaining_msat);
+    assert_eq!(remaining(&f), Some(2_000_000));
+    let Fixture { dir, svc, owner, requester, key, key_id } = f;
+    drop(svc);
+    let unsealed = PairingService::open(dir.path(), NODE.into(), true)
+        .unwrap()
+        .with_device_authority_disabled(device::SEED_PASSWORD_NOT_TYPED);
+    {
+        let mut inner = unsealed.lock();
+        let client = requester.client_id.clone();
+        inner
+            .file
+            .grants
+            .retain(|g| !(g.client_id == client && g.granted_by == ALLOWANCE_GRANTED_BY && g.is_live(now())));
+        unsealed.persist(&mut inner.file).unwrap();
+    }
+    drop(unsealed);
+    let f = Fixture { svc: open(dir.path(), false), dir, owner, requester, key, key_id };
+    assert!(f.allowance().is_none(), "dropped: fail closed");
+    let op = f.ask(weekly(3_000_000)).unwrap();
+    f.approve(&op).unwrap();
+    assert!(
+        remaining(&f).is_some_and(|left| left <= 2_000_000),
+        "the week already spent 1,000,000 msat: {:?}",
+        remaining(&f)
+    );
+}

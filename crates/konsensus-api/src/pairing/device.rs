@@ -457,6 +457,7 @@ impl PairingService {
     pub(crate) fn install_first_run_device_key(
         &self,
         record: DeviceKey,
+        seal: Option<&super::state_seal::StateSealKey>,
     ) -> Result<(), PairingError> {
         let mut inner = self.lock();
         if inner.identity_fingerprint.is_empty()
@@ -474,7 +475,7 @@ impl PairingService {
             return Err(PairingError::OwnerChannelUnavailable);
         }
         inner.file.device_keys.push(record);
-        self.persist(&mut inner.file)?;
+        self.persist_setup(&mut inner.file, seal)?;
         Ok(())
     }
 

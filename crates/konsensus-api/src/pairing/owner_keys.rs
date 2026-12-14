@@ -32,7 +32,7 @@
 //! The history is shared with the owner-present self grant, which applies the
 //! same cooldown.
 use std::collections::BTreeSet;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -106,10 +106,22 @@ impl OwnerKeyHistory {
     }
 
     /// Write what this run counted into `pause_left_secs`, and count on from
-    /// now.
+    /// the last whole second counted. The part of a second not yet counted
+    /// carries into the next fold: every store write folds, and writes less
+    /// than a second apart must still wear the pause down.
     pub(super) fn fold_counted(&mut self) {
-        self.pause_left_secs = self.pause_left();
-        self.counted_from = Some(Instant::now());
+        let Some(from) = self.counted_from else {
+            self.pause_left_secs = self.pause_left();
+            self.counted_from = Some(Instant::now());
+            return;
+        };
+        let whole = from.elapsed().as_secs();
+        let counted = i64::try_from(whole).unwrap_or(i64::MAX);
+        self.pause_left_secs = self
+            .pause_left_secs
+            .map(|left| left.saturating_sub(counted))
+            .filter(|left| *left > 0);
+        self.counted_from = Some(from + Duration::from_secs(whole));
     }
 
     /// Whether a checkpoint is due: a running pause that has counted at least
