@@ -914,6 +914,12 @@ pub enum Settlement {
 }
 
 /// Classify an outbox operation state (`None`: the operation was never created).
+///
+/// This is whether the call signal was committed, not whether money moved:
+/// `failed_paid` is `Paid` because a refused signal must keep its reservation
+/// and never be released for a resend, even when the operation settled 0 (a
+/// free or privileged send). What was spent is the operation's settled amount;
+/// a reader that reports money uses that (see the API's `paid`).
 pub fn settlement(state: Option<&str>) -> Settlement {
     match state {
         None | Some("prepared" | "released" | "abandoned") => Settlement::Unpaid,
