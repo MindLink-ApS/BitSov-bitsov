@@ -530,3 +530,29 @@ async fn while_the_store_cannot_be_written_no_draw_passes_and_the_next_write_sav
     fx.service.reserve_spend(&fx.client_id, epoch, charge()).unwrap();
     assert_eq!(fx.wallet.money(), 0);
 }
+
+/// An unrelated write that succeeds after a failed revoke saves the whole
+/// store, the revoke still in force here included: the flag clears and the
+/// revoke is on disk, so a restart cannot bring the grant back.
+#[tokio::test]
+async fn a_later_unrelated_write_saves_a_revoke_that_failed_to_save() {
+    let fx = fixture().await;
+    fx.grant(None, GrantTerms::new(10_000)).await;
+    let blocker = fx.tmp.path().join("pairing/clients.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(matches!(
+        fx.service.revoke_grants(Some(&fx.client_id)),
+        Err(konsensus_api::pairing::PairingError::NotSaved(_))
+    ));
+    assert!(fx.service.store_unsaved());
+    assert_eq!(disk_grants(&fx).as_array().unwrap().len(), 1, "not on disk yet");
+    std::fs::remove_dir(&blocker).unwrap();
+    fx.service
+        .create_elevation_request(&fx.client_id, vec![Scope::FrontDoor])
+        .unwrap();
+    assert!(!fx.service.store_unsaved(), "a successful write clears the flag");
+    assert_eq!(disk_grants(&fx), json!([]), "and the revoke went to disk with it");
+    let reopened = fx.service.reload_from_disk().unwrap();
+    assert!(reopened.grants.is_empty(), "a restart does not bring the grant back");
+    assert!(fx.service.grant_view_for(&fx.client_id).is_none());
+}
