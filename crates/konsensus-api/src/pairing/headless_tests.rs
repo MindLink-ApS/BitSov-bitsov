@@ -418,10 +418,7 @@ fn grants_stopped_after_their_rename_are_kept_as_the_disk_has_them() {
         let client = service
             .create_verified_remote_pairing("test", &hex::encode(key.verifying_key().to_bytes()), &[96; 32])
             .unwrap();
-        // Named by its wire word: only the store and the control socket may
-        // name this scope in source (tests/scope_coverage_tests.rs).
-        let front = serde_json::from_str::<Scope>("\"front_door\"").unwrap();
-        let scopes = if front_door { vec![front] } else { vec![Scope::Spend] };
+        let scopes = if front_door { vec![Scope::FrontDoor] } else { vec![Scope::Spend] };
         let op = service.create_elevation_request(&client.client_id, scopes).unwrap();
         let phrase = grant_line(&service, &op.op_id);
         stop_after_rename();
