@@ -1914,6 +1914,7 @@ fn one_grant_service(dir: &Path, op_id: &str, budget_msat: u64) -> PairingServic
         identity_fingerprint: "identity".into(),
         created_at: now,
         last_seen: None,
+        kind: ClientKind::App,
     });
     inner.file.grants.push(SpendGrant {
         owner_approval: None,
