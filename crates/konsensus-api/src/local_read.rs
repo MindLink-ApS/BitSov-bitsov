@@ -60,7 +60,7 @@ impl FromRequestParts<Arc<AppState>> for LocalConnection {
 /// reading data. Carries the caller, so a handler can omit the fields of a
 /// mixed response the caller's scopes do not cover.
 pub(crate) struct LocalPaired<S: RequiredScope> {
-    pub(crate) user: AuthUser,
+    pub user: AuthUser,
     _scope: std::marker::PhantomData<S>,
 }
 

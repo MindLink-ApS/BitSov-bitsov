@@ -1369,6 +1369,8 @@ mod tests {
             client.scopes,
             vec![
                 konsensus_api::auth::Scope::Read,
+                konsensus_api::auth::Scope::WalletRead,
+                konsensus_api::auth::Scope::MessagesRead,
                 konsensus_api::auth::Scope::Receive
             ]
         );
@@ -1587,6 +1589,8 @@ mod tests {
             second.scopes,
             vec![
                 konsensus_api::auth::Scope::Read,
+                konsensus_api::auth::Scope::WalletRead,
+                konsensus_api::auth::Scope::MessagesRead,
                 konsensus_api::auth::Scope::Receive
             ]
         );
@@ -2430,6 +2434,8 @@ mod tests {
                 pairing.validate_remote_transport(&[87; 32]).unwrap().scopes,
                 vec![
                     konsensus_api::auth::Scope::Read,
+                    konsensus_api::auth::Scope::WalletRead,
+                    konsensus_api::auth::Scope::MessagesRead,
                     konsensus_api::auth::Scope::Receive
                 ]
             );
@@ -2869,6 +2875,8 @@ mod tests {
             paired.scopes,
             vec![
                 konsensus_api::auth::Scope::Read,
+                konsensus_api::auth::Scope::WalletRead,
+                konsensus_api::auth::Scope::MessagesRead,
                 konsensus_api::auth::Scope::Receive
             ]
         );

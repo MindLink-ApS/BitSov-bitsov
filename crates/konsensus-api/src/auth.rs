@@ -529,6 +529,13 @@ pub fn expand_legacy_read(mut scp: Vec<Scope>, permitted: Option<&[Scope]>, is_a
     scp
 }
 
+/// A binding refusal: the reason, and its refusal code.
+pub(crate) type BindingRefusal = (String, &'static str);
+
+/// An authorized caller: its pairing binding (none for an unpaired token) and
+/// its scope set after [`expand_legacy_read`].
+pub(crate) type Authorized = (Option<PairingBinding>, Vec<Scope>);
+
 /// Check a token's pairing binding and compute the caller's scope set.
 ///
 /// The binding check is [`check_pairing_binding`]'s; the scope set is the
@@ -536,7 +543,7 @@ pub fn expand_legacy_read(mut scp: Vec<Scope>, permitted: Option<&[Scope]>, is_a
 pub(crate) fn authorize_claims(
     state: &Arc<AppState>,
     claims: &Claims,
-) -> Result<(Option<PairingBinding>, Vec<Scope>), (String, &'static str)> {
+) -> Result<Authorized, BindingRefusal> {
     let (binding, permitted) = match check_pairing_binding_with_reason(state, claims)? {
         Some((binding, permitted)) => (Some(binding), Some(permitted)),
         None => (None, None),
@@ -614,7 +621,7 @@ pub(crate) fn check_pairing_binding(
 fn check_pairing_binding_with_reason(
     state: &Arc<AppState>,
     claims: &Claims,
-) -> Result<Option<(PairingBinding, Vec<Scope>)>, (String, &'static str)> {
+) -> Result<Option<(PairingBinding, Vec<Scope>)>, BindingRefusal> {
     // A bootstrap token has no business on the live router. Bootstrap uses an
     // ephemeral secret so these normally die at the signature check; this is
     // the independent second gate.

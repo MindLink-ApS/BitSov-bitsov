@@ -64,7 +64,7 @@ async fn ws_handler(
             // broadcasts. Authorize explicitly, before the upgrade, for both the
             // subprotocol and the legacy query-parameter form. `read` or
             // `messages_read` admits; which events are sent is decided per event.
-            if !scopes.contains(&auth::Scope::Read) && !scopes.contains(&auth::Scope::MessagesRead) {
+            if !may_open_stream(&scopes) {
                 warn!(
                     node_id = %claims.sub,
                     "WebSocket rejected: token lacks the read scope"
@@ -172,7 +172,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
                             continue;
                         }
                         let Some(scopes) = stream_authorized(&state, &claims) else { break };
-                        if !scopes.contains(&auth::Scope::MessagesRead) { continue; }
+                        if !sends_conversation_events(&scopes) { continue; }
                         // A waiting invite's ticket holds off its expiry until this
                         // write has finished and, if it completed, left its evidence.
                         let mut ticket = if ws_msg.envelope.sender != *state.identity.node_id() {
@@ -233,7 +233,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
                 match result {
                     Ok(status) => {
                         let Some(scopes) = stream_authorized(&state, &claims) else { break };
-                        if !scopes.contains(&auth::Scope::MessagesRead) { continue; }
+                        if !sends_conversation_events(&scopes) { continue; }
                         match serde_json::to_string(status.as_ref()) {
                             Ok(json) => {
                                 if socket.send(Message::Text(json)).await.is_err() {
@@ -260,7 +260,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
                 match result {
                     Ok(event) => {
                         let Some(scopes) = stream_authorized(&state, &claims) else { break };
-                        if !scopes.contains(&auth::Scope::MessagesRead) { continue; }
+                        if !sends_conversation_events(&scopes) { continue; }
                         let mut event = event.as_ref().clone();
                         event.redact_for(&scopes);
                         match serde_json::to_string(&event) {
@@ -338,7 +338,7 @@ fn stream_authorized(state: &Arc<AppState>, claims: &auth::Claims) -> Option<Vec
     }
     match auth::authorize_claims(state, claims) {
         Ok((Some(_), scopes))
-            if scopes.contains(&auth::Scope::Read) || scopes.contains(&auth::Scope::MessagesRead) =>
+            if may_open_stream(&scopes) =>
         {
             Some(scopes)
         }
@@ -378,6 +378,20 @@ async fn wait_until_expired(exp: i64, now: impl Fn() -> chrono::DateTime<chrono:
     }
 }
 
+/// Whether a caller with `scopes` may hold the event stream open: `read` or
+/// `messages_read`. Checked at the upgrade and again before every send.
+fn may_open_stream(scopes: &[auth::Scope]) -> bool {
+    scopes.contains(&auth::Scope::Read) || scopes.contains(&auth::Scope::MessagesRead)
+}
+
+/// Whether message, delivery and membrane events go to a caller with
+/// `scopes`: only with `messages_read`. A read-only stream gets none of them.
+/// Money fields of a membrane event are then omitted by
+/// [`crate::membrane::MembraneEvent::redact_for`] unless `wallet_read` is held.
+fn sends_conversation_events(scopes: &[auth::Scope]) -> bool {
+    scopes.contains(&auth::Scope::MessagesRead)
+}
+
 /// Registers the WebSocket upgrade route for real-time event streaming.
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new().route("/api/v1/ws", get(ws_handler))
@@ -386,6 +400,20 @@ pub fn routes() -> Router<Arc<AppState>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_only_stream_stays_open_but_gets_no_conversation_event() {
+        use auth::Scope;
+        let read_only = [Scope::Read, Scope::Receive];
+        assert!(may_open_stream(&read_only));
+        assert!(!sends_conversation_events(&read_only), "read alone must not carry messages, deliveries or membrane events");
+        let wallet_only = [Scope::Read, Scope::WalletRead];
+        assert!(!sends_conversation_events(&wallet_only), "wallet_read does not open conversations");
+        let messages = [Scope::MessagesRead];
+        assert!(may_open_stream(&messages));
+        assert!(sends_conversation_events(&messages));
+        assert!(!may_open_stream(&[Scope::Receive, Scope::WalletRead]), "no read scope, no stream");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn expiry_preempts_ready_event_after_wall_clock_step() {

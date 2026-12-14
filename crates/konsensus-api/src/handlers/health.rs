@@ -541,7 +541,7 @@ async fn build_status(
             if state.starter.config.enabled {
                 capabilities.push("starter_channel_request_v1");
             }
-            if super::messages::operations::held::network_allows(&state) {
+            if super::messages::operations::held::network_allows(state) {
                 capabilities.push(super::messages::operations::held::CAPABILITY);
             }
             if state.call_reply_free {
