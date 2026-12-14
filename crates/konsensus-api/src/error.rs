@@ -134,7 +134,7 @@ pub const NOT_SAVED: &str = "not_saved";
 /// `reason` of a change whose new store was put in place but whose write did
 /// not finish: it may have been saved and may survive a restart, so check the
 /// box's state before running it again.
-pub const MAYBE_SAVED: &str = "may_have_been_saved";
+pub const MAYBE_SAVED: &str = "maybe_saved";
 
 impl ApiError {
     /// An E2EE encrypt failed. When only the save failed, its ciphertext was withheld

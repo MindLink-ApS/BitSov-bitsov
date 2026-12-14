@@ -1600,6 +1600,14 @@ mod not_saved_tests {
         };
         assert!(message.starts_with(&format!("{MAYBE_SAVED}: ")), "{message}");
     }
+
+    /// The app reads one word per state, whichever path it came by.
+    #[test]
+    fn the_control_socket_and_http_name_each_save_state_alike() {
+        assert_eq!(NOT_SAVED, crate::error::NOT_SAVED);
+        assert_eq!(MAYBE_SAVED, crate::error::MAYBE_SAVED);
+        assert_eq!((NOT_SAVED, MAYBE_SAVED), ("not_saved", "maybe_saved"));
+    }
 }
 
 #[cfg(test)]

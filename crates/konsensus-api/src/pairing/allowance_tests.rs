@@ -1945,3 +1945,21 @@ fn a_draw_stopped_after_its_rename_is_undone_on_disk_by_the_next_write() {
     assert!(!f.svc.store_unsaved());
     memory_matches_disk(f);
 }
+
+/// A revoke whose write stopped after its rename may be on disk: it is in
+/// force here, still owed until a clean write proves it, and after that write
+/// a restart loads it revoked.
+#[test]
+fn a_revoke_that_may_have_been_saved_is_owed_until_a_clean_write() {
+    let f = day_fixture(true, DAY);
+    ask(&f, proposal(400_000, 300_000)).unwrap();
+    fail_next_write(PersistFault::AfterRename);
+    let revoked = f.svc.revoke_grants(Some(&f.client));
+    assert!(matches!(revoked, Err(PairingError::MaybeSaved(_))), "{revoked:?}");
+    assert!(f.svc.store_unsaved(), "owed until a clean write");
+    assert!(f.svc.grant_view_for(&f.client).is_none(), "in force here");
+    f.svc.prune_expired_grants().unwrap();
+    assert!(!f.svc.store_unsaved(), "a clean write clears it");
+    let f = memory_matches_disk(f);
+    assert!(f.svc.grant_view_for(&f.client).is_none(), "revoked after a restart");
+}
