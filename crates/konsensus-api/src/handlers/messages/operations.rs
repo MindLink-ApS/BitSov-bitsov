@@ -3106,7 +3106,9 @@ mod node_state_isolation_tests {
             if with_message { op.message_id = Some(konsensus_core::MessageId::from_bytes([4; 32]).to_hex()); }
             assert!(state.storage.update_outbox_operation(&op).await.unwrap());
             op.version += 1;
-            let refused = super::paid_not_delivered(&state, op.clone(), "test").await.unwrap_err();
+            let Err(refused) = super::paid_not_delivered(&state, op.clone(), "test").await else {
+                panic!("{in_flight}, message {with_message}: a final refusal over a payment in flight was written");
+            };
             let (status, body) = refused.response_parts();
             assert_eq!(status, axum::http::StatusCode::CONFLICT, "{in_flight}, message {with_message}");
             assert_eq!((body["code"].as_str(), body["reason"].as_str()), (Some("payment_in_flight"), Some("payment_in_flight")), "{body}");
