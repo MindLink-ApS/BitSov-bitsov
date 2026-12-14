@@ -4457,6 +4457,8 @@ pub(super) async fn compose_message_with_policy(
             // A bound room reports in roster order.
             receipts.sort_by(|a, b| a.recipient.cmp(&b.recipient));
         }
+        // Delivered free sends prove nothing about money; only a settled amount does.
+        let paid = if receipts.iter().any(|r| r.status == "unknown") { None } else { (total_amount_msat > 0).then_some(true) };
         return Ok(Json(ComposeResponse {
             operation_id: None, state: "untracked".into(), accepted: false, payment_hash: None, retry_allowed: false,
             fee_paid_msat: if state.lightning_backend == "ldk" && receipts.iter().all(|r| r.status != "unknown") {
@@ -4467,8 +4469,7 @@ pub(super) async fn compose_message_with_policy(
             message_id,
             delivered: any_delivered,
             amount_msat: total_amount_msat,
-            // Delivered free sends prove nothing about money; only a settled amount does.
-            paid: if receipts.iter().any(|r| r.status == "unknown") { None } else { (total_amount_msat > 0).then_some(true) },
+            paid,
             readmission_msat: readmission.paid_msat(),
             held_until: None,
             paid_not_delivered: None,
