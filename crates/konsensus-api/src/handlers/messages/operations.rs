@@ -2914,7 +2914,7 @@ mod actual_fee_tests {
         let (op, data) = receipt(None);
         let old_result = json!({"operation_id":"fee-test", "state":"paid", "accepted":false,
             "payment_hash":"ab".repeat(32), "retry_allowed":true, "max_routing_fee_msat":5000,
-            "message_id":"", "delivered":false, "amount_msat":1000});
+            "message_id":"", "delivered":false, "amount_msat":1000, "paid":true});
         assert_eq!(wire("ldk", op, data), old_result);
         let (mut checkpoint, data) = receipt(Some(400));
         checkpoint.settled_msat = 0;
