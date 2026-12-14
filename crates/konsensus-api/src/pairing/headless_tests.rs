@@ -470,8 +470,13 @@ fn a_device_key_stopped_after_its_rename_is_kept_as_registered() {
 fn a_device_key_request_stopped_after_its_rename_is_kept_pending() {
     let dir = tempfile::tempdir().unwrap();
     let service = service(dir.path());
+    // The helper pairs the device first; let that write through so the
+    // fault lands on the request's own write.
+    PERSIST_FAULT_SKIP.with(|n| n.set(1));
     stop_after_rename();
     let result = device_request(&service);
+    PERSIST_FAULT_SKIP.with(|n| n.set(0));
+    assert!(PERSIST_FAULT.with(|x| x.get()).is_none(), "the fault fired, on the request's write");
     assert!(matches!(result, Err(PairingError::MaybeSaved(_))), "{result:?}");
     assert_eq!(service.snapshot().pending_device_keys.len(), 1, "kept here");
     drop(service);
