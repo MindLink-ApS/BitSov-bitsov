@@ -771,9 +771,9 @@ pub mod scoped {
     /// Marker trait: which scope an extractor demands.
     pub trait RequiredScope {
         const SCOPE: Scope;
-        /// Whether `user` satisfies this requirement. [`FrontDoorWrite`] and
-        /// [`WalletRead`] widen it (to `admin` as well); every other marker is
-        /// exactly `SCOPE`.
+        /// Whether `user` satisfies this requirement. [`FrontDoorWrite`],
+        /// [`WalletRead`] and [`MessagesRead`] widen it (to `admin` as well);
+        /// every other marker is exactly `SCOPE`.
         fn permits(user: &AuthUser) -> bool {
             user.has(Self::SCOPE)
         }
@@ -790,7 +790,6 @@ pub mod scoped {
     }
 
     scope_marker!(Read, Scope::Read, "Requires `read`.");
-    scope_marker!(MessagesRead, Scope::MessagesRead, "Requires `messages_read`.");
     scope_marker!(Receive, Scope::Receive, "Requires `receive`.");
     scope_marker!(Spend, Scope::Spend, "Requires `spend`.");
     scope_marker!(Admin, Scope::Admin, "Requires `admin`.");
@@ -817,6 +816,16 @@ pub mod scoped {
         const SCOPE: Scope = Scope::WalletRead;
         fn permits(user: &AuthUser) -> bool {
             user.has(Scope::WalletRead) || user.has(Scope::Admin)
+        }
+    }
+
+    /// Requires `messages_read` or `admin`, for the same reason as
+    /// [`WalletRead`]: no loopback token or pairing can hold `admin`.
+    pub struct MessagesRead;
+    impl RequiredScope for MessagesRead {
+        const SCOPE: Scope = Scope::MessagesRead;
+        fn permits(user: &AuthUser) -> bool {
+            user.has(Scope::MessagesRead) || user.has(Scope::Admin)
         }
     }
 

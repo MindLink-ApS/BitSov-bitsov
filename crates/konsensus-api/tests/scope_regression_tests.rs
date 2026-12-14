@@ -120,6 +120,36 @@ async fn a_loopback_token_cannot_start_full_tier_funding() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND, "a refused start records no onboarding");
 }
 
+/// `admin` implies the narrow reads, so it must never reach a phone, an agent or a
+/// loopback caller: no pairing is created with it, no grant can add it, and
+/// `/auth/local` does not mint it. (Elevation requests for `admin` are refused
+/// over HTTP in `pairing_tests::live_pairing_flows_never_mint_admin`.)
+#[test]
+fn admin_is_never_in_a_pairing_grant_or_loopback_token() {
+    assert!(!konsensus_api::pairing::grantable_scopes().contains(&Scope::Admin));
+    assert!(!konsensus_api::pairing::default_pairing_scopes().contains(&Scope::Admin));
+    assert!(!konsensus_api::pairing::bootstrap_pairing_scopes().contains(&Scope::Admin));
+    assert!(!Scope::loopback_only().contains(&Scope::Admin));
+}
+
+/// An owner-tooling token shaped like the end-to-end tests' fixture (unpaired, `read`,
+/// `receive`, `spend`, `admin`, no narrow reads) reads messages; a loopback token
+/// does not.
+#[tokio::test]
+async fn an_admin_token_reads_messages_and_a_loopback_token_does_not() {
+    let admin = token(vec![Scope::Read, Scope::Receive, Scope::Spend, Scope::Admin]);
+    let resp = build_router(test_state())
+        .oneshot(request("GET", "/api/v1/messages?limit=200", &admin, ""))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = build_router(test_state())
+        .oneshot(request("GET", "/api/v1/messages?limit=200", &loopback(), ""))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
 /// An `admin` token (owner tooling) reaches both address routes; a loopback token
 /// reaches neither.
 #[tokio::test]
