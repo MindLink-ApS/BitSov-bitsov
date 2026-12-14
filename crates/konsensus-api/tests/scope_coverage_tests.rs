@@ -652,8 +652,13 @@ fn narrow_read_scopes_and_the_agent_guard_are_declared() {
     for needle in [
         "#[serde(rename = \"wallet_read\")]",
         "#[serde(rename = \"messages_read\")]",
-        "scope_marker!(WalletRead, Scope::WalletRead",
-        "scope_marker!(MessagesRead, Scope::MessagesRead",
+        // The two narrow-read markers: their scope, and admin as the only widening.
+        "pub struct WalletRead;",
+        "const SCOPE: Scope = Scope::WalletRead;",
+        "user.has(Scope::WalletRead) || user.has(Scope::Admin)",
+        "pub struct MessagesRead;",
+        "const SCOPE: Scope = Scope::MessagesRead;",
+        "user.has(Scope::MessagesRead) || user.has(Scope::Admin)",
         "pub struct NotAgent;",
         "pub fn expand_legacy_read(",
     ] {
