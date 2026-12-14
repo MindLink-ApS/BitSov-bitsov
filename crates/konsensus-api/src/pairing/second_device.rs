@@ -248,8 +248,11 @@ impl PairingService {
             },
         );
         if let Err(e) = self.persist(&mut inner.file) {
-            inner.file = before;
-            inner.second_device = before_state;
+            // A provisional pairing already on disk is kept, as the disk has it.
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                inner.file = before;
+                inner.second_device = before_state;
+            }
             return Err(e);
         }
         self.notify_authority_change();
@@ -311,7 +314,7 @@ impl PairingService {
                 inner.file = before;
                 inner.second_device = state;
                 inner.cancelled_ops = cancelled;
-                return Err(e);
+                return Err(e.undone());
             }
             Self::commit_enrollment_cleanup(inner);
             self.notify_authority_change();
@@ -407,7 +410,7 @@ impl PairingService {
             inner.file = before;
             inner.second_device = state;
             inner.cancelled_ops = cancelled;
-            return Err(e);
+            return Err(e.undone());
         }
         Self::commit_enrollment_cleanup(inner);
         self.notify_authority_change();
@@ -460,7 +463,7 @@ impl PairingService {
                 inner.file = before;
                 inner.second_device = state;
                 inner.cancelled_ops = cancelled;
-                return Err(e);
+                return Err(e.undone());
             }
             Self::commit_enrollment_cleanup(&mut inner);
             self.notify_authority_change();
@@ -648,7 +651,7 @@ impl PairingService {
                 inner.file = before;
                 inner.second_device = state;
                 inner.cancelled_ops = cancelled;
-                return Err(e);
+                return Err(e.undone());
             }
             Self::commit_enrollment_cleanup(&mut inner);
             self.notify_authority_change();
@@ -727,7 +730,11 @@ impl PairingService {
             .registered_ops
             .insert(op.op_id.clone(), key.key_id.clone());
         if let Err(e) = self.persist(&mut inner.file) {
-            inner.file = before;
+            // A second device's key already on disk is kept, so a restart
+            // cannot enroll a device the owner was told failed.
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                inner.file = before;
+            }
             return Err(e);
         }
         inner.second_device.provisional.remove(&op.client_id);

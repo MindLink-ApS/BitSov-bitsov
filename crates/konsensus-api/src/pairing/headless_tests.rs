@@ -463,3 +463,18 @@ fn a_device_key_stopped_after_its_rename_is_kept_as_registered() {
     let restarted = PairingService::open(dir.path(), "identity".into(), true).unwrap();
     assert_eq!(restarted.device_key_status(&op.client_id, &op.op_id), DeviceKeyStatus::Registered);
 }
+
+/// A device-key request whose write stopped after its rename is kept pending,
+/// and a restart loads the same pending request.
+#[test]
+fn a_device_key_request_stopped_after_its_rename_is_kept_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(dir.path());
+    stop_after_rename();
+    let result = device_request(&service);
+    assert!(matches!(result, Err(PairingError::MaybeSaved(_))), "{result:?}");
+    assert_eq!(service.snapshot().pending_device_keys.len(), 1, "kept here");
+    drop(service);
+    let restarted = PairingService::open(dir.path(), "identity".into(), true).unwrap();
+    assert_eq!(restarted.snapshot().pending_device_keys.len(), 1, "the same after a restart");
+}

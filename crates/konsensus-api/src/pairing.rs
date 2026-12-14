@@ -5056,7 +5056,11 @@ impl PairingService {
         candidate.version = PAIRING_FILE_VERSION;
         let tmp = self.file_path.with_extension("json.tmp");
         #[cfg(test)]
-        let fault = PERSIST_FAULT.with(std::cell::Cell::take);
+        let fault = if PERSIST_FAULT_SKIP.with(|n| n.replace(n.get().saturating_sub(1))) > 0 {
+            None
+        } else {
+            PERSIST_FAULT.with(std::cell::Cell::take)
+        };
         #[cfg(test)]
         if fault == Some(PersistFault::BeforeWrite) {
             return Err(PairingError::Io("injected write failure (test)".into()));
@@ -5151,6 +5155,9 @@ pub(crate) enum PersistFault {
 #[cfg(test)]
 thread_local! {
     pub(crate) static PERSIST_FAULT: std::cell::Cell<Option<PersistFault>> = const { std::cell::Cell::new(None) };
+    /// Writes to let through before `PERSIST_FAULT` applies (for a fault on a
+    /// call's second write).
+    pub(crate) static PERSIST_FAULT_SKIP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Status of a pending elevation, as reported to the requesting client.

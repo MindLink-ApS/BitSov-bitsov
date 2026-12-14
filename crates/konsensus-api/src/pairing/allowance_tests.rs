@@ -1969,3 +1969,17 @@ fn a_revoke_that_may_have_been_saved_is_owed_until_a_clean_write() {
     let f = memory_matches_disk(f);
     assert!(f.svc.grant_view_for(&f.client).is_none(), "revoked after a restart");
 }
+
+/// A pairing ticket's allowance whose write stopped after its rename is kept
+/// (the pairing itself was written first), and a restart loads the same.
+#[test]
+fn a_ticket_allowance_stopped_after_its_rename_is_kept() {
+    PERSIST_FAULT_SKIP.with(|n| n.set(1));
+    fail_next_write(PersistFault::AfterRename);
+    let f = fixture(true, true, Some(terms()));
+    PERSIST_FAULT_SKIP.with(|n| n.set(0));
+    assert!(PERSIST_FAULT.with(|x| x.get()).is_none(), "the fault fired, on the allowance's write");
+    assert!(f.svc.snapshot().allowances.contains_key(&f.client), "kept here");
+    let f = memory_matches_disk(f);
+    assert!(f.svc.snapshot().allowances.contains_key(&f.client), "the same after a restart");
+}
