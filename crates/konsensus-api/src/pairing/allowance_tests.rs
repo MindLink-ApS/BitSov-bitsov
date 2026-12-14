@@ -1903,3 +1903,45 @@ fn a_store_from_before_the_paid_identity_record_still_refuses_replays() {
         assert_eq!(live_window(&f).budget.unwrap().used_msat, used, "no second debit");
     }
 }
+
+/// What the box holds in memory and what a restart would load agree.
+fn memory_matches_disk(f: Fixture) -> Fixture {
+    let held = f.svc.snapshot();
+    let f = reopen_with(f, true);
+    let loaded = f.svc.snapshot();
+    assert_eq!(loaded.grants, held.grants, "grants in memory and on disk");
+    assert_eq!(loaded.allowances, held.allowances, "allowances in memory and on disk");
+    f
+}
+
+/// A window whose write stopped after its rename is on disk: it is kept in
+/// force here, reported as maybe saved (not failed), and a restart loads the
+/// same state, so nothing reported as failed comes back.
+#[test]
+fn a_creation_stopped_after_its_rename_is_kept_and_reported_as_maybe_saved() {
+    let f = day_fixture(true, DAY);
+    fail_next_write(PersistFault::AfterRename);
+    let attempt = f.svc.create_budget_elevation_request(&f.client, vec![Scope::Spend], Some(proposal(400_000, 300_000)));
+    assert!(matches!(attempt, Err(PairingError::MaybeSaved(_))), "{attempt:?}");
+    assert_eq!(allowance_grants(&f).len(), 1, "kept in force, as on disk");
+    assert!(f.svc.store_unsaved(), "the directory sync is owed");
+    let f = memory_matches_disk(f);
+    assert_eq!(allowance_grants(&f).len(), 1);
+}
+
+/// A draw whose write stopped after its rename is undone here (its caller
+/// sends nothing), and the next write takes the undo to disk, so a restart
+/// does not load a debit that was never sent.
+#[test]
+fn a_draw_stopped_after_its_rename_is_undone_on_disk_by_the_next_write() {
+    let f = day_fixture(true, DAY);
+    ask(&f, proposal(400_000, 300_000)).unwrap();
+    let before = f.svc.snapshot();
+    fail_next_write(PersistFault::AfterRename);
+    assert!(ln_payment(&f, "stopped", 100_000).is_err());
+    assert_eq!(f.svc.snapshot().grants, before.grants, "undone in memory");
+    assert!(f.svc.store_unsaved(), "the disk is ahead of memory");
+    f.svc.prune_expired_grants().unwrap();
+    assert!(!f.svc.store_unsaved());
+    memory_matches_disk(f);
+}

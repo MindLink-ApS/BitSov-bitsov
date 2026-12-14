@@ -1140,7 +1140,9 @@ impl super::PairingService {
         prepared.grants.push(renewal.grant);
         inner.file = prepared;
         if let Err(error) = self.persist(&mut inner.file) {
-            inner.file = before;
+            if !matches!(error, super::PairingError::MaybeSaved(_)) {
+                inner.file = before;
+            }
             return Err(error);
         }
         Ok(Ok(super::PendingElevation {

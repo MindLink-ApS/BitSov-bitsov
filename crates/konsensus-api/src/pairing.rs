@@ -311,6 +311,12 @@ pub enum PairingError {
     /// again is safe.
     #[error("not saved yet: {0}")]
     NotSaved(String),
+    /// The new store was put in place but finishing the write failed (the
+    /// directory sync, say): the change may be on disk and may survive a
+    /// restart. It is kept in force here rather than undone, so the box and
+    /// its disk agree; check its state before running it again.
+    #[error("may have been saved: {0}")]
+    MaybeSaved(String),
 }
 
 /// Internal refusal classification. Keep the original error for existing callers
@@ -343,6 +349,7 @@ impl From<PairingError> for PairingRefusal {
             PairingError::TooManyPending => "rate_limited_client",
             PairingError::Io(_) => "storage_error",
             PairingError::NotSaved(_) => "storage_not_saved",
+            PairingError::MaybeSaved(_) => "storage_maybe_saved",
             PairingError::Closed => "pairing_refused:Closed",
             PairingError::UnknownPending => "pairing_refused:UnknownPending",
             PairingError::UnknownOperation => "pairing_refused:UnknownOperation",
@@ -882,9 +889,11 @@ pub struct PairingService {
     file_path: PathBuf,
     box_transport_secret: zeroize::Zeroizing<[u8; 32]>,
     inner: Mutex<Inner>,
-    /// An end of authority in force here failed to save and is owed to disk.
-    /// Set only by a failed `persist_ending` (a failed write that was rolled
-    /// back owes nothing); cleared by the next successful write.
+    /// A write is owed to disk: an end of authority in force here failed to
+    /// save, or a write stopped after its rename, so the disk may not match
+    /// memory. Set by a failed `persist_ending` or a `MaybeSaved` write (a
+    /// write refused before its rename owes nothing); cleared by the next
+    /// successful write.
     store_unsaved: std::sync::atomic::AtomicBool,
     grant_changes: tokio::sync::Notify,
     authority_changes: tokio::sync::watch::Sender<u64>,
@@ -3257,7 +3266,9 @@ impl PairingService {
         inner.file.replace_grants(&mut grant, self.call_continuity);
         inner.file.grants.push(grant.clone());
         if let Err(error) = self.persist(&mut inner.file) {
-            inner.file = before;
+            if !matches!(error, PairingError::MaybeSaved(_)) {
+                inner.file = before;
+            }
             return Err(error);
         }
         inner.owner_confirmations.remove(op_id);
@@ -3342,7 +3353,9 @@ impl PairingService {
         }
         inner.file.front_door_grants.push(grant.clone());
         if let Err(e) = self.persist(&mut inner.file) {
-            inner.file = before;
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                inner.file = before;
+            }
             return Err(e);
         }
         inner.owner_confirmations.remove(op_id);
@@ -4976,6 +4989,11 @@ impl PairingService {
         clock: impl FnMut() -> i64,
     ) -> Result<(), PairingError> {
         let result = self.persist_sealed_once(file, state_seal, clock);
+        if matches!(result, Err(PairingError::MaybeSaved(_))) {
+            // A caller that undoes its change leaves the disk ahead of memory:
+            // the next write brings it back in line.
+            self.store_unsaved.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if result.is_ok() {
             self.store_unsaved.store(false, std::sync::atomic::Ordering::SeqCst);
         }
@@ -5076,12 +5094,21 @@ impl PairingService {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(e.into());
             }
-            fsync_dir(&self.dir)?;
+            let synced = fsync_dir(&self.dir).map_err(PairingError::from);
             #[cfg(test)]
-            if fault == Some(PersistFault::AfterRename) {
-                // The new file is durable; the caller is told it failed, as
-                // when syncing the directory fails or the process stops here.
-                return Err(PairingError::Io("injected failure after the write (test)".into()));
+            let synced = if fault == Some(PersistFault::AfterRename) {
+                // The new file is in place; the caller sees an error, as when
+                // syncing the directory fails or the process stops here.
+                Err(PairingError::Io("injected failure after the write (test)".into()))
+            } else {
+                synced
+            };
+            if let Err(e) = synced {
+                // The new store is in place on disk: keep it here too, and say
+                // the change may have been saved rather than that it failed.
+                *file = candidate;
+                self.grant_changes.notify_one();
+                return Err(PairingError::MaybeSaved(e.to_string()));
             }
             let now = clock();
             if candidate.has_dead_grant(now, self.call_continuity) {

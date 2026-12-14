@@ -55,6 +55,7 @@ pub(super) fn map_err(e: PairingError) -> ApiError {
             .with_reason(crate::pairing::owner_keys::KEY_COOLDOWN),
         PairingError::Io(_) => ApiError::Internal(e.to_string()),
         PairingError::NotSaved(_) => ApiError::Internal(e.to_string()).with_reason(crate::error::NOT_SAVED),
+        PairingError::MaybeSaved(_) => ApiError::Internal(e.to_string()).with_reason(crate::error::MAYBE_SAVED),
         _ => ApiError::Forbidden(e.to_string()),
     }
 }

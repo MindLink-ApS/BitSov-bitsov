@@ -958,7 +958,9 @@ impl PairingService {
                 inner.file.replace_grants(&mut grant, self.call_continuity);
                 inner.file.grants.push(grant);
                 if let Err(e) = self.persist(&mut inner.file) {
-                    inner.file = before;
+                    if !matches!(e, PairingError::MaybeSaved(_)) {
+                        inner.file = before;
+                    }
                     return Err(e.into());
                 }
             }
@@ -998,7 +1000,9 @@ impl PairingService {
                     }
                 }
                 if let Err(e) = self.persist(&mut inner.file) {
-                    inner.file = before;
+                    if !matches!(e, PairingError::MaybeSaved(_)) {
+                        inner.file = before;
+                    }
                     return Err(e.into());
                 }
             }

@@ -862,9 +862,13 @@ pub fn utc_and_unix(secs: i64) -> String {
 /// Prefix of an error whose end of authority is in force but may not be saved.
 pub const NOT_SAVED: &str = "not_saved";
 
+/// Prefix of an error whose change is in force and may have been saved.
+pub const MAYBE_SAVED: &str = "maybe_saved";
+
 fn error(e: PairingError) -> ControlResponse {
     let message = match &e {
         PairingError::NotSaved(_) => format!("{NOT_SAVED}: {e}"),
+        PairingError::MaybeSaved(_) => format!("{MAYBE_SAVED}: {e}"),
         _ => e.to_string(),
     };
     ControlResponse::Error { message }
@@ -1576,7 +1580,7 @@ mod wire_tests {
 
 #[cfg(test)]
 mod not_saved_tests {
-    use super::{error, ControlResponse, NOT_SAVED};
+    use super::{error, ControlResponse, MAYBE_SAVED, NOT_SAVED};
     use crate::pairing::PairingError;
 
     /// The CLI keys on this prefix to say "run it again" instead of success or
@@ -1591,6 +1595,10 @@ mod not_saved_tests {
             panic!("an error response")
         };
         assert!(!message.starts_with(NOT_SAVED), "{message}");
+        let ControlResponse::Error { message } = error(PairingError::MaybeSaved("sync".into())) else {
+            panic!("an error response")
+        };
+        assert!(message.starts_with(&format!("{MAYBE_SAVED}: ")), "{message}");
     }
 }
 

@@ -62,6 +62,7 @@ pub(crate) fn map_err(e: PairingError) -> ApiError {
         }
         PairingError::Io(_) => ApiError::Internal(e.to_string()),
         PairingError::NotSaved(_) => ApiError::Internal(e.to_string()).with_reason(crate::error::NOT_SAVED),
+        PairingError::MaybeSaved(_) => ApiError::Internal(e.to_string()).with_reason(crate::error::MAYBE_SAVED),
         _ => ApiError::Forbidden(e.to_string()),
     }
 }
@@ -861,6 +862,8 @@ mod not_saved_tests {
         assert!(body.contains(crate::error::NOT_SAVED), "{body}");
         let body = format!("{:?}", super::map_err(PairingError::Io("disk full".into())));
         assert!(!body.contains(crate::error::NOT_SAVED), "{body}");
+        let body = format!("{:?}", super::map_err(PairingError::MaybeSaved("sync".into())));
+        assert!(body.contains(crate::error::MAYBE_SAVED), "{body}");
     }
 }
 

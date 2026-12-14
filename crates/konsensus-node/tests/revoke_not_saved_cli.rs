@@ -57,3 +57,20 @@ async fn a_revoke_that_was_not_saved_says_run_it_again_and_exits_one() {
         assert!(!stderr.contains("refused"), "{args:?}: not a refusal: {stderr}");
     }
 }
+
+#[tokio::test]
+async fn a_change_that_may_have_been_saved_says_check_first_and_exits_one() {
+    let maybe = json!({
+        "result": "error",
+        "message": "maybe_saved: may have been saved: Input/output error"
+    });
+    for args in [vec!["grant-revoke", "--all"], vec!["pair-revoke", "--client-id", "client-1"]] {
+        let output = run(&args, maybe.clone()).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("May have been saved:"), "{args:?}: {stderr}");
+        assert!(stderr.contains("pair-status"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("Run it again."), "{args:?}: {stderr}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("revoked"), "{args:?}");
+    }
+}

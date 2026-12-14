@@ -325,6 +325,15 @@ fn control_error(message: &str) -> anyhow::Error {
             "Not saved yet: the device may come back after a restart. Run it again."
         );
     }
+    // In force on the box and maybe on disk: never success, never "run it again".
+    if message
+        .split_once(':')
+        .is_some_and(|(code, _)| code == control::MAYBE_SAVED)
+    {
+        return anyhow::anyhow!(
+            "May have been saved: the box finished the change but could not confirm it on disk. Check `konsensus pair-status` before you run it again."
+        );
+    }
     if message.starts_with("node_stopping:") {
         return anyhow::anyhow!("{}", terminal_safe(message));
     }
@@ -368,7 +377,7 @@ pub async fn cmd_pair_status(config_path: &Path) -> Result<()> {
             store_unsaved,
         } => {
             if store_unsaved {
-                safe_println!("Not saved yet: the device may come back after a restart. Run it again.");
+                safe_println!("Not saved yet: a recent change may not survive a restart. It is written again on the next change.");
             }
             if let Some(status) = &enrollment {
                 for provisional in &status.provisional {

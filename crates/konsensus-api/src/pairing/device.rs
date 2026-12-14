@@ -1495,8 +1495,11 @@ impl PairingService {
         );
         if let Err(e) = self.persist(&mut inner.file) {
             // Never leave authority live in memory that the disk did not take,
-            // nor call funding pointing at a grant that was not written.
-            inner.file = before;
+            // nor call funding pointing at a grant that was not written. A
+            // write that stopped after its rename did take it: keep it.
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                inner.file = before;
+            }
             return Err(e.into());
         }
         tracing::info!(
