@@ -307,7 +307,7 @@ async fn valid_offer_reaches_browse_preflight_and_routes_require_their_scopes() 
         (
             "/api/v1/catalogue/buy",
             json!({"offer": offer()}),
-            vec![Scope::Read],
+            vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead],
         ),
         (
             "/api/v1/catalogue/buy",
@@ -322,7 +322,7 @@ async fn valid_offer_reaches_browse_preflight_and_routes_require_their_scopes() 
         (
             "/api/v1/catalogue/offers",
             publish_body(),
-            vec![Scope::Read],
+            vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead],
         ),
     ] {
         assert_eq!(

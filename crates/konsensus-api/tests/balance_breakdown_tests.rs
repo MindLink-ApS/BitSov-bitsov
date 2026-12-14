@@ -99,7 +99,7 @@ async fn read_scope_returns_breakdown_through_runtime_wrappers_with_freshness() 
         recovering.clone(),
         Default::default(),
     ));
-    let (status, headers, body) = read(wrapped, Some(vec![Scope::Read])).await;
+    let (status, headers, body) = read(wrapped, Some(vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead])).await;
     recovering.shutdown().await.unwrap();
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers["bitsov-data-stale"], "1");
@@ -119,7 +119,7 @@ async fn read_scope_returns_breakdown_through_runtime_wrappers_with_freshness() 
 
 #[tokio::test]
 async fn unsupported_provider_preserves_legacy_shape() {
-    let (status, _, body) = read(Arc::new(common::StubLightning), Some(vec![Scope::Read])).await;
+    let (status, _, body) = read(Arc::new(common::StubLightning), Some(vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead])).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, serde_json::json!({"balance_msat": 100_000_000}));
 }
@@ -131,7 +131,7 @@ async fn unknown_categories_are_omitted_but_known_zero_is_returned() {
         closing_sats: Some(0),
         ..Default::default()
     })));
-    let (status, _, body) = read(provider, Some(vec![Scope::Read])).await;
+    let (status, _, body) = read(provider, Some(vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead])).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body,
@@ -156,7 +156,7 @@ async fn balance_breakdown_requires_read_scope_and_authentication() {
 
 #[tokio::test]
 async fn unavailable_breakdown_is_an_error_not_zero_funds() {
-    let (status, _, body) = read(Arc::new(BalanceProvider(None)), Some(vec![Scope::Read])).await;
+    let (status, _, body) = read(Arc::new(BalanceProvider(None)), Some(vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead])).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(body.get("closing_sats").is_none());
 }

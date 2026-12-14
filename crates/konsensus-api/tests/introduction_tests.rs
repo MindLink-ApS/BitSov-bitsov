@@ -116,7 +116,7 @@ fn stranger_card(endpoint: &str, network: &str, issued_at: u64) -> Introduction 
 #[tokio::test]
 async fn read_scope_gets_a_signed_card_of_this_node() {
     let state = state_with(Arc::default(), settings(Some("node.example.org:9000")));
-    let (status, body, cache) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read]), None).await;
+    let (status, body, cache) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(cache.as_deref(), Some("no-store"));
     let card: Introduction = serde_json::from_value(body["card"].clone()).unwrap();
@@ -131,7 +131,7 @@ async fn read_scope_gets_a_signed_card_of_this_node() {
     assert!(link.starts_with("bitsov://introduce#"));
     assert_eq!(Introduction::parse(link).unwrap(), card);
     // Fresh id per card: nothing is a durable credential.
-    let (_, again, _) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read]), None).await;
+    let (_, again, _) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]), None).await;
     assert_ne!(again["card"]["intro_id"], body["card"]["intro_id"]);
 }
 
@@ -141,7 +141,7 @@ async fn introduction_responses_point_at_front_door_as_profile_successor() {
     let req = Request::builder()
         .method("GET")
         .uri("/api/v1/introduction")
-        .header("authorization", bearer(&state, vec![auth::Scope::Read]))
+        .header("authorization", bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]))
         .body(Body::empty())
         .unwrap();
     let response = test_router(state).oneshot(req).await.unwrap();
@@ -163,12 +163,12 @@ async fn introduction_responses_point_at_front_door_as_profile_successor() {
 #[tokio::test]
 async fn no_card_without_a_dialable_endpoint_or_network() {
     let state = state_with(Arc::default(), settings(None));
-    let (status, body, _) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read]), None).await;
+    let (status, body, _) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]), None).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(body.to_string().contains("introduction_unavailable: no_dialable_endpoint"), "{body}");
 
     let state = state_with(Arc::default(), IntroductionSettings::fixed(None, Some("a.example:1")));
-    let (status, _, _) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read]), None).await;
+    let (status, _, _) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]), None).await;
     assert_eq!(status, StatusCode::CONFLICT);
 }
 
@@ -196,7 +196,7 @@ async fn open_dials_unprivileged_and_admits_nothing() {
     let transport = Arc::new(Recorder::default());
     let state = state_with(transport.clone(), settings(Some("node.example.org:9000")));
     let card = stranger_card("127.0.0.1:9735", "regtest", now());
-    let (status, body, _) = call(&state, "POST", "/api/v1/introduction/open", bearer(&state, vec![auth::Scope::Read]),
+    let (status, body, _) = call(&state, "POST", "/api/v1/introduction/open", bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
         Some(json!({ "card": card.to_link(), "allow_local": true }))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["node_id"], card.node_id);
@@ -213,7 +213,7 @@ async fn open_dials_unprivileged_and_admits_nothing() {
 async fn open_refuses_bad_cards_before_dialing() {
     let transport = Arc::new(Recorder::default());
     let state = state_with(transport.clone(), settings(Some("node.example.org:9000")));
-    let spend = || bearer(&state, vec![auth::Scope::Read]);
+    let spend = || bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]);
 
     let mut tampered = stranger_card("127.0.0.1:9735", "regtest", now());
     tampered.admission_msat = 1;
@@ -247,7 +247,7 @@ async fn a_closed_mesh_node_refuses_rather_than_whitelisting() {
     let transport = Arc::new(Recorder { closed: true, ..Default::default() });
     let state = state_with(transport.clone(), settings(Some("node.example.org:9000")));
     let card = stranger_card("127.0.0.1:9735", "regtest", now());
-    let (status, body, _) = call(&state, "POST", "/api/v1/introduction/open", bearer(&state, vec![auth::Scope::Read]),
+    let (status, body, _) = call(&state, "POST", "/api/v1/introduction/open", bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
         Some(json!({ "card": card.to_link(), "allow_local": true }))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(body.to_string().contains("introduction_closed_mesh"), "{body}");
@@ -269,7 +269,7 @@ async fn verify_is_read_only_and_never_dials_or_stores() {
     // A nonexistent DNS name also verifies: verification must never resolve it.
     let card = stranger_card("unresolved.invalid:9000", "regtest", now());
     let (status, body, cache) = call(&state, "POST", "/api/v1/introduction/verify",
-        bearer(&state, vec![auth::Scope::Read]), Some(json!({"card": card.to_link()}))).await;
+        bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]), Some(json!({"card": card.to_link()}))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(cache.as_deref(), Some("no-store"));
     assert_eq!(body["card"]["node_id"], card.node_id);
@@ -291,7 +291,7 @@ async fn local_dial_requires_reader_consent() {
         let card = stranger_card(endpoint, "regtest", now());
         for body in [json!({"card": card.to_link()}), json!({"card": card.to_link(), "allow_local": false})] {
             let (status, response, _) = call(&state, "POST", "/api/v1/introduction/open",
-                bearer(&state, vec![auth::Scope::Read]), Some(body)).await;
+                bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]), Some(body)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint}: {response}");
             assert!(response.to_string().contains("local_consent_required"), "{response}");
             assert!(transport.connects.lock().unwrap().is_empty());
@@ -334,7 +334,7 @@ async fn forged_weak_key_and_malformed_endpoints_never_dial() {
         for route in ["/api/v1/introduction/verify", "/api/v1/introduction/open"] {
             let body = if route.ends_with("/open") { json!({"card": input, "allow_local": true}) } else { json!({"card": input}) };
             let (status, response, _) = call(&state, "POST", route,
-                bearer(&state, vec![auth::Scope::Read]), Some(body)).await;
+                bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]), Some(body)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {response}");
         }
     }
@@ -357,7 +357,7 @@ async fn paired_read_client_can_verify_and_explicitly_open_without_a_spend_grant
     let challenge = std::fs::read(service.dir().join(format!("challenge-{}", request.pair_id))).unwrap();
     let proof = key.sign(&PairingService::proof_message(&request.pair_id, &public, &challenge));
     let client = service.confirm_pairing(&request.pair_id, &hex::encode(proof.to_bytes()),
-        vec![auth::Scope::Read, auth::Scope::Receive]).unwrap();
+        vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead, auth::Scope::Receive]).unwrap();
     let token = auth::create_paired_token(&base.identity.node_id().to_hex(), &base.jwt_secret,
         client.scopes, &client.client_id, client.epoch, &service.bound_fingerprint()).unwrap();
     let state = Arc::new(AppState { pairing: Some(service), ..(*base).clone() });
@@ -375,7 +375,7 @@ async fn paired_read_client_can_verify_and_explicitly_open_without_a_spend_grant
 }
 
 async fn card_endpoint_or_error(state: &Arc<AppState>) -> Result<String, String> {
-    let (status, body, _) = call(state, "GET", "/api/v1/introduction", bearer(state, vec![auth::Scope::Read]), None).await;
+    let (status, body, _) = call(state, "GET", "/api/v1/introduction", bearer(state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]), None).await;
     match status {
         StatusCode::OK => Ok(body["card"]["endpoint"].as_str().unwrap().to_string()),
         _ => Err(body.to_string()),
@@ -419,21 +419,21 @@ fn endpoint_view_names_the_reason_when_nothing_is_known() {
 async fn no_card_is_signed_without_a_chain_tip() {
     // With a tip, the card's price epoch is that tip's difficulty epoch.
     let state = state_with(Arc::default(), settings(Some("node.example.org:9000")));
-    let (status, body, _) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read]), None).await;
+    let (status, body, _) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["card"]["price_epoch"], 850_000 / 2016);
 
     // Without one, no card: never a signed epoch 0.
     let chain = Arc::new(TipDownChain::down());
     let state = Arc::new(AppState { chain: chain.clone(), ..(*state).clone() });
-    let (status, body, _) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read]), None).await;
+    let (status, body, _) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]), None).await;
     assert_chain_not_ready(status.as_u16(), &body);
     assert!(body.get("card").is_none(), "{body}");
     assert_eq!(chain.reads(), 1);
 
     // A tip reported as height 0 is no tip either.
     let state = Arc::new(AppState { chain: Arc::new(TipDownChain::zero()), ..(*state).clone() });
-    let (status, body, _) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read]), None).await;
+    let (status, body, _) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]), None).await;
     assert_chain_not_ready(status.as_u16(), &body);
 }
 
@@ -444,11 +444,11 @@ async fn a_stale_tip_under_chain_aware_pricing_is_not_ready_not_an_error() {
     let pricing = Arc::new(konsensus_pricing::ChainAwarePricingEngine::new(Default::default(), chain.clone()));
     let base = state_with(Arc::default(), settings(Some("node.example.org:9000")));
     let state = Arc::new(AppState { chain, pricing, ..(*base).clone() });
-    let (status, body, _) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read]), None).await;
+    let (status, body, _) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]), None).await;
     assert_chain_not_ready(status.as_u16(), &body);
 
     // A tip, but a price that needs one the engine could not read: the same.
     let state = Arc::new(AppState { chain: Arc::new(StubChain), pricing: Arc::new(ChainlessPricing), ..(*base).clone() });
-    let (status, body, _) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read]), None).await;
+    let (status, body, _) = call(&state, "GET", "/api/v1/introduction", bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]), None).await;
     assert_chain_not_ready(status.as_u16(), &body);
 }

@@ -353,7 +353,7 @@ async fn remote_tunnel_observability_reaches_pairing_and_scope_auth() {
     let unpaired_token = auth::create_token(
         &state.identity.node_id().to_hex(),
         &state.jwt_secret,
-        vec![auth::Scope::Read],
+        vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead],
     )
     .unwrap();
     let tunnels = Arc::new(RemoteTunnelClients::default());

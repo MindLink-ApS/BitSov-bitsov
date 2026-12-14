@@ -415,6 +415,15 @@ mod tests {
         assert!(!may_open_stream(&[Scope::Receive, Scope::WalletRead]), "no read scope, no stream");
     }
 
+    #[test]
+    fn a_loopback_token_gets_no_conversation_event() {
+        use auth::Scope;
+        // What an unpaired /auth/local caller holds once authorize_claims has run.
+        let scopes = auth::expand_legacy_read(Scope::loopback_only(), None, false);
+        assert!(!sends_conversation_events(&scopes), "no message, delivery or membrane event: {scopes:?}");
+        assert!(!scopes.contains(&Scope::WalletRead), "and no money field: {scopes:?}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn expiry_preempts_ready_event_after_wall_clock_step() {
         let now = std::cell::Cell::new(chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap());

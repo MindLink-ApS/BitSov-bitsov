@@ -2253,7 +2253,7 @@ async fn peers_export_read_scope_contains_only_listed_peer_fields() {
     let read_token = create_token(
         &state.identity.node_id().to_hex(),
         &state.jwt_secret,
-        vec![Scope::Read],
+        vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead],
     )
     .unwrap();
     let app = build_router(Arc::clone(&state));

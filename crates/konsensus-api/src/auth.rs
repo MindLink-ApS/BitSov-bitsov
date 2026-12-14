@@ -210,10 +210,12 @@ impl Scope {
     /// What loopback presence alone may obtain. Deliberately NOT a subset that can be
     /// widened by the caller: this is the complete set `/auth/local` can mint.
     ///
-    /// The two narrow read scopes are named here as well, so a fresh loopback
-    /// token reaches what a `[read, receive]` one reached before the split.
+    /// Exactly `[read, receive]`: status, identity, pricing and chain status.
+    /// No wallet or message reads: any process that can reach loopback gets
+    /// this, so it carries nothing about money or conversations. The app pairs
+    /// instead; owner key-proof tokens carry the narrow scopes in `scp`.
     pub fn loopback_only() -> Vec<Scope> {
-        vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead, Scope::Receive]
+        vec![Scope::Read, Scope::Receive]
     }
 }
 
@@ -500,29 +502,31 @@ pub fn caller_is_agent(_binding: Option<&PairingBinding>) -> bool {
 
 /// P1-A: the scope set a token's `scp` gives its caller after the read split.
 ///
-/// A token that holds `read` and was not issued to an agent-kind pairing also
-/// gets `wallet_read` and `messages_read`, so a token minted as
-/// `[read, receive]` (an old app, an old owner key-proof token, a loopback
-/// token) keeps every route it reached before the split.
+/// A paired token that holds `read`, and was not issued to an agent-kind
+/// pairing, also gets the narrow read scopes its pairing holds, so a paired
+/// app's `[read, receive]` token keeps every route it reached before the split.
 ///
 /// - `permitted` is the paired caller's effective scopes, as the binding check
 ///   computed them. Only the narrow scopes the pairing itself holds are added,
-///   so this never widens a caller past its record. `None` means an unpaired
-///   caller (owner key-proof or loopback), which gets both.
+///   so this never widens a caller past its record.
+/// - `None` means an unpaired token, which is never expanded. A loopback
+///   (`/auth/local`) token stays `[read, receive]`; an owner key-proof token
+///   names the narrow scopes in its own `scp` ([`Scope::all`]).
 /// - `is_agent` is always false in step 1 (see [`caller_is_agent`]). Step 3
 ///   sets it from the record kind, and an agent never gets the expansion.
-///   R1-A: before step 3, the loopback-secret gate must stop unpaired loopback
-///   tokens from expanding; until then they expand like owner tokens.
 ///
 /// This is the only place the expansion is written. Every path that turns a
 /// token's `scp` into a caller's scope set goes through `authorize_claims`,
 /// which calls it.
 pub fn expand_legacy_read(mut scp: Vec<Scope>, permitted: Option<&[Scope]>, is_agent: bool) -> Vec<Scope> {
+    let Some(held) = permitted else {
+        return scp;
+    };
     if is_agent || !scp.contains(&Scope::Read) {
         return scp;
     }
     for scope in [Scope::WalletRead, Scope::MessagesRead] {
-        if permitted.is_none_or(|held| held.contains(&scope)) && !scp.contains(&scope) {
+        if held.contains(&scope) && !scp.contains(&scope) {
             scp.push(scope);
         }
     }
@@ -930,11 +934,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn expand_legacy_read_adds_both_narrow_scopes_for_an_unpaired_caller() {
+    fn expand_legacy_read_never_expands_an_unpaired_token() {
         assert_eq!(
             expand_legacy_read(vec![Scope::Read, Scope::Receive], None, false),
-            vec![Scope::Read, Scope::Receive, Scope::WalletRead, Scope::MessagesRead]
+            vec![Scope::Read, Scope::Receive],
+            "a loopback token stays read + receive"
         );
+        assert_eq!(expand_legacy_read(Scope::loopback_only(), None, false), vec![Scope::Read, Scope::Receive]);
+    }
+
+    #[test]
+    fn loopback_tokens_carry_no_wallet_or_message_read() {
+        assert_eq!(Scope::loopback_only(), vec![Scope::Read, Scope::Receive]);
+    }
+
+    #[test]
+    fn an_owner_key_proof_token_names_the_narrow_reads_itself() {
+        let all = Scope::all();
+        assert!(all.contains(&Scope::WalletRead) && all.contains(&Scope::MessagesRead));
+        assert_eq!(expand_legacy_read(all.clone(), None, false), all, "it needs no expansion");
     }
 
     #[test]

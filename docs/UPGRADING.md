@@ -22,6 +22,17 @@ A running node does not print its release on start. Builds that include #540
 version, `2`. On rc22 and earlier, check the
 binary with `--version`.
 
+## Unreleased: the local login reads no wallet or messages
+
+`POST /api/v1/auth/local` now mints exactly `read` + `receive`, and an unpaired
+token is no longer widened to `wallet_read` and `messages_read`. The app is not
+affected: on any node with pairing routes it pairs instead. A local script
+that read the balance or messages through `/auth/local` gets 403
+`missing_scope`; pair it, or use the owner's key-proof login (`/auth/token`).
+A key-proof token minted before the read split (its `scp` has `read` but no
+`wallet_read` or `messages_read`) loses wallet and message reads until it is
+minted again, at most 24 hours.
+
 ## Unreleased: pairing storage v9
 
 The first start writes the pairing store as **v9**: it adds the owner device key

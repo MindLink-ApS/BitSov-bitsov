@@ -326,8 +326,8 @@ async fn admin_still_publishes_and_read_or_receive_do_not() {
     let fx = fixture();
     let node = fx.state.identity.node_id().to_hex();
     for scopes in [
-        vec![Scope::Read],
-        vec![Scope::Read, Scope::Receive],
+        vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead],
+        vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead, Scope::Receive],
         vec![Scope::Spend],
     ] {
         let token = auth::create_token(&node, &fx.state.jwt_secret, scopes.clone()).unwrap();

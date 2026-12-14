@@ -2451,7 +2451,7 @@ async fn abandon_requires_spend_scope_and_valid_uuid() {
     use konsensus_api::auth::{create_token, Scope};
     let f = Fixture::new().await;
     for (scopes, expected) in [
-        (vec![Scope::Read], StatusCode::FORBIDDEN),
+        (vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead], StatusCode::FORBIDDEN),
         (vec![Scope::Spend], StatusCode::OK),
     ] {
         let token = create_token(

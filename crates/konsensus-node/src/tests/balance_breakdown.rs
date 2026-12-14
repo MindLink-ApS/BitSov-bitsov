@@ -82,7 +82,7 @@ async fn assert_balance_breakdown(disk_floor: u64, with_circuit_breaker: bool) {
     let token = auth::create_token(
         &state.identity.node_id().to_hex(),
         &state.jwt_secret,
-        vec![Scope::Read],
+        vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead],
     )
     .unwrap();
     let response = common::test_router(state)

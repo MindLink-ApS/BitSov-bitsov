@@ -91,7 +91,7 @@ async fn call(
         if owner {
             konsensus_api::auth::Scope::all()
         } else {
-            konsensus_api::auth::Scope::loopback_only()
+            vec![konsensus_api::auth::Scope::Read, konsensus_api::auth::Scope::WalletRead, konsensus_api::auth::Scope::Receive]
         },
     )
     .await

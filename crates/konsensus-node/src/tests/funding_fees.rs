@@ -182,7 +182,7 @@ async fn call(
             konsensus_api::auth::create_token(
                 &state.identity.node_id().to_hex(),
                 &state.jwt_secret,
-                konsensus_api::auth::Scope::loopback_only()
+                vec![konsensus_api::auth::Scope::Read, konsensus_api::auth::Scope::WalletRead, konsensus_api::auth::Scope::Receive]
             )
             .unwrap()
         )

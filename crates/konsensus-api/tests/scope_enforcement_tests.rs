@@ -65,10 +65,16 @@ const ADMIN_ROUTES: &[Route] = &[
     ("POST", "/api/v1/gossip/publish", "{}"),
 ];
 
-/// The funding flow the app actually ships. Must keep working on `read` + `receive`.
+/// What a loopback (`read` + `receive`) token still reaches: identity and
+/// status. The app's funding flow runs on its paired token.
 const FUNDING_FLOW_ROUTES: &[Route] = &[
     ("GET", "/api/v1/identity", ""),
     ("GET", "/api/v1/status", ""),
+];
+
+/// Wallet reads of the funding flow: a paired or key-proof caller's, never a
+/// loopback token's.
+const FUNDING_WALLET_ROUTES: &[Route] = &[
     ("GET", "/api/v1/payments/balance", ""),
     ("GET", "/api/v1/payments/funding-address", ""),
 ];
@@ -151,20 +157,25 @@ async fn loopback_token_cannot_administer() {
     .await;
 }
 
-/// A security change that silently broke the shipped product would just be reverted later,
-/// so the funding flow is asserted as explicitly as the refusals.
+/// What stays reachable is asserted as explicitly as the refusals: identity
+/// and status (the local smoke path), but no balance or funding address.
 #[tokio::test]
-async fn loopback_token_can_still_run_the_funding_flow() {
+async fn loopback_token_reads_identity_and_status_but_no_wallet() {
     let (secret, node_id) = creds();
     let token = loopback_token(&secret, &node_id);
 
     for (method, uri, body) in FUNDING_FLOW_ROUTES {
         let status = call(method, uri, &token, body).await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "{uri} is part of the shipped funding flow and must remain reachable, got {status}"
-        );
+        assert_eq!(status, StatusCode::OK, "{uri} must remain reachable on read, got {status}");
+    }
+    for (method, uri, body) in FUNDING_WALLET_ROUTES {
+        let status = call(method, uri, &token, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri} needs wallet_read, got {status}");
+    }
+    let full = full_token(&secret, &node_id);
+    for (method, uri, body) in FUNDING_WALLET_ROUTES {
+        let status = call(method, uri, &full, body).await;
+        assert_eq!(status, StatusCode::OK, "{uri} with the owner's key-proof token, got {status}");
     }
 }
 
@@ -206,7 +217,7 @@ async fn pre_scope_tokens_are_rejected_not_upgraded() {
 
     // Not 403 — that would mean the claims parsed and only the scope was missing. The token
     // must fail validation outright, on read routes as much as on spend routes.
-    for (method, uri, body) in FUNDING_FLOW_ROUTES.iter().chain(SPEND_ROUTES) {
+    for (method, uri, body) in FUNDING_FLOW_ROUTES.iter().chain(FUNDING_WALLET_ROUTES).chain(SPEND_ROUTES) {
         let status = call(method, uri, &legacy, body).await;
         assert_eq!(
             status,
@@ -229,6 +240,7 @@ async fn every_asserted_route_actually_exists() {
         .chain(IDENTITY_ROUTES)
         .chain(ADMIN_ROUTES)
         .chain(FUNDING_FLOW_ROUTES)
+        .chain(FUNDING_WALLET_ROUTES)
     {
         let status = call(method, uri, &token, body).await;
         assert_ne!(
@@ -446,19 +458,26 @@ async fn message_routes_demand_messages_read() {
     assert_narrow_scope(MESSAGES_READ_ROUTES, Scope::MessagesRead, Scope::WalletRead).await;
 }
 
-/// The read split must not cost an existing caller anything: an unpaired
-/// `read` token (owner key-proof or loopback, minted before the split as
-/// `[read, receive]`) still reaches every wallet and message route.
+/// C4: an unpaired `[read, receive]` token (what `/auth/local` mints, and
+/// what any process that can reach loopback can get) is never expanded: 403
+/// `missing_scope` on every wallet and message route. The owner's key-proof
+/// token names the narrow scopes itself and keeps them.
 #[tokio::test]
-async fn an_unpaired_read_token_keeps_wallet_and_message_routes() {
+async fn an_unpaired_read_token_gets_no_wallet_or_message_route() {
     let node = paired_node();
-    let token = node.unpaired_token(vec![Scope::Read, Scope::Receive]);
+    let loopback = node.unpaired_token(Scope::loopback_only());
+    let owner = node.unpaired_token(Scope::all());
     for (method, uri, body) in WALLET_READ_ROUTES.iter().chain(MESSAGES_READ_ROUTES) {
         if uri.starts_with("/api/v1/pair/") {
             continue; // paired-only routes: an unpaired caller is refused by the handler
         }
-        let (status, text) = node.call(Mount::Local, method, uri, &token, body).await;
-        assert_ne!(status, StatusCode::FORBIDDEN, "{method} {uri}: {text}");
+        let (status, text) = node.call(Mount::Local, method, uri, &loopback, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {text}");
+        let json: serde_json::Value = serde_json::from_str(&text)
+            .unwrap_or_else(|_| panic!("{method} {uri}: refusal is not JSON: {text}"));
+        assert_eq!(json["code"], "missing_scope", "{method} {uri}: {json}");
+        let (status, text) = node.call(Mount::Local, method, uri, &owner, body).await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "{method} {uri} with key-proof: {text}");
     }
 }
 

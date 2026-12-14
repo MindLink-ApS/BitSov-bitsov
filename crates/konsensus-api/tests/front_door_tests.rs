@@ -133,7 +133,7 @@ async fn get_missing_card_is_404() {
         &state,
         "GET",
         "/api/v1/front-door",
-        bearer(&state, vec![auth::Scope::Read]),
+        bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
         None,
     )
     .await;
@@ -174,7 +174,7 @@ async fn admin_publishes_and_read_exports_link() {
         &state,
         "GET",
         "/api/v1/front-door",
-        bearer(&state, vec![auth::Scope::Read]),
+        bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
         None,
     )
     .await;
@@ -206,7 +206,7 @@ async fn put_needs_admin_get_and_verify_need_read() {
         &state,
         "PUT",
         "/api/v1/front-door",
-        bearer(&state, vec![auth::Scope::Read]),
+        bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
         Some(json!({ "display_name": "X" })),
     )
     .await;
@@ -261,7 +261,7 @@ async fn verify_accepts_link_and_never_dials() {
         &state,
         "POST",
         "/api/v1/front-door/verify",
-        bearer(&state, vec![auth::Scope::Read]),
+        bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
         Some(json!({ "card": link })),
     )
     .await;
@@ -282,7 +282,7 @@ async fn verify_rejects_forged_signature() {
         &state,
         "POST",
         "/api/v1/front-door/verify",
-        bearer(&state, vec![auth::Scope::Read]),
+        bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
         Some(json!({ "card": card.to_link().unwrap() })),
     )
     .await;
@@ -304,7 +304,7 @@ async fn verify_rejects_unsigned_expired_card() {
         &state,
         "POST",
         "/api/v1/front-door/verify",
-        bearer(&state, vec![auth::Scope::Read]),
+        bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
         Some(json!({ "card": serde_json::to_string(&card).unwrap() })),
     )
     .await;
@@ -325,7 +325,7 @@ async fn verify_expired_but_signed_returns_verified_not_fresh() {
         &state,
         "POST",
         "/api/v1/front-door/verify",
-        bearer(&state, vec![auth::Scope::Read]),
+        bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
         Some(json!({ "card": card.to_link().unwrap() })),
     )
     .await;
@@ -369,7 +369,7 @@ async fn seq_survives_restart_via_pages_file() {
         &restarted,
         "GET",
         "/api/v1/front-door",
-        bearer(&restarted, vec![auth::Scope::Read]),
+        bearer(&restarted, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
         None,
     )
     .await;
@@ -428,7 +428,7 @@ async fn open_refuses_own_card_and_needs_local_consent() {
         &state,
         "POST",
         "/api/v1/front-door/open",
-        bearer(&state, vec![auth::Scope::Read]),
+        bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
         Some(json!({ "card": link })),
     )
     .await;
@@ -440,7 +440,7 @@ async fn open_refuses_own_card_and_needs_local_consent() {
         &state,
         "POST",
         "/api/v1/front-door/open",
-        bearer(&state, vec![auth::Scope::Read]),
+        bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
         Some(json!({ "card": local.to_link().unwrap() })),
     )
     .await;
@@ -479,7 +479,7 @@ async fn corrupt_card_keeps_seq_floor() {
         &restarted,
         "GET",
         "/api/v1/front-door",
-        bearer(&restarted, vec![auth::Scope::Read]),
+        bearer(&restarted, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
         None,
     )
     .await;
@@ -519,7 +519,7 @@ async fn foreign_card_is_ignored_on_load() {
         &state,
         "GET",
         "/api/v1/front-door",
-        bearer(&state, vec![auth::Scope::Read]),
+        bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
         None,
     )
     .await;
@@ -639,7 +639,7 @@ async fn verify_fails_closed_without_network() {
         &state,
         "POST",
         "/api/v1/front-door/verify",
-        bearer(&state, vec![auth::Scope::Read]),
+        bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
         Some(json!({ "card": card.to_link().unwrap() })),
     )
     .await;
@@ -793,7 +793,7 @@ async fn porch_stored_card_get_reprices_and_signs() {
             &state,
             "GET",
             "/api/v1/front-door",
-            bearer(&state, vec![auth::Scope::Read]),
+            bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
             None,
         )
         .await;
@@ -817,7 +817,7 @@ async fn porch_stored_card_get_reprices_and_signs() {
             &state,
             "GET",
             "/api/v1/front-door",
-            bearer(&state, vec![auth::Scope::Read]),
+            bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
             None,
         )
         .await;
@@ -839,7 +839,7 @@ async fn porch_manifest_preview_uses_gate_price() {
             &state,
             "GET",
             "/api/v1/content/manifest",
-            bearer(&state, vec![auth::Scope::Read]),
+            bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]),
             None,
         )
         .await;
@@ -858,7 +858,7 @@ async fn no_front_door_is_published_without_a_chain_tip() {
     assert_chain_not_ready(status.as_u16(), &body);
     assert_eq!(chain.reads(), 1);
     // Nothing was signed or stored, and the sequence did not move.
-    let (status, _, _) = call(&state, "GET", "/api/v1/front-door", bearer(&state, vec![auth::Scope::Read]), None).await;
+    let (status, _, _) = call(&state, "GET", "/api/v1/front-door", bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     // With a tip, the card carries its difficulty epoch and the first sequence.
@@ -894,7 +894,7 @@ async fn a_changed_tariff_is_not_re_signed_without_a_chain_tip() {
     let page_msat = body["card"]["prices"]["page_msat"].clone();
     let read = |state: &Arc<AppState>| {
         let state = state.clone();
-        async move { call(&state, "GET", "/api/v1/front-door", bearer(&state, vec![auth::Scope::Read]), None).await }
+        async move { call(&state, "GET", "/api/v1/front-door", bearer(&state, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]), None).await }
     };
 
     // An unchanged signed card is still read without a tip.
@@ -936,7 +936,7 @@ async fn a_porch_price_without_a_chain_tip_is_not_ready() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let chainless = Arc::new(AppState { pricing: Arc::new(ChainlessPricing), ..(*state).clone() });
     // Reading the card re-derives its page price: typed readiness, not a 500.
-    let (status, got, _) = call(&chainless, "GET", "/api/v1/front-door", bearer(&chainless, vec![auth::Scope::Read]), None).await;
+    let (status, got, _) = call(&chainless, "GET", "/api/v1/front-door", bearer(&chainless, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead]), None).await;
     assert_chain_not_ready(status.as_u16(), &got);
     assert_eq!(state.front_door.card.lock().await.as_ref().unwrap().seq, 1);
 }

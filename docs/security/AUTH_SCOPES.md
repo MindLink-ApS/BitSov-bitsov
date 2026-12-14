@@ -1,8 +1,10 @@
 # Route → scope matrix (genome #72)
 
-Today every authenticated route is equivalent: `Claims {sub, iat, exp}`, `AuthUser {node_id}`,
-and `POST /auth/local` mints that token for **any process that can reach loopback**. Reading a
-balance and spending the balance are the same grant.
+Before scopes, every authenticated route was equivalent, and `POST /auth/local` minted that
+token for **any process that can reach loopback**: reading a balance and spending it were the
+same grant. Today `/auth/local` mints exactly `read` + `receive` (status, identity, pricing,
+chain status). It carries no `wallet_read` or `messages_read`, and an unpaired token is never
+widened to them, so a local process learns nothing about money or conversations from it.
 
 This document is the contract for **constrained issuance + enforcement**. Pairing,
 hardware-bound keys and anything touching protocol admission are out of scope.

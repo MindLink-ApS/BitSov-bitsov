@@ -420,7 +420,7 @@ async fn generation_change_before_dispatch_reports_no_admission_fee_ceiling() {
 async fn read_scope_quote_moves_no_money_and_does_not_authorize_send() {
     let mut net = net().await;
     net.token = auth::create_token(&net.state.identity.node_id().to_hex(),
-        &net.state.jwt_secret, vec![auth::Scope::Read, auth::Scope::Receive]).unwrap();
+        &net.state.jwt_secret, vec![auth::Scope::Read, auth::Scope::WalletRead, auth::Scope::MessagesRead, auth::Scope::Receive]).unwrap();
     let (status, body) = net.post("/api/v1/messages/first-contact/quote",
         serde_json::json!({"recipient": net.contact.peer.to_hex()})).await;
     assert_eq!(status, 200, "{body}");

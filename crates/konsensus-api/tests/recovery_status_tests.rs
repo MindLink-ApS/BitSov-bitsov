@@ -55,7 +55,7 @@ async fn recovery_journal_status_is_read_only_and_owner_only() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
 
     let foreign =
-        auth::create_token(&"ab".repeat(32), &state.jwt_secret, vec![Scope::Read]).unwrap();
+        auth::create_token(&"ab".repeat(32), &state.jwt_secret, vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead]).unwrap();
     let limited = auth::create_token(
         &state.identity.node_id().to_hex(),
         &state.jwt_secret,
@@ -176,7 +176,7 @@ async fn recovery_status_on_remote_router_requires_owner_read_authority() {
         ),
     );
     let foreign =
-        auth::create_token(&"ab".repeat(32), &state.jwt_secret, vec![Scope::Read]).unwrap();
+        auth::create_token(&"ab".repeat(32), &state.jwt_secret, vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead]).unwrap();
     for (path, token, expected, visible) in [
         (
             "/api/v1/status",

@@ -274,7 +274,7 @@ async fn open_calls_require_owner_read_scope_and_fixed_peer_errors() {
         get(
             &state,
             &query,
-            token(&NodeId::from_bytes([99; 32]).to_hex(), vec![Scope::Read])
+            token(&NodeId::from_bytes([99; 32]).to_hex(), vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead])
         )
         .await
         .0,
@@ -284,7 +284,7 @@ async fn open_calls_require_owner_read_scope_and_fixed_peer_errors() {
         get(
             &state,
             &query,
-            token(&state.identity.node_id().to_hex(), vec![Scope::Read])
+            token(&state.identity.node_id().to_hex(), vec![Scope::Read, Scope::WalletRead, Scope::MessagesRead])
         )
         .await
         .0,
