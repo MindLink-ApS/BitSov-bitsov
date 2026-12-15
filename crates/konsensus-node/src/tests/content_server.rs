@@ -8,6 +8,7 @@ fn setup() -> (TempDir, ContentServer) {
         max_file_size: 1024,
         cache_seconds: 300,
         site_name: "Test Site".to_string(),
+        surf: None,
     };
     let server = ContentServer::new(config).unwrap();
     (dir, server)
@@ -684,6 +685,7 @@ fn manifest_capped_at_max_pages() {
         max_file_size: 1024,
         cache_seconds: 300,
         site_name: "Cap Test".to_string(),
+        surf: None,
     };
     let server = ContentServer::new(config).unwrap();
 
@@ -734,4 +736,99 @@ fn porch_preflight_checks_missing_empty_oversize_and_unsafe_paths() {
             .unwrap();
         assert_eq!(server.page_status("/link.md"), PageStatus::Forbidden);
     }
+}
+
+fn surf_setup() -> (TempDir, ContentServer) {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("surf")).unwrap();
+    let server = ContentServer::new(ContentServerConfig {
+        content_dir: dir.path().join("pages"),
+        surf: Some(SurfServeConfig {
+            dir: dir.path().join("surf"),
+            title: "Carol".into(),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    (dir, server)
+}
+
+#[test]
+fn surf_off_serves_no_bundle_to_anyone() {
+    let (_dir, server) = setup();
+    assert_eq!(server.surf_status(true), PageStatus::NotFound);
+    assert_eq!(server.surf_response("r".into(), true).status, PageStatus::NotFound);
+}
+
+#[test]
+fn surf_bundle_is_index_first_flat_text_pages_only() {
+    let (dir, server) = surf_setup();
+    let surf = dir.path().join("surf");
+    std::fs::write(surf.join("b.txt"), "plain").unwrap();
+    std::fs::write(surf.join("index.md"), "# Home").unwrap();
+    std::fs::write(surf.join("a.md"), "# A").unwrap();
+    // Never part of a bundle: active content, hidden files, subdirectories, empty pages.
+    std::fs::write(surf.join("app.js"), "alert(1)").unwrap();
+    std::fs::write(surf.join("page.html"), "<script></script>").unwrap();
+    std::fs::write(surf.join(".draft.md"), "secret").unwrap();
+    std::fs::write(surf.join("empty.md"), "").unwrap();
+    std::fs::create_dir_all(surf.join("sub")).unwrap();
+    std::fs::write(surf.join("sub/deep.md"), "deep").unwrap();
+
+    let bundle = server.surf_bundle().unwrap();
+    let paths: Vec<_> = bundle.pages.iter().map(|p| p.path.as_str()).collect();
+    assert_eq!(paths, ["/index.md", "/a.md", "/b.txt"]);
+    assert_eq!(bundle.pages[2].content_type, "text/plain");
+    assert_eq!(bundle.title, "Carol");
+
+    let resp = server.surf_response("r1".into(), true);
+    assert_eq!((resp.status, resp.content_type.as_str()), (PageStatus::Ok, "application/json"));
+    assert_eq!(
+        konsensus_core::payloads::content::SurfBundle::parse(&resp.body).unwrap(),
+        bundle
+    );
+}
+
+#[test]
+fn surf_refuses_non_contacts_and_oversize_without_pages() {
+    let (dir, server) = surf_setup();
+    let surf = dir.path().join("surf");
+    std::fs::write(surf.join("index.md"), "# Home").unwrap();
+    assert_eq!(server.surf_status(false), PageStatus::Forbidden);
+    let resp = server.surf_response("r1".into(), false);
+    assert_eq!(resp.status, PageStatus::Forbidden);
+    assert!(!resp.body.contains("Home"), "a refusal carries no page");
+
+    std::fs::write(surf.join("big.md"), "x".repeat(MAX_PORCH_BODY_BYTES)).unwrap();
+    assert_eq!(server.surf_status(true), PageStatus::PayloadTooLarge);
+    let resp = server.surf_response("r2".into(), true);
+    assert_eq!(resp.status, PageStatus::PayloadTooLarge);
+    assert!(!resp.body.contains("Home"));
+}
+
+#[test]
+fn surf_refuses_too_many_pages_and_needs_an_index() {
+    let (dir, server) = surf_setup();
+    let surf = dir.path().join("surf");
+    std::fs::write(surf.join("about.md"), "about").unwrap();
+    assert_eq!(server.surf_status(true), PageStatus::NotFound, "no index.md");
+    std::fs::write(surf.join("index.md"), "# Home").unwrap();
+    for i in 0..MAX_SURF_PAGES {
+        std::fs::write(surf.join(format!("p{i:02}.md")), "p").unwrap();
+    }
+    assert_eq!(server.surf_status(true), PageStatus::PayloadTooLarge);
+}
+
+#[cfg(unix)]
+#[test]
+fn surf_never_follows_a_symlink_out_of_its_directory() {
+    let (dir, server) = surf_setup();
+    let surf = dir.path().join("surf");
+    let secret = dir.path().join("secret.md");
+    std::fs::write(&secret, "private").unwrap();
+    std::fs::write(surf.join("index.md"), "# Home").unwrap();
+    std::os::unix::fs::symlink(&secret, surf.join("escape.md")).unwrap();
+    let bundle = server.surf_bundle().unwrap();
+    assert!(bundle.page("/escape.md").is_none());
+    assert!(!server.surf_response("r".into(), true).body.contains("private"));
 }

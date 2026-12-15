@@ -222,6 +222,7 @@ Porch paths:
 |---|---|---|
 | `/front-door.json` | The owner's **published** card, in memory. It is served even when `[web]` is disabled, because publishing a card is consent to share it. | `application/json` |
 | `/<name>.md`, `/<name>.txt` | `[web] content_dir`: flat names only, the same rule the owner's page API enforces | `text/markdown`, `text/plain` |
+| `/surf.json` | `[web.surf] dir`, to the owner's contacts only, off by default (design: `docs/design/MESH-SURF-V0.md`) | `application/json` (a bundle of markdown and plain-text pages) |
 | Anything else | Nothing. That includes subdirectories, hidden files, other extensions, `front-door.seq` and `*.tmp`. | `NotFound` reply |
 
 A missing path is normally refused by preflight before paying. A legacy paid

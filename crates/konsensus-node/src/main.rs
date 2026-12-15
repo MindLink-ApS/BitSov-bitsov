@@ -1830,6 +1830,10 @@ async fn start_node_services<'a>(
             max_file_size: config.web.max_page_size,
             cache_seconds: config.web.page_cache_secs,
             site_name: config.web.site_name.clone(),
+            surf: config.web.surf.enabled.then(|| content_server::SurfServeConfig {
+                dir: std::path::PathBuf::from(&config.web.surf.dir),
+                title: config.web.surf.title.clone(),
+            }),
         };
         match content_server::ContentServer::new(cs_config) {
             Ok(cs) => {

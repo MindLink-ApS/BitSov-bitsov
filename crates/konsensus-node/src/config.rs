@@ -1801,6 +1801,44 @@ pub struct WebConfig {
     /// Default price per page in millisatoshi. Default: 1,000 msat (1 sat).
     #[serde(default = "default_page_price_msat")]
     pub page_price_msat: u64,
+
+    /// Mesh surf v0 (`docs/design/MESH-SURF-V0.md`): a static page bundle
+    /// served to contacts. Off by default; needs `enabled = true` above too.
+    #[serde(default)]
+    pub surf: SurfConfig,
+}
+
+/// `[web.surf]`: one static bundle of flat `.md` / `.txt` pages, served whole
+/// to contacts as one paid porch read at `/surf.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SurfConfig {
+    /// Serve the bundle. Default: false.
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Directory of the bundle's pages (`index.md` required). Relative paths
+    /// are resolved from the node's working directory. Default: `surf`.
+    #[serde(default = "default_surf_dir")]
+    pub dir: String,
+
+    /// Title shown in a reader's header (at most 80 bytes are kept).
+    #[serde(default)]
+    pub title: String,
+}
+
+impl Default for SurfConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: default_surf_dir(),
+            title: String::new(),
+        }
+    }
+}
+
+fn default_surf_dir() -> String {
+    "surf".to_string()
 }
 
 impl Default for WebConfig {
@@ -1812,6 +1850,7 @@ impl Default for WebConfig {
             page_cache_secs: default_page_cache_secs(),
             site_name: default_site_name(),
             page_price_msat: default_page_price_msat(),
+            surf: SurfConfig::default(),
         }
     }
 }
