@@ -2126,8 +2126,7 @@ preview availability, principal, and the routing ceiling. Handle HTTP 404
 `porch_unavailable` reasons as prepayment refusals. Do not auto-retry paid
 failures. The safe default remains **1,000 msat = 1 sat**; explicit operator
 prices at or above that floor are preserved. Lower retained values must be
-raised or removed before startup. See [BROWSE.md](protocol/BROWSE.md) and
-[NOTES-PORCH.md](../NOTES-PORCH.md) for compatibility and availability limits.
+raised or removed before startup. See [BROWSE.md](protocol/BROWSE.md) for compatibility and availability limits.
 
 ## N-M7a newcomer starter requests (PR-2)
 
