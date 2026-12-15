@@ -1418,3 +1418,84 @@ fn the_owner_view_is_the_owner_and_owner_key_pairings_only() {
     assert!(f.svc.is_owner_view(ListViewer::Unbound));
     assert!(f.svc.is_owner_view(ListViewer::Owner));
 }
+
+// ---- A write that may have been saved -----------------------------------
+
+/// The approval's write failed after its rename: the grant may be on disk, so
+/// it stays. The old code kept the grant but left the signed approval
+/// unconsumed, so once that short grant ran out the same signature granted a
+/// fresh full budget, past what the owner approved.
+#[test]
+fn a_spend_approval_that_may_have_been_saved_cannot_be_applied_again() {
+    let f = Fixture::new(false, "console");
+    let op = f.ask(Fixture::spend()).unwrap();
+    PERSIST_FAULT.with(|x| x.set(Some(PersistFault::AfterRename)));
+    let first = f.approve(&op);
+    assert!(PERSIST_FAULT.with(|x| x.get()).is_none(), "the fault fired, on the approval's write");
+    assert!(
+        matches!(first, Err(ApprovalError::Pairing(PairingError::MaybeSaved(_)))),
+        "{first:?}"
+    );
+    assert!(f.granted(), "the grant that may be on disk is kept");
+    // The short grant runs out.
+    for grant in f.svc.lock().file.grants.iter_mut() {
+        grant.expires_at = now() - 1;
+    }
+    assert!(!f.granted());
+    let again = f.approve(&op);
+    assert!(
+        matches!(again, Err(ApprovalError::Pairing(PairingError::BadProof))),
+        "the same approval again: {again:?}"
+    );
+    assert!(!f.granted(), "no fresh budget from the used approval");
+}
+
+/// The same for a weekly budget: once the pairing has no live grant, applying
+/// the used approval again restarted the weekly total from zero, so windows
+/// could spend past the signed weekly limit.
+#[test]
+fn a_weekly_approval_that_may_have_been_saved_cannot_be_applied_again() {
+    let f = Fixture::new(false, "console");
+    let op = f.ask(weekly(10_000_000)).unwrap();
+    PERSIST_FAULT.with(|x| x.set(Some(PersistFault::AfterRename)));
+    let first = f.approve(&op);
+    assert!(PERSIST_FAULT.with(|x| x.get()).is_none(), "the fault fired, on the approval's write");
+    assert!(
+        matches!(first, Err(ApprovalError::Pairing(PairingError::MaybeSaved(_)))),
+        "{first:?}"
+    );
+    assert!(f.allowance().is_some(), "the allowance that may be on disk is kept");
+    assert!(f.window(1_000_000), "and it opens windows");
+    assert_eq!(f.allowance().unwrap().weekly_room(&Default::default()), Some(9_000_000));
+    // That window runs out, so the pairing has no live grant again, as when
+    // the approval was asked for: only the used approval stands in the way.
+    // (Closing the unspent window gives its commitment back to the week.)
+    for grant in f.svc.lock().file.grants.iter_mut() {
+        grant.expires_at = now() - 1;
+    }
+    assert!(!f.granted());
+    let kept = f.allowance().unwrap();
+    let again = f.approve(&op);
+    assert!(
+        matches!(again, Err(ApprovalError::Pairing(PairingError::BadProof))),
+        "the same approval again: {again:?}"
+    );
+    assert_eq!(f.allowance().unwrap(), kept, "terms and weekly ledger untouched");
+}
+
+/// With the standing-allowance switch off, a weekly budget an owner device
+/// approved still opens windows, so the spend view must show it. The old
+/// view checked the switch and showed `spend: null`.
+#[test]
+fn an_approved_weekly_budget_shows_in_the_spend_view_with_the_switch_off() {
+    let f = Fixture::new(false, "console");
+    assert!(!f.svc.standing_allowance_enabled());
+    let row = || f.svc.spend_for_row(ListViewer::Owner, &f.requester.client_id).flatten();
+    assert!(row().is_none(), "nothing before the approval");
+    let op = f.ask(weekly(10_000_000)).unwrap();
+    f.approve(&op).unwrap();
+    assert!(f.window(1_000_000), "it authorizes windows with the switch off");
+    let room = row().and_then(|v| v.allowance).expect("shown with the switch off");
+    assert_eq!(room.room_msat, 10_000_000 - 1_000_000, "the weekly room left");
+    assert_eq!(room.ends_at, f.allowance().unwrap().terms.until);
+}

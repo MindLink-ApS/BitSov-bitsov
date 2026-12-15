@@ -547,3 +547,25 @@ async fn a_reply_that_cannot_be_taken_back_is_reported_unresolved_not_unsent() {
         assert_eq!(ledger(&fx, &transport), before, "{kind}");
     }
 }
+
+/// A call signal that settled nothing books nothing: a free answer commits
+/// the call (it goes Live) at 0 settled, its reply leaves `paid` unknown, and
+/// no money, invoice or grant debit moves.
+#[tokio::test]
+async fn a_committed_call_signal_that_settled_nothing_books_no_spend() {
+    use konsensus_core::payloads::call as rules;
+    let (fx, token, transport) = ringing(true, &[FREE], CALL).await;
+    let before = ledger(&fx, &transport);
+    let operation = uuid::Uuid::new_v4().to_string();
+    let (status, body) = send_request(&fx, &token, 7_000, reply(&fx, 401, CALL, &operation)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["amount_msat"], 0, "{body}");
+    assert!(body["paid"].is_null(), "a free signal proves nothing about money: {body}");
+    let op = fx.state.storage.get_outbox_operation(&operation).await.unwrap().unwrap();
+    assert_eq!(op.settled_msat, 0);
+    // `Settlement::Paid` names the call-signal commit (the send went out and
+    // its call transition applies), not money: this one settled 0.
+    assert_eq!(rules::settlement(Some(&op.state)), rules::Settlement::Paid, "the answer was committed: {}", op.state);
+    assert_eq!(fx.state.storage.call_get(&fx.peer, CALL).await.unwrap().unwrap().phase, Phase::Live);
+    assert_eq!(ledger(&fx, &transport), before, "nothing booked for a signal that settled nothing");
+}

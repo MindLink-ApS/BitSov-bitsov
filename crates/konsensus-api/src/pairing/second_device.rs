@@ -728,17 +728,18 @@ impl PairingService {
             .file
             .registered_ops
             .insert(op.op_id.clone(), key.key_id.clone());
-        if let Err(e) = self.persist(&mut inner.file) {
-            // A second device's key already on disk is kept, so a restart
-            // cannot enroll a device the owner was told failed.
-            if !matches!(e, PairingError::MaybeSaved(_)) {
-                inner.file = before;
-            }
-            return Err(e);
+        let saved = self.persist(&mut inner.file);
+        if saved.as_ref().is_err_and(|e| !matches!(e, PairingError::MaybeSaved(_))) {
+            inner.file = before;
+            return saved.map(|()| key);
         }
+        // Saved, or maybe saved: a second device's key that may be on disk is
+        // kept, so a restart cannot enroll a device the owner was told failed.
+        // Either way the enrollment finishes in memory too, so the kept device
+        // isn't left provisional (unable to decide on other devices).
         inner.second_device.provisional.remove(&op.client_id);
         inner.owner_confirmations.remove(&op.op_id);
         self.notify_authority_change();
-        Ok(key)
+        saved.map(|()| key)
     }
 }

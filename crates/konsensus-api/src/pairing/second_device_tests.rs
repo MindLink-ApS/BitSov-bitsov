@@ -1934,3 +1934,27 @@ fn a_second_device_key_stopped_after_its_rename_is_kept() {
         "on disk too"
     );
 }
+/// The enrollment's write failed after its rename: the key may be on disk, so
+/// it stays, and the enrollment must finish in memory too. The old code
+/// returned before clearing the provisional entry, so the enrolled device
+/// could not decide on other devices until a restart.
+#[test]
+fn an_enrollment_that_may_have_been_saved_is_not_left_provisional() {
+    let f = Fixture::new();
+    let (c, op) = f.confirmed(2);
+    let sig = sign(&f.key, &f.message(&op, false));
+    PERSIST_FAULT.with(|x| x.set(Some(PersistFault::AfterRename)));
+    let result = f.approve(&op, &sig);
+    assert!(PERSIST_FAULT.with(|x| x.get()).is_none(), "the fault fired, on the enrollment's write");
+    assert!(matches!(result, Err(PairingError::MaybeSaved(_))), "{result:?}");
+    let inner = f.svc.lock_without_cleanup();
+    assert!(
+        inner.file.device_keys.iter().any(|k| k.client_id == c.client_id),
+        "the key that may be on disk is kept"
+    );
+    assert!(
+        !inner.second_device.provisional.contains_key(&c.client_id),
+        "no longer provisional"
+    );
+    assert!(!inner.owner_confirmations.contains_key(&op.op_id), "its confirmation is used");
+}

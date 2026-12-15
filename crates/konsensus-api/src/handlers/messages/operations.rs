@@ -1527,6 +1527,28 @@ pub(crate) async fn readmit_and_resend(
     Ok(response)
 }
 
+/// Why the store refused a `failed_paid` write. Its guard refuses one over a
+/// payment still in flight or unresolved: that is `payment_in_flight`, with
+/// the operation's context (`paid` null, no retry), so a client never reads
+/// it as the session-handover 409. Anything else is a plain concurrent change.
+async fn refused_final_write(state: &AppState, operation_id: &str) -> ApiError {
+    match state.storage.get_outbox_operation(operation_id).await {
+        Ok(Some(stored)) if matches!(stored.state.as_str(), "paying" | "payment_unknown") => contextual(
+            ApiError::OperationConflict(crate::error::PAYMENT_IN_FLIGHT).with_reason(crate::error::PAYMENT_IN_FLIGHT),
+            &stored,
+        ),
+        _ => ApiError::Conflict("operation changed concurrently; read its current state".into()),
+    }
+}
+
+/// [`save`] for a `failed_paid` write, naming a guarded refusal.
+async fn save_final_refusal(state: &AppState, op: &mut OutboxOperation) -> Result<(), ApiError> {
+    match save(state, op).await {
+        Err(ApiError::Conflict(_)) => Err(refused_final_write(state, &op.operation_id).await),
+        other => other,
+    }
+}
+
 /// Leave the envelope paid and undelivered, its amount shown to the owner.
 /// Its pending delivery is removed in the same write: a later link never
 /// sends an envelope whose operation already says it was not delivered.
@@ -1539,11 +1561,11 @@ async fn paid_not_delivered(state: &AppState, mut op: OutboxOperation, why: &str
             let recipient = NodeId::from_hex(&op.recipient).map_err(storage)?;
             op.updated_at = chrono::Utc::now().timestamp_millis();
             if !state.storage.update_outbox_operation_dropping_pending(&op, &message_id, &recipient).await.map_err(storage)? {
-                return Err(ApiError::Conflict("operation changed concurrently; read its current state".into()));
+                return Err(refused_final_write(state, &op.operation_id).await);
             }
             op.version += 1;
         }
-        None => save(state, &mut op).await?,
+        None => save_final_refusal(state, &mut op).await?,
     }
     state.audit_log.record(
         "message.paid_not_delivered",
@@ -1630,7 +1652,7 @@ async fn resend(state: &AppState, op: &OutboxOperation, retry_plaintext: Option<
         terminal.state = "failed_paid".into();
         terminal.last_error =
             Some("legacy admission proof belongs to its original connection".into());
-        save(state, &mut terminal).await?;
+        save_final_refusal(state, &mut terminal).await?;
         state.storage.delete_message(&id).await.map_err(storage)?;
         return Ok(false);
     }
@@ -3066,6 +3088,106 @@ mod node_state_isolation_tests {
         drop(held);
     }
 
+    /// A refused final-refusal write over a payment in flight is a plain
+    /// conflict: the caller gets `ApiError::Conflict` (HTTP 409, "read its
+    /// current state") once, with no retry loop here, and the operation stays
+    /// in flight for recovery to settle. Both write paths of `paid_not_delivered`.
+    #[tokio::test]
+    async fn a_final_refusal_over_a_payment_in_flight_is_a_conflict_not_a_loop() {
+        // The real SQLite store: both write paths, including the one that
+        // drops the pending delivery, which the in-memory store lacks.
+        let state = crate::test_common::test_state_with_storage(Arc::new(
+            konsensus_storage::SqliteStorage::in_memory().await.unwrap()));
+        for (i, (in_flight, with_message)) in [("paying", false), ("payment_unknown", false), ("paying", true), ("payment_unknown", true)].into_iter().enumerate() {
+            let id = format!("guarded-{i}");
+            let mut op = OutboxOperation::prepared(id.clone(), konsensus_core::NodeId::from_bytes([3; 32]).to_hex(), 0, "request".into());
+            assert!(state.storage.insert_outbox_operation(&op).await.unwrap());
+            op.state = in_flight.into();
+            if with_message { op.message_id = Some(konsensus_core::MessageId::from_bytes([4; 32]).to_hex()); }
+            assert!(state.storage.update_outbox_operation(&op).await.unwrap());
+            op.version += 1;
+            let Err(refused) = super::paid_not_delivered(&state, op.clone(), "test").await else {
+                panic!("{in_flight}, message {with_message}: a final refusal over a payment in flight was written");
+            };
+            let (status, body) = refused.response_parts();
+            assert_eq!(status, axum::http::StatusCode::CONFLICT, "{in_flight}, message {with_message}");
+            assert_eq!((body["code"].as_str(), body["reason"].as_str()), (Some("payment_in_flight"), Some("payment_in_flight")), "{body}");
+            assert_eq!((body["state"].as_str(), body["retry_allowed"].as_bool()), (Some(in_flight), Some(false)), "{body}");
+            assert!(body["paid"].is_null(), "money in flight is not proven either way: {body}");
+            let stored = state.storage.get_outbox_operation(&id).await.unwrap().unwrap();
+            assert_eq!((stored.state.as_str(), stored.version), (in_flight, op.version), "{in_flight} stays in flight");
+        }
+    }
+
+    /// A price that rose after payment leaves the operation `failed_paid`
+    /// with an "insufficient payment:" reason. That row never reopens to a
+    /// payment in flight (only the two legacy reasons do), so the in-flight
+    /// guard can never refuse its paid-not-delivered write: the pending
+    /// delivery is dropped and nothing is paid again.
+    #[tokio::test]
+    async fn a_price_changed_refusal_keeps_its_pending_drop() {
+        use konsensus_core::{NodeIdentity, PaymentProof, Recipient, UkmEnvelopeBuilder};
+        let state = crate::test_common::test_state_with_storage(Arc::new(
+            konsensus_storage::SqliteStorage::in_memory().await.unwrap()));
+        let (_, peer) = NodeIdentity::generate().unwrap();
+        let envelope = UkmEnvelopeBuilder::new(1, *state.identity.node_id(), Recipient::Node(*peer.node_id()), vec![1], PaymentProof::new([0; 32], [0; 32], 1000)).build();
+        state.storage.store_message(&envelope).await.unwrap();
+        state.storage.prepare_delivery(&envelope.id, peer.node_id()).await.unwrap();
+        let mut op = OutboxOperation::prepared("price".into(), peer.node_id().to_hex(), 1, "request".into());
+        op.message_id = Some(envelope.id.to_hex());
+        super::encode(&mut op, &Recovery::default()).unwrap();
+        op.settled_msat = 1000;
+        assert!(state.storage.insert_outbox_operation(&op).await.unwrap());
+        op.state = "failed_paid".into();
+        op.last_error = Some("insufficient payment: price rose to 2000 msat".into());
+        assert!(state.storage.update_outbox_operation(&op).await.unwrap());
+        op.version += 1;
+        assert!(super::price_changed_after_payment(&op));
+        assert!(!super::incomplete_settled_recovery(&op), "a price change never reopens to payment_unknown");
+        assert_eq!(state.storage.count_pending_deliveries().await.unwrap(), 1);
+        let Ok(reply) = super::paid_not_delivered(&state, op, "price_changed").await else {
+            panic!("the price-changed refusal must be written");
+        };
+        assert_eq!(reply.0.paid, Some(true), "the 1000 msat paid stays reported");
+        assert_eq!(state.storage.count_pending_deliveries().await.unwrap(), 0, "the paid envelope is never sent later");
+        let stored = state.storage.get_outbox_operation("price").await.unwrap().unwrap();
+        assert_eq!(stored.state, "failed_paid");
+        assert_eq!(stored.settled_msat, 1000, "nothing paid again or topped up");
+    }
+
+    /// D7's in-flight variant. No production path reaches it: a price-changed
+    /// refusal is only written after the operation was read as `failed_paid`,
+    /// and that row never reopens. Forced here anyway: over a payment still in
+    /// flight the refusal is the `payment_in_flight` 409, the row and its
+    /// pending delivery are untouched and nothing is settled or paid by it.
+    #[tokio::test]
+    async fn a_price_changed_refusal_over_a_payment_in_flight_changes_nothing() {
+        use konsensus_core::{NodeIdentity, PaymentProof, Recipient, UkmEnvelopeBuilder};
+        let state = crate::test_common::test_state_with_storage(Arc::new(
+            konsensus_storage::SqliteStorage::in_memory().await.unwrap()));
+        let (_, peer) = NodeIdentity::generate().unwrap();
+        let envelope = UkmEnvelopeBuilder::new(1, *state.identity.node_id(), Recipient::Node(*peer.node_id()), vec![1], PaymentProof::new([0; 32], [0; 32], 1000)).build();
+        state.storage.store_message(&envelope).await.unwrap();
+        state.storage.prepare_delivery(&envelope.id, peer.node_id()).await.unwrap();
+        for (i, in_flight) in ["paying", "payment_unknown"].into_iter().enumerate() {
+            let id = format!("price-in-flight-{i}");
+            let mut op = OutboxOperation::prepared(id.clone(), peer.node_id().to_hex(), 1, "request".into());
+            op.message_id = Some(envelope.id.to_hex());
+            assert!(state.storage.insert_outbox_operation(&op).await.unwrap());
+            op.state = in_flight.into();
+            assert!(state.storage.update_outbox_operation(&op).await.unwrap());
+            op.version += 1;
+            let Err(refused) = super::paid_not_delivered(&state, op.clone(), "price_changed").await else {
+                panic!("{in_flight}: a price-changed refusal over a payment in flight was written");
+            };
+            let (status, body) = refused.response_parts();
+            assert_eq!((status, body["code"].as_str()), (axum::http::StatusCode::CONFLICT, Some("payment_in_flight")), "{body}");
+            assert_eq!(state.storage.count_pending_deliveries().await.unwrap(), 1, "{in_flight}: the pending delivery is kept for recovery");
+            let stored = state.storage.get_outbox_operation(&id).await.unwrap().unwrap();
+            assert_eq!((stored.state.as_str(), stored.version, stored.settled_msat), (in_flight, op.version, 0), "{in_flight}: unchanged, nothing settled");
+        }
+    }
+
     #[tokio::test]
     async fn resend_pacing_is_isolated_between_app_states() {
         let a = test_state();
@@ -3167,7 +3289,7 @@ mod node_state_isolation_tests {
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["code"], "failed_paid");
             assert_eq!(body["paid"], paid, "settled {settled}");
-            assert_eq!(body["settled_msat"], settled);
+            assert_eq!(body["settled_msat"], settled.max(0), "a negative amount is shown as 0");
         }
     }
 
