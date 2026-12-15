@@ -5064,6 +5064,54 @@ mod schema_parity_tests {
 
     #[tokio::test]
     #[ignore = "requires BITSOV_TEST_POSTGRES_URL pointing to a disposable PostgreSQL server"]
+    async fn postgres_delete_peer_expires_only_that_peers_accepted_invites() {
+        let (admin, url) = admin_pool().await;
+        let name = disposable_name("delete_peer_invites");
+        let db_url = create_database(&admin, &url, &name).await;
+        let result = async {
+            let db = PostgresStorage::connect(&db_url).await.unwrap();
+            let removed = NodeId::from_bytes([7u8; 32]);
+            let kept = NodeId::from_bytes([8u8; 32]);
+            let invite = |nonce: u8, inviter: &NodeId| AcceptedInviteRecord {
+                nonce: [nonce; 16],
+                inviter_pubkey: *inviter.as_bytes(),
+                expiry_unix: 4_000_000_000,
+                accepted_at: 1_700_000_000,
+            };
+            for (nonce, peer) in [(1u8, &removed), (2u8, &kept)] {
+                db.upsert_peer(&Peer::new(*peer)).await.unwrap();
+                db.add_accepted_invite(&invite(nonce, peer)).await.unwrap();
+            }
+            let now = 1_800_000_000;
+            assert_eq!(db.list_active_accepted_invites(now).await.unwrap().len(), 2);
+
+            assert!(db.delete_peer(&removed).await.unwrap());
+            let active: Vec<[u8; 32]> = db
+                .list_active_accepted_invites(now)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|record| record.inviter_pubkey)
+                .collect();
+            assert!(
+                !active.contains(removed.as_bytes()),
+                "a removed contact's accepted invite would add it back at the next start"
+            );
+            assert_eq!(active, vec![*kept.as_bytes()], "another contact's invite still counts");
+            assert!(
+                db.find_accepted_invite(&[1u8; 16]).await.unwrap().is_some(),
+                "the used invite stays on record, so it cannot be redeemed again"
+            );
+            db.pool.close().await;
+        }
+        .await;
+        drop_database(&admin, &name).await;
+        admin.close().await;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires BITSOV_TEST_POSTGRES_URL pointing to a disposable PostgreSQL server"]
     async fn postgres_room_round_trips_created_at() {
         let (admin, url) = admin_pool().await;
         let name = disposable_name("room_created_at");
