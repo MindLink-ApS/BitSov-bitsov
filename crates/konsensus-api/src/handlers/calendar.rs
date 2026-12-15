@@ -289,15 +289,16 @@ impl AttendeeFailure {
     /// ([`create_payment_proof_reporting_settled`]). An unresolved
     /// re-admission is reported at its own amount, with the event unsent:
     /// never at the event's price, which was never paid. An admission paid
-    /// earlier whose proof was not delivered has nothing in flight (amount 0),
-    /// so that attendee may be retried; an admission payment in flight may not.
+    /// earlier and confirmed settled, whose proof was not delivered, has
+    /// nothing in flight (amount 0), so that attendee may be retried; any other
+    /// unresolved admission may not.
     fn from_payment_error(peer: &NodeId, price_msat: u64, moved: FailedPaymentMoved, error: &ApiError) -> Self {
         match error.payment_state() {
             ApiError::PaymentUnresolved(_) => match moved.unresolved_admission_msat {
-                // Nothing of the admission is still in flight: it was paid
-                // earlier and only its proof did not arrive. A retry re-sends
-                // that proof and pays nothing again.
-                Some(0) => Self {
+                // The admission was confirmed settled earlier and only its
+                // proof did not arrive. A retry re-sends that proof and pays
+                // nothing again. Any other unresolved admission keeps "do not retry".
+                Some(0) if moved.admission_paid_earlier => Self {
                     recipient: peer.to_hex(),
                     payment: "unknown",
                     amount_msat: 0,
@@ -1276,6 +1277,39 @@ pub fn routes() -> Router<Arc<AppState>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #742 thread: a re-admission that blocked the event is reported as the
+    /// admission's outcome, never as an unresolved message at the event price.
+    /// Only an admission confirmed paid earlier is told a retry is safe.
+    #[test]
+    fn a_blocked_event_is_never_an_unresolved_message_at_its_price() {
+        const EVENT_MSAT: u64 = 3000;
+        let (_, theirs) = konsensus_core::NodeIdentity::generate().unwrap();
+        let peer = *theirs.node_id();
+        let unresolved = || ApiError::PaymentUnresolved("re-delivery failed".into()).with_routing_fee(10);
+        let cases = [
+            ("paid earlier", FailedPaymentMoved { unresolved_admission_msat: Some(0), admission_paid_earlier: true, ..Default::default() }, 0, true),
+            ("cached proof expired", FailedPaymentMoved { unresolved_admission_msat: Some(0), admission_paid_earlier: false, ..Default::default() }, 0, false),
+            ("admission in flight", FailedPaymentMoved { unresolved_admission_msat: Some(7000), admission_paid_earlier: false, ..Default::default() }, 7000, false),
+        ];
+        for (name, moved, amount, retry_safe) in cases {
+            let failure = AttendeeFailure::from_payment_error(&peer, EVENT_MSAT, moved, &unresolved());
+            assert_eq!(failure.unresolved, Some("admission"), "{name}: the event was never sent, so no message is unresolved: {}", failure.reason);
+            assert_ne!(failure.amount_msat, EVENT_MSAT, "{name}: never the event price, which was never paid");
+            assert_eq!(failure.amount_msat, amount, "{name}");
+            assert_eq!(failure.payment, "unknown", "{name}");
+            if retry_safe {
+                assert!(!failure.reason.contains("do not retry"), "{name}: a paid admission's lost proof must not strand the event: {}", failure.reason);
+                assert!(failure.reason.contains("pays nothing again"), "{name}: {}", failure.reason);
+            } else {
+                assert!(failure.reason.contains("do not retry"), "{name}: an unconfirmed admission must keep do not retry: {}", failure.reason);
+                assert!(!failure.reason.contains("pays nothing again"), "{name}: an unconfirmed admission is never told a retry is free: {}", failure.reason);
+            }
+        }
+        // Control: a re-admission that did not block leaves the message's own outcome.
+        let message = AttendeeFailure::from_payment_error(&peer, EVENT_MSAT, FailedPaymentMoved::default(), &unresolved());
+        assert_eq!((message.unresolved, message.amount_msat), (Some("message"), EVENT_MSAT));
+    }
 
     /// No session at the price step: the attendee fails, refused with
     /// nothing paid, and is never let through to be priced at 0. Once a

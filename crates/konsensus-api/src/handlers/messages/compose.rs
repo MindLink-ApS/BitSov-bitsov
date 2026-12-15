@@ -665,6 +665,23 @@ pub(crate) struct FailedPaymentMoved {
     /// when nothing of the admission is still reserved (an already-paid proof
     /// whose re-delivery failed).
     pub(crate) unresolved_admission_msat: Option<u64>,
+    /// The blocking re-admission was confirmed settled by an earlier call;
+    /// only its proof is outstanding, so a retry re-sends it and pays nothing.
+    pub(crate) admission_paid_earlier: bool,
+}
+
+/// What a failed call moved, from its charge. When the re-admission blocked
+/// the message, the message was never dispatched: an unresolved outcome is the
+/// admission's, even when nothing of it is still reserved (an already-paid
+/// proof whose re-delivery failed, an expired cached proof, or a connection
+/// that kept changing).
+fn failed_payment_moved(charge: &FirstContactCharge) -> FailedPaymentMoved {
+    FailedPaymentMoved {
+        settled_admission_msat: charge.settled_msat,
+        unresolved_admission_msat: charge.readmission_blocks_message
+            .then(|| charge.reserved_msat.saturating_sub(charge.settled_msat)),
+        admission_paid_earlier: charge.readmission_blocks_message && charge.prior_settled_msat > 0,
+    }
 }
 
 /// [`create_payment_proof_with_fee_report`], and on error what the call
@@ -682,15 +699,7 @@ pub(crate) async fn create_payment_proof_reporting_settled(
         let settled_msat = proof.2.saturating_add(charge.settled_msat);
         (proof, ceiling, settled_msat)
     }).map_err(|error| {
-        let moved = FailedPaymentMoved {
-            settled_admission_msat: charge.settled_msat,
-            // The re-admission blocked the message, so the message was never
-            // dispatched: an unresolved outcome is the admission's, even when
-            // nothing of it is still reserved (an already-paid proof whose
-            // re-delivery failed, or a connection that kept changing).
-            unresolved_admission_msat: charge.readmission_blocks_message
-                .then(|| charge.reserved_msat.saturating_sub(charge.settled_msat)),
-        };
+        let moved = failed_payment_moved(&charge);
         (charge.error(error).with_routing_fee(ceiling), moved)
     })
 }
@@ -5808,6 +5817,26 @@ mod settlement_tests {
 mod admission_tests {
     use super::*;
     use konsensus_core::identity::NodeIdentity;
+
+    /// #742 thread: a blocking re-admission with nothing reserved in this call
+    /// is still the admission's outcome, never the message's. Only one
+    /// confirmed settled earlier is marked paid earlier.
+    #[test]
+    fn a_blocking_readmission_with_nothing_reserved_is_the_admissions_outcome() {
+        let paid_earlier = FirstContactCharge { readmission_blocks_message: true, prior_settled_msat: 7000, ..Default::default() };
+        let moved = failed_payment_moved(&paid_earlier);
+        assert_eq!(moved.unresolved_admission_msat, Some(0), "blocked with nothing reserved is the admission's, not the message's");
+        assert!(moved.admission_paid_earlier, "a confirmed earlier settle is paid earlier");
+        let expired = FirstContactCharge { readmission_blocks_message: true, ..Default::default() };
+        let moved = failed_payment_moved(&expired);
+        assert_eq!(moved.unresolved_admission_msat, Some(0), "blocked with nothing reserved is the admission's, not the message's");
+        assert!(!moved.admission_paid_earlier, "nothing confirmed settled earlier is never paid earlier");
+        let in_flight = FirstContactCharge { readmission_blocks_message: true, reserved_msat: 7000, ..Default::default() };
+        assert_eq!(failed_payment_moved(&in_flight).unresolved_admission_msat, Some(7000));
+        assert!(!failed_payment_moved(&in_flight).admission_paid_earlier, "nothing confirmed settled earlier is never paid earlier");
+        let not_blocking = FirstContactCharge { prior_settled_msat: 7000, reserved_msat: 7000, ..Default::default() };
+        assert_eq!(failed_payment_moved(&not_blocking), FailedPaymentMoved::default(), "a re-admission that did not block leaves the message's outcome");
+    }
 
     #[test]
     fn reconnect_during_compose_retains_prior_spend_and_unresolved_attempt() {
