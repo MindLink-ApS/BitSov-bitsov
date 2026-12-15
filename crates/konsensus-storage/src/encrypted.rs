@@ -1315,6 +1315,10 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         self.inner.list_active_accepted_invites(now_unix).await
     }
 
+    async fn list_accepted_invites_for_backup(&self) -> Result<Vec<AcceptedInviteRecord>, StorageError> {
+        self.inner.list_accepted_invites_for_backup().await
+    }
+
     async fn upsert_onboarding_state(
         &self,
         state: &OnboardingStateRecord,

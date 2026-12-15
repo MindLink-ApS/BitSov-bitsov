@@ -42,7 +42,9 @@ pub struct WhitelistBackup {
     /// All known peers. Their `node_id`s become the gate whitelist after the
     /// P3-2 boot-load (`merge_persisted_peers`).
     pub peers: Vec<Peer>,
-    /// Active accepted invites — replayed into the transport whitelist at boot.
+    /// Every accepted invite, expired ones included. The active ones are
+    /// replayed into the transport whitelist at boot; a removed contact's
+    /// expired invite keeps its token from being redeemed again after a restore.
     pub accepted_invites: Vec<AcceptedInviteRecord>,
 }
 
@@ -51,7 +53,9 @@ impl WhitelistBackup {
     ///
     /// Both peer and accepted-invite reads must complete successfully before
     /// a replacement backup can be produced.
-    pub async fn collect(storage: &dyn Storage, now_unix: u64) -> Result<Self, StorageError> {
+    /// `_now_unix` is kept for callers: the backup no longer filters on it,
+    /// since a removed contact's expired invite must survive a restore.
+    pub async fn collect(storage: &dyn Storage, _now_unix: u64) -> Result<Self, StorageError> {
         let peers = storage.list_peers_with_diagnostics().await?;
         // A partial UI list is useful; a partial replacement backup is data loss.
         if peers.unreadable_count != 0 {
@@ -59,9 +63,7 @@ impl WhitelistBackup {
                 "cannot back up whitelist: unreadable peer rows".into(),
             ));
         }
-        let accepted_invites = storage
-            .list_active_accepted_invites(now_unix)
-            .await?;
+        let accepted_invites = storage.list_accepted_invites_for_backup().await?;
         Ok(Self {
             version: BACKUP_VERSION,
             peers: peers.items,

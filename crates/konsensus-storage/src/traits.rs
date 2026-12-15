@@ -1071,6 +1071,17 @@ pub trait Storage: Send + Sync {
         ))
     }
 
+    /// Every accepted invite, expired ones included, for a whitelist backup.
+    ///
+    /// A removed contact's invite is kept expired: its nonce row is what keeps
+    /// that still-valid token from being redeemed again, so a backup restored
+    /// onto fresh storage must carry it too.
+    async fn list_accepted_invites_for_backup(&self) -> Result<Vec<AcceptedInviteRecord>, StorageError> {
+        Err(StorageError::Serialization(
+            "accepted invite listing not implemented for this backend".into(),
+        ))
+    }
+
     // ── Onboarding state (ONB6 invitee funding) ─────────────────────────
 
     /// Upsert invitee onboarding state row (`id=1`).
