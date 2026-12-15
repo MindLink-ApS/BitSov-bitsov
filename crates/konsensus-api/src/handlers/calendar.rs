@@ -288,10 +288,23 @@ impl AttendeeFailure {
     /// `moved` is what the call moved before the error
     /// ([`create_payment_proof_reporting_settled`]). An unresolved
     /// re-admission is reported at its own amount, with the event unsent:
-    /// never at the event's price, which was never paid.
+    /// never at the event's price, which was never paid. An admission paid
+    /// earlier whose proof was not delivered has nothing in flight (amount 0),
+    /// so that attendee may be retried; an admission payment in flight may not.
     fn from_payment_error(peer: &NodeId, price_msat: u64, moved: FailedPaymentMoved, error: &ApiError) -> Self {
         match error.payment_state() {
             ApiError::PaymentUnresolved(_) => match moved.unresolved_admission_msat {
+                // Nothing of the admission is still in flight: it was paid
+                // earlier and only its proof did not arrive. A retry re-sends
+                // that proof and pays nothing again.
+                Some(0) => Self {
+                    recipient: peer.to_hex(),
+                    payment: "unknown",
+                    amount_msat: 0,
+                    settled_admission_msat: moved.settled_admission_msat,
+                    unresolved: Some("admission"),
+                    reason: "Admission already paid but its proof did not reach this attendee; the event was not sent; retry: it re-sends the proof and pays nothing again".into(),
+                },
                 Some(admission_msat) => Self {
                     recipient: peer.to_hex(),
                     payment: "unknown",

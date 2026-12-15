@@ -646,5 +646,9 @@ async fn calendar_lost_readmission_proof_is_not_an_unresolved_message() {
     assert_ne!(failure["unresolved"], "message", "the event was never sent, so no message is unresolved: {json}");
     assert_eq!(failure["unresolved"], "admission", "{json}");
     assert_ne!(failure["amount_msat"], EVENT_MSAT, "never the event price, which was never paid: {json}");
+    assert_eq!(failure["amount_msat"], 0, "nothing of the admission is in flight: {json}");
+    let reason = failure["reason"].as_str().unwrap_or_default();
+    assert!(!reason.contains("do not retry"), "a lost proof must not strand the event: {json}");
+    assert!(reason.contains("pays nothing again"), "the attendee is told a retry is safe: {json}");
     assert!(db.get_messages_for_recipient(&Recipient::Node(peer), 10, None).await.unwrap().is_empty(), "the event was not sent");
 }
