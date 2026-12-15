@@ -297,6 +297,17 @@ impl AttendeeFailure {
     }
 }
 
+/// An attendee is priced and paid only on a session held at the price step.
+/// Without one the attendee fails here, unpaid, and is never priced at 0 for
+/// the encrypt to skip: a session made in between would carry an unpaid
+/// envelope the recipient refuses, while the response listed it as sent.
+async fn require_session(sessions: &konsensus_crypto::SessionManager, peer: &NodeId) -> Result<(), AttendeeFailure> {
+    if sessions.has_session(peer).await {
+        return Ok(());
+    }
+    Err(AttendeeFailure::refused(peer, format!("not encrypted: {}", konsensus_crypto::SessionError::NoSession(*peer))))
+}
+
 /// Response for create / update operations.
 #[derive(Serialize)]
 pub struct EventActionResponse {
@@ -652,23 +663,30 @@ async fn create_event(
         let payload_bytes = serde_json::to_vec(&payload)
             .map_err(|e| ApiError::Internal(format!("payload serialization: {e}")))?;
 
-        // The attendee's price, asked before the ratchet advances. With no
-        // session the encrypt below skips it. Any pricing failure (no answer,
-        // offline, no tip) fails only this attendee, unpaid: earlier
-        // attendees may already be paid, so the request must still return
-        // their receipts rather than an error a retry would pay again.
-        let price_msat = if state.session_manager.has_session(peer_id).await {
-            match super::messages::session_peer_price(&state, peer_id, KIND_CALENDAR_EVENT).await {
-                Ok(price) => price,
-                Err(error) => {
-                    tracing::warn!(peer = %peer_id, %error, "attendee not priced, skipping");
-                    failed_for.push(peer_id.to_hex());
-                    failures.push(AttendeeFailure::refused(peer_id, error.to_string()));
-                    continue;
-                }
+        // The attendee's price, asked before the ratchet advances. Any
+        // pricing failure (no answer, offline, no tip) fails only this
+        // attendee, unpaid: earlier attendees may already be paid, so the
+        // request must still return their receipts rather than an error a
+        // retry would pay again.
+        //
+        // No session here fails the attendee now, unpaid. It is never priced
+        // at 0 and left to the encrypt below: a session made in between
+        // would then carry an unpaid envelope the recipient refuses, while
+        // the response listed it as sent.
+        if let Err(failure) = require_session(&state.session_manager, peer_id).await {
+            tracing::warn!(peer = %peer_id, "attendee invite has no session, skipping");
+            failed_for.push(peer_id.to_hex());
+            failures.push(failure);
+            continue;
+        }
+        let price_msat = match super::messages::session_peer_price(&state, peer_id, KIND_CALENDAR_EVENT).await {
+            Ok(price) => price,
+            Err(error) => {
+                tracing::warn!(peer = %peer_id, %error, "attendee not priced, skipping");
+                failed_for.push(peer_id.to_hex());
+                failures.push(AttendeeFailure::refused(peer_id, error.to_string()));
+                continue;
             }
-        } else {
-            0
         };
         let ratchet_msg = match state.session_manager.encrypt(peer_id, &payload_bytes).await {
             Ok(msg) => msg,
@@ -926,23 +944,30 @@ async fn update_event(
         let payload_bytes = serde_json::to_vec(&payload)
             .map_err(|e| ApiError::Internal(format!("payload serialization: {e}")))?;
 
-        // The attendee's price, asked before the ratchet advances. With no
-        // session the encrypt below skips it. Any pricing failure (no answer,
-        // offline, no tip) fails only this attendee, unpaid: earlier
-        // attendees may already be paid, so the request must still return
-        // their receipts rather than an error a retry would pay again.
-        let price_msat = if state.session_manager.has_session(peer_id).await {
-            match super::messages::session_peer_price(&state, peer_id, KIND_CALENDAR_UPDATE).await {
-                Ok(price) => price,
-                Err(error) => {
-                    tracing::warn!(peer = %peer_id, %error, "attendee not priced, skipping");
-                    failed_for.push(peer_id.to_hex());
-                    failures.push(AttendeeFailure::refused(peer_id, error.to_string()));
-                    continue;
-                }
+        // The attendee's price, asked before the ratchet advances. Any
+        // pricing failure (no answer, offline, no tip) fails only this
+        // attendee, unpaid: earlier attendees may already be paid, so the
+        // request must still return their receipts rather than an error a
+        // retry would pay again.
+        //
+        // No session here fails the attendee now, unpaid. It is never priced
+        // at 0 and left to the encrypt below: a session made in between
+        // would then carry an unpaid envelope the recipient refuses, while
+        // the response listed it as sent.
+        if let Err(failure) = require_session(&state.session_manager, peer_id).await {
+            tracing::warn!(peer = %peer_id, "attendee update has no session, skipping");
+            failed_for.push(peer_id.to_hex());
+            failures.push(failure);
+            continue;
+        }
+        let price_msat = match super::messages::session_peer_price(&state, peer_id, KIND_CALENDAR_UPDATE).await {
+            Ok(price) => price,
+            Err(error) => {
+                tracing::warn!(peer = %peer_id, %error, "attendee not priced, skipping");
+                failed_for.push(peer_id.to_hex());
+                failures.push(AttendeeFailure::refused(peer_id, error.to_string()));
+                continue;
             }
-        } else {
-            0
         };
         let ratchet_msg = match state.session_manager.encrypt(peer_id, &payload_bytes).await {
             Ok(msg) => msg,
@@ -1220,6 +1245,26 @@ pub fn routes() -> Router<Arc<AppState>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No session at the price step: the attendee fails, refused with
+    /// nothing paid, and is never let through to be priced at 0. Once a
+    /// session exists it is let through to pricing.
+    #[tokio::test]
+    async fn an_attendee_without_a_session_fails_before_pricing() {
+        let (_, ours) = konsensus_core::NodeIdentity::generate().unwrap();
+        let (_, theirs) = konsensus_core::NodeIdentity::generate().unwrap();
+        let peer = *theirs.node_id();
+        let sessions = konsensus_crypto::SessionManager::new(Arc::new(ours));
+        let failure = require_session(&sessions, &peer).await.unwrap_err();
+        assert_eq!(failure.payment, "refused");
+        assert_eq!(failure.amount_msat, 0);
+        assert_eq!(failure.settled_admission_msat, 0);
+        assert_eq!(failure.recipient, peer.to_hex());
+        assert!(failure.reason.starts_with("not encrypted: "), "{}", failure.reason);
+        let target = konsensus_crypto::SessionManager::new(Arc::new(theirs));
+        sessions.initiate_session(&peer, &target.prekey_bundle().await).await.unwrap();
+        assert!(require_session(&sessions, &peer).await.is_ok(), "a held session goes on to pricing");
+    }
 
     #[test]
     fn rsvp_response_validation() {
