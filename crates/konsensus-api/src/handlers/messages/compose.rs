@@ -104,6 +104,14 @@ impl Default for ComposePolicy {
     }
 }
 
+/// The fields of a [`ComposeResponse`] a caller without `wallet_read` gets:
+/// the operation and its delivery, no amount, fee, hash or price.
+const COMPOSE_FIELDS_WITHOUT_WALLET: &[&str] =
+    &["operation_id", "state", "accepted", "retry_allowed", "message_id", "delivered", "held_until"];
+
+/// The fields of each member outcome a caller without `wallet_read` gets.
+const MEMBER_FIELDS_WITHOUT_WALLET: &[&str] = &["recipient", "status", "message_id", "code"];
+
 /// Response after composing and sending a message.
 #[derive(Serialize)]
 pub struct ComposeResponse {
@@ -159,6 +167,96 @@ pub struct MemberPaymentOutcome {
     /// Stable code for a member skipped before any quote (bound rooms).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<&'static str>,
+}
+
+impl ComposeResponse {
+    /// This receipt as a caller with `scopes` may see it. Without
+    /// `wallet_read` it is built from an allowed set of fields
+    /// ([`COMPOSE_FIELDS_WITHOUT_WALLET`], and per member
+    /// [`MEMBER_FIELDS_WITHOUT_WALLET`]), so a money field added later stays
+    /// hidden by default. An owner's output is unchanged.
+    pub fn view_for(&self, scopes: &[crate::auth::Scope]) -> serde_json::Value {
+        let full = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
+        if scopes.contains(&crate::auth::Scope::WalletRead) {
+            return full;
+        }
+        let keep = |value: &serde_json::Value, allowed: &[&str]| -> serde_json::Value {
+            let mut out = serde_json::Map::new();
+            if let Some(map) = value.as_object() {
+                for key in allowed {
+                    if let Some(v) = map.get(*key) {
+                        out.insert((*key).to_string(), v.clone());
+                    }
+                }
+            }
+            serde_json::Value::Object(out)
+        };
+        let mut view = keep(&full, COMPOSE_FIELDS_WITHOUT_WALLET);
+        if let Some(members) = full.get("member_outcomes").and_then(|m| m.as_array()) {
+            view["member_outcomes"] =
+                serde_json::Value::Array(members.iter().map(|m| keep(m, MEMBER_FIELDS_WITHOUT_WALLET)).collect());
+        }
+        view
+    }
+}
+
+#[cfg(test)]
+mod compose_view_tests {
+    use super::*;
+    use crate::auth::Scope;
+
+    fn populated() -> ComposeResponse {
+        ComposeResponse {
+            operation_id: Some("op".into()),
+            state: "acked".into(),
+            accepted: true,
+            payment_hash: Some("ab".repeat(32)),
+            retry_allowed: false,
+            max_routing_fee_msat: 1000,
+            fee_paid_msat: Some(400),
+            member_outcomes: Some(vec![MemberPaymentOutcome {
+                recipient: "cd".repeat(32),
+                status: "settled",
+                amount_msat: 1000,
+                message_id: Some("m".into()),
+                reason: Some("Payment settled but message storage failed".into()),
+                code: None,
+            }]),
+            message_id: "m".into(),
+            delivered: true,
+            amount_msat: 1000,
+            readmission_msat: Some(50),
+            held_until: Some(7),
+            paid_not_delivered: Some("price_changed".into()),
+            paid: Some(true),
+        }
+    }
+
+    #[test]
+    fn a_receipt_without_wallet_read_carries_only_the_allowed_fields() {
+        let view = populated().view_for(&[Scope::Read, Scope::MessagesRead, Scope::Receive]);
+        let mut keys: Vec<&str> = view.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut want: Vec<&str> = COMPOSE_FIELDS_WITHOUT_WALLET.to_vec();
+        want.push("member_outcomes");
+        want.sort_unstable();
+        assert_eq!(keys, want, "{view}");
+        let member = view["member_outcomes"][0].as_object().unwrap();
+        let mut member_keys: Vec<&str> = member.keys().map(String::as_str).collect();
+        member_keys.sort_unstable();
+        assert_eq!(member_keys, ["message_id", "recipient", "status"], "{view}");
+        let text = view.to_string();
+        for money in ["amount_msat", "fee_paid_msat", "payment_hash", "readmission_msat", "max_routing_fee_msat", "paid_not_delivered", "reason"] {
+            assert!(!text.contains(money), "{money} in {text}");
+        }
+        assert!(view.get("paid").is_none(), "whether a payment settled is wallet information: {view}");
+    }
+
+    #[test]
+    fn an_owner_receipt_is_unchanged() {
+        let full = populated();
+        assert_eq!(full.view_for(&Scope::all()), serde_json::to_value(&full).unwrap());
+    }
 }
 
 /// The peer's fresh price for `kind` at `height`. Without one, the peer is
@@ -3202,6 +3300,7 @@ pub struct FirstContactQuoteResponse {
 /// quote rate limits still apply. Sending separately requires spend authority.
 pub(super) async fn first_contact_quote(
     _auth: crate::auth::scoped::ScopedAuth<crate::auth::scoped::Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     Json(req): Json<FirstContactQuoteRequest>,
 ) -> Result<Json<FirstContactQuoteResponse>, ApiError> {

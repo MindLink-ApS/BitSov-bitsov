@@ -171,7 +171,7 @@ async fn local_auth_accepts_allowed_hosts_origins_and_native_clients() {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let claims =
             auth::validate_token(json["token"].as_str().unwrap(), &state.jwt_secret).unwrap();
-        assert_eq!(claims.scp, vec![auth::Scope::Read, auth::Scope::Receive]);
+        assert_eq!(claims.scp, auth::Scope::loopback_only());
     }
 }
 

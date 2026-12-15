@@ -1,6 +1,6 @@
 //! Payment endpoints — Lightning invoices, balances, status.
 
-use crate::auth::scoped::{Read, Receive, ScopedAuth, Spend};
+use crate::auth::scoped::{Read, Receive, ScopedAuth, Spend, WalletRead};
 use crate::metered::{Debit, MeteredSpend};
 use crate::spend_budget::Charge;
 use std::sync::Arc;
@@ -173,7 +173,7 @@ async fn create_invoice(
 
 /// `GET /api/v1/payments/:hash` — check payment status.
 async fn payment_status(
-    _auth: ScopedAuth<Read>,
+    _auth: ScopedAuth<WalletRead>,
     State(state): State<Arc<AppState>>,
     Path(hash): Path<String>,
 ) -> Result<Json<PaymentStatusResponse>, ApiError> {
@@ -203,7 +203,7 @@ async fn payment_status(
 /// Carries `BitSov-Data-As-Of` / `BitSov-Data-Stale` from the wallet's sync
 /// status (see [`crate::freshness`]).
 async fn get_balance(
-    _auth: ScopedAuth<Read>,
+    _auth: ScopedAuth<WalletRead>,
     State(state): State<Arc<AppState>>,
 ) -> Result<(DataFreshness, Json<BalanceResponse>), ApiError> {
     // Sync status before the read: the figures are at least this current.
@@ -569,7 +569,7 @@ pub struct ChannelResponse {
 /// Carries `BitSov-Data-As-Of` / `BitSov-Data-Stale` from the wallet's sync
 /// status (see [`crate::freshness`]).
 async fn list_channels(
-    _auth: ScopedAuth<Read>,
+    _auth: ScopedAuth<WalletRead>,
     State(state): State<Arc<AppState>>,
 ) -> Result<(DataFreshness, Json<Vec<ChannelResponse>>), ApiError> {
     // Sync status before the read: the figures are at least this current.
@@ -655,7 +655,7 @@ pub struct PaymentListEntry {
 
 /// `GET /api/v1/payments` — list recent Lightning payments.
 async fn list_payments(
-    _auth: ScopedAuth<Read>,
+    _auth: ScopedAuth<WalletRead>,
     State(state): State<Arc<AppState>>,
     Query(query): Query<PaymentListQuery>,
 ) -> Result<Json<Vec<PaymentListEntry>>, ApiError> {

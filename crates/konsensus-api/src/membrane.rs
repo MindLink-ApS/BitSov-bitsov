@@ -155,6 +155,19 @@ pub struct MembraneEvent {
     pub cap_msat: Option<u64>,
 }
 
+impl MembraneEvent {
+    /// Omit the money fields (`required_msat`, `paid_msat`, `cap_msat`)
+    /// unless `scopes` holds `wallet_read`. The one place this event's
+    /// omission is written; `/api/v1/membrane` and `/ws` both call it.
+    pub fn redact_for(&mut self, scopes: &[crate::auth::Scope]) {
+        if !scopes.contains(&crate::auth::Scope::WalletRead) {
+            self.required_msat = None;
+            self.paid_msat = None;
+            self.cap_msat = None;
+        }
+    }
+}
+
 /// Map a gate rejection to its code, the price it states, and whether the
 /// sender's signature was verified before the gate decided.
 ///

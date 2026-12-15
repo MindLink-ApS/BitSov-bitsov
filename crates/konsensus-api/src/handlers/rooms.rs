@@ -1,6 +1,6 @@
 //! Room management endpoints.
 
-use crate::auth::scoped::{ScopedAuth, Admin, Read};
+use crate::auth::scoped::{ScopedAuth, Admin, MessagesRead};
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
@@ -119,7 +119,7 @@ async fn create_room(
 
 /// `GET /api/v1/rooms` — list all rooms.
 async fn list_rooms(
-    _auth: ScopedAuth<Read>,
+    _auth: ScopedAuth<MessagesRead>,
     State(state): State<Arc<AppState>>,
 ) -> Result<(ListDiagnostics, Json<Vec<RoomResponse>>), ApiError> {
     let rooms = state
@@ -135,7 +135,7 @@ async fn list_rooms(
 
 /// `GET /api/v1/rooms/:id` — get a room.
 async fn get_room(
-    _auth: ScopedAuth<Read>,
+    _auth: ScopedAuth<MessagesRead>,
     State(state): State<Arc<AppState>>,
     Path(id_str): Path<String>,
 ) -> Result<Json<RoomResponse>, ApiError> {
@@ -182,7 +182,7 @@ async fn delete_room(
 
 /// `GET /api/v1/rooms/:id/members` — list room members.
 async fn list_members(
-    _auth: ScopedAuth<Read>,
+    _auth: ScopedAuth<MessagesRead>,
     State(state): State<Arc<AppState>>,
     Path(id_str): Path<String>,
 ) -> Result<Json<Vec<String>>, ApiError> {

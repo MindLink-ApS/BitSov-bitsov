@@ -379,6 +379,7 @@ async fn pin_endpoint(card: &Introduction) -> Result<SocketAddr, ApiError> {
 /// owner's one-time first-contact OK.
 async fn open_introduction(
     _auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     Json(req): Json<OpenIntroductionRequest>,
 ) -> Result<Response, ApiError> {

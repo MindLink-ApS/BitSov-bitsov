@@ -114,7 +114,7 @@ async fn grant(app: &mut app::App) {
     .await;
     assert_eq!(
         app.refresh_token().await,
-        json!(["read", "receive", "spend"])
+        json!(["read", "wallet_read", "messages_read", "receive", "spend"])
     );
     let (status, body) = app.get("/api/v1/pair/grant", false).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -693,7 +693,7 @@ async fn read_message(reader: &app::App, body: &Value, sender: &app::App, text: 
 #[ignore = "real Bitcoin Core + electrs; scripts/regress/ai_peer_service_e2e.sh"]
 async fn owner_limited_service() {
     let mut pair = Pair::start().await;
-    assert_eq!(pair.a.refresh_token().await, json!(["read", "receive"]));
+    assert_eq!(pair.a.refresh_token().await, json!(["read", "wallet_read", "messages_read", "receive"]));
     let claims =
         konsensus_api::auth::validate_token(&pair.a.token, &pair.a.state.jwt_secret).unwrap();
     assert_eq!(claims.cid.as_deref(), Some(pair.a.client.as_str()));
@@ -818,7 +818,7 @@ async fn owner_limited_service() {
     // Read and Receive throughout. It never uses an owner token or socket.
     assert_eq!(
         pair.a.refresh_token().await,
-        json!(["read", "receive", "spend"])
+        json!(["read", "wallet_read", "messages_read", "receive", "spend"])
     );
     read_message(
         &pair.a,

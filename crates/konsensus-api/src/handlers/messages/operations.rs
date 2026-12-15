@@ -1820,10 +1820,10 @@ pub(super) async fn abandon_operation(
 }
 
 pub(super) async fn get_operation(
-    _auth: crate::auth::scoped::ScopedAuth<crate::auth::scoped::Read>,
+    auth: crate::auth::scoped::ScopedAuth<crate::auth::scoped::MessagesRead>,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-) -> Result<Json<ComposeResponse>, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let id = if id.starts_with("legacy:") {
         id
     } else {
@@ -1839,7 +1839,7 @@ pub(super) async fn get_operation(
         &state.lightning_backend,
         &op,
         op.last_sent_at.is_some() || op.state == "acked",
-    )?))
+    )?.view_for(&auth.scopes)))
 }
 
 /// Checkpoint the original operation before another compose clears its peer

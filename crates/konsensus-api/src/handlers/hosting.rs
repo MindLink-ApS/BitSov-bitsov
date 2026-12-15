@@ -33,7 +33,7 @@ use uuid::Uuid;
 use konsensus_core::types::NodeId;
 use konsensus_core::{HostingContractState, OperatorHostingContract, OperatorHostingPayment};
 
-use crate::auth::scoped::{ScopedAuth, Admin, Read};
+use crate::auth::scoped::{ScopedAuth, Admin, WalletRead};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -178,7 +178,7 @@ async fn create_contract(
 
 /// `GET /api/v1/hosting/contracts` — list contracts with live state.
 async fn list_contracts(
-    _auth: ScopedAuth<Read>,
+    _auth: ScopedAuth<WalletRead>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<ContractView>>, ApiError> {
     let now = unix_now();
@@ -196,7 +196,7 @@ async fn list_contracts(
 
 /// `GET /api/v1/hosting/contracts/:id/ledger` — that contract's payment ledger.
 async fn contract_ledger(
-    _auth: ScopedAuth<Read>,
+    _auth: ScopedAuth<WalletRead>,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<OperatorHostingPayment>>, ApiError> {

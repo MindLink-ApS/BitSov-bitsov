@@ -8,7 +8,7 @@
 //! File transfer uses `KIND_FILE_REF` (200) UKM envelopes. The plaintext
 //! payload is a JSON `FilePayload` containing metadata + base64 file data.
 
-use crate::auth::scoped::{ScopedAuth, Admin, Read};
+use crate::auth::scoped::{ScopedAuth, Admin, MessagesRead};
 use crate::metered::MeteredSpend;
 use crate::spend_budget::Charge;
 use std::sync::Arc;
@@ -341,7 +341,7 @@ fn compare_file_positions(a: &konsensus_storage::ListCursor<String>, b: &konsens
 
 /// `GET /api/v1/files/:id` — download a file (metadata + data).
 async fn download_file(
-    auth: ScopedAuth<Read>,
+    auth: ScopedAuth<MessagesRead>,
     State(state): State<Arc<AppState>>,
     Path(file_id): Path<String>,
 ) -> Result<Json<DownloadResponse>, ApiError> {
@@ -362,7 +362,7 @@ async fn download_file(
 
 /// `GET /api/v1/files` — list file metadata.
 async fn list_files(
-    auth: ScopedAuth<Read>,
+    auth: ScopedAuth<MessagesRead>,
     State(state): State<Arc<AppState>>,
     Query(params): Query<ListFilesQuery>,
 ) -> Result<(ListDiagnostics, Json<Vec<FileResponse>>), ApiError> {

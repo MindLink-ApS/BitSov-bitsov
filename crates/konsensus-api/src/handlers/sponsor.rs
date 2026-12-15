@@ -38,7 +38,7 @@ use konsensus_core::sponsor::{self as core, FundingRequest, SponsorOffer};
 use konsensus_core::traits::lightning::{LightningError, PaymentDetails, PaymentDirection, PaymentStatus};
 use konsensus_core::types::{MessageId, NodeId};
 
-use crate::auth::scoped::{Read, Receive, ScopedAuth};
+use crate::auth::scoped::{Read, Receive, ScopedAuth, WalletRead};
 use crate::error::ApiError;
 use crate::metered::MeteredSpend;
 use crate::spend_budget::{BudgetRefusal, Charge, Reservation};
@@ -802,6 +802,7 @@ async fn cancel(
 /// never dispatches, so an expired/revoked spend grant is not a prerequisite.
 async fn reconcile(
     _auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     UrlPath(intro_id): UrlPath<String>,
 ) -> Result<Json<Kit>, ApiError> {
@@ -849,7 +850,7 @@ pub struct StatusResponse {
 
 /// `GET /api/v1/sponsor` — the policy, the rolling purse and the kits
 /// (newest first). Bolt11 strings are left out of this read.
-async fn status(_auth: ScopedAuth<Read>, State(state): State<Arc<AppState>>) -> Result<Json<StatusResponse>, ApiError> {
+async fn status(_auth: ScopedAuth<WalletRead>, State(state): State<Arc<AppState>>) -> Result<Json<StatusResponse>, ApiError> {
     let p = state.sponsor.clone();
     let now = state.introduction.clock.now()?;
     let _guard = LEDGER_LOCK.lock().await;
@@ -971,7 +972,7 @@ pub struct FundingStatus {
 
 /// `GET /api/v1/sponsor/request/:hash` — has the starter bitcoin arrived?
 async fn funding_status(
-    _auth: ScopedAuth<Read>,
+    _auth: ScopedAuth<WalletRead>,
     State(state): State<Arc<AppState>>,
     UrlPath(hash): UrlPath<String>,
 ) -> Result<Json<FundingStatus>, ApiError> {

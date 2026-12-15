@@ -4,7 +4,7 @@
 //! RSVPs use KIND_RSVP (101) and updates use KIND_CALENDAR_UPDATE (104).
 //! All messages pass through the payment gate (Principle 2).
 
-use crate::auth::scoped::{ScopedAuth, Admin, Read, Spend};
+use crate::auth::scoped::{ScopedAuth, Admin, MessagesRead, Spend};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -438,7 +438,7 @@ fn expand_occurrences(event: &CalendarEventRecord, from: i64, to: i64) -> Vec<i6
 /// with a `parent_id`) suppress the matching computed occurrence and are
 /// included verbatim in the response instead.
 async fn list_events(
-    _auth: ScopedAuth<Read>,
+    _auth: ScopedAuth<MessagesRead>,
     State(state): State<Arc<AppState>>,
     Query(params): Query<ListEventsQuery>,
 ) -> Result<Json<Vec<EventResponse>>, ApiError> {

@@ -197,6 +197,44 @@ async fn energy_and_membrane_demand_read_scope() {
     }
 }
 
+/// The read split: energy is a money read (`wallet_read`), the membrane a
+/// conversation read (`messages_read`) whose money fields need `wallet_read`.
+#[tokio::test]
+async fn energy_needs_wallet_read_and_membrane_messages_read() {
+    let (_tmp, state) = paired_state();
+    let me = *state.identity.node_id();
+    let stranger = NodeId::from_bytes([0x78; 32]);
+    state.audit_log.membrane().refused(
+        &envelope(stranger, Recipient::Node(me), 0, 1_000),
+        &GateRejection::InsufficientPayment { required_msat: 20_000, paid_msat: 0 },
+    );
+
+    let wallet = bearer_with(&state, vec![auth::Scope::WalletRead]);
+    let messages = bearer_with(&state, vec![auth::Scope::MessagesRead]);
+
+    let (status, _) = get(&state, "/api/v1/energy", Some(wallet.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = get(&state, "/api/v1/energy", Some(messages.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "missing_scope");
+    assert_eq!(body["scope"], "wallet_read");
+
+    let (status, body) = get(&state, "/api/v1/membrane", Some(wallet)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "missing_scope");
+    assert_eq!(body["scope"], "messages_read");
+
+    let (status, body) = get(&state, "/api/v1/membrane", Some(messages)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let refusal = &body["events"][0];
+    assert_eq!(refusal["code"], "unpaid");
+    assert!(refusal.get("required_msat").is_none(), "money field without wallet_read: {refusal}");
+
+    let both = bearer_with(&state, vec![auth::Scope::MessagesRead, auth::Scope::WalletRead]);
+    let (_, body) = get(&state, "/api/v1/membrane", Some(both)).await;
+    assert_eq!(body["events"][0]["required_msat"], 20_000);
+}
+
 // ── N2 membrane ─────────────────────────────────────────────────────────
 
 #[tokio::test]

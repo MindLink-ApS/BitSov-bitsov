@@ -233,7 +233,7 @@ impl Fx {
 async fn paired_app_without_the_grant_gets_403_and_writes_no_card() {
     let fx = fixture();
     let (token, scopes) = fx.token().await;
-    assert_eq!(scopes, ["read", "receive"]);
+    assert_eq!(scopes, ["read", "wallet_read", "messages_read", "receive"]);
     let (status, body) = fx.publish(&token, "Ada").await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(body.to_string().contains("front_door"), "{body}");
@@ -251,7 +251,7 @@ async fn owner_granted_front_door_lets_the_paired_app_publish() {
     let (token, scopes) = fx.token().await;
     assert_eq!(
         scopes,
-        ["read", "receive", "front_door"],
+        ["read", "wallet_read", "messages_read", "receive", "front_door"],
         "front_door only: no spend, no admin"
     );
     let (status, body) = fx.publish(&token, "Ada").await;
@@ -360,7 +360,7 @@ async fn revoking_stops_the_next_publish() {
     );
     assert_eq!(fx.card_seq().await, Some(1), "the card is unchanged");
     let (_, scopes) = fx.token().await;
-    assert_eq!(scopes, ["read", "receive"]);
+    assert_eq!(scopes, ["read", "wallet_read", "messages_read", "receive"]);
     assert!(fx
         .service
         .reload_from_disk()
@@ -443,7 +443,7 @@ async fn front_door_and_spend_grants_do_not_replace_each_other() {
         .unwrap();
     fx.grant_front_door().await;
     let (_, scopes) = fx.token().await;
-    assert_eq!(scopes, ["read", "receive", "spend", "front_door"]);
+    assert_eq!(scopes, ["read", "wallet_read", "messages_read", "receive", "spend", "front_door"]);
     // And a new spend window leaves the front-door grant alone.
     let (_, sp2) = fx.ask(json!({"scopes": ["spend"]})).await;
     let sp2 = sp2["op_id"].as_str().unwrap().to_string();
@@ -482,7 +482,7 @@ async fn a_sidecar_never_honours_a_front_door_grant() {
         ..fx
     };
     let (token, scopes) = fx.token().await;
-    assert_eq!(scopes, ["read", "receive"]);
+    assert_eq!(scopes, ["read", "wallet_read", "messages_read", "receive"]);
     assert_eq!(fx.publish(&token, "Ada").await.0, StatusCode::FORBIDDEN);
     let (status, op) = fx.ask(json!({"scopes": ["front_door"]})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{op}");

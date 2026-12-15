@@ -2,7 +2,10 @@
 //! Connection metadata comes from the listener, never proxy/user headers.
 
 use crate::{
-    auth::scoped::{Read, ScopedAuth},
+    auth::{
+        scoped::{MessagesRead, RequiredScope, ScopedAuth, WalletRead},
+        AuthUser,
+    },
     AppState,
 };
 use axum::{
@@ -53,21 +56,38 @@ impl FromRequestParts<Arc<AppState>> for LocalConnection {
     }
 }
 
-/// Enforces both locality and the live pairing binding before reading data.
-pub(crate) struct LocalPairedRead;
+/// Enforces locality, the live pairing binding and the scope `S` before
+/// reading data. Carries the caller, so a handler can omit the fields of a
+/// mixed response the caller's scopes do not cover.
+pub(crate) struct LocalPaired<S: RequiredScope> {
+    pub user: AuthUser,
+    _scope: std::marker::PhantomData<S>,
+}
+
+/// Local paired read of this node's money (energy).
+pub(crate) type LocalPairedWalletRead = LocalPaired<WalletRead>;
+
+/// Local paired read of this node's conversations (membrane).
+pub(crate) type LocalPairedMessagesRead = LocalPaired<MessagesRead>;
 
 #[axum::async_trait]
-impl FromRequestParts<Arc<AppState>> for LocalPairedRead {
+impl<S> FromRequestParts<Arc<AppState>> for LocalPaired<S>
+where
+    S: RequiredScope + Send,
+{
     type Rejection = Response;
     async fn from_request_parts(
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Response> {
         LocalConnection::from_request_parts(parts, state).await?;
-        let auth = ScopedAuth::<Read>::from_request_parts(parts, state).await?;
+        let auth = ScopedAuth::<S>::from_request_parts(parts, state).await?;
         if auth.pairing.is_none() {
             return Err((StatusCode::FORBIDDEN, "local paired read required").into_response());
         }
-        Ok(Self)
+        Ok(Self {
+            user: auth.user,
+            _scope: std::marker::PhantomData,
+        })
     }
 }
