@@ -184,8 +184,9 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
                         } else {
                             None
                         };
-                        // Serialize WsMessage to JSON for the client
-                        match serde_json::to_string(ws_msg.as_ref()) {
+                        // Serialize WsMessage to JSON for the client, without the
+                        // payment proof unless the stream may read the wallet.
+                        match message_frame(ws_msg.as_ref(), &scopes) {
                             Ok(json) => {
                                 // Only the write whose armed ticket holds off a waiting
                                 // invite's expiry is bounded. Any other frame (an ordinary
@@ -388,6 +389,20 @@ fn may_open_stream(scopes: &[auth::Scope]) -> bool {
 /// `scopes`: only with `messages_read`. A read-only stream gets none of them.
 /// Money fields of a membrane event are then omitted by
 /// [`crate::membrane::MembraneEvent::redact_for`] unless `wallet_read` is held.
+/// One message frame for a stream holding `scopes`. The envelope's payment
+/// proof (payment hash, the preimage that proves payment, and the amount) is
+/// money: a stream that may read messages but not the wallet never gets it.
+fn message_frame(msg: &crate::state::WsMessage, scopes: &[auth::Scope]) -> serde_json::Result<String> {
+    let mut frame = serde_json::to_value(msg)?;
+    if !scopes.contains(&auth::Scope::WalletRead) {
+        let Some(fields) = frame.as_object_mut() else {
+            return Err(serde::ser::Error::custom("a message frame is not an object"));
+        };
+        fields.remove("payment_proof");
+    }
+    serde_json::to_string(&frame)
+}
+
 fn sends_conversation_events(scopes: &[auth::Scope]) -> bool {
     scopes.contains(&auth::Scope::MessagesRead)
 }
@@ -413,6 +428,44 @@ mod tests {
         assert!(may_open_stream(&messages));
         assert!(sends_conversation_events(&messages));
         assert!(!may_open_stream(&[Scope::Receive, Scope::WalletRead]), "no read scope, no stream");
+    }
+
+    /// A stream that may read messages but not the wallet never gets a
+    /// message's payment proof: not the preimage, not the payment hash, not
+    /// the amount. Checked on the frame text the device receives.
+    #[test]
+    fn a_message_frame_carries_the_payment_proof_only_with_wallet_read() {
+        use auth::Scope;
+        use konsensus_core::{NodeId, PaymentProof, Recipient, UkmEnvelopeBuilder};
+        use sha2::Digest;
+        const PREIMAGE: [u8; 32] = [0xA7; 32];
+        let hash: [u8; 32] = sha2::Sha256::digest(PREIMAGE).into();
+        let envelope = UkmEnvelopeBuilder::new(
+            1,
+            NodeId::from_bytes([0x11; 32]),
+            Recipient::Node(NodeId::from_bytes([0x22; 32])),
+            b"ciphertext".to_vec(),
+            PaymentProof::new(hash, PREIMAGE, 987_654_321),
+        )
+        .build();
+        let msg = crate::state::WsMessage { envelope, plaintext: Some("hello".into()) };
+        let secrets = [hex::encode(PREIMAGE), hex::encode(hash), "987654321".to_string()];
+
+        for scopes in [vec![Scope::MessagesRead], vec![Scope::Read, Scope::MessagesRead, Scope::Receive]] {
+            let frame = message_frame(&msg, &scopes).unwrap();
+            assert!(!frame.contains("payment_proof"), "{scopes:?}: {frame}");
+            assert!(!frame.contains("preimage"), "{scopes:?}: {frame}");
+            for secret in &secrets {
+                assert!(!frame.contains(secret.as_str()), "{scopes:?} leaked {secret}: {frame}");
+            }
+            assert!(frame.contains("\"plaintext\":\"hello\""), "the message itself still arrives: {frame}");
+        }
+
+        let frame = message_frame(&msg, &[Scope::MessagesRead, Scope::WalletRead]).unwrap();
+        for secret in &secrets {
+            assert!(frame.contains(secret.as_str()), "wallet_read keeps {secret}: {frame}");
+        }
+        assert!(frame.contains("\"plaintext\":\"hello\""), "{frame}");
     }
 
     #[tokio::test(start_paused = true)]
