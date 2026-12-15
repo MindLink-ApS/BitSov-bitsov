@@ -385,8 +385,10 @@ impl GrantBudget {
 
     /// Whether any call this grant funds still has a block whose outcome is
     /// not settled.
-    pub(crate) fn has_unsettled_draw(&self) -> bool {
-        self.call_reservations.values().any(|call| !call.draws.is_empty())
+    /// Any payment already reserved and not yet settled: a call's drawn
+    /// block or an ordinary payment. A call's own undrawn hold is not one.
+    pub(crate) fn has_payment_in_flight(&self) -> bool {
+        self.pending.keys().any(|id| !self.call_reservations.contains_key(id))
     }
 
     /// Whether `successor` could fund what a carried hold still has

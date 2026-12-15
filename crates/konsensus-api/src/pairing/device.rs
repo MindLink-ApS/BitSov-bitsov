@@ -76,6 +76,39 @@ pub const RELATION_INTENT_V2_CAPABILITY: &str = "relation_intent_v2";
 /// `level` values. Only Contact is accepted before step 4 (first contact).
 pub const LEVEL_CONTACT: u8 = 1;
 
+/// Who is reading the device list, as the token says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListViewer<'a> {
+    /// No pairing binding and the node's full authority (its own key proof).
+    Owner,
+    /// A paired client, by client id.
+    Pairing(&'a str),
+    /// No pairing binding and less than the owner's authority (`/auth/local`).
+    Unbound,
+}
+
+/// Whether the caller `user` reads `state` as its owner does (see
+/// [`PairingService::is_owner_view`]). A node without pairing has no owner
+/// device key, so every caller does there, as before pairing existed.
+pub fn owner_view(state: &crate::state::AppState, user: &crate::auth::AuthUser) -> bool {
+    state
+        .pairing
+        .as_ref()
+        .is_none_or(|p| p.is_owner_view(ListViewer::of(user)))
+}
+
+impl<'a> ListViewer<'a> {
+    /// The viewer a verified token names. Only the node's own key proof is
+    /// unbound with Admin; `/auth/local` is unbound with read + receive.
+    pub fn of(user: &'a crate::auth::AuthUser) -> Self {
+        match &user.pairing {
+            Some(p) => ListViewer::Pairing(&p.client_id),
+            None if user.has(Scope::Admin) => ListViewer::Owner,
+            None => ListViewer::Unbound,
+        }
+    }
+}
+
 /// A registered device key.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceKey {
@@ -737,9 +770,12 @@ impl PairingService {
             .retain(|p| !replaced.contains(&p.op_id));
         inner.file.pending_device_keys.push(op.clone());
         if let Err(e) = self.persist(&mut inner.file) {
-            inner.file = before;
-            inner.cancelled_ops = cancelled_before;
-            inner.owner_confirmations.remove(&op.op_id);
+            // A request already on disk is kept, as the disk has it.
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                inner.file = before;
+                inner.cancelled_ops = cancelled_before;
+                inner.owner_confirmations.remove(&op.op_id);
+            }
             return Err(e);
         }
         for id in &replaced {
@@ -984,7 +1020,11 @@ impl PairingService {
             .registered_ops
             .insert(op_id.to_string(), key.key_id.clone());
         if let Err(e) = self.persist(&mut inner.file) {
-            inner.file = before;
+            // A device key already on disk is kept: undoing it here would let
+            // a restart pair a device the owner was told failed.
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                inner.file = before;
+            }
             return Err(e);
         }
         inner.owner_confirmations.remove(op_id);
@@ -1142,7 +1182,10 @@ impl PairingService {
             .registered_ops
             .insert(op_id.into(), key.key_id.clone());
         if let Err(e) = self.persist(&mut inner.file) {
-            inner.file = before;
+            // As for an owner-approved key: kept once it may be on disk.
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                inner.file = before;
+            }
             return Err(e);
         }
         inner.owner_confirmations.remove(op_id);
@@ -1153,19 +1196,68 @@ impl PairingService {
     /// epoch. Unverified, tampered and retired records do not count.
     pub fn owner_device_count(&self) -> usize {
         let inner = self.lock();
-        inner
-            .file
-            .device_keys
-            .iter()
-            .filter(|k| {
-                parse_public_key(&k.public_key).is_ok_and(|raw| key_id_for(&raw) == k.key_id)
-                    && self
-                        .intent_key(&inner, &k.client_id, k.epoch, &k.key_id)
-                        .is_ok()
-            })
+        self.owner_device_keys(&inner)
             .map(|k| &k.key_id)
             .collect::<std::collections::HashSet<_>>()
             .len()
+    }
+
+    /// Owner-approved keys that verify at their pairing's current epoch.
+    pub(super) fn owner_device_keys<'a>(&'a self, inner: &'a Inner) -> impl Iterator<Item = &'a DeviceKey> {
+        inner.file.device_keys.iter().filter(move |k| {
+            parse_public_key(&k.public_key).is_ok_and(|raw| key_id_for(&raw) == k.key_id)
+                && self
+                    .intent_key(inner, &k.client_id, k.epoch, &k.key_id)
+                    .is_ok()
+        })
+    }
+
+    /// The pairings `viewer` may see in the device list (`GET /pair`).
+    ///
+    /// The owner (the node's own key proof) sees every pairing. A pairing
+    /// holding a verified owner device key sees every pairing too; any other
+    /// pairing sees only its own, and a loopback token bound to no pairing
+    /// sees none. On a box with no verified owner device key at all the node
+    /// cannot tell the owner's app from any other caller, so every caller
+    /// keeps the whole list there.
+    pub fn clients_visible_to(&self, viewer: ListViewer<'_>) -> Vec<super::PairedClient> {
+        let inner = self.lock();
+        if self.owner_view_in(&inner, viewer) {
+            return inner.file.clients.clone();
+        }
+        let caller = match viewer {
+            ListViewer::Pairing(id) => Some(id),
+            ListViewer::Owner | ListViewer::Unbound => None,
+        };
+        inner
+            .file
+            .clients
+            .iter()
+            .filter(|c| Some(c.client_id.as_str()) == caller)
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `viewer` reads the box as its owner does: every pairing in the
+    /// device list, and the money and peer fields of `/status`, `/calls` and
+    /// call receipts. The owner (the node's own key proof) and a pairing
+    /// holding a verified owner device key do. On a box with no verified owner
+    /// device key at all the node cannot tell the owner's app from any other
+    /// caller, so every caller does there. Anyone else does not.
+    pub fn is_owner_view(&self, viewer: ListViewer<'_>) -> bool {
+        let inner = self.lock();
+        self.owner_view_in(&inner, viewer)
+    }
+
+    /// [`Self::is_owner_view`] under a lock the caller already holds.
+    fn owner_view_in(&self, inner: &Inner, viewer: ListViewer<'_>) -> bool {
+        let caller = match viewer {
+            ListViewer::Owner => return true,
+            ListViewer::Pairing(id) => Some(id),
+            ListViewer::Unbound => None,
+        };
+        let mut owners = self.owner_device_keys(inner).peekable();
+        owners.peek().is_none() || owners.any(|k| Some(k.client_id.as_str()) == caller)
     }
 
     /// Registered device keys (all clients), for the owner.
@@ -1218,16 +1310,18 @@ impl PairingService {
         inner.file.device_keys.retain(|k| k.key_id != key_id);
         inner.file.registered_ops.retain(|_, k| k != key_id);
         Self::end_relation_grants(&mut inner, &key.client_id);
-        self.persist(&mut inner.file)?;
+        self.persist_ending(&mut inner.file)?;
         Ok(())
     }
 
     pub(super) fn end_relation_grants(inner: &mut Inner, client_id: &str) {
+        let now = chrono::Utc::now().timestamp();
         for grant in &mut inner.file.grants {
             if grant.client_id == client_id
                 && grant.budget.as_ref().is_some_and(|b| b.recipients_only)
             {
-                grant.budget = None;
+                // A block already sent still settles here, once.
+                grant.end_keeping_in_flight(now);
                 grant.ended = Some(GrantEnd::Revoked);
             }
         }
@@ -1495,8 +1589,11 @@ impl PairingService {
         );
         if let Err(e) = self.persist(&mut inner.file) {
             // Never leave authority live in memory that the disk did not take,
-            // nor call funding pointing at a grant that was not written.
-            inner.file = before;
+            // nor call funding pointing at a grant that was not written. A
+            // write that stopped after its rename did take it: keep it.
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                inner.file = before;
+            }
             return Err(e.into());
         }
         tracing::info!(

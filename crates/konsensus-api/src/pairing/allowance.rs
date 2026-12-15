@@ -861,8 +861,18 @@ impl super::PairingFile {
         self.grants.iter().any(|g| {
             g.granted_by == ALLOWANCE_GRANTED_BY
                 && g.budget.is_some()
+                && !Self::only_settles(g)
                 && !Self::has_open_window(&self.allowances, g)
         })
+    }
+
+    /// Already ended as an orphan and kept only to settle a payment already
+    /// sent: it authorizes nothing more. Decided by the end it was given, not
+    /// by its budget's shape: a live window with no calls and a payment in
+    /// flight looks the same and must still be ended.
+    fn only_settles(grant: &super::SpendGrant) -> bool {
+        grant.ended == Some(super::GrantEnd::Revoked)
+            && grant.budget.as_ref().is_some_and(|b| b.has_payment_in_flight())
     }
 
     /// Bring every allowance's ledger up to date with its grants: an open
@@ -875,9 +885,14 @@ impl super::PairingFile {
         for grant in &mut self.grants {
             if grant.granted_by == ALLOWANCE_GRANTED_BY
                 && grant.budget.is_some()
+                && !Self::only_settles(grant)
                 && !Self::has_open_window(&self.allowances, grant)
             {
-                grant.budget = None;
+                // A block already sent still settles here, once. Its
+                // allowance is gone: the window is revoked, so it never
+                // reads as still funding a call, and never donates.
+                grant.end_keeping_in_flight(now);
+                grant.ended = Some(super::GrantEnd::Revoked);
             }
         }
         let Self { allowances, grants, .. } = self;
@@ -1014,6 +1029,25 @@ impl super::PairingService {
             && file.grants.iter().filter(|g| g.op_id == grant.op_id).count() == 1
     }
 
+    /// Whether `allowance` can open spend windows for `client` on this start:
+    /// a console allowance only with `standing_allowance_v1` on, a weekly
+    /// budget an owner device approved with the switch on or off, and either
+    /// only while honoured and bound to this pairing and this node. The spend
+    /// view shows an allowance exactly when this holds.
+    pub(super) fn allowance_opens_windows(
+        &self,
+        inner: &super::Inner,
+        client: &super::PairedClient,
+        allowance: &StandingAllowance,
+        now: i64,
+    ) -> bool {
+        (self.standing_allowance || allowance.owner_approval.is_some())
+            && self.allowance_honoured(inner, client, allowance, now)
+            && allowance.epoch == client.epoch
+            && allowance.identity_fingerprint == inner.identity_fingerprint
+            && client.identity_fingerprint == inner.identity_fingerprint
+    }
+
     /// The allowance on a pairing, as the owner set it.
     pub fn allowance_view(&self, client_id: &str) -> Option<AllowanceView> {
         let now = chrono::Utc::now().timestamp();
@@ -1044,11 +1078,7 @@ impl super::PairingService {
             return Ok(Err(NoWindow::OutsideTerms("only spend opens from an allowance")));
         }
         let observed_before = allowance.observed_at;
-        if !self.allowance_honoured(inner, client, allowance, now)
-            || allowance.epoch != client.epoch
-            || allowance.identity_fingerprint != inner.identity_fingerprint
-            || client.identity_fingerprint != inner.identity_fingerprint
-        {
+        if !self.allowance_opens_windows(inner, client, allowance, now) {
             return Ok(Err(NoWindow::Provenance));
         }
         // A live window the owner wrote (at the console, by device approval
@@ -1140,7 +1170,9 @@ impl super::PairingService {
         prepared.grants.push(renewal.grant);
         inner.file = prepared;
         if let Err(error) = self.persist(&mut inner.file) {
-            inner.file = before;
+            if !matches!(error, super::PairingError::MaybeSaved(_)) {
+                inner.file = before;
+            }
             return Err(error);
         }
         Ok(Ok(super::PendingElevation {
@@ -1317,8 +1349,13 @@ impl super::PairingService {
         );
         inner.file.allowances.insert(record.client_id.clone(), allowance);
         if let Err(error) = self.persist(&mut inner.file) {
-            inner.file = before;
-            tracing::warn!(%error, "could not store the allowance from a pairing ticket; paired without it");
+            if matches!(error, super::PairingError::MaybeSaved(_)) {
+                // On disk already: keep it, so a restart does not differ.
+                tracing::warn!(%error, "the allowance from a pairing ticket may have been saved; kept");
+            } else {
+                inner.file = before;
+                tracing::warn!(%error, "could not store the allowance from a pairing ticket; paired without it");
+            }
         }
         Ok(record)
     }

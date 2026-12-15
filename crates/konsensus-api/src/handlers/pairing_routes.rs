@@ -61,6 +61,8 @@ pub(crate) fn map_err(e: PairingError) -> ApiError {
             ApiError::NotFound(e.to_string())
         }
         PairingError::Io(_) => ApiError::Internal(e.to_string()),
+        PairingError::NotSaved(_) => ApiError::Internal(e.to_string()).with_reason(crate::error::NOT_SAVED),
+        PairingError::MaybeSaved(_) => ApiError::Internal(e.to_string()).with_reason(crate::error::MAYBE_SAVED),
         _ => ApiError::Forbidden(e.to_string()),
     }
 }
@@ -286,22 +288,30 @@ pub struct PairedClientView {
     pub created_at: i64,
     /// Last token issuance (Unix seconds), if any.
     pub last_seen: Option<i64>,
+    /// What this pairing can still pay. Absent when the caller may not see it
+    /// (`PairingService::spend_for_row`); `null` when there is nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spend: Option<Option<pairing::spend_view::SpendView>>,
 }
 
 /// `GET /api/v1/pair` — list paired clients.
 ///
 /// Behind `read`: authority the owner cannot see is authority they cannot
 /// manage. Public keys are not listed — the owner manages pairings by name and
-/// id, and the key adds nothing they can act on.
+/// id, and the key adds nothing they can act on. A pairing that is not the
+/// owner's sees only its own row (see `PairingService::clients_visible_to`).
 async fn list_pairings(
-    _auth: ScopedAuth<Read>,
+    auth: ScopedAuth<Read>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<PairedClientView>>, ApiError> {
+    let service = service(&state)?;
+    let viewer = pairing::ListViewer::of(&auth);
     Ok(Json(
-        service(&state)?
-            .list_clients()
+        service
+            .clients_visible_to(viewer)
             .into_iter()
             .map(|c| PairedClientView {
+                spend: service.spend_for_row(viewer, &c.client_id),
                 client_id: c.client_id,
                 name: c.name,
                 scopes: c.scopes,
@@ -848,6 +858,21 @@ pub fn remote_routes(pairing_enabled: bool) -> Router<Arc<AppState>> {
             "/api/v1/pair/relation-intent",
             post(super::owner_device_routes::relation_intent),
         )
+}
+
+#[cfg(test)]
+mod not_saved_tests {
+    use crate::pairing::PairingError;
+
+    #[test]
+    fn a_revoke_that_was_not_saved_is_named_in_the_http_reason() {
+        let body = format!("{:?}", super::map_err(PairingError::NotSaved("disk full".into())));
+        assert!(body.contains(crate::error::NOT_SAVED), "{body}");
+        let body = format!("{:?}", super::map_err(PairingError::Io("disk full".into())));
+        assert!(!body.contains(crate::error::NOT_SAVED), "{body}");
+        let body = format!("{:?}", super::map_err(PairingError::MaybeSaved("sync".into())));
+        assert!(body.contains(crate::error::MAYBE_SAVED), "{body}");
+    }
 }
 
 #[cfg(test)]

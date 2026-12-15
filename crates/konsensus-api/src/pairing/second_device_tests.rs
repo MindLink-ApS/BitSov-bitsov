@@ -1894,3 +1894,67 @@ fn sas_digest_confirmation_checks_every_byte_and_rejects_invalid_hex() {
         }
     }
 }
+
+fn stop_after_rename() {
+    PERSIST_FAULT.with(|f| f.set(Some(PersistFault::AfterRename)));
+}
+
+fn on_disk(svc: &PairingService) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(svc.dir().join("clients.json")).unwrap()).unwrap()
+}
+
+/// A second device's provisional pairing whose write stopped after its
+/// rename is kept, as the disk has it.
+#[test]
+fn a_second_device_pairing_stopped_after_its_rename_is_kept() {
+    let f = Fixture::new();
+    let before = f.svc.snapshot().clients.len();
+    stop_after_rename();
+    let result = f.provisional_result(3);
+    assert!(matches!(result, Err(PairingError::MaybeSaved(_))), "{result:?}");
+    assert_eq!(f.svc.snapshot().clients.len(), before + 1, "kept here");
+    let on_file = on_disk(&f.svc)["clients"].as_array().unwrap().len();
+    assert_eq!(on_file, before + 1, "as the disk has it");
+}
+
+/// A second device's key whose write stopped after its rename is kept as
+/// registered, as the disk has it, so a restart enrolls nothing unreported.
+#[test]
+fn a_second_device_key_stopped_after_its_rename_is_kept() {
+    let f = Fixture::new();
+    let (c, op) = f.confirmed(2);
+    let sig = sign(&f.key, &f.message(&op, false));
+    stop_after_rename();
+    let result = f.approve(&op, &sig);
+    assert!(matches!(result, Err(PairingError::MaybeSaved(_))), "{result:?}");
+    assert_eq!(f.svc.device_key_status(&c.client_id, &op.op_id), DeviceKeyStatus::Registered);
+    let disk = on_disk(&f.svc);
+    assert!(
+        disk["device_keys"].as_array().unwrap().iter().any(|k| k["key_id"] == op.key_id.as_str()),
+        "on disk too"
+    );
+}
+/// The enrollment's write failed after its rename: the key may be on disk, so
+/// it stays, and the enrollment must finish in memory too. The old code
+/// returned before clearing the provisional entry, so the enrolled device
+/// could not decide on other devices until a restart.
+#[test]
+fn an_enrollment_that_may_have_been_saved_is_not_left_provisional() {
+    let f = Fixture::new();
+    let (c, op) = f.confirmed(2);
+    let sig = sign(&f.key, &f.message(&op, false));
+    PERSIST_FAULT.with(|x| x.set(Some(PersistFault::AfterRename)));
+    let result = f.approve(&op, &sig);
+    assert!(PERSIST_FAULT.with(|x| x.get()).is_none(), "the fault fired, on the enrollment's write");
+    assert!(matches!(result, Err(PairingError::MaybeSaved(_))), "{result:?}");
+    let inner = f.svc.lock_without_cleanup();
+    assert!(
+        inner.file.device_keys.iter().any(|k| k.client_id == c.client_id),
+        "the key that may be on disk is kept"
+    );
+    assert!(
+        !inner.second_device.provisional.contains_key(&c.client_id),
+        "no longer provisional"
+    );
+    assert!(!inner.owner_confirmations.contains_key(&op.op_id), "its confirmation is used");
+}

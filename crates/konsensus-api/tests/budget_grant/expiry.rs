@@ -318,7 +318,12 @@ async fn failed_revocation_paths_stay_inert_and_retry_durable_deletion() {
             "identity" => fx.service.rebind_to_identity("replacement-identity"),
             _ => unreachable!(),
         };
-        assert!(result.is_err(), "{operation}: write fault must fire");
+        assert!(
+            matches!(result, Err(konsensus_api::pairing::PairingError::NotSaved(_))),
+            "{operation}: in force here but not saved, and said so: {result:?}"
+        );
+        assert!(fx.service.store_unsaved(), "{operation}: the status read shows it unsaved");
+        // The named residual: a restart here would reload the grant live.
         assert_eq!(disk_grants(&fx).as_array().unwrap().len(), 1);
         assert!(fx.service.grant_view_for(&fx.client_id).is_none());
         assert_eq!(fx.compose(&token).await.0, StatusCode::UNAUTHORIZED);
@@ -340,6 +345,7 @@ async fn failed_revocation_paths_stay_inert_and_retry_durable_deletion() {
         );
         std::fs::remove_dir(&blocker).unwrap();
         assert_eq!(fx.service.prune_expired_grants().unwrap(), 1, "{operation}");
+        assert!(!fx.service.store_unsaved(), "{operation}: saved once a write succeeds");
         assert_eq!(
             disk_grants(&fx),
             json!([]),
@@ -500,4 +506,53 @@ async fn staging_revoked_grant_removes_idle_blob() {
         "sweep must delete revoked bytes, not only hide them"
     );
     assert_eq!(fx.wallet.money(), 0);
+}
+
+/// Why a failed revoke needs no box-wide gate: every new draw must write the
+/// same store before it authorizes anything, and that write carries any revoke
+/// already in force. While writes fail, no draw passes; once one succeeds, the
+/// revoke is saved with it.
+#[tokio::test]
+async fn while_the_store_cannot_be_written_no_draw_passes_and_the_next_write_saves_the_revoke() {
+    let fx = fixture().await;
+    fx.grant(None, GrantTerms::new(10_000)).await;
+    let epoch = fx.service.snapshot().clients[0].epoch;
+    let charge = || vec![Charge { recipient: fx.peer.to_hex(), amount_msat: 1000 }];
+    let blocker = fx.tmp.path().join("pairing/clients.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(
+        matches!(fx.service.reserve_spend(&fx.client_id, epoch, charge()), Err(BudgetRefusal::Ledger(_))),
+        "a live grant still cannot draw while its debit cannot be saved"
+    );
+    assert_eq!(disk_grants(&fx)[0]["budget"]["used_msat"], json!(0), "nothing booked");
+    assert!(!fx.service.store_unsaved(), "a refused draw was rolled back and owes no write");
+    std::fs::remove_dir(&blocker).unwrap();
+    fx.service.reserve_spend(&fx.client_id, epoch, charge()).unwrap();
+    assert_eq!(fx.wallet.money(), 0);
+}
+
+/// An unrelated write that succeeds after a failed revoke saves the whole
+/// store, the revoke still in force here included: the flag clears and the
+/// revoke is on disk, so a restart cannot bring the grant back.
+#[tokio::test]
+async fn a_later_unrelated_write_saves_a_revoke_that_failed_to_save() {
+    let fx = fixture().await;
+    fx.grant(None, GrantTerms::new(10_000)).await;
+    let blocker = fx.tmp.path().join("pairing/clients.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(matches!(
+        fx.service.revoke_grants(Some(&fx.client_id)),
+        Err(konsensus_api::pairing::PairingError::NotSaved(_))
+    ));
+    assert!(fx.service.store_unsaved());
+    assert_eq!(disk_grants(&fx).as_array().unwrap().len(), 1, "not on disk yet");
+    std::fs::remove_dir(&blocker).unwrap();
+    fx.service
+        .create_elevation_request(&fx.client_id, vec![Scope::FrontDoor])
+        .unwrap();
+    assert!(!fx.service.store_unsaved(), "a successful write clears the flag");
+    assert_eq!(disk_grants(&fx), json!([]), "and the revoke went to disk with it");
+    let reopened = fx.service.reload_from_disk().unwrap();
+    assert!(reopened.grants.is_empty(), "a restart does not bring the grant back");
+    assert!(fx.service.grant_view_for(&fx.client_id).is_none());
 }

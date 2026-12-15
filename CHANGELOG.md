@@ -5,6 +5,11 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- A node now answers a `PriceQuery`, and accepts the price answer, from a
+  peer it already holds an E2EE session with, even on a fresh unpaid
+  connection. After a reconnect, paid chat to such a contact is priced again
+  instead of being refused as `peer_price_unknown`. A node with no session
+  still gets no answer. The answer reveals only this node's own tariff.
 - A paid message to a contact is no longer priced at this node's own tariff
   when no fresh price from the contact is held. Compose now asks the contact
   for its price and pays that; with no answer it refuses with HTTP 409
