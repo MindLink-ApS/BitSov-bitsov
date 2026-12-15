@@ -385,10 +385,6 @@ fn may_open_stream(scopes: &[auth::Scope]) -> bool {
     scopes.contains(&auth::Scope::Read) || scopes.contains(&auth::Scope::MessagesRead)
 }
 
-/// Whether message, delivery and membrane events go to a caller with
-/// `scopes`: only with `messages_read`. A read-only stream gets none of them.
-/// Money fields of a membrane event are then omitted by
-/// [`crate::membrane::MembraneEvent::redact_for`] unless `wallet_read` is held.
 /// One message frame for a stream holding `scopes`. The envelope's payment
 /// proof (payment hash, the preimage that proves payment, and the amount) is
 /// money: a stream that may read messages but not the wallet never gets it.
@@ -403,6 +399,10 @@ fn message_frame(msg: &crate::state::WsMessage, scopes: &[auth::Scope]) -> serde
     serde_json::to_string(&frame)
 }
 
+/// Whether message, delivery and membrane events go to a caller with
+/// `scopes`: only with `messages_read`. A read-only stream gets none of them.
+/// Money fields of a membrane event are then omitted by
+/// [`crate::membrane::MembraneEvent::redact_for`] unless `wallet_read` is held.
 fn sends_conversation_events(scopes: &[auth::Scope]) -> bool {
     scopes.contains(&auth::Scope::MessagesRead)
 }
