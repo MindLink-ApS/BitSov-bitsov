@@ -296,15 +296,16 @@ impl AttendeeFailure {
         match error.payment_state() {
             ApiError::PaymentUnresolved(_) => match moved.unresolved_admission_msat {
                 // The admission was confirmed settled earlier and only its
-                // proof did not arrive. A retry re-sends that proof and pays
-                // nothing again. Any other unresolved admission keeps "do not retry".
+                // proof did not arrive. A retry re-sends that proof without
+                // paying the admission again (the event is paid as usual).
+                // Any other unresolved admission keeps "do not retry".
                 Some(0) if moved.admission_paid_earlier => Self {
                     recipient: peer.to_hex(),
                     payment: "unknown",
                     amount_msat: 0,
                     settled_admission_msat: moved.settled_admission_msat,
                     unresolved: Some("admission"),
-                    reason: "Admission already paid but its proof did not reach this attendee; the event was not sent; retry: it re-sends the proof and pays nothing again".into(),
+                    reason: "Admission already paid but its proof did not reach this attendee; the event was not sent; retry re-sends the proof without paying the admission again".into(),
                 },
                 Some(admission_msat) => Self {
                     recipient: peer.to_hex(),
@@ -1300,10 +1301,10 @@ mod tests {
             assert_eq!(failure.payment, "unknown", "{name}");
             if retry_safe {
                 assert!(!failure.reason.contains("do not retry"), "{name}: a paid admission's lost proof must not strand the event: {}", failure.reason);
-                assert!(failure.reason.contains("pays nothing again"), "{name}: {}", failure.reason);
+                assert!(failure.reason.contains("without paying the admission again"), "{name}: {}", failure.reason);
             } else {
                 assert!(failure.reason.contains("do not retry"), "{name}: an unconfirmed admission must keep do not retry: {}", failure.reason);
-                assert!(!failure.reason.contains("pays nothing again"), "{name}: an unconfirmed admission is never told a retry is free: {}", failure.reason);
+                assert!(!failure.reason.contains("without paying the admission again"), "{name}: an unconfirmed admission is never told the admission is not paid again: {}", failure.reason);
             }
         }
         // Control: a re-admission that did not block leaves the message's own outcome.

@@ -666,7 +666,8 @@ pub(crate) struct FailedPaymentMoved {
     /// whose re-delivery failed).
     pub(crate) unresolved_admission_msat: Option<u64>,
     /// The blocking re-admission was confirmed settled by an earlier call;
-    /// only its proof is outstanding, so a retry re-sends it and pays nothing.
+    /// only its proof is outstanding, so a retry re-sends it without paying the
+    /// admission again (the message itself is paid as usual).
     pub(crate) admission_paid_earlier: bool,
 }
 
