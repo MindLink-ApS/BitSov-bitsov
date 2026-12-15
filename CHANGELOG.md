@@ -22,7 +22,11 @@ also live on the corresponding GitHub pre-release pages.
   and whether money moved (`refused`, `settled`, or `unknown`: do not retry). For
   `unknown`, `amount_msat` is the unresolved message payment alone, and
   `settled_admission_msat` is any admission already paid for that attendee;
-  the response's total `amount_msat` counts that admission. The price is asked before the session ratchet
+  the response's total `amount_msat` counts that admission. `unresolved`
+  says which payment is unknown: `message`, or `admission` when a
+  re-admission is unresolved; the event was then not sent to that attendee,
+  and `amount_msat` is the admission's amount, not the event's price. An
+  attendee with no E2EE session fails at once, refused with nothing paid. The price is asked before the session ratchet
   advances. A missing file is still `404`, whatever the recipient's state.
 - A paid message to a contact is no longer priced at this node's own tariff
   when no fresh price from the contact is held. Compose now asks the contact

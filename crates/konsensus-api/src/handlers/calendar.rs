@@ -27,7 +27,7 @@ use konsensus_storage::{CalendarEventRecord, RsvpRecord};
 
 use crate::audit::events;
 use crate::error::ApiError;
-use crate::handlers::messages::{create_payment_proof_reporting_settled, create_payment_proof_with_fee_report};
+use crate::handlers::messages::{create_payment_proof_reporting_settled, create_payment_proof_with_fee_report, FailedPaymentMoved};
 use crate::state::AppState;
 
 const MAX_CALENDAR_LIST_RECURRING_MASTERS: usize = 512;
@@ -252,21 +252,26 @@ pub struct AttendeeFailure {
     pub payment: &'static str,
     pub amount_msat: u64,
     /// `unknown` only: admission this action settled for the attendee before
-    /// the message payment became unresolved. Known to have moved, so it is
-    /// in the action's `amount_msat`; `amount_msat` here is the unresolved
-    /// message principal alone. 0 for `refused` and `settled`, whose
-    /// `amount_msat` already holds everything that moved.
+    /// a payment became unresolved. Known to have moved, so it is in the
+    /// action's `amount_msat`; `amount_msat` here is the unresolved principal
+    /// alone. 0 for `refused` and `settled`, whose `amount_msat` already
+    /// holds everything that moved.
     pub settled_admission_msat: u64,
+    /// `unknown` only: which payment is unresolved. `admission`: a
+    /// re-admission, and the event was never sent to this attendee;
+    /// `message`: the event's own payment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unresolved: Option<&'static str>,
     pub reason: String,
 }
 
 impl AttendeeFailure {
     fn refused(peer: &NodeId, reason: impl Into<String>) -> Self {
-        Self { recipient: peer.to_hex(), payment: "refused", amount_msat: 0, settled_admission_msat: 0, reason: reason.into() }
+        Self { recipient: peer.to_hex(), payment: "refused", amount_msat: 0, settled_admission_msat: 0, unresolved: None, reason: reason.into() }
     }
 
     fn settled(peer: &NodeId, amount_msat: u64, reason: impl Into<String>) -> Self {
-        Self { recipient: peer.to_hex(), payment: "settled", amount_msat, settled_admission_msat: 0, reason: reason.into() }
+        Self { recipient: peer.to_hex(), payment: "settled", amount_msat, settled_admission_msat: 0, unresolved: None, reason: reason.into() }
     }
 
     /// What this failure adds to the action's total: everything known to
@@ -280,16 +285,29 @@ impl AttendeeFailure {
 
     /// The room path's classification of a payment error (`compose_room_member`),
     /// read under the routing-fee wrapper every calendar payment error has.
-    /// `settled_admission_msat` is the admission principal this call settled
-    /// before the error ([`create_payment_proof_reporting_settled`]).
-    fn from_payment_error(peer: &NodeId, price_msat: u64, settled_admission_msat: u64, error: &ApiError) -> Self {
+    /// `moved` is what the call moved before the error
+    /// ([`create_payment_proof_reporting_settled`]). An unresolved
+    /// re-admission is reported at its own amount, with the event unsent:
+    /// never at the event's price, which was never paid.
+    fn from_payment_error(peer: &NodeId, price_msat: u64, moved: FailedPaymentMoved, error: &ApiError) -> Self {
         match error.payment_state() {
-            ApiError::PaymentUnresolved(_) => Self {
-                recipient: peer.to_hex(),
-                payment: "unknown",
-                amount_msat: price_msat,
-                settled_admission_msat,
-                reason: "Payment outcome unresolved; do not retry".into(),
+            ApiError::PaymentUnresolved(_) => match moved.unresolved_admission_msat {
+                Some(admission_msat) => Self {
+                    recipient: peer.to_hex(),
+                    payment: "unknown",
+                    amount_msat: admission_msat,
+                    settled_admission_msat: moved.settled_admission_msat,
+                    unresolved: Some("admission"),
+                    reason: "Admission payment outcome unresolved; the event was not sent to this attendee; do not retry".into(),
+                },
+                None => Self {
+                    recipient: peer.to_hex(),
+                    payment: "unknown",
+                    amount_msat: price_msat,
+                    settled_admission_msat: moved.settled_admission_msat,
+                    unresolved: Some("message"),
+                    reason: "Payment outcome unresolved; do not retry".into(),
+                },
             },
             ApiError::PaymentProofUnavailable { amount_msat, reason } => Self::settled(peer, *amount_msat, reason.clone()),
             _ => Self::refused(peer, format!("Payment was not dispatched or was confirmed failed: {error}")),
@@ -717,9 +735,9 @@ async fn create_event(
         // again.
         let ((payment_hash, preimage, amount_msat), _, settled_msat) = match paid {
             Ok(paid) => paid,
-            Err((error, settled_admission_msat)) => {
+            Err((error, moved)) => {
                 tracing::warn!(peer = %peer_id, %error, "attendee not paid, skipping");
-                let failure = AttendeeFailure::from_payment_error(peer_id, price_msat, settled_admission_msat, &error);
+                let failure = AttendeeFailure::from_payment_error(peer_id, price_msat, moved, &error);
                 total_msat = total_msat.saturating_add(failure.settled_total_msat());
                 failed_for.push(peer_id.to_hex());
                 failures.push(failure);
@@ -994,9 +1012,9 @@ async fn update_event(
         // again.
         let ((payment_hash, preimage, amount_msat), _, settled_msat) = match paid {
             Ok(paid) => paid,
-            Err((error, settled_admission_msat)) => {
+            Err((error, moved)) => {
                 tracing::warn!(peer = %peer_id, %error, "attendee not paid, skipping");
-                let failure = AttendeeFailure::from_payment_error(peer_id, price_msat, settled_admission_msat, &error);
+                let failure = AttendeeFailure::from_payment_error(peer_id, price_msat, moved, &error);
                 total_msat = total_msat.saturating_add(failure.settled_total_msat());
                 failed_for.push(peer_id.to_hex());
                 failures.push(failure);
