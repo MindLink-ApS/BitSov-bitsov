@@ -31,6 +31,13 @@ keysend settles before that gate runs. Without a fresh price table from the
 contact, compose asks it (`PriceQuery`) and pays its answer. With no answer it
 refuses with HTTP 409 `reason: peer_price_unknown`, `state: released`, and
 nothing paid; an offline contact keeps the 400 "Recipient is offline" refusal.
+File sends and RSVPs are priced and refused the same way. In a calendar invite
+or update, an attendee that cannot be priced (no answer, or offline with no
+price held) is listed in `failed_for`, unpaid, and the other attendees are
+still sent and paid. A payment that fails for one attendee, or a paid envelope
+that cannot be stored, also fails that attendee alone: `failures` gives the
+reason and whether money moved (`refused`, `settled`, or `unknown`: do not
+retry). An invite or update never returns an error after a payment.
 A node answers a price query from a contact it has listed, from one that paid
 admission on the current connection, or from one it already holds an E2EE
 session with (built only after a paid first contact); the sender accepts the

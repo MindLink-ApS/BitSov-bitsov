@@ -78,6 +78,7 @@ async fn refused(state: &Arc<AppState>, method: &str, path: &str, body: Value, c
 async fn over_cap_create_is_refused_before_storage_and_payment() {
     let (state, lightning) = state_and_peer();
     let peer = setup_e2ee_session(&state.session_manager).await;
+    contact_price_table(&state, peer).await;
     let base = json!({
         "title": "Standup", "start": 1_700_000_000_000u64, "end": 1_700_003_600_000u64,
         "tz": "UTC", "attendees": [peer.to_hex()],
@@ -161,6 +162,7 @@ fn cap_code(result: &Value) -> bool {
 async fn partial_update_retaining_recurrence_is_checked_against_the_new_start() {
     let (state, lightning) = state_and_peer();
     let peer = setup_e2ee_session(&state.session_manager).await;
+    contact_price_table(&state, peer).await;
     let start = 1_700_000_000_000u64;
     // Daily until 4000 days after the start: 4001 instances, inside the cap.
     let until = start + 4_000 * DAY_MS;
@@ -235,6 +237,7 @@ async fn partial_update_retaining_recurrence_is_checked_against_the_new_start() 
 async fn over_cap_rsvp_is_refused_before_ratchet_and_payment() {
     let (state, lightning) = state_and_peer();
     let organizer = setup_e2ee_session(&state.session_manager).await;
+    contact_price_table(&state, organizer).await;
     refused(
         &state,
         "POST",

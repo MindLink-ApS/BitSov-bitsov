@@ -33,10 +33,10 @@ mod receive;
 mod resync;
 mod send;
 
-pub use compose::{create_payment_proof, ComposeRequest, ComposeResponse};
+pub use compose::{create_payment_proof, ComposeRequest, ComposeResponse, REASON_PEER_PRICE_UNKNOWN};
 pub(crate) use compose::{AdmissionLedger, CachedQuote};
 pub(crate) use compose::{
-    create_metered_payment_proof, create_payment_proof_with_fee_report, FirstContactCharge,
+    create_metered_payment_proof, create_payment_proof_reporting_settled, create_payment_proof_with_fee_report, FailedPaymentMoved, session_peer_price, FirstContactCharge,
     Readmission, SettlementPoll, SettlementUpdates,
 };
 pub use query::{ListMessagesQuery, MessageResponse, RoomCopy};

@@ -10,6 +10,24 @@ also live on the corresponding GitHub pre-release pages.
   connection. After a reconnect, paid chat to such a contact is priced again
   instead of being refused as `peer_price_unknown`. A node with no session
   still gets no answer. The answer reveals only this node's own tariff.
+- Files, calendar invites and updates, and RSVPs are paid at the recipient's
+  price, never this node's own tariff. As for chat, the recipient is asked
+  when no fresh price is held. A file or RSVP with no answer is refused
+  `409 peer_price_unknown` with nothing paid. In an invite or update, an
+  attendee who cannot be priced (no answer, or offline with no price held)
+  is listed in `failed_for`, unpaid, and the others are still sent and paid;
+  the request returns their receipts, never an error after a payment. The
+  same holds for an attendee whose payment fails, or whose paid envelope
+  cannot be stored: a new `failures` list gives, per attendee, the reason
+  and whether money moved (`refused`, `settled`, or `unknown`: do not retry). For
+  `unknown`, `amount_msat` is the unresolved message payment alone, and
+  `settled_admission_msat` is any admission already paid for that attendee;
+  the response's total `amount_msat` counts that admission. `unresolved`
+  says which payment is unknown: `message`, or `admission` when a
+  re-admission is unresolved; the event was then not sent to that attendee,
+  and `amount_msat` is the admission's amount, not the event's price. An
+  attendee with no E2EE session fails at once, refused with nothing paid. The price is asked before the session ratchet
+  advances. A missing file is still `404`, whatever the recipient's state.
 - A paid message to a contact is no longer priced at this node's own tariff
   when no fresh price from the contact is held. Compose now asks the contact
   for its price and pays that; with no answer it refuses with HTTP 409
