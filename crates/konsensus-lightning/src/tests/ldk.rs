@@ -1532,7 +1532,7 @@ fn sync_readiness_uses_two_configured_periods_for_each_update() {
                 };
                 *timestamp = Some(now - age);
                 assert_eq!(
-                    sync_status_is_ready(&status, (None, None), &intervals, now),
+                    sync_status_is_ready(&status, (None, None), &intervals, now, None),
                     expected,
                     "wallet {wallet}, period {period}, age {age}"
                 );
@@ -1546,16 +1546,25 @@ fn sync_readiness_still_requires_running_and_post_startup_syncs() {
     let now = 10_000;
     let intervals = BackgroundSyncConfig::default();
     let mut status = ready_sync_status(now);
-    assert!(sync_status_is_ready(&status, (None, None), &intervals, now));
+    assert!(sync_status_is_ready(
+        &status,
+        (None, None),
+        &intervals,
+        now,
+        None
+    ));
     for baseline in [(Some(now), None), (None, Some(now))] {
-        assert!(!sync_status_is_ready(&status, baseline, &intervals, now));
+        assert!(!sync_status_is_ready(
+            &status, baseline, &intervals, now, None
+        ));
     }
     status.is_running = false;
     assert!(!sync_status_is_ready(
         &status,
         (None, None),
         &intervals,
-        now
+        now,
+        None,
     ));
     for wallet in 0..3 {
         let mut status = ready_sync_status(now);
@@ -1568,9 +1577,112 @@ fn sync_readiness_still_requires_running_and_post_startup_syncs() {
             &status,
             (None, None),
             &intervals,
-            now
+            now,
+            None,
         ));
     }
+}
+
+/// A bitcoind node whose fees were last updated `fee_age` ago, with both
+/// wallets synced just now, as the watch sees it after one read.
+fn quiet_bitcoind(now: u64, fee_age: u64) -> (ldk_node::NodeStatus, QuietChain) {
+    let mut status = ready_sync_status(now);
+    status.latest_fee_rate_cache_update_timestamp = Some(now - fee_age);
+    let watch = QuietChainWatch::for_source(true, None).expect("bitcoind watches");
+    let quiet = watch.observe(&status);
+    (status, quiet)
+}
+
+fn other_tip() -> bitcoin::BlockHash {
+    use bitcoin::hashes::Hash;
+    bitcoin::BlockHash::from_byte_array([7; 32])
+}
+
+#[test]
+fn a_bitcoind_node_stays_ready_while_no_new_block_arrives() {
+    // Box2 on signet: 1300 s with no block, so LDK did not refresh fees, while
+    // both wallets kept syncing. It must stay ready.
+    let now = 100_000;
+    let intervals = BackgroundSyncConfig::default();
+    for age in [1_201, 1_300, QUIET_CHAIN_MAX_SECS] {
+        let (status, quiet) = quiet_bitcoind(now, age);
+        assert!(
+            sync_status_is_ready(&status, (None, None), &intervals, now, Some(&quiet)),
+            "a quiet chain for {age} s must stay ready"
+        );
+    }
+}
+
+#[test]
+fn a_quiet_chain_is_not_ready_past_the_ceiling_or_once_a_block_arrives() {
+    let now = 100_000;
+    let intervals = BackgroundSyncConfig::default();
+
+    let (status, quiet) = quiet_bitcoind(now, QUIET_CHAIN_MAX_SECS + 1);
+    assert!(
+        !sync_status_is_ready(&status, (None, None), &intervals, now, Some(&quiet)),
+        "no block for more than two hours points at the chain source"
+    );
+
+    // A new tip arrived but the fees were not refreshed for it.
+    let (mut status, quiet) = quiet_bitcoind(now, 1_300);
+    status.current_best_block.block_hash = other_tip();
+    assert!(
+        !sync_status_is_ready(&status, (None, None), &intervals, now, Some(&quiet)),
+        "fees older than the tip are stale"
+    );
+
+    // The fee timestamp is the one from before this startup.
+    let (status, mut quiet) = quiet_bitcoind(now, 1_300);
+    quiet.fee_baseline = status.latest_fee_rate_cache_update_timestamp;
+    assert!(
+        !sync_status_is_ready(&status, (None, None), &intervals, now, Some(&quiet)),
+        "fees never updated in this startup"
+    );
+
+    // A wallet stopped syncing: the quiet chain covers only the fees.
+    let (mut status, quiet) = quiet_bitcoind(now, 1_300);
+    status.latest_lightning_wallet_sync_timestamp =
+        Some(now - intervals.lightning_wallet_sync_interval_secs * 2 - 1);
+    assert!(
+        !sync_status_is_ready(&status, (None, None), &intervals, now, Some(&quiet)),
+        "a stale wallet is never ready"
+    );
+
+    // Esplora and Electrum refresh fees on a timer, so they have no watch.
+    let (status, _) = quiet_bitcoind(now, 1_300);
+    assert!(QuietChainWatch::for_source(false, None).is_none());
+    assert!(!sync_status_is_ready(
+        &status,
+        (None, None),
+        &intervals,
+        now,
+        None
+    ));
+}
+
+#[test]
+fn the_watch_pairs_each_fee_update_with_the_tip_it_first_saw() {
+    let now = 100_000;
+    let watch = QuietChainWatch::for_source(true, Some(1)).expect("bitcoind watches");
+    let mut status = ready_sync_status(now);
+    let first_tip = status.current_best_block.block_hash;
+    status.latest_fee_rate_cache_update_timestamp = Some(now - 1_300);
+    assert_eq!(watch.observe(&status).mark, Some((now - 1_300, first_tip)));
+
+    // The tip moves before LDK refreshes fees: the old pairing stays.
+    status.current_best_block.block_hash = other_tip();
+    let quiet = watch.observe(&status);
+    assert_eq!(
+        quiet.mark,
+        Some((now - 1_300, first_tip)),
+        "a moved tip must not re-pair the old fee update"
+    );
+    assert_eq!(quiet.fee_baseline, Some(1));
+
+    // LDK refreshes fees for the new tip: it is paired with that tip.
+    status.latest_fee_rate_cache_update_timestamp = Some(now);
+    assert_eq!(watch.observe(&status).mark, Some((now, other_tip())));
 }
 
 #[test]
