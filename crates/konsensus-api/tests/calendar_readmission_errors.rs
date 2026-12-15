@@ -292,3 +292,151 @@ async fn calendar_readmission_queue_error_reports_all_settled_principal() {
         }
     }
 }
+
+/// The payer's wallet: the first payment (re-admission) settles; the second
+/// (the calendar message) is dispatched and comes back pending with no hash
+/// to track, so its outcome stays unresolved and nothing more moves.
+struct MessagePaymentUnresolved {
+    inner: Arc<SharedMockProvider>,
+    pays: AtomicUsize,
+}
+
+impl MessagePaymentUnresolved {
+    async fn pay(&self, bolt11: &str) -> Result<konsensus_core::traits::lightning::PaymentDetails, konsensus_core::traits::lightning::LightningError> {
+        if self.pays.fetch_add(1, Ordering::SeqCst) == 0 {
+            return self.inner.pay_invoice(bolt11).await;
+        }
+        Ok(konsensus_core::traits::lightning::PaymentDetails {
+            payment_hash: String::new(),
+            preimage: None,
+            amount_msat: 1000,
+            status: konsensus_core::traits::lightning::PaymentStatus::Pending,
+            direction: konsensus_core::traits::lightning::PaymentDirection::Outgoing,
+            timestamp: 0,
+            memo: None,
+            fee_msat: None,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl LightningProvider for MessagePaymentUnresolved {
+    async fn is_available(&self) -> bool {
+        self.inner.is_available().await
+    }
+    async fn create_invoice(&self, amount: u64, description: &str, expiry: u32) -> Result<konsensus_core::traits::lightning::Invoice, konsensus_core::traits::lightning::LightningError> {
+        self.inner.create_invoice(amount, description, expiry).await
+    }
+    async fn pay_invoice(&self, bolt11: &str) -> Result<konsensus_core::traits::lightning::PaymentDetails, konsensus_core::traits::lightning::LightningError> {
+        self.pay(bolt11).await
+    }
+    async fn pay_invoice_with_fee_limit(&self, bolt11: &str, _cap: u64) -> Result<konsensus_core::traits::lightning::PaymentDetails, konsensus_core::traits::lightning::LightningError> {
+        self.pay(bolt11).await
+    }
+    async fn get_payment_status(&self, hash: &str) -> Result<konsensus_core::traits::lightning::PaymentDetails, konsensus_core::traits::lightning::LightningError> {
+        self.inner.get_payment_status(hash).await
+    }
+    async fn get_balance_msat(&self) -> Result<u64, konsensus_core::traits::lightning::LightningError> {
+        self.inner.get_balance_msat().await
+    }
+    async fn list_payments(&self, limit: u32) -> Result<Vec<konsensus_core::traits::lightning::PaymentDetails>, konsensus_core::traits::lightning::LightningError> {
+        self.inner.list_payments(limit).await
+    }
+    async fn get_node_pubkey(&self) -> Option<String> {
+        self.inner.get_node_pubkey().await
+    }
+}
+
+/// An invite or update whose re-admission settles and whose message payment
+/// is then unresolved: the attendee fails alone as `unknown`, its unresolved
+/// message principal apart from the admission that did settle, and the
+/// action's total counts that settled admission instead of reporting 0.
+#[tokio::test]
+async fn calendar_settled_readmission_counts_when_the_message_payment_is_unresolved() {
+    for action in ["create", "update"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sender.sqlite");
+        let db = Arc::new(SqliteStorage::open(path.to_str().unwrap()).await.unwrap());
+        sqlx::raw_sql("CREATE TABLE IF NOT EXISTS calendar_events (id TEXT PRIMARY KEY, message_id TEXT, organizer TEXT NOT NULL, title TEXT NOT NULL, description TEXT, start_ms BIGINT, end_ms BIGINT, tz TEXT, location TEXT, attendees_json TEXT, recurrence_json TEXT, color TEXT, created_at TEXT NOT NULL DEFAULT '', parent_id TEXT)").execute(db.pool()).await.unwrap();
+        let ledger = dir.path().join("payments.sqlite");
+        let payer = Arc::new(SharedMockProvider::new(&ledger, "payer", 10000).unwrap());
+        let payee = Arc::new(SharedMockProvider::new(&ledger, "payee", 0).unwrap());
+        let wallet = Arc::new(MessagePaymentUnresolved { inner: payer.clone(), pays: AtomicUsize::new(0) });
+        let mut state = common::test_state_with_lightning(wallet.clone());
+        let (_, identity) = NodeIdentity::generate().unwrap();
+        let peer = *identity.node_id();
+        let (_, earlier_identity) = NodeIdentity::generate().unwrap();
+        let transport = Arc::new(ReadmitTransport {
+            peer,
+            earlier_peer: *earlier_identity.node_id(),
+            payee,
+            pending: state.invoice_requests.clone(),
+            admitted: AtomicBool::new(false),
+            proofs: AtomicUsize::new(0),
+            refusals: AtomicUsize::new(0),
+        });
+        let mutable = Arc::get_mut(&mut state).unwrap();
+        mutable.storage = db.clone();
+        mutable.transport = transport.clone();
+        mutable.pricing = Arc::new(konsensus_pricing::StaticPricingEngine::new(konsensus_pricing::StaticPricingConfig {
+            calendar_msat: 1000,
+            ..Default::default()
+        }));
+        let target = konsensus_crypto::SessionManager::new(Arc::new(identity));
+        state.session_manager.initiate_session(&peer, &target.prekey_bundle().await).await.unwrap();
+        common::contact_price_table(&state, peer).await;
+        let attendees = vec![peer.to_hex()];
+        db.store_calendar_event(&konsensus_storage::CalendarEventRecord {
+            id: "event".into(),
+            message_id: None,
+            organizer: state.identity.node_id().to_hex(),
+            title: "before".into(),
+            description: None,
+            start_ms: 1000,
+            end_ms: 2000,
+            tz: "UTC".into(),
+            location: None,
+            attendees_json: serde_json::to_string(&attendees).unwrap(),
+            recurrence_json: None,
+            color: None,
+            created_at: String::new(),
+            parent_id: None,
+        })
+        .await
+        .unwrap();
+        let (method, uri, body) = if action == "update" {
+            ("PUT", "/api/v1/calendar/events/event", serde_json::json!({"title":"after"}))
+        } else {
+            ("POST", "/api/v1/calendar/events", serde_json::json!({"title":"unresolved message","start":1000,"end":2000,"attendees":attendees}))
+        };
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            common::test_router(state.clone()).oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("authorization", common::auth_header(&state))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let status = response.status();
+        let json: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(status, StatusCode::OK, "{action}: {json}");
+        assert_eq!(transport.refusals.load(Ordering::SeqCst), 1, "{action}: the message was refused once, unadmitted");
+        assert_eq!(transport.proofs.load(Ordering::SeqCst), 1, "{action}: admission delivered once");
+        assert_eq!(wallet.pays.load(Ordering::SeqCst), 2, "{action}: admission, then the message");
+        assert_eq!(10000 - payer.get_balance_msat().await.unwrap(), 1000, "{action}: only admission moved");
+        assert_eq!(json["failed_for"], serde_json::json!([peer.to_hex()]), "{action}: {json}");
+        let failure = &json["failures"][0];
+        assert_eq!(failure["payment"], "unknown", "{action}: {json}");
+        assert_eq!(failure["amount_msat"], 1000, "{action}: the unresolved message principal alone: {json}");
+        assert_eq!(failure["settled_admission_msat"], 1000, "{action}: the admission that settled: {json}");
+        assert_eq!(json["amount_msat"], 1000, "{action}: the total counts the settled admission, not the unresolved message: {json}");
+        assert!(db.get_messages_for_recipient(&Recipient::Node(peer), 10, None).await.unwrap().is_empty(), "{action}: no envelope without a proof");
+    }
+}

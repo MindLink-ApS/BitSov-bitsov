@@ -553,6 +553,16 @@ pub async fn create_payment_proof(
 pub(crate) async fn create_payment_proof_with_fee_report(
     state: &AppState, price_msat: u64, peer_id: &NodeId,
 ) -> Result<(([u8; 32], [u8; 32], u64), u64, u64), ApiError> {
+    create_payment_proof_reporting_settled(state, price_msat, peer_id).await.map_err(|(error, _)| error)
+}
+
+/// [`create_payment_proof_with_fee_report`], and on error the admission
+/// principal this call settled before the message payment failed. An
+/// unresolved message payment carries that amount only in its text, so a
+/// caller that totals what moved takes it from here.
+pub(crate) async fn create_payment_proof_reporting_settled(
+    state: &AppState, price_msat: u64, peer_id: &NodeId,
+) -> Result<(([u8; 32], [u8; 32], u64), u64, u64), (ApiError, u64)> {
     let mut charge = FirstContactCharge::default();
     let readmission = Readmission::for_cap(None);
     let result = create_metered_payment_proof(state, price_msat, peer_id, &Debit::unmetered(), &readmission, None, &mut charge, None).await;
@@ -562,7 +572,7 @@ pub(crate) async fn create_payment_proof_with_fee_report(
     result.map(|proof| {
         let settled_msat = proof.2.saturating_add(charge.settled_msat);
         (proof, ceiling, settled_msat)
-    }).map_err(|error| charge.error(error).with_routing_fee(ceiling))
+    }).map_err(|error| (charge.error(error).with_routing_fee(ceiling), charge.settled_msat))
 }
 
 /// How a paid send may pay admission again when the recipient refuses it with
