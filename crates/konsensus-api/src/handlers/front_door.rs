@@ -588,6 +588,61 @@ async fn pin_endpoint(card: &FrontDoorCard) -> Result<SocketAddr, ApiError> {
     Ok(addrs[0])
 }
 
+fn closed_mesh() -> ApiError {
+    ApiError::Conflict(
+        "front_door_closed_mesh: this node dials only peers its owner added; a front door does not add one".into(),
+    )
+}
+
+/// Why the far node (or the path to it) refused a dial, from a fixed set.
+/// Its own words are untrusted remote text and never reach the response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefusalReason {
+    /// It admits only peers its owner added, and this node is not one.
+    NotAdmitted,
+    /// It speaks another protocol version.
+    Version,
+    /// Its identity did not check out (signature, binding or key mismatch).
+    Identity,
+    /// Its anti-abuse cookie asked for proof of work or was malformed.
+    Cookie,
+    /// Any other refusal.
+    Other,
+}
+
+impl RefusalReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NotAdmitted => "not_admitted",
+            Self::Version => "version",
+            Self::Identity => "identity",
+            Self::Cookie => "cookie",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Classify a dial's `Rejected` text. The far node's disconnect reason is
+/// matched against known phrases only and never copied.
+pub(crate) fn refusal_reason(rejected: &str) -> RefusalReason {
+    let text = rejected.to_ascii_lowercase();
+    if text.contains("not in whitelist") {
+        RefusalReason::NotAdmitted
+    } else if text.contains("version mismatch") {
+        RefusalReason::Version
+    } else if text.contains("identity binding")
+        || text.contains("invalid signature")
+        || text.contains("invalid node id")
+        || text.contains("does not match noise remote static key")
+    {
+        RefusalReason::Identity
+    } else if text.contains("cookie") || text.contains("proof-of-work") {
+        RefusalReason::Cookie
+    } else {
+        RefusalReason::Other
+    }
+}
+
 /// `POST /api/v1/front-door/open` — verify and dial unprivileged (never admission).
 async fn open_front_door(
     _auth: ScopedAuth<Read>,
@@ -606,6 +661,11 @@ async fn open_front_door(
             "front_door_local_consent_required: approve the displayed local peer endpoint before knocking".into(),
         ));
     }
+    // This node's own wall is known before dialing: only then is the refusal
+    // ours. Any other refusal comes from the far node or the path to it.
+    if state.transport.refuses_to_dial(&node).await {
+        return Err(closed_mesh());
+    }
     let pinned = pin_endpoint(&card).await?;
     match tokio::time::timeout(
         DIAL_TIMEOUT,
@@ -618,9 +678,14 @@ async fn open_front_door(
             dialed: pinned.to_string(),
             connected: true,
         })),
-        Ok(Err(TransportError::Rejected(_))) => Err(ApiError::Conflict(
-            "front_door_closed_mesh: this node dials only peers its owner added; a front door does not add one".into(),
-        )),
+        // The owner may have closed the mesh while the dial ran.
+        Ok(Err(TransportError::Rejected(_))) if state.transport.refuses_to_dial(&node).await => {
+            Err(closed_mesh())
+        }
+        Ok(Err(TransportError::Rejected(reason))) => Err(ApiError::Conflict(format!(
+            "front_door_peer_refused: the front-door node refused the connection ({})",
+            refusal_reason(&reason).as_str()
+        ))),
         Ok(Err(e)) => Err(ApiError::Transport(format!(
             "could not reach the front-door node: {e}"
         ))),

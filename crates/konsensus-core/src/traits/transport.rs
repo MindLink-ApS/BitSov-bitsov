@@ -178,6 +178,14 @@ pub trait MessageTransport: Send + Sync {
     /// outbound to them. No-op for transports that don't enforce whitelists.
     async fn add_to_whitelist(&self, _peer: &NodeId) {}
 
+    /// Whether this node's own wall refuses to dial `peer`: a closed mesh
+    /// (whitelist admission) that has not added it. Known here before any
+    /// dial, so a caller can tell this node's refusal from the peer's.
+    /// `false` for transports that don't enforce whitelists.
+    async fn refuses_to_dial(&self, _peer: &NodeId) -> bool {
+        false
+    }
+
     /// Remove a peer from the transport whitelist (Principle 3: Closed Mesh).
     ///
     /// Called when a peer is removed. After this call, the peer cannot initiate
