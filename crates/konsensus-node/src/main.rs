@@ -2982,6 +2982,35 @@ mod whitelist_replay_tests {
         assert!(storage.get_peer(&inviter).await.is_err());
     }
 
+    /// A contact removed at the box (`DELETE /peers` → `delete_peer`) whose
+    /// invite this node accepted is not added back by the next start's
+    /// replay. The accepted invite stays on record, so it still cannot be
+    /// redeemed a second time; another contact's invite is untouched.
+    #[tokio::test]
+    async fn a_removed_peer_is_not_added_back_at_the_next_start() {
+        let storage = SqliteStorage::in_memory().await.expect("sqlite");
+        let (removed, kept) = ([4u8; 32], [5u8; 32]);
+        for (nonce, inviter) in [([6u8; 16], removed), ([7u8; 16], kept)] {
+            storage.upsert_peer(&konsensus_storage::Peer::new(NodeId::from_bytes(inviter))).await.unwrap();
+            storage
+                .add_accepted_invite(&AcceptedInviteRecord { nonce, inviter_pubkey: inviter, expiry_unix: 200, accepted_at: 10 })
+                .await
+                .unwrap();
+        }
+        assert!(storage.delete_peer(&NodeId::from_bytes(removed)).await.unwrap());
+
+        // The next start.
+        let transport = RecordingTransport::default();
+        let registry = tokio::sync::RwLock::new(konsensus_message::PeerRegistry::new());
+        assert_eq!(replay_accepted_invite_whitelist(&storage, &transport, &registry, 100).await.unwrap(), 1);
+        let whitelist = transport.whitelist.lock().await;
+        assert!(!whitelist.contains(&NodeId::from_bytes(removed)), "a removed contact is back in the whitelist");
+        assert!(storage.get_peer(&NodeId::from_bytes(removed)).await.unwrap().is_none(), "a removed contact is back in peers");
+        assert!(registry.read().await.get(&NodeId::from_bytes(removed)).is_none(), "a removed contact is back in the registry");
+        assert!(whitelist.contains(&NodeId::from_bytes(kept)), "another contact's invite still counts");
+        assert!(storage.find_accepted_invite(&[6u8; 16]).await.unwrap().is_some(), "the used invite stays on record");
+    }
+
     #[tokio::test]
     async fn whitelist_replay_adds_active_accepted_invites_and_skips_expired() {
         let storage = SqliteStorage::in_memory().await.expect("sqlite");

@@ -1830,10 +1830,19 @@ impl Storage for SqliteStorage {
 
     async fn delete_peer(&self, id: &NodeId) -> Result<bool, StorageError> {
         let nid = id.to_hex();
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query("DELETE FROM peers WHERE node_id = ?")
             .bind(&nid)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        // An accepted invite from this peer would re-add it at the next start
+        // (`list_active_accepted_invites`). Expire it rather than delete it: its
+        // nonce row is what keeps the same invite from being redeemed again.
+        sqlx::query("UPDATE accepted_invites SET expiry_unix = 0 WHERE inviter_pubkey = ?")
+            .bind(id.as_bytes().as_slice())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 

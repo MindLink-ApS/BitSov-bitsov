@@ -678,6 +678,10 @@ pub trait Storage: Send + Sync {
     async fn list_peers(&self) -> Result<Vec<Peer>, StorageError>;
 
     /// Delete a peer. Returns true if a row was deleted.
+    ///
+    /// In the same transaction, every invite this node accepted from that
+    /// peer is expired (kept, so its nonce still refuses a second redemption),
+    /// so the startup whitelist replay does not add the removed peer back.
     async fn delete_peer(&self, id: &NodeId) -> Result<bool, StorageError>;
 
     // ── Nonces (replay protection) ─────────────────────────────────────
