@@ -3070,6 +3070,15 @@ mod whitelist_replay_tests {
         assert!(!registry.read().await.whitelist().contains(&gone), "a restored backup brought the removed contact back");
         assert!(!transport.whitelist.lock().await.contains(&gone), "a restored backup brought the removed contact back");
         assert!(registry.read().await.whitelist().contains(&back), "another contact is restored");
+        // The removed contact's invite token is still within its own expiry (200 > 100).
+        // Its used nonce must survive the restore, or the same token is accepted again.
+        let used = fresh.find_accepted_invite(&[6u8; 16]).await.unwrap();
+        assert_eq!(used.map(|r| r.expiry_unix), Some(0), "a restore dropped the removed contact's used invite, so its token is accepted again");
+        let again = AcceptedInviteRecord { nonce: [6u8; 16], inviter_pubkey: removed, expiry_unix: 200, accepted_at: 150 };
+        assert!(
+            matches!(fresh.add_accepted_invite(&again).await, Err(konsensus_storage::StorageError::AlreadyExists(_))),
+            "after a restore the removed contact's used invite token is accepted again"
+        );
     }
 
     #[tokio::test]
