@@ -660,8 +660,10 @@ pub(crate) async fn create_payment_proof_with_fee_report(
 pub(crate) struct FailedPaymentMoved {
     /// Admission principal this call settled before the error.
     pub(crate) settled_admission_msat: u64,
-    /// Re-admission principal whose outcome is unknown, when that payment
-    /// is what is unresolved: the message was then never dispatched.
+    /// Re-admission principal whose outcome is unknown, when the re-admission
+    /// is what is unresolved: the message was then never dispatched. It is 0
+    /// when nothing of the admission is still reserved (an already-paid proof
+    /// whose re-delivery failed).
     pub(crate) unresolved_admission_msat: Option<u64>,
 }
 
@@ -682,8 +684,12 @@ pub(crate) async fn create_payment_proof_reporting_settled(
     }).map_err(|error| {
         let moved = FailedPaymentMoved {
             settled_admission_msat: charge.settled_msat,
-            unresolved_admission_msat: (charge.readmission_blocks_message && charge.reserved_msat > charge.settled_msat)
-                .then(|| charge.reserved_msat - charge.settled_msat),
+            // The re-admission blocked the message, so the message was never
+            // dispatched: an unresolved outcome is the admission's, even when
+            // nothing of it is still reserved (an already-paid proof whose
+            // re-delivery failed, or a connection that kept changing).
+            unresolved_admission_msat: charge.readmission_blocks_message
+                .then(|| charge.reserved_msat.saturating_sub(charge.settled_msat)),
         };
         (charge.error(error).with_routing_fee(ceiling), moved)
     })
