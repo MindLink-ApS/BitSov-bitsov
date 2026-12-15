@@ -1,0 +1,127 @@
+name: Immune simulation
+
+# Measurement only (docs/design/ADR-IMMUNE.md): scheduled and manual runs,
+# never on pull_request or push, so it can never gate a merge. Every node runs
+# with mock Lightning and a mock chain, listening on ephemeral loopback ports
+# of the GitHub runner; nothing reaches a real node or a real wallet.
+on:
+  schedule:
+    # Nightly: 10 and 30 nodes.
+    - cron: '41 3 * * *'
+    # Weekly (Sunday): 100 nodes.
+    - cron: '17 5 * * 0'
+  workflow_dispatch:
+    inputs:
+      nodes:
+        description: 'Honest nodes'
+        default: '10'
+      attack:
+        description: 'Attacker modes: all, none, or a comma list of spam,rotate,smear,collude'
+        default: 'all'
+      seed:
+        description: 'Traffic seed'
+        default: '1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: immune-sim-${{ github.ref }}-${{ github.event.schedule || 'manual' }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      nodes: ${{ steps.pick.outputs.nodes }}
+    steps:
+      - id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          INPUT_NODES: ${{ inputs.nodes }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = workflow_dispatch ]; then
+            case "$INPUT_NODES" in
+              ''|*[!0-9]*) echo "::error::nodes must be a whole number"; exit 1 ;;
+            esac
+            echo "nodes=[$INPUT_NODES]" >> "$GITHUB_OUTPUT"
+          elif [ "$SCHEDULE" = '17 5 * * 0' ]; then
+            echo 'nodes=[100]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'nodes=[10, 30]' >> "$GITHUB_OUTPUT"
+          fi
+
+  sim:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        nodes: ${{ fromJSON(needs.plan.outputs.nodes) }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Read Rust toolchain pin
+        id: rust-toolchain
+        run: echo "channel=$(bash scripts/rust-toolchain-channel.sh)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (upstream has no semver tags)
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: immune-sim-${{ hashFiles('Cargo.lock') }}
+      - name: sccache
+        id: sccache
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Configure Cargo compiler cache
+        run: bash scripts/configure-sccache.sh '${{ steps.sccache.outcome }}'
+      - name: Build the node binary
+        run: cargo build --locked -p konsensus-node --bin konsensus
+      - name: Run the many-node simulation with attackers
+        shell: bash
+        env:
+          NODES: ${{ matrix.nodes }}
+          ATTACK: ${{ inputs.attack || 'all' }}
+          SEED: ${{ inputs.seed || '1' }}
+        run: |
+          set -uo pipefail
+          ulimit -n 65536 || true
+          free -m || true
+          out="immune-${GITHUB_SHA}-n${NODES}.json"
+          python3 scripts/regress/sim_many_nodes.py --bin "$CARGO_TARGET_DIR/debug/konsensus" \
+            --nodes "$NODES" --attack "$ATTACK" --seed "$SEED" --head "$GITHUB_SHA" \
+            --keep "$RUNNER_TEMP/sim" --summary "$out" 2>&1 | tee "sim-n${NODES}.log"
+          rc=${PIPESTATUS[0]}
+          python3 - "$out" "$rc" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          path, rc = sys.argv[1], sys.argv[2]
+          try:
+              s = json.load(open(path))
+          except (OSError, ValueError) as e:
+              print(f"### Immune simulation: no summary ({e}); runner exit {rc}")
+              sys.exit(0)
+          print(f"### Immune simulation, {s['nodes']} nodes, head {str(s['head'])[:12]}")
+          print(f"Invariants I0-I5: {'pass' if s['invariants']['pass'] else 'FAIL'} (runner exit {rc})\n")
+          print("| Metric | Value | Reason if null |\n|---|---|---|")
+          for k, v in s["metrics"].items():
+              print(f"| {k} | {v.get('value')} | {str(v.get('reason', ''))[:300]} |")
+          PY
+          exit "$rc"
+      - name: Upload the summary
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: immune-sim-${{ github.sha }}-n${{ matrix.nodes }}
+          path: |
+            immune-*.json
+            sim-n*.log
+          if-no-files-found: warn
+          retention-days: 30
