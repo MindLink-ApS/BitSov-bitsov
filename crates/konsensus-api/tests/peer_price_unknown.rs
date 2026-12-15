@@ -837,3 +837,46 @@ async fn an_update_reports_an_unresolved_attendee_as_unknown() {
     assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), 5 * PEER_PRICE_MSAT);
     assert_eq!(stub.sent_envelopes.lock().unwrap().len(), 5);
 }
+
+/// An attendee with no E2EE session fails at the session check, before any
+/// pricing: no price query goes out, nothing is paid or sent, and the reason
+/// is the encrypt step's own, for an invite and then an update.
+#[tokio::test]
+async fn an_attendee_without_a_session_is_never_priced() {
+    let wallet = Arc::new(Wallet::default());
+    let base = common::test_state_with_lightning(wallet.clone());
+    let (_, stranger) = konsensus_core::NodeIdentity::generate().unwrap();
+    let peer = *stranger.node_id();
+    let stub = Arc::new(common::ConnectedStubTransport::new(vec![peer], base.invoice_requests.clone()));
+    let state = Arc::new(AppState { transport: stub.clone(), ..(*base).clone() });
+    assert!(!state.session_manager.has_session(&peer).await);
+    let (status, body) = call(
+        &state,
+        "POST",
+        "/api/v1/calendar/events",
+        serde_json::json!({
+            "title": "Standup", "start": 1_700_000_000_000u64, "end": 1_700_003_600_000u64,
+            "tz": "UTC", "attendees": [peer.to_hex()],
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let id = body["event_id"].as_str().unwrap().to_string();
+    let (update_status, update) =
+        call(&state, "PUT", &format!("/api/v1/calendar/events/{id}"), serde_json::json!({"title": "Moved"})).await;
+    assert_eq!(update_status, 200, "{update}");
+    for (what, body) in [("invite", &body), ("update", &update)] {
+        assert_eq!(body["failed_for"], serde_json::json!([peer.to_hex()]), "{what}: {body}");
+        assert_eq!(body["failures"][0]["payment"], "refused", "{what}: {body}");
+        assert_eq!(body["failures"][0]["amount_msat"], 0, "{what}: {body}");
+        assert!(
+            body["failures"][0]["reason"].as_str().is_some_and(|r| r.starts_with("not encrypted: ")),
+            "{what}: refused at the session check, not by pricing: {body}"
+        );
+        assert_eq!(body["amount_msat"], 0, "{what}: {body}");
+    }
+    assert_eq!(queries_for(&stub, konsensus_core::kind::KIND_CALENDAR_EVENT), 0, "no price query for the invite");
+    assert_eq!(queries_for(&stub, konsensus_core::kind::KIND_CALENDAR_UPDATE), 0, "no price query for the update");
+    assert_eq!(wallet.inner.money(), 0);
+    assert!(stub.sent_envelopes.lock().unwrap().is_empty());
+}
