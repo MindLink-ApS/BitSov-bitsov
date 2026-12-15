@@ -3300,6 +3300,33 @@ mod tests {
         assert!(!open.refuses_to_dial(&stranger).await, "price-open dials strangers");
     }
 
+    /// A dial answered by another node than the one expected fails with the
+    /// "expected peer" text a front door reads as an unproven identity.
+    #[tokio::test]
+    async fn a_dial_answered_by_another_node_is_an_identity_rejection() {
+        let id_a = make_identity(TEST_MNEMONIC_A);
+        let id_b = make_identity(TEST_MNEMONIC_B);
+        let on_the_card = *make_identity(TEST_MNEMONIC_C).node_id();
+        let config = || TransportConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            whitelist: vec![],
+            admission_mode: ReachabilityMode::PriceOpen,
+            ..Default::default()
+        };
+        let impostor = NoiseTransport::new(Arc::clone(&id_b), config());
+        impostor.start_listener().await.unwrap();
+        let addr = impostor.listen_addr().unwrap();
+        let dialer = NoiseTransport::new(Arc::clone(&id_a), config());
+        let result = dialer.connect(&on_the_card, &addr.to_string()).await;
+        assert!(
+            matches!(&result, Err(TransportError::Rejected(m)) if m.starts_with("expected peer ")),
+            "{result:?}"
+        );
+        assert!(!dialer.is_connected(&on_the_card).await);
+        dialer.shutdown();
+        impostor.shutdown();
+    }
+
     #[tokio::test]
     async fn whitelist_responder_still_rejects_empty() {
         // M1a regression: the wall-2 inversion is MODE-GATED. A responder in the

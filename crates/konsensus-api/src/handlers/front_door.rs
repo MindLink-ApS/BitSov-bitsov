@@ -594,16 +594,14 @@ fn closed_mesh() -> ApiError {
     )
 }
 
-/// Why the far node (or the path to it) refused a dial, from a fixed set.
-/// Its own words are untrusted remote text and never reach the response.
+/// Why the far node refused a dial, from a fixed set. Its own words are
+/// untrusted remote text and never reach the response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RefusalReason {
     /// It admits only peers its owner added, and this node is not one.
     NotAdmitted,
     /// It speaks another protocol version.
     Version,
-    /// Its identity did not check out (signature, binding or key mismatch).
-    Identity,
     /// Its anti-abuse cookie asked for proof of work or was malformed.
     Cookie,
     /// Any other refusal.
@@ -615,31 +613,55 @@ impl RefusalReason {
         match self {
             Self::NotAdmitted => "not_admitted",
             Self::Version => "version",
-            Self::Identity => "identity",
             Self::Cookie => "cookie",
             Self::Other => "other",
         }
     }
 }
 
-/// Classify a dial's `Rejected` text. The far node's disconnect reason is
-/// matched against known phrases only and never copied.
-pub(crate) fn refusal_reason(rejected: &str) -> RefusalReason {
+/// Why a dial to a front door failed with `Rejected`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DialRefusal {
+    /// This node's own checks could not prove that the node that answered is
+    /// the node on the card: a stale card, or another node at that address.
+    IdentityUnproven,
+    /// The far node refused.
+    PeerRefused(RefusalReason),
+}
+
+/// Prefix the handshake puts on the far node's own Disconnect reason.
+const FAR_NODE_DISCONNECT: &str = "peer disconnected:";
+
+/// Classify a dial's `Rejected` text by where it came from. Only the far
+/// node's Disconnect and its cookie are its refusal; this node's identity
+/// checks are never blamed on it. The far node's words are matched against
+/// known phrases only, never copied, and can never claim an identity failure.
+pub(crate) fn classify_rejection(rejected: &str) -> DialRefusal {
     let text = rejected.to_ascii_lowercase();
-    if text.contains("not in whitelist") {
-        RefusalReason::NotAdmitted
-    } else if text.contains("version mismatch") {
-        RefusalReason::Version
-    } else if text.contains("identity binding")
+    if let Some(theirs) = text.strip_prefix(FAR_NODE_DISCONNECT) {
+        return DialRefusal::PeerRefused(if theirs.contains("not in whitelist") {
+            RefusalReason::NotAdmitted
+        } else if theirs.contains("version") {
+            RefusalReason::Version
+        } else if theirs.contains("cookie") || theirs.contains("proof-of-work") {
+            RefusalReason::Cookie
+        } else {
+            RefusalReason::Other
+        });
+    }
+    if text.starts_with("expected peer ")
+        || text.contains("identity binding")
         || text.contains("invalid signature")
         || text.contains("invalid node id")
         || text.contains("does not match noise remote static key")
     {
-        RefusalReason::Identity
+        DialRefusal::IdentityUnproven
+    } else if text.contains("version mismatch") {
+        DialRefusal::PeerRefused(RefusalReason::Version)
     } else if text.contains("cookie") || text.contains("proof-of-work") {
-        RefusalReason::Cookie
+        DialRefusal::PeerRefused(RefusalReason::Cookie)
     } else {
-        RefusalReason::Other
+        DialRefusal::PeerRefused(RefusalReason::Other)
     }
 }
 
@@ -682,10 +704,15 @@ async fn open_front_door(
         Ok(Err(TransportError::Rejected(_))) if state.transport.refuses_to_dial(&node).await => {
             Err(closed_mesh())
         }
-        Ok(Err(TransportError::Rejected(reason))) => Err(ApiError::Conflict(format!(
-            "front_door_peer_refused: the front-door node refused the connection ({})",
-            refusal_reason(&reason).as_str()
-        ))),
+        Ok(Err(TransportError::Rejected(reason))) => Err(match classify_rejection(&reason) {
+            DialRefusal::IdentityUnproven => ApiError::Conflict(
+                "front_door_identity_unproven: could not prove it is the node on this card".into(),
+            ),
+            DialRefusal::PeerRefused(why) => ApiError::Conflict(format!(
+                "front_door_peer_refused: the front-door node refused the connection ({})",
+                why.as_str()
+            )),
+        }),
         Ok(Err(e)) => Err(ApiError::Transport(format!(
             "could not reach the front-door node: {e}"
         ))),
