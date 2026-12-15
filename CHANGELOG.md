@@ -19,7 +19,10 @@ also live on the corresponding GitHub pre-release pages.
   the request returns their receipts, never an error after a payment. The
   same holds for an attendee whose payment fails, or whose paid envelope
   cannot be stored: a new `failures` list gives, per attendee, the reason
-  and whether money moved (`refused`, `settled`, or `unknown`: do not retry). The price is asked before the session ratchet
+  and whether money moved (`refused`, `settled`, or `unknown`: do not retry). For
+  `unknown`, `amount_msat` is the unresolved message payment alone, and
+  `settled_admission_msat` is any admission already paid for that attendee;
+  the response's total `amount_msat` counts that admission. The price is asked before the session ratchet
   advances. A missing file is still `404`, whatever the recipient's state.
 - A paid message to a contact is no longer priced at this node's own tariff
   when no fresh price from the contact is held. Compose now asks the contact
