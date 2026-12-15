@@ -3012,6 +3012,33 @@ mod whitelist_replay_tests {
         assert_eq!(replayed, 1, "only the kept contact's invite is replayed");
     }
 
+    /// Removal does not lock a contact out: removed, then invited again (a
+    /// new invite, a new nonce), it is in the whitelist at the next start.
+    #[tokio::test]
+    async fn a_removed_contact_invited_again_is_back_at_the_next_start() {
+        let storage = SqliteStorage::in_memory().await.expect("sqlite");
+        let inviter = [4u8; 32];
+        storage.upsert_peer(&konsensus_storage::Peer::new(NodeId::from_bytes(inviter))).await.unwrap();
+        storage
+            .add_accepted_invite(&AcceptedInviteRecord { nonce: [6u8; 16], inviter_pubkey: inviter, expiry_unix: 200, accepted_at: 10 })
+            .await
+            .unwrap();
+        assert!(storage.delete_peer(&NodeId::from_bytes(inviter)).await.unwrap());
+        storage
+            .add_accepted_invite(&AcceptedInviteRecord { nonce: [8u8; 16], inviter_pubkey: inviter, expiry_unix: 300, accepted_at: 20 })
+            .await
+            .unwrap();
+
+        let transport = RecordingTransport::default();
+        let registry = tokio::sync::RwLock::new(konsensus_message::PeerRegistry::new());
+        replay_accepted_invite_whitelist(&storage, &transport, &registry, 100).await.unwrap();
+        assert!(
+            transport.whitelist.lock().await.contains(&NodeId::from_bytes(inviter)),
+            "a contact invited again is locked out after a restart"
+        );
+        assert!(storage.get_peer(&NodeId::from_bytes(inviter)).await.unwrap().is_some());
+    }
+
     #[tokio::test]
     async fn whitelist_replay_adds_active_accepted_invites_and_skips_expired() {
         let storage = SqliteStorage::in_memory().await.expect("sqlite");
