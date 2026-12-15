@@ -34,6 +34,8 @@ const SPEND_ROUTES: &[Route] = &[
 /// Paid messaging is spending: under "payment IS the connection" a send settles a payment,
 /// so it must not be reachable with a token that cannot spend.
 const PAID_MESSAGE_ROUTES: &[Route] = &[
+    ("POST", "/api/v1/browse/fetch", "{}"),
+    ("POST", "/api/v1/catalogue/buy", "{}"),
     ("POST", "/api/v1/messages", r#"{"recipient":"ab","content":"hi"}"#),
     ("POST", "/api/v1/messages/compose", r#"{"recipient":"ab","subject":"s","body":"b"}"#),
 ];
@@ -56,6 +58,7 @@ const IDENTITY_ROUTES: &[Route] = &[
 
 /// Full data bundle export and node reconfiguration.
 const ADMIN_ROUTES: &[Route] = &[
+    ("POST", "/api/v1/catalogue/offers", "{}"),
     ("GET", "/api/v1/export/bundle", ""),
     ("POST", "/api/v1/peers/import", r#"{"peers":[]}"#),
     ("POST", "/api/v1/gossip/publish", "{}"),

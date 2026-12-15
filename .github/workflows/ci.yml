@@ -114,6 +114,19 @@ jobs:
           sudo localedef -i en_US -f UTF-8 en_US.UTF-8
       - name: Exercise the release-signing command offline
         run: bash scripts/test-release-sign.sh
+      - name: Check the stranger's rebuild comparison offline
+        run: bash scripts/test-rebuild-compare.sh
+
+  verify-guide-tag:
+    name: Release Guide Against rc25 and rc26
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Follow the verification guide against a real older tag
+        run: bash scripts/test-verify-guide-tag.sh
 
   docs-consistency:
     name: Docs Consistency

@@ -195,6 +195,12 @@ pub const MAX_STARTER_TXID_BYTES: usize = 128;
 /// Compressed keys are 66 hex characters; uncompressed hex is 130. The session
 /// handler still requires the compressed form.
 pub const MAX_LN_PUBKEY_BYTES: usize = 130;
+/// Private inbound channels carried by a LightningInfo announcement.
+pub const MAX_ROUTE_HOPS: usize = 16;
+
+/// Max UTF-8 bytes of `InvoicePayeeBinding.sig_hex`: a 64-byte Ed25519
+/// signature as lowercase hex.
+pub const MAX_LN_BINDING_SIG_HEX_BYTES: usize = 128;
 
 /// Max UTF-8 bytes of `LightningInfo.ln_addr`.
 ///
@@ -202,6 +208,12 @@ pub const MAX_LN_PUBKEY_BYTES: usize = 130;
 /// Allow a trailing root dot and modest headroom; IPv6 and onion addresses also
 /// fit. Config loading enforces this same cap before a node advertises it.
 pub const MAX_LN_ADDR_BYTES: usize = 262;
+
+/// Max UTF-8 bytes of `LightningInfo.ln_key_sig`.
+///
+/// A Lightning signed-message signature is 65 bytes in zbase32: 104
+/// characters. Modest headroom; anything longer does not decode.
+pub const MAX_LN_KEY_SIG_BYTES: usize = 128;
 
 /// Correlation/session identifiers. Admission quote IDs bind two 64-character
 /// identities, a timestamp and a nonce (up to 190 bytes); UUIDs are shorter.
@@ -523,6 +535,50 @@ mod bounded {
         }
 
         bounded_json::sequence(deserializer, CapVisitor)
+    }
+
+    pub fn route_hops<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<konsensus_core::traits::lightning::RouteHop>, D::Error> {
+        #[derive(Deserialize)]
+        struct Hop {
+            #[serde(deserialize_with = "limited_string::<_, MAX_LN_PUBKEY_BYTES>")]
+            src: String,
+            scid: u64,
+            fee_base_msat: u32,
+            fee_ppm: u32,
+            cltv_expiry_delta: u16,
+            #[serde(default)]
+            htlc_minimum_msat: Option<u64>,
+            #[serde(default)]
+            htlc_maximum_msat: Option<u64>,
+        }
+        struct Hops;
+        impl<'de> Visitor<'de> for Hops {
+            type Value = Vec<konsensus_core::traits::lightning::RouteHop>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, "at most {MAX_ROUTE_HOPS} route hops")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(hop) = seq.next_element::<Hop>()? {
+                    if out.len() == MAX_ROUTE_HOPS {
+                        return Err(de::Error::custom("too many route hops"));
+                    }
+                    out.push(konsensus_core::traits::lightning::RouteHop {
+                        src: hop.src,
+                        scid: hop.scid,
+                        fee_base_msat: hop.fee_base_msat,
+                        fee_ppm: hop.fee_ppm,
+                        cltv_expiry_delta: hop.cltv_expiry_delta,
+                        htlc_minimum_msat: hop.htlc_minimum_msat,
+                        htlc_maximum_msat: hop.htlc_maximum_msat,
+                    });
+                }
+                Ok(out)
+            }
+        }
+        bounded_json::sequence(deserializer, Hops)
     }
 
     /// Deserialize a `Vec<PeerExchangeEntry>` capped at
@@ -851,6 +907,20 @@ pub enum SovereigntyTier {
     T4,
 }
 
+/// The issuer's identity signature over the Lightning key an invoice pays,
+/// carried with `Frame::InvoiceResponse`. Same statement as the
+/// `LightningInfo` binding (`konsensus_core::lightning_binding`); the key and
+/// the signature are present or absent together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvoicePayeeBinding {
+    /// Compressed Lightning public key the invoice pays (hex).
+    #[serde(deserialize_with = "bounded::limited_string::<_, MAX_LN_PUBKEY_BYTES>")]
+    pub ln_pubkey: String,
+    /// Ed25519 signature by the issuer's identity key, lowercase hex.
+    #[serde(deserialize_with = "bounded::limited_string::<_, MAX_LN_BINDING_SIG_HEX_BYTES>")]
+    pub sig_hex: String,
+}
+
 /// Wire protocol frame — every message between nodes is one of these.
 ///
 /// After the Noise_XX handshake completes, the federation handshake exchanges
@@ -1013,6 +1083,11 @@ pub enum Frame {
         /// Payment hash (hex, 32 bytes).
         #[serde(deserialize_with = "bounded::limited_string::<_, MAX_PAYMENT_HASH_BYTES>")]
         payment_hash: String,
+        /// The issuer's identity-signed binding of the Lightning key this
+        /// invoice pays. Absent from peers that predate it; the payer decides
+        /// what an absent binding means.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payee_binding: Option<InvoicePayeeBinding>,
     },
 
     /// Error response to a RequestInvoice — sent when the recipient's Lightning
@@ -1092,6 +1167,26 @@ pub enum Frame {
             skip_serializing_if = "Vec::is_empty"
         )]
         identity_sig: Vec<u8>,
+        /// The Lightning node key's own signature, in the Lightning
+        /// signed-message format (zbase32), over the domain-separated
+        /// statement that `ln_pubkey` belongs to the sender's identity
+        /// (`konsensus_lightning::key_proof`). Where `identity_sig` says the
+        /// identity claims the key, this says the key's holder names the
+        /// identity. Empty from nodes that predate it or cannot sign; nodes
+        /// that predate it ignore the field.
+        #[serde(
+            default,
+            deserialize_with = "bounded::limited_string::<_, MAX_LN_KEY_SIG_BYTES>",
+            skip_serializing_if = "String::is_empty"
+        )]
+        ln_key_sig: String,
+        /// Channels into the sender's proven key, shared only with settled contacts.
+        #[serde(
+            default,
+            deserialize_with = "bounded::route_hops",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        route_hops: Vec<konsensus_core::traits::lightning::RouteHop>,
     },
 
     /// Price table announcement — a node's current pricing for all kind categories.
@@ -1942,6 +2037,7 @@ mod tests {
             request_id: "req-rt".into(),
             bolt11: "lnbc1...".into(),
             payment_hash: "a".repeat(64),
+            payee_binding: None,
         };
         let bytes = frame.to_bytes().unwrap();
         let decoded = Frame::from_bytes(&bytes).unwrap();
@@ -1950,7 +2046,9 @@ mod tests {
                 request_id,
                 bolt11,
                 payment_hash,
+                payee_binding,
             } => {
+                assert_eq!(payee_binding, None);
                 assert_eq!(request_id, "req-rt");
                 assert_eq!(bolt11, "lnbc1...");
                 assert_eq!(payment_hash.len(), 64);
@@ -1972,6 +2070,7 @@ mod tests {
             request_id: request_id.into(),
             bolt11: "lnbc250n1pj...".into(),
             payment_hash: "ab".repeat(32),
+            payee_binding: None,
         };
 
         // Both roundtrip correctly
@@ -1992,6 +2091,50 @@ mod tests {
         // The correlation IDs must match
         assert_eq!(req_id, resp_id);
         assert_eq!(req_id, "corr-test-uuid-12345");
+    }
+
+    /// The payee binding is optional in both directions: a frame from a
+    /// peer that predates it decodes with no binding, and a frame carrying
+    /// it still decodes for a peer whose `InvoiceResponse` has no such field.
+    #[test]
+    fn invoice_response_payee_binding_is_compatible_both_ways() {
+        // Old sender, new receiver.
+        let old = br#"{"InvoiceResponse":{"request_id":"r1","bolt11":"lnbc1","payment_hash":"ab"}}"#;
+        match Frame::from_bytes(old).unwrap() {
+            Frame::InvoiceResponse { payee_binding, .. } => assert_eq!(payee_binding, None),
+            _ => panic!("expected InvoiceResponse"),
+        }
+        // A frame without a binding serializes without the field.
+        let unbound = Frame::InvoiceResponse {
+            request_id: "r1".into(),
+            bolt11: "lnbc1".into(),
+            payment_hash: "ab".into(),
+            payee_binding: None,
+        };
+        let value: serde_json::Value = serde_json::from_slice(&unbound.to_bytes().unwrap()).unwrap();
+        assert!(value["InvoiceResponse"].get("payee_binding").is_none());
+
+        // New sender, new receiver.
+        let binding = InvoicePayeeBinding { ln_pubkey: format!("02{}", "ab".repeat(32)), sig_hex: "cd".repeat(64) };
+        let bound = Frame::InvoiceResponse {
+            request_id: "r2".into(),
+            bolt11: "lnbc2".into(),
+            payment_hash: "ef".into(),
+            payee_binding: Some(binding.clone()),
+        };
+        let bytes = bound.to_bytes().unwrap();
+        match Frame::from_bytes(&bytes).unwrap() {
+            Frame::InvoiceResponse { payee_binding, .. } => assert_eq!(payee_binding, Some(binding)),
+            _ => panic!("expected InvoiceResponse"),
+        }
+
+        // New sender, old receiver: the previous frame shape ignores the field.
+        #[derive(Deserialize)]
+        enum OldFrame {
+            InvoiceResponse { request_id: String, bolt11: String, payment_hash: String },
+        }
+        let OldFrame::InvoiceResponse { request_id, bolt11, payment_hash } = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!((request_id.as_str(), bolt11.as_str(), payment_hash.as_str()), ("r2", "lnbc2", "ef"));
     }
 
     #[test]
@@ -2540,6 +2683,8 @@ mod tests {
             ln_pubkey: test_pubkey.clone(),
             ln_addr: Some("127.0.0.1:9735".into()),
             identity_sig: vec![7u8; 64],
+            ln_key_sig: "d".repeat(104),
+            route_hops: Vec::new(),
         };
         let bytes = frame.to_bytes().unwrap();
         let decoded = Frame::from_bytes(&bytes).unwrap();
@@ -2548,10 +2693,14 @@ mod tests {
                 ln_pubkey,
                 ln_addr,
                 identity_sig,
+                ln_key_sig,
+                route_hops,
             } => {
+                assert!(route_hops.is_empty());
                 assert_eq!(ln_pubkey, test_pubkey);
                 assert_eq!(ln_addr.as_deref(), Some("127.0.0.1:9735"));
                 assert_eq!(identity_sig, vec![7u8; 64]);
+                assert_eq!(ln_key_sig, "d".repeat(104));
             }
             _ => panic!("expected LightningInfo frame"),
         }
@@ -2576,6 +2725,8 @@ mod tests {
             ln_pubkey: "02".repeat(33),
             ln_addr: None,
             identity_sig: vec![],
+            ln_key_sig: String::new(),
+            route_hops: Vec::new(),
         };
         let json = String::from_utf8(unsigned.to_bytes().unwrap()).unwrap();
         assert!(!json.contains("identity_sig"));
@@ -2585,6 +2736,38 @@ mod tests {
             "02".repeat(33),
             vec!["0"; MAX_KEY_BYTES + 1].join(",")
         );
+        assert!(Frame::from_bytes(oversized.as_bytes()).is_err());
+    }
+
+    /// `ln_key_sig` is optional both ways. A frame without it (every node
+    /// before it, or one that cannot sign) decodes with it empty, and a frame
+    /// we send without a proof omits it. A frame with it decodes on a decoder
+    /// that does not know the field: `Frame` does not deny unknown fields, so
+    /// a node that predates the proof reads the rest of the frame as before.
+    #[test]
+    fn frame_lightning_info_key_proof_is_optional_and_ignored_by_older_decoders() {
+        let key = "02".repeat(33);
+        let without = format!(r#"{{"LightningInfo":{{"ln_pubkey":"{key}","ln_addr":null,"identity_sig":[{}]}}}}"#, vec!["1"; 64].join(","));
+        match Frame::from_bytes(without.as_bytes()).unwrap() {
+            Frame::LightningInfo { ln_key_sig, identity_sig, .. } => {
+                assert!(ln_key_sig.is_empty());
+                assert_eq!(identity_sig.len(), 64);
+            }
+            _ => panic!("expected LightningInfo frame"),
+        }
+        let unproven = Frame::LightningInfo {
+            ln_pubkey: key.clone(),
+            ln_addr: None,
+            identity_sig: vec![1; 64],
+            ln_key_sig: String::new(),
+            route_hops: Vec::new(),
+        };
+        let json = String::from_utf8(unproven.to_bytes().unwrap()).unwrap();
+        assert!(!json.contains("ln_key_sig"), "{json}");
+        // A field this decoder does not know stands in for ours on an older one.
+        let unknown = format!(r#"{{"LightningInfo":{{"ln_pubkey":"{key}","ln_addr":null,"some_later_field":"x"}}}}"#);
+        assert!(matches!(Frame::from_bytes(unknown.as_bytes()).unwrap(), Frame::LightningInfo { .. }));
+        let oversized = format!(r#"{{"LightningInfo":{{"ln_pubkey":"{key}","ln_addr":null,"ln_key_sig":"{}"}}}}"#, "d".repeat(MAX_LN_KEY_SIG_BYTES + 1));
         assert!(Frame::from_bytes(oversized.as_bytes()).is_err());
     }
 
@@ -2831,6 +3014,7 @@ mod tests {
             request_id: "req-1".into(),
             bolt11: String::new(),
             payment_hash: "ab".into(),
+            payee_binding: None,
         };
         let bytes = frame.to_bytes().unwrap();
         let decoded = Frame::from_bytes(&bytes).unwrap();

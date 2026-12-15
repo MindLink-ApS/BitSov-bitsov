@@ -99,6 +99,7 @@ impl MessageTransport for ReadmitTransport {
                 .await
                 .unwrap();
             Ok(InvoiceResponseData {
+                payee_binding: None,
                 recipient: *peer,
                 bolt11: invoice.bolt11,
                 payment_hash: invoice.payment_hash,

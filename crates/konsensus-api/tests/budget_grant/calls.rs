@@ -109,6 +109,7 @@ async fn call_ready(mut fx: Fx) -> Fx {
             let bolt11 = create_test_bolt11(amount);
             let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
             Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
                 payment_hash: invoice.payment_hash().to_string(), recipient: peer, bolt11,
             })
         })),
@@ -422,6 +423,7 @@ async fn expired_offer_cannot_dispatch_after_journal_wait() {
                 let bolt11 = create_test_bolt11(amount);
                 let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
                 Some(konsensus_api::state::InvoiceResponseData {
+                    payee_binding: None,
                     payment_hash: invoice.payment_hash().to_string(),
                     recipient: peer,
                     bolt11,
@@ -653,6 +655,7 @@ async fn recovered_failed_block_ends_the_call_and_releases_the_hold() {
             let bolt11 = create_test_bolt11(amount);
             let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
             Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
                 payment_hash: invoice.payment_hash().to_string(), recipient: peer, bolt11,
             })
         });
@@ -704,6 +707,7 @@ async fn recovered_failure_cannot_repay_when_call_cleanup_write_fails() {
             let bolt11 = create_test_bolt11(amount);
             let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
             Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
                 payment_hash: invoice.payment_hash().to_string(), recipient: peer, bolt11,
             })
         });
@@ -1429,7 +1433,7 @@ struct HeldInvoice {
 fn invoice_for(peer: NodeId, amount: u64) -> konsensus_api::state::InvoiceResponseData {
     let bolt11 = create_test_bolt11(amount);
     let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
-    konsensus_api::state::InvoiceResponseData { payment_hash: invoice.payment_hash().to_string(), recipient: peer, bolt11 }
+    konsensus_api::state::InvoiceResponseData { payee_binding: None, payment_hash: invoice.payment_hash().to_string(), recipient: peer, bolt11 }
 }
 
 /// A one-minute call admitted under a relation envelope of `per_act` msat,
@@ -1452,6 +1456,7 @@ async fn relation_call_with_held_invoice(per_act: u64)
         max_call_minutes: 1,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         ..(*fx.state).clone()
     });
     let (fx, token, _, renewal) =
@@ -1766,4 +1771,24 @@ async fn refusal_of_an_intact_older_operation_cannot_end_a_newer_offer() {
         fx.state.storage.as_ref(), fx.state.identity.node_id(), &fx.peer, &offer,
     ).await.unwrap());
     assert_eq!(fx.state.storage.call_get(&fx.peer, CALL).await.unwrap().unwrap().phase, Phase::Ringing);
+}
+
+/// An invite the contact quotes at 0 pays exactly the gate's one-sat floor
+/// (`gate::price_with_floor_msat`): every paid kind costs at least 1000 msat,
+/// and less would be refused by the recipient after the payment settled.
+/// Never more than that floor. A call price counts only as an answer newer
+/// than its own query (a quote set before the send is refused as
+/// `call_price_unknown`, nothing paid), so the contact answers 0 from the
+/// helper's quote loop. (Free call signals are the answer and decline only,
+/// on the free-reply switch.)
+#[tokio::test]
+async fn an_invite_quoted_at_zero_pays_only_the_one_sat_floor() {
+    let (fx, token) = prepared().await;
+    let body = json!({"v": 1, "call_id": CALL, "sdp": "offer", "media": "audio"});
+    let (status, reply) = send_priced(&fx, &token, 0, 7_000, json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(), "recipient": fx.peer.to_hex(),
+        "kind": 400, "plaintext": body.to_string(), "max_routing_fee_msat": 0, "wait_ack_ms": 0,
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["amount_msat"], 1_000, "a 0 quote pays the one-sat floor, never more: {reply}");
 }

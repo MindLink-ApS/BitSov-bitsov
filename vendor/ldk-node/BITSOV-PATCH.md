@@ -1046,3 +1046,25 @@ removal failure part-way through a finality pass.
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_
     cargo test --offline --locked -p konsensus-lightning -p konsensus-api
+
+## BOLT11 payments with added route hints
+
+`Bolt11Payment::send_with_extra_route_hints` pays an invoice with extra route
+hints appended after the invoice's own. It builds the parameters that
+`ChannelManager::pay_for_bolt11_invoice` (lightning 0.2.7, vendored here, as
+called by `Bolt11Payment::send` in ldk-node 0.7.0) builds from the invoice (payee,
+features, final CLTV delta, expiry, payment secret and metadata, amount, the
+route parameter overrides including the routing-fee ceiling) and calls
+`ChannelManager::send_payment` with the payment hash as payment id; only the
+hint list grows. The invoice's hints are never removed. The duplicate-payment
+guard and payment-store records match `send`; empty extra hints call `send`
+unchanged; zero-amount invoices are refused. This adds a parameter path only:
+LDK's router, scorer and penalty logic are unchanged.
+
+The caller adds hops its proven contacts shared, and only when the invoice's
+payee is the contact being paid. Known limits, the same as for hinted keysend:
+a sharer on the route learns the payment and can hold the HTLC until expiry; a
+stale or false share can make the route fail, so the caller retries once with
+the invoice's own hints when the hinted send fails before dispatch.
+
+    cargo test --offline --locked -p konsensus-lightning --lib bolt11_chains_contact_hops

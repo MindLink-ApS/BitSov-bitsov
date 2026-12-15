@@ -303,6 +303,8 @@ pub enum ControlEvent {
         bolt11: String,
         /// Payment hash (hex).
         payment_hash: String,
+        /// The peer's identity-signed binding of the invoice's payee key, if sent.
+        payee_binding: Option<crate::wire::InvoicePayeeBinding>,
     },
 
     /// Peer reported an error creating the invoice we requested.
@@ -369,11 +371,20 @@ pub enum ControlEvent {
         /// the session handler then records the key as unsigned and the
         /// payer refuses keysend to it.
         identity_sig: Vec<u8>,
+        /// The Lightning node key's signature naming `peer_id` as its holder's
+        /// identity (`konsensus_lightning::key_proof`). Empty from peers that
+        /// do not prove their key; the binding above is unaffected by it.
+        ln_key_sig: String,
+        route_hops: Vec<konsensus_core::traits::lightning::RouteHop>,
         /// M1b: privileged tag stamped from `conn.privileged` by the reader.
         /// `false` => the session handler DROPS this frame so a stranger cannot
         /// drive the durable onboarding write or queue an auto-channel open
         /// (spends our sats) before paying.
         privileged: bool,
+        /// The generation (`connected_since`) of the connection the frame
+        /// arrived on. A key verified from it is confirmed live on that
+        /// connection only ([`NoiseTransport::confirm_lightning_key`]).
+        generation: Instant,
     },
 
     // ── Real-time Signaling (KIND range 400–499) ──────────────────────────
@@ -716,12 +727,24 @@ struct TransportCtx {
     whitelist: SharedWhitelist,
     peers: PeerMap,
     banned_peers: BanMap,
-    incoming_tx: mpsc::Sender<UkmEnvelope>,
+    incoming_tx: mpsc::Sender<Arrival>,
     control_tx: mpsc::Sender<ControlEvent>,
     call_media_tx: mpsc::Sender<QueuedCallMedia>,
     media_ingress: Arc<media_ingress::MediaIngress>,
     /// Shared pre-Noise cookie secret, consulted when admission requires a cookie.
     cookie_keyring: Arc<cookie::CookieKeyring>,
+}
+
+/// An envelope with the connection it arrived on.
+///
+/// `privileged` is the connection's standing when its reader took the frame.
+/// A relayed envelope arrives on the relayer's connection, so `from_peer`
+/// differs from `envelope.sender`.
+#[derive(Debug)]
+pub struct Arrival {
+    pub envelope: UkmEnvelope,
+    pub from_peer: NodeId,
+    pub privileged: bool,
 }
 
 /// Noise_XX encrypted TCP transport.
@@ -741,9 +764,9 @@ pub struct NoiseTransport {
     /// Temporarily banned peers (exceeded frame validation budget).
     banned_peers: BanMap,
     /// Channel for incoming envelopes from all peer reader tasks.
-    incoming_tx: mpsc::Sender<UkmEnvelope>,
-    /// Receiver for incoming envelopes (consumed by `recv()`).
-    incoming_rx: Mutex<mpsc::Receiver<UkmEnvelope>>,
+    incoming_tx: mpsc::Sender<Arrival>,
+    /// Receiver for incoming envelopes (consumed by `recv()` / `recv_arrival()`).
+    incoming_rx: Mutex<mpsc::Receiver<Arrival>>,
     /// Channel for control events (session frames, connection lifecycle).
     control_tx: mpsc::Sender<ControlEvent>,
     /// Receiver for control events (consumed by `recv_control()`).
@@ -958,10 +981,7 @@ impl MessageTransport for NoiseTransport {
     }
 
     async fn recv(&self) -> Result<UkmEnvelope, TransportError> {
-        let mut rx = self.incoming_rx.lock().await;
-        rx.recv()
-            .await
-            .ok_or_else(|| TransportError::Other("transport shut down".into()))
+        self.recv_arrival().await.map(|arrival| arrival.envelope)
     }
 
     #[instrument(skip(self), fields(peer = %peer, addr = %addr))]
@@ -1147,9 +1167,7 @@ impl MessageTransport for NoiseTransport {
         drop(wl);
         let conn = self.peers.read().await.get(peer).map(Arc::clone);
         if let Some(conn) = conn {
-            let mut conn = conn.lock().await;
-            if !conn.privileged {
-                conn.privileged = true;
+            if conn.promote(peer, &self.control_tx).await {
                 info!(peer = %peer, "whitelisted a live connection: privileged without a reconnect");
             }
         }
@@ -1161,10 +1179,19 @@ impl MessageTransport for NoiseTransport {
         if wl.remove(peer) {
             info!(peer = %peer.to_hex(), "removed peer from transport whitelist");
         }
+        drop(wl);
+        let conn = self.peers.read().await.get(peer).map(Arc::clone);
+        if let Some(conn) = conn {
+            conn.drop_held_lightning_info().await;
+        }
     }
 
     async fn retain_peer(&self, peer: &NodeId) -> Option<Arc<()>> {
         self.retain_reconnect(peer)
+    }
+
+    fn peer_lightning_key_live(&self, peer: &NodeId, key: &str) -> bool {
+        self.live_lightning_key(peer).as_deref() == Some(key)
     }
 
     async fn reconnect_for(&self, peer: &NodeId, duration: Duration) {
@@ -1208,7 +1235,7 @@ mod tests {
          zoo zoo zoo zoo zoo zoo zoo zoo \
          zoo zoo zoo zoo zoo zoo zoo vote";
 
-    const TEST_MNEMONIC_C: &str =
+    pub(super) const TEST_MNEMONIC_C: &str =
         "letter advice cage absurd amount doctor acoustic avoid letter advice \
          cage absurd amount doctor acoustic avoid letter advice cage absurd \
          amount doctor acoustic bless";
@@ -2809,6 +2836,8 @@ mod tests {
                     ln_pubkey: "02".repeat(33),
                     ln_addr: None,
                     identity_sig: vec![],
+                    ln_key_sig: String::new(),
+                    route_hops: Vec::new(),
                 },
                 false,
             ),
@@ -4518,6 +4547,10 @@ mod reply_tests;
 
 #[cfg(test)]
 mod idle_regressions;
+#[cfg(test)]
+mod whitelist_race;
+#[cfg(test)]
+mod held_lightning_info;
 
 #[cfg(test)]
 mod connection_context_tests {

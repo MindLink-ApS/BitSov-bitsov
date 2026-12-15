@@ -52,6 +52,7 @@ async fn admission_case(
                 ))
                 .unwrap();
                 Some(InvoiceResponseData {
+                    payee_binding: None,
                     recipient: if wrong_recipient {
                         NodeId::from_hex(&"ff".repeat(32)).unwrap()
                     } else {
@@ -297,6 +298,7 @@ async fn lost_admission_response_never_pays_twice_but_explicit_non_dispatch_can_
                     ))
                     .unwrap();
                     Some(InvoiceResponseData {
+                        payee_binding: None,
                         recipient: peer,
                         bolt11: inv.bolt11,
                         payment_hash: inv.payment_hash,
@@ -390,6 +392,7 @@ async fn admission_invoice_time_case(future_timestamp: bool) {
                     ))
                     .unwrap();
                 Some(InvoiceResponseData {
+                    payee_binding: None,
                     recipient: peer,
                     payment_hash: invoice.payment_hash().to_string(),
                     bolt11: invoice.to_string(),

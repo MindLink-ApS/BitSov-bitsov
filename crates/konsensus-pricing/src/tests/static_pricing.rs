@@ -190,10 +190,34 @@ async fn call_offer_uses_call_msat_and_is_advertised_per_kind() {
     let table = crate::peer_prices::build_price_table(&e).await;
     assert_eq!(table["realtime_signaling"], 50);
     assert_eq!(table["kind:400"], 25_000);
-    // No override, no per-kind entry.
+    // Equal to its category's, it is still published under its own key: a
+    // sender never prices a call offer at the category's tariff.
     let same = StaticPricingEngine::new(StaticPricingConfig { call_msat: 50, ..Default::default() });
-    assert!(!crate::peer_prices::build_price_table(&same).await.contains_key("kind:400"));
+    assert_eq!(crate::peer_prices::build_price_table(&same).await["kind:400"], 50);
     assert_eq!(same.category_price_overrides(), Some(vec![KIND_LONGFORM, KIND_CALL_BLOCK]));
+}
+
+/// One list: the kinds a sender never prices at its category's tariff are
+/// exactly the kinds this engine can give a tariff of their own.
+#[tokio::test]
+async fn own_tariff_kinds_are_the_kinds_the_engine_can_override() {
+    let every = StaticPricingEngine::new(StaticPricingConfig {
+        chat_msat: 10, longform_msat: 11, realtime_signal_msat: 50, call_msat: 51, call_block_msat: 52,
+        ..Default::default()
+    });
+    assert_eq!(every.category_price_overrides(), Some(OWN_TARIFF_KINDS.to_vec()));
+    let none = StaticPricingEngine::new(StaticPricingConfig {
+        chat_msat: 10, longform_msat: 10, realtime_signal_msat: 50, call_msat: 50, call_block_msat: 50,
+        ..Default::default()
+    });
+    assert_eq!(none.category_price_overrides(), Some(vec![]));
+    // Every one is published, overridden or not.
+    for engine in [&every, &none] {
+        let table = crate::peer_prices::build_price_table(engine).await;
+        for kind in OWN_TARIFF_KINDS {
+            assert_eq!(table[&crate::peer_prices::kind_key(kind)], engine.get_price_msat(kind).await.unwrap(), "kind {kind}");
+        }
+    }
 }
 
 #[test]

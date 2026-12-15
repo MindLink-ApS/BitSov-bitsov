@@ -527,6 +527,7 @@ async fn handle_incoming(
     {
         return Ok(());
     }
+    let privileged = conn.privileged_after_register(&peer_node_id, &ctx.whitelist).await;
 
     // Spawn reader task
     spawn_reader_task(peer_node_id, reader, conn, ctx.clone());

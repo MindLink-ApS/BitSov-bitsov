@@ -148,18 +148,24 @@ fn starter_and_lightning_info_strings_reject_one_byte_past_the_cap() {
         ln_pubkey: "k".repeat(MAX_LN_PUBKEY_BYTES),
         ln_addr: Some("a".repeat(MAX_LN_ADDR_BYTES - ":9735".len()) + ":9735"),
         identity_sig: vec![],
+        ln_key_sig: String::new(),
+        route_hops: Vec::new(),
     };
     assert!(decodes(&info));
     let over_key = Frame::LightningInfo {
         ln_pubkey: "k".repeat(MAX_LN_PUBKEY_BYTES + 1),
         ln_addr: None,
         identity_sig: vec![],
+        ln_key_sig: String::new(),
+        route_hops: Vec::new(),
     };
     assert!(!decodes(&over_key));
     let over_addr = Frame::LightningInfo {
         ln_pubkey: pubkey,
         ln_addr: Some("a".repeat(MAX_LN_ADDR_BYTES + 1)),
         identity_sig: vec![],
+        ln_key_sig: String::new(),
+        route_hops: Vec::new(),
     };
     assert!(!decodes(&over_addr));
 }
@@ -181,6 +187,8 @@ fn starter_status_null_strings_and_lightning_info_without_addr_still_decode() {
         ln_pubkey: "02".repeat(33),
         ln_addr: None,
         identity_sig: vec![],
+        ln_key_sig: String::new(),
+        route_hops: Vec::new(),
     };
     let decoded = Frame::from_bytes(&info.to_bytes().unwrap()).unwrap();
     assert!(matches!(
@@ -233,6 +241,8 @@ fn lightning_address_accepts_maximum_dns_hostname_and_five_digit_port() {
         ln_pubkey: "02".repeat(33),
         ln_addr: Some(addr),
         identity_sig: vec![],
+        ln_key_sig: String::new(),
+        route_hops: Vec::new(),
     }));
 }
 
@@ -296,4 +306,31 @@ fn frame_depth_guard_counts_containers_but_not_escaped_string_contents() {
     let value = "\"\\[{]}".repeat(256);
     let json = serde_json::json!({"LightningInfo": {"ln_pubkey": "02", "ignored": value}});
     assert!(Frame::from_bytes(&serde_json::to_vec(&json).unwrap()).is_ok());
+}
+
+#[test]
+fn lightning_info_route_hops_wire_contract() {
+    let hop = serde_json::json!({"src": "03".repeat(33), "scid": 42,
+        "fee_base_msat": 10, "fee_ppm": 1000, "cltv_expiry_delta": 72,
+        "htlc_minimum_msat": 1, "htlc_maximum_msat": 500000});
+    let decode = |hops: serde_json::Value| {
+        let value = serde_json::json!({"LightningInfo": {"ln_pubkey": "02".repeat(33),
+            "route_hops": hops, "unknown": {"future": true}}});
+        Frame::from_bytes(&serde_json::to_vec(&value).unwrap())
+    };
+    let decoded = decode(serde_json::json!(vec![hop.clone(); 16])).unwrap();
+    let roundtrip: serde_json::Value =
+        serde_json::from_slice(&decoded.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        roundtrip["LightningInfo"]["route_hops"],
+        serde_json::json!(vec![hop.clone(); 16])
+    );
+    assert!(decode(serde_json::json!(vec![hop.clone(); 17])).is_err());
+    let mut long = hop;
+    long["src"] = serde_json::json!("x".repeat(MAX_LN_PUBKEY_BYTES + 1));
+    assert!(decode(serde_json::json!([long])).is_err());
+    let empty = decode(serde_json::json!([])).unwrap();
+    assert!(!String::from_utf8(empty.to_bytes().unwrap())
+        .unwrap()
+        .contains("route_hops"));
 }

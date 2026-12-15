@@ -23,6 +23,9 @@ pub(crate) struct Runtime {
 	background_tasks: Mutex<JoinSet<()>>,
 	cancellable_background_tasks: Mutex<CancellableBackgroundTasks>,
 	background_processor_task: Mutex<Option<JoinHandle<()>>>,
+	/// Counts every `spawn_blocking` closure until it returns. Dropping or aborting the
+	/// `JoinHandle` does not stop a blocking closure, so this is the only way to know it ended.
+	blocking_tasks: TaskTracker,
 	logger: Arc<Logger>,
 }
 
@@ -65,6 +68,7 @@ impl Runtime {
 			background_tasks,
 			cancellable_background_tasks,
 			background_processor_task,
+			blocking_tasks: TaskTracker::new(),
 			logger,
 		})
 	}
@@ -80,6 +84,7 @@ impl Runtime {
 			background_tasks,
 			cancellable_background_tasks,
 			background_processor_task,
+			blocking_tasks: TaskTracker::new(),
 			logger,
 		}
 	}
@@ -167,7 +172,22 @@ impl Runtime {
 		R: Send + 'static,
 	{
 		let handle = self.handle();
-		handle.spawn_blocking(func)
+		let token = self.blocking_tasks.token();
+		handle.spawn_blocking(move || {
+			let _token = token;
+			func()
+		})
+	}
+
+	/// Waits up to `timeout` for every closure passed to [`Self::spawn_blocking`] to return, and
+	/// says whether they all did. Blocking closures cannot be aborted, only waited for.
+	pub fn wait_on_blocking_tasks(&self, timeout: Duration) -> bool {
+		self.blocking_tasks.close();
+		let tracker = self.blocking_tasks.clone();
+		let finished =
+			self.block_on(async move { tokio::time::timeout(timeout, tracker.wait()).await.is_ok() });
+		self.blocking_tasks.reopen();
+		finished
 	}
 
 	pub fn block_on<F: Future>(&self, future: F) -> F::Output {
@@ -196,6 +216,15 @@ impl Runtime {
 	}
 
 	pub fn wait_on_background_tasks(&self) {
+		let _ = self.wait_on_background_tasks_and_join(None);
+	}
+
+	/// Like [`Self::wait_on_background_tasks`], and, with `join_timeout`, also waits up to that
+	/// long for the tasks it had to abort to end. An abort takes effect only at a task's next
+	/// `.await`, so a task in the middle of synchronous work (persisting through a store, say)
+	/// keeps running after it. Returns whether every task ended; always `true` without
+	/// `join_timeout`, which does not wait for aborted tasks.
+	pub fn wait_on_background_tasks_and_join(&self, join_timeout: Option<Duration>) -> bool {
 		let mut tasks = core::mem::take(&mut *self.background_tasks.lock().unwrap());
 		debug_assert!(tasks.len() > 0, "Expected some background_tasks");
 		self.block_on(async {
@@ -215,7 +244,7 @@ impl Runtime {
 					},
 					Ok(None) => {
 						log_debug!(self.logger, "Stopped all background tasks");
-						break;
+						return true;
 					},
 					Err(e) => {
 						tasks.abort_all();
@@ -224,6 +253,21 @@ impl Runtime {
 					},
 				}
 			}
+			let Some(join_timeout) = join_timeout else { return true };
+			let joined = tokio::time::timeout(join_timeout, async {
+				while tasks.join_next().await.is_some() {}
+			})
+			.await
+			.is_ok();
+			if !joined {
+				log_error!(
+					self.logger,
+					"{} aborted background task(s) still running after {:?}",
+					tasks.len(),
+					join_timeout
+				);
+			}
+			joined
 		})
 	}
 
@@ -454,5 +498,109 @@ mod tests {
 			)
 		});
 		assert!(dropped, "dropping the runtime should cancel tracked tasks");
+	}
+
+	#[test]
+	fn blocking_closure_is_waited_for_after_its_handle_is_aborted() {
+		// What a stop meets: the task awaiting a blocking sync is aborted, but the closure
+		// keeps running and still holds what it borrowed.
+		use std::sync::atomic::{AtomicBool, Ordering};
+
+		let runtime = test_runtime();
+		let (release, released) = std::sync::mpsc::channel::<()>();
+		let (running, is_running) = std::sync::mpsc::channel::<()>();
+		let finished = Arc::new(AtomicBool::new(false));
+		let flag = Arc::clone(&finished);
+		let handle = runtime.spawn_blocking(move || {
+			running.send(()).expect("the test waits for the closure to start");
+			released.recv().expect("the test releases the closure");
+			flag.store(true, Ordering::SeqCst);
+		});
+		// Aborting before the closure starts would cancel it outright; a sync in flight has started.
+		is_running.recv_timeout(Duration::from_secs(5)).expect("closure started");
+		handle.abort();
+		drop(handle);
+
+		assert!(
+			!runtime.wait_on_blocking_tasks(Duration::from_millis(200)),
+			"a closure still running must not count as finished"
+		);
+		assert!(!finished.load(Ordering::SeqCst));
+		release.send(()).expect("closure is waiting");
+		assert!(runtime.wait_on_blocking_tasks(Duration::from_secs(5)));
+		assert!(finished.load(Ordering::SeqCst), "the wait returned before the closure did");
+	}
+
+	#[test]
+	fn blocking_closure_is_waited_for_past_the_task_shutdown_timeout() {
+		// Longer than the background-task shutdown timeout, within the failed-start bound.
+		let runtime = test_runtime();
+		let run_for = Duration::from_secs(BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS + 1);
+		let started = std::time::Instant::now();
+		drop(runtime.spawn_blocking(move || std::thread::sleep(run_for)));
+		assert!(runtime.wait_on_blocking_tasks(Duration::from_secs(
+			crate::config::FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS
+		)));
+		assert!(started.elapsed() >= run_for, "returned after {:?}", started.elapsed());
+	}
+
+	#[test]
+	fn blocking_closures_spawned_after_a_wait_are_tracked() {
+		let runtime = test_runtime();
+		assert!(runtime.wait_on_blocking_tasks(Duration::from_millis(10)), "nothing is running");
+		let (release, released) = std::sync::mpsc::channel::<()>();
+		drop(runtime.spawn_blocking(move || {
+			let _ = released.recv();
+		}));
+		assert!(!runtime.wait_on_blocking_tasks(Duration::from_millis(100)));
+		release.send(()).expect("closure is waiting");
+		assert!(runtime.wait_on_blocking_tasks(Duration::from_secs(5)));
+	}
+
+	/// A background task that persists synchronously (no `.await` inside the write) and is still
+	/// writing when the shutdown timeout aborts it.
+	fn spawn_synchronous_writer(
+		runtime: &Runtime, write: impl FnOnce() + Send + 'static,
+	) -> Arc<std::sync::atomic::AtomicBool> {
+		let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let (running, is_running) = std::sync::mpsc::channel::<()>();
+		let done = Arc::clone(&written);
+		runtime.spawn_background_task(async move {
+			let _ = running.send(());
+			write();
+			done.store(true, std::sync::atomic::Ordering::SeqCst);
+			// The abort lands here, at the first `.await` after the write.
+			std::future::pending::<()>().await;
+		});
+		is_running.recv().expect("the task started");
+		written
+	}
+
+	#[test]
+	fn synchronous_work_in_an_aborted_task_is_joined() {
+		let runtime = test_runtime();
+		let write_for = Duration::from_secs(BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS + 2);
+		let written = spawn_synchronous_writer(&runtime, move || std::thread::sleep(write_for));
+		let started = std::time::Instant::now();
+		assert!(runtime.wait_on_background_tasks_and_join(Some(Duration::from_secs(
+			crate::config::FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS
+		))));
+		assert!(
+			written.load(std::sync::atomic::Ordering::SeqCst),
+			"returned after {:?} while the aborted task was still writing",
+			started.elapsed()
+		);
+	}
+
+	#[test]
+	fn an_aborted_task_still_writing_after_the_join_timeout_is_reported() {
+		let runtime = test_runtime();
+		let (release, released) = std::sync::mpsc::channel::<()>();
+		let written = spawn_synchronous_writer(&runtime, move || {
+			let _ = released.recv();
+		});
+		assert!(!runtime.wait_on_background_tasks_and_join(Some(Duration::from_millis(200))));
+		assert!(!written.load(std::sync::atomic::Ordering::SeqCst));
+		release.send(()).expect("the write is waiting");
 	}
 }

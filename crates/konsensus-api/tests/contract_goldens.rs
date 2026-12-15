@@ -312,6 +312,7 @@ async fn status_stun_absent_matches_golden() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         introduction: IntroductionSettings::fixed(Some("regtest"), None),
         ..(*common::test_state()).clone()
     });

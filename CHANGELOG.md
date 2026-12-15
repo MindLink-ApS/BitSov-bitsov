@@ -24,6 +24,36 @@ also live on the corresponding GitHub pre-release pages.
   tariff differs from its category's (such as long-form mail), so one kind is
   never paid at a sibling kind's tariff. See
   `docs/PAID_SEND_CAPS.md`.
+- A contact's invoice is now paid only to a Lightning key the contact's
+  identity signed. Every invoice a node issues to a peer (admission, message,
+  call block, call hangup) carries an optional `payee_binding` (the same
+  signature as `LightningInfo`). The payer verifies it against the contact it
+  is paying, requires the invoice to pay that key and records it as the
+  contact's invoice-bound key (a different signed key replaces an older one,
+  logged as a rotation). An invoice-bound key is used only to check later
+  invoices: keysend still targets only a key from `LightningInfo`, which a
+  node sends only to peers it privileges, so a contact's admission checks are
+  never skipped. An invoice without a binding is paid only to a signed key
+  already on record; otherwise it is refused with 503 and the existing
+  "contact must update" reason, and nothing is paid. Until now a contact
+  could name any payee, first contact included. New switch `[payments] allow_unbound_invoice_payee` (off by
+  default) pays such invoices from contacts that have not updated yet, with a
+  warning and a count per payment; it never lets an invalid binding, another
+  connection's answer or a different payee through. The owner decides when the
+  switch is removed. `GET /api/v1/membrane` adds `invoice_payee` counts.
+- Route paid messages over private channel hops shared by settled contacts whose Lightning keys prove their identities, with bounded search and per-contact retries.
+- Add `docs/VERIFY-A-RELEASE.md`, a step-by-step guide for someone outside the
+  project to check a node release: the signature and checksums, the signed tag,
+  and a rebuild from source compared byte for byte with the published binary.
+  The checking scripts run from a main-branch checkout and the source is a
+  separate clone of the tag, so the guide also works for releases older than
+  it. `scripts/rebuild-compare.sh --source <tag-checkout> <SHA256SUMS>
+  <target>` builds with the tag's own recipe and prints `MATCH` or `MISMATCH`;
+  it refuses a checkout with local changes, a HEAD that is not exactly one tag,
+  and a binary already present in the ignored `target/`.
+  `scripts/test-rebuild-compare.sh` (offline) and
+  `scripts/test-verify-guide-tag.sh` (against the real `v0.3.0-rc25` and
+  `v0.3.0-rc26` tags) run in CI.
 - On a box that reads its password from a file or descriptor with `[pairing]
   unattended_device_approvals = true`, the enrolled owner devices are now the
   approval root, not the password: every owner device added or removed after
@@ -73,6 +103,17 @@ also live on the corresponding GitHub pre-release pages.
   (`max_hold_msat`); a call covers at most 240 minutes in all. A refused
   renewal changes nothing, and the call ends at its paid boundary with
   `duration_cap` as before. No migration and no wire change.
+- `LightningInfo` carries an optional Lightning key proof (`ln_key_sig`):
+  the Lightning node key's own signature, in the Lightning signed-message
+  format, over `bitsov-lightning-key-proof/v1\0 || identity node id ||
+  Lightning key (lowercase hex)`. Where the existing identity signature says
+  the identity claims the key, the proof says the key's holder names that
+  identity, so no other identity can reuse it. A node with the embedded (LDK)
+  backend sends it; others send none. On receipt the key is recorded as
+  proven for that peer only when both signatures verify for the same key, and
+  any later announcement without a valid proof removes it. Nothing reads it
+  yet: what is paid, and how, is unchanged. Nodes that predate it ignore the
+  field. No migration: proofs are kept in memory only.
 - Fresh Full `init` and `restore` start on the owner's own chain tip: `[chain]
   backend = "bitcoind"` on loopback with the Core RPC port and cookie path of
   the chosen `--network` (signet `38332` and `signet/.cookie`, regtest

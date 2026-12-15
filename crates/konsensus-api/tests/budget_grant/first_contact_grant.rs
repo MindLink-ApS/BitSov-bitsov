@@ -133,6 +133,7 @@ async fn stranger_with_first_expiry(message_msat: u64, establish: bool, first_ex
             ))
             .unwrap();
             Some(InvoiceResponseData {
+                payee_binding: None,
                 recipient: peer,
                 bolt11: inv.bolt11,
                 payment_hash: inv.payment_hash,

@@ -1903,3 +1903,154 @@ fn a_store_from_before_the_paid_identity_record_still_refuses_replays() {
         assert_eq!(live_window(&f).budget.unwrap().used_msat, used, "no second debit");
     }
 }
+
+/// What the box holds in memory and what a restart would load agree.
+fn memory_matches_disk(f: Fixture) -> Fixture {
+    let held = f.svc.snapshot();
+    // The disk as written, read before the reopen: opening the store observes
+    // the time again (its sweep), which may be a second later than `held`, so
+    // a reopened mark is not the disk's mark.
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(f.svc.dir().join("clients.json")).unwrap()).unwrap();
+    let f = reopen_with(f, true);
+    let loaded = f.svc.snapshot();
+    assert_eq!(loaded.grants, held.grants, "grants in memory and on disk");
+    // `observed_at` is a clock high-water mark that memory raises on access
+    // and saves on the next write. The disk is never ahead of memory and lags
+    // it by at most the one second a check can cross; a reopen may raise the
+    // mark, never lower it. Every other field must match.
+    let mut loaded_allowances = loaded.allowances.clone();
+    for (client, a) in loaded_allowances.iter_mut() {
+        let h = held.allowances.get(client).map_or(a.observed_at, |h| h.observed_at);
+        let disk = raw["allowances"][client.as_str()]["observed_at"].as_i64().expect("clock mark on disk");
+        assert!(disk <= h, "disk clock mark {disk} ahead of memory {h} for {client}");
+        assert!(h - disk <= 1, "disk clock mark {disk} lags memory {h} for {client}");
+        assert!(a.observed_at >= disk, "a reopen lowered the clock mark for {client}");
+        a.observed_at = h;
+    }
+    assert_eq!(loaded_allowances, held.allowances, "allowances in memory and on disk");
+    f
+}
+
+/// A window whose write stopped after its rename is on disk: it is kept in
+/// force here, reported as maybe saved (not failed), and a restart loads the
+/// same state, so nothing reported as failed comes back.
+#[test]
+fn a_creation_stopped_after_its_rename_is_kept_and_reported_as_maybe_saved() {
+    let f = day_fixture(true, DAY);
+    fail_next_write(PersistFault::AfterRename);
+    let attempt = f.svc.create_budget_elevation_request(&f.client, vec![Scope::Spend], Some(proposal(400_000, 300_000)));
+    assert!(matches!(attempt, Err(PairingError::MaybeSaved(_))), "{attempt:?}");
+    // Checked before any access: the next one does the owed write.
+    assert!(f.svc.store_unsaved(), "the directory sync is owed");
+    assert_eq!(allowance_grants(&f).len(), 1, "kept in force, as on disk");
+    assert!(!f.svc.store_unsaved(), "the next access wrote it again");
+    let f = memory_matches_disk(f);
+    assert_eq!(allowance_grants(&f).len(), 1);
+}
+
+/// A draw whose write stopped after its rename is undone here (its caller
+/// sends nothing), and the next write takes the undo to disk, so a restart
+/// does not load a debit that was never sent.
+#[test]
+fn a_draw_stopped_after_its_rename_is_undone_on_disk_by_the_next_write() {
+    let f = day_fixture(true, DAY);
+    ask(&f, proposal(400_000, 300_000)).unwrap();
+    let before = f.svc.snapshot();
+    fail_next_write(PersistFault::AfterRename);
+    let refused = ln_payment(&f, "stopped", 100_000);
+    assert!(
+        matches!(&refused, Err(BudgetRefusal::Ledger(m)) if m.starts_with("not saved yet")),
+        "an undone draw is not saved, not maybe saved: {refused:?}"
+    );
+    // Checked before any access: the next one takes the undo to disk.
+    assert!(f.svc.store_unsaved(), "the disk is ahead of memory");
+    assert_eq!(f.svc.snapshot().grants, before.grants, "undone in memory");
+    assert!(!f.svc.store_unsaved(), "the next access wrote the undo");
+    memory_matches_disk(f);
+}
+
+/// A revoke whose write stopped after its rename may be on disk: it is in
+/// force here, still owed until a clean write proves it, and after that write
+/// a restart loads it revoked.
+#[test]
+fn a_revoke_that_may_have_been_saved_is_owed_until_a_clean_write() {
+    let f = day_fixture(true, DAY);
+    ask(&f, proposal(400_000, 300_000)).unwrap();
+    fail_next_write(PersistFault::AfterRename);
+    let revoked = f.svc.revoke_grants(Some(&f.client));
+    assert!(matches!(revoked, Err(PairingError::MaybeSaved(_))), "{revoked:?}");
+    assert!(f.svc.store_unsaved(), "owed until a clean write");
+    assert!(f.svc.grant_view_for(&f.client).is_none(), "in force here");
+    f.svc.prune_expired_grants().unwrap();
+    assert!(!f.svc.store_unsaved(), "a clean write clears it");
+    let f = memory_matches_disk(f);
+    assert!(f.svc.grant_view_for(&f.client).is_none(), "revoked after a restart");
+}
+
+/// A pairing ticket's allowance whose write stopped after its rename is kept
+/// (the pairing itself was written first), and a restart loads the same.
+#[test]
+fn a_ticket_allowance_stopped_after_its_rename_is_kept() {
+    PERSIST_FAULT_SKIP.with(|n| n.set(1));
+    fail_next_write(PersistFault::AfterRename);
+    let f = fixture(true, true, Some(terms()));
+    PERSIST_FAULT_SKIP.with(|n| n.set(0));
+    assert!(PERSIST_FAULT.with(|x| x.get()).is_none(), "the fault fired, on the allowance's write");
+    assert!(f.svc.snapshot().allowances.contains_key(&f.client), "kept here");
+    let f = memory_matches_disk(f);
+    assert!(f.svc.snapshot().allowances.contains_key(&f.client), "the same after a restart");
+}
+
+/// The window an undone draw leaves: its write stopped after the rename, so
+/// until the next write the disk may still hold the debit. A restart inside
+/// that window can only count more spent than memory did, never less, so
+/// what is left to spend after it is never more than before the draw.
+#[test]
+fn a_restart_before_an_undone_draw_is_rewritten_never_frees_more_to_spend() {
+    let f = day_fixture(true, DAY);
+    ask(&f, proposal(400_000, 300_000)).unwrap();
+    let before = day_total(&f);
+    fail_next_write(PersistFault::AfterRename);
+    assert!(ln_payment(&f, "stopped", 100_000).is_err());
+    // No further access: restart straight away, inside the window.
+    let f = reopen_with(f, true);
+    assert!(day_total(&f) >= before, "counted spent after restart {} < before {before}", day_total(&f));
+}
+
+/// The anti-rollback clock survives a restart: an allowance the node saw
+/// close at a later time T stays closed when the node comes back with its
+/// clock an hour before T, because T was written to disk and `until` is
+/// compared against it.
+#[test]
+fn an_allowance_seen_closed_stays_closed_after_a_restart_with_the_clock_set_back() {
+    let real = now();
+    let until = real + 1_800;
+    let seen = until + 1_800;
+    let f = fixture(true, true, Some(AllowanceTerms { until, ..terms() }));
+    let open_at = |f: &Fixture, at: i64| {
+        let mut inner = f.svc.lock();
+        let client = inner.file.clients.iter().find(|c| c.client_id == f.client).unwrap().clone();
+        f.svc
+            .open_allowance_window(&mut inner, &client, &[Scope::Spend], &proposal(1_000, 1_000), at)
+            .unwrap()
+            .map(|op| op.op_id)
+    };
+    // Observed at T, after `until`: closed.
+    assert_eq!(open_at(&f, seen), Err(NoWindow::Ended));
+    // A clean write, then the disk holds T.
+    {
+        let mut inner = f.svc.lock();
+        f.svc.persist(&mut inner.file).unwrap();
+    }
+    let on_disk = PairingService::open(f._dir.path(), "identity".into(), true).unwrap();
+    assert!(on_disk.lock().file.allowances[&f.client].observed_at >= seen, "T is on disk");
+    drop(on_disk);
+    // Restart with the clock an hour before T (before `until`): still closed.
+    let f = reopen(f, true, true);
+    let back = seen - 3_600;
+    assert!(back < until, "the set-back clock alone would reopen it");
+    assert_eq!(open_at(&f, back), Err(NoWindow::Ended));
+    assert!(!ledger(&f).is_live(back), "closed by the clock it saw, not the clock it reads");
+    assert!(allowance_grants(&f).is_empty(), "no window opened");
+}

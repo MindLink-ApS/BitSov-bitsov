@@ -127,6 +127,7 @@ pub use chain::{BitcoindCredentialsReload, BitcoindNetworkMismatch};
 use chain::ChainSource;
 use config::{
 	default_user_config, may_announce_channel, AsyncPaymentsRole, ChannelConfig, Config,
+	FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS,
 	MAX_CONCURRENT_INBOUND_CONNECTIONS, NODE_ANN_BCAST_INTERVAL, PEER_RECONNECTION_INTERVAL,
 	RGS_SYNC_INTERVAL,
 };
@@ -468,15 +469,18 @@ impl Node {
 			let mut bind_addrs = Vec::with_capacity(listening_addresses.len());
 
 			for listening_addr in listening_addresses {
-				let resolved_address = listening_addr.to_socket_addrs().map_err(|e| {
-					log_error!(
-						self.logger,
-						"Unable to resolve listening address: {:?}. Error details: {}",
-						listening_addr,
-						e,
-					);
-					Error::InvalidSocketAddress
-				})?;
+				let resolved_address = match listening_addr.to_socket_addrs() {
+					Ok(resolved_address) => resolved_address,
+					Err(e) => {
+						log_error!(
+							self.logger,
+							"Unable to resolve listening address: {:?}. Error details: {}",
+							listening_addr,
+							e,
+						);
+						return Err(self.stop_failed_start(Error::InvalidSocketAddress));
+					},
+				};
 
 				bind_addrs.extend(resolved_address);
 			}
@@ -505,7 +509,11 @@ impl Node {
 				}
 
 				Ok(listeners)
-			})?;
+			});
+			let listeners = match listeners {
+				Ok(listeners) => listeners,
+				Err(e) => return Err(self.stop_failed_start(e)),
+			};
 
 			// Shared by all listeners, so the limit holds across listening addresses.
 			let connection_slots =
@@ -794,6 +802,50 @@ impl Node {
 		log_info!(self.logger, "Startup complete.");
 		*is_running_lock = true;
 		Ok(())
+	}
+
+	/// Undoes a `start()` that fails after spawning its background tasks.
+	///
+	/// `start()` spawns the wallet sync and other tasks before it binds the listening port, and
+	/// marks the node running only at the end. A later error would otherwise return with those
+	/// tasks alive: `stop()` and `Drop` see a node that is not running and return early, and the
+	/// tasks keep a wallet, ChannelManager and ChainMonitor alive beside any new node on the same
+	/// store. This sends the stop signal and ends them the way `stop()` does. The background
+	/// processor is spawned only after the last fallible step, so it is not running yet.
+	///
+	/// Aborting a task does not stop blocking work it started: Electrum's syncs run in
+	/// `spawn_blocking` and hold the wallet, ChannelManager and ChainMonitor until they return,
+	/// and may persist through them. Aborting an async task likewise lands only at its next
+	/// `.await`, so synchronous work inside it runs on. So this also waits for every aborted task
+	/// to end and every blocking task to return. If either is still running after
+	/// [`FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS`], it returns [`Error::StartCleanupTimeout`]
+	/// instead of `error`: this node's storage must not be opened again in this process.
+	///
+	/// The chain source is left started, so a later `start()` on this node keeps the transactions
+	/// and outputs its channel monitors registered with it.
+	fn stop_failed_start(&self, error: Error) -> Error {
+		log_error!(self.logger, "Startup failed after spawning background tasks; stopping them.");
+		let _ = self.stop_sender.send(());
+		self.runtime.abort_cancellable_background_tasks();
+		self.peer_manager.disconnect_all_peers();
+		// One deadline for both kinds of leftover work: the async tasks that had to be aborted
+		// (an abort lands only at their next `.await`, so synchronous work in them, such as
+		// persisting, runs on) and the blocking closures.
+		let drain = Duration::from_secs(FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS);
+		let started = Instant::now();
+		let joined = self.runtime.wait_on_background_tasks_and_join(Some(drain));
+		let drained = self.runtime.wait_on_blocking_tasks(drain.saturating_sub(started.elapsed()));
+		if !(joined && drained) {
+			log_error!(
+				self.logger,
+				"Work from the failed start is still running after {}s (aborted tasks done: {}, blocking tasks done: {}); this node's storage is not safe to open again in this process.",
+				FAILED_START_BLOCKING_DRAIN_TIMEOUT_SECS,
+				joined,
+				drained
+			);
+			return Error::StartCleanupTimeout;
+		}
+		error
 	}
 
 	/// Disconnects all peers, stops all running background tasks, and shuts down [`Node`].

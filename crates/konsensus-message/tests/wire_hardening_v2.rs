@@ -203,11 +203,12 @@ fn invoice_response_roundtrip() {
         bolt11: "lnbc10n1pj...long_bolt11_string".to_string(),
         payment_hash: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
             .to_string(),
+        payee_binding: None,
     };
     let encoded = encode_frame(&frame).unwrap();
     let (decoded, _) = decode_frame(&encoded).unwrap().unwrap();
     match decoded {
-        Frame::InvoiceResponse { request_id, bolt11, payment_hash } => {
+        Frame::InvoiceResponse { request_id, bolt11, payment_hash, .. } => {
             assert_eq!(request_id, "req-roundtrip");
             assert!(bolt11.starts_with("lnbc"));
             assert_eq!(payment_hash.len(), 64);

@@ -14,9 +14,12 @@ use std::sync::{Arc, RwLock};
 use bitcoin::hashes::sha256::Hash as Sha256;
 use bitcoin::hashes::Hash;
 use lightning::ln::channelmanager::{
-	Bolt11InvoiceParameters, Bolt11PaymentError, PaymentId, Retry, RetryableSendFailure,
+	Bolt11InvoiceParameters, Bolt11PaymentError, PaymentId, RecipientOnionFields, Retry,
+	RetryableSendFailure,
 };
-use lightning::routing::router::{PaymentParameters, RouteParameters, RouteParametersConfig};
+use lightning::routing::router::{
+	PaymentParameters, RouteHint, RouteParameters, RouteParametersConfig,
+};
 use lightning_invoice::{
 	Bolt11Invoice as LdkBolt11Invoice, Bolt11InvoiceDescription as LdkBolt11InvoiceDescription,
 };
@@ -178,6 +181,115 @@ impl Bolt11Payment {
 				}
 			},
 		}
+	}
+
+	/// [`Self::send`] with `extra_hints` appended to the invoice's own route hints.
+	///
+	/// Everything else is taken from the invoice as [`Self::send`] takes it: payee, amount,
+	/// payment hash (also the payment id), payment secret and metadata, final CLTV delta,
+	/// expiry and features, plus the route parameter overrides including the routing-fee
+	/// ceiling and the duplicate-payment guard. The invoice's hints are never removed. Empty
+	/// `extra_hints` behave exactly as [`Self::send`].
+	pub fn send_with_extra_route_hints(
+		&self, invoice: &Bolt11Invoice, route_parameters: Option<RouteParametersConfig>,
+		extra_hints: Vec<RouteHint>,
+	) -> Result<PaymentId, Error> {
+		if extra_hints.is_empty() {
+			return self.send(invoice, route_parameters);
+		}
+		if !*self.is_running.read().unwrap() {
+			return Err(Error::NotRunning);
+		}
+
+		let invoice = maybe_deref(invoice);
+		let payment_hash = PaymentHash(invoice.payment_hash().to_byte_array());
+		let payment_id = PaymentId(invoice.payment_hash().to_byte_array());
+		if let Some(payment) = self.payment_store.get(&payment_id) {
+			if payment.status == PaymentStatus::Pending
+				|| payment.status == PaymentStatus::Succeeded
+			{
+				log_error!(self.logger, "Payment error: an invoice must not be paid twice.");
+				return Err(Error::DuplicatePayment);
+			}
+		}
+		let config = route_parameters.or(self.config.route_parameters).unwrap_or_default();
+		let route_params = Self::route_params_with_extra_hints(invoice, config, extra_hints)
+			.map_err(|e| {
+				log_error!(self.logger, "Failed to send payment: invalid invoice parameters.");
+				e
+			})?;
+		let amount_msat = route_params.final_value_msat;
+		let payment_secret = Some(*invoice.payment_secret());
+		let mut recipient_onion = RecipientOnionFields::secret_only(*invoice.payment_secret());
+		recipient_onion.payment_metadata = invoice.payment_metadata().cloned();
+		let kind = PaymentKind::Bolt11 { hash: payment_hash, preimage: None, secret: payment_secret };
+
+		match self.channel_manager.send_payment(
+			payment_hash,
+			recipient_onion,
+			payment_id,
+			route_params,
+			Retry::Timeout(LDK_PAYMENT_RETRY_TIMEOUT),
+		) {
+			Ok(()) => {
+				let payee_pubkey = invoice.recover_payee_pub_key();
+				log_info!(self.logger, "Initiated sending {}msat to {}", amount_msat, payee_pubkey);
+				let payment = PaymentDetails::new(
+					payment_id,
+					kind,
+					Some(amount_msat),
+					None,
+					PaymentDirection::Outbound,
+					PaymentStatus::Pending,
+				);
+				self.payment_store.insert(payment)?;
+				Ok(payment_id)
+			},
+			Err(e) => {
+				log_error!(self.logger, "Failed to send payment: {:?}", e);
+				match e {
+					RetryableSendFailure::DuplicatePayment => Err(Error::DuplicatePayment),
+					_ => {
+						let payment = PaymentDetails::new(
+							payment_id,
+							kind,
+							Some(amount_msat),
+							None,
+							PaymentDirection::Outbound,
+							PaymentStatus::Failed,
+						);
+						self.payment_store.insert(payment)?;
+						Err(Error::PaymentSendingFailed)
+					},
+				}
+			},
+		}
+	}
+
+	/// The route parameters [`Self::send_with_extra_route_hints`] pays with: those
+	/// `ChannelManager::pay_for_bolt11_invoice` builds from the invoice (payee, features,
+	/// final CLTV delta, expiry, amount) and `config` (including the routing-fee ceiling),
+	/// with `extra_hints` appended after the invoice's own route hints. Zero-amount
+	/// invoices are refused.
+	pub fn route_params_with_extra_hints(
+		invoice: &LdkBolt11Invoice, config: RouteParametersConfig, extra_hints: Vec<RouteHint>,
+	) -> Result<RouteParameters, Error> {
+		let amount_msat = invoice.amount_milli_satoshis().ok_or(Error::InvalidInvoice)?;
+		let mut route_hints = invoice.route_hints();
+		route_hints.extend(extra_hints);
+		let mut payment_params = PaymentParameters::from_bolt11_invoice(invoice)
+			.with_route_hints(route_hints)
+			.map_err(|()| Error::InvalidInvoice)?;
+		payment_params.max_total_cltv_expiry_delta = config.max_total_cltv_expiry_delta;
+		payment_params.max_path_count = config.max_path_count;
+		payment_params.max_channel_saturation_power_of_half =
+			config.max_channel_saturation_power_of_half;
+		let mut route_params =
+			RouteParameters::from_payment_params_and_value(payment_params, amount_msat);
+		if let Some(max_fee_msat) = config.max_total_routing_fee_msat {
+			route_params.max_total_routing_fee_msat = Some(max_fee_msat);
+		}
+		Ok(route_params)
 	}
 
 	/// Send a payment given an invoice and an amount in millisatoshis.

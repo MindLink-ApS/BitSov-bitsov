@@ -302,6 +302,8 @@ async fn front_door_opens_no_other_route() {
         ("POST", "/api/v1/payments/pay"),
         ("POST", "/api/v1/payments/keysend"),
         ("POST", "/api/v1/messages/compose"),
+        ("POST", "/api/v1/catalogue/buy"),
+        ("POST", "/api/v1/catalogue/offers"),
         ("POST", "/api/v1/pair/window"),
     ];
     for token in [&paired, &bare] {

@@ -395,3 +395,92 @@ fn headless_device_restart_reissues_and_rejects_old_confirmation() {
         DeviceKeyStatus::Registered
     );
 }
+
+/// Make the next store write on this thread stop right after its rename.
+fn stop_after_rename() {
+    PERSIST_FAULT.with(|f| f.set(Some(PersistFault::AfterRename)));
+}
+
+fn grant_line(service: &PairingService, op_id: &str) -> String {
+    let text = std::fs::read_to_string(service.dir().join(format!("owner-approval-{op_id}"))).unwrap();
+    text.lines().find(|line| line.starts_with("GRANT ")).unwrap().to_string()
+}
+
+/// A CLI grant or a front-door grant whose write stopped after its rename may
+/// be on disk: it is kept here and reported as maybe saved, and a restart
+/// loads the same grant, so none reported as failed appears later.
+#[test]
+fn grants_stopped_after_their_rename_are_kept_as_the_disk_has_them() {
+    for front_door in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service(dir.path());
+        let key = ed25519_dalek::SigningKey::from_bytes(&[95; 32]);
+        let client = service
+            .create_verified_remote_pairing("test", &hex::encode(key.verifying_key().to_bytes()), &[96; 32])
+            .unwrap();
+        let scopes = if front_door { vec![Scope::FrontDoor] } else { vec![Scope::Spend] };
+        let op = service.create_elevation_request(&client.client_id, scopes).unwrap();
+        let phrase = grant_line(&service, &op.op_id);
+        stop_after_rename();
+        let result = if front_door {
+            service.grant_front_door(&op.op_id, &phrase, 60).map(|_| ())
+        } else {
+            service.grant_elevation(&op.op_id, &phrase, GrantTerms::new(1000)).map(|_| ())
+        };
+        assert!(matches!(result, Err(PairingError::MaybeSaved(_))), "{front_door}: {result:?}");
+        let held = service.snapshot();
+        let count = |f: &PairingFile| if front_door { f.front_door_grants.len() } else { f.grants.len() };
+        assert_eq!(count(&held), 1, "{front_door}: kept here");
+        drop(service);
+        let restarted = PairingService::open(dir.path(), "identity".into(), true).unwrap();
+        assert_eq!(count(&restarted.snapshot()), 1, "{front_door}: the same after a restart");
+    }
+}
+
+/// A device key whose write stopped after its rename is kept as registered,
+/// so a restart cannot pair a device the owner was told failed.
+#[test]
+fn a_device_key_stopped_after_its_rename_is_kept_as_registered() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = konsensus_core::OwnerApprovalKey::from_seed(&[7; 64], &[9; 32]).unwrap();
+    let service = service(dir.path()).with_owner_approval_key(owner.verifying_key());
+    let op = device_request(&service).unwrap();
+    let text = std::fs::read_to_string(service.dir().join(format!("owner-approval-{}", op.op_id))).unwrap();
+    let code = text
+        .lines()
+        .find_map(|l| l.split_once("type this code when it asks: ").map(|(_, c)| c.to_string()))
+        .unwrap();
+    let signature = hex::encode(
+        owner
+            .sign(device::owner_approval_message("identity", &op.client_pubkey, op.epoch, &op.public_key).as_bytes())
+            .to_bytes(),
+    );
+    stop_after_rename();
+    let result = service.approve_device_key(&op.op_id, &code, &signature);
+    assert!(matches!(result, Err(PairingError::MaybeSaved(_))), "{result:?}");
+    assert_eq!(service.device_key_status(&op.client_id, &op.op_id), DeviceKeyStatus::Registered);
+    drop(service);
+    let restarted = PairingService::open(dir.path(), "identity".into(), true).unwrap();
+    assert_eq!(restarted.device_key_status(&op.client_id, &op.op_id), DeviceKeyStatus::Registered);
+}
+
+/// A device-key request whose write stopped after its rename is kept pending,
+/// and a restart loads the same pending request.
+#[test]
+fn a_device_key_request_stopped_after_its_rename_is_kept_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = konsensus_core::OwnerApprovalKey::from_seed(&[7; 64], &[9; 32]).unwrap();
+    let service = service(dir.path()).with_owner_approval_key(owner.verifying_key());
+    // The helper pairs the device first; let that write through so the
+    // fault lands on the request's own write.
+    PERSIST_FAULT_SKIP.with(|n| n.set(1));
+    stop_after_rename();
+    let result = device_request(&service);
+    PERSIST_FAULT_SKIP.with(|n| n.set(0));
+    assert!(PERSIST_FAULT.with(|x| x.get()).is_none(), "the fault fired, on the request's write");
+    assert!(matches!(result, Err(PairingError::MaybeSaved(_))), "{result:?}");
+    assert_eq!(service.snapshot().pending_device_keys.len(), 1, "kept here");
+    drop(service);
+    let restarted = PairingService::open(dir.path(), "identity".into(), true).unwrap();
+    assert_eq!(restarted.snapshot().pending_device_keys.len(), 1, "the same after a restart");
+}

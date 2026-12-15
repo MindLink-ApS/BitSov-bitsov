@@ -20,6 +20,7 @@ pub struct SharedMockProvider {
     db: Mutex<Connection>,
     owner: String,
     signing_key: SecretKey,
+    keysend_attempts: std::sync::atomic::AtomicUsize,
 }
 fn err(e: impl std::fmt::Display) -> LightningError {
     LightningError::PaymentFailed(e.to_string())
@@ -48,7 +49,13 @@ impl SharedMockProvider {
             db: Mutex::new(db),
             owner: owner.into(),
             signing_key: SecretKey::from_slice(&key).map_err(err)?,
+            keysend_attempts: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// How many keysends this wallet was asked to send (none is ever sent).
+    pub fn keysend_attempts(&self) -> usize {
+        self.keysend_attempts.load(std::sync::atomic::Ordering::SeqCst)
     }
     // Deliberately insecure mock-only derivation. The signed invoice carries
     // the nonce; no pending row is needed to reconstruct a settled preimage.
@@ -326,6 +333,7 @@ impl LightningProvider for SharedMockProvider {
         _amount: u64,
         _memo: Option<&str>,
     ) -> Result<PaymentDetails, LightningError> {
+        self.keysend_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err(LightningError::PaymentNotDispatched(
             "shared mock uses recipient invoices".into(),
         ))

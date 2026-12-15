@@ -122,6 +122,7 @@ async fn settlement_after_first_poll_never_charges_an_ungranted_interval() {
                     invoice
                 });
                 Some(konsensus_api::state::InvoiceResponseData {
+                    payee_binding: None,
                     recipient: peer,
                     bolt11: invoice.bolt11,
                     payment_hash: invoice.payment_hash,

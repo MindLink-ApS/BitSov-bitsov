@@ -1,7 +1,7 @@
 //! Frame send/receive, reader task.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 
@@ -89,6 +89,54 @@ impl NoiseTransport {
         if let Frame::PriceTable { trust_discount, .. } = frame {
             conn.advertised_trust_discount = Some(*trust_discount);
         }
+        Ok(())
+    }
+
+    /// Share only on this privileged connection. Bounded lock/write waits;
+    /// cancellation after encryption closes the connection before nonce reuse.
+    pub async fn share_lightning_info_within(
+        &self,
+        peer: &NodeId,
+        generation: Instant,
+        frame: &Frame,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let conn = self
+            .peers
+            .read()
+            .await
+            .get(peer)
+            .filter(|c| c.connected_at == generation)
+            .cloned()
+            .ok_or_else(|| TransportError::NotConnected(peer.to_hex()))?;
+        let bytes = frame
+            .to_bytes()
+            .map_err(|e| TransportError::WireProtocol(e.to_string()))?;
+        let mut state = tokio::time::timeout_at(deadline, conn.lock())
+            .await
+            .map_err(|_| TransportError::Timeout("peer writer busy".into()))?;
+        if conn.is_closed() || !state.privileged {
+            return Err(TransportError::NotConnected(peer.to_hex()));
+        }
+        tokio::time::timeout_at(deadline, state.writer.writable())
+            .await
+            .map_err(|_| TransportError::Timeout("peer socket busy".into()))?
+            .map_err(|e| TransportError::Other(e.to_string()))?;
+        let mut guard = MediaWriteGuard {
+            conn: &conn,
+            peer,
+            complete: false,
+        };
+        let encrypted = state
+            .noise
+            .encrypt(&bytes)
+            .map_err(|e| TransportError::NoiseError(e.to_string()))?;
+        tokio::time::timeout_at(deadline, write_noise_message(&mut state.writer, &encrypted))
+            .await
+            .map_err(|_| TransportError::Timeout("peer write stalled".into()))?
+            .map_err(|e| TransportError::Other(e.to_string()))?;
+        guard.complete = true;
         Ok(())
     }
 
@@ -290,9 +338,7 @@ impl NoiseTransport {
             let peers = self.peers.read().await;
             Arc::clone(peers.get(peer)?)
         };
-        let mut state = conn.lock().await;
-        if !state.privileged {
-            state.privileged = true;
+        if conn.promote(peer, &self.control_tx).await {
             info!(peer = %peer, "promoted connection to privileged after settled payment (M1b)");
         }
         Some(conn.connected_at)
@@ -333,6 +379,58 @@ impl NoiseTransport {
         privileged
     }
 
+    /// The Lightning key the current connection to `peer` delivered and the
+    /// session handler verified, while that connection is open and
+    /// privileged. The peer sends its key only to a connection it
+    /// privileges, so a key from an earlier connection says nothing about
+    /// whether it still admits us. Does not wait: when the peer table is
+    /// being written, answers none, so a caller asks for an invoice instead.
+    pub fn live_lightning_key(&self, peer: &NodeId) -> Option<String> {
+        self.peers.try_read().ok()?.get(peer)?.live_lightning_key()
+    }
+
+    /// After verifying the key in a Lightning info frame from the connection
+    /// of `generation`, confirm it (or, for a key that did not verify, clear
+    /// it) as that connection's live key. Ignored if that connection is no
+    /// longer the current one. Returns whether it was recorded.
+    pub async fn confirm_lightning_key(&self, peer: &NodeId, generation: Instant, key: Option<&str>) -> bool {
+        let peers = self.peers.read().await;
+        let Some(conn) = peers.get(peer).filter(|c| c.connected_at == generation && !c.is_closed()) else {
+            return false;
+        };
+        conn.set_live_lightning_key(key);
+        true
+    }
+
+    /// Receive the next envelope together with the connection it arrived on.
+    pub async fn recv_arrival(&self) -> Result<super::Arrival, TransportError> {
+        let mut rx = self.incoming_rx.lock().await;
+        rx.recv()
+            .await
+            .ok_or_else(|| TransportError::Other("transport shut down".into()))
+    }
+
+    /// Whether the current, open connection to `peer` is privileged.
+    pub async fn is_privileged_now(&self, peer: &NodeId) -> bool {
+        self.peers
+            .read()
+            .await
+            .get(peer)
+            .is_some_and(|c| c.is_privileged() && !c.is_closed())
+    }
+
+    /// Settled peers and their connection generation, without waiting on any
+    /// writer. Reconnects and newly privileged contacts need the current share.
+    pub async fn privileged_connections(&self) -> Vec<(NodeId, Instant)> {
+        self.peers
+            .read()
+            .await
+            .iter()
+            .filter(|(_, c)| c.is_privileged() && !c.is_closed())
+            .map(|(id, c)| (*id, c.connected_at))
+            .collect()
+    }
+
     /// Permit only E2EE repair on this exact live connection until its deadline. Callers must
     /// have durably deferred a verified paid envelope, or matched a paid
     /// outbound delivery to an authenticated recovery refusal.
@@ -361,6 +459,17 @@ impl NoiseTransport {
     /// [`connected_privileged_peers`](NoiseTransport::connected_privileged_peers).
     /// It never adds an unpaid stranger.
     pub async fn connected_session_peers(&self) -> Vec<NodeId> {
+        self.connected_session_generations().await.into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// [`connected_session_peers`] with each connection's generation. A caller
+    /// that lists now and sends later must send with
+    /// [`send_session_frame_on`]: the connection may be replaced in between,
+    /// and its replacement has not earned the standing this one had.
+    ///
+    /// [`connected_session_peers`]: NoiseTransport::connected_session_peers
+    /// [`send_session_frame_on`]: NoiseTransport::send_session_frame_on
+    pub async fn connected_session_generations(&self) -> Vec<(NodeId, Instant)> {
         let conns: Vec<(NodeId, Arc<Connection>)> = {
             let peers = self.peers.read().await;
             peers.iter().map(|(id, c)| (*id, Arc::clone(c))).collect()
@@ -370,10 +479,55 @@ impl NoiseTransport {
             if conn.admission_paid.load(std::sync::atomic::Ordering::Acquire)
                 || conn.session_repair_active()
                 || conn.lock().await.privileged {
-                eligible.push(id);
+                eligible.push((id, conn.connected_at));
             }
         }
         eligible
+    }
+
+    /// Send an E2EE session frame on exactly the connection `generation`, and
+    /// only if that connection still has session standing when it is written
+    /// (privileged, admission paid, or session repair; repair carries only
+    /// E2EE control frames). A replacement is never written to.
+    pub async fn send_session_frame_on(
+        &self,
+        peer: &NodeId,
+        generation: Instant,
+        frame: &Frame,
+    ) -> Result<(), TransportError> {
+        let conn = {
+            let peers = self.peers.read().await;
+            peers
+                .get(peer)
+                .filter(|conn| conn.connected_at == generation)
+                .map(Arc::clone)
+                .ok_or_else(|| TransportError::NotConnected(format!(
+                    "{}: connection generation replaced or gone", peer.to_hex()
+                )))?
+        };
+        let e2ee_control = matches!(
+            frame,
+            Frame::PrekeyOffer { .. } | Frame::SessionInit { .. } | Frame::SessionAck | Frame::RatchetInit { .. }
+        );
+        let frame_bytes = frame
+            .to_bytes()
+            .map_err(|e| TransportError::WireProtocol(e.to_string()))?;
+        let mut state = conn.lock().await;
+        let standing = state.privileged
+            || conn.admission_paid.load(std::sync::atomic::Ordering::Acquire)
+            || (e2ee_control && conn.session_repair_active());
+        if conn.is_closed() || !standing {
+            return Err(TransportError::NotConnected(format!(
+                "{}: connection closed or without session standing", peer.to_hex()
+            )));
+        }
+        let encrypted = state
+            .noise
+            .encrypt(&frame_bytes)
+            .map_err(|e| TransportError::NoiseError(e.to_string()))?;
+        write_noise_message(&mut state.writer, &encrypted)
+            .await
+            .map_err(|e| TransportError::Other(e.to_string()))
     }
 
     /// Send raw bytes to a peer (for testing frame validation budget).
@@ -543,6 +697,11 @@ pub(super) fn spawn_reader_task(
             let (privileged, bought, session_control, source_ip) = {
                 let mut state = conn.lock().await;
                 state.last_recv = Instant::now();
+                debug_assert_eq!(
+                    state.privileged,
+                    conn.is_privileged(),
+                    "privilege is only set through Connection::mark_privileged"
+                );
                 let paid = conn.admission_paid.load(std::sync::atomic::Ordering::Acquire);
                 let bought = state.privileged || paid;
                 let session_control = bought || conn.session_repair_active();
@@ -553,7 +712,8 @@ pub(super) fn spawn_reader_task(
             match frame {
                 Frame::Message(envelope) => {
                     debug!(peer = %peer_id, msg_id = %envelope.id, "received envelope");
-                    if incoming_tx.send(*envelope).await.is_err() {
+                    let arrival = super::Arrival { envelope: *envelope, from_peer: peer_id, privileged };
+                    if incoming_tx.send(arrival).await.is_err() {
                         debug!(peer = %peer_id, "incoming channel closed, stopping reader");
                         break;
                     }
@@ -683,7 +843,7 @@ pub(super) fn spawn_reader_task(
                         warn!(peer = %peer_id, error = %e, "failed to send InvoiceRequested control event");
                     }
                 }
-                Frame::InvoiceResponse { request_id, bolt11, payment_hash } => {
+                Frame::InvoiceResponse { request_id, bolt11, payment_hash, payee_binding } => {
                     debug!(
                         peer = %peer_id,
                         %request_id,
@@ -695,6 +855,7 @@ pub(super) fn spawn_reader_task(
                             request_id,
                             bolt11,
                             payment_hash,
+                            payee_binding,
                         })
                         .await
                     {
@@ -726,27 +887,11 @@ pub(super) fn spawn_reader_task(
                 frame @ Frame::StarterStatus { .. } => {
                     let _ = control_tx.send(ControlEvent::StarterStatusReceived { peer_id, frame, privileged }).await;
                 }
-                Frame::LightningInfo {
-                    ln_pubkey,
-                    ln_addr,
-                    identity_sig,
-                } => {
-                    debug!(
-                        peer = %peer_id,
-                        signed = !identity_sig.is_empty(),
-                        "received Lightning info for keysend"
-                    );
-                    if let Err(e) = control_tx
-                        .send(ControlEvent::LightningInfoReceived {
-                            peer_id,
-                            ln_pubkey,
-                            ln_addr,
-                            identity_sig,
-                            privileged,
-                        })
-                        .await
-                    {
-                        warn!(peer = %peer_id, error = %e, "failed to send LightningInfoReceived control event");
+                frame @ Frame::LightningInfo { .. } => {
+                    // Stamped with the privilege read under the held-frame lock
+                    // (see `Connection::lightning_info_read`), not the snapshot.
+                    if !conn.lightning_info_read(&peer_id, frame, decrypted.len(), &control_tx).await {
+                        warn!(peer = %peer_id, "failed to send LightningInfoReceived control event");
                     }
                 }
                 Frame::PriceTable { prices, block_height, valid_blocks, trust_discount } => {

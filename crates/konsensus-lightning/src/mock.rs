@@ -465,6 +465,9 @@ impl LightningProvider for MockLightningProvider {
         let payments = self.payments.lock().await;
         payments.get(payment_hash)
             .or_else(|| payments.get(&format!("out-{payment_hash}")))
+            // A settled keysend is filed under its own prefix; a real wallet
+            // finds an outgoing keysend by its hash, so the mock must too.
+            .or_else(|| payments.get(&format!("keysend-{payment_hash}")))
             .cloned()
             .ok_or_else(|| LightningError::PaymentNotFound(payment_hash.to_string()))
     }
