@@ -15,6 +15,10 @@ fn konsensus(args: &[&str], home: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_konsensus"))
         .args(args)
         .env("HOME", home)
+        // Windows bases live under the same isolated home, so a test never
+        // reads the runner's real profile. Other platforms ignore them.
+        .env("APPDATA", home.join("AppData").join("Roaming"))
+        .env("LOCALAPPDATA", home.join("AppData").join("Local"))
         .stdin(Stdio::null())
         .output()
         .unwrap()
@@ -130,7 +134,13 @@ fn owned_core(network: &str, home: &Path) -> OwnedFields {
     let data_dir = if cfg!(target_os = "macos") {
         home.join("Library").join("Application Support").join("Bitcoin")
     } else if cfg!(windows) {
-        std::path::PathBuf::from(std::env::var_os("APPDATA").expect("APPDATA")).join("Bitcoin")
+        // Core 28+: a legacy roaming directory wins only if it exists.
+        let legacy = home.join("AppData").join("Roaming").join("Bitcoin");
+        if legacy.is_dir() {
+            legacy
+        } else {
+            home.join("AppData").join("Local").join("Bitcoin")
+        }
     } else {
         home.join(".bitcoin")
     };
@@ -300,6 +310,10 @@ fn start_refused(config: &Path, home: &Path) -> String {
         .args(["start", "--config"])
         .arg(config)
         .env("HOME", home)
+        // Windows bases live under the same isolated home, so a test never
+        // reads the runner's real profile. Other platforms ignore them.
+        .env("APPDATA", home.join("AppData").join("Roaming"))
+        .env("LOCALAPPDATA", home.join("AppData").join("Local"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -390,4 +404,21 @@ fn owned_mainnet_core_is_refused_without_the_owner_opt_in() {
     let stderr = start_refused(&config, temp.path());
     assert!(stderr.contains("mainnet_not_approved"), "{stderr}");
     assert_eq!(listing(&dir), before, "a refused start writes nothing");
+}
+
+/// An existing legacy `%APPDATA%\Bitcoin` keeps being used on Windows, as
+/// Core 28+ does; without it a new install uses `%LOCALAPPDATA%`. Other
+/// platforms are unaffected by the directory.
+#[test]
+fn init_keeps_an_existing_legacy_windows_core_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(temp.path().join("AppData").join("Roaming").join("Bitcoin")).unwrap();
+    let dir = temp.path().join("node");
+    ok(&init(&dir, &[]));
+    let expected = owned_core("signet", temp.path());
+    assert_eq!(owned_fields(&table(&dir)), expected);
+    if cfg!(windows) {
+        let cookie = expected.5.unwrap();
+        assert!(cookie.contains("Roaming"), "{cookie}");
+    }
 }

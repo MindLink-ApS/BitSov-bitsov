@@ -493,6 +493,10 @@ fn init_chain_config(
         backend == "electrum" || !has_electrum_details,
         "Electrum options require --chain electrum"
     );
+    anyhow::ensure!(
+        backend == "esplora" || !args.accept_third_party_tip,
+        "--accept-third-party-tip applies only to --chain esplora"
+    );
     match backend {
         "bitcoind" => Ok(None), // NodeConfig::default_for_tier owns the default.
         "electrum" => {
@@ -663,7 +667,7 @@ fn cmd_init(
                     );
                     if let Some(path) = &rpc.cookie_file {
                         println!("  Cookie path: {}", path.display());
-                        println!("  Replace any literal $HOME or %APPDATA% placeholder with the real directory before starting.");
+                        println!("  Replace any literal $HOME, %LOCALAPPDATA% or %APPDATA% placeholder with the real directory before starting.");
                     }
                 }
                 config::ChainConfig::Electrum(server) => {
