@@ -53,6 +53,44 @@ pub fn sqlite_file_path(connection: &str) -> Option<std::path::PathBuf> {
 }
 
 impl SqliteStorage {
+    /// Accepted invites whose expiry is after `after_unix`: the active ones
+    /// at a start (`now`), or every row for a backup (`-1`).
+    async fn accepted_invites_expiring_after(
+        &self,
+        after_unix: i64,
+    ) -> Result<Vec<AcceptedInviteRecord>, StorageError> {
+        let rows = sqlx::query_as::<_, (Vec<u8>, Vec<u8>, i64, i64)>(ACTIVE_ACCEPTED_INVITES_SELECT)
+            .bind(after_unix)
+            .fetch_all(&self.pool)
+            .await?;
+
+        rows.into_iter()
+            .map(|r| {
+                let nonce: [u8; 16] = r.0.try_into().map_err(|_| {
+                    StorageError::Conversion("invalid accepted_invites.nonce length".into())
+                })?;
+                let inviter_pubkey: [u8; 32] = r.1.try_into().map_err(|_| {
+                    StorageError::Conversion("invalid accepted_invites.inviter_pubkey length".into())
+                })?;
+                let expiry_unix = u64::try_from(r.2).map_err(|_| {
+                    StorageError::Conversion(format!("negative accepted_invites.expiry_unix: {}", r.2))
+                })?;
+                let accepted_at = u64::try_from(r.3).map_err(|_| {
+                    StorageError::Conversion(format!("negative accepted_invites.accepted_at: {}", r.3))
+                })?;
+
+                Ok(AcceptedInviteRecord {
+                    nonce,
+                    inviter_pubkey,
+                    expiry_unix,
+                    accepted_at,
+                })
+            })
+            .collect()
+    }
+}
+
+impl SqliteStorage {
     async fn load_message_record(
         &self,
         id: &MessageId,
@@ -1830,10 +1868,19 @@ impl Storage for SqliteStorage {
 
     async fn delete_peer(&self, id: &NodeId) -> Result<bool, StorageError> {
         let nid = id.to_hex();
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query("DELETE FROM peers WHERE node_id = ?")
             .bind(&nid)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        // An accepted invite from this peer would re-add it at the next start
+        // (`list_active_accepted_invites`). Expire it rather than delete it: its
+        // nonce row is what keeps the same invite from being redeemed again.
+        sqlx::query("UPDATE accepted_invites SET expiry_unix = 0 WHERE inviter_pubkey = ?")
+            .bind(id.as_bytes().as_slice())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -3285,34 +3332,12 @@ impl Storage for SqliteStorage {
         let now_unix = i64::try_from(now_unix).map_err(|_| {
             StorageError::Conversion(format!("now_unix overflows i64: {now_unix}"))
         })?;
-        let rows = sqlx::query_as::<_, (Vec<u8>, Vec<u8>, i64, i64)>(ACTIVE_ACCEPTED_INVITES_SELECT)
-            .bind(now_unix)
-            .fetch_all(&self.pool)
-            .await?;
+        self.accepted_invites_expiring_after(now_unix).await
+    }
 
-        rows.into_iter()
-            .map(|r| {
-                let nonce: [u8; 16] = r.0.try_into().map_err(|_| {
-                    StorageError::Conversion("invalid accepted_invites.nonce length".into())
-                })?;
-                let inviter_pubkey: [u8; 32] = r.1.try_into().map_err(|_| {
-                    StorageError::Conversion("invalid accepted_invites.inviter_pubkey length".into())
-                })?;
-                let expiry_unix = u64::try_from(r.2).map_err(|_| {
-                    StorageError::Conversion(format!("negative accepted_invites.expiry_unix: {}", r.2))
-                })?;
-                let accepted_at = u64::try_from(r.3).map_err(|_| {
-                    StorageError::Conversion(format!("negative accepted_invites.accepted_at: {}", r.3))
-                })?;
-
-                Ok(AcceptedInviteRecord {
-                    nonce,
-                    inviter_pubkey,
-                    expiry_unix,
-                    accepted_at,
-                })
-            })
-            .collect()
+    async fn list_accepted_invites_for_backup(&self) -> Result<Vec<AcceptedInviteRecord>, StorageError> {
+        // Expiry is never negative, so this is every row, removed contacts' included.
+        self.accepted_invites_expiring_after(-1).await
     }
 
     async fn upsert_onboarding_state(

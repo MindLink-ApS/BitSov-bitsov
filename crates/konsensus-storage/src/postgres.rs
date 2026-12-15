@@ -27,6 +27,52 @@ pub struct PostgresStorage {
 }
 
 impl PostgresStorage {
+    /// Accepted invites whose expiry is after `after_unix`: the active ones
+    /// at a start (`now`), or every row for a backup (`-1`).
+    async fn accepted_invites_expiring_after(
+        &self,
+        after_unix: i64,
+    ) -> Result<Vec<AcceptedInviteRecord>, StorageError> {
+        let table_exists: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.accepted_invites') IS NOT NULL")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(StorageError::Database)?;
+        if !table_exists {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query_as::<_, (Vec<u8>, Vec<u8>, i64, i64)>(ACTIVE_ACCEPTED_INVITES_SELECT)
+            .bind(after_unix)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(StorageError::Database)?;
+
+        rows.into_iter()
+            .map(|r| {
+                let inviter_pubkey: [u8; 32] = r.1.try_into().map_err(|_| {
+                    StorageError::Conversion("invalid accepted_invites.inviter_pubkey length".into())
+                })?;
+                let expiry_unix = u64::try_from(r.2).map_err(|_| {
+                    StorageError::Conversion(format!("negative accepted_invites.expiry_unix: {}", r.2))
+                })?;
+                let accepted_at = u64::try_from(r.3).map_err(|_| {
+                    StorageError::Conversion(format!("negative accepted_invites.accepted_at: {}", r.3))
+                })?;
+
+                Ok(AcceptedInviteRecord {
+                    nonce: r.0.try_into().map_err(|_| {
+                        StorageError::Conversion("invalid accepted_invites.nonce length".into())
+                    })?,
+                    inviter_pubkey,
+                    expiry_unix,
+                    accepted_at,
+                })
+            })
+            .collect()
+    }
+}
+
+impl PostgresStorage {
     async fn load_message_record(
         &self,
         id: &MessageId,
@@ -2012,10 +2058,19 @@ impl Storage for PostgresStorage {
 
     async fn delete_peer(&self, id: &NodeId) -> Result<bool, StorageError> {
         let nid = id.to_hex();
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query("DELETE FROM peers WHERE node_id = $1")
             .bind(&nid)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        // An accepted invite from this peer would re-add it at the next start
+        // (`list_active_accepted_invites`). Expire it rather than delete it: its
+        // nonce row is what keeps the same invite from being redeemed again.
+        sqlx::query("UPDATE accepted_invites SET expiry_unix = 0 WHERE inviter_pubkey = $1")
+            .bind(id.as_bytes().as_slice())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -3495,42 +3550,12 @@ impl Storage for PostgresStorage {
         let now_unix = i64::try_from(now_unix).map_err(|_| {
             StorageError::Conversion(format!("now_unix overflows i64: {now_unix}"))
         })?;
-        let table_exists: bool =
-            sqlx::query_scalar("SELECT to_regclass('public.accepted_invites') IS NOT NULL")
-                .fetch_one(&self.pool)
-                .await
-                .map_err(StorageError::Database)?;
-        if !table_exists {
-            return Ok(Vec::new());
-        }
-        let rows = sqlx::query_as::<_, (Vec<u8>, Vec<u8>, i64, i64)>(ACTIVE_ACCEPTED_INVITES_SELECT)
-            .bind(now_unix)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(StorageError::Database)?;
+        self.accepted_invites_expiring_after(now_unix).await
+    }
 
-        rows.into_iter()
-            .map(|r| {
-                let inviter_pubkey: [u8; 32] = r.1.try_into().map_err(|_| {
-                    StorageError::Conversion("invalid accepted_invites.inviter_pubkey length".into())
-                })?;
-                let expiry_unix = u64::try_from(r.2).map_err(|_| {
-                    StorageError::Conversion(format!("negative accepted_invites.expiry_unix: {}", r.2))
-                })?;
-                let accepted_at = u64::try_from(r.3).map_err(|_| {
-                    StorageError::Conversion(format!("negative accepted_invites.accepted_at: {}", r.3))
-                })?;
-
-                Ok(AcceptedInviteRecord {
-                    nonce: r.0.try_into().map_err(|_| {
-                        StorageError::Conversion("invalid accepted_invites.nonce length".into())
-                    })?,
-                    inviter_pubkey,
-                    expiry_unix,
-                    accepted_at,
-                })
-            })
-            .collect()
+    async fn list_accepted_invites_for_backup(&self) -> Result<Vec<AcceptedInviteRecord>, StorageError> {
+        // Expiry is never negative, so this is every row, removed contacts' included.
+        self.accepted_invites_expiring_after(-1).await
     }
 
     async fn upsert_onboarding_state(
@@ -5045,6 +5070,54 @@ mod schema_parity_tests {
             db.upsert_peer(&peer).await.unwrap();
             let utc = last_seen(db.get_peer(&id).await.unwrap());
             assert_eq!(utc.as_deref(), Some("2026-11-08T23:00:00.000000Z"));
+            db.pool.close().await;
+        }
+        .await;
+        drop_database(&admin, &name).await;
+        admin.close().await;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires BITSOV_TEST_POSTGRES_URL pointing to a disposable PostgreSQL server"]
+    async fn postgres_delete_peer_expires_only_that_peers_accepted_invites() {
+        let (admin, url) = admin_pool().await;
+        let name = disposable_name("delete_peer_invites");
+        let db_url = create_database(&admin, &url, &name).await;
+        let result = async {
+            let db = PostgresStorage::connect(&db_url).await.unwrap();
+            let removed = NodeId::from_bytes([7u8; 32]);
+            let kept = NodeId::from_bytes([8u8; 32]);
+            let invite = |nonce: u8, inviter: &NodeId| AcceptedInviteRecord {
+                nonce: [nonce; 16],
+                inviter_pubkey: *inviter.as_bytes(),
+                expiry_unix: 4_000_000_000,
+                accepted_at: 1_700_000_000,
+            };
+            for (nonce, peer) in [(1u8, &removed), (2u8, &kept)] {
+                db.upsert_peer(&Peer::new(*peer)).await.unwrap();
+                db.add_accepted_invite(&invite(nonce, peer)).await.unwrap();
+            }
+            let now = 1_800_000_000;
+            assert_eq!(db.list_active_accepted_invites(now).await.unwrap().len(), 2);
+
+            assert!(db.delete_peer(&removed).await.unwrap());
+            let active: Vec<[u8; 32]> = db
+                .list_active_accepted_invites(now)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|record| record.inviter_pubkey)
+                .collect();
+            assert!(
+                !active.contains(removed.as_bytes()),
+                "a removed contact's accepted invite would add it back at the next start"
+            );
+            assert_eq!(active, vec![*kept.as_bytes()], "another contact's invite still counts");
+            assert!(
+                db.find_accepted_invite(&[1u8; 16]).await.unwrap().is_some(),
+                "the used invite stays on record, so it cannot be redeemed again"
+            );
             db.pool.close().await;
         }
         .await;

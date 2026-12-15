@@ -678,6 +678,10 @@ pub trait Storage: Send + Sync {
     async fn list_peers(&self) -> Result<Vec<Peer>, StorageError>;
 
     /// Delete a peer. Returns true if a row was deleted.
+    ///
+    /// In the same transaction, every invite this node accepted from that
+    /// peer is expired (kept, so its nonce still refuses a second redemption),
+    /// so the startup whitelist replay does not add the removed peer back.
     async fn delete_peer(&self, id: &NodeId) -> Result<bool, StorageError>;
 
     // ── Nonces (replay protection) ─────────────────────────────────────
@@ -1062,6 +1066,17 @@ pub trait Storage: Send + Sync {
         &self,
         _now_unix: u64,
     ) -> Result<Vec<AcceptedInviteRecord>, StorageError> {
+        Err(StorageError::Serialization(
+            "accepted invite listing not implemented for this backend".into(),
+        ))
+    }
+
+    /// Every accepted invite, expired ones included, for a whitelist backup.
+    ///
+    /// A removed contact's invite is kept expired: its nonce row is what keeps
+    /// that still-valid token from being redeemed again, so a backup restored
+    /// onto fresh storage must carry it too.
+    async fn list_accepted_invites_for_backup(&self) -> Result<Vec<AcceptedInviteRecord>, StorageError> {
         Err(StorageError::Serialization(
             "accepted invite listing not implemented for this backend".into(),
         ))

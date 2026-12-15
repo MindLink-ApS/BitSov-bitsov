@@ -1045,6 +1045,26 @@ mod p3_2_whitelist_tests {
         NodeId::from_bytes([b; 32])
     }
 
+    /// Removal does not lock a contact out: removed (`DELETE /peers`), then
+    /// added again (`POST /peers` upserts the row), it is in the whitelist at
+    /// the next start, even though its old accepted invite was expired.
+    #[tokio::test]
+    async fn a_contact_removed_then_added_again_is_loaded_at_the_next_start() {
+        use konsensus_storage::{AcceptedInviteRecord, SqliteStorage, Storage};
+        let storage = SqliteStorage::in_memory().await.unwrap();
+        storage.upsert_peer(&Peer::new(nid(4))).await.unwrap();
+        storage
+            .add_accepted_invite(&AcceptedInviteRecord { nonce: [6; 16], inviter_pubkey: [4; 32], expiry_unix: u64::MAX >> 2, accepted_at: 10 })
+            .await
+            .unwrap();
+        assert!(storage.delete_peer(&nid(4)).await.unwrap());
+        storage.upsert_peer(&Peer::new(nid(4))).await.unwrap();
+
+        let mut reg = PeerRegistry::new();
+        merge_persisted_peers(&mut reg, storage.list_peers().await.unwrap());
+        assert!(reg.whitelist().contains(&nid(4)), "a contact added again is locked out after a restart");
+    }
+
     #[test]
     fn persisted_peer_without_address_joins_whitelist_with_sentinel() {
         let mut reg = PeerRegistry::new();
