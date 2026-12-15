@@ -345,17 +345,38 @@ fn revocation_beats_continuity_and_renewal() {
                     || matches!(how, End::RevokeGrants), "{case}");
                 assert!(fx.service.verify_token_binding(&fx.client, fx.binding.epoch, "identity", &[Scope::Spend]).is_err(),
                     "{case}");
-                assert!(fx.service.reload_from_disk().unwrap().grants.is_empty(), "{case}");
+                // The block already sent stays booked on the ended grant, and
+                // nothing else does: it authorizes nothing (above) and goes
+                // once that block settles.
+                // Expired first or not, with or without continuity.
+                let on_disk = fx.service.reload_from_disk().unwrap().grants;
+                assert_eq!(on_disk.len(), 1, "{case}: only the grant settling the block already sent");
+                let now = chrono::Utc::now().timestamp();
+                assert!(!on_disk[0].is_live(now) && on_disk[0].settles_in_flight_block(now), "{case}");
+                let kept = on_disk[0].budget.as_ref().unwrap();
+                assert_eq!(kept.pending.keys().collect::<Vec<_>>(), vec![&in_flight.id],
+                    "{case}: only the block in flight stays reserved");
                 // A renewal after the revocation never revives the old hold.
                 if matches!(how, End::RevokeGrants | End::BumpEpoch) {
                     let renewed = grant(&fx, 50_000);
                     let budget = disk_budget(&fx, &renewed.op_id).unwrap();
                     assert!(budget.call_reservations.is_empty(), "{case}: revived a revoked hold");
                     assert_eq!(budget.used_msat, 0, "{case}");
-                    assert_eq!(status(&fx, "call"), None, "{case}");
+                    // Only the ended grant settling the block may still show
+                    // the call, and only as closed.
+                    assert!(fx.service.call_spend_status(&peer(), "call").is_none_or(|s| s.closed), "{case}");
                     assert!(draw(&fx, "call", 2).is_err(), "{case}");
                     assert!(!fx.service.call_hold_live(&fx.binding, &peer(), "call"), "{case}");
                 }
+                // It settles at its price on the ended grant, once; then the
+                // grant goes.
+                fx.service.try_resolve_spend(&in_flight, &peer(), PRICE).unwrap();
+                fx.service.try_resolve_spend(&in_flight, &peer(), PRICE).unwrap();
+                drop(fx.service.lock());
+                let left = fx.service.reload_from_disk().unwrap().grants;
+                assert!(left.iter().all(|g| g.budget.as_ref().is_none_or(|b| !b.pending.contains_key(&in_flight.id))),
+                    "{case}: settled");
+                assert!(left.iter().all(|g| g.ended != Some(GrantEnd::Revoked)), "{case}: the ended grant went");
             }
         }
     }
@@ -744,6 +765,60 @@ fn after_a_relation_window_revocation_still_stops_the_call_and_the_switch_off_ke
     }
     assert_eq!(draw(&fx, "call", 2), Err(BudgetRefusal::NoGrant));
     assert!(fx.service.with_call_spend_authority(&block, Some((&peer(), "call")), || ()).is_err());
+}
+
+/// Removing a device key ends its relation grants. A block of a call on such
+/// a grant already sent stays booked on it, with or without continuity:
+/// kept, inert, held, and settled there once by its operation id (key removal
+/// also drops `registered_ops`, which settlement never reads). Then it goes.
+#[test]
+fn removing_a_device_key_keeps_its_relation_grants_block_already_sent() {
+    for continuity in [true, false] {
+        let (mut fx, key_id, signer, rng) = relation_fixture();
+        fx.service = fx.service.with_call_continuity(continuity);
+        let relation = relation_intent(&fx, &key_id, &signer, &rng).unwrap().grant;
+        admit(&fx, "call");
+        pay(&fx, "call", 0);
+        let block = draw(&fx, "call", 1).unwrap();
+        // Both removal paths (`revoke_device_key`, the owner console's
+        // device revoke) drop the key, its registered ops, then end its
+        // relation grants. The fixture's key is the owner's, which only the
+        // console may remove, so this does exactly what both do.
+        {
+            let mut inner = fx.service.lock();
+            inner.file.device_keys.retain(|k| k.key_id != key_id);
+            inner.file.registered_ops.retain(|_, k| k != &key_id);
+            PairingService::end_relation_grants(&mut inner, &fx.client);
+            fx.service.persist(&mut inner.file).unwrap();
+        }
+        let case = format!("continuity={continuity}");
+        let used_before = {
+            let inner = fx.service.lock();
+            let now = chrono::Utc::now().timestamp();
+            let kept = inner.file.grants.iter().find(|g| g.op_id == relation.op_id).expect("kept to settle");
+            assert!(!kept.is_live(now) && kept.settles_in_flight_block(now), "{case}");
+            let budget = kept.budget.as_ref().unwrap();
+            assert!(budget.recipients_only, "{case}");
+            assert_eq!(budget.pending.keys().collect::<Vec<_>>(), vec![&block.id], "{case}: only the block");
+            assert!(!inner.file.registered_ops.values().any(|k| k == &key_id), "{case}");
+            budget.used_msat
+        };
+        assert!(draw(&fx, "call", 2).is_err(), "{case}");
+        assert!(fx.service.with_call_spend_authority(&block, Some((&peer(), "call")), || ()).is_err(), "{case}");
+        let view = fx.service.spend_for_row(ListViewer::Pairing(&fx.client), &fx.client).flatten();
+        assert_eq!(view.and_then(|v| v.held_msat), Some(PRICE), "{case}: the block already sent is held");
+        fx.service.try_resolve_spend(&block, &peer(), PRICE).unwrap();
+        fx.service.try_resolve_spend(&block, &peer(), PRICE).unwrap();
+        // A reservation is counted in `used` when drawn (used_before above).
+        // The settle clears it from this grant, the only place it is
+        // reserved, so the grant goes at once: it was found and settled.
+        assert!(used_before >= PRICE, "{case}");
+        assert!(fx.service.lock_without_cleanup().file.grants.iter().filter_map(|g| g.budget.as_ref())
+            .all(|b| !b.pending.contains_key(&block.id)), "{case}: the block is in no pending entry anywhere");
+        drop(fx.service.lock());
+        assert!(fx.service.reload_from_disk().unwrap().grants.iter().all(|g| g.op_id != relation.op_id),
+            "{case}: then it goes");
+    }
 }
 
 /// A console renewal whose write fails leaves the pairing exactly as it was,

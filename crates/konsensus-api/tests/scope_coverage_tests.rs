@@ -378,8 +378,16 @@ fn unmetered_spend_routes_refuse_paired_callers() {
 #[test]
 fn front_door_scope_reaches_only_the_front_door_publish_route() {
     let mut uses = Vec::new();
+    let pairing = std::fs::read_to_string(src_dir().join("pairing.rs")).expect("read pairing.rs");
     for (file, src) in all_sources() {
         if file.ends_with("src/auth.rs") {
+            continue;
+        }
+        // The store's own test modules may name the scope to set up a grant;
+        // they are compiled only under cfg(test), so they cannot widen what
+        // the node reaches. Only files pairing.rs declares that way are
+        // skipped; anything else named like a test module is still scanned.
+        if is_cfg_test_pairing_module(&pairing, &file) {
             continue;
         }
         for (n, line) in src.lines().enumerate() {
@@ -401,4 +409,63 @@ fn front_door_scope_reaches_only_the_front_door_publish_route() {
     for u in uses.iter().filter(|u| !u.contains("ScopedAuth<FrontDoorWrite>")) {
         assert!(u.contains("src/pairing.rs") || u.contains("src/control.rs"), "unexpected front_door use: {u}");
     }
+}
+
+/// Whether `file` is a store test module (`src/pairing/<name>_tests.rs`) that
+/// pairing.rs declares behind a `#[cfg(...test...)]` attribute.
+fn is_cfg_test_pairing_module(pairing: &str, file: &str) -> bool {
+    let Some(name) = file.rsplit_once("src/pairing/").map(|(_, n)| n) else { return false };
+    if name.contains('/') || !name.ends_with("_tests.rs") {
+        return false;
+    }
+    let stem = name.trim_end_matches(".rs");
+    let lines: Vec<&str> = pairing.lines().map(str::trim).collect();
+    lines.iter().enumerate().any(|(i, line)| {
+        let declares = *line == format!("mod {stem};") || *line == format!("#[path = \"pairing/{name}\"]");
+        declares
+            && lines[i.saturating_sub(2)..i]
+                .iter()
+                .any(|attr| test_only_cfg(attr))
+    })
+}
+
+/// Whether `attr` compiles its item only in test builds: exactly
+/// `#[cfg(test)]`, or `#[cfg(all(...))]` with `test` as one of its terms and
+/// no `any(`, `not(` or feature term, any of which could admit a non-test build.
+fn test_only_cfg(attr: &str) -> bool {
+    if attr == "#[cfg(test)]" {
+        return true;
+    }
+    let Some(inner) = attr.strip_prefix("#[cfg(all(").and_then(|r| r.strip_suffix("))]")) else { return false };
+    if inner.contains('(') || inner.contains('=') {
+        return false;
+    }
+    inner.split(',').map(str::trim).any(|term| term == "test")
+}
+
+#[test]
+fn only_cfg_test_store_modules_are_exempt_from_the_front_door_scan() {
+    assert!(test_only_cfg("#[cfg(test)]"));
+    assert!(test_only_cfg("#[cfg(all(test, unix))]"));
+    for wider in [
+        "#[cfg(not(test))]",
+        "#[cfg(any(test, feature = \"x\"))]",
+        "#[cfg(feature = \"testing\")]",
+        "#[cfg(all(feature = \"test\", unix))]",
+        "#[cfg(all(testing, unix))]",
+        "#[cfg(all(unix, any(test, feature = \"x\")))]",
+        "#[cfg(unix)]",
+    ] {
+        assert!(!test_only_cfg(wider), "{wider} can build outside tests");
+    }
+    let pairing = std::fs::read_to_string(src_dir().join("pairing.rs")).expect("read pairing.rs");
+    assert!(is_cfg_test_pairing_module(&pairing, "crates/konsensus-api/src/pairing/headless_tests.rs"));
+    assert!(is_cfg_test_pairing_module(&pairing, "crates/konsensus-api/src/pairing/allowance_tests.rs"));
+    // Production files of the store, and look-alikes, are still scanned.
+    assert!(!is_cfg_test_pairing_module(&pairing, "crates/konsensus-api/src/pairing/allowance.rs"));
+    assert!(!is_cfg_test_pairing_module(&pairing, "crates/konsensus-api/src/pairing/not_declared_tests.rs"));
+    assert!(!is_cfg_test_pairing_module(&pairing, "crates/konsensus-api/src/handlers/front_door_tests.rs"));
+    assert!(!is_cfg_test_pairing_module("mod sneaky_tests;", "crates/konsensus-api/src/pairing/sneaky_tests.rs"));
+    assert!(!is_cfg_test_pairing_module("#[cfg(not(test))]\nmod sneaky_tests;", "crates/konsensus-api/src/pairing/sneaky_tests.rs"));
+    assert!(!is_cfg_test_pairing_module("#[cfg(feature = \"testing\")]\nmod sneaky_tests;", "crates/konsensus-api/src/pairing/sneaky_tests.rs"));
 }

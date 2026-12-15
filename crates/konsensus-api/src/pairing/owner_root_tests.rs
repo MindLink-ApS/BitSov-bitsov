@@ -1341,3 +1341,161 @@ fn a_key_change_stops_an_open_weekly_window_on_a_device_root_start() {
     f.set_history(&[&key], None);
     assert!(f.granted());
 }
+
+fn visible(f: &Fixture, viewer: ListViewer<'_>) -> Vec<String> {
+    let mut ids: Vec<String> = f
+        .svc
+        .clients_visible_to(viewer)
+        .into_iter()
+        .map(|c| c.client_id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// A device-key record that does not verify (no owner signature for this
+/// pairing) does not make its pairing the owner's.
+#[test]
+fn a_forged_owner_device_record_does_not_widen_the_device_list() {
+    let f = Fixture::new(false, "local_first_run");
+    let mut all = vec![f.owner.client_id.clone(), f.requester.client_id.clone()];
+    all.sort();
+    let mut forged = f.svc.lock().file.device_keys[0].clone();
+    forged.client_id = f.requester.client_id.clone();
+    forged.epoch = f.requester.epoch;
+    f.svc.lock().file.device_keys.push(forged);
+    assert_eq!(visible(&f, ListViewer::Pairing(&f.requester.client_id)), vec![f.requester.client_id.clone()]);
+    assert_eq!(visible(&f, ListViewer::Pairing(&f.owner.client_id)), all);
+    assert_eq!(visible(&f, ListViewer::Owner), all);
+}
+
+/// A key retired by its pairing's epoch is no owner device: with no other key
+/// the box is one without owner devices, and every pairing sees the list.
+#[test]
+fn a_retired_owner_device_key_counts_as_none() {
+    let f = Fixture::new(false, "local_first_run");
+    let mut all = vec![f.owner.client_id.clone(), f.requester.client_id.clone()];
+    all.sort();
+    assert_eq!(visible(&f, ListViewer::Pairing(&f.requester.client_id)), vec![f.requester.client_id.clone()]);
+    f.svc.lock().file.device_keys[0].epoch += 1;
+    assert_eq!(visible(&f, ListViewer::Pairing(&f.requester.client_id)), all);
+    assert_eq!(visible(&f, ListViewer::Pairing(&f.owner.client_id)), all);
+}
+
+/// An unknown caller (a pairing no longer on the box) is shown nothing.
+#[test]
+fn an_unknown_pairing_sees_no_row() {
+    let f = Fixture::new(false, "local_first_run");
+    assert!(visible(&f, ListViewer::Pairing("not-a-pairing")).is_empty());
+}
+
+/// A loopback token bound to no pairing is no owner: with an owner device on
+/// the box it sees no row; without one it keeps the whole list.
+#[test]
+fn an_unbound_loopback_token_sees_no_row_once_an_owner_device_exists() {
+    let f = Fixture::new(false, "local_first_run");
+    let mut all = vec![f.owner.client_id.clone(), f.requester.client_id.clone()];
+    all.sort();
+    assert!(visible(&f, ListViewer::Unbound).is_empty());
+    f.svc.lock().file.device_keys.clear();
+    assert_eq!(visible(&f, ListViewer::Unbound), all);
+}
+
+/// One rule for every owner-only surface: the owner and an owner-key pairing
+/// read as the owner; another pairing and an unbound loopback token do not;
+/// on a box with no verified owner device key everyone does.
+#[test]
+fn the_owner_view_is_the_owner_and_owner_key_pairings_only() {
+    let f = Fixture::new(false, "local_first_run");
+    assert!(f.svc.is_owner_view(ListViewer::Owner));
+    assert!(f.svc.is_owner_view(ListViewer::Pairing(&f.owner.client_id)));
+    assert!(!f.svc.is_owner_view(ListViewer::Pairing(&f.requester.client_id)));
+    assert!(!f.svc.is_owner_view(ListViewer::Unbound));
+    assert!(!f.svc.is_owner_view(ListViewer::Pairing("not-a-pairing")));
+    // A retired key is none: the no-key fallback.
+    f.svc.lock().file.device_keys[0].epoch += 1;
+    assert!(f.svc.is_owner_view(ListViewer::Pairing(&f.requester.client_id)));
+    assert!(f.svc.is_owner_view(ListViewer::Unbound));
+    assert!(f.svc.is_owner_view(ListViewer::Owner));
+}
+
+// ---- A write that may have been saved -----------------------------------
+
+/// The approval's write failed after its rename: the grant may be on disk, so
+/// it stays. The old code kept the grant but left the signed approval
+/// unconsumed, so once that short grant ran out the same signature granted a
+/// fresh full budget, past what the owner approved.
+#[test]
+fn a_spend_approval_that_may_have_been_saved_cannot_be_applied_again() {
+    let f = Fixture::new(false, "console");
+    let op = f.ask(Fixture::spend()).unwrap();
+    PERSIST_FAULT.with(|x| x.set(Some(PersistFault::AfterRename)));
+    let first = f.approve(&op);
+    assert!(PERSIST_FAULT.with(|x| x.get()).is_none(), "the fault fired, on the approval's write");
+    assert!(
+        matches!(first, Err(ApprovalError::Pairing(PairingError::MaybeSaved(_)))),
+        "{first:?}"
+    );
+    assert!(f.granted(), "the grant that may be on disk is kept");
+    // The short grant runs out.
+    for grant in f.svc.lock().file.grants.iter_mut() {
+        grant.expires_at = now() - 1;
+    }
+    assert!(!f.granted());
+    let again = f.approve(&op);
+    assert!(
+        matches!(again, Err(ApprovalError::Pairing(PairingError::BadProof))),
+        "the same approval again: {again:?}"
+    );
+    assert!(!f.granted(), "no fresh budget from the used approval");
+}
+
+/// The same for a weekly budget: once the pairing has no live grant, applying
+/// the used approval again restarted the weekly total from zero, so windows
+/// could spend past the signed weekly limit.
+#[test]
+fn a_weekly_approval_that_may_have_been_saved_cannot_be_applied_again() {
+    let f = Fixture::new(false, "console");
+    let op = f.ask(weekly(10_000_000)).unwrap();
+    PERSIST_FAULT.with(|x| x.set(Some(PersistFault::AfterRename)));
+    let first = f.approve(&op);
+    assert!(PERSIST_FAULT.with(|x| x.get()).is_none(), "the fault fired, on the approval's write");
+    assert!(
+        matches!(first, Err(ApprovalError::Pairing(PairingError::MaybeSaved(_)))),
+        "{first:?}"
+    );
+    assert!(f.allowance().is_some(), "the allowance that may be on disk is kept");
+    assert!(f.window(1_000_000), "and it opens windows");
+    assert_eq!(f.allowance().unwrap().weekly_room(&Default::default()), Some(9_000_000));
+    // That window runs out, so the pairing has no live grant again, as when
+    // the approval was asked for: only the used approval stands in the way.
+    // (Closing the unspent window gives its commitment back to the week.)
+    for grant in f.svc.lock().file.grants.iter_mut() {
+        grant.expires_at = now() - 1;
+    }
+    assert!(!f.granted());
+    let kept = f.allowance().unwrap();
+    let again = f.approve(&op);
+    assert!(
+        matches!(again, Err(ApprovalError::Pairing(PairingError::BadProof))),
+        "the same approval again: {again:?}"
+    );
+    assert_eq!(f.allowance().unwrap(), kept, "terms and weekly ledger untouched");
+}
+
+/// With the standing-allowance switch off, a weekly budget an owner device
+/// approved still opens windows, so the spend view must show it. The old
+/// view checked the switch and showed `spend: null`.
+#[test]
+fn an_approved_weekly_budget_shows_in_the_spend_view_with_the_switch_off() {
+    let f = Fixture::new(false, "console");
+    assert!(!f.svc.standing_allowance_enabled());
+    let row = || f.svc.spend_for_row(ListViewer::Owner, &f.requester.client_id).flatten();
+    assert!(row().is_none(), "nothing before the approval");
+    let op = f.ask(weekly(10_000_000)).unwrap();
+    f.approve(&op).unwrap();
+    assert!(f.window(1_000_000), "it authorizes windows with the switch off");
+    let room = row().and_then(|v| v.allowance).expect("shown with the switch off");
+    assert_eq!(room.room_msat, 10_000_000 - 1_000_000, "the weekly room left");
+    assert_eq!(room.ends_at, f.allowance().unwrap().terms.until);
+}

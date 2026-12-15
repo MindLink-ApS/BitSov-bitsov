@@ -252,6 +252,10 @@ pub enum ControlResponse {
         /// Pending separate-device spend/first-contact approvals.
         #[serde(default)]
         pending_owner_approvals: Vec<OwnerApprovalSummary>,
+        /// The last write of the pairing store failed: a revoke or removal in
+        /// force on this box may not be saved yet. False once a write succeeds.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        store_unsaved: bool,
     },
     /// A rendered pending operation and public label, never its secret nonce.
     Describe {
@@ -276,7 +280,8 @@ pub enum ControlResponse {
         /// What happened, for the CLI to print.
         detail: String,
     },
-    /// The operation was refused. Nothing was written.
+    /// The operation was refused or did not finish. A message starting with
+    /// [`NOT_SAVED`] is in force on the box but may not be on disk.
     Error {
         /// Why.
         message: String,
@@ -493,6 +498,7 @@ pub fn handle(ctx: &ControlContext, req: ControlRequest) -> ControlResponse {
         ControlRequest::Status => {
             let file = service.snapshot();
             ControlResponse::Status {
+                store_unsaved: service.store_unsaved(),
                 enrollment: service.device_revocation_review_required().then(|| service.console_enrollment_status()),
                 second_device_alerts: service.second_device_alerts(),
                 clients: file
@@ -853,10 +859,19 @@ pub fn utc_and_unix(secs: i64) -> String {
     format!("{} (unix {secs})", utc_iso8601(secs))
 }
 
+/// Prefix of an error whose end of authority is in force but may not be saved.
+pub const NOT_SAVED: &str = "not_saved";
+
+/// Prefix of an error whose change is in force and may have been saved.
+pub const MAYBE_SAVED: &str = "maybe_saved";
+
 fn error(e: PairingError) -> ControlResponse {
-    ControlResponse::Error {
-        message: e.to_string(),
-    }
+    let message = match &e {
+        PairingError::NotSaved(_) => format!("{NOT_SAVED}: {e}"),
+        PairingError::MaybeSaved(_) => format!("{MAYBE_SAVED}: {e}"),
+        _ => e.to_string(),
+    };
+    ControlResponse::Error { message }
 }
 
 fn describe(service: &PairingService, op_id: &str) -> ControlResponse {
@@ -1560,6 +1575,38 @@ mod wire_tests {
             let actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(actual, expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod not_saved_tests {
+    use super::{error, ControlResponse, MAYBE_SAVED, NOT_SAVED};
+    use crate::pairing::PairingError;
+
+    /// The CLI keys on this prefix to say "run it again" instead of success or
+    /// a plain refusal; an ordinary store error keeps no such prefix.
+    #[test]
+    fn a_revoke_that_was_not_saved_carries_its_prefix_on_the_wire() {
+        let ControlResponse::Error { message } = error(PairingError::NotSaved("disk full".into())) else {
+            panic!("an error response")
+        };
+        assert!(message.starts_with(&format!("{NOT_SAVED}: ")), "{message}");
+        let ControlResponse::Error { message } = error(PairingError::Io("disk full".into())) else {
+            panic!("an error response")
+        };
+        assert!(!message.starts_with(NOT_SAVED), "{message}");
+        let ControlResponse::Error { message } = error(PairingError::MaybeSaved("sync".into())) else {
+            panic!("an error response")
+        };
+        assert!(message.starts_with(&format!("{MAYBE_SAVED}: ")), "{message}");
+    }
+
+    /// The app reads one word per state, whichever path it came by.
+    #[test]
+    fn the_control_socket_and_http_name_each_save_state_alike() {
+        assert_eq!(NOT_SAVED, crate::error::NOT_SAVED);
+        assert_eq!(MAYBE_SAVED, crate::error::MAYBE_SAVED);
+        assert_eq!((NOT_SAVED, MAYBE_SAVED), ("not_saved", "maybe_saved"));
     }
 }
 
