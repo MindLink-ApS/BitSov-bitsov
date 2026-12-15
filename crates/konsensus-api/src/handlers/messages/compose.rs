@@ -686,6 +686,9 @@ fn failed_payment_moved(charge: &FirstContactCharge) -> FailedPaymentMoved {
 
 /// [`create_payment_proof_with_fee_report`], and on error what the call
 /// moved ([`FailedPaymentMoved`]).
+// The error carries what moved beside the `ApiError`; one call per attendee,
+// never a hot path, so its size is not worth a box.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn create_payment_proof_reporting_settled(
     state: &AppState, price_msat: u64, peer_id: &NodeId,
 ) -> Result<(([u8; 32], [u8; 32], u64), u64, u64), (ApiError, FailedPaymentMoved)> {
