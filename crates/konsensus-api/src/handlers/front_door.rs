@@ -625,6 +625,9 @@ pub(crate) enum DialRefusal {
     /// This node's own checks could not prove that the node that answered is
     /// the node on the card: a stale card, or another node at that address.
     IdentityUnproven,
+    /// This node's own check found that the far node speaks a protocol
+    /// version this node cannot talk to.
+    VersionMismatch,
     /// The far node refused.
     PeerRefused(RefusalReason),
 }
@@ -633,8 +636,8 @@ pub(crate) enum DialRefusal {
 const FAR_NODE_DISCONNECT: &str = "peer disconnected:";
 
 /// Classify a dial's `Rejected` text by where it came from. Only the far
-/// node's Disconnect and its cookie are its refusal; this node's identity
-/// checks are never blamed on it. The far node's words are matched against
+/// node's Disconnect and its cookie are its refusal; this node's own checks
+/// (identity, protocol version) are never blamed on it. The far node's words are matched against
 /// known phrases only, never copied, and can never claim an identity failure.
 pub(crate) fn classify_rejection(rejected: &str) -> DialRefusal {
     let text = rejected.to_ascii_lowercase();
@@ -657,7 +660,7 @@ pub(crate) fn classify_rejection(rejected: &str) -> DialRefusal {
     {
         DialRefusal::IdentityUnproven
     } else if text.contains("version mismatch") {
-        DialRefusal::PeerRefused(RefusalReason::Version)
+        DialRefusal::VersionMismatch
     } else if text.contains("cookie") || text.contains("proof-of-work") {
         DialRefusal::PeerRefused(RefusalReason::Cookie)
     } else {
@@ -707,6 +710,9 @@ async fn open_front_door(
         Ok(Err(TransportError::Rejected(reason))) => Err(match classify_rejection(&reason) {
             DialRefusal::IdentityUnproven => ApiError::Conflict(
                 "front_door_identity_unproven: could not prove it is the node on this card".into(),
+            ),
+            DialRefusal::VersionMismatch => ApiError::Conflict(
+                "front_door_version_mismatch: their box runs a version this box can't talk to; nothing was paid".into(),
             ),
             DialRefusal::PeerRefused(why) => ApiError::Conflict(format!(
                 "front_door_peer_refused: the front-door node refused the connection ({})",

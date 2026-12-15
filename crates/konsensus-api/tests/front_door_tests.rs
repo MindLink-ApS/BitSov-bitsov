@@ -1038,7 +1038,6 @@ async fn the_far_nodes_refusal_is_peer_refused_with_a_known_reason() {
     for (rejected, reason) in [
         ("peer disconnected: not in whitelist", "not_admitted"),
         ("peer disconnected: unsupported version", "version"),
-        ("protocol version mismatch: local=1, remote=2", "version"),
         ("cookie challenge demands proof-of-work, which this build does not implement", "cookie"),
         ("peer disconnected: busy", "other"),
         // Its words cannot make this node claim an identity failure.
@@ -1051,6 +1050,7 @@ async fn the_far_nodes_refusal_is_peer_refused_with_a_known_reason() {
         assert!(text.contains("front_door_peer_refused"), "{rejected}: {body}");
         assert!(text.contains(&format!("({reason})")), "{rejected}: {body}");
         assert!(!text.contains("identity_unproven"), "{rejected}: theirs: {body}");
+        assert!(!text.contains("version_mismatch"), "{rejected}: theirs: {body}");
         assert!(!text.contains("closed_mesh"), "{rejected}: not ours: {body}");
         assert_eq!(transport.dials.load(std::sync::atomic::Ordering::SeqCst), 1, "{rejected}");
     }
@@ -1078,6 +1078,23 @@ async fn an_impersonator_is_identity_unproven_not_a_refusal() {
         assert!(!text.contains("got 3910"), "{rejected}: no node ids echoed: {body}");
         assert_eq!(transport.dials.load(std::sync::atomic::Ordering::SeqCst), 1, "{rejected}");
     }
+}
+
+/// This node's own protocol-version check is this node's finding, never the
+/// far node's refusal.
+#[tokio::test]
+async fn our_version_check_is_version_mismatch_not_a_refusal() {
+    let rejected = "protocol version mismatch: local=1, remote=2";
+    let transport = dial(false, Some(rejected));
+    let (status, body) = open_with(transport.clone()).await;
+    let text = body.to_string();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(text.contains("front_door_version_mismatch"), "{body}");
+    assert!(text.contains("nothing was paid"), "{body}");
+    assert!(!text.contains("peer_refused"), "ours, not theirs: {body}");
+    assert!(!text.contains("closed_mesh"), "{body}");
+    assert!(!text.contains("remote=2"), "no raw handshake text: {body}");
+    assert_eq!(transport.dials.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// The far node's own words are untrusted: none of them reach the response.
