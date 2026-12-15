@@ -3002,13 +3002,14 @@ mod whitelist_replay_tests {
         // The next start.
         let transport = RecordingTransport::default();
         let registry = tokio::sync::RwLock::new(konsensus_message::PeerRegistry::new());
-        assert_eq!(replay_accepted_invite_whitelist(&storage, &transport, &registry, 100).await.unwrap(), 1);
+        let replayed = replay_accepted_invite_whitelist(&storage, &transport, &registry, 100).await.unwrap();
         let whitelist = transport.whitelist.lock().await;
         assert!(!whitelist.contains(&NodeId::from_bytes(removed)), "a removed contact is back in the whitelist");
         assert!(storage.get_peer(&NodeId::from_bytes(removed)).await.unwrap().is_none(), "a removed contact is back in peers");
         assert!(registry.read().await.get(&NodeId::from_bytes(removed)).is_none(), "a removed contact is back in the registry");
         assert!(whitelist.contains(&NodeId::from_bytes(kept)), "another contact's invite still counts");
         assert!(storage.find_accepted_invite(&[6u8; 16]).await.unwrap().is_some(), "the used invite stays on record");
+        assert_eq!(replayed, 1, "only the kept contact's invite is replayed");
     }
 
     #[tokio::test]
