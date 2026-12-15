@@ -984,6 +984,10 @@ impl MessageTransport for NoiseTransport {
         self.recv_arrival().await.map(|arrival| arrival.envelope)
     }
 
+    async fn refuses_to_dial(&self, peer: &NodeId) -> bool {
+        self.config.admission_mode == ReachabilityMode::Whitelist && !self.is_whitelisted(peer).await
+    }
+
     #[instrument(skip(self), fields(peer = %peer, addr = %addr))]
     async fn connect(&self, peer: &NodeId, addr: &str) -> Result<(), TransportError> {
         if *self.shutdown.borrow() {
@@ -992,8 +996,7 @@ impl MessageTransport for NoiseTransport {
         // Check whitelist (Principle 3). In PriceOpen mode the outbound wall is
         // skipped so a stranger can be dialed UNPRIVILEGED; the per-message
         // PaymentGate remains the sole admission authority.
-        if self.config.admission_mode == ReachabilityMode::Whitelist && !self.is_whitelisted(peer).await
-        {
+        if self.refuses_to_dial(peer).await {
             return Err(TransportError::Rejected(format!(
                 "peer {} not in whitelist",
                 peer.to_hex()
@@ -3264,6 +3267,64 @@ mod tests {
 
         transport_a.shutdown();
         transport_b.shutdown();
+    }
+
+    /// A front door asks this before dialing, to tell this node's own closed
+    /// mesh from the far node's refusal: true exactly when `connect` would
+    /// refuse at the outbound wall.
+    #[tokio::test]
+    async fn refuses_to_dial_is_the_outbound_wall() {
+        let id = make_identity(TEST_MNEMONIC_A);
+        let added = *make_identity(TEST_MNEMONIC_B).node_id();
+        let stranger = *make_identity(TEST_MNEMONIC_C).node_id();
+        let transport = |admission_mode| {
+            NoiseTransport::new(
+                Arc::clone(&id),
+                TransportConfig {
+                    listen_addr: "127.0.0.1:0".parse().unwrap(),
+                    whitelist: vec![added],
+                    admission_mode,
+                    ..Default::default()
+                },
+            )
+        };
+        let closed = transport(ReachabilityMode::Whitelist);
+        assert!(closed.refuses_to_dial(&stranger).await, "closed mesh: a stranger is ours to refuse");
+        assert!(!closed.refuses_to_dial(&added).await, "an added peer is dialed");
+        let refused = closed.connect(&stranger, "127.0.0.1:9").await;
+        assert!(
+            matches!(&refused, Err(TransportError::Rejected(m)) if m.contains("not in whitelist")),
+            "{refused:?}"
+        );
+        let open = transport(ReachabilityMode::PriceOpen);
+        assert!(!open.refuses_to_dial(&stranger).await, "price-open dials strangers");
+    }
+
+    /// A dial answered by another node than the one expected fails with the
+    /// "expected peer" text a front door reads as an unproven identity.
+    #[tokio::test]
+    async fn a_dial_answered_by_another_node_is_an_identity_rejection() {
+        let id_a = make_identity(TEST_MNEMONIC_A);
+        let id_b = make_identity(TEST_MNEMONIC_B);
+        let on_the_card = *make_identity(TEST_MNEMONIC_C).node_id();
+        let config = || TransportConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            whitelist: vec![],
+            admission_mode: ReachabilityMode::PriceOpen,
+            ..Default::default()
+        };
+        let impostor = NoiseTransport::new(Arc::clone(&id_b), config());
+        impostor.start_listener().await.unwrap();
+        let addr = impostor.listen_addr().unwrap();
+        let dialer = NoiseTransport::new(Arc::clone(&id_a), config());
+        let result = dialer.connect(&on_the_card, &addr.to_string()).await;
+        assert!(
+            matches!(&result, Err(TransportError::Rejected(m)) if m.starts_with("expected peer ")),
+            "{result:?}"
+        );
+        assert!(!dialer.is_connected(&on_the_card).await);
+        dialer.shutdown();
+        impostor.shutdown();
     }
 
     #[tokio::test]
