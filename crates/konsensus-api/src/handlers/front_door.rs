@@ -591,6 +591,7 @@ async fn pin_endpoint(card: &FrontDoorCard) -> Result<SocketAddr, ApiError> {
 /// `POST /api/v1/front-door/open` — verify and dial unprivileged (never admission).
 async fn open_front_door(
     _auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     Json(req): Json<OpenFrontDoorRequest>,
 ) -> Result<Json<OpenFrontDoorResponse>, ApiError> {

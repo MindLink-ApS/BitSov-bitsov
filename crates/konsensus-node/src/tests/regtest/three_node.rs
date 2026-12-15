@@ -87,7 +87,7 @@ pub(super) async fn elevate(app: &mut app::App, recipients: &[String]) {
     let scopes = app.refresh_token().await;
     assert_eq!(
         scopes,
-        json!(["read", "receive"]),
+        json!(["read", "wallet_read", "messages_read", "receive"]),
         "{APPROVAL}: starts without spend"
     );
     let (status, pending) = app
@@ -535,7 +535,7 @@ async fn three_node_paid_e2e() {
     }
     assert_eq!(
         alice.refresh_token().await,
-        json!(["read", "receive"]),
+        json!(["read", "wallet_read", "messages_read", "receive"]),
         "{APPROVAL}"
     );
 

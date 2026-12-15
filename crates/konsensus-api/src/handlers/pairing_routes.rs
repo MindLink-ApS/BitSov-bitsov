@@ -36,7 +36,7 @@ use zeroize::Zeroizing;
 use serde::{Deserialize, Serialize};
 
 use crate::audit::events;
-use crate::auth::scoped::{Admin, Read, ScopedAuth, Spend};
+use crate::auth::scoped::{Admin, Read, ScopedAuth, Spend, WalletRead};
 use crate::auth::Scope;
 use crate::error::ApiError;
 use crate::pairing::{self, ElevationStatus, PairingError, PairingService};
@@ -483,6 +483,7 @@ pub struct ElevationRequestResponse {
 /// is the operator lock, surfaced honestly rather than as an opaque failure.
 async fn elevation_request(
     auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     Json(body): Json<ElevationRequestBody>,
 ) -> Result<Json<ElevationRequestResponse>, ApiError> {
@@ -547,7 +548,7 @@ async fn elevation_status(
 /// budgets and the absolute expiry. `{"grant": null}` when there is none —
 /// never granted, spent-and-expired, revoked, or a sidecar deployment.
 async fn own_grant(
-    auth: ScopedAuth<Read>,
+    auth: ScopedAuth<WalletRead>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let binding = auth
@@ -633,7 +634,7 @@ struct FirstContactStatusQuery {
 /// No local receipt or owner secret crosses HTTP. This is an observation, not
 /// authorization: compose still consumes and checks the node-held approval.
 async fn first_contact_status(
-    auth: ScopedAuth<Read>,
+    auth: ScopedAuth<WalletRead>,
     State(state): State<Arc<AppState>>,
     Path(op_id): Path<String>,
     Query(query): Query<FirstContactStatusQuery>,
@@ -695,6 +696,7 @@ pub struct ReplacementRequestResponse {
 /// five fields. It grants nothing.
 async fn replacement_request(
     auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     Json(body): Json<ReplacementRequestBody>,
 ) -> Result<Json<ReplacementRequestResponse>, ApiError> {

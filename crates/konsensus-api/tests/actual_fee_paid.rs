@@ -322,3 +322,40 @@ async fn changing_backend_does_not_turn_mock_history_into_ldk_fee_evidence() {
     .await;
     assert!(result.get("fee_paid_msat").is_none(), "{result}");
 }
+
+/// A messages_read caller without wallet_read reads an operation's receipt:
+/// its delivery, never its amount, fee, hash or price.
+#[tokio::test]
+async fn an_operation_receipt_without_wallet_read_carries_no_money_field() {
+    let (mut state, _wallet) = fixture("ldk", 400);
+    let peer = setup_e2ee_session(&state.session_manager).await;
+    Arc::get_mut(&mut state).unwrap().transport = Arc::new(ConnectedStubTransport::answering(vec![peer], &state));
+    state.peer_ln_pubkeys.lock().await.insert(
+        peer,
+        konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "aa".repeat(32))),
+    );
+    let request = json!({"recipient":peer.to_hex(),"plaintext":"paid fee","kind":1,"max_total_msat":2000,"max_routing_fee_msat":1000,"wait_ack_ms":0});
+    let paid = call(&state, "POST", "/api/v1/messages/compose", request).await;
+    assert_eq!(paid["amount_msat"], 1000, "the receipt is populated: {paid}");
+    let path = format!("/api/v1/messages/operations/{}", paid["operation_id"].as_str().unwrap());
+    let token = konsensus_api::auth::create_token(
+        &state.identity.node_id().to_hex(),
+        &state.jwt_secret,
+        vec![konsensus_api::auth::Scope::MessagesRead],
+    )
+    .unwrap();
+    let response = test_router(state.clone())
+        .oneshot(Request::builder().uri(&path).header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 100_000).await.unwrap();
+    let read: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(read["operation_id"], paid["operation_id"], "{read}");
+    for money in ["amount_msat", "fee_paid_msat", "payment_hash", "readmission_msat", "max_routing_fee_msat", "paid_not_delivered"] {
+        assert!(read.get(money).is_none(), "{money} in {read}");
+    }
+    let owner = call(&state, "GET", &path, Value::Null).await;
+    assert_eq!(owner["amount_msat"], 1000, "the owner's receipt is unchanged: {owner}");
+    assert_eq!(owner["fee_paid_msat"], 400, "{owner}");
+}

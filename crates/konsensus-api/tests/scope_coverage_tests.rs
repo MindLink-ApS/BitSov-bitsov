@@ -302,7 +302,9 @@ fn self_authenticating_endpoints_also_check_scope() {
             continue;
         }
         if !src.contains("Scope::")
-            || !(src.contains("verify_token_binding(") || src.contains("check_pairing_binding("))
+            || !(src.contains("verify_token_binding(")
+                || src.contains("check_pairing_binding(")
+                || src.contains("authorize_claims("))
         {
             bad.push(file);
         }
@@ -468,4 +470,200 @@ fn only_cfg_test_store_modules_are_exempt_from_the_front_door_scan() {
     assert!(!is_cfg_test_pairing_module("mod sneaky_tests;", "crates/konsensus-api/src/pairing/sneaky_tests.rs"));
     assert!(!is_cfg_test_pairing_module("#[cfg(not(test))]\nmod sneaky_tests;", "crates/konsensus-api/src/pairing/sneaky_tests.rs"));
     assert!(!is_cfg_test_pairing_module("#[cfg(feature = \"testing\")]\nmod sneaky_tests;", "crates/konsensus-api/src/pairing/sneaky_tests.rs"));
+}
+
+/// P1-B: `read` routes with side effects (a dial, a quote, a ledger write, an
+/// approval, a relation intent). Each must take the `NotAgent` guard, so an
+/// agent-kind pairing is refused there once pairings have kinds. `(file under
+/// src/handlers, handler)`: several handler names repeat across files.
+/// The same routes are named by `SIDE_EFFECT_READ_ROUTES` in
+/// `scope_enforcement_tests.rs`.
+const SIDE_EFFECT_READ_HANDLERS: &[(&str, &str)] = &[
+    ("front_door.rs", "open_front_door"),
+    ("introduction.rs", "open_introduction"),
+    ("messages/compose.rs", "first_contact_quote"),
+    ("browse.rs", "quote"),
+    ("sponsor.rs", "reconcile"),
+    ("pairing_routes.rs", "elevation_request"),
+    ("pairing_routes.rs", "replacement_request"),
+    ("owner_approval_routes.rs", "request"),
+    ("owner_approval_routes.rs", "approve"),
+    ("owner_device_routes.rs", "ticket_challenge"),
+    ("owner_device_routes.rs", "mint_ticket"),
+    ("owner_device_routes.rs", "delegate"),
+    ("owner_device_routes.rs", "second_approve"),
+    ("owner_device_routes.rs", "second_reject"),
+    ("owner_device_routes.rs", "relation_intent"),
+    ("device_routes.rs", "delegate_device_key"),
+    ("device_routes.rs", "relation_intent"),
+    ("device_routes.rs", "cancel_elevation"),
+    ("device_routes.rs", "revoke_own_device_key"),
+];
+
+/// Non-GET `read` handlers with no side effect: they check a signature over
+/// the request body and store nothing (design P1-B), so they stay open.
+const STATELESS_READ_POSTS: &[&str] = &["verify_front_door", "verify_introduction"];
+
+/// Whether a handler signature demands plain `read`, in either spelling.
+fn demands_plain_read(sig: &str) -> bool {
+    sig.contains("ScopedAuth<Read>") || sig.contains("scoped::Read>")
+}
+
+/// Every `async fn` in `src` with its parameter list: `(name, signature)`.
+fn async_fns(src: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = src[from..].find("async fn ") {
+        let at = from + rel;
+        from = at + "async fn ".len();
+        let rest = &src[at..];
+        let name: String = rest["async fn ".len()..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        // The parameter list ends at the first `) ->` or `) {`, whichever is first.
+        let end = [rest.find(") ->"), rest.find(") {")]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(rest.len());
+        out.push((name, rest[..end].to_string()));
+    }
+    out
+}
+
+/// Handler name (last path segment) → HTTP methods it is registered under,
+/// read from every `get(..)` / `post(..)` / `put(..)` / `delete(..)` /
+/// `patch(..)` call whose argument is a bare path, in files that build routes.
+fn registered_methods() -> std::collections::BTreeMap<String, std::collections::BTreeSet<&'static str>> {
+    let mut out: std::collections::BTreeMap<String, std::collections::BTreeSet<&'static str>> =
+        Default::default();
+    for (_, src) in all_sources() {
+        if !src.contains(".route(") {
+            continue;
+        }
+        for method in ["get", "post", "put", "delete", "patch"] {
+            let needle = format!("{method}(");
+            let mut from = 0;
+            while let Some(rel) = src[from..].find(&needle) {
+                let at = from + rel;
+                from = at + needle.len();
+                // Only a call named exactly `method`: `routing::post(` and
+                // `.post(` qualify, `repost(` or `get_x(` do not.
+                let before = src[..at].chars().next_back();
+                if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let arg: String = src[from..]
+                    .chars()
+                    .take_while(|c| !matches!(c, ')' | '(' | ','))
+                    .collect();
+                let arg = arg.trim();
+                if arg.is_empty()
+                    || !arg.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+                {
+                    continue;
+                }
+                let name = arg.rsplit("::").next().unwrap_or(arg).to_string();
+                let method: &'static str = match method {
+                    "get" => "GET",
+                    "post" => "POST",
+                    "put" => "PUT",
+                    "delete" => "DELETE",
+                    _ => "PATCH",
+                };
+                out.entry(name).or_default().insert(method);
+            }
+        }
+    }
+    out
+}
+
+/// P1-B pin: every listed side-effect handler takes the `NotAgent` guard
+/// next to its scope extractor.
+#[test]
+fn every_side_effect_read_handler_takes_the_not_agent_guard() {
+    let mut bad = Vec::new();
+    for (file, name) in SIDE_EFFECT_READ_HANDLERS {
+        let path = handlers_dir().join(file);
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        match async_fns(&src).into_iter().find(|(n, _)| n == name) {
+            None => bad.push(format!("{file}: {name}: handler not found (renamed or removed?)")),
+            Some((_, sig)) => {
+                if !sig.contains("NotAgent") {
+                    bad.push(format!("{file}: {name} does not take NotAgent"));
+                }
+                if !demands_plain_read(&sig) {
+                    bad.push(format!("{file}: {name} no longer demands read; update the list"));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "side-effect read handlers without the agent guard:\n  {}", bad.join("\n  "));
+}
+
+/// P1-B net: a `ScopedAuth<Read>` handler registered under any method other
+/// than GET is presumed to have a side effect, so it must be in
+/// `SIDE_EFFECT_READ_HANDLERS` (and guarded), or be one of the stateless
+/// verifies. A heuristic over route registration text; it does not see a GET
+/// that has side effects, which the hand-written list covers.
+#[test]
+fn every_non_get_read_handler_is_a_listed_side_effect_route() {
+    let methods = registered_methods();
+    assert!(
+        methods.get("open_front_door").is_some_and(|m| m.contains("POST")),
+        "route scan found no POST open_front_door; the scan is broken: {methods:?}"
+    );
+    let mut bad = Vec::new();
+    let mut seen = 0;
+    for (file, src) in handler_sources() {
+        for (name, sig) in async_fns(&src) {
+            if !demands_plain_read(&sig) || !sig.contains("State<") {
+                continue;
+            }
+            let Some(registered) = methods.get(&name) else { continue };
+            if registered.iter().all(|m| *m == "GET") {
+                continue;
+            }
+            seen += 1;
+            let listed = SIDE_EFFECT_READ_HANDLERS
+                .iter()
+                .any(|(f, n)| *n == name && file.ends_with(&format!("src/handlers/{f}")));
+            if !listed && !STATELESS_READ_POSTS.contains(&name.as_str()) {
+                bad.push(format!("{file}: {name} ({registered:?})"));
+            }
+        }
+    }
+    assert!(seen >= 10, "expected the non-GET read handlers, found {seen}");
+    assert!(
+        bad.is_empty(),
+        "{} non-GET read handler(s) not in the side-effect list:\n  {}",
+        bad.len(),
+        bad.join("\n  ")
+    );
+}
+
+/// The narrow read markers and the side-effect guard exist with the wire
+/// words the design names.
+#[test]
+fn narrow_read_scopes_and_the_agent_guard_are_declared() {
+    let src = std::fs::read_to_string(src_dir().join("auth.rs")).expect("read auth.rs");
+    for needle in [
+        "#[serde(rename = \"wallet_read\")]",
+        "#[serde(rename = \"messages_read\")]",
+        "scope_marker!(WalletRead, Scope::WalletRead",
+        "scope_marker!(MessagesRead, Scope::MessagesRead",
+        "pub struct NotAgent;",
+        "pub fn expand_legacy_read(",
+    ] {
+        assert!(src.contains(needle), "auth.rs is missing `{needle}`");
+    }
+    // One expansion: no other source re-implements it.
+    for (file, src) in all_sources() {
+        if file.ends_with("src/auth.rs") {
+            continue;
+        }
+        assert!(!src.contains("fn expand_legacy_read("), "{file} defines a second read expansion");
+    }
 }

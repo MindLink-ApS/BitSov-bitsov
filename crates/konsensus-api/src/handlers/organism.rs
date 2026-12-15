@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use konsensus_storage::{EnergyRow, StorageError};
 
-use crate::local_read::LocalPairedRead;
+use crate::local_read::{LocalPairedMessagesRead, LocalPairedWalletRead};
 use crate::error::ApiError;
 use crate::membrane::{MembraneEvent, Totals, MEMBRANE_CAPACITY};
 use crate::state::AppState;
@@ -220,9 +220,9 @@ fn now_ms() -> u64 {
 }
 
 /// `GET /api/v1/energy?window=1h|24h|7d` — sats in and out, per counterparty
-/// and per bucket, from this node's own stored paid messages. Read scope.
+/// and per bucket, from this node's own stored paid messages. `wallet_read`.
 async fn energy(
-    _auth: LocalPairedRead,
+    _auth: LocalPairedWalletRead,
     State(state): State<Arc<AppState>>,
     Query(q): Query<EnergyQuery>,
 ) -> Result<Json<EnergyResponse>, ApiError> {
@@ -272,22 +272,38 @@ pub struct MembraneResponse {
 }
 
 /// `GET /api/v1/membrane?since=&limit=` — recent admission decisions from the
-/// bounded in-memory ring. Read scope. No export, no persistence.
+/// bounded in-memory ring. `messages_read`; the events' money fields need
+/// `wallet_read` as well. No export, no persistence.
 async fn membrane(
-    _auth: LocalPairedRead,
+    auth: LocalPairedMessagesRead,
     State(state): State<Arc<AppState>>,
     Query(q): Query<MembraneQuery>,
 ) -> Json<MembraneResponse> {
     let log = state.audit_log.membrane();
     let limit = q.limit.unwrap_or(100).min(MEMBRANE_CAPACITY);
     let (events, totals) = log.read(q.since, limit);
-    Json(MembraneResponse {
+    let mut response = MembraneResponse {
         pre_payment_refusals: log.pre_payment_refusals(),
         invoice_payee: log.invoice_payee_counts(),
         capacity: log.capacity(),
         totals,
         events,
-    })
+    };
+    response.redact_for(&auth.user.scopes);
+    Json(response)
+}
+
+impl MembraneResponse {
+    /// Omit each event's money fields unless `scopes` holds `wallet_read`.
+    pub fn redact_for(&mut self, scopes: &[crate::auth::Scope]) {
+        // An owner holds every scope: its events are served as stored, uncopied.
+        if scopes.contains(&crate::auth::Scope::WalletRead) {
+            return;
+        }
+        for event in &mut self.events {
+            Arc::make_mut(event).redact_for(scopes);
+        }
+    }
 }
 
 /// Registers the organism read routes.
