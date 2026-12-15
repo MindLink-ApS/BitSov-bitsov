@@ -34,17 +34,31 @@ pub struct PeerRoutingInfo {
     pub latency_ema_ms: f64,
     /// Success rate [0.0, 1.0].
     pub success_rate: f64,
-    /// Cumulative payment volume in millisatoshis.
-    pub payment_volume_msat: u64,
+    /// Cumulative payment volume in millisatoshis. Omitted without
+    /// `wallet_read` (see [`RoutingResponse::redact_for`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_volume_msat: Option<u64>,
     /// Whether the connection has been pruned.
     pub pruned: bool,
     /// Whether a direct connection is suggested (dendritic growth).
     pub suggest_direct: bool,
 }
 
+impl RoutingResponse {
+    /// Omit each peer's `payment_volume_msat` unless `scopes` holds
+    /// `wallet_read`. The one place this response's omission is written.
+    pub fn redact_for(&mut self, scopes: &[crate::auth::Scope]) {
+        if !scopes.contains(&crate::auth::Scope::WalletRead) {
+            for peer in &mut self.peers {
+                peer.payment_volume_msat = None;
+            }
+        }
+    }
+}
+
 /// `GET /api/v1/routing` — get routing table metrics and weight dump.
 async fn get_routing(
-    _auth: ScopedAuth<Read>,
+    auth: ScopedAuth<Read>,
     State(state): State<Arc<AppState>>,
 ) -> Json<RoutingResponse> {
     let total_peers = state.routing.peer_count().await;
@@ -59,17 +73,19 @@ async fn get_routing(
             weight: s.weight,
             latency_ema_ms: s.latency_ema_ms,
             success_rate: s.success_rate,
-            payment_volume_msat: s.payment_volume_msat,
+            payment_volume_msat: Some(s.payment_volume_msat),
             pruned: s.pruned,
             suggest_direct: s.suggest_direct,
         })
         .collect();
 
-    Json(RoutingResponse {
+    let mut response = RoutingResponse {
         total_peers,
         active_peers,
         peers,
-    })
+    };
+    response.redact_for(&auth.scopes);
+    Json(response)
 }
 
 /// Registers the routing route.

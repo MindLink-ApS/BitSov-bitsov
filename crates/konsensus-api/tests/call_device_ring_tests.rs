@@ -158,8 +158,21 @@ async fn paired_state() -> (
     std::sync::Arc<SqliteStorage>,
     String,
 ) {
+    use konsensus_api::auth::Scope;
+    paired_state_with(vec![Scope::Read, Scope::Receive]).await
+}
+
+/// A paired device whose token carries `scopes`.
+async fn paired_state_with(
+    scopes: Vec<konsensus_api::auth::Scope>,
+) -> (
+    tempfile::TempDir,
+    std::sync::Arc<konsensus_api::AppState>,
+    std::sync::Arc<SqliteStorage>,
+    String,
+) {
     use konsensus_api::{
-        auth::{create_paired_token, Scope},
+        auth::create_paired_token,
         pairing::{self, PairingService},
     };
     let dir = tempfile::tempdir().unwrap();
@@ -186,7 +199,7 @@ async fn paired_state() -> (
     let token = create_paired_token(
         &base.identity.node_id().to_hex(),
         &base.jwt_secret,
-        vec![Scope::Read, Scope::Receive],
+        scopes,
         &client.client_id,
         client.epoch,
         &service.bound_fingerprint(),
@@ -1192,4 +1205,74 @@ async fn restart_refuses_the_ended_wait_to_its_caller() {
     let (peer, frame, until) = second.into_iter().next().unwrap();
     devices.requeue(peer, frame, until);
     assert!(devices.take_queued(10_000).is_empty(), "expired refusal dropped");
+}
+
+/// Serve `state` and open its stream with `token`; one frame of `msg`.
+async fn frame_for(
+    state: &std::sync::Arc<konsensus_api::AppState>,
+    token: &str,
+    msg: konsensus_api::state::WsMessage,
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = konsensus_api::build_router_for_addr(state.clone(), addr);
+    let _server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let (status, mut socket) = ws_connect(addr, token, true).await;
+    assert_eq!(status, 101);
+    socket.write_all(&[0x89, 0x80, 0, 0, 0, 0]).await.unwrap();
+    assert_eq!(socket.read_u8().await.unwrap(), 0x8a);
+    assert_eq!(socket.read_u8().await.unwrap(), 0);
+    state.ws_broadcast.send(std::sync::Arc::new(msg)).unwrap();
+    read_ws_text(&mut socket).await
+}
+
+/// The read split: a stream that reads messages but not the wallet gets no
+/// payment proof (no preimage, payment hash or amount), checked on the bytes
+/// read off the socket. A device that also holds wallet_read (a paired app's
+/// `read` token expands to it) still gets the proof.
+#[tokio::test]
+async fn a_paired_device_stream_never_gets_a_payment_proof() {
+    use konsensus_api::auth::Scope;
+    const PREIMAGE: [u8; 32] = [0xC4; 32];
+    const HASH: [u8; 32] = [0x5D; 32];
+    let secrets = [hex::encode(PREIMAGE), hex::encode(HASH), "987654321".to_string()];
+    let message = |state: &konsensus_api::AppState| {
+        let sent = UkmEnvelopeBuilder::new(
+            100,
+            *state.identity.node_id(),
+            Recipient::Node(NodeId::from_bytes([202; 32])),
+            vec![7],
+            PaymentProof::new(HASH, PREIMAGE, 987_654_321),
+        )
+        .build();
+        let id = sent.id.to_hex();
+        (konsensus_api::state::WsMessage { envelope: sent, plaintext: Some("a paid message".into()) }, id)
+    };
+
+    let (_dir, state, _db, token) = paired_state_with(vec![Scope::MessagesRead, Scope::Receive]).await;
+    let (msg, id) = message(&state);
+    let frame = frame_for(&state, &token, msg).await;
+    let received: serde_json::Value = serde_json::from_str(&frame).unwrap();
+    assert_eq!(received["id"], id, "the message itself arrives: {frame}");
+    assert_eq!(received["plaintext"], "a paid message", "{frame}");
+    assert!(!frame.contains("payment_proof"), "{frame}");
+    assert!(!frame.contains("preimage"), "{frame}");
+    for secret in &secrets {
+        assert!(!frame.contains(secret.as_str()), "the device stream got {secret}: {frame}");
+    }
+
+    let (_dir, state, _db, token) = paired_state_with(vec![Scope::Read, Scope::Receive]).await;
+    let (msg, _) = message(&state);
+    let frame = frame_for(&state, &token, msg).await;
+    for secret in &secrets {
+        assert!(frame.contains(secret.as_str()), "a wallet_read device keeps {secret}: {frame}");
+    }
 }

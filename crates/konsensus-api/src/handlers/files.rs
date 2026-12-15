@@ -8,7 +8,7 @@
 //! File transfer uses `KIND_FILE_REF` (200) UKM envelopes. The plaintext
 //! payload is a JSON `FilePayload` containing metadata + base64 file data.
 
-use crate::auth::scoped::{ScopedAuth, Admin, Read};
+use crate::auth::scoped::{ScopedAuth, Admin, MessagesRead};
 use crate::metered::MeteredSpend;
 use crate::spend_budget::Charge;
 use std::sync::Arc;
@@ -341,7 +341,7 @@ fn compare_file_positions(a: &konsensus_storage::ListCursor<String>, b: &konsens
 
 /// `GET /api/v1/files/:id` — download a file (metadata + data).
 async fn download_file(
-    auth: ScopedAuth<Read>,
+    auth: ScopedAuth<MessagesRead>,
     State(state): State<Arc<AppState>>,
     Path(file_id): Path<String>,
 ) -> Result<Json<DownloadResponse>, ApiError> {
@@ -362,7 +362,7 @@ async fn download_file(
 
 /// `GET /api/v1/files` — list file metadata.
 async fn list_files(
-    auth: ScopedAuth<Read>,
+    auth: ScopedAuth<MessagesRead>,
     State(state): State<Arc<AppState>>,
     Query(params): Query<ListFilesQuery>,
 ) -> Result<(ListDiagnostics, Json<Vec<FileResponse>>), ApiError> {
@@ -488,12 +488,13 @@ async fn send_file_inner(
         .map_err(|e| ApiError::BadRequest(format!("invalid recipient: {e}")))?;
     let recipient = Recipient::Node(peer_id);
 
-    // Pricing for file transfer
-    let price_msat = state
-        .pricing
-        .get_price_msat(KIND_FILE_REF)
-        .await
-        .map_err(crate::error::pricing_error)?;
+    // A missing file is 404 whatever the recipient's state: check it before
+    // asking the recipient for its price (the bytes are not kept across that).
+    drop(load_file(&state, &auth, &file_id).await?);
+
+    // The recipient's price for a file, never ours: a keysend below its price
+    // settles and is then refused. Unknown → 409 peer_price_unknown, unpaid.
+    let price_msat = super::messages::session_peer_price(&state, &peer_id, KIND_FILE_REF).await?;
 
     let all_in = super::messages::caps::check_payment(&state, super::messages::caps::payable(price_msat), req.max_routing_fee_msat, req.max_total_msat)?;
     *ceiling.lock().unwrap_or_else(|e| e.into_inner()) = Some(all_in - super::messages::caps::payable(price_msat));

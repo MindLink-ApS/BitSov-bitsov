@@ -104,6 +104,14 @@ impl Default for ComposePolicy {
     }
 }
 
+/// The fields of a [`ComposeResponse`] a caller without `wallet_read` gets:
+/// the operation and its delivery, no amount, fee, hash or price.
+const COMPOSE_FIELDS_WITHOUT_WALLET: &[&str] =
+    &["operation_id", "state", "accepted", "retry_allowed", "message_id", "delivered", "held_until"];
+
+/// The fields of each member outcome a caller without `wallet_read` gets.
+const MEMBER_FIELDS_WITHOUT_WALLET: &[&str] = &["recipient", "status", "message_id", "code"];
+
 /// Response after composing and sending a message.
 #[derive(Serialize)]
 pub struct ComposeResponse {
@@ -159,6 +167,96 @@ pub struct MemberPaymentOutcome {
     /// Stable code for a member skipped before any quote (bound rooms).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<&'static str>,
+}
+
+impl ComposeResponse {
+    /// This receipt as a caller with `scopes` may see it. Without
+    /// `wallet_read` it is built from an allowed set of fields
+    /// ([`COMPOSE_FIELDS_WITHOUT_WALLET`], and per member
+    /// [`MEMBER_FIELDS_WITHOUT_WALLET`]), so a money field added later stays
+    /// hidden by default. An owner's output is unchanged.
+    pub fn view_for(&self, scopes: &[crate::auth::Scope]) -> serde_json::Value {
+        let full = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
+        if scopes.contains(&crate::auth::Scope::WalletRead) {
+            return full;
+        }
+        let keep = |value: &serde_json::Value, allowed: &[&str]| -> serde_json::Value {
+            let mut out = serde_json::Map::new();
+            if let Some(map) = value.as_object() {
+                for key in allowed {
+                    if let Some(v) = map.get(*key) {
+                        out.insert((*key).to_string(), v.clone());
+                    }
+                }
+            }
+            serde_json::Value::Object(out)
+        };
+        let mut view = keep(&full, COMPOSE_FIELDS_WITHOUT_WALLET);
+        if let Some(members) = full.get("member_outcomes").and_then(|m| m.as_array()) {
+            view["member_outcomes"] =
+                serde_json::Value::Array(members.iter().map(|m| keep(m, MEMBER_FIELDS_WITHOUT_WALLET)).collect());
+        }
+        view
+    }
+}
+
+#[cfg(test)]
+mod compose_view_tests {
+    use super::*;
+    use crate::auth::Scope;
+
+    fn populated() -> ComposeResponse {
+        ComposeResponse {
+            operation_id: Some("op".into()),
+            state: "acked".into(),
+            accepted: true,
+            payment_hash: Some("ab".repeat(32)),
+            retry_allowed: false,
+            max_routing_fee_msat: 1000,
+            fee_paid_msat: Some(400),
+            member_outcomes: Some(vec![MemberPaymentOutcome {
+                recipient: "cd".repeat(32),
+                status: "settled",
+                amount_msat: 1000,
+                message_id: Some("m".into()),
+                reason: Some("Payment settled but message storage failed".into()),
+                code: None,
+            }]),
+            message_id: "m".into(),
+            delivered: true,
+            amount_msat: 1000,
+            readmission_msat: Some(50),
+            held_until: Some(7),
+            paid_not_delivered: Some("price_changed".into()),
+            paid: Some(true),
+        }
+    }
+
+    #[test]
+    fn a_receipt_without_wallet_read_carries_only_the_allowed_fields() {
+        let view = populated().view_for(&[Scope::Read, Scope::MessagesRead, Scope::Receive]);
+        let mut keys: Vec<&str> = view.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut want: Vec<&str> = COMPOSE_FIELDS_WITHOUT_WALLET.to_vec();
+        want.push("member_outcomes");
+        want.sort_unstable();
+        assert_eq!(keys, want, "{view}");
+        let member = view["member_outcomes"][0].as_object().unwrap();
+        let mut member_keys: Vec<&str> = member.keys().map(String::as_str).collect();
+        member_keys.sort_unstable();
+        assert_eq!(member_keys, ["message_id", "recipient", "status"], "{view}");
+        let text = view.to_string();
+        for money in ["amount_msat", "fee_paid_msat", "payment_hash", "readmission_msat", "max_routing_fee_msat", "paid_not_delivered", "reason"] {
+            assert!(!text.contains(money), "{money} in {text}");
+        }
+        assert!(view.get("paid").is_none(), "whether a payment settled is wallet information: {view}");
+    }
+
+    #[test]
+    fn an_owner_receipt_is_unchanged() {
+        let full = populated();
+        assert_eq!(full.view_for(&Scope::all()), serde_json::to_value(&full).unwrap());
+    }
 }
 
 /// The peer's fresh price for `kind` at `height`. Without one, the peer is
@@ -252,6 +350,16 @@ async fn quoted_price(state: &AppState, peer: &NodeId, kind: u16, tip: &mut Opti
         }
     }
     Ok(super::caps::payable(price))
+}
+
+/// The price to pay a peer we hold a session with for `kind`, as
+/// [`quoted_price`] gives it for an established conversation: the peer's
+/// fresh price, else its answer to a `PriceQuery`, else `409
+/// peer_price_unknown` with nothing paid (an offline peer gets 400). Never
+/// this node's own tariff, unless that is zero. For sends that only go over
+/// an existing session (files, calendar).
+pub(crate) async fn session_peer_price(state: &AppState, peer: &NodeId, kind: u16) -> Result<u64, ApiError> {
+    quoted_price(state, peer, kind, &mut None, false).await
 }
 
 /// Maximum plaintext message size: 1 MiB.
@@ -543,6 +651,48 @@ pub async fn create_payment_proof(
 pub(crate) async fn create_payment_proof_with_fee_report(
     state: &AppState, price_msat: u64, peer_id: &NodeId,
 ) -> Result<(([u8; 32], [u8; 32], u64), u64, u64), ApiError> {
+    create_payment_proof_reporting_settled(state, price_msat, peer_id).await.map_err(|(error, _)| error)
+}
+
+/// What a failed payment call moved, for a caller that totals it per
+/// recipient. An unresolved error carries these amounts only in its text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FailedPaymentMoved {
+    /// Admission principal this call settled before the error.
+    pub(crate) settled_admission_msat: u64,
+    /// Re-admission principal whose outcome is unknown, when the re-admission
+    /// is what is unresolved: the message was then never dispatched. It is 0
+    /// when nothing of the admission is still reserved (an already-paid proof
+    /// whose re-delivery failed).
+    pub(crate) unresolved_admission_msat: Option<u64>,
+    /// The blocking re-admission was confirmed settled by an earlier call;
+    /// only its proof is outstanding, so a retry re-sends it without paying the
+    /// admission again (the message itself is paid as usual).
+    pub(crate) admission_paid_earlier: bool,
+}
+
+/// What a failed call moved, from its charge. When the re-admission blocked
+/// the message, the message was never dispatched: an unresolved outcome is the
+/// admission's, even when nothing of it is still reserved (an already-paid
+/// proof whose re-delivery failed, an expired cached proof, or a connection
+/// that kept changing).
+fn failed_payment_moved(charge: &FirstContactCharge) -> FailedPaymentMoved {
+    FailedPaymentMoved {
+        settled_admission_msat: charge.settled_msat,
+        unresolved_admission_msat: charge.readmission_blocks_message
+            .then(|| charge.reserved_msat.saturating_sub(charge.settled_msat)),
+        admission_paid_earlier: charge.readmission_blocks_message && charge.prior_settled_msat > 0,
+    }
+}
+
+/// [`create_payment_proof_with_fee_report`], and on error what the call
+/// moved ([`FailedPaymentMoved`]).
+// The error carries what moved beside the `ApiError`; one call per attendee,
+// never a hot path, so its size is not worth a box.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn create_payment_proof_reporting_settled(
+    state: &AppState, price_msat: u64, peer_id: &NodeId,
+) -> Result<(([u8; 32], [u8; 32], u64), u64, u64), (ApiError, FailedPaymentMoved)> {
     let mut charge = FirstContactCharge::default();
     let readmission = Readmission::for_cap(None);
     let result = create_metered_payment_proof(state, price_msat, peer_id, &Debit::unmetered(), &readmission, None, &mut charge, None).await;
@@ -552,7 +702,10 @@ pub(crate) async fn create_payment_proof_with_fee_report(
     result.map(|proof| {
         let settled_msat = proof.2.saturating_add(charge.settled_msat);
         (proof, ceiling, settled_msat)
-    }).map_err(|error| charge.error(error).with_routing_fee(ceiling))
+    }).map_err(|error| {
+        let moved = failed_payment_moved(&charge);
+        (charge.error(error).with_routing_fee(ceiling), moved)
+    })
 }
 
 /// How a paid send may pay admission again when the recipient refuses it with
@@ -3166,6 +3319,7 @@ pub struct FirstContactQuoteResponse {
 /// quote rate limits still apply. Sending separately requires spend authority.
 pub(super) async fn first_contact_quote(
     _auth: crate::auth::scoped::ScopedAuth<crate::auth::scoped::Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     Json(req): Json<FirstContactQuoteRequest>,
 ) -> Result<Json<FirstContactQuoteResponse>, ApiError> {
@@ -4049,13 +4203,13 @@ async fn compose_room_member(
                     "skipping room member: payment proof unavailable (offline?)"
                 );
                 state.audit_log.membrane().outbound_refused(&e, Some(&Recipient::Node(member)), Some(ctx.kind), None);
-                return match e {
+                return match e.payment_state() {
                     ApiError::PaymentUnresolved(_) if admission.readmission_blocks_message => {
                         ctx.debit.settled(&member.to_hex(), admission.settled_msat.saturating_sub(admission.readmission_msat));
                         RoomMemberOutcome::stopped(member, "unknown", 0, "Admission outcome unresolved; message was not dispatched; do not retry".into())
                     },
                     ApiError::PaymentUnresolved(_) => RoomMemberOutcome::stopped(member, "unknown", price_msat, "Payment outcome unresolved; do not retry".into()),
-                    ApiError::PaymentProofUnavailable { amount_msat, reason } => RoomMemberOutcome::stopped(member, "settled", amount_msat.saturating_sub(admission.readmission_msat), reason),
+                    ApiError::PaymentProofUnavailable { amount_msat, reason } => RoomMemberOutcome::stopped(member, "settled", amount_msat.saturating_sub(admission.readmission_msat), reason.clone()),
                     _ => RoomMemberOutcome::stopped(member, "refused", 0, "Payment was not dispatched or was confirmed failed".into()),
                 };
             }
@@ -5667,6 +5821,26 @@ mod settlement_tests {
 mod admission_tests {
     use super::*;
     use konsensus_core::identity::NodeIdentity;
+
+    /// #742 thread: a blocking re-admission with nothing reserved in this call
+    /// is still the admission's outcome, never the message's. Only one
+    /// confirmed settled earlier is marked paid earlier.
+    #[test]
+    fn a_blocking_readmission_with_nothing_reserved_is_the_admissions_outcome() {
+        let paid_earlier = FirstContactCharge { readmission_blocks_message: true, prior_settled_msat: 7000, ..Default::default() };
+        let moved = failed_payment_moved(&paid_earlier);
+        assert_eq!(moved.unresolved_admission_msat, Some(0), "blocked with nothing reserved is the admission's, not the message's");
+        assert!(moved.admission_paid_earlier, "a confirmed earlier settle is paid earlier");
+        let expired = FirstContactCharge { readmission_blocks_message: true, ..Default::default() };
+        let moved = failed_payment_moved(&expired);
+        assert_eq!(moved.unresolved_admission_msat, Some(0), "blocked with nothing reserved is the admission's, not the message's");
+        assert!(!moved.admission_paid_earlier, "nothing confirmed settled earlier is never paid earlier");
+        let in_flight = FirstContactCharge { readmission_blocks_message: true, reserved_msat: 7000, ..Default::default() };
+        assert_eq!(failed_payment_moved(&in_flight).unresolved_admission_msat, Some(7000));
+        assert!(!failed_payment_moved(&in_flight).admission_paid_earlier, "nothing confirmed settled earlier is never paid earlier");
+        let not_blocking = FirstContactCharge { prior_settled_msat: 7000, reserved_msat: 7000, ..Default::default() };
+        assert_eq!(failed_payment_moved(&not_blocking), FailedPaymentMoved::default(), "a re-admission that did not block leaves the message's outcome");
+    }
 
     #[test]
     fn reconnect_during_compose_retains_prior_spend_and_unresolved_attempt() {

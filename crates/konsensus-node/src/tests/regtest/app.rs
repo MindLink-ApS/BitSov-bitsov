@@ -286,7 +286,8 @@ impl App {
         Self::start_configured(dir, chain, wallet, None, None, None, Some(every), None, None, None).await
     }
 
-    /// A legacy-setup node whose own chat tariff is `chat_msat`.
+    /// A legacy-setup node whose own chat, file and calendar tariffs are
+    /// `chat_msat`.
     pub async fn start_priced(
         dir: &std::path::Path,
         chain: &infra::Chain,
@@ -459,6 +460,8 @@ impl App {
                         web_content_msat: web_content_msat.unwrap_or_else(|| {
                             konsensus_pricing::StaticPricingConfig::default().web_content_msat
                         }),
+                        file_ref_msat: chat_msat.unwrap_or(konsensus_pricing::StaticPricingConfig::default().file_ref_msat),
+                        calendar_msat: chat_msat.unwrap_or(konsensus_pricing::StaticPricingConfig::default().calendar_msat),
                         ..Default::default()
                     },
                 ))

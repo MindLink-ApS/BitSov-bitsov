@@ -4,7 +4,7 @@
 //! RSVPs use KIND_RSVP (101) and updates use KIND_CALENDAR_UPDATE (104).
 //! All messages pass through the payment gate (Principle 2).
 
-use crate::auth::scoped::{ScopedAuth, Admin, Read, Spend};
+use crate::auth::scoped::{ScopedAuth, Admin, MessagesRead, Spend};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use konsensus_storage::{CalendarEventRecord, RsvpRecord};
 
 use crate::audit::events;
 use crate::error::ApiError;
-use crate::handlers::messages::create_payment_proof_with_fee_report;
+use crate::handlers::messages::{create_payment_proof_reporting_settled, create_payment_proof_with_fee_report, FailedPaymentMoved};
 use crate::state::AppState;
 
 const MAX_CALENDAR_LIST_RECURRING_MASTERS: usize = 512;
@@ -240,6 +240,107 @@ impl TryFrom<CalendarEventRecord> for EventResponse {
     }
 }
 
+/// Why one attendee of an invite or update was not reached, and what was paid.
+///
+/// An attendee fails alone: earlier attendees may already be paid, so the
+/// action returns their receipts rather than an error a retry would pay again.
+#[derive(Debug, Serialize)]
+pub struct AttendeeFailure {
+    pub recipient: String,
+    /// `refused`: nothing was paid. `settled`: paid, nothing delivered.
+    /// `unknown`: the payment outcome is unresolved; do not retry.
+    pub payment: &'static str,
+    pub amount_msat: u64,
+    /// `unknown` only: admission this action settled for the attendee before
+    /// a payment became unresolved. Known to have moved, so it is in the
+    /// action's `amount_msat`; `amount_msat` here is the unresolved principal
+    /// alone. 0 for `refused` and `settled`, whose `amount_msat` already
+    /// holds everything that moved.
+    pub settled_admission_msat: u64,
+    /// `unknown` only: which payment is unresolved. `admission`: a
+    /// re-admission, and the event was never sent to this attendee;
+    /// `message`: the event's own payment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unresolved: Option<&'static str>,
+    pub reason: String,
+}
+
+impl AttendeeFailure {
+    fn refused(peer: &NodeId, reason: impl Into<String>) -> Self {
+        Self { recipient: peer.to_hex(), payment: "refused", amount_msat: 0, settled_admission_msat: 0, unresolved: None, reason: reason.into() }
+    }
+
+    fn settled(peer: &NodeId, amount_msat: u64, reason: impl Into<String>) -> Self {
+        Self { recipient: peer.to_hex(), payment: "settled", amount_msat, settled_admission_msat: 0, unresolved: None, reason: reason.into() }
+    }
+
+    /// What this failure adds to the action's total: everything known to
+    /// have settled, never the unresolved principal.
+    fn settled_total_msat(&self) -> u64 {
+        match self.payment {
+            "settled" => self.amount_msat,
+            _ => self.settled_admission_msat,
+        }
+    }
+
+    /// The room path's classification of a payment error (`compose_room_member`),
+    /// read under the routing-fee wrapper every calendar payment error has.
+    /// `moved` is what the call moved before the error
+    /// ([`create_payment_proof_reporting_settled`]). An unresolved
+    /// re-admission is reported at its own amount, with the event unsent:
+    /// never at the event's price, which was never paid. An admission paid
+    /// earlier and confirmed settled, whose proof was not delivered, has
+    /// nothing in flight (amount 0), so that attendee may be retried; any other
+    /// unresolved admission may not.
+    fn from_payment_error(peer: &NodeId, price_msat: u64, moved: FailedPaymentMoved, error: &ApiError) -> Self {
+        match error.payment_state() {
+            ApiError::PaymentUnresolved(_) => match moved.unresolved_admission_msat {
+                // The admission was confirmed settled earlier and only its
+                // proof did not arrive. A retry re-sends that proof without
+                // paying the admission again (the event is paid as usual).
+                // Any other unresolved admission keeps "do not retry".
+                Some(0) if moved.admission_paid_earlier => Self {
+                    recipient: peer.to_hex(),
+                    payment: "unknown",
+                    amount_msat: 0,
+                    settled_admission_msat: moved.settled_admission_msat,
+                    unresolved: Some("admission"),
+                    reason: "Admission already paid but its proof did not reach this attendee; the event was not sent; retry re-sends the proof without paying the admission again".into(),
+                },
+                Some(admission_msat) => Self {
+                    recipient: peer.to_hex(),
+                    payment: "unknown",
+                    amount_msat: admission_msat,
+                    settled_admission_msat: moved.settled_admission_msat,
+                    unresolved: Some("admission"),
+                    reason: "Admission payment outcome unresolved; the event was not sent to this attendee; do not retry".into(),
+                },
+                None => Self {
+                    recipient: peer.to_hex(),
+                    payment: "unknown",
+                    amount_msat: price_msat,
+                    settled_admission_msat: moved.settled_admission_msat,
+                    unresolved: Some("message"),
+                    reason: "Payment outcome unresolved; do not retry".into(),
+                },
+            },
+            ApiError::PaymentProofUnavailable { amount_msat, reason } => Self::settled(peer, *amount_msat, reason.clone()),
+            _ => Self::refused(peer, format!("Payment was not dispatched or was confirmed failed: {error}")),
+        }
+    }
+}
+
+/// An attendee is priced and paid only on a session held at the price step.
+/// Without one the attendee fails here, unpaid, and is never priced at 0 for
+/// the encrypt to skip: a session made in between would carry an unpaid
+/// envelope the recipient refuses, while the response listed it as sent.
+async fn require_session(sessions: &konsensus_crypto::SessionManager, peer: &NodeId) -> Result<(), AttendeeFailure> {
+    if sessions.has_session(peer).await {
+        return Ok(());
+    }
+    Err(AttendeeFailure::refused(peer, format!("not encrypted: {}", konsensus_crypto::SessionError::NoSession(*peer))))
+}
+
 /// Response for create / update operations.
 #[derive(Serialize)]
 pub struct EventActionResponse {
@@ -248,8 +349,12 @@ pub struct EventActionResponse {
     pub message_id: Option<String>,
     pub delivered_to: Vec<String>,
     pub queued_for: Vec<String>,
-    /// Attendees whose encryption failed; no payment or delivery was attempted.
+    /// Attendees this action did not reach: not priced (no answer to a price
+    /// query, or offline with no price held), not encrypted, or not paid.
+    /// `failures` says, for each, whether money moved.
     pub failed_for: Vec<String>,
+    /// One entry per `failed_for` attendee, in the same order.
+    pub failures: Vec<AttendeeFailure>,
     pub amount_msat: u64,
 }
 
@@ -348,7 +453,7 @@ fn expand_occurrences(event: &CalendarEventRecord, from: i64, to: i64) -> Vec<i6
 /// with a `parent_id`) suppress the matching computed occurrence and are
 /// included verbatim in the response instead.
 async fn list_events(
-    _auth: ScopedAuth<Read>,
+    _auth: ScopedAuth<MessagesRead>,
     State(state): State<Arc<AppState>>,
     Query(params): Query<ListEventsQuery>,
 ) -> Result<Json<Vec<EventResponse>>, ApiError> {
@@ -570,6 +675,7 @@ async fn create_event(
     let mut delivered_to = Vec::new();
     let mut queued_for = Vec::new();
     let mut failed_for = Vec::new();
+    let mut failures: Vec<AttendeeFailure> = Vec::new();
     let mut total_msat: u64 = 0;
     let mut last_message_id: Option<String> = None;
 
@@ -590,6 +696,31 @@ async fn create_event(
         let payload_bytes = serde_json::to_vec(&payload)
             .map_err(|e| ApiError::Internal(format!("payload serialization: {e}")))?;
 
+        // The attendee's price, asked before the ratchet advances. Any
+        // pricing failure (no answer, offline, no tip) fails only this
+        // attendee, unpaid: earlier attendees may already be paid, so the
+        // request must still return their receipts rather than an error a
+        // retry would pay again.
+        //
+        // No session here fails the attendee now, unpaid. It is never priced
+        // at 0 and left to the encrypt below: a session made in between
+        // would then carry an unpaid envelope the recipient refuses, while
+        // the response listed it as sent.
+        if let Err(failure) = require_session(&state.session_manager, peer_id).await {
+            tracing::warn!(peer = %peer_id, "attendee invite has no session, skipping");
+            failed_for.push(peer_id.to_hex());
+            failures.push(failure);
+            continue;
+        }
+        let price_msat = match super::messages::session_peer_price(&state, peer_id, KIND_CALENDAR_EVENT).await {
+            Ok(price) => price,
+            Err(error) => {
+                tracing::warn!(peer = %peer_id, %error, "attendee not priced, skipping");
+                failed_for.push(peer_id.to_hex());
+                failures.push(AttendeeFailure::refused(peer_id, error.to_string()));
+                continue;
+            }
+        };
         let ratchet_msg = match state.session_manager.encrypt(peer_id, &payload_bytes).await {
             Ok(msg) => msg,
             Err(e) => {
@@ -601,25 +732,33 @@ async fn create_event(
                 // Earlier attendees keep their receipts. This attendee was not
                 // charged and has no envelope queued for delivery.
                 failed_for.push(peer_id.to_hex());
+                failures.push(AttendeeFailure::refused(peer_id, format!("not encrypted: {e}")));
                 continue;
             }
         };
         let ciphertext = ratchet_message_to_bytes(&ratchet_msg);
 
-        let price_msat = state
-            .pricing
-            .get_price_msat(KIND_CALENDAR_EVENT)
-            .await
-            .map_err(crate::error::pricing_error)?;
-
-        let paid = create_payment_proof_with_fee_report(&state, price_msat, peer_id).await;
+        let paid = create_payment_proof_reporting_settled(&state, price_msat, peer_id).await;
         let fee_ceiling = match &paid {
             Ok((_, fee, _)) => *fee,
-            Err(ApiError::RoutingFee { max_routing_fee_msat, .. }) => *max_routing_fee_msat,
+            Err((ApiError::RoutingFee { max_routing_fee_msat, .. }, _)) => *max_routing_fee_msat,
             Err(_) => 0,
         };
         max_routing_fee_msat = max_routing_fee_msat.saturating_add(fee_ceiling);
-        let ((payment_hash, preimage, amount_msat), _, settled_msat) = paid?;
+        // A payment error fails this attendee alone, with what moved: earlier
+        // attendees are paid, and an error here would make a retry pay them
+        // again.
+        let ((payment_hash, preimage, amount_msat), _, settled_msat) = match paid {
+            Ok(paid) => paid,
+            Err((error, moved)) => {
+                tracing::warn!(peer = %peer_id, %error, "attendee not paid, skipping");
+                let failure = AttendeeFailure::from_payment_error(peer_id, price_msat, moved, &error);
+                total_msat = total_msat.saturating_add(failure.settled_total_msat());
+                failed_for.push(peer_id.to_hex());
+                failures.push(failure);
+                continue;
+            }
+        };
         let proof = konsensus_core::PaymentProof::new(payment_hash, preimage, amount_msat);
 
         let sender = *state.identity.node_id();
@@ -635,18 +774,26 @@ async fn create_event(
         let sig = state.identity.sign(&envelope.signable_bytes());
         envelope.signature = konsensus_core::Signature::from_ed25519(&sig);
 
-        state
-            .storage
-            .store_message(&envelope)
-            .await
-            .map_err(|e| ApiError::Storage(e.to_string()))?;
+        // Paid from here on: a failure is this attendee's, settled.
+        if let Err(e) = state.storage.store_message(&envelope).await {
+            tracing::warn!(peer = %peer_id, error = %e, "paid calendar envelope not stored");
+            total_msat = total_msat.saturating_add(settled_msat);
+            failed_for.push(peer_id.to_hex());
+            failures.push(AttendeeFailure::settled(peer_id, settled_msat, format!("payment settled but the envelope was not stored: {e}")));
+            continue;
+        }
 
         let msg_id_hex = envelope.id.to_hex();
 
-        state.storage.prepare_delivery(&envelope.id, peer_id).await.map_err(|e| ApiError::PaymentProofUnavailable {
-            amount_msat: total_msat.saturating_add(settled_msat),
-            reason: format!("calendar payment settled; saved envelope {} requires delivery reconciliation: {e}", envelope.id.to_hex()),
-        })?;
+        if let Err(e) = state.storage.prepare_delivery(&envelope.id, peer_id).await {
+            tracing::warn!(peer = %peer_id, error = %e, "paid calendar envelope not prepared for delivery");
+            total_msat = total_msat.saturating_add(settled_msat);
+            failed_for.push(peer_id.to_hex());
+            failures.push(AttendeeFailure::settled(peer_id, settled_msat, format!(
+                "payment settled; saved envelope {msg_id_hex} requires delivery reconciliation: {e}"
+            )));
+            continue;
+        }
         if state.transport.is_connected(peer_id).await {
             if let Err(e) = state.transport.send(peer_id, &envelope).await {
                 tracing::warn!(peer = %peer_id, error = %e, "calendar event delivery failed, queuing");
@@ -672,6 +819,7 @@ async fn create_event(
             "delivered_to": delivered_to,
             "queued_for": queued_for,
             "failed_for": failed_for,
+            "failures": failures,
             "amount_msat": total_msat,
         })),
     );
@@ -683,6 +831,7 @@ async fn create_event(
         delivered_to,
         queued_for,
         failed_for,
+        failures,
         amount_msat: total_msat,
     }))
     }.await;
@@ -807,6 +956,7 @@ async fn update_event(
     let mut delivered_to = Vec::new();
     let mut queued_for = Vec::new();
     let mut failed_for = Vec::new();
+    let mut failures: Vec<AttendeeFailure> = Vec::new();
     let mut total_msat: u64 = 0;
     let mut last_message_id: Option<String> = None;
 
@@ -827,6 +977,31 @@ async fn update_event(
         let payload_bytes = serde_json::to_vec(&payload)
             .map_err(|e| ApiError::Internal(format!("payload serialization: {e}")))?;
 
+        // The attendee's price, asked before the ratchet advances. Any
+        // pricing failure (no answer, offline, no tip) fails only this
+        // attendee, unpaid: earlier attendees may already be paid, so the
+        // request must still return their receipts rather than an error a
+        // retry would pay again.
+        //
+        // No session here fails the attendee now, unpaid. It is never priced
+        // at 0 and left to the encrypt below: a session made in between
+        // would then carry an unpaid envelope the recipient refuses, while
+        // the response listed it as sent.
+        if let Err(failure) = require_session(&state.session_manager, peer_id).await {
+            tracing::warn!(peer = %peer_id, "attendee update has no session, skipping");
+            failed_for.push(peer_id.to_hex());
+            failures.push(failure);
+            continue;
+        }
+        let price_msat = match super::messages::session_peer_price(&state, peer_id, KIND_CALENDAR_UPDATE).await {
+            Ok(price) => price,
+            Err(error) => {
+                tracing::warn!(peer = %peer_id, %error, "attendee not priced, skipping");
+                failed_for.push(peer_id.to_hex());
+                failures.push(AttendeeFailure::refused(peer_id, error.to_string()));
+                continue;
+            }
+        };
         let ratchet_msg = match state.session_manager.encrypt(peer_id, &payload_bytes).await {
             Ok(msg) => msg,
             Err(e) => {
@@ -834,24 +1009,33 @@ async fn update_event(
                 // Earlier attendees keep their receipts. This attendee was not
                 // charged and has no envelope queued for delivery.
                 failed_for.push(peer_id.to_hex());
+                failures.push(AttendeeFailure::refused(peer_id, format!("not encrypted: {e}")));
                 continue;
             }
         };
         let ciphertext = ratchet_message_to_bytes(&ratchet_msg);
 
-        let price_msat = state
-            .pricing
-            .get_price_msat(KIND_CALENDAR_UPDATE)
-            .await
-            .map_err(crate::error::pricing_error)?;
-        let paid = create_payment_proof_with_fee_report(&state, price_msat, peer_id).await;
+        let paid = create_payment_proof_reporting_settled(&state, price_msat, peer_id).await;
         let fee_ceiling = match &paid {
             Ok((_, fee, _)) => *fee,
-            Err(ApiError::RoutingFee { max_routing_fee_msat, .. }) => *max_routing_fee_msat,
+            Err((ApiError::RoutingFee { max_routing_fee_msat, .. }, _)) => *max_routing_fee_msat,
             Err(_) => 0,
         };
         max_routing_fee_msat = max_routing_fee_msat.saturating_add(fee_ceiling);
-        let ((payment_hash, preimage, amount_msat), _, settled_msat) = paid?;
+        // A payment error fails this attendee alone, with what moved: earlier
+        // attendees are paid, and an error here would make a retry pay them
+        // again.
+        let ((payment_hash, preimage, amount_msat), _, settled_msat) = match paid {
+            Ok(paid) => paid,
+            Err((error, moved)) => {
+                tracing::warn!(peer = %peer_id, %error, "attendee not paid, skipping");
+                let failure = AttendeeFailure::from_payment_error(peer_id, price_msat, moved, &error);
+                total_msat = total_msat.saturating_add(failure.settled_total_msat());
+                failed_for.push(peer_id.to_hex());
+                failures.push(failure);
+                continue;
+            }
+        };
         let proof = konsensus_core::PaymentProof::new(payment_hash, preimage, amount_msat);
 
         let sender = *state.identity.node_id();
@@ -867,18 +1051,26 @@ async fn update_event(
         let sig = state.identity.sign(&envelope.signable_bytes());
         envelope.signature = konsensus_core::Signature::from_ed25519(&sig);
 
-        state
-            .storage
-            .store_message(&envelope)
-            .await
-            .map_err(|e| ApiError::Storage(e.to_string()))?;
+        // Paid from here on: a failure is this attendee's, settled.
+        if let Err(e) = state.storage.store_message(&envelope).await {
+            tracing::warn!(peer = %peer_id, error = %e, "paid calendar envelope not stored");
+            total_msat = total_msat.saturating_add(settled_msat);
+            failed_for.push(peer_id.to_hex());
+            failures.push(AttendeeFailure::settled(peer_id, settled_msat, format!("payment settled but the envelope was not stored: {e}")));
+            continue;
+        }
 
         let msg_id_hex = envelope.id.to_hex();
 
-        state.storage.prepare_delivery(&envelope.id, peer_id).await.map_err(|e| ApiError::PaymentProofUnavailable {
-            amount_msat: total_msat.saturating_add(settled_msat),
-            reason: format!("calendar payment settled; saved envelope {} requires delivery reconciliation: {e}", envelope.id.to_hex()),
-        })?;
+        if let Err(e) = state.storage.prepare_delivery(&envelope.id, peer_id).await {
+            tracing::warn!(peer = %peer_id, error = %e, "paid calendar envelope not prepared for delivery");
+            total_msat = total_msat.saturating_add(settled_msat);
+            failed_for.push(peer_id.to_hex());
+            failures.push(AttendeeFailure::settled(peer_id, settled_msat, format!(
+                "payment settled; saved envelope {msg_id_hex} requires delivery reconciliation: {e}"
+            )));
+            continue;
+        }
         if state.transport.is_connected(peer_id).await {
             if let Err(e) = state.transport.send(peer_id, &envelope).await {
                 tracing::warn!(peer = %peer_id, error = %e, "update delivery failed, queuing");
@@ -901,6 +1093,7 @@ async fn update_event(
         delivered_to,
         queued_for,
         failed_for,
+        failures,
         amount_msat: total_msat,
     }))
     }.await;
@@ -974,6 +1167,9 @@ async fn create_rsvp(
     let payload_bytes = serde_json::to_vec(&payload)
         .map_err(|e| ApiError::Internal(format!("payload serialization: {e}")))?;
 
+    // The organizer's price, asked before the ratchet advances.
+    let price_msat = super::messages::session_peer_price(&state, &organizer_id, KIND_RSVP).await?;
+
     // E2EE encrypt
     let ratchet_msg = state
         .session_manager
@@ -986,11 +1182,6 @@ async fn create_rsvp(
         })?;
     let ciphertext = ratchet_message_to_bytes(&ratchet_msg);
 
-    let price_msat = state
-        .pricing
-        .get_price_msat(KIND_RSVP)
-        .await
-        .map_err(crate::error::pricing_error)?;
     let ((payment_hash, preimage, amount_msat), max_routing_fee_msat, settled_msat) =
         create_payment_proof_with_fee_report(&state, price_msat, &organizer_id).await?;
     let result = async {
@@ -1087,6 +1278,59 @@ pub fn routes() -> Router<Arc<AppState>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #742 thread: a re-admission that blocked the event is reported as the
+    /// admission's outcome, never as an unresolved message at the event price.
+    /// Only an admission confirmed paid earlier is told a retry is safe.
+    #[test]
+    fn a_blocked_event_is_never_an_unresolved_message_at_its_price() {
+        const EVENT_MSAT: u64 = 3000;
+        let (_, theirs) = konsensus_core::NodeIdentity::generate().unwrap();
+        let peer = *theirs.node_id();
+        let unresolved = || ApiError::PaymentUnresolved("re-delivery failed".into()).with_routing_fee(10);
+        let cases = [
+            ("paid earlier", FailedPaymentMoved { unresolved_admission_msat: Some(0), admission_paid_earlier: true, ..Default::default() }, 0, true),
+            ("cached proof expired", FailedPaymentMoved { unresolved_admission_msat: Some(0), admission_paid_earlier: false, ..Default::default() }, 0, false),
+            ("admission in flight", FailedPaymentMoved { unresolved_admission_msat: Some(7000), admission_paid_earlier: false, ..Default::default() }, 7000, false),
+        ];
+        for (name, moved, amount, retry_safe) in cases {
+            let failure = AttendeeFailure::from_payment_error(&peer, EVENT_MSAT, moved, &unresolved());
+            assert_eq!(failure.unresolved, Some("admission"), "{name}: the event was never sent, so no message is unresolved: {}", failure.reason);
+            assert_ne!(failure.amount_msat, EVENT_MSAT, "{name}: never the event price, which was never paid");
+            assert_eq!(failure.amount_msat, amount, "{name}");
+            assert_eq!(failure.payment, "unknown", "{name}");
+            if retry_safe {
+                assert!(!failure.reason.contains("do not retry"), "{name}: a paid admission's lost proof must not strand the event: {}", failure.reason);
+                assert!(failure.reason.contains("without paying the admission again"), "{name}: {}", failure.reason);
+            } else {
+                assert!(failure.reason.contains("do not retry"), "{name}: an unconfirmed admission must keep do not retry: {}", failure.reason);
+                assert!(!failure.reason.contains("without paying the admission again"), "{name}: an unconfirmed admission is never told the admission is not paid again: {}", failure.reason);
+            }
+        }
+        // Control: a re-admission that did not block leaves the message's own outcome.
+        let message = AttendeeFailure::from_payment_error(&peer, EVENT_MSAT, FailedPaymentMoved::default(), &unresolved());
+        assert_eq!((message.unresolved, message.amount_msat), (Some("message"), EVENT_MSAT));
+    }
+
+    /// No session at the price step: the attendee fails, refused with
+    /// nothing paid, and is never let through to be priced at 0. Once a
+    /// session exists it is let through to pricing.
+    #[tokio::test]
+    async fn an_attendee_without_a_session_fails_before_pricing() {
+        let (_, ours) = konsensus_core::NodeIdentity::generate().unwrap();
+        let (_, theirs) = konsensus_core::NodeIdentity::generate().unwrap();
+        let peer = *theirs.node_id();
+        let sessions = konsensus_crypto::SessionManager::new(Arc::new(ours));
+        let failure = require_session(&sessions, &peer).await.unwrap_err();
+        assert_eq!(failure.payment, "refused");
+        assert_eq!(failure.amount_msat, 0);
+        assert_eq!(failure.settled_admission_msat, 0);
+        assert_eq!(failure.recipient, peer.to_hex());
+        assert!(failure.reason.starts_with("not encrypted: "), "{}", failure.reason);
+        let target = konsensus_crypto::SessionManager::new(Arc::new(theirs));
+        sessions.initiate_session(&peer, &target.prekey_bundle().await).await.unwrap();
+        assert!(require_session(&sessions, &peer).await.is_ok(), "a held session goes on to pricing");
+    }
 
     #[test]
     fn rsvp_response_validation() {

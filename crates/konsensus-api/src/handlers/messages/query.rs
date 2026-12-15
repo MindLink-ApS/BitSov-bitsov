@@ -13,7 +13,7 @@ use konsensus_core::payloads::room::{RoomBinding, RoomChat};
 use konsensus_core::types::{MessageId, NodeId, Recipient};
 
 use crate::audit::events;
-use crate::auth::scoped::{ScopedAuth, Admin, Read};
+use crate::auth::scoped::{ScopedAuth, Admin, MessagesRead};
 use crate::error::ApiError;
 use crate::freshness::DataFreshness;
 use crate::state::AppState;
@@ -71,10 +71,13 @@ pub struct MessageResponse {
     pub timestamp: u64,
     /// E2E-encrypted ciphertext (hex-encoded).
     pub ciphertext: String,
-    /// Payment amount in millisatoshis attached to this message.
-    pub payment_amount_msat: u64,
-    /// Payment hash (hex, 32 bytes).
-    pub payment_hash: String,
+    /// Payment amount in millisatoshis attached to this message. Omitted
+    /// without `wallet_read` (see [`MessageResponse::redact_for`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_amount_msat: Option<u64>,
+    /// Payment hash (hex, 32 bytes). Omitted without `wallet_read`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_hash: Option<String>,
     /// Decrypted plaintext content, if available from the plaintext cache.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plaintext: Option<String>,
@@ -101,10 +104,26 @@ pub struct MessageResponse {
 pub struct RoomCopy {
     pub recipient: String,
     pub id: String,
-    pub payment_amount_msat: u64,
+    /// Omitted without `wallet_read`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_amount_msat: Option<u64>,
 }
 
 impl MessageResponse {
+    /// Omit the money fields (`payment_amount_msat`, `payment_hash` and each
+    /// copy's `payment_amount_msat`) unless `scopes` holds `wallet_read`. The
+    /// one place this response's omission is written; every message route
+    /// calls it just before serialising. An owner's output is unchanged.
+    pub fn redact_for(&mut self, scopes: &[crate::auth::Scope]) {
+        if !scopes.contains(&crate::auth::Scope::WalletRead) {
+            self.payment_amount_msat = None;
+            self.payment_hash = None;
+            for copy in &mut self.copies {
+                copy.payment_amount_msat = None;
+            }
+        }
+    }
+
     /// This chat's room: its binding, if sender and recipient node are both in
     /// the roster (a refused one is withdrawn on receive; this holds on read).
     fn room_of(&self, plaintext: &str) -> Option<RoomChat> {
@@ -130,8 +149,8 @@ impl MessageResponse {
             recipient: recipient_str,
             timestamp: env.timestamp,
             ciphertext: hex::encode(&env.ciphertext),
-            payment_amount_msat: env.payment_proof.amount_msat,
-            payment_hash: hex::encode(env.payment_proof.payment_hash),
+            payment_amount_msat: Some(env.payment_proof.amount_msat),
+            payment_hash: Some(hex::encode(env.payment_proof.payment_hash)),
             plaintext: None,
             references: env.references.iter().map(|r| r.to_hex()).collect(),
             room: None,
@@ -165,7 +184,7 @@ impl MessageResponse {
 /// Inspection by an owner token or an internal reader is not device receipt.
 /// Whether the paired device may be handed `envelope`: false for a waiting
 /// invite whose delivery could not start ringing (e.g. its wait expired).
-async fn device_fetched(auth: &ScopedAuth<Read>, state: &AppState, envelope: &konsensus_core::UkmEnvelope) -> Result<bool, ApiError> {
+async fn device_fetched(auth: &ScopedAuth<MessagesRead>, state: &AppState, envelope: &konsensus_core::UkmEnvelope) -> Result<bool, ApiError> {
     if auth.pairing.is_some() && auth.node_id == state.identity.node_id().to_hex() {
         return state.call_devices.fetched(state.storage.as_ref(), envelope, crate::calls::now_ms).await
             .map_err(|e| ApiError::Storage(e.to_string()));
@@ -175,7 +194,7 @@ async fn device_fetched(auth: &ScopedAuth<Read>, state: &AppState, envelope: &ko
 
 /// `GET /api/v1/messages/:id` — get a specific message.
 pub(super) async fn get_message(
-    auth: ScopedAuth<Read>,
+    auth: ScopedAuth<MessagesRead>,
     State(state): State<Arc<AppState>>,
     Path(id_hex): Path<String>,
 ) -> Result<Json<MessageResponse>, ApiError> {
@@ -202,7 +221,9 @@ pub(super) async fn get_message(
     if !device_fetched(&auth, &state, &envelope).await? {
         return Err(ApiError::Conflict("call invite is no longer deliverable".into()));
     }
-    Ok(Json(MessageResponse::from_envelope(&envelope).with_cached_plaintext(cached, cipher)))
+    let mut response = MessageResponse::from_envelope(&envelope).with_cached_plaintext(cached, cipher);
+    response.redact_for(&auth.scopes);
+    Ok(Json(response))
 }
 
 /// `GET /api/v1/messages/:id/plaintext` — get decrypted plaintext for a message.
@@ -212,7 +233,7 @@ pub(super) async fn get_message(
 /// derived key. Returns 404 if no cached plaintext exists (e.g., the message
 /// could not be decrypted on receive, or predates the plaintext cache).
 pub(super) async fn get_message_plaintext(
-    auth: ScopedAuth<Read>,
+    auth: ScopedAuth<MessagesRead>,
     State(state): State<Arc<AppState>>,
     Path(id_hex): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -399,7 +420,7 @@ async fn visible_message_page(
 /// `BitSov-Data-As-Of` is the time the message store was read for this
 /// response (the store is local and authoritative, so normally "now").
 pub(super) async fn list_messages(
-    auth: ScopedAuth<Read>,
+    auth: ScopedAuth<MessagesRead>,
     State(state): State<Arc<AppState>>,
     Query(params): Query<ListMessagesQuery>,
 ) -> Result<(DataFreshness, ListDiagnostics, Json<Vec<MessageResponse>>), ApiError> {
@@ -416,7 +437,10 @@ pub(super) async fn list_messages(
         if params.peer.is_some() {
             return Err(ApiError::BadRequest("room and peer are exclusive".into()));
         }
-        let (diagnostics, messages) = room_thread(&state, &my_node_hex, room, limit, params.before, params.scan_before, scan_cursor.as_ref()).await?;
+        let (diagnostics, mut messages) = room_thread(&state, &my_node_hex, room, limit, params.before, params.scan_before, scan_cursor.as_ref()).await?;
+        for message in &mut messages {
+            message.redact_for(&auth.scopes);
+        }
         return Ok((store_read, diagnostics, Json(messages)));
     }
 
@@ -483,7 +507,10 @@ pub(super) async fn list_messages(
     }
     let responses = visible.iter().zip(responses)
         .filter(|(env, _)| !undelivered.contains(&env.id))
-        .map(|(_, resp)| resp)
+        .map(|(_, mut resp)| {
+            resp.redact_for(&auth.scopes);
+            resp
+        })
         .collect::<Vec<_>>();
     Ok((store_read, diagnostics, Json(responses)))
 }
@@ -524,7 +551,9 @@ async fn room_thread(state: &AppState, me: &str, room_id: &str, limit: u32, befo
             let msg = resp.room_msg.clone().unwrap_or_default();
             if let Some(&at) = sent.get(&msg) {
                 let entry = &mut thread[at];
-                entry.payment_amount_msat = entry.payment_amount_msat.saturating_add(copy.payment_amount_msat);
+                entry.payment_amount_msat = Some(
+                    entry.payment_amount_msat.unwrap_or(0).saturating_add(copy.payment_amount_msat.unwrap_or(0)),
+                );
                 if resp.timestamp > entry.timestamp || (resp.timestamp == entry.timestamp && resp.id > entry.id) {
                     // The newest copy represents the entry.
                     (entry.id, entry.timestamp, entry.ciphertext, entry.payment_hash) = (resp.id, resp.timestamp, resp.ciphertext, resp.payment_hash);
@@ -615,7 +644,7 @@ fn search_snippet(text: &str, needle_lower: &str, ctx: usize) -> String {
 /// are silently skipped. Without `peer`, searches received messages (mirrors
 /// `list_messages`); with `peer`, searches that conversation.
 pub(super) async fn search_messages(
-    auth: ScopedAuth<Read>,
+    auth: ScopedAuth<MessagesRead>,
     State(state): State<Arc<AppState>>,
     Query(params): Query<SearchMessagesQuery>,
 ) -> Result<(ListDiagnostics, Json<Vec<SearchResult>>), ApiError> {

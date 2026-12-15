@@ -1,7 +1,7 @@
 //! Explicit funding bootstrap: prepare private terms, confirm fee, then publish.
 use crate::{
     auth::{
-        scoped::{Read, Receive, ScopedAuth},
+        scoped::{Receive, ScopedAuth, WalletRead},
         AuthUser,
     },
     error::ApiError,
@@ -28,7 +28,7 @@ fn owner(user: &AuthUser) -> String {
     }
 }
 
-async fn info(_auth: ScopedAuth<Read>, State(state): State<Arc<AppState>>) -> Json<LiquidityInfo> {
+async fn info(_auth: ScopedAuth<WalletRead>, State(state): State<Arc<AppState>>) -> Json<LiquidityInfo> {
     Json(state.lightning.liquidity_info())
 }
 

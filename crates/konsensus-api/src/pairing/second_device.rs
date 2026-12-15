@@ -3,7 +3,6 @@ use super::{
     device::{self, DeviceKey, PendingDeviceKey, MAX_DEVICE_KEYS_PER_CLIENT},
     Inner, PairedClient, PairingError, PairingService,
 };
-use crate::auth::Scope;
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -719,7 +718,7 @@ impl PairingService {
             .iter_mut()
             .find(|c| c.client_id == op.client_id)
             .unwrap()
-            .scopes = vec![Scope::Read, Scope::Receive];
+            .scopes = super::default_pairing_scopes();
         inner.file.device_keys.push(key.clone());
         inner
             .file

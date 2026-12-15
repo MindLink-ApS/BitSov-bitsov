@@ -940,3 +940,172 @@ async fn a_porch_price_without_a_chain_tip_is_not_ready() {
     assert_chain_not_ready(status.as_u16(), &got);
     assert_eq!(state.front_door.card.lock().await.as_ref().unwrap().seq, 1);
 }
+
+// ─── Whose refusal: this node's closed mesh or the far node ────────────────
+
+/// A transport that says whether this node's own wall refuses the dial, and
+/// answers a dial with a fixed `Rejected` text (or success). Counts dials.
+struct DialTransport {
+    ours: bool,
+    rejected: Option<String>,
+    dials: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl konsensus_core::traits::transport::MessageTransport for DialTransport {
+    async fn send(
+        &self,
+        _peer: &konsensus_core::types::NodeId,
+        _envelope: &konsensus_core::envelope::UkmEnvelope,
+    ) -> Result<(), konsensus_core::traits::transport::TransportError> {
+        Ok(())
+    }
+    async fn recv(
+        &self,
+    ) -> Result<konsensus_core::envelope::UkmEnvelope, konsensus_core::traits::transport::TransportError> {
+        futures::future::pending().await
+    }
+    async fn connect(
+        &self,
+        _peer: &konsensus_core::types::NodeId,
+        _addr: &str,
+    ) -> Result<(), konsensus_core::traits::transport::TransportError> {
+        self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match &self.rejected {
+            Some(text) => Err(konsensus_core::traits::transport::TransportError::Rejected(text.clone())),
+            None => Ok(()),
+        }
+    }
+    async fn disconnect(
+        &self,
+        _peer: &konsensus_core::types::NodeId,
+    ) -> Result<(), konsensus_core::traits::transport::TransportError> {
+        Ok(())
+    }
+    async fn is_connected(&self, _peer: &konsensus_core::types::NodeId) -> bool {
+        false
+    }
+    async fn connected_peers(&self) -> Vec<konsensus_core::types::NodeId> {
+        Vec::new()
+    }
+    async fn refuses_to_dial(&self, _peer: &konsensus_core::types::NodeId) -> bool {
+        self.ours
+    }
+}
+
+/// Open a local stranger's card (consent given) on a node with `transport`.
+async fn open_with(transport: Arc<DialTransport>) -> (StatusCode, Value) {
+    let base = state_with(settings(None));
+    let state = Arc::new(AppState {
+        transport: transport.clone(),
+        ..(*base).clone()
+    });
+    let card = stranger_card("127.0.0.1:9000", "regtest", now());
+    let (status, body, _) = call(
+        &state,
+        "POST",
+        "/api/v1/front-door/open",
+        bearer(&state, vec![auth::Scope::Read]),
+        Some(json!({ "card": card.to_link().unwrap(), "allow_local": true })),
+    )
+    .await;
+    (status, body)
+}
+
+fn dial(ours: bool, rejected: Option<&str>) -> Arc<DialTransport> {
+    Arc::new(DialTransport {
+        ours,
+        rejected: rejected.map(str::to_string),
+        dials: Default::default(),
+    })
+}
+
+/// Only this node's own closed mesh is "closed mesh", and it is known
+/// before dialing: nothing is dialed.
+#[tokio::test]
+async fn our_closed_mesh_refuses_before_dialing() {
+    let transport = dial(true, None);
+    let (status, body) = open_with(transport.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("front_door_closed_mesh"), "{body}");
+    assert_eq!(transport.dials.load(std::sync::atomic::Ordering::SeqCst), 0, "no dial");
+}
+
+/// The far node's refusal is never reported as this node's closed mesh,
+/// and its reason comes from a fixed set.
+#[tokio::test]
+async fn the_far_nodes_refusal_is_peer_refused_with_a_known_reason() {
+    for (rejected, reason) in [
+        ("peer disconnected: not in whitelist", "not_admitted"),
+        ("peer disconnected: unsupported version", "version"),
+        ("cookie challenge demands proof-of-work, which this build does not implement", "cookie"),
+        ("peer disconnected: busy", "other"),
+        // Its words cannot make this node claim an identity failure.
+        ("peer disconnected: identity binding failed: invalid signature", "other"),
+    ] {
+        let transport = dial(false, Some(rejected));
+        let (status, body) = open_with(transport.clone()).await;
+        let text = body.to_string();
+        assert_eq!(status, StatusCode::CONFLICT, "{rejected}: {body}");
+        assert!(text.contains("front_door_peer_refused"), "{rejected}: {body}");
+        assert!(text.contains(&format!("({reason})")), "{rejected}: {body}");
+        assert!(!text.contains("identity_unproven"), "{rejected}: theirs: {body}");
+        assert!(!text.contains("version_mismatch"), "{rejected}: theirs: {body}");
+        assert!(!text.contains("closed_mesh"), "{rejected}: not ours: {body}");
+        assert_eq!(transport.dials.load(std::sync::atomic::Ordering::SeqCst), 1, "{rejected}");
+    }
+}
+
+/// When this node cannot prove the node that answered is the node on the
+/// card (a stale card, or another node at that address), that is this
+/// node's finding, never the far node's refusal.
+#[tokio::test]
+async fn an_impersonator_is_identity_unproven_not_a_refusal() {
+    for rejected in [
+        "expected peer 5f1fbe0e35d2668a5347bef8d0e039ac0cd30cad875db8e84b4eca3ce88118c0, got 391084bbfe2e2ee29ba0108a89a11d1f8fd0ee3d9a50d2b28aec0ce76470b141",
+        "identity binding failed: Verification equation was not satisfied",
+        "invalid signature: signature error",
+        "invalid node ID: bad point",
+        "HelloAck x25519_public does not match Noise remote static key",
+    ] {
+        let transport = dial(false, Some(rejected));
+        let (status, body) = open_with(transport.clone()).await;
+        let text = body.to_string();
+        assert_eq!(status, StatusCode::CONFLICT, "{rejected}: {body}");
+        assert!(text.contains("front_door_identity_unproven"), "{rejected}: {body}");
+        assert!(!text.contains("peer_refused"), "{rejected}: ours, not theirs: {body}");
+        assert!(!text.contains("closed_mesh"), "{rejected}: {body}");
+        assert!(!text.contains("got 3910"), "{rejected}: no node ids echoed: {body}");
+        assert_eq!(transport.dials.load(std::sync::atomic::Ordering::SeqCst), 1, "{rejected}");
+    }
+}
+
+/// This node's own protocol-version check is this node's finding, never the
+/// far node's refusal.
+#[tokio::test]
+async fn our_version_check_is_version_mismatch_not_a_refusal() {
+    let rejected = "protocol version mismatch: local=1, remote=2";
+    let transport = dial(false, Some(rejected));
+    let (status, body) = open_with(transport.clone()).await;
+    let text = body.to_string();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(text.contains("front_door_version_mismatch"), "{body}");
+    assert!(text.contains("nothing was paid"), "{body}");
+    assert!(!text.contains("peer_refused"), "ours, not theirs: {body}");
+    assert!(!text.contains("closed_mesh"), "{body}");
+    assert!(!text.contains("remote=2"), "no raw handshake text: {body}");
+    assert_eq!(transport.dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// The far node's own words are untrusted: none of them reach the response.
+#[tokio::test]
+async fn the_far_nodes_words_never_reach_the_response() {
+    let words = "peer disconnected: <b>CALL-THIS-NUMBER-0800</b> not in whitelist";
+    let (status, body) = open_with(dial(false, Some(words))).await;
+    let text = body.to_string();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(text.contains("front_door_peer_refused"), "{body}");
+    assert!(!text.contains("CALL-THIS-NUMBER"), "remote text leaked: {body}");
+    assert!(!text.contains("<b>"), "remote text leaked: {body}");
+    assert!(!text.contains("peer disconnected"), "remote text leaked: {body}");
+}

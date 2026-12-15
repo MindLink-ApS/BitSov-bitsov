@@ -50,18 +50,21 @@ async fn ws_handler(
     // Validate JWT before upgrading — reject with 401 if invalid
     match auth::validate_token(&token, &state.jwt_secret) {
         Ok(claims) => {
-            match auth::check_pairing_binding(&state, &claims) {
-                Ok(Some(_)) => {}
-                Ok(None) => return (StatusCode::FORBIDDEN, "local paired read required").into_response(),
+            // The caller's scope set is the token's `scp` after the read
+            // expansion, computed with the binding check (`authorize_claims`).
+            let scopes = match auth::authorize_claims(&state, &claims) {
+                Ok((Some(_), scopes)) => scopes,
+                Ok((None, _)) => return (StatusCode::FORBIDDEN, "local paired read required").into_response(),
                 Err(_) => return (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
-            }
+            };
             // This endpoint authenticates itself rather than going through the
             // `ScopedAuth` extractor, so it was silently exempt from the #72
             // authorization migration: a token the REST routes refused was still
             // upgraded here and then subscribed to plaintext message and delivery
             // broadcasts. Authorize explicitly, before the upgrade, for both the
-            // subprotocol and the legacy query-parameter form.
-            if !claims.scp.contains(&auth::Scope::Read) {
+            // subprotocol and the legacy query-parameter form. `read` or
+            // `messages_read` admits; which events are sent is decided per event.
+            if !may_open_stream(&scopes) {
                 warn!(
                     node_id = %claims.sub,
                     "WebSocket rejected: token lacks the read scope"
@@ -168,7 +171,8 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
                         if ws_msg.envelope.is_admission_proof() {
                             continue;
                         }
-                        if !stream_authorized(&state, &claims) { break; }
+                        let Some(scopes) = stream_authorized(&state, &claims) else { break };
+                        if !sends_conversation_events(&scopes) { continue; }
                         // A waiting invite's ticket holds off its expiry until this
                         // write has finished and, if it completed, left its evidence.
                         let mut ticket = if ws_msg.envelope.sender != *state.identity.node_id() {
@@ -180,8 +184,9 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
                         } else {
                             None
                         };
-                        // Serialize WsMessage to JSON for the client
-                        match serde_json::to_string(ws_msg.as_ref()) {
+                        // Serialize WsMessage to JSON for the client, without the
+                        // payment proof unless the stream may read the wallet.
+                        match message_frame(ws_msg.as_ref(), &scopes) {
                             Ok(json) => {
                                 // Only the write whose armed ticket holds off a waiting
                                 // invite's expiry is bounded. Any other frame (an ordinary
@@ -203,7 +208,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
                                 // stream lost its authorization meanwhile.
                                 if let Some(ticket) = ticket.as_mut() { ticket.written(written_ms); }
                                 drop(ticket);
-                                if !stream_authorized(&state, &claims) { break; }
+                                if stream_authorized(&state, &claims).is_none() { break; }
                                 if let Err(e) = state.call_devices.fetched(state.storage.as_ref(), &ws_msg.envelope, || written_ms).await {
                                     warn!(error = %e, "could not record call device delivery; the sweep reconciles it");
                                     break;
@@ -228,7 +233,8 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
             WsEvent::Delivery(result) => {
                 match result {
                     Ok(status) => {
-                        if !stream_authorized(&state, &claims) { break; }
+                        let Some(scopes) = stream_authorized(&state, &claims) else { break };
+                        if !sends_conversation_events(&scopes) { continue; }
                         match serde_json::to_string(status.as_ref()) {
                             Ok(json) => {
                                 if socket.send(Message::Text(json)).await.is_err() {
@@ -254,8 +260,11 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
             WsEvent::Membrane(result) => {
                 match result {
                     Ok(event) => {
-                        if !stream_authorized(&state, &claims) { break; }
-                        match serde_json::to_string(event.as_ref()) {
+                        let Some(scopes) = stream_authorized(&state, &claims) else { break };
+                        if !sends_conversation_events(&scopes) { continue; }
+                        let mut event = event.as_ref().clone();
+                        event.redact_for(&scopes);
+                        match serde_json::to_string(&event) {
                             Ok(json) => {
                                 if socket.send(Message::Text(json)).await.is_err() {
                                     debug!("WebSocket client disconnected");
@@ -309,7 +318,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
 
             // Send keepalive pings to prevent idle connection timeouts
             WsEvent::Keepalive => {
-                if !stream_authorized(&state, &claims) { break; }
+                if stream_authorized(&state, &claims).is_none() { break; }
                 if socket.send(Message::Ping(vec![0x6b, 0x61])).await.is_err() {
                     debug!("WebSocket client disconnected during keepalive");
                     break;
@@ -321,10 +330,21 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, claims: auth::Cl
 
 // Re-check before each plaintext/delivery send, not just at upgrade: already
 // connected clients lose access when their pairing is revoked or rebound.
-fn stream_authorized(state: &Arc<AppState>, claims: &auth::Claims) -> bool {
-    claims.exp > chrono::Utc::now().timestamp()
-        && claims.scp.contains(&auth::Scope::Read)
-        && matches!(auth::check_pairing_binding(state, claims), Ok(Some(_)))
+// The caller's current scope set when the stream may still send, after the
+// read expansion; `None` closes the stream. Each event then checks the scope
+// it needs (`messages_read` for messages, deliveries and membrane events).
+fn stream_authorized(state: &Arc<AppState>, claims: &auth::Claims) -> Option<Vec<auth::Scope>> {
+    if claims.exp <= chrono::Utc::now().timestamp() {
+        return None;
+    }
+    match auth::authorize_claims(state, claims) {
+        Ok((Some(_), scopes))
+            if may_open_stream(&scopes) =>
+        {
+            Some(scopes)
+        }
+        _ => None,
+    }
 }
 
 // Time left until `stream_authorized` starts refusing on expiry: from the
@@ -359,6 +379,34 @@ async fn wait_until_expired(exp: i64, now: impl Fn() -> chrono::DateTime<chrono:
     }
 }
 
+/// Whether a caller with `scopes` may hold the event stream open: `read` or
+/// `messages_read`. Checked at the upgrade and again before every send.
+fn may_open_stream(scopes: &[auth::Scope]) -> bool {
+    scopes.contains(&auth::Scope::Read) || scopes.contains(&auth::Scope::MessagesRead)
+}
+
+/// One message frame for a stream holding `scopes`. The envelope's payment
+/// proof (payment hash, the preimage that proves payment, and the amount) is
+/// money: a stream that may read messages but not the wallet never gets it.
+fn message_frame(msg: &crate::state::WsMessage, scopes: &[auth::Scope]) -> serde_json::Result<String> {
+    let mut frame = serde_json::to_value(msg)?;
+    if !scopes.contains(&auth::Scope::WalletRead) {
+        let Some(fields) = frame.as_object_mut() else {
+            return Err(serde::ser::Error::custom("a message frame is not an object"));
+        };
+        fields.remove("payment_proof");
+    }
+    serde_json::to_string(&frame)
+}
+
+/// Whether message, delivery and membrane events go to a caller with
+/// `scopes`: only with `messages_read`. A read-only stream gets none of them.
+/// Money fields of a membrane event are then omitted by
+/// [`crate::membrane::MembraneEvent::redact_for`] unless `wallet_read` is held.
+fn sends_conversation_events(scopes: &[auth::Scope]) -> bool {
+    scopes.contains(&auth::Scope::MessagesRead)
+}
+
 /// Registers the WebSocket upgrade route for real-time event streaming.
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new().route("/api/v1/ws", get(ws_handler))
@@ -367,6 +415,58 @@ pub fn routes() -> Router<Arc<AppState>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_only_stream_stays_open_but_gets_no_conversation_event() {
+        use auth::Scope;
+        let read_only = [Scope::Read, Scope::Receive];
+        assert!(may_open_stream(&read_only));
+        assert!(!sends_conversation_events(&read_only), "read alone must not carry messages, deliveries or membrane events");
+        let wallet_only = [Scope::Read, Scope::WalletRead];
+        assert!(!sends_conversation_events(&wallet_only), "wallet_read does not open conversations");
+        let messages = [Scope::MessagesRead];
+        assert!(may_open_stream(&messages));
+        assert!(sends_conversation_events(&messages));
+        assert!(!may_open_stream(&[Scope::Receive, Scope::WalletRead]), "no read scope, no stream");
+    }
+
+    /// A stream that may read messages but not the wallet never gets a
+    /// message's payment proof: not the preimage, not the payment hash, not
+    /// the amount. Checked on the frame text the device receives.
+    #[test]
+    fn a_message_frame_carries_the_payment_proof_only_with_wallet_read() {
+        use auth::Scope;
+        use konsensus_core::{NodeId, PaymentProof, Recipient, UkmEnvelopeBuilder};
+        use sha2::Digest;
+        const PREIMAGE: [u8; 32] = [0xA7; 32];
+        let hash: [u8; 32] = sha2::Sha256::digest(PREIMAGE).into();
+        let envelope = UkmEnvelopeBuilder::new(
+            1,
+            NodeId::from_bytes([0x11; 32]),
+            Recipient::Node(NodeId::from_bytes([0x22; 32])),
+            b"ciphertext".to_vec(),
+            PaymentProof::new(hash, PREIMAGE, 987_654_321),
+        )
+        .build();
+        let msg = crate::state::WsMessage { envelope, plaintext: Some("hello".into()) };
+        let secrets = [hex::encode(PREIMAGE), hex::encode(hash), "987654321".to_string()];
+
+        for scopes in [vec![Scope::MessagesRead], vec![Scope::Read, Scope::MessagesRead, Scope::Receive]] {
+            let frame = message_frame(&msg, &scopes).unwrap();
+            assert!(!frame.contains("payment_proof"), "{scopes:?}: {frame}");
+            assert!(!frame.contains("preimage"), "{scopes:?}: {frame}");
+            for secret in &secrets {
+                assert!(!frame.contains(secret.as_str()), "{scopes:?} leaked {secret}: {frame}");
+            }
+            assert!(frame.contains("\"plaintext\":\"hello\""), "the message itself still arrives: {frame}");
+        }
+
+        let frame = message_frame(&msg, &[Scope::MessagesRead, Scope::WalletRead]).unwrap();
+        for secret in &secrets {
+            assert!(frame.contains(secret.as_str()), "wallet_read keeps {secret}: {frame}");
+        }
+        assert!(frame.contains("\"plaintext\":\"hello\""), "{frame}");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn expiry_preempts_ready_event_after_wall_clock_step() {

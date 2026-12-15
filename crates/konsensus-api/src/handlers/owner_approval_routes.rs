@@ -27,6 +27,7 @@ pub(super) fn request_routes() -> Router<Arc<AppState>> {
 }
 pub(crate) async fn request(
     auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     Json(body): Json<ApprovalRequest>,
 ) -> Result<impl axum::response::IntoResponse, ApiError> {
@@ -75,6 +76,7 @@ pub(crate) struct Approval {
 }
 pub(crate) async fn approve(
     auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
     State(state): State<Arc<AppState>>,
     Path(op): Path<String>,
     noise: Option<Extension<AuthenticatedNoise>>,

@@ -1,7 +1,7 @@
 //! Owner-requested inbound liquidity. The API never connects or sends before a
 //! durable operation exists; the worker owns all subsequent network activity.
 use crate::{
-    auth::scoped::{Read, Receive, ScopedAuth},
+    auth::scoped::{Receive, ScopedAuth, WalletRead},
     error::ApiError,
     state::AppState,
 };
@@ -275,7 +275,7 @@ async fn conflict(
     Ok((StatusCode::CONFLICT, Json(serde_json::json!({"error":"starter_already_requested","code":"starter_already_requested","request_id":stored.root_id(),"state":stored.state,"retry_allowed":false}))).into_response())
 }
 async fn status(
-    _auth: ScopedAuth<Read>,
+    _auth: ScopedAuth<WalletRead>,
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
@@ -294,7 +294,7 @@ async fn status(
     ))
 }
 async fn current(
-    _auth: ScopedAuth<Read>,
+    _auth: ScopedAuth<WalletRead>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, ApiError> {
     let row = state
