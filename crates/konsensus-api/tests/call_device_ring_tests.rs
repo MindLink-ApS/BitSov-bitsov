@@ -1193,3 +1193,54 @@ async fn restart_refuses_the_ended_wait_to_its_caller() {
     devices.requeue(peer, frame, until);
     assert!(devices.take_queued(10_000).is_empty(), "expired refusal dropped");
 }
+
+/// The read split: a paired device's stream reads messages, not the wallet,
+/// so the frame it receives carries no payment proof (no preimage, payment
+/// hash or amount), checked on the bytes it reads off the socket.
+#[tokio::test]
+async fn a_paired_device_stream_never_gets_a_payment_proof() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_dir, state, _db, token) = paired_state().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = konsensus_api::build_router_for_addr(state.clone(), addr);
+    let _server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let (status, mut socket) = ws_connect(addr, &token, true).await;
+    assert_eq!(status, 101);
+    socket.write_all(&[0x89, 0x80, 0, 0, 0, 0]).await.unwrap();
+    assert_eq!(socket.read_u8().await.unwrap(), 0x8a);
+    assert_eq!(socket.read_u8().await.unwrap(), 0);
+    const PREIMAGE: [u8; 32] = [0xC4; 32];
+    const HASH: [u8; 32] = [0x5D; 32];
+    let sent = UkmEnvelopeBuilder::new(
+        100,
+        *state.identity.node_id(),
+        Recipient::Node(NodeId::from_bytes([202; 32])),
+        vec![7],
+        PaymentProof::new(HASH, PREIMAGE, 987_654_321),
+    )
+    .build();
+    state
+        .ws_broadcast
+        .send(std::sync::Arc::new(konsensus_api::state::WsMessage {
+            envelope: sent.clone(),
+            plaintext: Some("a paid message".into()),
+        }))
+        .unwrap();
+    let frame = read_ws_text(&mut socket).await;
+    let received: serde_json::Value = serde_json::from_str(&frame).unwrap();
+    assert_eq!(received["id"], sent.id.to_hex(), "the message itself arrives: {frame}");
+    assert_eq!(received["plaintext"], "a paid message", "{frame}");
+    assert!(!frame.contains("payment_proof"), "{frame}");
+    assert!(!frame.contains("preimage"), "{frame}");
+    for secret in [hex::encode(PREIMAGE), hex::encode(HASH), "987654321".to_string()] {
+        assert!(!frame.contains(&secret), "the device stream got {secret}: {frame}");
+    }
+}
