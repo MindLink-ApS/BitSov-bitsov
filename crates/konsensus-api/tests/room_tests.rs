@@ -918,6 +918,7 @@ async fn room_fanout_charges_single_discounted_price_per_member() {
         transport: transport.clone() as Arc<dyn MessageTransport>,
         session_manager: Arc::clone(&session_manager),
         jwt_secret: "test-jwt-secret-for-api-tests".into(),
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         pairing: None,
@@ -942,6 +943,7 @@ async fn room_fanout_charges_single_discounted_price_per_member() {
         data_dir: None,
         backup_dir: None,
         peer_ln_pubkeys: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        peer_ln_key_proofs: Default::default(),
         lightning_backend: "mock".into(),
         chain_backend: "mock".into(),
         introduction: Default::default(),
@@ -951,6 +953,7 @@ async fn room_fanout_charges_single_discounted_price_per_member() {
         max_call_minutes: 60,
         call_reply_free: false,
         call_hangup_invoice: false,
+        allow_unbound_invoice_payee: true,
         configured_stun_server: None,
         custody_mode: konsensus_api::custody::CustodyMode::LocalSeed,
         call_media: None,
@@ -985,6 +988,8 @@ async fn room_fanout_charges_single_discounted_price_per_member() {
 
     let mut prices_a = HashMap::new();
     prices_a.insert("communication".to_string(), BASE_A);
+    // Kind 1 (long-form) has a tariff of its own: priced only at its own key.
+    prices_a.insert("kind:1".to_string(), BASE_A);
     state
         .peer_prices
         .update(member_a, prices_a, 850_000, 144, DISCOUNT_A)
@@ -992,6 +997,8 @@ async fn room_fanout_charges_single_discounted_price_per_member() {
 
     let mut prices_b = HashMap::new();
     prices_b.insert("communication".to_string(), BASE_B);
+    // Kind 1 (long-form) has a tariff of its own: priced only at its own key.
+    prices_b.insert("kind:1".to_string(), BASE_B);
     state
         .peer_prices
         .update(member_b, prices_b, 850_000, 144, DISCOUNT_B)

@@ -7,6 +7,7 @@ use konsensus_core::traits::{
     liquidity::{LiquidityInfo, LiquidityQuote, LiquidityReceipt},
 };
 use std::{
+    collections::VecDeque,
     future::Future,
     sync::{Arc, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -15,6 +16,8 @@ use tokio::{
     sync::{watch, Mutex},
     task::JoinHandle,
 };
+
+type ContactShares = VecDeque<(konsensus_core::types::NodeId, String, Vec<RouteHop>)>;
 
 struct State {
     backend: Option<Arc<dyn LightningProvider>>,
@@ -27,6 +30,7 @@ pub struct RecoveringLightning {
     stop: watch::Sender<bool>,
     worker: Mutex<Option<JoinHandle<Result<(), LightningError>>>>,
     policy: RoutingFeePolicy,
+    contact_shares: Arc<Mutex<ContactShares>>,
 }
 
 fn transition(state: &mut State, phase: &str, ready: bool) {
@@ -98,6 +102,8 @@ impl RecoveringLightning {
         }
         let (stop, mut stop_rx) = watch::channel(false);
         let shared = state.clone();
+        let contact_shares: Arc<Mutex<ContactShares>> = Default::default();
+        let recovering_shares = contact_shares.clone();
         let worker = tokio::spawn(async move {
             let mut factory = Some(factory);
             let mut delay = Duration::from_secs(5);
@@ -132,19 +138,28 @@ impl RecoveringLightning {
                         _ = stop_rx.changed() => break,
                         result = (factory.as_mut().expect("factory exists until startup succeeds"))() => result,
                     };
-                    let mut s = shared.write().unwrap();
                     match result {
                         Ok(backend) => {
+                            // Serialize replay with updates/withdrawals. Publish
+                            // only after replay, so an offline-received share is
+                            // usable without requiring a peer topology change.
+                            let cached = recovering_shares.lock().await;
+                            for (peer, key, hops) in cached.iter() {
+                                backend
+                                    .learn_contact_route_hops(peer, Some(key), hops)
+                                    .await;
+                            }
+                            let mut s = shared.write().unwrap();
                             s.backend = Some(backend);
                             transition(&mut s, "synchronizing", false);
                         }
                         Err(LightningError::ChainSourceUnavailable { .. }) => {
-                            transition(&mut s, "offline", false);
+                            transition(&mut shared.write().unwrap(), "offline", false);
                             delay = (delay * 2).min(Duration::from_secs(60));
                         }
                         Err(_) => {
                             // Never expose arbitrary backend text (URLs/credentials).
-                            transition(&mut s, "failed", false);
+                            transition(&mut shared.write().unwrap(), "failed", false);
                             break;
                         }
                     }
@@ -176,6 +191,7 @@ impl RecoveringLightning {
             stop,
             worker: Mutex::new(Some(worker)),
             policy,
+            contact_shares,
         })
     }
 
@@ -419,6 +435,24 @@ impl LightningProvider for RecoveringLightning {
         let p = self.backend()?;
         p.pay_invoice_with_fee_limit(bolt11, max_fee_msat).await
     }
+    async fn pay_contact_invoice_with_fee_limit(
+        &self,
+        bolt11: &str,
+        max_fee_msat: u64,
+        contact_ln_pubkey: &str,
+    ) -> Result<PaymentDetails, LightningError> {
+        let p = self.backend()?;
+        p.pay_contact_invoice_with_fee_limit(bolt11, max_fee_msat, contact_ln_pubkey)
+            .await
+    }
+    async fn pay_anchored_invoice_with_fee_limit(
+        &self,
+        bolt11: &str,
+        max_fee_msat: u64,
+    ) -> Result<PaymentDetails, LightningError> {
+        let p = self.backend()?;
+        p.pay_anchored_invoice_with_fee_limit(bolt11, max_fee_msat).await
+    }
     async fn get_payment_status(
         &self,
         payment_hash: &str,
@@ -520,11 +554,56 @@ impl LightningProvider for RecoveringLightning {
         let p = self.backend()?;
         p.cancel_hodl_invoice(payment_hash).await
     }
+    async fn inbound_route_hops(&self) -> Vec<konsensus_core::traits::lightning::RouteHop> {
+        let backend = self.state.read().unwrap().backend.clone();
+        match backend {
+            Some(p) => p.inbound_route_hops().await,
+            None => Vec::new(),
+        }
+    }
+    async fn learn_contact_route_hops(
+        &self,
+        identity: &konsensus_core::types::NodeId,
+        proven: Option<&str>,
+        hops: &[konsensus_core::traits::lightning::RouteHop],
+    ) {
+        let mut cached = self.contact_shares.lock().await;
+        if let Some(i) = cached.iter().position(|(id, _, _)| id == identity) {
+            cached.remove(i);
+        }
+        if let Some(key) = proven.filter(|_| !hops.is_empty()) {
+            if cached.len() == crate::contact_hops::MAX_CONTACTS {
+                cached.pop_front();
+            }
+            cached.push_back((
+                *identity,
+                key.to_owned(),
+                hops.iter()
+                    .take(crate::contact_hops::MAX_HOPS_PER_CONTACT)
+                    .cloned()
+                    .collect(),
+            ));
+        }
+        let backend = self.state.read().unwrap().backend.clone();
+        if let Some(p) = backend {
+            p.learn_contact_route_hops(identity, proven, hops).await;
+        }
+    }
+
     async fn get_node_pubkey(&self) -> Option<String> {
         let backend = self.state.read().unwrap().backend.clone();
         match backend {
             Some(p) => p.get_node_pubkey().await,
             None => None,
+        }
+    }
+    // Signs with the recovered backend's node key, the key `get_node_pubkey`
+    // reports. Starter stays off: `starter_network` is not forwarded.
+    async fn sign_message(&self, message: &[u8]) -> Result<String, LightningError> {
+        let backend = self.state.read().unwrap().backend.clone();
+        match backend {
+            Some(p) => p.sign_message(message).await,
+            None => Err(LightningError::PaymentNotDispatched("message signing unavailable while recovering".into())),
         }
     }
     async fn get_funding_address(&self) -> Option<String> {
@@ -639,3 +718,7 @@ impl LightningProvider for RecoveringLightning {
         p.close_channel(channel_id, force).await
     }
 }
+
+#[cfg(test)]
+#[path = "tests/recovering.rs"]
+mod tests;

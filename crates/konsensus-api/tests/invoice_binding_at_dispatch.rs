@@ -128,6 +128,7 @@ async fn pay_contact(turns_unsigned: bool, verified: bool) {
             .with_invoice_responder(move |_, amount| {
                 assert_eq!(amount, 1000);
                 Some(InvoiceResponseData {
+                    payee_binding: None,
                     recipient,
                     bolt11: invoice.bolt11.clone(),
                     payment_hash: invoice.payment_hash.clone(),

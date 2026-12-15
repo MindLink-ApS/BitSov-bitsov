@@ -2020,6 +2020,9 @@ async fn start_node_services<'a>(
     let device_refusals = konsensus_api::calls::recover_devices(node.storage().as_ref()).await
         .context("incoming call device recovery failed")?;
 
+    if config.payments.allow_unbound_invoice_payee {
+        warn!("[payments] allow_unbound_invoice_payee is on: invoices without a payee binding will be paid");
+    }
     let api_state = Arc::new(konsensus_api::AppState {
         starter: config.starter_settings(),
         identity: Arc::clone(node.identity()),
@@ -2034,6 +2037,7 @@ async fn start_node_services<'a>(
             as Arc<dyn konsensus_core::traits::transport::MessageTransport>,
         session_manager,
         jwt_secret,
+        message_runtime: Default::default(),
         file_staging: Default::default(),
         auth_challenges: konsensus_api::AuthChallenges::new(),
         cors_enabled: config.api.cors_enabled,
@@ -2070,6 +2074,7 @@ async fn start_node_services<'a>(
         ))),
         send_timestamps: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         peer_ln_pubkeys: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        peer_ln_key_proofs: Default::default(),
         invoice_requests: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         data_dir: Some(data_dir.clone()),
         backup_dir: Some(std::path::PathBuf::from(&config.backup.scb_dir)),
@@ -2091,6 +2096,7 @@ async fn start_node_services<'a>(
         max_call_minutes: config.calls.max_call_minutes,
         call_reply_free: config.calls.call_reply_free_v1,
         call_hangup_invoice: config.calls.call_hangup_invoice_v1,
+        allow_unbound_invoice_payee: config.payments.allow_unbound_invoice_payee,
         stun_port: stun_socket
             .as_ref()
             .and_then(|s| s.local_addr().ok())
@@ -2398,6 +2404,7 @@ async fn start_node_services<'a>(
         mock_lightning: config.lightning.is_mock(),
         invoice_requests: Arc::clone(&api_state.invoice_requests),
         peer_ln_pubkeys: Arc::clone(&api_state.peer_ln_pubkeys),
+        peer_ln_key_proofs: Arc::clone(&api_state.peer_ln_key_proofs),
         ws_broadcast: api_state.ws_broadcast.clone(),
         ws_delivery_tx,
         pending_tx,
@@ -2482,6 +2489,7 @@ async fn start_node_services<'a>(
     let (api_fatal_tx, api_fatal_rx) = tokio::sync::oneshot::channel::<String>();
     let send_timestamps_for_cleanup = Arc::clone(&api_state.send_timestamps);
     let peer_ln_pubkeys_for_cleanup = Arc::clone(&api_state.peer_ln_pubkeys);
+    let peer_ln_key_proofs_for_cleanup = Arc::clone(&api_state.peer_ln_key_proofs);
     let invoice_requests_for_cleanup = Arc::clone(&api_state.invoice_requests);
     let call_devices_for_cleanup = Arc::clone(&api_state.call_devices);
 
@@ -2503,6 +2511,7 @@ async fn start_node_services<'a>(
 
     let nonce_cleanup_handle = tokio::spawn(housekeeping::run_nonce_cleanup(
         Arc::clone(node.storage()),
+        Some(Arc::clone(&audit_log)),
         node.shutdown_rx(),
     ));
 
@@ -2540,6 +2549,7 @@ async fn start_node_services<'a>(
 
     let peer_ln_cleanup_handle = tokio::spawn(housekeeping::run_peer_ln_pubkeys_cleanup(
         peer_ln_pubkeys_for_cleanup,
+        peer_ln_key_proofs_for_cleanup,
         Arc::clone(node.transport()),
         node.shutdown_rx(),
     ));
@@ -4065,6 +4075,96 @@ mod init_network_tests {
         // Signet and regtest need no opt-in.
         for network in ["signet", "regtest"] {
             let (_d, config) = on(NodeTier::Full, network);
+            config.validate_bitcoin_network().unwrap();
+        }
+    }
+
+    /// A provider as the starter path writes it: selected, trusted without
+    /// our anchor reserve.
+    fn with_starter_provider(config: &mut NodeConfig, trust_no_reserve: bool, enabled: bool) {
+        let LightningConfig::Ldk { liquidity, .. } = &mut config.lightning else {
+            panic!("full tier writes an LDK backend");
+        };
+        let node_id = "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619".to_string();
+        liquidity.providers = vec![toml::from_str(&format!(
+            "node_id = \"{node_id}\"\naddress = \"127.0.0.1:9735\"\ntrust_no_reserve = {trust_no_reserve}\n"
+        ))
+        .unwrap()];
+        liquidity.selected_provider = enabled.then_some(node_id);
+        liquidity.enabled = enabled;
+    }
+
+    #[test]
+    fn an_opted_in_mainnet_start_refuses_the_starter_liquidity_settings() {
+        let opted_in = || {
+            let (dir, mut config) = on(NodeTier::Full, "bitcoin");
+            config.node.allow_mainnet = true;
+            config.validate_bitcoin_network().unwrap();
+            (dir, config)
+        };
+        let refused = |config: &NodeConfig, names: &str| {
+            let error = config.validate_bitcoin_network().unwrap_err().to_string();
+            assert!(error.starts_with("mainnet_liquidity_not_allowed: "), "{error}");
+            assert!(error.contains(names), "{error}");
+        };
+        // A provider trusted without our anchor reserve, selected or not.
+        for enabled in [true, false] {
+            let (_d, mut config) = opted_in();
+            with_starter_provider(&mut config, true, enabled);
+            refused(&config, "trust_no_reserve");
+        }
+        // A selected provider, even one given our reserve.
+        let (_d, mut config) = opted_in();
+        with_starter_provider(&mut config, false, true);
+        refused(&config, "selected_provider");
+        // A listed but unselected, reserve-keeping provider opens nothing.
+        let (_d, mut config) = opted_in();
+        with_starter_provider(&mut config, false, false);
+        config.validate_bitcoin_network().unwrap();
+        // An enabled starter or starter hub.
+        let (_d, mut config) = opted_in();
+        config.starter.enabled = true;
+        refused(&config, "[starter]");
+        let (_d, mut config) = opted_in();
+        config.starter_hub.enabled = true;
+        refused(&config, "[starter_hub]");
+        // Without the opt-in, mainnet is refused first, as before.
+        let (_d, mut config) = on(NodeTier::Full, "bitcoin");
+        with_starter_provider(&mut config, true, true);
+        let error = config.validate_bitcoin_network().unwrap_err().to_string();
+        assert!(error.starts_with("mainnet_not_approved: "), "{error}");
+    }
+
+    fn with_lsps2_service(config: &mut NodeConfig) {
+        let LightningConfig::Ldk { lsps2_service, .. } = &mut config.lightning else {
+            panic!("full tier writes an LDK backend");
+        };
+        lsps2_service.enabled = true;
+    }
+
+    #[test]
+    fn an_opted_in_mainnet_start_refuses_our_own_lsps2_service() {
+        // Serving JIT channels opens channels to clients with our own sats.
+        let (_d, mut config) = on(NodeTier::Full, "bitcoin");
+        config.node.allow_mainnet = true;
+        config.validate_bitcoin_network().unwrap();
+        with_lsps2_service(&mut config);
+        let error = config.validate_bitcoin_network().unwrap_err().to_string();
+        assert!(error.starts_with("mainnet_liquidity_not_allowed: "), "{error}");
+        assert!(error.contains("[lightning.lsps2_service]"), "{error}");
+        for network in ["signet", "regtest"] {
+            let (_d, mut config) = on(NodeTier::Full, network);
+            with_lsps2_service(&mut config);
+            config.validate_bitcoin_network().unwrap();
+        }
+    }
+
+    #[test]
+    fn signet_and_regtest_keep_the_starter_liquidity_settings() {
+        for network in ["signet", "regtest"] {
+            let (_d, mut config) = on(NodeTier::Full, network);
+            with_starter_provider(&mut config, true, true);
+            config.starter.enabled = true;
             config.validate_bitcoin_network().unwrap();
         }
     }

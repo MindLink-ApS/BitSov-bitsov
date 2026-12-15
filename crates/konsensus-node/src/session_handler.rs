@@ -20,6 +20,7 @@ use tracing::{debug, error, info, warn};
 use konsensus_core::admission_quote;
 use konsensus_core::identity::NodeIdentity;
 use konsensus_core::lightning_binding::{self, PeerLightningKey};
+use konsensus_lightning::key_proof;
 use konsensus_core::kind::KindCategory;
 use konsensus_core::payloads::call as calls;
 use konsensus_core::traits::chain::ChainProvider;
@@ -29,6 +30,7 @@ use konsensus_core::traits::transport::MessageTransport;
 use konsensus_core::types::NodeId;
 use konsensus_crypto::SessionManager;
 use konsensus_message::peer::PeerRegistry;
+use konsensus_message::wire::InvoicePayeeBinding;
 use konsensus_message::{ControlEvent, Frame, NoiseTransport};
 use konsensus_pricing::PeerPriceCache;
 
@@ -79,6 +81,8 @@ pub(crate) struct SessionHandlerDeps {
     >,
     pub peer_ln_pubkeys:
         Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>>,
+    /// Proven Lightning keys by peer (`AppState::peer_ln_key_proofs`).
+    pub peer_ln_key_proofs: Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>>,
     pub ws_broadcast: broadcast::Sender<Arc<konsensus_api::state::WsMessage>>,
     pub ws_delivery_tx: broadcast::Sender<Arc<WsDeliveryStatus>>,
     pub pending_tx: tokio::sync::mpsc::Sender<NodeId>,
@@ -92,6 +96,9 @@ pub(crate) struct SessionHandlerDeps {
 /// PrekeyOffer/SessionInit flooding. A whitelisted peer could otherwise
 /// force expensive X3DH computations + storage churn with no rate limit.
 pub(crate) const SESSION_NEGOTIATION_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[path = "route_hop_share.rs"]
+mod route_hop_share;
 
 /// Periodic self-heal cadence for connected peers that have Noise transport
 /// but no bidirectional E2EE sending chain yet.
@@ -113,6 +120,26 @@ pub(crate) static HOLD_PREKEY_ANSWERS: std::sync::atomic::AtomicBool = std::sync
 
 #[cfg(test)]
 pub(crate) static HOLD_RECOVERY_RATCHET_INIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test hook: hold the periodic session loops after they listed `peer`'s
+/// connection and before they write to it, so a test can replace the
+/// connection in between. Scoped to one peer so parallel tests are untouched.
+#[cfg(test)]
+pub(crate) static HOLD_LISTED_SESSION_SEND: std::sync::Mutex<Option<(NodeId, bool)>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+async fn hold_listed_session_send(peer: &NodeId) {
+    loop {
+        {
+            let mut held = HOLD_LISTED_SESSION_SEND.lock().unwrap_or_else(|e| e.into_inner());
+            match held.as_mut() {
+                Some((p, reached)) if p == peer => *reached = true,
+                _ => return,
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
 
 /// Per-peer PeerExchange cooldown — prevents a peer from spamming
 /// PeerExchange requests/responses to trigger expensive registry writes.
@@ -206,6 +233,37 @@ async fn restore_paid_session_repairs(
     }
 }
 
+/// Price frames from a peer we already hold an E2EE session with count as
+/// from a paid contact, even on a fresh, unpaid connection. Such a session is
+/// only ever built after a paid admission (session frames before payment are
+/// refused below), and the Noise handshake authenticates the peer's node id.
+/// Without this, a contact that has not listed us could not learn our price
+/// after a reconnect, and its paid sends would be refused as
+/// `peer_price_unknown`. Answering reveals only our own tariff, to a node
+/// that already paid first contact. Every other frame keeps its gate.
+async fn admit_session_peer_prices(event: ControlEvent, sessions: &SessionManager) -> ControlEvent {
+    use ControlEvent::*;
+    let peer = match &event {
+        PriceQueryReceived { peer_id, privileged: false, .. }
+        | PriceResponseReceived { peer_id, privileged: false, .. }
+        | PriceTableReceived { peer_id, privileged: false, .. } => *peer_id,
+        _ => return event,
+    };
+    if !sessions.has_session(&peer).await {
+        return event;
+    }
+    match event {
+        PriceQueryReceived { peer_id, kind, .. } => PriceQueryReceived { peer_id, kind, privileged: true },
+        PriceResponseReceived { peer_id, kind, price_msat, block_height, .. } => {
+            PriceResponseReceived { peer_id, kind, price_msat, block_height, privileged: true }
+        }
+        PriceTableReceived { peer_id, prices, block_height, valid_blocks, trust_discount, .. } => {
+            PriceTableReceived { peer_id, prices, block_height, valid_blocks, trust_discount, privileged: true }
+        }
+        other => other,
+    }
+}
+
 /// Refuse state-changing control frames before dispatch. This consumes no
 /// identity or payload into telemetry: only a fixed reason counter is updated.
 fn refuse_unpaid_control(event: &ControlEvent, membrane: &Membrane) -> bool {
@@ -256,6 +314,20 @@ struct DeliveryControl {
 
 /// Runs the session/control event handler loop.
 pub(crate) async fn run(deps: SessionHandlerDeps) {
+    run_inner(deps, route_hop_share::RESHARE_INTERVAL).await;
+}
+
+/// [`run`] for real-LDK regtests; `Some` replaces the route-hop re-share
+/// interval.
+#[cfg(all(test, feature = "regtest-e2e"))]
+pub(crate) async fn run_with_route_hop_reshare(
+    deps: SessionHandlerDeps,
+    reshare: Option<std::time::Duration>,
+) {
+    run_inner(deps, reshare.unwrap_or(route_hop_share::RESHARE_INTERVAL)).await;
+}
+
+async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Duration) {
     let SessionHandlerDeps {
         content_server,
         front_door,
@@ -281,6 +353,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
         mock_lightning,
         invoice_requests,
         peer_ln_pubkeys,
+        peer_ln_key_proofs,
         ws_broadcast,
         ws_delivery_tx,
         pending_tx,
@@ -363,6 +436,16 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
     // Periodic E2EE self-heal. Transport supervision can reconnect peers after
     // restart/flap without a fresh application message; this loop makes the
     // session membrane repair itself without operator intervention.
+    let hops_sent_elsewhere = route_hop_share::SentElsewhere::default();
+    let _route_hop_watch = route_hop_share::spawn(
+        identity.clone(),
+        transport.clone(),
+        lightning.clone(),
+        lightning_addr.clone(),
+        route_hop_reshare,
+        hops_sent_elsewhere.clone(),
+        shutdown_rx.clone(),
+    );
     let mut lightning_was_ready = lightning.money_ready().await;
     let mut session_self_heal_interval = tokio::time::interval(SESSION_SELF_HEAL_INTERVAL);
     session_self_heal_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -379,6 +462,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                     break;
                 };
 
+                let event = admit_session_peer_prices(event, &session_manager).await;
                 // Unprivileged frames refused here never reach the per-arm
                 // `!privileged` guards below; those stay as defense in depth.
                 if refuse_unpaid_control(&event, audit_log.membrane()) {
@@ -410,6 +494,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                             our_node_id,
                             mock_lightning,
                             min_admission_cost_msat,
+                            &hops_sent_elsewhere,
                         ).await;
                     }
 
@@ -562,6 +647,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                                 source_ip,
                                 &mut last_admission_refusal,
                                 &mut peer_invoices,
+                                &identity,
                             )
                             .await;
                             continue;
@@ -582,6 +668,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                                 source_ip,
                                 &mut last_admission_refusal,
                                 &mut peer_invoices,
+                                &identity,
                             )
                             .await;
                             continue;
@@ -592,12 +679,13 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                             audit_log.membrane(), &mut last_admission_refusal, min_admission_cost_msat,
                             &mut peer_invoices,
                             &session_manager,
+                            &identity,
                         ).await;
                     }
 
-                    ControlEvent::InvoiceResponseReceived { peer_id, request_id, bolt11, payment_hash } => {
+                    ControlEvent::InvoiceResponseReceived { peer_id, request_id, bolt11, payment_hash, payee_binding } => {
                         handle_invoice_response(
-                            &peer_id, &request_id, bolt11, payment_hash, &invoice_requests,
+                            &peer_id, &request_id, bolt11, payment_hash, payee_binding, &invoice_requests,
                         ).await;
                     }
 
@@ -685,7 +773,7 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                             }
                         }
                     }
-                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, privileged } => {
+                    ControlEvent::LightningInfoReceived { peer_id, ln_pubkey, ln_addr, identity_sig, ln_key_sig, route_hops, privileged, generation } => {
                         if !privileged {
                             continue;
                         }
@@ -695,8 +783,16 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                         // refuses it out loud; it never reaches the inviter
                         // record or the auto-channel opener.
                         let verified = handle_lightning_info_received(
-                            &peer_id, &ln_pubkey, &identity_sig, &peer_ln_pubkeys,
+                            &peer_id, &ln_pubkey, &identity_sig, &ln_key_sig, &peer_ln_pubkeys, &peer_ln_key_proofs,
                         ).await;
+                        learn_announced_route_hops(
+                            &peer_id, verified.as_deref(), &ln_key_sig, &route_hops, &peer_ln_pubkeys, &peer_ln_key_proofs, &lightning,
+                        ).await;
+                        // Only now, with the binding installed, may the key be
+                        // paid directly, and only while the connection that
+                        // delivered it lives. A key that did not verify clears
+                        // what that connection had confirmed.
+                        transport.confirm_lightning_key(&peer_id, generation, verified.as_deref()).await;
                         if let Some(ln_pubkey) = verified {
                             match funding_poll::record_inviter_lightning_info(
                                 storage.as_ref(),
@@ -835,9 +931,10 @@ pub(crate) async fn run(deps: SessionHandlerDeps) {
                 let mut checked = std::mem::take(&mut connections_checked);
                 let mut ready = lightning_was_ready;
                 let identity = identity.clone();
+                let hops_sent_elsewhere = hops_sent_elsewhere.clone();
                 session_maintenance.spawn(async move {
                     refresh_recovered_lightning(&mut ready, &identity, &transport, &lightning, &lightning_addr,
-                        &storage, &ws_delivery_tx, our_node_id).await;
+                        &storage, &ws_delivery_tx, our_node_id, &hops_sent_elsewhere).await;
                     heal_connected_e2ee_sessions(&session_manager, &transport).await;
                     check_connected_e2ee_sessions(&session_manager, &transport, &negotiation, &mut checked).await;
                     (ready, checked)
@@ -863,6 +960,7 @@ async fn refresh_recovered_lightning(
     storage: &Arc<dyn konsensus_storage::Storage>,
     ws_delivery_tx: &broadcast::Sender<Arc<WsDeliveryStatus>>,
     our_node_id: NodeId,
+    hops_sent_elsewhere: &route_hop_share::SentElsewhere,
 ) {
     let ready = lightning.money_ready().await;
     if ready && !*was_ready {
@@ -876,6 +974,7 @@ async fn refresh_recovered_lightning(
                 storage,
                 ws_delivery_tx,
                 our_node_id,
+                hops_sent_elsewhere,
             )
             .await;
         }
@@ -897,6 +996,28 @@ fn sign_lightning_info(identity: &NodeIdentity, ln_pubkey: &str) -> Vec<u8> {
     }
 }
 
+/// Have our Lightning node key name our identity
+/// (`konsensus_lightning::key_proof`). Empty when the backend cannot sign or
+/// signs with another key than the one we advertise: peers then record our
+/// key as bound but not proven, exactly as for a node that predates proofs.
+async fn prove_lightning_key(node_id: &NodeId, ln_pubkey: &str, lightning: &Arc<dyn LightningProvider>) -> String {
+    let Ok(message) = key_proof::signable_bytes(node_id, ln_pubkey) else { return String::new() };
+    checked_key_proof(node_id, ln_pubkey, lightning.sign_message(&message).await.ok())
+}
+
+/// The backend's signature as our key proof, only if it verifies for the key
+/// we advertise; else none.
+fn checked_key_proof(node_id: &NodeId, ln_pubkey: &str, signed: Option<String>) -> String {
+    match signed {
+        Some(proof) if key_proof::verify(node_id, ln_pubkey, &proof) => proof,
+        Some(_) => {
+            warn!("Lightning backend signed with another key than the one it advertises; sending no key proof");
+            String::new()
+        }
+        None => String::new(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_lightning_info(
     peer_id: &NodeId,
@@ -907,18 +1028,47 @@ async fn send_lightning_info(
     storage: &Arc<dyn konsensus_storage::Storage>,
     ws_delivery_tx: &broadcast::Sender<Arc<WsDeliveryStatus>>,
     our_node_id: NodeId,
+    hops_sent_elsewhere: &route_hop_share::SentElsewhere,
 ) {
     // Send our Lightning pubkey if available (enables keysend payments from peer).
     if let Some(ln_pubkey) = lightning.get_node_pubkey().await {
         let identity_sig = sign_lightning_info(identity, &ln_pubkey);
+        let ln_key_sig = prove_lightning_key(identity.node_id(), &ln_pubkey, lightning).await;
+        // Route hops only ever go out with our key proof.
+        let route_hops = if ln_key_sig.is_empty() {
+            vec![]
+        } else {
+            lightning.inbound_route_hops().await
+        };
         let ln_frame = Frame::LightningInfo {
             ln_pubkey,
             ln_addr: lightning_addr.clone(),
             identity_sig,
+            ln_key_sig,
+            route_hops: route_hops.clone(),
         };
-        if let Err(e) = transport.send_frame(peer_id, &ln_frame).await {
+        let Some((_, generation)) = transport
+            .privileged_connections()
+            .await
+            .into_iter()
+            .find(|(peer, _)| peer == peer_id)
+        else {
+            debug!(peer = %peer_id, "Lightning info not sent: no privileged connection to this peer");
+            return;
+        };
+        if let Err(e) = transport
+            .share_lightning_info_within(
+                peer_id,
+                generation,
+                &ln_frame,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+        {
             warn!(peer = %peer_id, error = %e, "failed to send Lightning info");
         } else {
+            // The peer now holds exactly these hops from us (none without a proof).
+            hops_sent_elsewhere.record(*peer_id, generation, route_hops);
             if let Err(e) = funding_poll::emit_progress_step(
                 storage.as_ref(),
                 ws_delivery_tx,
@@ -960,6 +1110,7 @@ async fn handle_peer_connected(
     our_node_id: NodeId,
     mock_lightning: bool,
     min_admission_cost_msat: u64,
+    hops_sent_elsewhere: &route_hop_share::SentElsewhere,
 ) {
     info!(peer = %peer_id, "peer connected, sending prekey offer + price table");
 
@@ -1032,6 +1183,7 @@ async fn handle_peer_connected(
         storage,
         ws_delivery_tx,
         our_node_id,
+        hops_sent_elsewhere,
     )
     .await;
 
@@ -1327,6 +1479,17 @@ async fn handle_session_ack(
 /// the lower id sends it again on each new one, and a failure here is owed to the
 /// next self-heal tick.
 async fn send_ratchet_init(session_manager: &SessionManager, transport: &Arc<NoiseTransport>, peer_id: &NodeId) -> bool {
+    send_ratchet_init_on(session_manager, transport, peer_id, None).await
+}
+
+/// `on`: the connection generation a periodic loop listed; the frame is
+/// written only to that connection, never to a replacement.
+async fn send_ratchet_init_on(
+    session_manager: &SessionManager,
+    transport: &Arc<NoiseTransport>,
+    peer_id: &NodeId,
+    on: Option<std::time::Instant>,
+) -> bool {
     #[cfg(test)]
     while HOLD_RECOVERY_RATCHET_INIT.load(std::sync::atomic::Ordering::SeqCst) {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1335,7 +1498,11 @@ async fn send_ratchet_init(session_manager: &SessionManager, transport: &Arc<Noi
         Ok(ratchet_msg) => {
             let payload = konsensus_crypto::ratchet_message_to_bytes(&ratchet_msg);
             let frame = Frame::RatchetInit { payload };
-            if let Err(e) = transport.send_frame(peer_id, &frame).await {
+            let sent = match on {
+                Some(generation) => transport.send_session_frame_on(peer_id, generation, &frame).await,
+                None => transport.send_frame(peer_id, &frame).await,
+            };
+            if let Err(e) = sent {
                 warn!(peer = %peer_id, error = %e, "failed to send RatchetInit");
                 session_manager.owe_ratchet_init(peer_id).await;
                 return false;
@@ -1386,8 +1553,7 @@ async fn check_connected_e2ee_sessions(
     checked: &mut ConnectionsChecked,
 ) {
     session_manager.expire_retired_sessions().await;
-    for peer_id in transport.connected_session_peers().await {
-        let Some(since) = transport.connected_since(&peer_id).await else { continue };
+    for (peer_id, since) in transport.connected_session_generations().await {
         if since.elapsed() < SESSION_NEGOTIATION_COOLDOWN
             || last_negotiation.get(&peer_id).is_some_and(|last| last.elapsed() < SESSION_NEGOTIATION_COOLDOWN)
             || session_manager.replacement_pending(&peer_id).await
@@ -1398,7 +1564,9 @@ async fn check_connected_e2ee_sessions(
         let owed = session_manager.take_ratchet_init_owed(&peer_id).await;
         if owed || checked.get(&peer_id) != Some(&since) {
             checked.insert(peer_id, since);
-            let _ = send_ratchet_init(session_manager, transport, &peer_id).await;
+            #[cfg(test)]
+            hold_listed_session_send(&peer_id).await;
+            let _ = send_ratchet_init_on(session_manager, transport, &peer_id, Some(since)).await;
         }
     }
 }
@@ -1446,7 +1614,7 @@ async fn handle_ratchet_init(
     }
 }
 
-async fn heal_connected_e2ee_sessions(
+pub(crate) async fn heal_connected_e2ee_sessions(
     session_manager: &SessionManager,
     transport: &Arc<NoiseTransport>,
 ) {
@@ -1462,13 +1630,18 @@ async fn heal_connected_e2ee_sessions(
     // which stays strictly privileged for security callers). Offering it our
     // prekey is part of the act we bought, and it is how the session forms when
     // the payee is the X3DH initiator.
-    let connected_peers = transport.connected_session_peers().await;
-    for peer_id in connected_peers {
+    // Each connection is listed with its generation and the offer is written
+    // only to that connection: a replacement that connected meanwhile has not
+    // earned the standing this one had (D7 12 Dec, the payee side of #102).
+    let connected = transport.connected_session_generations().await;
+    for (peer_id, generation) in connected {
         if !e2ee_needs_self_heal(session_manager, &peer_id).await {
             continue;
         }
+        #[cfg(test)]
+        hold_listed_session_send(&peer_id).await;
 
-        match send_prekey_offer(session_manager, transport, &peer_id).await {
+        match send_prekey_offer_on(session_manager, transport, &peer_id, Some(generation)).await {
             Ok(()) => {
                 debug!(
                     peer = %peer_id,
@@ -1642,16 +1815,27 @@ async fn send_prekey_offer(
     transport: &Arc<NoiseTransport>,
     peer_id: &NodeId,
 ) -> Result<(), String> {
+    send_prekey_offer_on(session_manager, transport, peer_id, None).await
+}
+
+/// `on`: as for [`send_ratchet_init_on`].
+async fn send_prekey_offer_on(
+    session_manager: &SessionManager,
+    transport: &Arc<NoiseTransport>,
+    peer_id: &NodeId,
+    on: Option<std::time::Instant>,
+) -> Result<(), String> {
     let bundle = session_manager.prekey_bundle().await;
     let bundle_json =
         serde_json::to_value(&bundle).map_err(|e| format!("serialize prekey bundle: {e}"))?;
     let frame = Frame::PrekeyOffer {
         bundle: bundle_json,
     };
-    transport
-        .send_frame(peer_id, &frame)
-        .await
-        .map_err(|e| e.to_string())
+    match on {
+        Some(generation) => transport.send_session_frame_on(peer_id, generation, &frame).await,
+        None => transport.send_frame(peer_id, &frame).await,
+    }
+    .map_err(|e| e.to_string())
 }
 
 /// Wire reasons are the gate's stable Display prefixes; unknown reasons stay
@@ -1827,6 +2011,14 @@ async fn handle_delivery_confirmation(
                     .pre_payment_refused(PrePaymentReason::DeliveryBeforePayment);
             }
             return false;
+        }
+        if reason == konsensus_api::invoice_refusal::ADMISSION_REQUIRED {
+            // Refused before redemption: park it on this link. The sender's
+            // retry (which buys admission) or a new link releases it, so the
+            // background flush never loops refuse/resend (D7 P2).
+            if let Err(e) = storage.set_pending_retry_after(peer, Some(id), reason, i64::MAX).await {
+                warn!(peer = %peer, msg_id = %id, error = %e, "cannot park delivery refused for admission; normal backoff applies");
+            }
         }
         if reason == konsensus_api::calls::devices::NOT_REACHABLE {
             // Validated refusal of our pending offer: the call can never ring.
@@ -2050,6 +2242,7 @@ async fn handle_invoice_requested_gated(
     min_admission_cost_msat: u64,
     invoices: &mut crate::peer_invoices::PeerInvoiceBook,
     session_manager: &SessionManager,
+    identity: &NodeIdentity,
 ) {
     if lightning.disk_status().is_some_and(|s| s.disk_low) {
         if last_admission_refusal.permit(source_ip, tokio::time::Instant::now()) {
@@ -2122,10 +2315,12 @@ async fn handle_invoice_requested_gated(
         }
         // The only response is the recipient's price (inside BOLT11) and
         // invoice. An unpaid quote never promotes the connection.
+        let payee_binding = invoice_payee_binding(identity, &invoice.bolt11);
         let response = Frame::InvoiceResponse {
             request_id: request_id.into(),
             bolt11: invoice.bolt11,
             payment_hash: invoice.payment_hash,
+            payee_binding,
         };
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -2176,6 +2371,7 @@ async fn handle_invoice_requested_gated(
         min_admission_cost_msat,
         invoices,
         session_manager,
+        identity,
     )
     .await;
 }
@@ -2203,6 +2399,7 @@ async fn handle_invoice_requested(
     min_admission_cost_msat: u64,
     invoices: &mut crate::peer_invoices::PeerInvoiceBook,
     session_manager: &SessionManager,
+    identity: &NodeIdentity,
 ) {
     // Only the dedicated path may issue call-block-purpose invoices.
     if purpose.starts_with(konsensus_core::payloads::call::CALL_BLOCK_INVOICE_PREFIX) {
@@ -2341,10 +2538,12 @@ async fn handle_invoice_requested(
                 send_invoice_refusal(transport, peer_id, request_id, konsensus_api::invoice_refusal::SESSION_HANDOVER).await;
                 return;
             }
+            let payee_binding = invoice_payee_binding(identity, &invoice.bolt11);
             let response = Frame::InvoiceResponse {
                 request_id: request_id.to_string(),
                 bolt11: invoice.bolt11,
                 payment_hash: invoice.payment_hash,
+                payee_binding,
             };
             if let Err(e) = transport.send_frame(peer_id, &response).await {
                 warn!(peer = %peer_id, %request_id, error = %e, "failed to send invoice response");
@@ -2705,11 +2904,33 @@ async fn handle_invoice_error_received(
     false
 }
 
+/// Our identity's binding of the Lightning key `bolt11` pays, carried with the
+/// invoice so the payer can check the payee is ours. `None` (logged) when it
+/// cannot be made; a payer then refuses the invoice unless its owner allows
+/// unbound payees.
+fn invoice_payee_binding(identity: &NodeIdentity, bolt11: &str) -> Option<InvoicePayeeBinding> {
+    let ln_pubkey = match bolt11.parse::<lightning_invoice::Bolt11Invoice>() {
+        Ok(invoice) => invoice.recover_payee_pub_key().to_string(),
+        Err(e) => {
+            warn!(error = %e, "own invoice does not parse; sending it without a payee binding");
+            return None;
+        }
+    };
+    match lightning_binding::sign(identity, &ln_pubkey) {
+        Ok(sig) => Some(InvoicePayeeBinding { ln_pubkey, sig_hex: hex::encode(sig) }),
+        Err(e) => {
+            warn!(error = %e, "cannot sign own invoice payee; sending it without a payee binding");
+            None
+        }
+    }
+}
+
 async fn handle_invoice_response(
     peer_id: &NodeId,
     request_id: &str,
     bolt11: String,
     payment_hash: String,
+    payee_binding: Option<InvoicePayeeBinding>,
     invoice_requests: &tokio::sync::Mutex<
         std::collections::HashMap<String, tokio::sync::oneshot::Sender<InvoiceRequestOutcome>>,
     >,
@@ -2718,6 +2939,7 @@ async fn handle_invoice_response(
     let mut requests = invoice_requests.lock().await;
     if let Some(sender) = requests.remove(request_id) {
         let data = InvoiceResponseData {
+            payee_binding,
             recipient: *peer_id,
             bolt11,
             payment_hash,
@@ -2854,11 +3076,22 @@ fn is_routable_peer_addr(addr: &std::net::SocketAddr) -> bool {
 /// [`PeerLightningKey::Unsigned`] too, replacing any earlier entry, a verified
 /// one included: the announcement comes from the peer's own authenticated
 /// session, so it means the peer no longer stands behind the earlier key.
+///
+/// The key is recorded as proven (`peer_ln_key_proofs`) only when its binding
+/// verified and `ln_key_sig` is that key's proof naming this peer
+/// (`konsensus_lightning::key_proof`). A bound announcement of another key
+/// without its proof removes the earlier proof, and so does an unpayable one.
+/// A bound announcement of the SAME, already proven key without a (valid)
+/// proof keeps it: the holder's wallet may fail one signature (the 1 s route
+/// hop refresh signs again), and that must not unprove a key it proved. The
+/// proof does not change what is paid.
 async fn handle_lightning_info_received(
     peer_id: &NodeId,
     ln_pubkey: &str,
     identity_sig: &[u8],
+    ln_key_sig: &str,
     peer_ln_pubkeys: &Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>>,
+    peer_ln_key_proofs: &Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>>,
 ) -> Option<String> {
     // Validate compressed pubkey format: 66 hex chars, starts with 02 or 03.
     if let Err(e) = lightning_binding::canonical_ln_pubkey(ln_pubkey) {
@@ -2868,7 +3101,7 @@ async fn handle_lightning_info_received(
             error = %e,
             "received invalid Lightning pubkey; it will not be paid until the peer advertises a valid one"
         );
-        record_unpayable(peer_id, peer_ln_pubkeys).await;
+        record_unpayable(peer_id, peer_ln_pubkeys, peer_ln_key_proofs).await;
         return None;
     }
 
@@ -2877,18 +3110,30 @@ async fn handle_lightning_info_received(
             peer = %peer_id,
             "peer advertised a Lightning key without an identity signature; it will not be paid until the peer updates"
         );
-        record_unpayable(peer_id, peer_ln_pubkeys).await;
+        record_unpayable(peer_id, peer_ln_pubkeys, peer_ln_key_proofs).await;
         return None;
     }
 
     match lightning_binding::verify(peer_id, ln_pubkey, identity_sig) {
         Ok(key) => {
-            peer_ln_pubkeys
-                .lock()
-                .await
-                .insert(*peer_id, PeerLightningKey::Verified(key.clone()));
+            let proven = key_proof::verify(peer_id, &key, ln_key_sig);
+            if !proven && !ln_key_sig.is_empty() {
+                warn!(peer = %peer_id, "Lightning key proof does not verify; the key is not recorded as proven");
+            }
+            // Both maps under the key map's lock, then the proof map's, so a
+            // reader never sees a proof for another key than the verified one.
+            let mut keys = peer_ln_pubkeys.lock().await;
+            let mut proofs = peer_ln_key_proofs.lock().await;
+            keys.insert(*peer_id, PeerLightningKey::Verified(key.clone()));
+            if proven {
+                proofs.insert(*peer_id, key.clone());
+            } else if proofs.get(peer_id).is_some_and(|held| *held != key) {
+                // A proof covers only the key it was made for.
+                proofs.remove(peer_id);
+            }
             debug!(
                 peer = %peer_id,
+                proven,
                 "stored identity-bound peer Lightning key for keysend"
             );
             Some(key)
@@ -2899,7 +3144,7 @@ async fn handle_lightning_info_received(
                 error = %e,
                 "rejected Lightning key binding; refusing to pay this peer until it advertises a valid one"
             );
-            record_unpayable(peer_id, peer_ln_pubkeys).await;
+            record_unpayable(peer_id, peer_ln_pubkeys, peer_ln_key_proofs).await;
             None
         }
     }
@@ -2907,18 +3152,19 @@ async fn handle_lightning_info_received(
 
 /// A peer whose latest Lightning announcement we could not accept is not paid.
 /// Record `Unsigned` (every payment path refuses it), replacing any earlier
-/// entry. A verified key is not kept: only the peer's own authenticated session
-/// sends these frames, and its latest one says it no longer stands behind that
-/// key. Leaving the entry absent would mean the unbound invoice path, which is
-/// only for peers that never advertise a key.
+/// entry, and drop any proof. A verified key is not kept: only the peer's own
+/// authenticated session sends these frames, and its latest one says it no
+/// longer stands behind that key. Leaving the entry absent would mean the
+/// unbound invoice path, which is only for peers that never advertise a key.
 async fn record_unpayable(
     peer_id: &NodeId,
     peer_ln_pubkeys: &Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>>,
+    peer_ln_key_proofs: &Arc<tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>>,
 ) {
-    peer_ln_pubkeys
-        .lock()
-        .await
-        .insert(*peer_id, PeerLightningKey::Unsigned);
+    let mut keys = peer_ln_pubkeys.lock().await;
+    let mut proofs = peer_ln_key_proofs.lock().await;
+    keys.insert(*peer_id, PeerLightningKey::Unsigned);
+    proofs.remove(peer_id);
 }
 
 /// Allowed legacy free-gossip kinds.
@@ -3131,6 +3377,7 @@ async fn handle_call_block_invoice_requested(
     source_ip: std::net::IpAddr,
     refusals: &mut crate::invoice_refusals::RefusalLimits,
     invoices: &mut crate::peer_invoices::PeerInvoiceBook,
+    identity: &NodeIdentity,
 ) {
     if !privileged {
         if refusals.permit(source_ip, tokio::time::Instant::now()) {
@@ -3159,10 +3406,12 @@ async fn handle_call_block_invoice_requested(
     .await
     {
         Ok(invoice) => {
+            let payee_binding = invoice_payee_binding(identity, &invoice.bolt11);
             let response = Frame::InvoiceResponse {
                 request_id: request_id.to_string(),
                 bolt11: invoice.bolt11,
                 payment_hash: invoice.payment_hash,
+                payee_binding,
             };
             let _ = transport.send_frame(peer_id, &response).await;
         }
@@ -3330,6 +3579,7 @@ async fn handle_call_hangup_invoice_requested(
     source_ip: std::net::IpAddr,
     refusals: &mut crate::invoice_refusals::RefusalLimits,
     invoices: &mut crate::peer_invoices::PeerInvoiceBook,
+    identity: &NodeIdentity,
 ) {
     let result = if !enabled {
         Err(konsensus_api::invoice_refusal::INVOICE_UNAVAILABLE)
@@ -3344,10 +3594,12 @@ async fn handle_call_hangup_invoice_requested(
     };
     match result {
         Ok(invoice) => {
+            let payee_binding = invoice_payee_binding(identity, &invoice.bolt11);
             let response = Frame::InvoiceResponse {
                 request_id: request_id.to_string(),
                 bolt11: invoice.bolt11,
                 payment_hash: invoice.payment_hash,
+                payee_binding,
             };
             let _ = transport.send_frame(peer_id, &response).await;
         }
@@ -3479,15 +3731,15 @@ pub(crate) async fn seed_contact_prices(
     contact_pricing: &dyn konsensus_core::traits::pricing::PricingEngine,
     height: u64,
 ) {
-    use konsensus_core::kind::KindCategory::*;
-    let mut prices = std::collections::HashMap::new();
-    for category in [
-        Communication, StructuredData, FilesMedia, Collaboration, RealTimeSignaling,
-        WebContent, Storage, Control, AppExtension,
-    ] {
-        let price = contact_pricing.get_category_price_msat(category).await.unwrap();
-        prices.insert(konsensus_pricing::peer_prices::category_to_string(category), price);
-    }
+    // Exactly the table the contact publishes (`build_price_table`): every
+    // own-tariff kind under its key, or, for a contact on an older release,
+    // a call kind only when it differs and never long-form, so a sender
+    // still asks such a contact for long-form.
+    let mut prices = konsensus_pricing::peer_prices::build_price_table(contact_pricing).await;
+    // The fixtures also held the storage category's price; keep it.
+    let storage = konsensus_core::kind::KindCategory::Storage;
+    let price = contact_pricing.get_category_price_msat(storage).await.unwrap();
+    prices.insert(konsensus_pricing::peer_prices::category_to_string(storage), price);
     cache.update(peer, prices, height, 0, 0.0).await;
 }
 
@@ -3511,3 +3763,36 @@ mod session_race_two_node;
 #[cfg(test)]
 #[path = "tests/sim_many_nodes.rs"]
 mod sim_many_nodes;
+
+/// Hops travel only with the announcing frame's own key proof. A frame that
+/// keeps an earlier proof (same key, no valid proof this time) withdraws the
+/// peer's hops and never adds any: its list is taken as empty.
+async fn learn_announced_route_hops(
+    peer: &NodeId,
+    verified: Option<&str>,
+    ln_key_sig: &str,
+    hops: &[konsensus_core::traits::lightning::RouteHop],
+    keys: &tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>,
+    proofs: &tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>,
+    lightning: &Arc<dyn LightningProvider>,
+) {
+    let carried = verified.is_some_and(|key| key_proof::verify(peer, key, ln_key_sig));
+    let hops = if carried { hops } else { &[] };
+    learn_contact_route_hops(peer, hops, keys, proofs, lightning).await;
+}
+
+/// Every hop ends implicitly at this peer's proven key. Without a proven key
+/// (never proven, or proven for another key) this identity's old share is
+/// cleared even when its identity binding still verifies.
+async fn learn_contact_route_hops(
+    peer: &NodeId,
+    hops: &[konsensus_core::traits::lightning::RouteHop],
+    keys: &tokio::sync::Mutex<std::collections::HashMap<NodeId, PeerLightningKey>>,
+    proofs: &tokio::sync::Mutex<std::collections::HashMap<NodeId, String>>,
+    lightning: &Arc<dyn LightningProvider>,
+) {
+    let proven = konsensus_api::state::proven_ln_key(peer, keys, proofs).await;
+    lightning
+        .learn_contact_route_hops(peer, proven.as_deref(), hops)
+        .await;
+}

@@ -489,8 +489,8 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         self.inner.session_repair_expires_at(own, peer).await
     }
 
-    async fn cleanup_expired_deferrals(&self, now_ms: i64, max: u32) -> Result<u64, StorageError> {
-        self.inner.cleanup_expired_deferrals(now_ms, max).await
+    async fn take_expired_deferrals(&self, now_ms: i64, max: u32) -> Result<Vec<crate::ExpiredDeferral>, StorageError> {
+        self.inner.take_expired_deferrals(now_ms, max).await
     }
 
     async fn insert_outbox_operation(&self, op: &crate::OutboxOperation) -> Result<bool, StorageError> {
@@ -502,6 +502,11 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         let mut encrypted = op.clone();
         encrypted.recovery = self.encrypt("outbox_operations", "recovery", &op.operation_id, &op.recovery)?;
         self.inner.update_outbox_operation(&encrypted).await
+    }
+    async fn update_outbox_operation_dropping_pending(&self, op: &crate::OutboxOperation, message_id: &MessageId, recipient: &NodeId) -> Result<bool, StorageError> {
+        let mut encrypted = op.clone();
+        encrypted.recovery = self.encrypt("outbox_operations", "recovery", &op.operation_id, &op.recovery)?;
+        self.inner.update_outbox_operation_dropping_pending(&encrypted, message_id, recipient).await
     }
     async fn starter_update(
         &self,
@@ -553,6 +558,13 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
     }
     async fn delete_pending_channel_open_operation(&self, id: &str) -> Result<bool, StorageError> {
         self.inner.delete_pending_channel_open_operation(id).await
+    }
+    async fn list_outbox_operations_changed_since(&self, recipient: &str, since_ms: i64) -> Result<Vec<crate::OutboxOperation>, StorageError> {
+        let mut ops = self.inner.list_outbox_operations_changed_since(recipient, since_ms).await?;
+        for op in &mut ops {
+            if !op.recovery.is_empty() { op.recovery = self.decrypt("outbox_operations", "recovery", &op.operation_id, &op.recovery)?; }
+        }
+        Ok(ops)
     }
     async fn get_outbox_operation(&self, id: &str) -> Result<Option<crate::OutboxOperation>, StorageError> {
         let mut op = self.inner.get_outbox_operation(id).await?;
@@ -644,6 +656,10 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
 
     async fn mark_pending_sent(&self, id: &MessageId, peer: &NodeId) -> Result<(), StorageError> {
         self.inner.mark_pending_sent(id, peer).await
+    }
+
+    async fn set_pending_retry_after(&self, peer: &NodeId, id: Option<&MessageId>, reason: &str, retry_after_ms: i64) -> Result<u64, StorageError> {
+        self.inner.set_pending_retry_after(peer, id, reason, retry_after_ms).await
     }
 
     async fn is_pending_dispatched(&self, id: &MessageId, peer: &NodeId, sender: &NodeId) -> Result<bool, StorageError> {

@@ -186,6 +186,15 @@ pub trait MessageTransport: Send + Sync {
     /// No-op for transports that don't enforce whitelists.
     async fn remove_from_whitelist(&self, _peer: &NodeId) {}
 
+    /// Whether `key` is the Lightning key the current, open, privileged
+    /// connection to `peer` delivered and that was verified. A peer sends its
+    /// key only to a connection it privileges, so only such a key may be paid
+    /// directly (keysend); otherwise the payer asks for an invoice and the
+    /// peer checks admission first. Does not wait, so it can be checked at
+    /// the moment a payment is handed to the wallet. A transport that cannot
+    /// tell answers false.
+    fn peer_lightning_key_live(&self, _peer: &NodeId, _key: &str) -> bool { false }
+
     /// Hold a local reconnect reason while a quote/payment operation is running.
     /// Dropping the last handle releases it. Does not admit, pay or replay work.
     /// Only a previously validated local dial endpoint can be retained.

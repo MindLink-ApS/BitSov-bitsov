@@ -2659,6 +2659,35 @@ fn headless_front_door_can_be_granted_without_spend() {
     assert_eq!(service.snapshot().front_door_grants.len(), 1);
 }
 
+/// A front-door grant the store could not save is not granted: the caller is
+/// told it failed and nothing is live, the request stays pending, and the same
+/// confirmation grants it once the store can be written.
+#[cfg(unix)]
+#[test]
+fn a_front_door_grant_that_cannot_be_saved_is_not_live_and_can_be_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = PairingService::open(dir.path(), "test".into(), true)
+        .unwrap()
+        .with_owner_console(Box::new(NoOwnerTerminal));
+    let key = SigningKey::from_bytes(&[95; 32]);
+    let client = service
+        .create_verified_remote_pairing("test", &hex::encode(key.verifying_key().to_bytes()), &[96; 32])
+        .unwrap();
+    let op = service.create_elevation_request(&client.client_id, vec![Scope::FrontDoor]).unwrap();
+    let path = service.dir().join(format!("owner-approval-{}", op.op_id));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let phrase = text.lines().find(|line| line.starts_with("GRANT ")).unwrap().to_string();
+    let blocked = service.dir().join("clients.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(service.grant_front_door(&op.op_id, &phrase, 60).is_err());
+    let snapshot = service.snapshot();
+    assert!(snapshot.front_door_grants.is_empty(), "nothing live that the caller was told failed");
+    assert!(snapshot.pending_elevations.iter().any(|e| e.op_id == op.op_id), "still pending");
+    std::fs::remove_dir(&blocked).unwrap();
+    service.grant_front_door(&op.op_id, &phrase, 60).unwrap();
+    assert_eq!(service.snapshot().front_door_grants.len(), 1);
+}
+
 #[tokio::test]
 async fn headless_device_and_replacement_without_delivery_return_conflict() {
     use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};

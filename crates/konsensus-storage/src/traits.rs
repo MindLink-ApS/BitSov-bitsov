@@ -33,6 +33,15 @@ pub const MAX_DEFERRALS_PER_PROOF: i64 = 3;
 /// Active receiver deferrals retained for one sender across payment proofs.
 pub const MAX_DEFERRALS_PER_SENDER: i64 = 12;
 /// Local retention window, matching the default envelope freshness window.
+/// A paid envelope's deferral that expired unredeemed: its proof was never
+/// burned. Nothing secret: no preimage, no ciphertext.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiredDeferral {
+    pub message_id: String,
+    pub payment_hash: String,
+    pub amount_msat: i64,
+}
+
 pub const ENVELOPE_DEFERRAL_TTL_MS: i64 = 5 * 60 * 1000;
 /// Maximum expired rows reclaimed by one maintenance or insertion sweep.
 pub const DEFERRAL_CLEANUP_BATCH: u32 = 256;
@@ -314,7 +323,13 @@ pub trait Storage: Send + Sync {
     }
 
     /// Reclaim at most `max` expired deferrals. Expiry checks do not depend on cleanup.
-    async fn cleanup_expired_deferrals(&self, _now_ms: i64, _max: u32) -> Result<u64, StorageError> {
+    async fn cleanup_expired_deferrals(&self, now_ms: i64, max: u32) -> Result<u64, StorageError> {
+        Ok(self.take_expired_deferrals(now_ms, max).await?.len() as u64)
+    }
+
+    /// Remove at most `max` expired deferrals and return them, so each expiry
+    /// can be recorded. The only path that deletes a deferral.
+    async fn take_expired_deferrals(&self, _now_ms: i64, _max: u32) -> Result<Vec<ExpiredDeferral>, StorageError> {
         Err(StorageError::Unsupported("envelope deferral cleanup".into()))
     }
 
@@ -326,11 +341,22 @@ pub trait Storage: Send + Sync {
     async fn update_outbox_operation(&self, _op: &crate::OutboxOperation) -> Result<bool, StorageError> {
         Err(StorageError::Unsupported("outbox operations".into()))
     }
+    /// [`Self::update_outbox_operation`] and, in the same transaction and only
+    /// if that write applied, delete the operation's pending delivery to
+    /// `recipient`, so a terminal operation never leaves a delivery that a
+    /// later reconnect would still send.
+    async fn update_outbox_operation_dropping_pending(&self, _op: &crate::OutboxOperation, _message_id: &MessageId, _recipient: &NodeId) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported("outbox operations".into()))
+    }
     /// Durable operation binding used by paid-block delivery confirmations.
     async fn get_outbox_operation_by_message(&self, _id: &MessageId) -> Result<Option<crate::OutboxOperation>, StorageError> {
         Err(StorageError::Unsupported("outbox operation by message".into()))
     }
 
+    /// Operations to `recipient` last changed at or after `since_ms`.
+    async fn list_outbox_operations_changed_since(&self, _recipient: &str, _since_ms: i64) -> Result<Vec<crate::OutboxOperation>, StorageError> {
+        Err(StorageError::Unsupported("list_outbox_operations_changed_since".into()))
+    }
     async fn get_outbox_operation(&self, _id: &str) -> Result<Option<crate::OutboxOperation>, StorageError> {
         Err(StorageError::Unsupported("outbox operations".into()))
     }
@@ -479,6 +505,13 @@ pub trait Storage: Send + Sync {
     /// Persist a dispatch intent BEFORE transport can return an immediate ACK.
     async fn mark_pending_sent(&self, _id: &MessageId, _peer: &NodeId) -> Result<(), StorageError> {
         Err(StorageError::Unsupported("mark_pending_sent".into()))
+    }
+
+    /// Set when dispatched deliveries to `peer` whose latest rejection is
+    /// exactly `reason` (only `id`, if given) may be resent: 0 now,
+    /// `i64::MAX` parked until set again. Returns the rows changed.
+    async fn set_pending_retry_after(&self, _peer: &NodeId, _id: Option<&MessageId>, _reason: &str, _retry_after_ms: i64) -> Result<u64, StorageError> {
+        Err(StorageError::Unsupported("set_pending_retry_after".into()))
     }
 
     /// Match a non-destructive rejection to an already dispatched outbox entry.

@@ -693,3 +693,22 @@ async fn unsupported_channel_push_is_never_dispatched() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_settled_keysend_is_found_by_its_hash() {
+    let provider = MockLightningProvider::with_config(MockLightningConfig {
+        initial_balance_msat: 100_000,
+    });
+    let dest = "02".to_string() + &"ab".repeat(32);
+    let payment = provider.keysend(&dest, 5_000, None).await.unwrap();
+    assert_eq!(payment.status, PaymentStatus::Settled);
+
+    let status = provider.get_payment_status(&payment.payment_hash).await.unwrap();
+    assert_eq!(status.payment_hash, payment.payment_hash);
+    assert_eq!(status.status, PaymentStatus::Settled);
+    assert_eq!(status.amount_msat, 5_000);
+    assert!(matches!(
+        provider.get_payment_status(&"00".repeat(32)).await,
+        Err(LightningError::PaymentNotFound(_))
+    ));
+}

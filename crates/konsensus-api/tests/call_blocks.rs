@@ -157,6 +157,7 @@ async fn known_ln_peer_call_block_uses_undiscounted_bound_invoice_and_is_admitte
                     invoice
                 });
                 Some(konsensus_api::state::InvoiceResponseData {
+                    payee_binding: None,
                     recipient: peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash,
                 })
             }),
@@ -388,6 +389,7 @@ async fn floored_minute_invoice_is_paid(category_fallback: bool, tariff: u64) {
                     invoice
                 });
                 Some(konsensus_api::state::InvoiceResponseData {
+                    payee_binding: None,
                     recipient: peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash,
                 })
             }),
@@ -731,6 +733,7 @@ async fn delayed_block_invoice(answer_age_ms: u64) {
                     futures::executor::block_on(payee.create_invoice(amount, "call block", 60))
                         .unwrap();
                 Some(konsensus_api::state::InvoiceResponseData {
+                    payee_binding: None,
                     recipient: peer,
                     bolt11: invoice.bolt11,
                     payment_hash: invoice.payment_hash,
@@ -831,6 +834,7 @@ async fn hangup_during_dispatch_journal_save_does_not_charge_a_block() {
             .with_invoice_responder(move |_, amount| {
                 let invoice = futures::executor::block_on(payee.create_invoice(amount, "call block", 60)).unwrap();
                 Some(konsensus_api::state::InvoiceResponseData {
+                    payee_binding: None,
                     recipient: peer,
                     bolt11: invoice.bolt11,
                     payment_hash: invoice.payment_hash,

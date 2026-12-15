@@ -38,10 +38,13 @@ still sent and paid. A payment that fails for one attendee, or a paid envelope
 that cannot be stored, also fails that attendee alone: `failures` gives the
 reason and whether money moved (`refused`, `settled`, or `unknown`: do not
 retry). An invite or update never returns an error after a payment.
-A node answers a price query only from a contact it has listed or that paid
-admission on the current connection, so after a reconnect, chat to an unlisted
-price-open contact is refused this way until that contact lists the sender. A
-first contact is priced by the target's admission quote; if a session opens
+A node answers a price query from a contact it has listed, from one that paid
+admission on the current connection, or from one it already holds an E2EE
+session with (built only after a paid first contact); the sender accepts the
+answer under the same rule. So after a reconnect, a contact with a session
+learns the price again on the new, still unpaid connection, and a node with
+no session still gets no answer. The answer reveals only this node's own
+tariff, to a node that already paid first contact. A first contact is priced by the target's admission quote; if a session opens
 while it is being priced, so no admission runs, the send is refused the same
 way before anything is paid. In a room, a member that cannot give its price
 (no session, offline, or no answer) is refused on its own row with nothing

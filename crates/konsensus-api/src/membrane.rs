@@ -28,7 +28,9 @@
 //! post-gate routing/storage, and every component holding the audit log can emit
 //! without a new dependency being threaded through.
 
+mod invoice_payee;
 mod pre_payment;
+pub use invoice_payee::{InvoicePayeeCounts, InvoicePayeeRefusal};
 pub use pre_payment::{PrePaymentReason, PrePaymentRefusals};
 use pre_payment::PrePaymentCounters;
 
@@ -237,6 +239,7 @@ struct Ring {
 pub struct Membrane {
     ring: Mutex<Ring>,
     pre_payment: Mutex<PrePaymentCounters>,
+    invoice_payee: Mutex<InvoicePayeeCounts>,
     seq: AtomicU64,
     capacity: usize,
     tx: broadcast::Sender<Arc<MembraneEvent>>,
@@ -256,6 +259,7 @@ impl Membrane {
         Self {
             ring: Mutex::new(Ring::default()),
             pre_payment: Mutex::new(PrePaymentCounters::default()),
+            invoice_payee: Mutex::new(InvoicePayeeCounts::default()),
             seq: AtomicU64::new(1),
             capacity: capacity.max(1),
             tx,
@@ -326,6 +330,31 @@ impl Membrane {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .snapshot(now_ms())
+    }
+
+    /// Count an invoice from a contact refused for its payee binding.
+    pub fn invoice_payee_refused(&self, reason: InvoicePayeeRefusal) {
+        self.invoice_payee
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refused(reason);
+    }
+
+    /// Count an invoice paid with no payee binding under the compatibility switch.
+    pub fn invoice_payee_unbound_paid(&self) {
+        self.invoice_payee
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unbound_paid();
+    }
+
+    /// Current invoice payee binding counts (since start).
+    #[must_use]
+    pub fn invoice_payee_counts(&self) -> InvoicePayeeCounts {
+        *self
+            .invoice_payee
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// We paid `peer`'s admission again after a reconnect: `paid_msat` from

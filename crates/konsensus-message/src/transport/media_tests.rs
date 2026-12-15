@@ -351,3 +351,97 @@ async fn unwritable_media_drops_before_encryption_and_preserves_signalling() {
     assert_eq!(receiver.decrypt(&encrypted).unwrap(), media);
     transport.shutdown();
 }
+
+#[tokio::test]
+async fn route_hop_shares_skip_busy_writers_and_never_reach_unpaid_strangers() {
+    let sender = open_transport();
+    let busy = open_transport();
+    let ready = open_transport();
+    let stranger = open_transport();
+    for receiver in [&busy, &ready, &stranger] {
+        receiver.start_listener().await.unwrap();
+        sender
+            .connect(
+                receiver.identity.node_id(),
+                &receiver.listen_addr().unwrap().to_string(),
+            )
+            .await
+            .unwrap();
+        barrier(&sender, receiver).await;
+    }
+    let busy_id = busy.identity.node_id();
+    let ready_id = ready.identity.node_id();
+    sender.promote_to_privileged(busy_id).await;
+    sender.promote_to_privileged(ready_id).await;
+    let generation = sender.connected_since(ready_id).await.unwrap();
+    let busy_generation = sender.connected_since(busy_id).await.unwrap();
+    let conn = sender.peers.read().await.get(busy_id).cloned().unwrap();
+    let held = conn.lock().await;
+    let privileged = tokio::time::timeout(
+        Duration::from_millis(100),
+        sender.privileged_connections(),
+    )
+    .await
+    .expect("a busy writer cannot block the contact list")
+    .into_iter()
+    .map(|(peer, _)| peer)
+    .collect::<Vec<_>>();
+    assert!(privileged.contains(busy_id) && privileged.contains(ready_id));
+    assert!(!privileged.contains(stranger.identity.node_id()));
+    let frame = Frame::LightningInfo {
+        ln_pubkey: "02".repeat(33),
+        ln_addr: None,
+        identity_sig: vec![],
+        ln_key_sig: String::new(),
+        route_hops: vec![],
+    };
+    let (blocked, delivered) = tokio::join!(
+        sender.share_lightning_info_within(
+            busy_id,
+            busy_generation,
+            &frame,
+            Duration::from_millis(20)
+        ),
+        sender.share_lightning_info_within(
+            ready_id,
+            generation,
+            &frame,
+            Duration::from_millis(100)
+        )
+    );
+    assert!(matches!(blocked, Err(TransportError::Timeout(_))));
+    assert!(delivered.is_ok());
+    assert!(
+        !conn.is_closed(),
+        "timing out before encryption preserves the connection"
+    );
+    assert!(matches!(
+        ready.recv_control().await,
+        Some(ControlEvent::LightningInfoReceived { .. })
+    ));
+    let stranger_generation = sender
+        .connected_since(stranger.identity.node_id())
+        .await
+        .unwrap();
+    assert!(sender
+        .share_lightning_info_within(
+            stranger.identity.node_id(),
+            stranger_generation,
+            &frame,
+            Duration::from_millis(100)
+        )
+        .await
+        .is_err());
+    drop(held);
+    sender
+        .share_lightning_info_within(busy_id, busy_generation, &frame, Duration::from_millis(100))
+        .await
+        .unwrap();
+    assert!(matches!(
+        busy.recv_control().await,
+        Some(ControlEvent::LightningInfoReceived { .. })
+    ));
+    for node in [&sender, &busy, &ready, &stranger] {
+        node.shutdown();
+    }
+}

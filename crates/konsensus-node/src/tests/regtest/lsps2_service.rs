@@ -6,13 +6,13 @@ use konsensus_lightning::lsps2_service::Lsps2ServiceConfig;
 // Fresh regtest chains have no fee-estimation history. Supply an explicit
 // deterministic estimator response; every wallet/chain/broadcast request still
 // goes to the real electrs/Core fixture. Production must reject missing estimates.
-struct FeeSource(tokio::task::JoinHandle<()>);
+pub(super) struct FeeSource(tokio::task::JoinHandle<()>);
 impl Drop for FeeSource {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
-async fn fee_source(upstream: String) -> (String, FeeSource) {
+pub(super) async fn fee_source(upstream: String) -> (String, FeeSource) {
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let router = axum::Router::new()
         .route(

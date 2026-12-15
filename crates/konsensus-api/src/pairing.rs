@@ -71,6 +71,7 @@ pub mod device;
 pub mod owner_keys;
 pub mod state_seal;
 pub mod second_device;
+pub mod spend_view;
 #[cfg(test)]
 mod second_device_tests;
 pub mod ticket;
@@ -79,7 +80,8 @@ use crate::spend_budget::{
     MAX_SPEND_GRANT_TTL_SECS,
 };
 pub use device::{
-    device_confirmation_phrase, DeviceKey, DeviceKeyStatus, PendingDeviceKey, RelationIntent,
+    device_confirmation_phrase, owner_view, DeviceKey, DeviceKeyStatus, ListViewer,
+    PendingDeviceKey, RelationIntent,
 };
 
 /// Length of the pairing challenge written under `data_dir`.
@@ -305,6 +307,20 @@ pub enum PairingError {
     /// Durable state could not be read or written.
     #[error("pairing store error: {0}")]
     Io(String),
+    /// An end of authority (a revoke, an epoch bump, a removal, a key rotation
+    /// or a rebind) is in force on this box, but writing it failed: it may not
+    /// be on disk, so a restart could bring back what it ended. Running it
+    /// again is safe.
+    /// Also the report of a change that was undone here after its write
+    /// stopped past the rename: the undo is not on disk until the next write.
+    #[error("not saved yet: {0}")]
+    NotSaved(String),
+    /// The new store was put in place but finishing the write failed (the
+    /// directory sync, say): the change may be on disk and may survive a
+    /// restart. It is kept in force here rather than undone, so the box and
+    /// its disk agree; check its state before running it again.
+    #[error("may have been saved: {0}")]
+    MaybeSaved(String),
 }
 
 /// Internal refusal classification. Keep the original error for existing callers
@@ -336,6 +352,8 @@ impl From<PairingError> for PairingRefusal {
             PairingError::Malformed(_) => "malformed",
             PairingError::TooManyPending => "rate_limited_client",
             PairingError::Io(_) => "storage_error",
+            PairingError::NotSaved(_) => "storage_not_saved",
+            PairingError::MaybeSaved(_) => "storage_maybe_saved",
             PairingError::Closed => "pairing_refused:Closed",
             PairingError::UnknownPending => "pairing_refused:UnknownPending",
             PairingError::UnknownOperation => "pairing_refused:UnknownOperation",
@@ -349,6 +367,18 @@ impl From<PairingError> for PairingRefusal {
             PairingError::OwnerKeyCooldown { .. } => owner_keys::KEY_COOLDOWN,
         };
         Self::new(error, reason)
+    }
+}
+
+impl PairingError {
+    /// The error to report for a change its caller has just undone: a write
+    /// that may have been saved is not saved once undone here (the next write
+    /// takes the undo to disk).
+    pub(crate) fn undone(self) -> Self {
+        match self {
+            PairingError::MaybeSaved(message) => PairingError::NotSaved(message),
+            other => other,
+        }
     }
 }
 
@@ -448,6 +478,12 @@ pub const CALL_CONTINUITY_CAPABILITY: &str = "call_continuity_v1";
 /// most two hours in all.
 pub const DEFAULT_MAX_RENEWED_CALL_MINUTES: u16 = 120;
 
+/// Longer than any payment can stay unresolved. An HTLC lives to its total
+/// CLTV, which LDK caps at 1008 blocks by default
+/// (vendor/lightning/src/routing/router.rs:789); this node never raises it.
+/// Twice that, at ten minutes a block, only names what is surely stale.
+pub(crate) const STALE_IN_FLIGHT_SECS: i64 = 2016 * 10 * 60;
+
 /// The longest an expired grant keeps funding calls admitted before its
 /// window closed: the longest call, plus a minute of grace.
 pub(crate) const CALL_CONTINUITY_MAX_SECS: i64 = 240 * 60 + 60;
@@ -482,20 +518,51 @@ impl SpendGrant {
             && self.budget.as_ref().is_some_and(GrantBudget::has_open_call)
     }
 
-    /// A grant replaced while one of its calls had a block in flight, and
-    /// whose hold did not fit the successor: kept, inert, only until that
-    /// block settles, so its outcome resolves once on the grant that
-    /// reserved it. It authorizes nothing. Used only with continuity on.
-    pub(crate) fn settles_replaced_call(&self, now: i64) -> bool {
-        self.ended == Some(GrantEnd::Replaced)
-            && now < self.expires_at.saturating_add(CALL_CONTINUITY_MAX_SECS)
-            && self.budget.as_ref().is_some_and(GrantBudget::has_unsettled_draw)
+    /// A grant that ended (expired, replaced or revoked) while a payment it
+    /// reserved was in flight and not handed on (a call's block or an
+    /// ordinary payment): kept, inert, only until that payment settles, so a
+    /// payment already sent is booked once on the grant that reserved it. Its calls are closed and it authorizes
+    /// nothing: no draw, no dispatch, no scope. Independent of the end
+    /// reason and of continuity, and not bounded in time: a payment already
+    /// sent can stay unresolved as long as its HTLC lives (up to its CLTV
+    /// expiry, far past the longest call), and an unknown outcome is never
+    /// released (see `metered::Debit`). It goes when the block settles or is
+    /// released.
+    pub(crate) fn settles_in_flight_block(&self, now: i64) -> bool {
+        !self.is_live(now) && self.budget.as_ref().is_some_and(GrantBudget::has_payment_in_flight)
     }
 
-    /// Live, or (with continuity on) still funding an admitted call or
-    /// settling a replaced one.
+    /// Ended, not still funding a call under continuity, yet holding a call
+    /// that is open: it must be closed, releasing what it has not drawn.
+    fn has_call_to_close(&self, now: i64, continuity: bool) -> bool {
+        !self.is_live(now)
+            && !(continuity && self.continues_call(now))
+            && self.budget.as_ref().is_some_and(|b| b.call_reservations.values().any(|c| !c.closed))
+    }
+
+    /// Live, settling a block already sent, or (with continuity on) still
+    /// funding an admitted call.
     fn is_kept(&self, now: i64, continuity: bool) -> bool {
-        self.is_live(now) || (continuity && (self.continues_call(now) || self.settles_replaced_call(now)))
+        self.is_live(now) || self.settles_in_flight_block(now) || (continuity && self.continues_call(now))
+    }
+
+    /// End this grant's authority now. A block already sent stays reserved
+    /// here until it settles (see [`Self::settles_in_flight_block`]): every
+    /// open call is closed, releasing what it has not drawn, and the window
+    /// ends now. Without such a block the budget is dropped, as before.
+    fn end_keeping_in_flight(&mut self, now: i64) {
+        let keep = self.budget.as_mut().is_some_and(|budget| {
+            if !budget.has_payment_in_flight() {
+                return false;
+            }
+            close_open_calls(budget);
+            true
+        });
+        if keep {
+            self.expires_at = self.expires_at.min(now);
+        } else {
+            self.budget = None;
+        }
     }
 }
 
@@ -638,10 +705,12 @@ impl PairingFile {
     /// prunes it from a candidate and only removes our record after success;
     /// failed writes leave it here for reads, sweeps and shutdown to retry.
     fn revoke_grants(&mut self, client_id: Option<&str>) -> usize {
+        let now = chrono::Utc::now().timestamp();
         let mut revoked = 0;
         for grant in &mut self.grants {
             if client_id.is_none_or(|id| grant.client_id == id) {
-                grant.budget = None;
+                // A block already sent still settles here, once.
+                grant.end_keeping_in_flight(now);
                 grant.ended = Some(GrantEnd::Revoked);
                 revoked += 1;
             }
@@ -669,6 +738,7 @@ impl PairingFile {
     fn has_dead_grant(&self, now: i64, continuity: bool) -> bool {
         self.has_orphan_allowance_window()
             || self.grants.iter().any(|g| !g.is_kept(now, continuity))
+            || self.grants.iter().any(|g| g.has_call_to_close(now, continuity))
             || self.front_door_grants.iter().any(|g| !g.is_live(now))
     }
 
@@ -679,6 +749,13 @@ impl PairingFile {
         self.grants.retain(|g| g.is_kept(now, continuity));
         for grant in self.grants.iter_mut().filter(|g| !g.is_live(now)) {
             grant.ended.get_or_insert(GrantEnd::Expired);
+        }
+        // An ended grant kept only to settle a block already sent pays no
+        // more of its calls: they close, releasing what they have not drawn.
+        for grant in self.grants.iter_mut().filter(|g| g.has_call_to_close(now, continuity)) {
+            if let Some(budget) = grant.budget.as_mut() {
+                close_open_calls(budget);
+            }
         }
         self.front_door_grants.retain(|g| g.is_live(now));
     }
@@ -713,17 +790,11 @@ impl PairingFile {
             {
                 moved.extend(budget.move_open_calls_to(next, now));
             }
-            // A call that did not fit was closed on this grant; one with a
-            // block still in flight keeps the grant until that settles.
-            let settling = carry_calls && same_pairing
-                && old.budget.as_ref().is_some_and(GrantBudget::has_unsettled_draw);
-            if settling {
-                // Closed to everything but settlement, also for a node that
-                // does not know the end reason: its window ends now.
-                old.expires_at = old.expires_at.min(now);
-            } else {
-                old.budget = None;
-            }
+            // A call that did not fit (or was not carried) is closed on this
+            // grant; one with a block still in flight keeps the grant until
+            // that settles, with or without continuity. Its window ends now,
+            // also for a node that does not know the end reason.
+            old.end_keeping_in_flight(now);
             if old.ended != Some(GrantEnd::Revoked) {
                 old.ended = Some(GrantEnd::Replaced);
             }
@@ -731,6 +802,16 @@ impl PairingFile {
         for key in moved {
             self.call_spend_grants.insert(key, successor.op_id.clone());
         }
+    }
+}
+
+/// Close every open call of `budget`, each releasing what it has not drawn.
+/// Blocks already drawn stay reserved until they settle.
+fn close_open_calls(budget: &mut GrantBudget) {
+    let open: Vec<String> =
+        budget.call_reservations.iter().filter(|(_, call)| !call.closed).map(|(id, _)| id.clone()).collect();
+    for id in open {
+        budget.close_call(&id);
     }
 }
 
@@ -875,6 +956,12 @@ pub struct PairingService {
     file_path: PathBuf,
     box_transport_secret: zeroize::Zeroizing<[u8; 32]>,
     inner: Mutex<Inner>,
+    /// A write is owed to disk: an end of authority in force here failed to
+    /// save, or a write stopped after its rename, so the disk may not match
+    /// memory. Set by a failed `persist_ending` or a `MaybeSaved` write (a
+    /// write refused before its rename owes nothing); cleared by the next
+    /// successful write.
+    store_unsaved: std::sync::atomic::AtomicBool,
     grant_changes: tokio::sync::Notify,
     authority_changes: tokio::sync::watch::Sender<u64>,
     /// Whether the owner control socket exists in this deployment. Console
@@ -942,6 +1029,12 @@ struct Inner {
     // One-time first-contact confirmations, by client id. Memory only: never
     // serialized, dropped on restart (fail closed). See `FirstContactGrant`.
     first_contact: HashMap<String, PendingFirstContact>,
+    // Reservations made from a consumed first-contact authorization, by
+    // reservation id: the one recipient and the approved total. Set when the
+    // reservation is created, never by a caller. Memory only, like
+    // `first_contact`: after a restart their re-admission keeps the messaging
+    // cap (fail closed). One widened re-admission each.
+    first_contact_parents: HashMap<String, (String, u64)>,
     // Call media ownership is memory only; missing bindings fail closed after restart.
     call_media_clients: HashMap<(String, String), auth::PairingBinding>,
     pending_call_media_clients: HashMap<(String, String), call_spend::PendingMediaClient>,
@@ -965,6 +1058,25 @@ struct ReservationAuthority<'a> {
     /// Change the ledger in memory only: the caller persists (or rolls back)
     /// this reservation together with others under the same lock.
     in_memory: bool,
+    /// A first contact the owner confirmed at this total: the call is bounded
+    /// by that total instead of the messaging cap
+    /// (`GrantBudget::first_contact_per_call_max_msat`).
+    first_contact_total_msat: Option<u64>,
+}
+
+/// Who authorizes a re-admission's spend. Set only by server code, never
+/// from a request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReadmissionBasis {
+    /// The caller's own send (today's path): an open first-contact approval
+    /// for the recipient may authorize it, and is consumed only on success.
+    #[default]
+    Send,
+    /// Recovery of a stored operation: never reads or consumes approvals.
+    /// Allowed if the recipient has a grant budget OR `confirmed_first_contact`
+    /// (from the operation's stored record: its first send consumed an
+    /// approval). Always within the messaging per-call cap, never widened.
+    Operation { confirmed_first_contact: bool },
 }
 
 /// Consumed, single-use authorization. Its grant identity survives the handoff
@@ -1226,6 +1338,7 @@ impl PairingService {
         let box_transport_secret = load_box_transport_key(&dir)?;
         let (authority_changes, _) = tokio::sync::watch::channel(0);
         let service = Self {
+            store_unsaved: std::sync::atomic::AtomicBool::new(false),
             hosted_by: None,
             dir,
             file_path,
@@ -1246,6 +1359,7 @@ impl PairingService {
                 owner_approvals: approval::OwnerApprovals::default(),
                 cancelled_ops: std::collections::HashMap::new(),
                 first_contact: HashMap::new(),
+                first_contact_parents: HashMap::new(),
                 call_media_clients: HashMap::new(),
                 pending_call_media_clients: HashMap::new(),
             }),
@@ -1286,8 +1400,38 @@ impl PairingService {
             service.persist(&mut service.lock_without_cleanup().file)?;
         }
         service.prune_expired_grants()?;
+        service.warn_stale_in_flight(chrono::Utc::now().timestamp());
         service.sweep_provisional_pairings()?;
         Ok(service)
+    }
+
+    /// At reload, name each grant kept only to settle a payment that ended
+    /// longer ago than any payment can stay unresolved. A reservation on it is
+    /// older than its grant's end, so older than an HTLC's lifetime: most likely
+    /// never sent (a reservation refused at its grant's deadline whose rollback
+    /// writes failed before a restart). Logged only, never released: an outcome
+    /// not known is never released. Returns how many grants it named. Not named:
+    /// such a row that an allowance renewal moved into a live window, which looks
+    /// like any payment in flight (part of the accepted residual).
+    pub(crate) fn warn_stale_in_flight(&self, now: i64) -> usize {
+        let inner = self.lock_without_cleanup();
+        let mut named = 0;
+        for grant in &inner.file.grants {
+            let Some(budget) = &grant.budget else { continue };
+            if !grant.settles_in_flight_block(now) || now.saturating_sub(grant.expires_at) <= STALE_IN_FLIGHT_SECS {
+                continue;
+            }
+            named += 1;
+            let in_flight = budget.pending.keys().filter(|id| !budget.call_reservations.contains_key(*id)).count();
+            tracing::warn!(
+                client_id = %grant.client_id,
+                grant_op_id = %grant.op_id,
+                in_flight,
+                ended_secs_ago = now.saturating_sub(grant.expires_at),
+                "a payment kept in flight on an ended grant is older than any payment can stay unresolved; it may never have been sent"
+            );
+        }
+        named
     }
 
     /// Seed-independent Noise responder secret. Never send or log these bytes.
@@ -2738,7 +2882,7 @@ impl PairingService {
         // revocation drops the elevation with it rather than leaving a stale
         // `spend` waiting for the next pairing of the same key.
         inner.file.revoke_grants(Some(client_id));
-        self.persist(&mut inner.file)?;
+        self.persist_ending(&mut inner.file)?;
         self.notify_authority_change();
         Ok(epoch)
     }
@@ -2789,7 +2933,7 @@ impl PairingService {
             .map(|k| k.key_id.clone())
             .collect();
         inner.file.registered_ops.retain(|_, k| keys.contains(k));
-        self.persist(&mut inner.file)?;
+        self.persist_ending(&mut inner.file)?;
         inner.second_device.provisional.remove(client_id);
         self.notify_authority_change();
         Ok(())
@@ -2882,7 +3026,7 @@ impl PairingService {
         // Grants do not survive a key rotation: they were written against a
         // specific client id and epoch by a deliberate owner action.
         inner.file.revoke_grants(Some(client_id));
-        self.persist(&mut inner.file)?;
+        self.persist_ending(&mut inner.file)?;
         self.notify_authority_change();
         Ok(rotated)
     }
@@ -2917,7 +3061,7 @@ impl PairingService {
         inner.file.pending_device_keys.clear();
         inner.file.registered_ops.clear();
         inner.owner_confirmations.clear();
-        self.persist(&mut inner.file)?;
+        self.persist_ending(&mut inner.file)?;
         self.notify_authority_change();
         Ok(())
     }
@@ -3219,7 +3363,9 @@ impl PairingService {
         inner.file.replace_grants(&mut grant, self.call_continuity);
         inner.file.grants.push(grant.clone());
         if let Err(error) = self.persist(&mut inner.file) {
-            inner.file = before;
+            if !matches!(error, PairingError::MaybeSaved(_)) {
+                inner.file = before;
+            }
             return Err(error);
         }
         inner.owner_confirmations.remove(op_id);
@@ -3292,6 +3438,10 @@ impl PairingService {
             granted_by: "cli".to_string(),
             revoked: false,
         };
+        // A grant the store could not save is not granted: restore the file as
+        // it is on disk (the old grant as it was, the request still pending)
+        // rather than leave a new grant live here that the caller was told failed.
+        let before = inner.file.clone();
         inner.file.pending_elevations.retain(|e| e.op_id != op_id);
         for old in &mut inner.file.front_door_grants {
             if old.client_id == grant.client_id {
@@ -3299,7 +3449,12 @@ impl PairingService {
             }
         }
         inner.file.front_door_grants.push(grant.clone());
-        self.persist(&mut inner.file)?;
+        if let Err(e) = self.persist(&mut inner.file) {
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                inner.file = before;
+            }
+            return Err(e);
+        }
         inner.owner_confirmations.remove(op_id);
         tracing::info!(
             client_id = %grant.client_id,
@@ -3768,7 +3923,14 @@ impl PairingService {
         } else if authority.payment {
             Ok(())
         } else {
-            let max_msat = offer_limit.unwrap_or_else(|| budget.messaging_per_call_max_msat());
+            let max_msat = offer_limit.unwrap_or_else(|| {
+                match (authority.first_contact_total_msat, charges.as_slice()) {
+                    (Some(total), [only]) => {
+                        budget.first_contact_per_call_max_msat(&only.recipient, total)
+                    }
+                    _ => budget.messaging_per_call_max_msat(),
+                }
+            });
             charges
                 .iter()
                 .try_fold(0u64, |total, charge| {
@@ -3782,15 +3944,21 @@ impl PairingService {
         let reserved = purpose_limit.and_then(|()| match (hold_ceiling, offer_limit) {
             (Some(ceiling), _) => budget.reserve_call_at(&charges, ceiling, now),
             (None, Some(_)) => budget.reserve_call_at(&charges, offer_msat, now),
+            (None, None) if authority.first_contact_total_msat.is_some() => {
+                budget.reserve_first_contact_at(&charges, now)
+            }
             (None, None) => budget.reserve_at(&charges, now),
         });
         if let Err(refusal) = reserved {
             if budget.record_breaker_refusal(&refusal, now) && !in_memory {
                 if let Err(e) = self.persist(&mut inner.file) {
-                    if let Some(g) = inner.file.grants.iter_mut().find(|g| g.op_id == op_id) {
-                        g.budget = before;
+                    // May have been saved: the store with the breaker on it is
+                    // on disk and installed here; keep it. Otherwise undo.
+                    if matches!(e, PairingError::MaybeSaved(_)) {
+                        return Err(BudgetRefusal::Ledger(e.to_string()));
                     }
-                    return Err(BudgetRefusal::Ledger(e.to_string()));
+                    restore_budget(&mut inner.file, client_id, &op_id, before);
+                    return Err(BudgetRefusal::Ledger(e.undone().to_string()));
                 }
             }
             tracing::warn!(client_id, grant_op_id = %op_id, reason = refusal.reason(), "grant reservation refused");
@@ -3842,7 +4010,20 @@ impl PairingService {
         if in_memory {
             return Ok(reservation);
         }
-        if let Err(e) = self.persist_with_clock(&mut inner.file, &mut clock) {
+        // Persistence may have pruned this grant at the expiry boundary.
+        // Never return authority for a reservation that did not survive the
+        // transaction, or whose deadline passed while syncing the ledger.
+        let refusal = match self.persist_with_clock(&mut inner.file, &mut clock) {
+            // The reservation is undone below, so it is not saved, whatever
+            // the write managed (an undone change never "may have been saved").
+            Err(e) => Some(BudgetRefusal::Ledger(e.undone().to_string())),
+            Ok(()) => {
+                let now = clock();
+                (!inner.file.grants.iter().any(|g| g.op_id == op_id && g.is_live(now)))
+                    .then_some(BudgetRefusal::NoGrant)
+            }
+        };
+        if let Some(refusal) = refusal {
             if let (Some(offer), Some(previous)) = (&allowance_offer, previous_offers) {
                 Self::unrecord_allowance_offer(&mut inner.file, offer, previous);
             }
@@ -3858,19 +4039,16 @@ impl PairingService {
             if let Some(g) = inner.file.grants.iter_mut().find(|g| g.op_id == op_id) {
                 g.budget = before;
             }
-            return Err(BudgetRefusal::Ledger(e.to_string()));
-        }
-        // Persistence may have pruned this grant at the expiry boundary.
-        // Never return authority for a reservation that did not survive the
-        // transaction, or whose deadline passed while syncing the ledger.
-        let now = clock();
-        if !inner
-            .file
-            .grants
-            .iter()
-            .any(|g| g.op_id == op_id && g.is_live(now))
-        {
-            return Err(BudgetRefusal::NoGrant);
+            // The refused reservation was written: it is never dispatched, so
+            // it must not stay booked as a payment in flight, which would keep
+            // the ended grant alive with nothing left to settle. Write the
+            // rollback; that write's prune then drops the ended grant.
+            if matches!(refusal, BudgetRefusal::NoGrant) {
+                if let Err(e) = self.persist_with_clock(&mut inner.file, &mut clock) {
+                    tracing::warn!(client_id, grant_op_id = %op_id, error = %e, "refused reservation stays on disk until the next write");
+                }
+            }
+            return Err(refusal);
         }
         tracing::info!(client_id, grant_op_id = %op_id, reservation_id = %reservation.id, "grant spend reserved");
         Ok(reservation)
@@ -3952,7 +4130,9 @@ impl PairingService {
         };
         let epoch = grant.epoch;
         let budget = grant.budget.as_ref().ok_or(BudgetRefusal::NoGrant)?;
-        let max_msat = budget.messaging_per_call_max_msat();
+        // The confirmed total is this call's ceiling (never above the first
+        // contact maximum or the grant's per-call term), not the messaging cap.
+        let max_msat = budget.first_contact_per_call_max_msat(&recipient, max_total_msat);
         if max_total_msat > max_msat {
             return Err(BudgetRefusal::PerCall { max_msat });
         }
@@ -4012,8 +4192,14 @@ impl PairingService {
             }
             if inner.file.grants[idx].budget != before {
                 if let Err(e) = self.persist(&mut inner.file) {
-                    inner.file.grants[idx].budget = before;
-                    return Err(BudgetRefusal::Ledger(e.to_string()));
+                    // May have been saved: the store on disk carries the cap and
+                    // is installed here, pruned, so `idx` may name another
+                    // grant. Keep it. Otherwise undo by the grant's id.
+                    if matches!(e, PairingError::MaybeSaved(_)) {
+                        return Err(BudgetRefusal::Ledger(e.to_string()));
+                    }
+                    restore_budget(&mut inner.file, client_id, &budget_op_id, before);
+                    return Err(BudgetRefusal::Ledger(e.undone().to_string()));
                 }
             }
         }
@@ -4088,12 +4274,14 @@ impl PairingService {
     /// again (after a reconnect), and for at most how much. `Ok(None)` for a
     /// contact the grant already budgets (a per-contact cap bounds it);
     /// `Ok(Some(max))` when the owner's one-time confirmation for exactly this
-    /// contact is pending. A stranger to this grant, with neither, is refused.
+    /// contact is pending (a send only, see [`ReadmissionBasis`]). A stranger
+    /// to this grant, with neither, is refused.
     fn readmission_basis(
         inner: &Inner,
         parent: &Reservation,
         recipient: &str,
         now: i64,
+        basis: ReadmissionBasis,
     ) -> Result<(u64, Option<u64>), BudgetRefusal> {
         let grant = inner
             .file
@@ -4106,8 +4294,45 @@ impl PairingService {
                     && g.is_live(now)
             })
             .ok_or(BudgetRefusal::NoGrant)?;
+        // On the caller's own send, a parent itself paid on a consumed
+        // first-contact authorization for this recipient: that authorization
+        // covers its re-admission.
+        if basis == ReadmissionBasis::Send
+            && inner
+                .first_contact_parents
+                .get(&parent.id)
+                .is_some_and(|(to, _)| to == recipient)
+        {
+            return Ok((grant.epoch, None));
+        }
+        let budgeted = grant
+            .budget
+            .as_ref()
+            .is_some_and(|b| b.per_recipient_msat.contains_key(recipient));
+        if let ReadmissionBasis::Operation {
+            confirmed_first_contact,
+        } = basis
+        {
+            // A recovery never looks at the owner's open approvals.
+            if budgeted || confirmed_first_contact {
+                return Ok((grant.epoch, None));
+            }
+            return Err(BudgetRefusal::FirstContact(
+                "this contact has no budget in your grant and this message was not a confirmed \
+                 first contact, so its admission is not paid again — nothing was requested or paid"
+                    .into(),
+            ));
+        }
+        // An open approval authorizes only a message to that one recipient:
+        // never a room member's re-admission inside a fan-out.
+        let single_recipient = grant
+            .budget
+            .as_ref()
+            .and_then(|b| b.pending.get(&parent.id))
+            .is_some_and(|to| to.len() == 1 && to.contains_key(recipient));
         let confirmed = inner.first_contact.get(&parent.client_id).filter(|p| {
-            !p.consumed
+            single_recipient
+                && !p.consumed
                 && p.grant.recipient == recipient
                 && p.epoch == grant.epoch
                 && p.budget_op_id == grant.op_id
@@ -4116,10 +4341,6 @@ impl PairingService {
         if let Some(pending) = confirmed {
             return Ok((grant.epoch, Some(pending.grant.max_total_msat)));
         }
-        let budgeted = grant
-            .budget
-            .as_ref()
-            .is_some_and(|b| b.per_recipient_msat.contains_key(recipient));
         if !budgeted {
             return Err(BudgetRefusal::FirstContact(
                 "this contact has no budget in your grant, so paying admission to them again \
@@ -4134,15 +4355,16 @@ impl PairingService {
     /// Check, without reserving, that the grant behind `parent` may pay a
     /// re-admission to `recipient` (see [`Self::reserve_readmission`]). Lets a
     /// send refuse before it asks the recipient for a quote.
-    pub fn readmission_allowed(
+    pub(crate) fn readmission_allowed(
         &self,
         parent: &Reservation,
         recipient: &str,
+        basis: ReadmissionBasis,
     ) -> Result<(), BudgetRefusal> {
         let recipient =
             crate::spend_budget::canonical_recipient(recipient).ok_or(BudgetRefusal::NoGrant)?;
         let inner = self.lock();
-        Self::readmission_basis(&inner, parent, &recipient, chrono::Utc::now().timestamp())
+        Self::readmission_basis(&inner, parent, &recipient, chrono::Utc::now().timestamp(), basis)
             .map(|_| ())
     }
 
@@ -4181,6 +4403,7 @@ impl PairingService {
             amount_msat,
             call_reserved_msat,
             operation,
+            ReadmissionBasis::Send,
         )
         .map(|(_, admission)| admission)
     }
@@ -4192,6 +4415,7 @@ impl PairingService {
     /// refused before any payment and a crash never keeps half of it.
     ///
     /// Returns the new call-reserved total and the admission reservation.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reserve_quoted_readmission(
         &self,
         parent: &Reservation,
@@ -4200,12 +4424,26 @@ impl PairingService {
         admission_all_in: u64,
         call_reserved_msat: u64,
         operation: Option<crate::spend_budget::OperationReservationLink>,
+        basis: ReadmissionBasis,
     ) -> Result<(u64, Reservation), BudgetRefusal> {
         let recipient =
             crate::spend_budget::canonical_recipient(recipient).ok_or(BudgetRefusal::NoGrant)?;
         let mut inner = self.lock();
-        let (epoch, confirmed) =
-            Self::readmission_basis(&inner, parent, &recipient, chrono::Utc::now().timestamp())?;
+        // Widened only for the caller's own send whose parent was created from
+        // a consumed first-contact authorization for exactly this recipient
+        // (recorded at creation); a recovery is never widened.
+        let parent_total = inner
+            .first_contact_parents
+            .get(&parent.id)
+            .filter(|(to, _)| basis == ReadmissionBasis::Send && *to == recipient)
+            .map(|(_, total)| *total);
+        let (epoch, confirmed) = Self::readmission_basis(
+            &inner,
+            parent,
+            &recipient,
+            chrono::Utc::now().timestamp(),
+            basis,
+        )?;
         let grant_idx = inner
             .file
             .grants
@@ -4227,7 +4465,18 @@ impl PairingService {
             return Err(BudgetRefusal::NoGrant);
         };
         let message_top_up = quoted_message_all_in.saturating_sub(old_message);
-        let max_msat = budget.messaging_per_call_max_msat();
+        // A first contact's parent (one recipient, this one) is bounded by its
+        // approved total; any other re-admission, a fan-out's or one under an
+        // open confirmation included, keeps the messaging cap.
+        let single_recipient = budget
+            .pending
+            .get(&parent.id)
+            .is_some_and(|recipients| recipients.len() == 1);
+        let widened = parent_total.filter(|_| single_recipient);
+        let max_msat = match widened {
+            Some(total) => budget.first_contact_per_call_max_msat(&recipient, total),
+            None => budget.messaging_per_call_max_msat(),
+        };
         let need = message_top_up
             .checked_add(admission_all_in)
             .ok_or(BudgetRefusal::PerCall { max_msat })?;
@@ -4237,10 +4486,15 @@ impl PairingService {
         if total > max_msat {
             return Err(BudgetRefusal::PerCall { max_msat });
         }
+        // A relation envelope's per-act maximum bounds the whole repriced
+        // message and its admission, not only the top-up; checked before
+        // anything is reserved.
+        let act = old_message
+            .max(quoted_message_all_in)
+            .checked_add(admission_all_in)
+            .ok_or(BudgetRefusal::PerCall { max_msat })?;
+        budget.check_envelope_act(&recipient, act, chrono::Utc::now().timestamp())?;
         if let Some(max_msat) = confirmed {
-            if let Some(pending) = inner.first_contact.get_mut(&parent.client_id) {
-                pending.consumed = true;
-            }
             if need > max_msat {
                 return Err(BudgetRefusal::FirstContact(format!(
                     "the recipient asks {need} msat to admit you again, more than the {max_msat} msat you confirmed — nothing was paid"
@@ -4256,13 +4510,17 @@ impl PairingService {
                 .budget
                 .as_mut()
                 .ok_or(BudgetRefusal::NoGrant)?;
-            if let Err(e) = budget.reserve_at(
-                &[Charge {
-                    recipient: recipient.clone(),
-                    amount_msat: message_top_up,
-                }],
-                chrono::Utc::now().timestamp(),
-            ) {
+            let top_up = [Charge {
+                recipient: recipient.clone(),
+                amount_msat: message_top_up,
+            }];
+            let now = chrono::Utc::now().timestamp();
+            let reserved = if widened.is_some() {
+                budget.reserve_first_contact_at(&top_up, now)
+            } else {
+                budget.reserve_at(&top_up, now)
+            };
+            if let Err(e) = reserved {
                 inner.file.grants[grant_idx].budget = before;
                 return Err(e);
             }
@@ -4286,12 +4544,24 @@ impl PairingService {
             ReservationAuthority {
                 expected_op_id: Some(&parent.op_id),
                 operation,
+                first_contact_total_msat: widened,
                 ..Default::default()
             },
             || chrono::Utc::now().timestamp(),
         );
         match admission {
-            Ok(admission) => Ok((total, admission)),
+            Ok(admission) => {
+                // Single use, and only once every check has passed.
+                if confirmed.is_some() {
+                    if let Some(pending) = inner.first_contact.get_mut(&parent.client_id) {
+                        pending.consumed = true;
+                    }
+                }
+                if widened.is_some() {
+                    inner.first_contact_parents.remove(&parent.id);
+                }
+                Ok((total, admission))
+            }
             Err(e) => {
                 if let Some(g) = inner
                     .file
@@ -4329,21 +4599,27 @@ impl PairingService {
         if approval.expires_at <= chrono::Utc::now().timestamp() {
             return Err(BudgetRefusal::NoGrant);
         }
-        self.reserve_spend_locked(
+        let reservation = self.reserve_spend_locked(
             &mut inner,
             &approval.client_id,
             approval.epoch,
             vec![Charge {
-                recipient: approval.recipient,
+                recipient: approval.recipient.clone(),
                 amount_msat,
             }],
             ReservationAuthority {
                 expected_op_id: Some(&approval.budget_op_id),
                 operation,
+                first_contact_total_msat: Some(approval.max_total_msat),
                 ..Default::default()
             },
             || chrono::Utc::now().timestamp(),
-        )
+        )?;
+        inner.first_contact_parents.insert(
+            reservation.id.clone(),
+            (approval.recipient, approval.max_total_msat),
+        );
+        Ok(reservation)
     }
 
     /// Consume this client's first-contact grant for `recipient`, returning
@@ -4545,6 +4821,20 @@ impl PairingService {
         actual_msat: u64,
         payment_failed: bool,
     ) -> Result<(), PairingError> {
+        self.try_resolve_spend_resolution(reservation, recipient, actual_msat, payment_failed, false)
+    }
+
+    /// [`Self::try_resolve_spend_outcome`]; `refused_unpaid`: released
+    /// because the send was refused before any payment was dispatched, which
+    /// does not count toward the consecutive-failure pause.
+    pub(crate) fn try_resolve_spend_resolution(
+        &self,
+        reservation: &Reservation,
+        recipient: &str,
+        actual_msat: u64,
+        payment_failed: bool,
+        refused_unpaid: bool,
+    ) -> Result<(), PairingError> {
         let mut inner = self.lock();
         let mut found = inner
             .file
@@ -4590,6 +4880,7 @@ impl PairingService {
             return Ok(());
         };
         let grant = &mut inner.file.grants[index];
+        let grant_op_id = grant.op_id.clone();
         let Some(budget) = grant.budget.as_mut() else {
             return Ok(());
         };
@@ -4609,12 +4900,16 @@ impl PairingService {
         }
         if !budget.resolve_call_draw(&reservation.id, recipient, reserved, actual_msat, payment_failed) {
             budget.resolve(recipient, reserved, actual_msat);
-            budget.record_outcome(reserved, actual_msat, chrono::Utc::now().timestamp());
+            budget.record_resolution(reserved, actual_msat, chrono::Utc::now().timestamp(), refused_unpaid);
         }
         if let Err(e) = self.persist(&mut inner.file) {
-            // A failed write leaves the in-memory file as it was, so the
-            // grant is still at `index`.
-            inner.file.grants[index].budget = Some(before);
+            // May have been saved: the settled store is on disk and installed
+            // here, pruned, so `index` may now name another grant. The payment
+            // is settled; keep it. Otherwise nothing was published: undo, by
+            // the grant's id, never by its old place in the list.
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                restore_budget(&mut inner.file, &reservation.client_id, &grant_op_id, Some(before));
+            }
             return Err(e);
         }
         tracing::info!(client_id = %reservation.client_id, grant_op_id = %reservation.op_id,
@@ -4650,8 +4945,10 @@ impl PairingService {
         let before = budget.clone();
         budget.reset_breakers();
         if let Err(e) = self.persist(&mut inner.file) {
-            if let Some(g) = inner.file.grants.iter_mut().find(|g| g.op_id == op_id) {
-                g.budget = Some(before);
+            // May have been saved: the reset store is on disk and installed
+            // here; keep it. Otherwise undo, by the grant's id.
+            if !matches!(e, PairingError::MaybeSaved(_)) {
+                restore_budget(&mut inner.file, client_id, op_id, Some(before));
             }
             return Err(e);
         }
@@ -4669,7 +4966,7 @@ impl PairingService {
     pub fn revoke_grants(&self, client_id: Option<&str>) -> Result<usize, PairingError> {
         let mut inner = self.lock();
         let removed = inner.file.revoke_grants(client_id);
-        self.persist(&mut inner.file)?;
+        self.persist_ending(&mut inner.file)?;
         Ok(removed)
     }
 
@@ -4685,7 +4982,10 @@ impl PairingService {
     fn prune_expired_locked(&self, file: &mut PairingFile) -> Result<usize, PairingError> {
         let now = chrono::Utc::now().timestamp();
         let before = file.grants.len() + file.front_door_grants.len();
-        if file.has_dead_grant(now, self.call_continuity) {
+        // A write that failed is owed too: something in force here (a removed
+        // device key, a deleted pairing) may not be on disk, and nothing else
+        // would write it again.
+        if file.has_dead_grant(now, self.call_continuity) || self.store_unsaved() {
             self.persist(file)?;
         }
         Ok(before - file.grants.len() - file.front_door_grants.len())
@@ -4696,12 +4996,14 @@ impl PairingService {
     pub(crate) fn grant_cleanup_delay(&self) -> Duration {
         let inner = self.lock_without_cleanup();
         let now = chrono::Utc::now().timestamp_millis();
-        let continuing = |g: &SpendGrant| self.call_continuity
-            && (g.continues_call(now / 1000) || g.settles_replaced_call(now / 1000));
+        // A grant settling a block already sent has no deadline: it goes when
+        // that block resolves, which wakes the scheduler itself.
+        let continuing = |g: &SpendGrant| self.call_continuity && g.continues_call(now / 1000);
         let millis = inner
             .file
             .grants
             .iter()
+            .filter(|g| continuing(g) || !g.settles_in_flight_block(now / 1000))
             .map(|g| if continuing(g) { g.expires_at.saturating_add(CALL_CONTINUITY_MAX_SECS) } else { g.expires_at })
             .chain(inner.file.front_door_grants.iter().map(|g| g.expires_at))
             .map(|at| at.saturating_mul(1000).saturating_sub(now).max(0) as u64)
@@ -4809,6 +5111,42 @@ impl PairingService {
         &self,
         file: &mut PairingFile,
         state_seal: Option<&state_seal::StateSealKey>,
+        clock: impl FnMut() -> i64,
+    ) -> Result<(), PairingError> {
+        let result = self.persist_sealed_once(file, state_seal, clock);
+        if matches!(result, Err(PairingError::MaybeSaved(_))) {
+            // A caller that undoes its change leaves the disk ahead of memory:
+            // the next write brings it back in line.
+            self.store_unsaved.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if result.is_ok() {
+            self.store_unsaved.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        result
+    }
+
+    /// Whether an end of authority in force on this box (such as a revoke)
+    /// failed to save and may not be on disk yet.
+    pub fn store_unsaved(&self) -> bool {
+        self.store_unsaved.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Write an end of authority already applied in memory. A failed write
+    /// leaves it in force here and reports it as not saved yet.
+    fn persist_ending(&self, file: &mut PairingFile) -> Result<(), PairingError> {
+        self.persist(file).map_err(|e| {
+            self.store_unsaved.store(true, std::sync::atomic::Ordering::SeqCst);
+            match e {
+                PairingError::Io(message) => PairingError::NotSaved(message),
+                other => other,
+            }
+        })
+    }
+
+    fn persist_sealed_once(
+        &self,
+        file: &mut PairingFile,
+        state_seal: Option<&state_seal::StateSealKey>,
         mut clock: impl FnMut() -> i64,
     ) -> Result<(), PairingError> {
         // Owner key changes are recorded with the write that makes them, and
@@ -4829,10 +5167,23 @@ impl PairingService {
         candidate.version = PAIRING_FILE_VERSION;
         let tmp = self.file_path.with_extension("json.tmp");
         #[cfg(test)]
-        let fault = PERSIST_FAULT.with(std::cell::Cell::take);
+        let fault = if PERSIST_FAULT_SKIP.with(|n| n.replace(n.get().saturating_sub(1))) > 0 {
+            None
+        } else {
+            PERSIST_FAULT.with(std::cell::Cell::take)
+        };
         #[cfg(test)]
         if fault == Some(PersistFault::BeforeWrite) {
             return Err(PairingError::Io("injected write failure (test)".into()));
+        }
+        #[cfg(test)]
+        if fault == Some(PersistFault::ExpireFirstThenAfterRename) {
+            let now = clock();
+            if let Some(grant) = candidate.grants.first_mut() {
+                let length = grant.expires_at - grant.granted_at;
+                grant.expires_at = now - 1;
+                grant.granted_at = grant.expires_at - length;
+            }
         }
         #[cfg(test)]
         if fault == Some(PersistFault::ExpireBeforeWrite) {
@@ -4843,9 +5194,25 @@ impl PairingService {
                 grant.granted_at = grant.expires_at - length;
             }
         }
+        // Each retry below follows a grant dying while the file was written,
+        // and the prune before it removes that grant: at most one retry per
+        // grant, plus margin. Past that the write is refused, whatever the time.
+        let mut tries = candidate.grants.len() + candidate.front_door_grants.len() + 3;
         loop {
+            tries = tries.checked_sub(1).ok_or_else(|| {
+                tracing::error!("pairing cleanup kept finding ended grants; the store was not written");
+                PairingError::Io("pairing cleanup did not converge".into())
+            })?;
             let now = clock();
             candidate.retain_live_grants(now, self.call_continuity);
+            // Pruning at `now` leaves nothing dead at that same instant; only
+            // time passing during the write may (the retry below). A flag the
+            // prune cannot clear would rewrite this file forever under the
+            // pairing lock: refuse the write instead.
+            if candidate.has_dead_grant(now, self.call_continuity) {
+                tracing::error!("pairing cleanup did not converge; the store was not written");
+                return Err(PairingError::Io("pairing cleanup did not converge".into()));
+            }
             if let Some(key) = state_seal {
                 candidate.seal_state(key);
             }
@@ -4865,12 +5232,21 @@ impl PairingService {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(e.into());
             }
-            fsync_dir(&self.dir)?;
+            let synced = fsync_dir(&self.dir).map_err(PairingError::from);
             #[cfg(test)]
-            if fault == Some(PersistFault::AfterRename) {
-                // The new file is durable; the caller is told it failed, as
-                // when syncing the directory fails or the process stops here.
-                return Err(PairingError::Io("injected failure after the write (test)".into()));
+            let synced = if matches!(fault, Some(PersistFault::AfterRename | PersistFault::ExpireFirstThenAfterRename)) {
+                // The new file is in place; the caller sees an error, as when
+                // syncing the directory fails or the process stops here.
+                Err(PairingError::Io("injected failure after the write (test)".into()))
+            } else {
+                synced
+            };
+            if let Err(e) = synced {
+                // The new store is in place on disk: keep it here too, and say
+                // the change may have been saved rather than that it failed.
+                *file = candidate;
+                self.grant_changes.notify_one();
+                return Err(PairingError::MaybeSaved(e.to_string()));
             }
             let now = clock();
             if candidate.has_dead_grant(now, self.call_continuity) {
@@ -4880,6 +5256,16 @@ impl PairingService {
             self.grant_changes.notify_one();
             return Ok(());
         }
+    }
+}
+
+/// Undo a budget change a failed write did not publish: put `before` back on
+/// the grant with this id. A write that may have been saved installs its
+/// pruned candidate, so after any write a grant is found by its id, never by
+/// its old place in the list; a grant no longer here has nothing to undo.
+fn restore_budget(file: &mut PairingFile, client_id: &str, op_id: &str, before: Option<GrantBudget>) {
+    if let Some(grant) = file.grants.iter_mut().find(|g| g.client_id == client_id && g.op_id == op_id) {
+        grant.budget = before;
     }
 }
 
@@ -4894,11 +5280,18 @@ pub(crate) enum PersistFault {
     /// Every grant's window closes just before the write, as when the clock
     /// passes the expiry while the store is being written.
     ExpireBeforeWrite,
+    /// The first grant's window closes just before the write (so the prune
+    /// may remove it and every later grant moves down one place), then the
+    /// write fails after its rename, as [`PersistFault::AfterRename`].
+    ExpireFirstThenAfterRename,
 }
 
 #[cfg(test)]
 thread_local! {
     pub(crate) static PERSIST_FAULT: std::cell::Cell<Option<PersistFault>> = const { std::cell::Cell::new(None) };
+    /// Writes to let through before `PERSIST_FAULT` applies (for a fault on a
+    /// call's second write).
+    pub(crate) static PERSIST_FAULT_SKIP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Status of a pending elevation, as reported to the requesting client.
@@ -5278,6 +5671,9 @@ mod budget_transaction_tests;
 #[cfg(test)]
 #[path = "pairing/continuity_tests.rs"]
 mod continuity_tests;
+#[cfg(test)]
+#[path = "pairing/spend_view_tests.rs"]
+mod spend_view_tests;
 
 #[cfg(all(test, unix))]
 #[path = "pairing/headless_tests.rs"]

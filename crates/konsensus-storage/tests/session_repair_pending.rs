@@ -343,11 +343,14 @@ async fn deferral_cleanup_is_bounded_preserves_live_rows_and_releases_slots() {
             .execute(wrapper.inner().pool()).await.unwrap();
         assert_eq!(store.cleanup_expired_deferrals(1, 0).await.unwrap(), 0);
         assert_eq!(store.cleanup_expired_deferrals(1, 2).await.unwrap(), 2);
-        // The last expired slot is reclaimed by the insertion path.
+        // Expired rows hold no live slot; only the recorded sweep removes them.
         assert!(store.defer_unreadable_envelope(&original).await.unwrap());
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM envelope_deferrals")
             .fetch_one(wrapper.inner().pool()).await.unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
+        let taken = store.take_expired_deferrals(1, u32::MAX).await.unwrap();
+        assert_eq!(taken.len(), 1, "the last expired row, for the expiry record");
+        assert_eq!(taken[0].amount_msat, 1_000);
         assert_eq!(store.cleanup_expired_deferrals(1, u32::MAX).await.unwrap(), 0);
         assert!(store.is_envelope_deferred(&original).await.unwrap());
     }
@@ -414,5 +417,6 @@ async fn deferral_expired_backlog_does_not_take_active_slots() {
     assert!(store.session_repair_pending(&own, &peer).await.unwrap());
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM envelope_deferrals")
         .fetch_one(store.pool()).await.unwrap();
-    assert_eq!(count, 258, "one insertion reclaims at most 256 expired rows");
+    assert_eq!(count, 514, "insertion deletes nothing: each expiry is left for the recorded sweep");
+    assert_eq!(store.take_expired_deferrals(i64::MAX, u32::MAX).await.unwrap().len(), 256, "the sweep is bounded");
 }

@@ -56,7 +56,11 @@ impl PeerPriceEntry {
     /// Look up the price for a specific message kind.
     ///
     /// Maps the kind to a category name and looks up the price in the table.
-    /// Returns `None` if the kind's category isn't in the peer's table.
+    /// Returns `None` if the kind's category isn't in the peer's table, and
+    /// for a kind with a tariff of its own whose key the table lacks.
+    ///
+    /// Every price a sender pays a contact at is read here (invoice, keysend,
+    /// held delivery, calls), before any payment path is chosen.
     pub fn get_price_for_kind(&self, kind: u16) -> Option<u64> {
         // A per-kind price (a call offer's price, or a PriceQuery answer for
         // exactly this kind) wins over its category. Kinds in one category can
@@ -64,6 +68,13 @@ impl PeerPriceEntry {
         // another.
         if let Some(price) = self.prices.get(&kind_key(kind)) {
             return Some(*price);
+        }
+        // A kind that can have its own tariff is never priced at its
+        // category's: an older contact publishes categories only, and its
+        // long-form tariff may be above chat (paid, then refused as
+        // insufficient) or below it (overpaid). Unknown: ask it, or refuse.
+        if crate::static_pricing::OWN_TARIFF_KINDS.contains(&kind) {
+            return None;
         }
         let category = KindCategory::from_kind(kind);
         let category_name = category_to_string(category);
@@ -117,6 +128,14 @@ impl PeerPriceEntry {
 ///
 /// Shared between the control event handler (writer) and the compose
 /// endpoint (reader). Uses `RwLock` for read-heavy access pattern.
+/// How long a peer's answer for a kind with a tariff of its own is carried
+/// into a later table of its that lacks the kind's own key: long enough for
+/// a table that crosses the answer on the wire, no longer, so a price raised
+/// since is asked again rather than paid stale. A call never outlives it: each
+/// block asks again and reads the answer at once (a shared query of at most
+/// 2 s plus a 5 s wait), so a call's length never ages the answer it pays.
+const CARRIED_ANSWER_MAX_AGE_SECS: u64 = 10;
+
 pub struct PeerPriceCache {
     entries: RwLock<HashMap<NodeId, PeerPriceEntry>>,
     /// Latest local tip supplied by a freshness reader, never a peer's claim.
@@ -177,8 +196,48 @@ impl PeerPriceCache {
         if block_height == 0 || entries.get(&peer_id).is_some_and(|old| self.keep_cached_price(old, block_height, valid_blocks)) {
             return;
         }
+        // A kind with a tariff of its own that this peer answered a price
+        // query for keeps that answer when a table without the kind's own key
+        // (an older peer's, categories only) replaces the entry: the lookup
+        // never prices it at the category, so dropping the answer would leave
+        // it unpriced (a send just asked for, refused). Only while the answer
+        // is seconds old (its own answer time, never the tables it is carried
+        // into) and the kind's category price is unchanged. Otherwise it is
+        // dropped and asked again.
+        let mut prices = prices;
         // Clamp trust_discount to valid range [0.0, MAX_TRUST_DISCOUNT]
         let clamped_discount = trust_discount.clamp(0.0, MAX_TRUST_DISCOUNT);
+        if let Some(old) = entries.get(&peer_id) {
+            // The payable price is the answer under the entry's discount and
+            // floor: carried under different ones it would be a price the
+            // peer never quoted, paid by keysend and refused after it settles.
+            // Fail closed: carry only while both are unchanged. A call block
+            // is the exception: its invoice is minted by the callee only at
+            // its current price, so a carried minute price that no longer
+            // matches is refused before anything is paid, and a live call
+            // keeps its answer when the callee's first table follows it.
+            let floor_unchanged = old.prices.get(ADMISSION_FLOOR_KEY) == prices.get(ADMISSION_FLOOR_KEY);
+            #[allow(clippy::float_cmp)]
+            let discount_unchanged = old.trust_discount == clamped_discount;
+            let answers = self.kind_answers.read().await;
+            for kind in crate::static_pricing::OWN_TARIFF_KINDS {
+                let key = kind_key(kind);
+                let category = category_to_string(KindCategory::from_kind(kind));
+                let fresh = answers
+                    .get(&(peer_id, kind))
+                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(CARRIED_ANSWER_MAX_AGE_SECS));
+                // An entry made from the answer alone has no category price to
+                // compare: nothing shows a change, and the age bound holds.
+                let category_unchanged = old.prices.get(&category).is_none_or(|was| prices.get(&category) == Some(was));
+                let context_unchanged =
+                    kind == konsensus_core::kind::KIND_CALL_BLOCK || (floor_unchanged && discount_unchanged);
+                if !prices.contains_key(&key) && fresh && category_unchanged && context_unchanged {
+                    if let Some(price) = old.prices.get(&key) {
+                        prices.insert(key, *price);
+                    }
+                }
+            }
+        }
         let entry = PeerPriceEntry {
             prices,
             block_height,
@@ -594,10 +653,21 @@ pub async fn build_price_table(
         }
     }
 
-    // A kind whose tariff differs from its category's (long-form mail, call
-    // setup, paid call blocks) is published under its own key, so a sender
-    // holding this table never prices it at the category's tariff.
-    for kind in pricing.category_price_overrides().unwrap_or_default() {
+    // Every kind that can have a tariff of its own (long-form mail, call
+    // setup, paid call blocks) is published under its own key, equal to its
+    // category's or not: a sender never prices one at the category's tariff,
+    // and asks for any it does not find here.
+    let own_keys: Vec<u16> = if pricing.publishes_every_own_tariff_key() {
+        crate::static_pricing::OWN_TARIFF_KINDS.to_vec()
+    } else {
+        // As an older release: a call kind only when it differs, never long-form.
+        let overrides = pricing.category_price_overrides().unwrap_or_default();
+        [konsensus_core::kind::KIND_CALL_INVITE, konsensus_core::kind::KIND_CALL_BLOCK]
+            .into_iter()
+            .filter(|kind| overrides.contains(kind))
+            .collect()
+    };
+    for kind in own_keys {
         if let Ok(price) = pricing.get_price_msat(kind).await {
             prices.insert(kind_key(kind), price);
         }

@@ -77,7 +77,7 @@ impl Node {
         serde_json::from_slice(&body).unwrap()
     }
 
-    async fn received_in(&self) -> Vec<u64> {
+    pub(super) async fn received_in(&self) -> Vec<u64> {
         let mut got: Vec<_> = self
             .wallet
             .list_payments(100)

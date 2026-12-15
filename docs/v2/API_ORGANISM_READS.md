@@ -52,8 +52,8 @@ succeeded. A room member with an unknown payment outcome is never called refused
 | `paid_msat` | The amount the envelope carried; settled when admitted. |
 | `cap_msat` | Outbound: the cap the client confirmed. |
 
-`GET /api/v1/membrane` returns `{ capacity, totals, events, pre_payment_refusals }`,
-with events newest first.
+`GET /api/v1/membrane` returns `{ capacity, totals, events, pre_payment_refusals,
+invoice_payee }`, with events newest first.
 `limit` defaults to 100 and is capped at the ring. `since` keeps events with
 `at > since`. The ring holds 500 events in memory, and `totals` counts since
 start. Nothing is written to disk: the audit log (`message.rejected`) is still
@@ -122,6 +122,26 @@ to hour 99. The newest nonempty bucket alone cannot establish the current hour.
 This field is additive: older consumers can ignore it. Older nodes omit it;
 consumers can still sum all returned buckets for the retained 24-hour total, but
 must treat the exact current-hour count/anchor as unavailable.
+
+### Invoice payee binding counts
+
+`invoice_payee` counts this node's own payments of contacts' invoices that the
+contact's identity-signed payee binding decided, since start (restart clears
+them):
+
+```json
+{ "invoice_payee": { "missing": 0, "invalid": 0, "carrier": 0, "mismatch": 0, "unbound_paid": 0 } }
+```
+
+- `missing`: refused, the invoice carried no binding and no verified key
+  covered it (`[payments] allow_unbound_invoice_payee` off).
+- `invalid`: refused, the binding's signature does not verify for the contact.
+- `carrier`: refused, the invoice was answered by another connection than the
+  contact's own.
+- `mismatch`: refused, the invoice pays a key other than the contact's bound key.
+- `unbound_paid`: paid with no binding because the switch is on.
+
+No peer, key or invoice is kept, only these five counters.
 
 Doctrine: an unpaid stranger must not buy stored state about themselves. Even a
 bounded event ring or identity-indexed cooldown would retain individual unpaid

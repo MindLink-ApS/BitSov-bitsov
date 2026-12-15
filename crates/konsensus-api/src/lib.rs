@@ -61,6 +61,13 @@
 //!   binding, the `spend` scope, the owner subject and an admitted call.
 //!   Functionally gated; see `call_media.rs`.
 
+// Reuse the integration fixtures for tests of private message state helpers.
+#[cfg(test)]
+extern crate self as konsensus_api;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+pub(crate) mod test_common;
+
 pub mod audit;
 pub mod auth;
 pub mod auth_challenge;
@@ -244,6 +251,7 @@ fn build_router_with_options(
         .merge(handlers::introduction::routes())
         .merge(handlers::front_door::routes())
         .merge(handlers::browse::routes())
+        .merge(handlers::catalogue::routes())
         .merge(handlers::sponsor::routes())
         .merge(handlers::onboarding::routes())
         .merge(handlers::starter_hub::routes())
@@ -335,6 +343,36 @@ fn parse_cors_allowed_origins(raw: &str) -> Vec<HeaderValue> {
         .collect()
 }
 
+/// How often outbox recovery runs.
+pub const OPERATION_RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Outbox recovery, every [`OPERATION_RECOVERY_INTERVAL`] until `shutdown`
+/// changes. It polls recorded payments and queues their encrypted envelopes,
+/// and delivers held messages whose recipient is reachable again: the only
+/// recovery path that pays, once, within the sender's caps. The returned
+/// receiver counts completed sweeps.
+pub fn spawn_operation_recovery(
+    state: Arc<AppState>,
+    mut shutdown: watch::Receiver<bool>,
+) -> watch::Receiver<u64> {
+    let (swept, sweeps) = watch::channel(0u64);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(OPERATION_RECOVERY_INTERVAL);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if let Err(error) = handlers::messages::reconcile_operations(&state).await {
+                        tracing::warn!(%error, "outbox operation reconciliation failed");
+                    }
+                    swept.send_modify(|count| *count += 1);
+                }
+                _ = shutdown.changed() => break,
+            }
+        }
+    });
+    sweeps
+}
+
 /// Start the API server.
 ///
 /// Listens on the given address and serves until the shutdown signal fires.
@@ -397,22 +435,7 @@ pub async fn serve(
             }
         }
     });
-    // Recovery polls recorded payments and queues their encrypted envelopes. It
-    // also delivers held messages whose recipient is reachable again; that is the
-    // only recovery path that pays, once, within the sender's caps.
-    let operation_state = state.clone();
-    let mut operation_shutdown = shutdown_rx.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
-        loop {
-            tokio::select! {
-                _ = tick.tick() => if let Err(error) = handlers::messages::reconcile_operations(&operation_state).await {
-                    tracing::warn!(%error, "outbox operation reconciliation failed");
-                },
-                _ = operation_shutdown.changed() => break,
-            }
-        }
-    });
+    spawn_operation_recovery(state.clone(), shutdown_rx.clone());
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let app = build_router_for_addr(state, listener.local_addr()?)
         .into_make_service_with_connect_info::<SocketAddr>();
@@ -427,6 +450,12 @@ pub async fn serve(
 
     Ok(())
 }
+
+// The owner console fixture for handler unit tests (the crate's self
+// alias and `test_common` are declared at the top of this file).
+#[cfg(test)]
+#[path = "../tests/common/owner_console.rs"]
+mod owner_console;
 
 #[cfg(test)]
 mod tests {

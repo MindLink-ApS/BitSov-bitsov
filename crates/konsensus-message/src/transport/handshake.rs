@@ -557,6 +557,7 @@ pub(super) async fn connect_to_peer(
     if !conn.register(ctx.identity.node_id(), &peer_node_id, &ctx.peers).await {
         return Ok(());
     }
+    let privileged = conn.privileged_after_register(&peer_node_id, &ctx.whitelist).await;
 
     spawn_reader_task(
         peer_node_id,
@@ -566,7 +567,7 @@ pub(super) async fn connect_to_peer(
     );
 
     // Notify application layer of new peer connection. M1b: carry the privilege
-    // tag (computed above from our own whitelist) so the session handler does NOT
+    // tag (our own whitelist, re-read after registration) so the session handler does NOT
     // volunteer X3DH/onboarding to a stranger we dialed in PriceOpen until they pay.
     if let Err(e) = ctx
         .control_tx

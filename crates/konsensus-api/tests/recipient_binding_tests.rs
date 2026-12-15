@@ -121,6 +121,7 @@ async fn recipient_fallback_case(wrong_payee: bool, uppercase_expected: bool) {
             .with_invoice_responder(move |_, amount| {
                 assert_eq!(amount, 1000);
                 Some(InvoiceResponseData {
+                    payee_binding: None,
                     // Correct authenticated B responder; valid same-value invoice for C.
                     recipient,
                     bolt11: invoice.bolt11.clone(),

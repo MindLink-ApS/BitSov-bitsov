@@ -412,6 +412,29 @@ pub struct NodeConfig {
     /// default. `#[serde(default)]` is mandatory (`deny_unknown_fields`).
     #[serde(default)]
     pub calls: CallsConfig,
+
+    /// Payments (`[payments]`). `#[serde(default)]` is mandatory
+    /// (`deny_unknown_fields`).
+    #[serde(default)]
+    pub payments: PaymentsConfig,
+}
+
+/// `[payments]`: how this node pays its contacts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaymentsConfig {
+    /// Pay a contact's invoice that carries no identity-signed binding of its
+    /// payee key, as nodes did before invoices carried one. Off by default:
+    /// such an invoice is refused ("contact must update") and nothing
+    /// is paid, because without the binding the contact could name any payee.
+    /// With it on, only a missing binding is let through, each such payment
+    /// is logged and counted; an invalid binding, a payee that differs from
+    /// the bound key, an unsigned key or a keysend destination are refused as
+    /// before. A compatibility switch for contacts that have not updated yet:
+    /// the owner decides when it is removed. Only the value `true` turns it
+    /// on, and any other value leaves it off.
+    #[serde(default, deserialize_with = "deserialize_fail_closed_switch", skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unbound_invoice_payee: bool,
 }
 
 /// Identity configuration — where the mnemonic is stored.
@@ -1943,7 +1966,50 @@ impl NodeConfig {
     /// server URL on another network. Reads no file and contacts no source.
     pub(crate) fn validate_bitcoin_network(&self) -> anyhow::Result<()> {
         self.refuse_unapproved_mainnet()?;
+        self.refuse_starter_liquidity_on_mainnet()?;
         self.refuse_known_chain_url_on_another_network()
+    }
+
+    /// The starter path and its liquidity settings are signet and regtest
+    /// only, so a mainnet node refuses them at start, `allow_mainnet` or not:
+    /// a selected liquidity provider (its channels opened for us), a provider
+    /// trusted without our anchor reserve, our own LSPS2 service (channels we
+    /// fund for others), and an enabled starter or starter hub. The owner removes them to start on mainnet.
+    pub(crate) fn refuse_starter_liquidity_on_mainnet(&self) -> anyhow::Result<()> {
+        if self.lightning.chain_source_network() != Some(bitcoin::Network::Bitcoin) {
+            return Ok(());
+        }
+        if let LightningConfig::Ldk { liquidity, lsps2_service, .. } = &self.lightning {
+            // Serving JIT channels funds other nodes' channels with our sats.
+            if lsps2_service.enabled {
+                anyhow::bail!(
+                    "{MAINNET_LIQUIDITY_NOT_ALLOWED}: [lightning.lsps2_service] is enabled: this \
+                     node would open channels to its clients with its own sats, which is signet \
+                     and regtest only. Set enabled = false before starting on mainnet"
+                );
+            }
+            if liquidity.providers.iter().any(|provider| provider.trust_no_reserve) {
+                anyhow::bail!(
+                    "{MAINNET_LIQUIDITY_NOT_ALLOWED}: [lightning.liquidity] trusts a provider \
+                     without our anchor reserve (trust_no_reserve = true), which is signet and \
+                     regtest only. Remove trust_no_reserve before starting on mainnet"
+                );
+            }
+            if liquidity.enabled || liquidity.selected_provider.is_some() {
+                anyhow::bail!(
+                    "{MAINNET_LIQUIDITY_NOT_ALLOWED}: [lightning.liquidity] selects a liquidity \
+                     provider, which is signet and regtest only. Set enabled = false and remove \
+                     selected_provider before starting on mainnet"
+                );
+            }
+        }
+        if self.starter.enabled || self.starter_hub.enabled {
+            anyhow::bail!(
+                "{MAINNET_LIQUIDITY_NOT_ALLOWED}: [starter] or [starter_hub] is enabled, which \
+                 is signet and regtest only. Disable it before starting on mainnet"
+            );
+        }
+        Ok(())
     }
 
     /// Mainnet is not supported in this beta: `start` refuses it unless the
@@ -2634,6 +2700,7 @@ impl NodeConfig {
             relay: RelayConfig::default(),
             // No STUN responder unless the owner sets `[calls] stun_listen`.
             calls: CallsConfig::default(),
+            payments: PaymentsConfig::default(),
         }
     }
 }
@@ -2707,6 +2774,10 @@ pub const DEFAULT_INIT_NETWORK: &str = "signet";
 
 /// Stable refusal code: `start` on mainnet without `[node] allow_mainnet`.
 pub const MAINNET_NOT_APPROVED: &str = "mainnet_not_approved";
+
+/// Stable refusal code: `start` on mainnet with the starter path's liquidity
+/// settings (a selected or no-reserve provider, an enabled starter or hub).
+pub const MAINNET_LIQUIDITY_NOT_ALLOWED: &str = "mainnet_liquidity_not_allowed";
 
 /// The Esplora servers a fresh config names for one network.
 struct FreshEndpoints {

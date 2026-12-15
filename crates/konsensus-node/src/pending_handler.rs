@@ -46,6 +46,11 @@ pub(crate) async fn run(deps: PendingHandlerDeps) {
     loop {
         tokio::select! {
             Some(peer_id) = pending_rx.recv() => {
+                // A new link: deliveries parked after an admission refusal on
+                // the old one are tried once more on it.
+                if let Err(e) = storage.set_pending_retry_after(&peer_id, None, konsensus_api::invoice_refusal::ADMISSION_REQUIRED, 0).await {
+                    warn!(peer = %peer_id, error = %e, "cannot release deliveries parked for admission");
+                }
                 flush_peer(&peer_id, storage.as_ref(), transport.as_ref(), &audit, &send_timestamps, &identity, false).await;
             }
             _ = periodic_scan.tick() => {
