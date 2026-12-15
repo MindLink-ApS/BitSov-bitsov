@@ -312,11 +312,77 @@ fn chain_sync_status_from(
     }
 }
 
+/// Longest a bitcoind-backed node stays ready with no new block. Past this the
+/// chain source is more likely stuck than the chain quiet.
+const QUIET_CHAIN_MAX_SECS: u64 = 2 * 60 * 60;
+
+/// What a bitcoind-backed node knows about its last fee-rate update.
+///
+/// LDK refreshes bitcoind fee rates only when the best block changes, so on a
+/// quiet chain the fee timestamp ages past two periods while the wallets keep
+/// syncing. The fee rates are then still those of the current tip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuietChain {
+    /// The fee timestamp LDK had before this startup.
+    fee_baseline: Option<u64>,
+    /// The fee timestamp and the tip seen when that timestamp was first read.
+    mark: Option<(u64, bitcoin::BlockHash)>,
+}
+
+/// Records, for a bitcoind source, which tip each fee-rate update belongs to.
+struct QuietChainWatch {
+    fee_baseline: Option<u64>,
+    mark: std::sync::Mutex<Option<(u64, bitcoin::BlockHash)>>,
+}
+
+impl QuietChainWatch {
+    /// Only bitcoind refreshes fees on a new block alone; other sources refresh
+    /// on a timer, so a stale fee timestamp there is a real stall.
+    fn for_source(is_bitcoind: bool, fee_baseline: Option<u64>) -> Option<Self> {
+        is_bitcoind.then(|| Self {
+            fee_baseline,
+            mark: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Pair a fee timestamp with the tip on first sight of it. A block that
+    /// lands between LDK's update and this read is the accepted residual: it
+    /// is bounded by [`QUIET_CHAIN_MAX_SECS`].
+    fn observe(&self, status: &ldk_node::NodeStatus) -> QuietChain {
+        let mut mark = self
+            .mark
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fee) = status.latest_fee_rate_cache_update_timestamp {
+            if mark.is_none_or(|(seen, _)| seen != fee) {
+                *mark = Some((fee, status.current_best_block.block_hash));
+            }
+        }
+        QuietChain {
+            fee_baseline: self.fee_baseline,
+            mark: *mark,
+        }
+    }
+}
+
+/// A stale fee timestamp is still ready on a bitcoind source when the fees
+/// were updated in this startup, no block has arrived since, and the quiet
+/// spell is no longer than [`QUIET_CHAIN_MAX_SECS`].
+fn quiet_chain_holds(status: &ldk_node::NodeStatus, quiet: &QuietChain, now: u64) -> bool {
+    let Some(fee) = status.latest_fee_rate_cache_update_timestamp else {
+        return false;
+    };
+    quiet.fee_baseline != Some(fee)
+        && quiet.mark == Some((fee, status.current_best_block.block_hash))
+        && now.saturating_sub(fee) <= QUIET_CHAIN_MAX_SECS
+}
+
 fn sync_status_is_ready(
     status: &ldk_node::NodeStatus,
     baseline: (Option<u64>, Option<u64>),
     sync_intervals: &BackgroundSyncConfig,
     now: u64,
+    quiet: Option<&QuietChain>,
 ) -> bool {
     // Require both wallets to synchronize in this startup, and revoke readiness
     // if updates stop. Allow two normal sync periods before declaring stale.
@@ -326,10 +392,10 @@ fn sync_status_is_ready(
     status.is_running
         && status.latest_lightning_wallet_sync_timestamp != baseline.0
         && status.latest_onchain_wallet_sync_timestamp != baseline.1
-        && fresh(
+        && (fresh(
             status.latest_fee_rate_cache_update_timestamp,
             sync_intervals.fee_rate_cache_update_interval_secs,
-        )
+        ) || quiet.is_some_and(|quiet| quiet_chain_holds(status, quiet, now)))
         && fresh(
             status.latest_lightning_wallet_sync_timestamp,
             sync_intervals.lightning_wallet_sync_interval_secs,
@@ -519,6 +585,8 @@ pub struct LdkProvider {
     tower: Option<Arc<crate::tower::client::ClientCore>>,
     sync_baseline: (Option<u64>, Option<u64>),
     sync_intervals: BackgroundSyncConfig,
+    /// Present only on a bitcoind chain source.
+    quiet_chain: Option<QuietChainWatch>,
     routing_fee_policy: konsensus_core::traits::lightning::RoutingFeePolicy,
     liquidity: Option<LiquidityClient>,
     liquidity_info: LiquidityInfo,
@@ -1211,6 +1279,10 @@ impl LdkProvider {
                 baseline.latest_lightning_wallet_sync_timestamp,
                 baseline.latest_onchain_wallet_sync_timestamp,
             ),
+            quiet_chain: QuietChainWatch::for_source(
+                bitcoind.is_some(),
+                baseline.latest_fee_rate_cache_update_timestamp,
+            ),
             routing_fee_policy: Default::default(),
             liquidity,
             liquidity_info: config.liquidity.info(),
@@ -1263,6 +1335,7 @@ impl LdkProvider {
             tower: None,
             sync_baseline: (None, None),
             sync_intervals: BackgroundSyncConfig::default(),
+            quiet_chain: None,
             routing_fee_policy: Default::default(),
             liquidity: None,
             liquidity_info: LiquidityInfo::default(),
@@ -1910,7 +1983,17 @@ impl LightningProvider for LdkProvider {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        sync_status_is_ready(&status, self.sync_baseline, &self.sync_intervals, now)
+        let quiet = self
+            .quiet_chain
+            .as_ref()
+            .map(|watch| watch.observe(&status));
+        sync_status_is_ready(
+            &status,
+            self.sync_baseline,
+            &self.sync_intervals,
+            now,
+            quiet.as_ref(),
+        )
     }
 
     fn gate_settlement_cutoff(&self) -> Option<u64> {
