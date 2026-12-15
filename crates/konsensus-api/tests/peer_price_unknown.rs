@@ -521,15 +521,6 @@ async fn call(state: &Arc<AppState>, method: &str, uri: &str, body: serde_json::
     (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
 }
 
-fn queries_for(stub: &common::ConnectedStubTransport, kind: u16) -> usize {
-    stub.raw_frames
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|f| matches!(Frame::from_bytes(f), Ok(Frame::PriceQuery { kind: k }) if k == kind))
-        .count()
-}
-
 /// The recipient answers its first query for `kind` with `PEER_PRICE_MSAT`.
 fn answer(state: &Arc<AppState>, stub: &Arc<common::ConnectedStubTransport>, peer: NodeId, kind: u16) {
     let (prices, answering) = (state.peer_prices.clone(), stub.clone());
