@@ -38,6 +38,8 @@ struct ReadmitTransport {
     refusals: AtomicUsize,
     /// Amounts of the admission invoices asked for.
     admission_msat: std::sync::Mutex<Vec<u64>>,
+    /// Refuse every admission proof (the payment settles; the proof is lost).
+    refuse_proofs: AtomicBool,
 }
 #[async_trait::async_trait]
 impl MessageTransport for ReadmitTransport {
@@ -47,6 +49,9 @@ impl MessageTransport for ReadmitTransport {
         }
         assert_eq!(*peer, self.peer);
         assert_eq!(env.ciphertext, b"konsensus:admission:v1");
+        if self.refuse_proofs.load(Ordering::SeqCst) {
+            return Err(TransportError::ConnectionFailed("admission proof lost".into()));
+        }
         self.proofs.fetch_add(1, Ordering::SeqCst);
         self.admitted.store(true, Ordering::SeqCst);
         Ok(())
@@ -147,6 +152,7 @@ async fn calendar_readmission_queue_error_reports_all_settled_principal() {
                 proofs: AtomicUsize::new(0),
                 refusals: AtomicUsize::new(0),
             admission_msat: std::sync::Mutex::new(Vec::new()),
+            refuse_proofs: AtomicBool::new(false),
             });
             let mutable = Arc::get_mut(&mut state).unwrap();
             mutable.storage = db.clone();
@@ -383,6 +389,7 @@ async fn calendar_settled_readmission_counts_when_the_message_payment_is_unresol
             proofs: AtomicUsize::new(0),
             refusals: AtomicUsize::new(0),
             admission_msat: std::sync::Mutex::new(Vec::new()),
+            refuse_proofs: AtomicBool::new(false),
         });
         let mutable = Arc::get_mut(&mut state).unwrap();
         mutable.storage = db.clone();
@@ -480,6 +487,7 @@ async fn calendar_unresolved_readmission_reports_the_admission_not_the_event_pri
             proofs: AtomicUsize::new(0),
             refusals: AtomicUsize::new(0),
             admission_msat: std::sync::Mutex::new(Vec::new()),
+            refuse_proofs: AtomicBool::new(false),
         });
         let mutable = Arc::get_mut(&mut state).unwrap();
         mutable.storage = db.clone();
@@ -549,4 +557,94 @@ async fn calendar_unresolved_readmission_reports_the_admission_not_the_event_pri
         assert_eq!(json["amount_msat"], 0, "{action}: nothing known to have moved: {json}");
         assert!(db.get_messages_for_recipient(&Recipient::Node(peer), 10, None).await.unwrap().is_empty(), "{action}: the event was not sent");
     }
+}
+
+/// A paid re-admission whose proof was never delivered: the next invite finds
+/// that admission already paid, re-sends its proof, and the re-send fails.
+/// Nothing was reserved or paid in that call, and the event was never sent,
+/// so the attendee is `unknown` for the admission: never an unresolved
+/// `message` at the event's price, which was never paid.
+#[tokio::test]
+async fn calendar_lost_readmission_proof_is_not_an_unresolved_message() {
+    const EVENT_MSAT: u64 = 3000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sender.sqlite");
+    let db = Arc::new(SqliteStorage::open(path.to_str().unwrap()).await.unwrap());
+    sqlx::raw_sql("CREATE TABLE IF NOT EXISTS calendar_events (id TEXT PRIMARY KEY, message_id TEXT, organizer TEXT NOT NULL, title TEXT NOT NULL, description TEXT, start_ms BIGINT, end_ms BIGINT, tz TEXT, location TEXT, attendees_json TEXT, recurrence_json TEXT, color TEXT, created_at TEXT NOT NULL DEFAULT '', parent_id TEXT)").execute(db.pool()).await.unwrap();
+    let ledger = dir.path().join("payments.sqlite");
+    let payer = Arc::new(SharedMockProvider::new(&ledger, "payer", 10000).unwrap());
+    let payee = Arc::new(SharedMockProvider::new(&ledger, "payee", 0).unwrap());
+    let mut state = common::test_state_with_lightning(payer.clone());
+    let (_, identity) = NodeIdentity::generate().unwrap();
+    let peer = *identity.node_id();
+    let (_, earlier_identity) = NodeIdentity::generate().unwrap();
+    let transport = Arc::new(ReadmitTransport {
+        peer,
+        earlier_peer: *earlier_identity.node_id(),
+        payee,
+        pending: state.invoice_requests.clone(),
+        admitted: AtomicBool::new(false),
+        proofs: AtomicUsize::new(0),
+        refusals: AtomicUsize::new(0),
+        admission_msat: std::sync::Mutex::new(Vec::new()),
+        refuse_proofs: AtomicBool::new(true),
+    });
+    let mutable = Arc::get_mut(&mut state).unwrap();
+    mutable.storage = db.clone();
+    mutable.transport = transport.clone();
+    mutable.pricing = Arc::new(konsensus_pricing::StaticPricingEngine::new(konsensus_pricing::StaticPricingConfig {
+        calendar_msat: EVENT_MSAT,
+        ..Default::default()
+    }));
+    let target = konsensus_crypto::SessionManager::new(Arc::new(identity));
+    state.session_manager.initiate_session(&peer, &target.prekey_bundle().await).await.unwrap();
+    common::contact_price_table(&state, peer).await;
+    let attendees = vec![peer.to_hex()];
+    let invite = |title: &str| {
+        let body = serde_json::json!({"title":title,"start":1000,"end":2000,"attendees":attendees});
+        let state = state.clone();
+        async move {
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                common::test_router(state.clone()).oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/calendar/events")
+                        .header("authorization", common::auth_header(&state))
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let status = response.status();
+            let json: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(status, StatusCode::OK, "{json}");
+            json
+        }
+    };
+
+    // First invite: the re-admission settles, its proof is lost.
+    let first = invite("first").await;
+    let asked = transport.admission_msat.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "one admission paid: {asked:?} {first}");
+    let admission = asked[0];
+    assert_ne!(admission, EVENT_MSAT, "the test needs unequal admission and event prices");
+    let after_first = payer.get_balance_msat().await.unwrap();
+    assert_eq!(after_first, 10000 - admission, "the admission settled once: {first}");
+
+    // Second invite: the paid proof is re-sent, not paid again, and the re-send fails.
+    let json = invite("second").await;
+    assert_eq!(transport.admission_msat.lock().unwrap().len(), 1, "no second admission: {json}");
+    assert_eq!(payer.get_balance_msat().await.unwrap(), after_first, "nothing more moved: {json}");
+    assert_eq!(transport.proofs.load(Ordering::SeqCst), 0, "no proof delivered: {json}");
+    assert_eq!(json["failed_for"], serde_json::json!([peer.to_hex()]), "{json}");
+    let failure = &json["failures"][0];
+    assert_eq!(failure["payment"], "unknown", "{json}");
+    assert_ne!(failure["unresolved"], "message", "the event was never sent, so no message is unresolved: {json}");
+    assert_eq!(failure["unresolved"], "admission", "{json}");
+    assert_ne!(failure["amount_msat"], EVENT_MSAT, "never the event price, which was never paid: {json}");
+    assert!(db.get_messages_for_recipient(&Recipient::Node(peer), 10, None).await.unwrap().is_empty(), "the event was not sent");
 }
