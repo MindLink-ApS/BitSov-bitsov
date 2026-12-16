@@ -1034,7 +1034,11 @@ impl Storage for SqliteStorage {
             .execute(&self.pool).await?.rows_affected() == 1)
     }
     async fn update_outbox_operation(&self, op: &crate::OutboxOperation) -> Result<bool, StorageError> {
-        Ok(sqlx::query("UPDATE outbox_operations SET state = ?, payment_hash = ?, admission_payment_hash = ?, message_id = ?, settled_msat = ?, readmission_msat = ?, updated_at = ?, last_sent_at = ?, attempts = ?, last_error = ?, recovery = ?, accounting_pending = ?, recovery_compacted = ?, version = version + 1 WHERE operation_id = ? AND version = ? AND NOT (? = 'failed_paid' AND state IN ('paying', 'payment_unknown'))")
+        // A failed statement must finish rolling back before its caller can
+        // retry. In particular, do not let an autocommit write publish a row
+        // after the caller has already received a statement error.
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query("UPDATE outbox_operations SET state = ?, payment_hash = ?, admission_payment_hash = ?, message_id = ?, settled_msat = ?, readmission_msat = ?, updated_at = ?, last_sent_at = ?, attempts = ?, last_error = ?, recovery = ?, accounting_pending = ?, recovery_compacted = ?, version = version + 1 WHERE operation_id = ? AND version = ? AND NOT (? = 'failed_paid' AND state IN ('paying', 'payment_unknown'))")
             .bind(&op.state)
             .bind(&op.payment_hash)
             .bind(&op.admission_payment_hash)
@@ -1051,7 +1055,17 @@ impl Storage for SqliteStorage {
             .bind(&op.operation_id).bind(op.version)
             // A final refusal is never written over a payment in flight.
             .bind(&op.state)
-            .execute(&self.pool).await?.rows_affected() == 1)
+            .execute(&mut *tx).await;
+        match result {
+            Ok(result) => {
+                tx.commit().await?;
+                Ok(result.rows_affected() == 1)
+            }
+            Err(error) => {
+                tx.rollback().await?;
+                Err(error.into())
+            }
+        }
     }
 
     async fn update_outbox_operation_dropping_pending(&self, op: &crate::OutboxOperation, message_id: &MessageId, recipient: &NodeId) -> Result<bool, StorageError> {
