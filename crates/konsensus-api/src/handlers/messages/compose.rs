@@ -59,6 +59,9 @@ pub struct ComposeRequest {
     /// Kind-400 consent ceiling for the complete block hold, including fees.
     #[serde(default)]
     pub max_hold_msat: Option<u64>,
+    /// Kind-400 consent ceiling for the block hold plus its closing reserve.
+    #[serde(default)]
+    pub max_total_hold_msat: Option<u64>,
     #[serde(default)]
     pub max_total_msat: Option<u64>,
     #[serde(default)]
@@ -350,6 +353,15 @@ async fn quoted_price(state: &AppState, peer: &NodeId, kind: u16, tip: &mut Opti
         }
     }
     Ok(super::caps::payable(price))
+}
+
+/// Quote closure with the routing ceiling its reservation will pin.
+async fn call_closing_quote(state: &AppState, peer: &NodeId, tip: &mut Option<ObservedTip>, caller_fee_cap: Option<u64>) -> Result<(u64, u64), ApiError> {
+    let price = quoted_price(state, peer, konsensus_core::kind::KIND_CALL_HANGUP, tip, false).await?;
+    let fee_cap = if caller_fee_cap == Some(0)
+        || super::caps::direct_channel(state, peer, &[price]).await { Some(0) }
+        else { caller_fee_cap };
+    Ok((price, state.lightning.routing_fee_policy().ceiling(price, fee_cap)))
 }
 
 /// The price to pay a peer we hold a session with for `kind`, as
@@ -4788,7 +4800,7 @@ pub(super) async fn compose_peer(
             crate::calls::revalidate_outgoing_block(&state, &peer_id, &req.plaintext).await?;
         }
         let offer_consent = req.kind == konsensus_core::kind::KIND_CALL_INVITE
-            && (req.max_block_msat.is_some() || req.max_hold_msat.is_some());
+            && (req.max_block_msat.is_some() || req.max_hold_msat.is_some() || req.max_total_hold_msat.is_some());
         // A metered offer's new hold, reserved together with the offer.
         let mut new_hold = None;
         if (auth.is_metered() && matches!(req.kind, konsensus_core::kind::KIND_CALL_INVITE | konsensus_core::kind::KIND_CALL_BLOCK)) || offer_consent {
@@ -4820,6 +4832,7 @@ pub(super) async fn compose_peer(
                 }
                 let fee = state.lightning.routing_fee_policy().ceiling(block_price, req.max_routing_fee_msat);
                 let minutes = crate::calls::call_max_minutes(&state, &peer_id, &signal.call_id);
+                let mut closing_quote = None;
                 // Check before any ledger reservation or offer payment. A retry
                 // cannot consent to less than either the live price or a hold
                 // already pinned by this call's earlier attempt.
@@ -4831,8 +4844,8 @@ pub(super) async fn compose_peer(
                     }
                     // Widen before comparing: even a u64 quote whose bundle
                     // overflows must produce the caller's typed consent refusal.
-                    // Caller consent covers minutes only. The grant's extra
-                    // closing reserve is outside that consent, also on retry.
+                    // The legacy max_hold_msat covers minutes only. The whole
+                    // reserve has its own optional ceiling, including on retry.
                     let pinned = existing.as_ref().map_or(0, |hold|
                         (u128::from(hold.per_block_msat) + u128::from(hold.per_block_fee_msat))
                             * u128::from(hold.max_call_minutes));
@@ -4840,6 +4853,21 @@ pub(super) async fn compose_peer(
                     if req.max_hold_msat.is_some_and(|cap| hold > u128::from(cap)) {
                         return Err(ApiError::NotDispatched("call reservation exceeds caller consent; nothing was paid".into())
                             .with_reason("call_hold_above_consent"));
+                    }
+                    if let Some(cap) = req.max_total_hold_msat {
+                        let closing = if let Some(existing) = &existing {
+                            // A retry must cover the original closing reserve,
+                            // even when the current quotes have fallen.
+                            u128::from(existing.reserved_msat).saturating_sub(pinned)
+                        } else if auth.is_metered() {
+                            let (price, fee) = call_closing_quote(&state, &peer_id, &mut tip, caller_fee_cap).await?;
+                            closing_quote = Some((price, fee));
+                            (u128::from(price) + u128::from(fee)).max(u128::from(crate::spend_budget::CALL_CLOSING_MSAT))
+                        } else { 0 };
+                        if hold + closing > u128::from(cap) {
+                            return Err(ApiError::NotDispatched("call reservation exceeds caller consent; nothing was paid".into())
+                                .with_reason("call_hold_above_consent"));
+                        }
                     }
                 }
                 // Every refusal that needs no hold is decided before the hold
@@ -4867,11 +4895,10 @@ pub(super) async fn compose_peer(
                     // Quote closure as an ordinary hangup: the callee's
                     // payable signal price plus its approved routing ceiling.
                     let (closing_price, closing_fee) = if auth.is_metered() {
-                        let price = quoted_price(&state, &peer_id, konsensus_core::kind::KIND_CALL_HANGUP, &mut tip, false).await?;
-                        let fee_cap = if caller_fee_cap == Some(0)
-                            || super::caps::direct_channel(&state, &peer_id, &[price]).await { Some(0) }
-                            else { caller_fee_cap };
-                        (price, state.lightning.routing_fee_policy().ceiling(price, fee_cap))
+                        match closing_quote {
+                            Some(quote) => quote,
+                            None => call_closing_quote(&state, &peer_id, &mut tip, caller_fee_cap).await?,
+                        }
                     } else { (0, 0) };
                     let terms = crate::spend_budget::CallSpendTerms::new(&peer_id.to_hex(), &signal.call_id, block_price, fee, minutes)
                         .and_then(|terms| if auth.is_metered() { terms.with_closing_signal(closing_price, closing_fee) } else { Ok(terms) })

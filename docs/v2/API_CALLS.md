@@ -112,7 +112,7 @@ a higher per-block price.
 
 ### Caller consent on an offer
 
-`POST /api/v1/messages/compose` accepts two optional top-level integer fields
+`POST /api/v1/messages/compose` accepts three optional top-level integer fields
 for a kind-400 offer, in msat:
 
 - `max_block_msat`: the maximum payable price of one 60-second kind-404 block.
@@ -124,9 +124,14 @@ for a kind-400 offer, in msat:
   `max_routing_fee_msat` bounds that per-block fee under the existing routing
   policy. This hold excludes the separately metered offer/signaling fees;
   `max_total_msat` still caps the offer payment itself.
+- `max_total_hold_msat`: the maximum whole reservation, including the block
+  bundle above and the grant's closing reserve. Closure reserves the greater
+  of 1,000 msat and the payable hangup quote plus its routing-fee ceiling.
+  Owner calls have no grant closing reserve. This limit excludes the offer
+  payment and other signaling paid separately.
 
-Both limits are inclusive: equality succeeds if the ordinary grant, liquidity,
-and call checks pass. Either field may be omitted independently; an absent or
+All limits are inclusive: equality succeeds if the ordinary grant, liquidity,
+and call checks pass. Each field may be omitted independently; an absent or
 null field adds no consent limit, preserving previous clients' behavior. Zero
 is a real ceiling. The checks also apply to owner-authenticated offers when
 supplied, although those calls do not create a paired-app hold. Other kinds
@@ -142,13 +147,18 @@ For example, with the default 60-minute cap:
   "plaintext": "{\"v\":1,\"call_id\":\"0123456789abcdef0123456789abcdef\",\"sdp\":\"<offer>\",\"media\":\"audio\"}",
   "max_block_msat": 7000,
   "max_routing_fee_msat": 500,
-  "max_hold_msat": 450000
+  "max_hold_msat": 450000,
+  "max_total_hold_msat": 451500
 }
 ```
 
+The example's total permits a 1,000-msat closing quote plus a 500-msat closing
+routing ceiling. `max_hold_msat` continues to cover minutes only; callers that
+omit `max_total_hold_msat` retain that behavior.
+
 A price above consent returns HTTP 400 with `code: "not_dispatched"` and
 `reason: "call_price_above_consent"`. An excessive computed hold returns the
-same status/code with `reason: "call_hold_above_consent"`. Both checks precede
+same status/code with `reason: "call_hold_above_consent"`. These checks precede
 reservation creation, invoice/payment dispatch, and offer delivery: a refused
 new offer creates no hold and spends nothing. A retry with an existing hold
 must also cover its pinned price and original amount; it cannot silently

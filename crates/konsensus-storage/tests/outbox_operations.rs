@@ -623,3 +623,28 @@ async fn the_envelope_commit_never_writes_a_final_refusal() {
         assert_eq!((stored.state.as_str(), stored.version), (in_flight, op.version), "{in_flight} unchanged");
     }
 }
+
+/// A storage error must not publish the requested state, including errors
+/// raised after SQLite has tentatively modified the row. The original row
+/// must remain retryable after the fault is removed.
+#[tokio::test]
+async fn failed_outbox_update_preserves_the_complete_row_before_retry() {
+    let db = SqliteStorage::in_memory().await.unwrap();
+    let op = OutboxOperation::prepared("failed-update".into(), "peer".into(), 1, "digest".into());
+    assert!(db.insert_outbox_operation(&op).await.unwrap());
+    let before = db.get_outbox_operation(&op.operation_id).await.unwrap().unwrap();
+    sqlx::raw_sql("CREATE TRIGGER refuse_update AFTER UPDATE ON outbox_operations BEGIN SELECT RAISE(FAIL, 'injected update failure'); END")
+        .execute(db.pool()).await.unwrap();
+    let mut next = before.clone();
+    next.state = "held".into();
+    next.message_id = Some("sealed-message".into());
+    next.recovery = b"sealed-recovery".to_vec();
+    next.updated_at += 1;
+    assert!(db.update_outbox_operation(&next).await.is_err());
+    assert_eq!(db.get_outbox_operation(&op.operation_id).await.unwrap().unwrap(), before);
+    sqlx::raw_sql("DROP TRIGGER refuse_update").execute(db.pool()).await.unwrap();
+    assert_eq!(db.get_outbox_operation(&op.operation_id).await.unwrap().unwrap(), before);
+    assert!(db.update_outbox_operation(&next).await.unwrap());
+    next.version += 1;
+    assert_eq!(db.get_outbox_operation(&op.operation_id).await.unwrap().unwrap(), next);
+}
