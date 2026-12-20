@@ -135,7 +135,8 @@ must cover the whole reservation plus setup and fees.
    asks B afresh for kind 404 before reserving/paying. The app must show B's
    payable block price, the cap, the total reservation and fees, and receive
    explicit price/cap consent before dialing. Put the approved ceilings in
-   the offer's `max_block_msat` and `max_hold_msat` fields described below.
+   the offer's `max_block_msat`, `max_hold_msat` and `max_total_hold_msat`
+   fields described below.
 5. Ensure the grant's total, per-call, recipient and rolling spend limits cover
    `max_call_minutes × (block price + enforced per-block routing-fee ceiling)`.
    One active channel must have enough known outbound capacity after other
@@ -170,13 +171,18 @@ these top-level consent fields (outside the encoded `plaintext`):
   `max_call_minutes × (payable block price + enforced per-block routing-fee ceiling)`.
   The hold excludes the offer and other signaling payments; `max_total_msat`
   still caps the offer itself, and `max_routing_fee_msat` bounds routing fees.
+- `max_total_hold_msat`: maximum whole reservation, including the block
+  reservation and the grant's closing reserve. Add the greater of 1,000 msat
+  and the payable hangup quote plus its routing-fee ceiling. This limit does
+  not include the separately paid offer or other signaling.
 
 For the ten-minute example above with a zero routing-fee ceiling, send
 `max_block_msat: 23001`, `max_hold_msat: 230010`, `max_total_msat: 1000` and
 `max_routing_fee_msat: 0`. A route requiring a fee will be refused under those
-terms. Both consent ceilings are inclusive; zero is a real ceiling. Omitted
+terms. Also send `max_total_hold_msat: 231010` if the approved closing reserve
+is 1,000 msat. All consent ceilings are inclusive; zero is a real ceiling. Omitted
 or null fields add no consent limit for compatibility with older clients,
-so this rehearsal must send both explicitly. An excessive quote or hold
+so this rehearsal must send all three explicitly. An excessive quote or hold
 returns HTTP 400, `code: "not_dispatched"`, with respectively
 `call_price_above_consent` or `call_hold_above_consent`, before creating a new
 hold or dispatching payment. A retry cannot resize an existing hold or undo

@@ -428,7 +428,10 @@ default 60-minute hold would exceed that budget even before fees. Allow
 room for routing fees, the offer and the closing allowance. The closing
 signal is paid by the call's grant, with its allowance reserved outside
 the caller's hold consent (`max_hold_msat`); it still counts against the
-grant's budget and available liquidity. A refused closing payment leaves
+grant's budget and available liquidity. An offer may also set the optional
+`max_total_hold_msat` ceiling to bound that whole reservation, closing reserve
+included, before anything is paid. Omitting it preserves the minutes-only
+`max_hold_msat` behavior. A refused closing payment leaves
 the call ended without an owner debit.
 
 PostgreSQL in rc21 (and rc22) does not refuse a database whose
