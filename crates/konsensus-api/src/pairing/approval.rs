@@ -19,6 +19,9 @@ pub const WEEKLY_BUDGET_CAPABILITY: &str = "owner_device_approval_weekly_budget_
 /// Additive feature detection: on a box with exactly one owner device, that
 /// device may approve its own `weekly_budget` (operations say `self_approval`).
 pub const WEEKLY_BUDGET_SELF_CAPABILITY: &str = "owner_device_approval_weekly_budget_self_v1";
+/// Additive feature detection: that same device may also approve its own
+/// `first_contact`, under the same rules.
+pub const FIRST_CONTACT_SELF_CAPABILITY: &str = "owner_device_approval_first_contact_self_v1";
 const RESET_PER_DAY: usize = 3;
 const RESET_WINDOW: i64 = 86_400;
 const TTL: i64 = 300;
@@ -148,6 +151,13 @@ impl ApprovalRequest {
             terms.payee_allowlist = Some([recipient.clone()].into_iter().collect());
         }
         terms.normalized().map_err(PairingError::Malformed)
+    }
+    /// The kinds the box's only owner device may approve for itself: its
+    /// weekly budget, and one first contact under its live spend grant (still
+    /// one contact, one use, and the first-contact caps). A new spend grant or
+    /// a breaker reset always needs a different device.
+    fn self_approvable(&self) -> bool {
+        matches!(self, Self::WeeklyBudget { .. } | Self::FirstContact { .. })
     }
     fn normalize(mut self) -> Result<Self, PairingError> {
         let recipient = match &mut self {
@@ -296,8 +306,9 @@ pub struct ApprovalOperation {
     pub nonce: String,
     /// Absolute approval deadline, included in the signed bytes.
     pub expires_at: i64,
-    /// Set by the node on a `weekly_budget` request from the pairing that
-    /// holds the box's only owner device key: that key approves it itself.
+    /// Set by the node on a `weekly_budget` or `first_contact` request from
+    /// the pairing that holds the box's only owner device key: that key
+    /// approves it itself. No other kind is ever marked.
     /// Signed as a final `self_approval:true` line; absent otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub self_approval: bool,
@@ -751,8 +762,8 @@ impl PairingService {
         rate(&mut inner.owner_approvals.requests, client_id)?;
         let mut nonce = [0u8; 16];
         rand::rng().fill_bytes(&mut nonce);
-        let self_approval = matches!(request, ApprovalRequest::WeeklyBudget { .. })
-            && self.holds_single_owner_key(&inner, client_id, epoch);
+        let self_approval =
+            request.self_approvable() && self.holds_single_owner_key(&inner, client_id, epoch);
         let op = ApprovalOperation {
             self_approval,
             op_id: uuid::Uuid::new_v4().to_string(),
@@ -870,7 +881,7 @@ impl PairingService {
         if pending.operation.self_approval {
             // Checked again now: still the box's only owner device, its own
             // key, and no owner key change in the last three days on any start.
-            if !matches!(pending.operation.request, ApprovalRequest::WeeklyBudget { .. })
+            if !pending.operation.request.self_approvable()
                 || self.single_owner_key(&inner).as_deref() != Some(key_id)
             {
                 return Err(PairingError::BadProof.into());

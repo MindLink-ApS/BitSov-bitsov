@@ -13,6 +13,14 @@ also live on the corresponding GitHub pre-release pages.
   cannot be reached right now does not fail it. An invite without a dialable
   socket address is accepted as before, with no dial. The inviter needs no
   change: it learns of the accept as the invitee's inbound connection.
+- On a box with exactly one owner device, that device may approve its own
+  first contact (`owner_device_approval_first_contact_self_v1`), as it already
+  approves its own weekly budget: the operation says `self_approval`, the
+  signed message ends `self_approval:true`, and the same only-owner-device and
+  key-change checks run at request and at signature. The first-contact limits
+  are unchanged: one recipient, one use, 120 seconds, at most the signed
+  total, 100 sats and the grant's per-payment term. Other pairings, and the
+  `spend_grant` and `breaker_reset` kinds, still need a different owner device.
 - A node now answers a `PriceQuery`, and accepts the price answer, from a
   peer it already holds an E2EE session with, even on a fresh unpaid
   connection. After a reconnect, paid chat to such a contact is priced again
