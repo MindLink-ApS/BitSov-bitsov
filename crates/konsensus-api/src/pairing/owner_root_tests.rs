@@ -1049,8 +1049,9 @@ fn a_second_owner_device_leaves_a_cross_device_window_open() {
     assert!(f.granted());
 }
 
-/// Only a weekly budget is ever self-approved; a self-marked signature does
-/// not carry over to another kind, and v1 kinds keep the different-device rule.
+/// Only a weekly budget and a first contact are ever self-approved; a
+/// self-marked signature does not carry over to another kind, and a spend
+/// grant keeps the different-device rule.
 #[test]
 fn other_kinds_are_never_self_approved() {
     let f = Fixture::new(false, "local_first_run");
@@ -1498,4 +1499,268 @@ fn an_approved_weekly_budget_shows_in_the_spend_view_with_the_switch_off() {
     let room = row().and_then(|v| v.allowance).expect("shown with the switch off");
     assert_eq!(room.room_msat, 10_000_000 - 1_000_000, "the weekly room left");
     assert_eq!(room.ends_at, f.allowance().unwrap().terms.until);
+}
+
+// ---- The only owner device approves its own first contact -------------------
+
+const CONTACT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn first_contact(max_total_msat: u64) -> ApprovalRequest {
+    ApprovalRequest::FirstContact {
+        recipient: CONTACT.into(),
+        max_total_msat,
+        budget_msat: None,
+    }
+}
+
+impl Fixture {
+    /// The box's only owner device, with the weekly budget it approved itself
+    /// and one window open under it: 10 sats per payment.
+    fn only_owner_with_window() -> Self {
+        let f = Fixture::new(false, "local_first_run");
+        let op = f.ask_self(weekly(10_000_000));
+        f.approve(&op).unwrap();
+        assert!(f.owner_window(1_000_000));
+        f
+    }
+
+    /// Spend the owner pairing's first-contact authority for `CONTACT`.
+    fn take_contact(&self) -> Option<u64> {
+        self.svc
+            .take_first_contact(&self.owner.client_id, self.owner.epoch, CONTACT)
+            .map(|authority| authority.max_total_msat)
+    }
+}
+
+/// One owner device: writing to a new contact is approved on that device, for
+/// that contact, once.
+#[test]
+fn the_only_owner_device_approves_its_own_first_contact_once() {
+    let f = Fixture::only_owner_with_window();
+    let op = f.ask_self(first_contact(5_000));
+    assert!(op.operation.self_approval);
+    assert!(op.approval_message.contains("\nkind:first_contact\n"));
+    assert!(op.approval_message.ends_with("\nself_approval:true"));
+    // Its own device finds it, as it finds its weekly budget.
+    assert!(f
+        .svc
+        .owner_pending_approvals(&f.owner.client_id, f.owner.epoch, &f.key_id)
+        .unwrap()
+        .iter()
+        .any(|v| v.operation.op_id == op.operation.op_id));
+    assert_eq!(f.take_contact(), None, "nothing before the signature");
+    assert_eq!(f.approve(&op).unwrap().status, "consumed");
+    {
+        let inner = f.svc.lock();
+        let contact = inner.first_contact.get(&f.owner.client_id).unwrap();
+        assert_eq!(contact.grant.recipient, CONTACT);
+        assert_eq!(contact.grant.granted_by, Some(format!("device:{}", f.key_id)));
+        assert!(contact.grant.expires_at <= now() + 120);
+        assert!(contact.owner_approval.is_some(), "the signed receipt is kept");
+    }
+    // Another contact gets nothing from it, and this one is paid once.
+    assert!(f
+        .svc
+        .take_first_contact(&f.owner.client_id, f.owner.epoch, &"bb".repeat(32))
+        .is_none());
+    let f = Fixture::only_owner_with_window();
+    f.approve(&f.ask_self(first_contact(5_000))).unwrap();
+    assert_eq!(f.take_contact(), Some(5_000));
+    assert_eq!(f.take_contact(), None);
+}
+
+/// The signature approves one operation once. Neither it nor the spent
+/// authority comes back.
+#[test]
+fn a_first_contact_self_approval_cannot_be_replayed() {
+    let f = Fixture::only_owner_with_window();
+    let op = f.ask_self(first_contact(5_000));
+    let signature = f.sign(&op);
+    let approve = |op_id: &str, signature: &str| {
+        f.svc
+            .approve_owner_request(&f.owner.client_id, f.owner.epoch, op_id, &f.key_id, signature)
+    };
+    approve(&op.operation.op_id, &signature).unwrap();
+    assert_eq!(f.take_contact(), Some(5_000));
+    // The same signed approval again: refused, and it re-arms nothing.
+    assert!(matches!(
+        approve(&op.operation.op_id, &signature),
+        Err(ApprovalError::Pairing(PairingError::BadProof))
+    ));
+    assert_eq!(f.take_contact(), None);
+    // A new request for the same contact and amount has its own nonce: the
+    // old signature does not approve it.
+    let next = f.ask_self(first_contact(5_000));
+    assert!(next.operation.self_approval);
+    assert_ne!(next.approval_message, op.approval_message);
+    assert!(approve(&next.operation.op_id, &signature).is_err());
+    assert_eq!(f.take_contact(), None);
+    assert_eq!(
+        f.svc
+            .owner_approval_status(&f.owner.client_id, f.owner.epoch, &next.operation.op_id)
+            .unwrap()
+            .status,
+        "pending"
+    );
+    // Signed without the marker line, it does not verify either.
+    let mut unmarked = next.operation.clone();
+    unmarked.self_approval = false;
+    let forged = hex::encode(
+        f.key
+            .sign(&ring::rand::SystemRandom::new(), unmarked.message().as_bytes())
+            .unwrap()
+            .as_ref(),
+    );
+    assert!(approve(&next.operation.op_id, &forged).is_err());
+    assert_eq!(f.take_contact(), None);
+}
+
+/// A pairing that does not hold the box's only owner device key never
+/// approves its own first contact; the owner device approves it for it, as
+/// before.
+#[test]
+fn a_device_without_the_only_owner_key_cannot_approve_its_own_first_contact() {
+    // The control: the owner device itself may.
+    let f = Fixture::only_owner_with_window();
+    assert!(f.ask_self(first_contact(5_000)).operation.self_approval);
+
+    // A paired device with no owner key, spending under a budget the owner
+    // device approved for it.
+    let f = Fixture::new(false, "local_first_run");
+    f.approve(&f.ask(weekly(10_000_000)).unwrap()).unwrap();
+    assert!(f.window(1_000_000));
+    let op = f.ask(first_contact(5_000)).unwrap();
+    assert!(!op.operation.self_approval);
+    assert!(!op.approval_message.contains("self_approval"));
+    let take = || f.svc.take_first_contact(&f.requester.client_id, f.requester.epoch, CONTACT);
+    // It cannot use the owner's key as its own, nor a key of its own that no
+    // owner approved, nor sign a self-marked copy of the operation.
+    let mut marked = op.operation.clone();
+    marked.self_approval = true;
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let own = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let own_id = device::key_id_for(own.public_key().as_ref());
+    for message in [op.approval_message.clone(), marked.message()] {
+        let by_own = hex::encode(own.sign(&rng, message.as_bytes()).unwrap().as_ref());
+        let by_owner = hex::encode(f.key.sign(&rng, message.as_bytes()).unwrap().as_ref());
+        for (key_id, signature) in [(&own_id, &by_own), (&f.key_id, &by_owner), (&f.key_id, &by_own)] {
+            assert!(f
+                .svc
+                .approve_owner_request(
+                    &f.requester.client_id,
+                    f.requester.epoch,
+                    &op.operation.op_id,
+                    key_id,
+                    signature
+                )
+                .is_err());
+            assert!(take().is_none());
+        }
+    }
+    // The owner device approves it from its own pairing.
+    f.approve(&op).unwrap();
+    assert!(take().is_some());
+
+    // Two owner devices: neither approves its own; the other one does.
+    let f = Fixture::new(false, "local_first_run");
+    let (other, other_id) = f.add_owner_key(&f.requester);
+    f.set_history(&[&f.key_id.clone(), &other_id], None);
+    let by_other = |op: &ApprovalView| {
+        let signature = hex::encode(
+            other
+                .sign(&ring::rand::SystemRandom::new(), op.approval_message.as_bytes())
+                .unwrap()
+                .as_ref(),
+        );
+        f.svc.approve_owner_request(
+            &f.requester.client_id,
+            f.requester.epoch,
+            &op.operation.op_id,
+            &other_id,
+            &signature,
+        )
+    };
+    by_other(&f.ask_self(weekly(10_000_000))).unwrap();
+    assert!(f.owner_window(1_000_000));
+    let op = f.ask_self(first_contact(5_000));
+    assert!(!op.operation.self_approval);
+    assert!(matches!(f.approve(&op), Err(ApprovalError::Pairing(PairingError::BadProof))));
+    assert_eq!(f.take_contact(), None);
+    by_other(&op).unwrap();
+    assert_eq!(f.take_contact(), Some(5_000));
+}
+
+/// A second owner device enrolled, or an owner key change, between the
+/// request and the signature: the self approval no longer applies.
+#[test]
+fn a_first_contact_self_approval_is_rechecked_when_it_is_signed() {
+    let f = Fixture::only_owner_with_window();
+    let op = f.ask_self(first_contact(5_000));
+    assert!(op.operation.self_approval);
+    f.set_history(&[&f.key_id.clone()], Some(100));
+    assert!(cooldown(f.approve(&op)).is_some());
+    assert_eq!(f.take_contact(), None);
+
+    let f = Fixture::only_owner_with_window();
+    let op = f.ask_self(first_contact(5_000));
+    let (_, other_id) = f.add_owner_key(&f.requester);
+    f.set_history(&[&f.key_id.clone(), &other_id], None);
+    assert!(matches!(f.approve(&op), Err(ApprovalError::Pairing(PairingError::BadProof))));
+    assert_eq!(f.take_contact(), None);
+}
+
+/// The caps a first contact already has hold for a self approval: the
+/// approved total, 100 sats, and the per-payment term of the open window.
+#[test]
+fn a_first_contact_self_approval_cannot_exceed_the_caps() {
+    let f = Fixture::only_owner_with_window();
+    // Above 100 sats: not even a request.
+    assert!(matches!(
+        f.svc
+            .request_owner_approval(&f.owner.client_id, f.owner.epoch, first_contact(100_001)),
+        Err(PairingError::Malformed(_))
+    ));
+    // Above the window's 10 sats per payment: signed, still refused, nothing
+    // issued and the request left pending.
+    for above in [10_001, 50_000, 100_000] {
+        let op = f.ask_self(first_contact(above));
+        assert!(op.operation.self_approval);
+        assert!(matches!(
+            f.approve(&op),
+            Err(ApprovalError::Budget(BudgetRefusal::PerCall { max_msat: 10_000 }))
+        ));
+        assert_eq!(f.take_contact(), None);
+    }
+    // Above what the window has left.
+    let f = Fixture::only_owner_with_window();
+    let op = f.ask_self(first_contact(10_000));
+    {
+        let mut inner = f.svc.lock();
+        let budget = inner
+            .file
+            .grants
+            .iter_mut()
+            .filter(|g| g.client_id == f.owner.client_id)
+            .filter_map(|g| g.budget.as_mut())
+            .next_back()
+            .unwrap();
+        budget.used_msat = budget.budget_msat - 9_999;
+    }
+    assert!(matches!(
+        f.approve(&op),
+        Err(ApprovalError::Budget(BudgetRefusal::Total { remaining_msat: 9_999 }))
+    ));
+    assert_eq!(f.take_contact(), None);
+    // At the cap: issued for exactly the signed total, never more.
+    let f = Fixture::only_owner_with_window();
+    f.approve(&f.ask_self(first_contact(10_000))).unwrap();
+    assert_eq!(f.take_contact(), Some(10_000));
+    // No live window: no first contact to approve at all.
+    let f = Fixture::new(false, "local_first_run");
+    assert!(matches!(
+        f.svc
+            .request_owner_approval(&f.owner.client_id, f.owner.epoch, first_contact(5_000)),
+        Err(PairingError::NotGrantable(_))
+    ));
 }
