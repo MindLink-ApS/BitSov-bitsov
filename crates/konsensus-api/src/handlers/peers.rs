@@ -299,7 +299,7 @@ pub async fn admit_peer(
 
 /// Network I/O never holds the registry lock. Revalidate the admission before
 /// installing retries, serialized with DELETE and replacement admissions.
-async fn dial_and_supervise(
+pub(crate) async fn dial_and_supervise(
     state: &Arc<AppState>,
     entry: &PeerEntry,
     generation: u64,

@@ -5,6 +5,14 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- `POST /api/v1/invites/accept` now dials the inviter at once, at the address
+  the signed invite carries, on the same path as `POST /peers/{id}/connect`
+  (first dial, then supervised retries). Before, both sides were whitelisted
+  but nobody connected until that second call. The accept still answers `202`
+  as soon as it is stored: it does not wait for the dial, and an inviter that
+  cannot be reached right now does not fail it. An invite without a dialable
+  socket address is accepted as before, with no dial. The inviter needs no
+  change: it learns of the accept as the invitee's inbound connection.
 - A node now answers a `PriceQuery`, and accepts the price answer, from a
   peer it already holds an E2EE session with, even on a fresh unpaid
   connection. After a reconnect, paid chat to such a contact is priced again
