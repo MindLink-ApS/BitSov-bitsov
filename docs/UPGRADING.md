@@ -22,12 +22,21 @@ A running node does not print its release on start. Builds that include #540
 version, `2`. On rc22 and earlier, check the
 binary with `--version`.
 
-## Unreleased: pairing storage v9
+## rc26 → rc27
 
-The first start writes the pairing store as **v9**: it adds the owner device key
-history and weekly budgets approved by an owner device. Older binaries refuse a
-v9 store instead of dropping them; back up `pairing/clients.json` before
-upgrading and roll forward.
+rc27 adds no SQL migration, but its first start writes the pairing store as
+**v9** (#696). End calls and reconcile pending payments using their existing
+operation IDs before stopping BitSov. Take a consistent backup of the complete
+data directory, including `pairing/clients.json`, and, when used, the
+PostgreSQL database. Verify the future signed artifact, stage it beside the
+retained binary, and check that `--version` reports `konsensus 0.3.0-rc27`.
+Switch the binary and restart with the same config, data and normal owner
+controls. Do not re-run `init`.
+
+**Pairing storage v9.** The v9 store adds the owner device key history and
+weekly budgets approved by an owner device. rc26 and older binaries refuse a v9
+store ("written by a newer node") instead of dropping them, so this is the
+rollback limit of rc27: keep the backup and roll forward.
 
 On a box started with `[pairing] unattended_device_approvals = true`, the first
 start after the upgrade begins a 3-day pause of device approvals: the store did
@@ -39,6 +48,60 @@ sealed with a key derived from the owner key; a start without device approvals
 cannot seal them, so if such a start changes them, the next start with device
 approvals pauses in full or removes the weekly budget (the owner approves a new
 one). See [password input](operations/password-input.md#unattended-box-device-approvals-from-a-stored-password).
+A fresh `konsensus init` now writes `unattended_device_approvals = true` (not
+for the cloud tier); existing configs without the line keep it off.
+
+**New settings.** Both are optional; an rc26 binary refuses a config that sets
+either, so remove them before any rc26 binary reads the config.
+
+- `[calls] max_renewed_call_minutes` (1 to 240, default 120) caps the minutes
+  one call may last once a paired app renews its hold through the new
+  `POST /api/v1/calls/renew` (#697, #699). A renewal past it is refused with
+  `call_total_cap`.
+- `[payments] allow_unbound_invoice_payee` (off by default; only a literal
+  `true` turns it on) (#769). See the payee binding below.
+
+**Mainnet start refusals.** On mainnet, `start` now refuses, with
+`mainnet_liquidity_not_allowed` and whatever `allow_mainnet` says, an enabled
+`[lightning.lsps2_service]`, a `[lightning.liquidity]` provider that is enabled,
+selected or trusted without our anchor reserve (`trust_no_reserve`), and an
+enabled `[starter]` or `[starter_hub]` (#793, #795). Signet and regtest are
+unchanged. Remove those settings before a mainnet start.
+
+**Contacts on older nodes.** Every invoice an rc27 node issues to a peer
+carries an optional `payee_binding`, and `LightningInfo` carries optional
+route hops and an optional Lightning key proof (`ln_key_sig`) (#720, #769);
+older nodes ignore the new fields. An rc27 payer pays a contact's invoice only
+to a Lightning key the contact's identity signed: an invoice without a binding
+is paid only to a signed key already on record, otherwise it is refused with
+503 ("contact must update") and nothing is paid (#769). Upgrade both ends of a
+pair. Turn on `[payments] allow_unbound_invoice_payee` only for contacts that
+cannot update yet; it lets a missing binding through, logged and counted, and
+never an invalid binding or a different payee.
+
+**Owner-visible behaviour.** A paid message, file or calendar send is priced at
+the recipient's price, never this node's own tariff: compose asks the contact,
+and with no answer refuses with HTTP 409 `peer_price_unknown` and nothing paid
+(#728, #742, #792). A single-recipient chat to a contact that has not admitted
+this link pays the contact's signed admission quote by invoice, within the
+caller's caps or grant (#785); the owner's uncapped send keeps the 409. Send
+replies carry `paid`, true only when money settled (#802). Token scope `read`
+is split into `wallet_read` and `messages_read`; an existing non-agent token
+that holds `read` keeps both (#807). A removed contact no longer comes back
+after a restart (#809), and a `bitcoind` node no longer reports `money_ready`
+false on a quiet chain (#810). A call offer may set the optional
+`max_total_hold_msat` (#811).
+
+**From rc25 or older.** The `v0.3.0-rc26` tag includes migration **043**
+(held delivery, #671), although the rc25 → rc26 section below says rc26 adds
+none. First start of rc27 on rc25 data applies 043 once, on SQLite and
+PostgreSQL. There is no down migration and no rollback to rc25 on that data has
+been rehearsed. From rc24 or older, the rc25 migrations 040, 041 and 042 run
+first; follow [rc25 → rc26](#rc25--rc26) and [rc24 → rc25](#rc24--rc25) as
+well.
+
+Prefer rolling forward. No rc27 → rc26 retained-node rollback rehearsal is
+recorded. Existing [rollback constraints](#rollback-constraints) remain.
 
 ## rc25 → rc26
 
