@@ -446,11 +446,38 @@ requester at its epoch, and that no owner key was added or removed in the last
 3 days on **any** start (HTTP 409 `approval_key_cooldown`). The limits are
 those of every weekly budget. With two or more owner devices nothing is marked
 and a different device must approve; a self-marked operation can only be
-approved by its requester, and other kinds are never self-approved (HTTP 403).
+approved by its requester, and no kind but `weekly_budget` and `first_contact`
+(next section) is ever self-approved (HTTP 403).
 A self-approved budget opens windows only while its device is still the only
 owner device and no key-change pause is running, and the window it already
 opened stops paying with the store write that enrolls a second owner device
 or starts such a pause.
+
+### One owner device approves its own first contact
+
+`owner_device_approval_first_contact_self_v1` advertises this. The same rule,
+for one more kind: on a box with **exactly one** owner device key, a
+`first_contact` request from the pairing that holds it is marked
+`self_approval: true`, its message ends with the `self_approval:true` line,
+and that device approves it on the same route with its own key. Without this,
+an owner with a single device could write to a new contact only from the
+console.
+
+Nothing else about a first contact changes. It still needs the pairing's live
+spend grant (for a single device, the window its weekly budget opened). The
+authority issued is for the one recipient named in the signed message, at most
+the signed total, at most 100 sats and at most the grant's per-payment term;
+it is used once and lapses after 120 seconds. The grant's remaining budget,
+recipient caps and breakers apply when it is approved and again when it is
+spent. The signature is over the node's nonce and expiry and is consumed with
+the operation, so it approves that operation once. The owner-device and
+key-change checks are those of the weekly budget above, made when the request
+is created and again when it is signed (HTTP 403, or 409
+`approval_key_cooldown`).
+
+A pairing that does not hold the box's only owner device key is never marked:
+its first contact is approved by an owner device on another pairing, as
+before. `spend_grant` and `breaker_reset` are never self-approved.
 
 To decide whether to offer it, read `owner_device_count` (1) and
 `self_approval_cooldown_until` (null) in `GET /pair/device-keys`, then trust
