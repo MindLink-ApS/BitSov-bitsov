@@ -16,6 +16,7 @@ struct Backend {
     outcome: u8,
     connected: std::sync::atomic::AtomicBool,
     fail_channel_read: std::sync::atomic::AtomicBool,
+    synced: std::sync::atomic::AtomicBool,
 }
 #[async_trait]
 impl LightningProvider for Backend {
@@ -42,7 +43,7 @@ impl LightningProvider for Backend {
         Ok(0)
     }
     async fn is_available(&self) -> bool {
-        true
+        self.synced.load(Ordering::SeqCst)
     }
     fn starter_network(&self) -> Option<String> {
         Some("regtest".into())
@@ -156,6 +157,7 @@ async fn setup(outcome: u8) -> (StarterHub, Arc<Backend>, NodeId) {
         outcome,
         connected: std::sync::atomic::AtomicBool::new(true),
         fail_channel_read: std::sync::atomic::AtomicBool::new(false),
+        synced: std::sync::atomic::AtomicBool::new(true),
     });
     let hub = StarterHub {
         request_windows: Default::default(),
@@ -488,6 +490,7 @@ async fn newcomer_replays_timeout_without_duplicate_hub_open_and_waits_for_push(
         outcome: 0,
         connected: std::sync::atomic::AtomicBool::new(true),
         fail_channel_read: std::sync::atomic::AtomicBool::new(false),
+        synced: std::sync::atomic::AtomicBool::new(true),
     });
     let audit_dir = tempfile::tempdir().unwrap();
     let newcomer = StarterNewcomer {
@@ -635,6 +638,7 @@ async fn newcomer_fixture(
         outcome: 0,
         connected: std::sync::atomic::AtomicBool::new(true),
         fail_channel_read: std::sync::atomic::AtomicBool::new(false),
+        synced: std::sync::atomic::AtomicBool::new(true),
     });
     let client = super::super::starter_newcomer::StarterNewcomer {
         audit_log: Arc::new(
@@ -1675,5 +1679,102 @@ async fn hub_whose_backend_is_not_up_yet_asks_the_newcomer_to_come_back() {
     assert!(hub.request_windows.lock().await.is_empty());
     assert_eq!(backend.verifications.load(Ordering::SeqCst), 0);
     assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    wrapper.shutdown().await.unwrap();
+}
+async fn wait_ready(wrapper: &konsensus_lightning::RecoveringLightning, ready: bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while wrapper.money_ready().await != ready {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("wrapper reaches the expected readiness");
+}
+#[tokio::test]
+async fn synchronizing_hub_answers_busy_without_spending_the_window() {
+    let (mut hub, backend, peer) = setup(3).await;
+    backend.synced.store(false, Ordering::SeqCst);
+    let wrapper = behind_startup_wrapper(Some(backend.clone())).await;
+    hub.lightning = wrapper.clone();
+    // The backend exists, so the starter network is known, but it is still
+    // synchronizing: channel and peer reads are not available yet.
+    assert_eq!(wrapper.starter_network().as_deref(), Some("regtest"));
+    wait_ready(&wrapper, false).await;
+    let id = uuid::Uuid::new_v4();
+    let reply = hub
+        .handle(peer, request(&hub, peer, id), Some(10))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &reply,
+            Frame::StarterStatus { state, reason: Some(reason), retry_after_unix: Some(70), .. }
+                if state == "refused" && reason == "hub_busy"
+        ),
+        "{reply:?}"
+    );
+    assert!(hub.storage.starter_grants().await.unwrap().is_empty());
+    assert!(hub.request_windows.lock().await.is_empty());
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    // Once ready, the newcomer's next request is served, not rate limited.
+    backend.synced.store(true, Ordering::SeqCst);
+    wait_ready(&wrapper, true).await;
+    let id = uuid::Uuid::new_v4();
+    let reply = hub
+        .handle(peer, request(&hub, peer, id), Some(80))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&reply, Frame::StarterStatus { state, reason: None, .. } if state == "received"),
+        "{reply:?}"
+    );
+    hub.tick(Some(80)).await.unwrap();
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    wrapper.shutdown().await.unwrap();
+}
+#[tokio::test]
+async fn hub_not_money_ready_is_busy_not_short_of_funds() {
+    let (hub, backend, peer) = setup(3).await;
+    // A backend that is not money ready is the hub's own state, not the
+    // newcomer's: no stored refusal, no window, and the next request is served.
+    backend.synced.store(false, Ordering::SeqCst);
+    let id = uuid::Uuid::new_v4();
+    let reply = hub
+        .handle(peer, request(&hub, peer, id), Some(10))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&reply, Frame::StarterStatus { state, reason: Some(reason), .. }
+            if state == "refused" && reason == "hub_busy"),
+        "{reply:?}"
+    );
+    assert!(hub.storage.starter_grants().await.unwrap().is_empty());
+    assert!(hub.request_windows.lock().await.is_empty());
+    backend.synced.store(true, Ordering::SeqCst);
+    let reply = hub
+        .handle(peer, request(&hub, peer, uuid::Uuid::new_v4()), Some(20))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&reply, Frame::StarterStatus { state, reason: None, .. } if state == "received"),
+        "{reply:?}"
+    );
+}
+#[tokio::test]
+async fn synchronizing_newcomer_waits_without_error_or_send_attempt() {
+    let (hub, _, peer) = setup(3).await;
+    let (mut client, db, backend) = newcomer_fixture(&hub, peer).await;
+    backend.synced.store(false, Ordering::SeqCst);
+    let wrapper = behind_startup_wrapper(Some(backend.clone())).await;
+    client.lightning = wrapper.clone();
+    wait_ready(&wrapper, false).await;
+    let id = newcomer_create(&client).await;
+    assert!(client.poll(100, true).await.unwrap().is_none());
+    let current = db.starter_request_current().await.unwrap().unwrap();
+    assert_eq!(current.request_id, id.to_string());
+    assert_eq!(current.send_attempts, 0);
+    backend.synced.store(true, Ordering::SeqCst);
+    wait_ready(&wrapper, true).await;
+    assert!(client.poll(200, true).await.unwrap().is_some());
     wrapper.shutdown().await.unwrap();
 }

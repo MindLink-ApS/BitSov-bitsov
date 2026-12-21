@@ -157,6 +157,12 @@ impl StarterHub {
         windows.insert(peer, last.unwrap_or(now));
         Ok(last.map(|last| last.saturating_add(600)))
     }
+    /// Lightning stopped being ready after this request opened its window.
+    /// Nothing was stored for it, so give the window back and ask for a retry.
+    async fn busy(&self, peer: NodeId, id: Uuid, now: i64) -> anyhow::Result<Frame> {
+        self.request_windows.lock().await.remove(&peer);
+        Ok(refusal(id, "hub_busy", Some(now + 60), None))
+    }
     /// `peer` comes from the privileged, authenticated Noise control event,
     /// never from a request field or the claimed Lightning key.
     pub async fn handle(
@@ -194,6 +200,11 @@ impl StarterHub {
         }
         if ln_pubkey.len() != 66 || ln_sig.len() > 1024 {
             return Ok(refusal(request_id, "ln_signature_invalid", None, None));
+        }
+        if !self.lightning.money_ready().await {
+            // The backend exists but is still synchronizing, so channel and peer
+            // reads would fail after the window opened. Same answer as no backend.
+            return Ok(refusal(request_id, "hub_busy", Some(now + 60), None));
         }
         let retry = self.throttle(peer, now).await?;
         let key = ln_pubkey.to_ascii_lowercase();
@@ -286,7 +297,10 @@ impl StarterHub {
             self.config.push_sats as i64,
             now,
         );
-        let channels = self.lightning.list_channels().await?;
+        let channels = match self.lightning.list_channels().await {
+            Err(LightningError::NotReady) => return self.busy(peer, request_id, now).await,
+            channels => channels?,
+        };
         let onb5 = self
             .storage
             .starter_has_served_invite(peer.as_bytes())
@@ -300,27 +314,30 @@ impl StarterHub {
         } else {
             None
         };
-        if deny.is_none()
-            && !self
-                .lightning
-                .list_peers()
-                .await?
+        if deny.is_none() {
+            let peers = match self.lightning.list_peers().await {
+                Err(LightningError::NotReady) => return self.busy(peer, request_id, now).await,
+                peers => peers?,
+            };
+            if !peers
                 .iter()
                 .any(|p| p.connected && p.pubkey.eq_ignore_ascii_case(&key))
-        {
-            deny = Some(("ln_peer_not_connected", Some(now + 600)));
+            {
+                deny = Some(("ln_peer_not_connected", Some(now + 600)));
+            }
         }
         let required = self.config.capacity_sats + self.config.max_funding_fee_sats + 25_000;
-        if deny.is_none()
-            && (!self.lightning.money_ready().await
-                || self
-                    .lightning
-                    .get_balance_breakdown()
-                    .await?
-                    .onchain_spendable_sats
-                    .is_none_or(|v| v < required))
-        {
-            deny = Some(("hub_insufficient_funds", Some(now + 3600)));
+        if deny.is_none() {
+            if !self.lightning.money_ready().await {
+                return self.busy(peer, request_id, now).await;
+            }
+            let balance = match self.lightning.get_balance_breakdown().await {
+                Err(LightningError::NotReady) => return self.busy(peer, request_id, now).await,
+                balance => balance?,
+            };
+            if balance.onchain_spendable_sats.is_none_or(|v| v < required) {
+                deny = Some(("hub_insufficient_funds", Some(now + 3600)));
+            }
         }
         if deny.is_none() {
             if let Some(safety) = self.lightning.channel_safety() {

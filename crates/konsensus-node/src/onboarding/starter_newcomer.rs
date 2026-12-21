@@ -3,7 +3,10 @@
 use super::starter_hub::canonical;
 use konsensus_api::handlers::starter_channel::StarterSettings;
 use konsensus_core::{
-    traits::{lightning::LightningProvider, transport::MessageTransport},
+    traits::{
+        lightning::{LightningError, LightningProvider},
+        transport::MessageTransport,
+    },
     NodeId,
 };
 use konsensus_message::{wire::Frame, NoiseTransport};
@@ -184,7 +187,12 @@ impl StarterNewcomer {
         if r.terminal() {
             return Ok(r);
         }
-        let channels = self.lightning.list_channels().await?;
+        let channels = match self.lightning.list_channels().await {
+            // Still synchronizing: nothing can be observed yet, so leave the
+            // request as it is. Sending waits for readiness as well.
+            Err(LightningError::NotReady) => return Ok(r),
+            channels => channels?,
+        };
         let peers: Vec<_> = channels
             .iter()
             .filter(|c| c.peer_pubkey.eq_ignore_ascii_case(&r.hub_ln_pubkey))
