@@ -1579,3 +1579,101 @@ async fn newcomer_prunes_missing_audit_requests_on_reconcile() {
     client.poll(100, false).await.unwrap();
     assert!(client.audit_log.starter_pending().is_empty());
 }
+
+/// The node hands the hub its Lightning backend inside the offline-startup
+/// wrapper. A bare backend proves nothing about a hub as it is shipped.
+async fn behind_startup_wrapper(
+    backend: Option<Arc<Backend>>,
+) -> Arc<konsensus_lightning::RecoveringLightning> {
+    Arc::new(
+        konsensus_lightning::RecoveringLightning::new(
+            move || {
+                let backend = backend.clone();
+                async move {
+                    match backend {
+                        Some(backend) => Ok(backend as Arc<dyn LightningProvider>),
+                        None => Err(LightningError::ChainSourceUnavailable {
+                            network: "regtest".into(),
+                            service: "fixture".into(),
+                            attempts: 1,
+                            elapsed_ms: 0,
+                            cause: "offline fixture".into(),
+                        }),
+                    }
+                }
+            },
+            RoutingFeePolicy::default(),
+        )
+        .await
+        .unwrap(),
+    )
+}
+#[tokio::test]
+async fn hub_admits_opens_and_sees_ready_through_the_startup_wrapper() {
+    let (mut hub, backend, peer) = setup(3).await;
+    let wrapper = behind_startup_wrapper(Some(backend.clone())).await;
+    hub.lightning = wrapper.clone();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !wrapper.money_ready().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("wrapped backend becomes ready");
+    let id = uuid::Uuid::new_v4();
+    let reply = hub.handle(peer, request(&hub, peer, id), Some(10)).await.unwrap();
+    assert!(
+        matches!(&reply, Frame::StarterStatus { state, reason: None, .. } if state == "received"),
+        "{reply:?}"
+    );
+    assert_eq!(backend.verifications.load(Ordering::SeqCst), 1);
+    hub.tick(Some(10)).await.unwrap();
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(hub.storage.starter_grants().await.unwrap()[0].state, "opening");
+    backend.channels.lock().unwrap().push(ChannelInfo {
+        is_outbound: None,
+        is_announced: None,
+        is_channel_ready: None,
+        local_reserve_msat: None,
+        initial_push_msat: None,
+        channel_id: "ab".repeat(32),
+        user_channel_id: Some("1".into()),
+        funding_txo: Some(format!("{}:0", "cd".repeat(32))),
+        peer_pubkey: "02".repeat(33),
+        capacity_msat: 100_000_000,
+        local_balance_msat: 90_000_000,
+        outbound_capacity_msat: None,
+        remote_balance_msat: 10_000_000,
+        active: true,
+        short_channel_id: None,
+    });
+    hub.tick(Some(20)).await.unwrap();
+    assert_eq!(hub.storage.starter_grants().await.unwrap()[0].state, "ready");
+    // One open, however often the worker looks again.
+    hub.tick(Some(40)).await.unwrap();
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    wrapper.shutdown().await.unwrap();
+}
+#[tokio::test]
+async fn hub_whose_backend_is_not_up_yet_asks_the_newcomer_to_come_back() {
+    let (mut hub, backend, peer) = setup(3).await;
+    let wrapper = behind_startup_wrapper(None).await;
+    hub.lightning = wrapper.clone();
+    let id = uuid::Uuid::new_v4();
+    let reply = hub.handle(peer, request(&hub, peer, id), Some(10)).await.unwrap();
+    assert!(
+        matches!(
+            &reply,
+            Frame::StarterStatus { state, reason: Some(reason), retry_after_unix: Some(70), .. }
+                if state == "refused" && reason == "hub_busy"
+        ),
+        "{reply:?}"
+    );
+    // Nothing reserved, stored, verified or throttled: the retry starts clean.
+    hub.tick(Some(10)).await.unwrap();
+    assert!(hub.storage.starter_grants().await.unwrap().is_empty());
+    assert!(hub.request_windows.lock().await.is_empty());
+    assert_eq!(backend.verifications.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    wrapper.shutdown().await.unwrap();
+}

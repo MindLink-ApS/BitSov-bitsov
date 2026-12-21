@@ -5,6 +5,16 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- Starter channels now work in the shipped node on signet and regtest. The
+  starter capability and the peer and channel calls it needs reach embedded
+  Lightning through the startup wrapper; before, a newcomer's request answered
+  `400 network_not_allowed` and a hub refused every request. Any other network
+  still reads as "no starter". A hub whose Lightning backend is not up yet
+  answers `hub_busy` with a retry time instead of `network_mismatch`.
+- `[starter_hub] enabled = true` now refuses to start unless `[lightning]` has
+  `hub_only_channels = false` and `forward_to_private_channels = true`
+  (`starter_hub_requires_lightning_settings`, naming what is missing). Without
+  them a hub granted channels it then refused to open or to route through.
 - A node now answers a `PriceQuery`, and accepts the price answer, from a
   peer it already holds an E2EE session with, even on a fresh unpaid
   connection. After a reconnect, paid chat to such a contact is priced again

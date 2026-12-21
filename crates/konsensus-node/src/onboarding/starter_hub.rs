@@ -179,6 +179,13 @@ impl StarterHub {
         if !self.config.enabled {
             return Ok(refusal(request_id, "starter_disabled", None, None));
         }
+        if self.lightning.starter_network().is_none() {
+            // A started hub runs embedded Lightning on a test network (startup
+            // validation), so no starter network means its backend is not up
+            // yet. That is not the newcomer's mistake: ask it to come back.
+            // Nothing is stored and no attempt window is opened.
+            return Ok(refusal(request_id, "hub_busy", Some(now + 60), None));
+        }
         if !self.network_allowed() || network != self.network {
             return Ok(refusal(request_id, "network_mismatch", None, None));
         }

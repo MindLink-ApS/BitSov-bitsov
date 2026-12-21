@@ -162,3 +162,99 @@ async fn withdrawal_during_replay_cannot_resurrect_a_proven_share() {
     );
     p.shutdown().await.unwrap();
 }
+
+/// What the starter hub and newcomer ask of a Lightning backend.
+struct StarterBackend(&'static str);
+#[async_trait]
+impl LightningProvider for StarterBackend {
+    async fn create_invoice(&self, _: u64, _: &str, _: u32) -> Result<Invoice, LightningError> {
+        unreachable!()
+    }
+    async fn pay_invoice(&self, _: &str) -> Result<PaymentDetails, LightningError> {
+        unreachable!()
+    }
+    async fn get_payment_status(&self, _: &str) -> Result<PaymentDetails, LightningError> {
+        unreachable!()
+    }
+    async fn get_balance_msat(&self) -> Result<u64, LightningError> {
+        Ok(0)
+    }
+    async fn is_available(&self) -> bool {
+        true
+    }
+    fn starter_network(&self) -> Option<String> {
+        Some(self.0.into())
+    }
+    async fn verify_message(&self, _: &[u8], sig: &str, _: &str) -> Result<bool, LightningError> {
+        Ok(sig == "good")
+    }
+    async fn connect_peer(&self, _: &str, _: &str, _: bool) -> Result<(), LightningError> {
+        Ok(())
+    }
+    async fn list_peers(&self) -> Result<Vec<LightningPeer>, LightningError> {
+        Ok(vec![LightningPeer {
+            pubkey: "02".repeat(33),
+            address: String::new(),
+            connected: true,
+        }])
+    }
+    async fn suppress_peer_address(&self, _: &str) -> Result<(), LightningError> {
+        Ok(())
+    }
+    async fn channel_is_ready(&self, _: &str) -> Result<bool, LightningError> {
+        Ok(true)
+    }
+}
+async fn wrapped(network: &'static str) -> RecoveringLightning {
+    RecoveringLightning::new(
+        move || async move { Ok(Arc::new(StarterBackend(network)) as Arc<dyn LightningProvider>) },
+        RoutingFeePolicy::default(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn starter_network_reaches_the_backend_on_test_networks_only() {
+    for (network, starter) in [
+        ("signet", Some("signet")),
+        ("regtest", Some("regtest")),
+        ("bitcoin", None),
+        ("testnet", None),
+    ] {
+        let p = wrapped(network).await;
+        assert_eq!(p.starter_network().as_deref(), starter, "{network}");
+    }
+    // No backend yet (the chain source was down at start): no starter.
+    let p = offline_wallet(Default::default()).await;
+    assert_eq!(p.starter_network(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn starter_peer_and_channel_calls_reach_the_backend_once_money_is_ready() {
+    let p = wrapped("signet").await;
+    // Still synchronizing: a signature check answers, peer and channel work waits.
+    assert!(!p.money_ready().await);
+    assert!(p.verify_message(b"m", "good", "k").await.unwrap());
+    assert!(!p.verify_message(b"m", "bad", "k").await.unwrap());
+    assert!(matches!(p.list_peers().await, Err(LightningError::NotReady)));
+    assert!(matches!(
+        p.connect_peer("k", "a", true).await,
+        Err(LightningError::NotReady)
+    ));
+    assert!(matches!(
+        p.suppress_peer_address("k").await,
+        Err(LightningError::NotReady)
+    ));
+    assert!(matches!(
+        p.channel_is_ready("c").await,
+        Err(LightningError::NotReady)
+    ));
+    while !p.money_ready().await {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(p.list_peers().await.unwrap()[0].connected);
+    p.connect_peer("k", "a", true).await.unwrap();
+    p.suppress_peer_address("k").await.unwrap();
+    assert!(p.channel_is_ready("c").await.unwrap());
+}

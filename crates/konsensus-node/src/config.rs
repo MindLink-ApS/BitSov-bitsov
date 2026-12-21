@@ -2100,7 +2100,37 @@ impl NodeConfig {
                 .channel_capacity_limits()
                 .map(|l| l.max_channel_capacity_sats),
             lockable,
-        )
+        )?;
+        // A hub opens a channel to each invited newcomer and carries their
+        // payments over those unannounced channels. Both are owner opt-ins with
+        // their own risks, so they are named here, never switched on for the
+        // owner: a hub that starts without them would grant channels it then
+        // refuses to open or to route through.
+        if let (
+            true,
+            LightningConfig::Ldk {
+                hub_only_channels,
+                lsps2_service,
+                forward_to_private_channels,
+                ..
+            },
+        ) = (self.starter_hub.enabled, &self.lightning)
+        {
+            let mut missing = Vec::new();
+            if hub_only_channels.unwrap_or(!lsps2_service.enabled) {
+                missing.push("hub_only_channels = false");
+            }
+            if !forward_to_private_channels {
+                missing.push("forward_to_private_channels = true");
+            }
+            anyhow::ensure!(
+                missing.is_empty(),
+                "starter_hub_requires_lightning_settings: [starter_hub] enabled = true needs, \
+                 in [lightning]: {}",
+                missing.join(" and ")
+            );
+        }
+        Ok(())
     }
 
     /// Refuse `0.0.0.0`, `::`, and every other non-loopback owner API bind
