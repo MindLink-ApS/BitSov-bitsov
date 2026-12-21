@@ -1039,3 +1039,85 @@ fn chain_source_network_comes_from_the_lightning_network_setting() {
     };
     assert_eq!(mock.chain_source_network(), None);
 }
+
+/// A contact the store holds at `addr`, as an invite accept or a REST add
+/// writes it, seeded before the node boots: what a restart finds on disk.
+async fn seed_stored_contact(config: &NodeConfig, peer: konsensus_core::NodeId, addr: &str) {
+    let StorageConfig::Sqlite { path, .. } = &config.storage else {
+        unreachable!("test config is SQLite")
+    };
+    let storage = konsensus_storage::SqliteStorage::open(path).await.unwrap();
+    let mut stored = konsensus_storage::Peer::new(peer);
+    stored.address = Some(addr.to_string());
+    konsensus_storage::Storage::upsert_peer(&storage, &stored)
+        .await
+        .unwrap();
+}
+
+/// An accepted invite stores the inviter with the address the invite carried.
+/// After a restart the invitee dials it again on its own: the inviter never
+/// dials, so without this the contact stays unreachable.
+#[tokio::test]
+async fn stored_inviter_is_dialed_again_when_the_node_restarts() {
+    use konsensus_core::traits::transport::MessageTransport;
+    use konsensus_message::{NoiseTransport, TransportConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.network.listen_addr = "127.0.0.1:0".parse().unwrap();
+    let (_, inviter_identity) = konsensus_core::NodeIdentity::generate().unwrap();
+    let inviter_identity = Arc::new(inviter_identity);
+    let inviter_id = *inviter_identity.node_id();
+    let inviter = Arc::new(NoiseTransport::new(
+        inviter_identity,
+        TransportConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        },
+    ));
+    inviter.start_listener().await.unwrap();
+    let inviter_addr = inviter.listen_addr().unwrap().to_string();
+    seed_stored_contact(&config, inviter_id, &inviter_addr).await;
+
+    let node = KonsensusNode::from_config(config, None).await.unwrap();
+    let invitee_id = *node.node_id();
+    // What issuing the invite did on the inviter.
+    inviter.add_to_whitelist(&invitee_id).await;
+    node.start().await.unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !(node.transport().is_connected(&inviter_id).await
+            && inviter.is_connected(&invitee_id).await)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the restarted invitee dialed the stored inviter");
+    node.shutdown();
+}
+
+/// A stored address that names no single host is never dialed on start; a
+/// unicast one beside it is.
+#[tokio::test]
+async fn stored_contact_without_a_unicast_address_is_not_dialed_on_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.network.listen_addr = "127.0.0.1:0".parse().unwrap();
+    let peer = |b: u8| konsensus_core::NodeId::from_bytes([b; 32]);
+    seed_stored_contact(&config, peer(1), "224.0.0.1:9735").await;
+    seed_stored_contact(&config, peer(2), "255.255.255.255:9735").await;
+    seed_stored_contact(&config, peer(3), "[ff02::1]:9735").await;
+    seed_stored_contact(&config, peer(4), "[::ffff:224.0.0.1]:9735").await;
+    seed_stored_contact(&config, peer(5), "203.0.113.7:9735").await;
+
+    let node = KonsensusNode::from_config(config, None).await.unwrap();
+    node.start().await.unwrap();
+    let unsupervised = "supervision(endpoint,finished,contact,operations,quote_remaining)=None";
+    for b in 1..=4 {
+        let diagnostics = node.transport().reconnect_diagnostics(&peer(b)).await;
+        assert!(diagnostics.contains(unsupervised), "{diagnostics}");
+    }
+    let diagnostics = node.transport().reconnect_diagnostics(&peer(5)).await;
+    assert!(!diagnostics.contains(unsupervised), "{diagnostics}");
+    node.shutdown();
+}

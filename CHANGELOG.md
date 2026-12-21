@@ -13,6 +13,10 @@ also live on the corresponding GitHub pre-release pages.
   cannot be reached right now does not fail it. An invite without a dialable
   socket address is accepted as before, with no dial. The inviter needs no
   change: it learns of the accept as the invitee's inbound connection.
+  After a restart the invitee dials the stored inviter again, as it does
+  every saved contact with a stored address, whatever its `auto_connect`
+  flag. On start a stored address now gets the same check as that connect
+  route: a multicast or broadcast address is no longer dialed.
 - On a box with exactly one owner device, that device may approve its own
   first contact (`owner_device_approval_first_contact_self_v1`), as it already
   approves its own weekly budget: the operation says `self_approval`, the
