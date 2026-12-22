@@ -5,6 +5,14 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- That same app can create, accept and cancel invites
+  (`owner_device_approval_local_invites_v1`), so two people who each run a box
+  from their own computer can add each other. `POST /pair/approval-request`
+  takes `invite_create`, `invite_accept` and `invite_cancel`; the owner device
+  signs the act, the other node, the address and the end, and the node carries
+  out that one act once. Only the app on the box's own machine that holds the
+  only owner device key can ask. No pairing gains `admin`; the owner's invite
+  routes are unchanged.
 - An app that runs its own box on the same machine can approve its own weekly
   budget and first contacts (`owner_device_approval_local_self_v1`), so it can
   write to a new contact without a second device or a terminal. On a

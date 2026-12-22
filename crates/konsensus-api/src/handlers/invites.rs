@@ -34,6 +34,7 @@ use konsensus_storage::{
 };
 
 use crate::error::ApiError;
+use crate::pairing::approval::{ApprovalRequest, InviteTerms};
 use crate::state::AppState;
 
 /// Maximum invite lifetime accepted by the issuance endpoint.
@@ -273,7 +274,11 @@ async fn revoke_invite(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let invite_id = Uuid::parse_str(&id)
+    cancel_invite(&state, &id).await.map(Json)
+}
+
+async fn cancel_invite(state: &AppState, id: &str) -> Result<serde_json::Value, ApiError> {
+    let invite_id = Uuid::parse_str(id)
         .map_err(|e| ApiError::BadRequest(format!("invalid invite id: {e}")))?;
 
     let now = std::time::SystemTime::now()
@@ -288,7 +293,7 @@ async fn revoke_invite(
         .map_err(|e| ApiError::Internal(format!("failed to revoke invite: {e}")))?;
 
     if revoked {
-        Ok(Json(serde_json::json!({ "revoked": true })))
+        Ok(serde_json::json!({ "revoked": true }))
     } else {
         Err(ApiError::NotFound(
             "invite not found or already revoked/accepted".into(),
@@ -302,6 +307,19 @@ async fn issue_invite(
     State(state): State<Arc<AppState>>,
     Json(req): Json<IssueInviteRequest>,
 ) -> Result<Json<IssueInviteResponse>, ApiError> {
+    create_invite(&state, &auth.node_id, req).await.map(Json)
+}
+
+/// The parts of an invite request that hold for this node at `now`.
+struct CheckedInvite {
+    invitee_pubkey: [u8; 32],
+    addr: String,
+    max_fee_rate_sat_per_vb: u32,
+    channel_open_intent_expiry_unix: u64,
+}
+
+/// Every refusal of an invite request that needs no storage and changes nothing.
+fn check_invite(state: &AppState, req: &IssueInviteRequest, now: u64) -> Result<CheckedInvite, ApiError> {
     let invitee_bytes = hex::decode(&req.invitee_pubkey)
         .map_err(|e| ApiError::BadRequest(format!("invalid invitee_pubkey hex: {e}")))?;
     let invitee_pubkey: [u8; 32] = invitee_bytes
@@ -312,14 +330,6 @@ async fn issue_invite(
             "invitee_pubkey must not match inviter pubkey".into(),
         ));
     }
-
-    // Source time once for both validation and the row's created_at. Propagate
-    // a broken clock as an Internal error rather than silently defaulting to
-    // 0 (which would mint a created_at=0 row — a data-integrity bug).
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| ApiError::Internal(format!("system clock before UNIX_EPOCH: {e}")))?
-        .as_secs();
 
     // Reject invites that would be dead-on-arrival or too long-lived.
     if req.expiry_unix <= now {
@@ -376,7 +386,39 @@ async fn issue_invite(
             req.expiry_unix
         )));
     }
-    if !invite_issue_rate_limiter().check_key(&auth.node_id) {
+    Ok(CheckedInvite {
+        invitee_pubkey,
+        addr,
+        max_fee_rate_sat_per_vb,
+        channel_open_intent_expiry_unix,
+    })
+}
+
+fn unix_now() -> Result<u64, ApiError> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| ApiError::Internal(format!("system clock before UNIX_EPOCH: {e}")))?
+        .as_secs())
+}
+
+/// Issue one invite. The caller has the owner's authority for it: the owner's
+/// own credential, or the owner device's signature over exactly this invite.
+async fn create_invite(
+    state: &AppState,
+    actor: &str,
+    req: IssueInviteRequest,
+) -> Result<IssueInviteResponse, ApiError> {
+    // Source time once for both validation and the row's created_at. Propagate
+    // a broken clock as an Internal error rather than silently defaulting to
+    // 0 (which would mint a created_at=0 row — a data-integrity bug).
+    let now = unix_now()?;
+    let CheckedInvite {
+        invitee_pubkey,
+        addr,
+        max_fee_rate_sat_per_vb,
+        channel_open_intent_expiry_unix,
+    } = check_invite(state, &req, now)?;
+    if !invite_issue_rate_limiter().check_key(actor) {
         return Err(ApiError::TooManyRequests(
             "invite issue rate limit exceeded".into(),
         ));
@@ -467,11 +509,11 @@ async fn issue_invite(
         .add_to_whitelist(&NodeId::from_bytes(invitee_pubkey))
         .await;
 
-    Ok(Json(IssueInviteResponse {
+    Ok(IssueInviteResponse {
         invite_id: invite_id.to_string(),
         invite_link: format!("bitsov://invite/{token}"),
         invite_token_b64: token,
-    }))
+    })
 }
 
 /// `POST /api/v1/invites/accept` — accept a signed invite token as invitee.
@@ -491,17 +533,18 @@ async fn accept_invite(
         )
             .into_response());
     }
+    let accepted = accept_token(&state, &req.token).await?;
+    Ok((StatusCode::ACCEPTED, Json(accepted)).into_response())
+}
 
+/// An invite token that is genuine, live at `now_unix` and names this node.
+fn verified_invite(state: &AppState, token: &str, now_unix: u64) -> Result<BitSovInvite, ApiError> {
     let invite_json = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&req.token)
+        .decode(token)
         .map_err(|e| ApiError::BadRequest(format!("invalid token base64: {e}")))?;
     let invite: BitSovInvite = konsensus_core::wire_json::from_slice(&invite_json)
         .map_err(|e| ApiError::BadRequest(format!("invalid token json: {e}")))?;
 
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| ApiError::Internal(format!("system clock before UNIX_EPOCH: {e}")))?
-        .as_secs();
     invite
         .verify(now_unix)
         .map_err(|e| ApiError::BadRequest(format!("invalid invite: {e}")))?;
@@ -510,7 +553,14 @@ async fn accept_invite(
     if invite.invitee_pubkey != this_pubkey {
         return Err(ApiError::BadRequest("wrong invitee".into()));
     }
+    Ok(invite)
+}
 
+/// Accept one invite: admit its inviter and dial them. The caller has the
+/// owner's authority for it, as for [`create_invite`].
+async fn accept_token(state: &Arc<AppState>, token: &str) -> Result<AcceptInviteResponse, ApiError> {
+    let now_unix = unix_now()?;
+    let invite = verified_invite(state, token, now_unix)?;
     let inviter_node_id = NodeId::from_bytes(invite.inviter_pubkey);
 
     // ATOMICITY ORDER FIX (AI review PR #84 finding #2):
@@ -661,7 +711,7 @@ async fn accept_invite(
         // takes: a dial that fails leaves the inviter supervised and retried,
         // one that finds the link already up keeps it, and a contact removed
         // or replaced meanwhile is not connected behind the owner's back.
-        let state = Arc::clone(&state);
+        let state = Arc::clone(state);
         tokio::spawn(async move {
             if super::peers::dial_and_supervise(&state, &entry, generation, true)
                 .await
@@ -673,17 +723,97 @@ async fn accept_invite(
         });
     }
 
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(AcceptInviteResponse {
-            inviter_pubkey: hex::encode(invite.inviter_pubkey),
-            channel_size_hint: invite.channel_size_hint_sats,
-            addr: invite.addr,
-            max_fee_rate_sat_per_vb: invite.max_fee_rate_sat_per_vb,
-            channel_open_intent_expiry_unix: invite.channel_open_intent_expiry_unix,
-        }),
-    )
-        .into_response())
+    Ok(AcceptInviteResponse {
+        inviter_pubkey: hex::encode(invite.inviter_pubkey),
+        channel_size_hint: invite.channel_size_hint_sats,
+        addr: invite.addr,
+        max_fee_rate_sat_per_vb: invite.max_fee_rate_sat_per_vb,
+        channel_open_intent_expiry_unix: invite.channel_open_intent_expiry_unix,
+    })
+}
+
+/// An owner-signed invite carries no channel terms: the app names a node, an
+/// address and an end, and the node's own defaults hold for the rest.
+fn signed_create(invitee_pubkey: &str, addr: &str, expiry_unix: u64) -> IssueInviteRequest {
+    IssueInviteRequest {
+        invitee_pubkey: invitee_pubkey.into(),
+        expiry_unix,
+        channel_size_hint_sats: None,
+        addr: addr.into(),
+        max_fee_rate_sat_per_vb: None,
+        channel_open_intent_expiry_unix: None,
+    }
+}
+
+/// What an invite operation does, read from the request itself (and, to
+/// cancel, from the stored invite) for the owner device to sign. Changes
+/// nothing; refuses what carrying it out would refuse.
+pub(super) async fn signed_terms(state: &AppState, request: &ApprovalRequest) -> Result<InviteTerms, ApiError> {
+    let now = unix_now()?;
+    match request {
+        ApprovalRequest::InviteCreate { invitee_pubkey, addr, expiry_unix } => {
+            let checked = check_invite(state, &signed_create(invitee_pubkey, addr, *expiry_unix), now)?;
+            Ok(InviteTerms {
+                peer: hex::encode(checked.invitee_pubkey),
+                address: checked.addr,
+                expiry_unix: *expiry_unix,
+                invite: "-".into(),
+            })
+        }
+        ApprovalRequest::InviteAccept { token } => {
+            let invite = verified_invite(state, token, now)?;
+            Ok(InviteTerms {
+                peer: hex::encode(invite.inviter_pubkey),
+                address: if invite.addr.is_empty() { "-".into() } else { invite.addr },
+                expiry_unix: invite.expiry_unix,
+                invite: blake3::hash(token.as_bytes()).to_hex().to_string(),
+            })
+        }
+        ApprovalRequest::InviteCancel { invite_id } => {
+            let id = Uuid::parse_str(invite_id)
+                .map_err(|e| ApiError::BadRequest(format!("invalid invite id: {e}")))?;
+            let invite = state
+                .storage
+                .list_invites_issued()
+                .await
+                .map_err(|e| ApiError::Internal(format!("failed to list invites: {e}")))?
+                .into_iter()
+                .find(|i| i.id == id && i.state == InviteState::Pending)
+                .ok_or_else(|| ApiError::NotFound("invite not found or already revoked/accepted".into()))?;
+            Ok(InviteTerms {
+                peer: hex::encode(invite.invitee_pubkey),
+                address: if invite.addr.is_empty() { "-".into() } else { invite.addr },
+                expiry_unix: invite.expiry_unix,
+                invite: id.to_string(),
+            })
+        }
+        _ => Err(ApiError::BadRequest("not an invite request".into())),
+    }
+}
+
+/// Carry out the one act the owner device just signed. The caller has already
+/// used the operation up, so this runs once per signature.
+pub(super) async fn carry_out(
+    state: &Arc<AppState>,
+    actor: &str,
+    request: &ApprovalRequest,
+) -> Result<serde_json::Value, ApiError> {
+    let json = |value: serde_json::Result<serde_json::Value>| {
+        value.map_err(|e| ApiError::Internal(format!("invite encoding failed: {e}")))
+    };
+    match request {
+        ApprovalRequest::InviteCreate { invitee_pubkey, addr, expiry_unix } => json(serde_json::to_value(
+            create_invite(state, actor, signed_create(invitee_pubkey, addr, *expiry_unix)).await?,
+        )),
+        ApprovalRequest::InviteAccept { token } => {
+            if !invite_accept_rate_limiter().check_key(actor) {
+                return Err(ApiError::TooManyRequests("invite accept rate limit exceeded".into()));
+            }
+            json(serde_json::to_value(accept_token(state, token).await?))
+        }
+        ApprovalRequest::InviteCancel { invite_id } => cancel_invite(state, invite_id).await,
+        _ => Err(ApiError::BadRequest("not an invite request".into())),
+    }
 }
 
 /// Registers inviter-side invite issuance routes.

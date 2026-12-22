@@ -505,8 +505,8 @@ POST /pair/approval/{op_id}/approve
 ```
 
 It takes only an operation the node marked `self_approval`: the caller's own
-`weekly_budget` or `first_contact`, on a box with exactly one owner device.
-The signed bytes, the limits and the checks at request and at signature are
+`weekly_budget` or `first_contact` (and the invite kinds of the next section),
+on a box with exactly one owner device. The signed bytes, the limits and the checks at request and at signature are
 those of the two sections above, run by the same code.
 
 Reaching the local API authorizes nothing, and neither does a paired token. The
@@ -553,6 +553,55 @@ limit (`per_call_max_msat` of a window, `per_act_max_msat` of an envelope) must
 cover the contact's call price plus the routing-fee ceiling, for the offer and
 for each block, and what is left of the grant must hold the offer, every block
 the call may last, and the closing signal.
+
+### Invites from an app on the box's own machine
+
+`owner_device_approval_local_invites_v1` advertises three more kinds. The
+owner's own invite routes need `admin`, which no pairing gets. This app asks for
+one act at a time instead, signs it, and the node carries out exactly that act:
+
+```http
+POST /pair/approval-request
+{"kind":"invite_create","terms":{"invitee_pubkey":"<64-hex node id>","addr":"<host:port>","expiry_unix":1798000000}}
+{"kind":"invite_accept","terms":{"token":"<invite token>"}}
+{"kind":"invite_cancel","terms":{"invite_id":"<invite id>"}}
+```
+
+The node checks the request as its invite routes do and answers with an
+operation marked `self_approval`. The base fields of its message use
+`grant_op:-`, `max_total_msat:0` and `-` for every other amount; `recipient` is
+the other node (whom we invite, or who invited us). After `expires_at` come:
+
+```text
+invite_address:{address the invite carries, or -}
+invite_expiry_unix:{when the invite ends, Unix seconds}
+invite:{- to create, BLAKE3 hex digest of the exact token to accept, invite id to cancel}
+self_approval:true
+```
+
+The structured operation repeats these as `invite: {peer, address, expiry_unix,
+invite}`. Show the person the node and address from there, not from the link. An
+address with a space, a control or a non-ASCII character is refused.
+
+Approve it on the local route above, within five minutes. The signature uses the
+operation up and the act runs at once. The answer is the operation plus
+`result`: what the owner's route for that act returns (`invite_id`,
+`invite_token_b64` and `invite_link`; or `inviter_pubkey`, `addr` and the rest;
+or `revoked`). If the act itself fails, the answer is its error and the operation
+stays used: ask again. Accepting the same invite again is safe.
+
+- Only the pairing without a tunnel key that holds the box's only owner device
+  key, on a `--local-owner-device` start, gets such an operation. Anyone else is
+  refused with HTTP 403 `local_app_required`, already when asking. These kinds
+  are never approved over a tunnel or by another device.
+- No pairing gains `admin` or any other scope, and nothing stays approved after
+  the act.
+- An invite created here names no channel size, fee rate or channel deadline.
+  The node's defaults hold, as for an invite that leaves them out.
+- Cancelling ends the invite. It does not remove the invited node from the
+  contacts it was admitted to when the invite was made.
+
+Listing needs no signature: `GET /invites` takes `read`.
 
 `GET /pair/grant` adds an `allowance` object whenever the pairing has one:
 `daily_msat`, `per_call_max_msat`, `until`, `set_by`, `set_at`,
