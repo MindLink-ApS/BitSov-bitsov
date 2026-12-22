@@ -205,9 +205,28 @@ async fn without_the_flag_a_node_outlives_its_parent_as_before() {
     assert!(!node.said().contains("PARENT_GONE"));
 }
 
+/// Every file below `dir` with its bytes and time. `init` has made them, the lock file included.
+fn contents(dir: &Path) -> std::collections::BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
+    let mut all = std::collections::BTreeMap::new();
+    let mut left = vec![dir.to_path_buf()];
+    while let Some(dir) = left.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                left.push(path);
+            } else {
+                let changed = path.metadata().unwrap().modified().unwrap();
+                all.insert(path.clone(), (std::fs::read(&path).unwrap(), changed));
+            }
+        }
+    }
+    all
+}
+
 #[test]
 fn a_pid_that_is_not_the_parent_is_refused_before_any_data_is_touched() {
     let (dir, config) = init();
+    let before = contents(dir.path());
     let start = |pid: String, config: &Path| {
         std::process::Command::new(env!("CARGO_BIN_EXE_konsensus"))
             .args(["start", "--exit-with-parent", &pid, "--config"])
@@ -226,7 +245,11 @@ fn a_pid_that_is_not_the_parent_is_refused_before_any_data_is_touched() {
     other.wait().unwrap();
     assert_eq!(refused.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("parent_mismatch"));
-    assert!(!dir.path().join("STATE_GENERATION.lock").exists());
+    assert_eq!(
+        contents(dir.path()),
+        before,
+        "nothing opened for writing, not even node.log"
+    );
     // 0 and 1 can never be an app: every orphan's parent is 1.
     for pid in ["0", "1"] {
         assert_eq!(start(pid.into(), &config).status.code(), Some(2), "{pid}");
