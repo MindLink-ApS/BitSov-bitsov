@@ -164,6 +164,7 @@ impl BitcoindChainSource {
 
 		let mut backoff = CHAIN_POLLING_INTERVAL_SECS;
 		const MAX_BACKOFF_SECS: u64 = 300;
+		let mut clock = crate::awake::AwakeClock::new();
 
 		loop {
 			// if the stop_sync_sender has been dropped, we should just exit
@@ -260,7 +261,7 @@ impl BitcoindChainSource {
 								);
 								return;
 							}
-							_ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+							_ = clock.pause(Duration::from_secs(backoff)) => {}
 						}
 						backoff = std::cmp::min(backoff * 2, MAX_BACKOFF_SECS);
 					} else {
@@ -280,7 +281,7 @@ impl BitcoindChainSource {
 								);
 								return;
 							}
-							_ = tokio::time::sleep(Duration::from_secs(MAX_BACKOFF_SECS)) => {}
+							_ = clock.pause(Duration::from_secs(MAX_BACKOFF_SECS)) => {}
 						}
 					}
 				},
