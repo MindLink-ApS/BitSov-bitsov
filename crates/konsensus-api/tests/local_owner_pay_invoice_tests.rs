@@ -833,8 +833,18 @@ async fn a_box_set_up_today_pays_today() {
 #[tokio::test]
 async fn a_replaced_key_waits_and_says_until_when() {
     let mut home = Home::new().await;
-    let (other, _) = home.mac.second_owner_device().await;
-    home.mac.svc.revoke_device_key(&home.mac.key_id, Some(&home.mac.client)).unwrap();
+    let (other, other_key) = home.mac.second_owner_device().await;
+    // Its owner takes the first key off the box, at the console.
+    home.mac.start(false);
+    let options = pairing::console::RevokeOptions {
+        root: home.mac.key_id.clone(),
+        cascade: true,
+        with_pairing: false,
+        keep: vec![other_key],
+        allow_zero_owner: false,
+    };
+    let plan = home.mac.svc.console_revoke_devices(&options, None).unwrap();
+    home.mac.svc.console_revoke_devices(&options, Some(&plan.confirmation)).unwrap();
     assert_eq!(home.mac.svc.owner_device_count(), 1);
     home.restart();
     let (token, _) = home.mac.token_for(&other, [33; 32]).await;
