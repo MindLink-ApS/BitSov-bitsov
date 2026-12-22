@@ -5,6 +5,21 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- Starter channels now work in the shipped node on signet and regtest. The
+  starter capability and the peer and channel calls it needs reach embedded
+  Lightning through the startup wrapper; before, a newcomer's request answered
+  `400 network_not_allowed` and a hub refused every request. Any other network
+  still reads as "no starter". A hub whose Lightning backend is not up yet or
+  still synchronizing answers a new request with `hub_busy` and a retry time
+  (instead of `network_mismatch`, or no reply) and stores nothing for it, so
+  the request does not count against the newcomer's ten-minute window. A
+  request the hub has already accepted gets its stored status back whatever
+  the hub's readiness, and a newcomer that already has terms from the hub no
+  longer gives up its request on a `hub_busy` or `rate_limited` reply.
+- `[starter_hub] enabled = true` now refuses to start unless `[lightning]` has
+  `hub_only_channels = false` and `forward_to_private_channels = true`
+  (`starter_hub_requires_lightning_settings`, naming what is missing). Without
+  them a hub granted channels it then refused to open or to route through.
 - `POST /api/v1/invites/accept` now dials the inviter at once, at the address
   the signed invite carries, on the same path as `POST /peers/{id}/connect`
   (first dial, then supervised retries). Before, both sides were whitelisted
