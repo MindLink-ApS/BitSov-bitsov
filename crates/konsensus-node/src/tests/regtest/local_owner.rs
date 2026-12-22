@@ -13,7 +13,7 @@ use axum::{
 use ed25519_dalek::Signer;
 use konsensus_api::bootstrap::{build_bootstrap_router, BootstrapState, DataDirLayout};
 use konsensus_api::pairing::{self, device, PairingService};
-use konsensus_core::{MessageTransport, NodeId};
+use konsensus_core::NodeId;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use std::path::Path;
 use tower::ServiceExt;
