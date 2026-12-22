@@ -32,6 +32,10 @@ mod lsps2_service;
 #[path = "starter_hub_e2e.rs"]
 mod starter_hub_e2e;
 
+// The first hour of a box its own app set up: hub channel, friend, message, call.
+#[path = "local_first_hour.rs"]
+mod local_first_hour;
+
 const APPROVAL: &str = "TEST5 run 2 #15 / run 3 #2: remote elevation + headless owner approval";
 const QUOTE: &str = "TEST5 runs 1–2: read-scope quote and paid receipt blocked";
 const SYNC: &str = "TEST5 run 2 #13 / run 4 steps 1,3: 429 stalls and silent recipient timeout";
