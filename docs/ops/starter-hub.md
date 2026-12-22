@@ -99,6 +99,12 @@ know (an invite skips the hour, not the day or the budget), raise the limit, or
 turn the setting off. Turning it off refuses admissions not yet dispatched;
 channels already open stay. Leave it on only while you expect people.
 
+**Your friends count as uninvited too.** They share the hour, the day and the budget
+with every stranger who can reach the hub. On a public address two hours of strangers
+(ten an hour) use up a day of twenty, and with the defaults the budget as well. A
+friend is then refused `daily_cap_reached` until the next UTC midnight, or
+`budget_exhausted` for good. So for a first evening let only your friends reach it.
+
 ## Funding the hub for several opens in a row
 
 Each admission needs `capacity_sats + max_funding_fee_sats + 25,000` spendable
@@ -151,8 +157,28 @@ The day before:
 
    An older config may name `max_concurrent_opens = 4` itself. Raise it to 8, or the
    fifth box waits at least ten minutes.
-3. Both ports of the hub (mesh and Lightning) answer from another network, at the
-   addresses the app build names.
+3. **The hub listens on your private network only**, the one your friends' computers
+   are on (a VPN such as Tailscale). Bind both ports to the hub's address there, not
+   to `0.0.0.0`:
+
+   ```toml
+   [network]
+   listen_addr = "<hub's private address>:9736"
+
+   [lightning]
+   listening_address = "<hub's private address>:9735"
+   ```
+
+   Both ports answer from a friend's computer on that network and not from outside it.
+   The app build names the same two addresses (it needs `BITSOV_HUB_PRIVATE_OK=1` for
+   a private one).
+
+   If the hub must be on a public address, count on strangers using it. Beforehand,
+   raise `max_opens_per_day`, `max_uninvited_opens_per_hour` and
+   `lifetime_budget_sats` **together**, with coins and
+   `max_total_channel_capacity_sats` to match: the lowest of them is the real limit,
+   and what you raise is what strangers can take. Set `admit_without_invite = true`
+   only just before the evening.
 4. **Ten separate confirmed coins of 150,000 sats** (1,500,000 in all). Five are the
    least; the rest cover a box that is set up again, and your rehearsals.
 5. Room for five boxes and the rehearsals under `max_total_channel_capacity_sats`,
@@ -163,6 +189,16 @@ The day before:
    message each way.
 7. Look at the hub's channel list: every rehearsal channel is ready or closed.
 
+The same afternoon, after the last rehearsal and before anyone starts:
+
+- **Budget.** `konsensus_starter_capital_committed_sats` on the hub's `/metrics` is what
+  has been charged for good, rehearsals and closed channels included. Take it from
+  `lifetime_budget_sats` and divide by 100,000: at least ten boxes left.
+- **Day.** No number shows it. Count the boxes served since the last UTC midnight,
+  rehearsals too, and take them from `max_opens_per_day`: at least ten left. In
+  Denmark that midnight is 01:00 in winter and 02:00 in summer.
+- If either is short, raise it in the config and restart the hub now.
+
 On the evening:
 
 8. No rehearsals in the last hour: they count in the hour.
@@ -172,8 +208,13 @@ On the evening:
     sats per box. No block is needed.
 11. A box that is refused asks again by itself after ten minutes or more, at most three
     times. Its owner can also ask again in the app after a refusal.
-12. Keep the hub running. While it is off, nobody can pay anybody.
-13. Afterwards: `admit_without_invite = false` and restart. Keep the two `[lightning]`
+12. Keep the hub running and awake all evening, also after everyone has a channel. While
+    it is off, nobody can pay anybody: every message and bill goes through it.
+13. If more boxes are being served than you have friends, strangers have found the hub:
+    set `admit_without_invite = false`, restart, and invite the friends who are missing.
+    `konsensus_starter_refusals_total` on `/metrics` counts refusals by reason
+    (`daily_cap_reached`, `hub_busy`, `budget_exhausted`).
+14. Afterwards: `admit_without_invite = false` and restart. Keep the two `[lightning]`
     keys; the boxes still pay each other through the hub.
 
 ## Resolve an uncertain grant
