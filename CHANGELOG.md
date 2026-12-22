@@ -5,6 +5,13 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- `GET /api/v1/peers` and `GET /api/v1/peers/{id}` (and the add and update
+  answers) gain an optional `proven_ln_pubkey`: the contact's Lightning node
+  key, present only while both the contact's identity-signed binding and the
+  key's own proof naming that contact were received in its latest
+  announcement and are for the same key. It is absent in every other case,
+  so an app can name the person a bill pays only when its payee key equals
+  it. See `docs/v2/API_PAYMENTS.md`.
 - Starter channels now work in the shipped node on signet and regtest. The
   starter capability and the peer and channel calls it needs reach embedded
   Lightning through the startup wrapper; before, a newcomer's request answered
