@@ -223,6 +223,9 @@ mod tests {
         // Dropped with something still open: that counts as spent.
         spend(&mut file, 0, "c", 500, None);
         file.revoke_grants(None);
+        assert_eq!(day(&file, now), 1_500, "kept until it settles");
+        let budget = file.grants[0].budget.take().unwrap();
+        file.box_spend.close("one", &budget, now);
         assert_eq!(day(&file, now), 1_500);
         file.grants.clear();
         file.note_box_spend(now);

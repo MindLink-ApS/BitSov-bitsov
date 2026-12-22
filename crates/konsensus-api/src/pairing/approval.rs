@@ -456,27 +456,31 @@ struct Pending {
     operation: ApprovalOperation,
     created: Instant,
     consumed: bool,
+    /// Found expired once, and so for good: whoever was told that it expired
+    /// may rely on it, also when the clock is set back.
+    dead: bool,
 }
 impl ApprovalView {
     /// An operation whose approval was used up.
     pub(super) fn used(operation: ApprovalOperation) -> Self {
-        Pending { operation, created: Instant::now(), consumed: true }.view()
+        Pending { operation, created: Instant::now(), consumed: true, dead: false }.view()
     }
 }
 impl Pending {
     fn live(&self, now: i64) -> bool {
-        self.operation.expires_at > now && self.created.elapsed().as_secs() < TTL as u64
+        !self.dead && self.operation.expires_at > now && self.created.elapsed().as_secs() < TTL as u64
     }
+    /// Read after [`OwnerApprovals::expire`], which settles what is expired.
     fn view(&self) -> ApprovalView {
         ApprovalView {
             operation: self.operation.clone(),
             approval_message: self.operation.message(),
             status: if self.consumed {
                 "consumed"
-            } else if self.live(chrono::Utc::now().timestamp()) {
-                "pending"
-            } else {
+            } else if self.dead {
                 "expired"
+            } else {
+                "pending"
             },
             owner_action: if self.operation.self_approval {
                 "Approve these exact terms on this device, the box's only owner device"
@@ -494,6 +498,14 @@ pub(super) struct OwnerApprovals {
     approvals: HashMap<String, VecDeque<Instant>>,
     /// Local attempts that carried no valid owner signature, per pairing.
     local_failures: HashMap<String, VecDeque<Instant>>,
+}
+impl OwnerApprovals {
+    /// Mark every operation whose time is over, once and for all.
+    fn expire(&mut self, now: i64) {
+        for pending in self.pending.values_mut() {
+            pending.dead = !pending.live(now);
+        }
+    }
 }
 fn rate(map: &mut HashMap<String, VecDeque<Instant>>, key: &str) -> Result<(), PairingError> {
     map.retain(|_, times| {
@@ -900,6 +912,7 @@ impl PairingService {
             operation: op,
             created: Instant::now(),
             consumed: false,
+            dead: false,
         };
         let view = pending.view();
         inner
@@ -915,8 +928,9 @@ impl PairingService {
         epoch: u64,
         op_id: &str,
     ) -> Result<ApprovalView, PairingError> {
-        let inner = self.lock();
+        let mut inner = self.lock();
         self.approval_client(&inner, client_id, epoch)?;
+        inner.owner_approvals.expire(chrono::Utc::now().timestamp());
         inner
             .owner_approvals
             .pending
@@ -933,7 +947,8 @@ impl PairingService {
         key_id: &str,
     ) -> Result<Vec<ApprovalView>, PairingError> {
         self.approval_mode()?;
-        let inner = self.lock();
+        let mut inner = self.lock();
+        inner.owner_approvals.expire(chrono::Utc::now().timestamp());
         self.intent_key(&inner, client_id, epoch, key_id)?;
         // Another pairing's requests, plus this pairing's own self-approval
         // requests (the box's only owner device approves those itself).
@@ -943,12 +958,11 @@ impl PairingService {
             .collect())
     }
     fn pending_approval_views(inner: &Inner) -> Vec<ApprovalView> {
-        let now = chrono::Utc::now().timestamp();
         let mut views: Vec<_> = inner
             .owner_approvals
             .pending
             .values()
-            .filter(|p| !p.consumed && p.live(now))
+            .filter(|p| !p.consumed && !p.dead)
             .map(Pending::view)
             .collect();
         views.sort_by(|a, b| a.operation.op_id.cmp(&b.operation.op_id));
@@ -964,7 +978,9 @@ impl PairingService {
     }
     /// Console status is observational; it never approves a device operation.
     pub fn pending_owner_approvals(&self) -> Vec<ApprovalView> {
-        Self::pending_approval_views(&self.lock())
+        let mut inner = self.lock();
+        inner.owner_approvals.expire(chrono::Utc::now().timestamp());
+        Self::pending_approval_views(&inner)
     }
     /// Approve an operation from the approver's own authenticated tunnel.
     pub fn approve_owner_request(
@@ -1008,6 +1024,7 @@ impl PairingService {
         }
         self.approval_mode()?;
         let mut inner = self.lock();
+        inner.owner_approvals.expire(chrono::Utc::now().timestamp());
         if channel == ApprovalChannel::Local
             && self
                 .approval_client(&inner, client_id, epoch)?
@@ -1048,6 +1065,7 @@ impl PairingService {
             .cloned()
             .ok_or(PairingError::UnknownOperation)?;
         let now = chrono::Utc::now().timestamp();
+        inner.owner_approvals.expire(now);
         if !pending.live(now) {
             return Err(PairingError::Expired.into());
         }
@@ -1440,6 +1458,42 @@ mod tests {
                 f.approve(&op),
                 Err(ApprovalError::Pairing(PairingError::Expired))
             ));
+            f.inert();
+        }
+    }
+    /// Whoever read "expired" may rely on it: a clock that jumped ahead and is
+    /// set back does not bring the operation back.
+    #[test]
+    fn expired_is_final_when_the_clock_goes_back() {
+        for read in ["status", "discovery", "approve"] {
+            let f = Fixture::new();
+            let op = f.request();
+            let end = op.operation.expires_at;
+            let set_end = |at: i64| {
+                let mut inner = f.svc.lock();
+                let pending = inner.owner_approvals.pending.get_mut(&op.operation.op_id).unwrap();
+                pending.operation.expires_at = at;
+            };
+            let status = || {
+                f.svc
+                    .owner_approval_status(&f.requester.client_id, f.requester.epoch, &op.operation.op_id)
+                    .unwrap()
+                    .status
+            };
+            // The clock is past the end, and somebody looks; then it is not.
+            set_end(chrono::Utc::now().timestamp() - 1);
+            match read {
+                "status" => assert_eq!(status(), "expired"),
+                "discovery" => assert!(f.svc.pending_owner_approvals().is_empty()),
+                _ => assert!(f.approve(&op).is_err()),
+            }
+            set_end(end);
+            assert_eq!(status(), "expired", "{read}");
+            assert!(f.svc.pending_owner_approvals().is_empty());
+            assert!(
+                matches!(f.approve(&op), Err(ApprovalError::Pairing(PairingError::Expired))),
+                "{read}"
+            );
             f.inert();
         }
     }

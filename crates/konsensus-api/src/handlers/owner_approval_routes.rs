@@ -64,7 +64,7 @@ pub(crate) async fn status(
         .filter(|p| p.client_id() == binding.client_id);
     if let Some(payment) = payment {
         let (_, result) = approved::result(&state, &payment).await;
-        return Ok(paid_answer(&auth, StatusCode::OK, &payment.view(), result));
+        return Ok(paid_answer(StatusCode::OK, &payment.view(), result));
     }
     let view = service(&state)?
         .owner_approval_status(&binding.client_id, binding.epoch, &op)
@@ -173,18 +173,16 @@ async fn ready_to_pay(state: &Arc<AppState>, op: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// The operation with what became of its payment. The outcome is wallet data:
-/// a pairing without `wallet_read` sees the operation only.
+/// The operation with what became of its payment. Only ever for the pairing
+/// that asked for the payment and the one that approved it: it is their own
+/// payment, so it needs no `wallet_read`.
 fn paid_answer(
-    auth: &ScopedAuth<Read>,
     status: StatusCode,
     view: &ApprovalView,
     result: serde_json::Value,
 ) -> Response {
     let mut body = json!(view);
-    if auth.has(crate::auth::Scope::WalletRead) {
-        body["result"] = result;
-    }
+    body["result"] = result;
     (status, [(CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
@@ -207,7 +205,7 @@ async fn already_paid(
         return Err(payment_failed());
     }
     let (status, result) = approved::result(state, &payment).await;
-    Ok(Some(paid_answer(auth, status, &payment.view(), result)))
+    Ok(Some(paid_answer(status, &payment.view(), result)))
 }
 
 fn payment_failed() -> ApiError {
@@ -236,7 +234,7 @@ async fn answer(
         let paid = approved::pay(state, &view).await;
         super::payments::audit_paired_payment(state, auth.pairing.as_ref(), "pay_approved", &paid);
         return match paid {
-            Ok((status, Json(result))) => Ok(paid_answer(auth, status, &view, result)),
+            Ok((status, Json(result))) => Ok(paid_answer(status, &view, result)),
             // Failed for certain, or unknown: the record says which.
             Err(error) => match already_paid(auth, state, op).await? {
                 Some(answer) => Ok(answer),

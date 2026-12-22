@@ -612,7 +612,8 @@ The approval answers with the operation and `result`, the body
 `POST /payments/pay` gives: HTTP 200 with `status: settled`, or HTTP 202 with
 `status: in_flight`. `GET /pair/approval/{op_id}` answers the same later, also
 after a restart, with `status: failed` once it is proven that nothing was paid.
-`result` needs `wallet_read`. Approving again never pays again: it answers what
+The pairing that asked and the one that approved read `result` with `read`;
+nobody else reads it. Approving again never pays again: it answers what
 became of the payment. After a failed payment it is refused with
 `approval_used`; ask for a new approval.
 

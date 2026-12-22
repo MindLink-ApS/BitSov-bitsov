@@ -12,9 +12,11 @@ use konsensus_core::traits::lightning::{
     Invoice, LightningError, LightningProvider, PaymentDetails, PaymentDirection, PaymentStatus,
 };
 use konsensus_lightning::shared_mock::SharedMockProvider;
+use konsensus_storage::{ChannelOpenOperation, Storage};
 use local_owner::*;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const START: u64 = 10_000_000;
@@ -39,6 +41,31 @@ struct Wallet {
     /// Every dispatch: payment hash and fee ceiling.
     sent: Mutex<Vec<(String, u64)>>,
     known: Mutex<HashMap<String, (u64, PaymentStatus)>>,
+    /// What the box had on disk when it asked this wallet to pay.
+    seen: Mutex<Option<OnDisk>>,
+    /// The box's store and payment ledger, to look at while it pays.
+    watch: Mutex<Option<(std::path::PathBuf, Arc<dyn Storage>)>>,
+    /// Hold the box between recording an approval and its ledger entry.
+    hold: AtomicBool,
+    held: tokio::sync::Notify,
+    go_on: tokio::sync::Notify,
+}
+
+/// The pairing store and the ledger entry of the approved payment.
+#[derive(Clone)]
+struct OnDisk {
+    store: Vec<u8>,
+    row: Option<ChannelOpenOperation>,
+}
+
+impl OnDisk {
+    async fn read(store: &std::path::Path, ledger: &Arc<dyn Storage>) -> Self {
+        let bytes = std::fs::read(store).unwrap();
+        let file: Value = serde_json::from_slice(&bytes).unwrap();
+        let op = &file["approved_payments"][0]["approval"]["operation"];
+        let key = format!("pay_approved:client:{}:{}", op["client_id"].as_str().unwrap(), op["op_id"].as_str().unwrap());
+        Self { store: bytes, row: ledger.get_channel_open_operation(&key).await.unwrap() }
+    }
 }
 
 impl Wallet {
@@ -92,6 +119,11 @@ impl LightningProvider for Wallet {
         let hash = invoice.payment_hash().to_string();
         let amount = invoice.amount_milli_satoshis().unwrap();
         self.sent.lock().unwrap().push((hash.clone(), fee));
+        let watch = self.watch.lock().unwrap().clone();
+        if let Some((store, ledger)) = watch {
+            let seen = OnDisk::read(&store, &ledger).await;
+            *self.seen.lock().unwrap() = Some(seen);
+        }
         // Long enough for a second request to arrive meanwhile.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         let mode = *self.mode.lock().unwrap();
@@ -120,6 +152,15 @@ impl LightningProvider for Wallet {
         true
     }
     async fn money_ready(&self) -> bool {
+        // The box asks this again after it recorded the approval, before it
+        // writes the ledger entry.
+        let recorded = self.watch.lock().unwrap().as_ref().is_some_and(|(store, _)| {
+            std::fs::read_to_string(store).unwrap().contains("approved_payments")
+        });
+        if recorded && self.hold.swap(false, Ordering::SeqCst) {
+            self.held.notify_one();
+            self.go_on.notified().await;
+        }
         true
     }
 }
@@ -147,6 +188,11 @@ impl Home {
             mode: Mutex::new(Mode::Settles),
             sent: Default::default(),
             known: Default::default(),
+            seen: Default::default(),
+            watch: Default::default(),
+            hold: Default::default(),
+            held: Default::default(),
+            go_on: Default::default(),
         });
         let payee = mock("payee");
         let mut this = Self { mac, wallet, payee };
@@ -173,6 +219,20 @@ impl Home {
 
     fn store(&self) -> std::path::PathBuf {
         self.mac.svc.dir().join("clients.json")
+    }
+
+    /// Start again from what was on disk when the box stopped.
+    async fn start_from(&mut self, disk: &OnDisk) {
+        std::fs::write(self.store(), &disk.store).unwrap();
+        self.mac.start(true);
+        self.connect(None);
+        if let Some(row) = &disk.row {
+            assert!(self.mac.state.storage.insert_channel_open_operation(row).await.unwrap());
+        }
+    }
+
+    fn watch(&self) {
+        *self.wallet.watch.lock().unwrap() = Some((self.store(), self.mac.state.storage.clone()));
     }
 
     /// Change the pairing store while the node is stopped, as time would.
@@ -528,6 +588,101 @@ async fn a_stop_before_paying_is_told_apart_from_an_unknown_payment() {
         home.connect(None);
         assert_eq!(home.read(&op).await["status"], expected);
         assert_eq!(home.wallet.sent(), 1);
+    }
+}
+
+/// Between the record of the approval and the ledger entry nothing was sent
+/// yet, but it is about to be: a reader is told so, and never "failed".
+#[tokio::test]
+async fn a_payment_about_to_be_sent_never_reads_as_failed() {
+    let home = Home::new().await;
+    home.watch();
+    let (_, op) = home.ask(&home.invoice(PRICE).await, None).await;
+    home.wallet.hold.store(true, Ordering::SeqCst);
+    let look = async {
+        home.wallet.held.notified().await;
+        let disk = OnDisk::read(&home.store(), &home.mac.state.storage).await;
+        assert!(disk.row.is_none());
+        assert_eq!(home.read(&op).await["status"], "in_flight");
+        assert_eq!(home.outcome(&op), PaymentState::Unresolved);
+        let (status, again) = home.mac.approve(&op).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{again}");
+        assert_eq!(home.wallet.sent(), 0);
+        home.wallet.go_on.notify_one();
+    };
+    let ((status, body), ()) = tokio::join!(home.mac.approve(&op), look);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(home.wallet.sent(), 1);
+}
+
+/// Stop the box after each step of a payment, start it from exactly what was
+/// on disk then, and ask what became of the payment. It never says failed or
+/// expired about one the wallet paid, and never pays again.
+#[tokio::test]
+async fn a_stop_at_any_step_neither_loses_nor_repeats_a_payment() {
+    use PaymentStatus::{InFlight, Settled};
+    // (step, ledger entry, outcome on record, what the wallet knows, answer)
+    let steps = [
+        ("approval recorded", 0, false, None, "failed"),
+        ("ledger entry written", 1, false, None, "in_flight"),
+        ("wallet asked", 1, false, Some(InFlight), "in_flight"),
+        ("wallet paid, answer not seen", 1, false, Some(Settled), "settled"),
+        ("result in the ledger", 2, false, Some(Settled), "settled"),
+        ("wallet forgot it since", 2, false, None, "settled"),
+        ("outcome on the record", 2, true, Some(Settled), "settled"),
+        // A ledger that lost its entry: the wallet knows better.
+        ("entry lost, on its way", 0, false, Some(InFlight), "in_flight"),
+        ("entry lost, paid", 0, false, Some(Settled), "settled"),
+    ];
+    for (step, entry, recorded, wallet, expected) in steps {
+        let mut home = Home::new().await;
+        home.watch();
+        let ledger = home.mac.state.storage.clone();
+        let (op, status, body) = home.pay(PRICE, 5_000).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let asking = home.wallet.seen.lock().unwrap().clone().unwrap();
+        assert!(asking.row.is_some(), "the ledger entry is there before the wallet is asked");
+        assert!(String::from_utf8_lossy(&asking.store).contains(""unresolved""));
+        let done = OnDisk::read(&home.store(), &ledger).await;
+        let state = |disk: &OnDisk| disk.row.as_ref().map(|row| row.state.clone());
+        assert_ne!(state(&done), state(&asking), "the result is written down");
+        *home.wallet.watch.lock().unwrap() = None;
+
+        let disk = OnDisk {
+            store: if recorded { done.store } else { asking.store },
+            row: match entry {
+                0 => None,
+                1 => asking.row,
+                _ => done.row,
+            },
+        };
+        let hash = op["payment"]["payment_hash"].as_str().unwrap().to_owned();
+        {
+            let mut known = home.wallet.known.lock().unwrap();
+            known.clear();
+            if let Some(status) = wallet {
+                known.insert(hash, (PRICE, status));
+            }
+        }
+        home.start_from(&disk).await;
+        assert_eq!(home.read(&op).await["status"], expected, "{step}");
+        // Approved again with the very same signature: a look, not a payment.
+        let (status, body) = home.mac.approve(&op).await;
+        let answer = match expected {
+            "failed" => StatusCode::CONFLICT,
+            "in_flight" => StatusCode::ACCEPTED,
+            _ => StatusCode::OK,
+        };
+        assert_eq!(status, answer, "{step}: {body}");
+        if wallet == Some(InFlight) {
+            // It arrives after all, and the box finds out.
+            home.wallet.finish(Settled);
+            assert_eq!(home.read(&op).await["status"], "settled", "{step}");
+        }
+        assert_eq!(home.wallet.sent(), 1, "{step}: only the first run ever sent");
+        if expected == "settled" {
+            home.refused(999_000, 0, "payment_limit_10_minutes").await;
+        }
     }
 }
 
