@@ -15,6 +15,18 @@ lifetime_budget_sats = 2000000
 allow_mainnet = false
 ```
 
+A hub opens a channel to each invited newcomer and carries their payments over those unannounced channels, so it also needs both of these, and startup refuses `enabled = true` without them (`starter_hub_requires_lightning_settings`, naming what is missing):
+
+```toml
+[lightning]
+hub_only_channels = false
+forward_to_private_channels = true
+```
+
+They are named, not implied: each is an owner opt-in with its own risk (see the `[lightning]` reference), and a node never changes its owner's configuration.
+
+While the hub's Lightning backend is not up yet (its chain source was unreachable at start), a request is answered `hub_busy` with a retry time. Nothing is stored and no attempt window is opened.
+
 Issue a pending invite for the newcomer's mesh identity through the existing Admin invite API. Issuance updates the live transport whitelist, including an existing connection. The newcomer connects its Lightning peer to the hub and sends a signed `StarterRequest` over the privileged Noise connection. Amounts are always selected by the hub configuration. Grant and operation records precede dispatch. ONB5 and the starter worker compete for the same pending invite before either may open.
 
 The daily allowance resets at UTC midnight. The lifetime budget does **not** reset: it charges the full channel capacity, including ready and operator-resolved grants. At the defaults, twenty 100,000-sat channels exhaust the lifetime budget even if issued on different days. Increasing that budget is an operator configuration change and restart; a daily reset or channel close does not replenish it.
