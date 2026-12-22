@@ -167,7 +167,8 @@ pub struct MemberPaymentOutcome {
     pub amount_msat: u64,
     pub message_id: Option<String>,
     pub reason: Option<String>,
-    /// Stable code for a member skipped before any quote (bound rooms).
+    /// Stable code for a member skipped before any quote (bound rooms), or
+    /// refused because its session cannot send yet (`session_handover`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<&'static str>,
 }
@@ -4191,6 +4192,15 @@ async fn compose_room_member(
             tracing::warn!(peer = %member, "skipping room member: session state could not be saved");
             return RoomMemberOutcome::stopped(member, "refused", 0, "session state could not be saved; nothing paid to this member".into());
         }
+        // Its session is still being set up, or being replaced: worth another try.
+        Err(konsensus_crypto::SessionError::HandoverPending
+            | konsensus_crypto::SessionError::Ratchet(konsensus_crypto::RatchetError::NotInitialized)) => {
+            tracing::warn!(peer = %member, "skipping room member: its session cannot send yet");
+            let mut outcome = RoomMemberOutcome::stopped(member, "refused", 0,
+                "the secure session with this member is still being set up; nothing paid; try again in a moment".into());
+            outcome.receipt.code = Some(crate::error::SESSION_HANDOVER);
+            return outcome;
+        }
         Err(e) => {
             tracing::warn!(
                 peer = %member,
@@ -4362,6 +4372,35 @@ async fn bound_room_members(state: &AppState, recipient: &str, room: &konsensus_
     Ok((None, members, skipped))
 }
 
+/// Before a one-recipient send records, reserves, locks or pays anything: give
+/// a session that is still being set up a short time to become able to send.
+/// Still not able after it, `compose_peer` refuses the send, so the refusal
+/// carries the operation it belongs to and its unpaid state.
+///
+/// An operation that already got further (paid, held, in flight) is answered
+/// from its journal and never waits here.
+async fn wait_for_session_setup(state: &AppState, req: &ComposeRequest) -> Result<(), ApiError> {
+    let peer = NodeId::from_hex(&req.recipient)
+        .map_err(|e| ApiError::BadRequest(format!("invalid recipient: {e}")))?;
+    if !crate::session_setup::pending(state, &peer).await {
+        return Ok(());
+    }
+    if let Some(id) = req.operation_id.as_deref() {
+        let id = super::operations::operation_id(Some(id))?;
+        let op = state.storage.get_outbox_operation(&id).await.map_err(|e| ApiError::Storage(e.to_string()))?;
+        if op.is_some_and(|op| !matches!(op.state.as_str(), "prepared" | "released")) {
+            return Ok(());
+        }
+    }
+    let limit = if crate::calls::is_call_kind(req.kind) {
+        crate::session_setup::CALL_WAIT
+    } else {
+        crate::session_setup::SEND_WAIT
+    };
+    let _ = crate::session_setup::wait(state, &peer, limit).await;
+    Ok(())
+}
+
 /// `POST /api/v1/messages/compose` — compose, encrypt, pay, and send a message.
 ///
 /// The node handles the full pipeline:
@@ -4447,6 +4486,10 @@ pub(super) async fn compose_message_with_policy(
             Some(room) => bound_room_members(&state, &req.recipient, &room).await?,
             None => admin_room_members(&state, &req).await?,
         };
+
+        // Before any price is asked or reserved. A member still being set up
+        // after this is refused on its own row, unpaid.
+        crate::session_setup::wait_for_all(&state, &members, crate::session_setup::SEND_WAIT).await;
 
         // Observe only when a member needs a positive price or a new session.
         let mut tip = None;
@@ -4655,6 +4698,7 @@ pub(super) async fn compose_message_with_policy(
             crate::room_binding::check_one(&state, &sender, &peer, room).await?;
         }
     }
+    wait_for_session_setup(&state, &req).await?;
     if crate::calls::is_call_kind(req.kind) {
         // Calls: reserved before any quote or payment and resolved afterwards,
         // under the operation's lock; the paid transition is published at
@@ -4686,7 +4730,14 @@ pub(super) async fn compose_peer(
         }
         let _admission_guard = acquire_peer_admission_lock(&state, &peer_id).await.ok_or_else(||
             ApiError::Internal("too many concurrent peer sends".into()))?;
+        // First: an admission record that cannot be read is reported as itself,
+        // never as a refusal that reads as unpaid.
         reconcile_admission_budget(&state, &peer_id, None).await?;
+        // `wait_for_session_setup` gave it its time, before this lock. Not a
+        // first contact and not able to send: refused before any quote or debit.
+        if crate::session_setup::pending(&state, &peer_id).await {
+            return Err(crate::session_setup::refusal());
+        }
         let mut admission = FirstContactCharge { operation: Some(operation.clone()), ..Default::default() };
         let recipient = Recipient::Node(peer_id);
         // An answer or a decline to a call this node is ringing for, sent to a

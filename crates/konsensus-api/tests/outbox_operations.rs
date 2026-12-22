@@ -2701,3 +2701,255 @@ async fn abandoned_id_refuses_call_compose_before_reserving() {
     assert!(f.db.call_get(&f.peer, call_id).await.unwrap().is_none());
     assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 0);
 }
+
+// ── A retry while the contact's new session cannot send yet ──
+
+impl Fixture {
+    /// The contact started a new session (a reconnect after it lost the old
+    /// one); its first message has not arrived. Returns the contact's side.
+    async fn pending_session(&self) -> konsensus_crypto::SessionManager {
+        let identity = NodeIdentity::from_mnemonic("zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong", "").unwrap();
+        let theirs = konsensus_crypto::SessionManager::new(Arc::new(identity));
+        let ours = &self.state.session_manager;
+        ours.remove_session(&self.peer).await;
+        let init = theirs.initiate_session(self.state.identity.node_id(), &ours.prekey_bundle().await).await.unwrap();
+        ours.accept_session(&self.peer, &init).await.unwrap();
+        assert!(ours.has_session(&self.peer).await && !ours.can_send(&self.peer).await);
+        theirs
+    }
+    async fn first_message_lands(&self, theirs: &konsensus_crypto::SessionManager) {
+        let own = *self.state.identity.node_id();
+        theirs.confirm_session(&own).await;
+        let first = theirs.encrypt(&own, b"ratchet-init").await.unwrap();
+        self.state.session_manager.decrypt(&self.peer, &first).await.unwrap();
+    }
+    async fn recovery_set(&self, path: &str, value: &str) {
+        sqlx::query("UPDATE outbox_operations SET recovery = CAST(json_set(CAST(recovery AS TEXT), ?, json(?)) AS BLOB) WHERE operation_id = ?")
+            .bind(path).bind(value).bind(&self.id).execute(self.db.pool()).await.unwrap();
+    }
+}
+
+/// What a client may read as "nothing was paid", clearing its record of the
+/// payment: the `not_dispatched` code, `paid: false`, or a `released` row.
+fn never_says_unpaid(body: &serde_json::Value) {
+    assert_ne!(body["code"], "not_dispatched", "{body}");
+    assert_ne!(body["paid"], false, "{body}");
+    assert_ne!(body["state"], "released", "{body}");
+}
+
+/// Paid, then accepted: the retry is answered from the journal, at once, with
+/// the payment it already made. The pending session does not come into it.
+#[tokio::test]
+async fn a_retry_of_a_paid_message_states_its_payment_while_the_session_is_pending() {
+    let f = Fixture::new().await;
+    let (status, first) = f.post().await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    f.pending_session().await;
+    for state in ["sent", "acked"] {
+        if state == "acked" {
+            let id = konsensus_core::MessageId::from_hex(first["message_id"].as_str().unwrap()).unwrap();
+            assert!(f.db.acknowledge_pending(&id, &f.peer, f.state.identity.node_id()).await.unwrap());
+        }
+        let started = std::time::Instant::now();
+        let (status, body) = f.post().await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "no wait: {:?}", started.elapsed());
+        assert_eq!(status, StatusCode::OK, "{body}");
+        never_says_unpaid(&body);
+        assert_eq!(body["state"], state, "{body}");
+        assert_eq!(body["paid"], true, "{body}");
+        for field in ["message_id", "payment_hash", "amount_msat"] {
+            assert_eq!(body[field], first[field], "{field}: {body}");
+        }
+        assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 1, "never paid twice");
+    }
+}
+
+/// The recipient could not read the paid message and asked for it under a new
+/// session: the retry needs that session, and says the payment is kept.
+#[tokio::test]
+async fn a_paid_message_waiting_for_the_new_session_says_the_payment_is_kept() {
+    let f = Fixture::new().await;
+    let (_, first) = f.post().await;
+    let id = konsensus_core::MessageId::from_hex(first["message_id"].as_str().unwrap()).unwrap();
+    assert!(f.db.reject_pending(&id, &f.peer, f.state.identity.node_id(), "session_handover: session recovering", false).await.unwrap());
+    let theirs = f.pending_session().await;
+    let (status, body) = f.post().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    never_says_unpaid(&body);
+    assert_eq!(body["state"], "rejected_retryable", "{body}");
+    assert_eq!(body["paid"], true, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("the existing payment is retained"), "{body}");
+    f.first_message_lands(&theirs).await;
+    let (status, body) = f.post().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 1, "never paid twice");
+}
+
+/// In flight: unresolved, not retryable, never "unpaid". Once the wallet says
+/// it settled, the same retry reports it paid, with the session still pending.
+#[tokio::test]
+async fn a_retry_of_an_in_flight_payment_stays_unresolved_while_the_session_is_pending() {
+    for row in ["payment_unknown", "paying"] {
+        let f = Fixture::new().await;
+        f.wallet.mode.store(1, Ordering::SeqCst);
+        f.wallet.pause_next_status_poll.store(true, Ordering::SeqCst);
+        let app = common::test_router(f.state.clone());
+        let request = f.request();
+        let job = tokio::spawn(async move { app.oneshot(request).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), f.wallet.status_poll_started.notified()).await.unwrap();
+        job.abort();
+        let _ = job.await;
+        assert_eq!(f.op().await.state, "paying");
+        sqlx::query("UPDATE outbox_operations SET state = ? WHERE operation_id = ?")
+            .bind(row).bind(&f.id).execute(f.db.pool()).await.unwrap();
+        f.pending_session().await;
+        let started = std::time::Instant::now();
+        let (status, body) = f.post().await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{row}: no wait: {:?}", started.elapsed());
+        assert_eq!(status, StatusCode::CONFLICT, "{row}: {body}");
+        never_says_unpaid(&body);
+        assert_eq!(body["code"], "payment_unresolved", "{row}: {body}");
+        assert_eq!(body["paid"], serde_json::Value::Null, "{row}: {body}");
+        assert_eq!(body["retry_allowed"], false, "{row}: {body}");
+
+        f.wallet.mode.store(0, Ordering::SeqCst);
+        let (status, body) = f.post().await;
+        assert_eq!(status, StatusCode::OK, "{row}: {body}");
+        assert_eq!(body["paid"], true, "{row}: {body}");
+        assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 1, "{row}: never paid twice");
+    }
+}
+
+/// An earlier attempt paid the admission and not the message. The retry does
+/// reach the session check, and says what was paid.
+#[tokio::test]
+async fn a_retry_after_a_paid_admission_never_says_nothing_was_paid() {
+    let f = Fixture::new().await;
+    f.fail_before_payment().await;
+    f.post().await;
+    f.allow_payment().await;
+    f.stick_prepared().await;
+    f.recovery_set("$.admission_msat", "2000").await;
+    let theirs = f.pending_session().await;
+    let (status, body) = f.post().await;
+    never_says_unpaid(&body);
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["code"], "payment_settled_send_incomplete", "{body}");
+    assert_eq!(body["reason"], "session_handover", "{body}");
+    assert_eq!(body["amount_msat"], 0, "this attempt paid nothing: {body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("prior admission: 2000 msat; current call: 0 msat"), "{body}");
+    assert!(error.contains("will not pay admission again"), "{body}");
+    // The fields a client maps to "paid, not delivered, safe to deliver again":
+    // the amount is this attempt's own and equals the current call it names.
+    assert!(body["amount_msat"].is_u64() && body["operation_id"] == f.id.as_str(), "{body}");
+    assert_eq!(body["state"], "prepared", "{body}");
+    assert_eq!(body["retry_allowed"], true, "{body}");
+    assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 0);
+    f.first_message_lands(&theirs).await;
+    let (status, body) = f.post().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 1, "the message, once");
+}
+
+/// A payment that is not ruled out is unresolved, never "nothing was paid".
+#[tokio::test]
+async fn a_retry_whose_earlier_payment_is_not_ruled_out_never_says_nothing_was_paid() {
+    let f = Fixture::new().await;
+    f.fail_before_payment().await;
+    f.post().await;
+    f.allow_payment().await;
+    f.stick_prepared().await;
+    let hash = f.wallet_paid_hash().await;
+    sqlx::query("UPDATE outbox_operations SET admission_payment_hash = ? WHERE operation_id = ?")
+        .bind(hash).bind(&f.id).execute(f.db.pool()).await.unwrap();
+    f.pending_session().await;
+    let (status, body) = f.post().await;
+    never_says_unpaid(&body);
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("not ruled out"), "{body}");
+    assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 0);
+}
+
+/// The session is replaced after the retry's session check, while its price is
+/// worked out: the refusal comes back wrapped with the routing-fee ceiling and
+/// still says what was paid.
+#[tokio::test]
+async fn a_session_replaced_while_the_retry_is_priced_still_names_the_paid_admission() {
+    for paid in [true, false] {
+        let f = Fixture::new().await;
+        f.fail_before_payment().await;
+        f.post().await;
+        f.allow_payment().await;
+        if paid {
+            f.stick_prepared().await;
+            f.recovery_set("$.admission_msat", "2000").await;
+        }
+        f.wallet.pause_next_ready.store(true, Ordering::SeqCst);
+        let replace = async {
+            f.wallet.ready_started.notified().await;
+            assert_eq!(f.op().await.state, "paying", "past the session check's wait");
+            f.pending_session().await;
+            f.wallet.ready_continue.notify_one();
+        };
+        let ((status, body), ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(f.post(), replace) })
+            .await.expect("the retry reached its price step");
+        assert_eq!(body["reason"], "session_handover", "{body}");
+        assert!(body["max_routing_fee_msat"].is_u64(), "wrapped with the fee ceiling: {body}");
+        assert_eq!(body["retry_allowed"], true, "{body}");
+        if paid {
+            never_says_unpaid(&body);
+            assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("payment_settled_send_incomplete")), "{body}");
+            assert!(body["error"].as_str().unwrap().contains("prior admission: 2000 msat; current call: 0 msat"), "{body}");
+        } else {
+            assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("not_dispatched")), "{body}");
+            assert_eq!((body["state"].as_str(), body["paid"].as_bool()), (Some("released"), Some(false)), "{body}");
+        }
+        assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 0, "paid={paid}");
+    }
+}
+
+/// The contact's admission record decides what a first attempt may say. It
+/// names another message: this one is unpaid. It does not say whose it is, or
+/// cannot be read: the box does not know, and never says unpaid. Nothing is
+/// sent or paid in any case, and reading the operation later says the same.
+#[tokio::test]
+async fn a_first_attempt_says_unpaid_only_when_the_admission_record_allows_it() {
+    let dispatched = serde_json::json!({"dispatch_started": true});
+    let mut another = attempt(&"fe".repeat(32), dispatched.clone());
+    another["operation"] = serde_json::json!({"operation_id": uuid::Uuid::new_v4().to_string(), "execution_id": "e", "readmission": false});
+    let bytes = |v: &serde_json::Value| serde_json::to_vec(v).unwrap();
+    for (case, record) in [
+        ("another message", bytes(&another)),
+        ("does not say whose", bytes(&attempt(&"fe".repeat(32), dispatched))),
+        ("unreadable", b"unreadable evidence".to_vec()),
+    ] {
+        let mut f = Fixture::new().await;
+        f.journal(Some(&record));
+        f.pending_session().await;
+        let (status, body) = f.post().await;
+        if case == "another message" {
+            assert_eq!((status, body["code"].as_str(), body["reason"].as_str()),
+                (StatusCode::BAD_REQUEST, Some("not_dispatched"), Some("session_handover")), "{case}: {body}");
+            assert_eq!((body["state"].as_str(), body["paid"].as_bool()), (Some("released"), Some(false)), "{case}: {body}");
+        } else {
+            assert!(status.is_server_error(), "{case}: {status} {body}");
+            never_says_unpaid(&body);
+            assert_eq!(body["paid"], serde_json::Value::Null, "{case}: {body}");
+            assert_eq!(body["state"], "prepared", "{case}: {body}");
+            let view = f.get().await;
+            assert_eq!(view["paid"], serde_json::Value::Null, "{case}: {view}");
+        }
+        let error = body["error"].as_str().unwrap();
+        match case {
+            "does not say whose" => assert!(error.contains("not ruled out"), "{case}: {body}"),
+            "unreadable" => {
+                assert!(error.contains("admission journal"), "its own storage error: {body}");
+                assert_ne!(body["reason"], "session_handover", "{body}");
+            }
+            _ => {}
+        }
+        assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 0, "{case}");
+        assert_eq!(f.db.count_pending_deliveries().await.unwrap(), 0, "{case}: nothing sent");
+    }
+}
