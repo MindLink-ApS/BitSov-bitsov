@@ -45,6 +45,9 @@ pub(crate) async fn request(
         approved::settle_all(&state).await;
         let (body, terms) = approved::read_invoice(&state, service, body).await?;
         service.request_payment_approval(&binding.client_id, binding.epoch, body, terms)
+    } else if body.is_invite() {
+        let terms = super::invites::signed_terms(&state, &body).await?;
+        service.request_invite_approval(&binding.client_id, binding.epoch, body, terms)
     } else {
         service.request_owner_approval(&binding.client_id, binding.epoch, body)
     }
@@ -131,7 +134,9 @@ pub(crate) async fn approve(
 /// as its box. Local reach and a paired token authorize nothing: the enrolled
 /// owner key must have signed this exact operation, and only an operation the
 /// node marked `self_approval` for that key is taken here (see
-/// `PairingService::approve_own_request_locally`).
+/// `PairingService::approve_own_request_locally`). An invite operation is
+/// carried out here, once, right after its signature used it up, and the
+/// answer adds what the owner's own invite route returns as `result`.
 pub(crate) async fn approve_local(
     auth: ScopedAuth<Read>,
     _not_agent: crate::auth::NotAgent,
@@ -155,7 +160,20 @@ pub(crate) async fn approve_local(
             )
             .map_err(approval_error)
     })();
-    answer(&auth, &state, &op, &body, result).await
+    let approved = result.as_ref().ok().cloned();
+    let response = answer(&auth, &state, &op, &body, result).await?;
+    match approved {
+        Some(view) if view.operation.request.is_invite() => {
+            let done = super::invites::carry_out(&state, &auth.node_id, &view.operation.request)
+                .await
+                .map_err(|e| e.with_reason(APPROVAL_USED))?;
+            let mut body = serde_json::to_value(view)
+                .map_err(|e| ApiError::Internal(format!("approval encoding failed: {e}")))?;
+            body["result"] = done;
+            Ok(([(CACHE_CONTROL, "no-store")], Json(body)).into_response())
+        }
+        _ => Ok(response),
+    }
 }
 
 fn approval_error(e: ApprovalError) -> ApiError {

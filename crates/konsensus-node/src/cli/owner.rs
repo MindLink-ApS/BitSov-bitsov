@@ -1244,7 +1244,7 @@ pub struct LocalOwnerBootstrap {
 }
 
 impl LocalOwnerBootstrap {
-    fn into_hooks(self) -> Result<bootstrap::LocalOwnerHooks> {
+    pub(crate) fn into_hooks(self) -> Result<bootstrap::LocalOwnerHooks> {
         crate::mnemonic_crypto::validate_encryption_password(&self.password)?;
         let password = std::sync::Arc::new(self.password);
         let signing_password = password.clone();
@@ -1276,7 +1276,7 @@ impl LocalOwnerBootstrap {
 
 /// The owner key of the identity a first run commits. Bootstrap derives the
 /// identity with an empty passphrase (it refuses a configured one).
-fn setup_owner_key(
+pub(crate) fn setup_owner_key(
     password: &str,
     phrase: &str,
     node_id: &str,

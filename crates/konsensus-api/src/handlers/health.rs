@@ -515,6 +515,7 @@ async fn build_status(
                 crate::pairing::approval::FIRST_CONTACT_SELF_CAPABILITY,
                 crate::pairing::approval::LOCAL_SELF_CAPABILITY,
                 crate::pairing::approved_payment::PAY_INVOICE_CAPABILITY,
+                crate::pairing::approval::LOCAL_INVITES_CAPABILITY,
                 "storage_list_diagnostics_v1",
                 "offline_readiness_v1",
                 "message_operations_v1",

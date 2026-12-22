@@ -26,17 +26,22 @@ pub const FIRST_CONTACT_SELF_CAPABILITY: &str = "owner_device_approval_first_con
 /// Additive feature detection: on a `--local-owner-device` start, the approve
 /// route is also on the local API, for operations marked `self_approval` only.
 pub const LOCAL_SELF_CAPABILITY: &str = "owner_device_approval_local_self_v1";
-/// Anything but the app on the box's own machine asked for something only it may.
-pub const LOCAL_APP_ONLY: &str = "local_app_required";
-/// The signed act failed after its approval was used up: sending the same
-/// signature again can never work, a new request can.
-pub const APPROVAL_USED: &str = "approval_used";
+/// Additive feature detection: the invite kinds below exist, for the app on
+/// the box's own machine only.
+pub const LOCAL_INVITES_CAPABILITY: &str = "owner_device_approval_local_invites_v1";
 /// The node was not started with `--local-owner-device`.
 pub const LOCAL_NEEDS_OWNER_DEVICE_MODE: &str = "local_owner_device_required";
 /// The pairing has a tunnel key: it approves over its own Noise session.
 pub const LOCAL_NEEDS_NOISE: &str = "noise_required";
 /// The operation is not marked `self_approval`.
 pub const LOCAL_NEEDS_SELF_APPROVAL: &str = "self_approval_required";
+/// An invite kind from anyone but the app on the box's own machine.
+pub const LOCAL_APP_ONLY: &str = "local_app_required";
+/// The signed act failed after its approval was used up: sending the same
+/// signature again can never work, a new request can.
+pub const APPROVAL_USED: &str = "approval_used";
+/// The longest address an invite may carry.
+const MAX_INVITE_ADDRESS: usize = 255;
 const RESET_PER_DAY: usize = 3;
 const RESET_WINDOW: i64 = 86_400;
 const TTL: i64 = 300;
@@ -46,7 +51,9 @@ pub(super) fn local_refusal_message(reason: &str) -> &'static str {
     match reason {
         LOCAL_NEEDS_OWNER_DEVICE_MODE => "the node was not started with --local-owner-device",
         LOCAL_NEEDS_NOISE => "this pairing approves over its own authenticated tunnel",
-        LOCAL_APP_ONLY => "only the app on the box's own machine may ask for this",
+        LOCAL_APP_ONLY => {
+            "only the app on the box's own machine, holding the box's one owner device key, may ask for this"
+        }
         _ => "only the box's one owner device may approve here, and only its own request",
     }
 }
@@ -120,6 +127,60 @@ pub enum ApprovalRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_fee_msat: Option<u64>,
     },
+    /// Create one invite for one node. Approving it is what creates it.
+    InviteCreate {
+        /// The invited node's id.
+        invitee_pubkey: String,
+        /// The address the invited node dials (`host:port`).
+        addr: String,
+        /// When the invite ends, Unix seconds.
+        expiry_unix: u64,
+    },
+    /// Accept one received invite. Approving it is what accepts it.
+    InviteAccept {
+        /// The invite token, as `POST /api/v1/invites/accept` takes it.
+        token: String,
+    },
+    /// Cancel one pending invite of this node. Approving it cancels it.
+    InviteCancel {
+        /// The invite's id.
+        invite_id: String,
+    },
+}
+/// What an invite operation does, stated and signed by its own lines. The
+/// node fills these in from the request it checked, never the caller.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InviteTerms {
+    /// The other node: the invitee of our invite, or the inviter of theirs.
+    pub peer: String,
+    /// The address the invite carries, `-` when it has none.
+    pub address: String,
+    /// When the invite ends, Unix seconds.
+    pub expiry_unix: u64,
+    /// Which existing invite: its id (cancel), or the BLAKE3 digest of the
+    /// exact token (accept). `-` for a new invite.
+    pub invite: String,
+}
+impl InviteTerms {
+    /// The terms are signed as lines and shown to a person: nothing in them
+    /// may start a line of its own or hide.
+    fn checked(self) -> Result<Self, PairingError> {
+        let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic());
+        let node = self.peer.len() == 64
+            && self.peer.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !node || !plain(&self.address) || self.address.len() > MAX_INVITE_ADDRESS || !plain(&self.invite) {
+            return Err(PairingError::Malformed(
+                "an invite names a node id and a plain host:port address".into(),
+            ));
+        }
+        Ok(self)
+    }
+    fn message(&self) -> String {
+        format!(
+            "\ninvite_address:{}\ninvite_expiry_unix:{}\ninvite:{}",
+            self.address, self.expiry_unix, self.invite
+        )
+    }
 }
 impl ApprovalRequest {
     /// Stable audit/protocol kind.
@@ -130,12 +191,24 @@ impl ApprovalRequest {
             Self::FirstContact { .. } => "first_contact",
             Self::WeeklyBudget { .. } => "weekly_budget",
             Self::PayInvoice { .. } => "pay_invoice",
+            Self::InviteCreate { .. } => "invite_create",
+            Self::InviteAccept { .. } => "invite_accept",
+            Self::InviteCancel { .. } => "invite_cancel",
         }
     }
     /// One invoice payment: carried out when it is approved, and bound to no
     /// spend grant.
     pub fn is_payment(&self) -> bool {
         matches!(self, Self::PayInvoice { .. })
+    }
+    /// An act on this node's invites: only the app on the box's own machine
+    /// asks for one, and only for itself. It moves no money and grants nothing
+    /// that outlives the one act.
+    pub fn is_invite(&self) -> bool {
+        matches!(
+            self,
+            Self::InviteCreate { .. } | Self::InviteAccept { .. } | Self::InviteCancel { .. }
+        )
     }
     /// Normalized weekly terms: (weekly, daily, per call, window seconds).
     fn weekly_terms(&self) -> Result<WeeklyTerms, PairingError> {
@@ -202,17 +275,24 @@ impl ApprovalRequest {
     }
     /// The kinds the box's only owner device may approve for itself: its
     /// weekly budget, and one first contact under its live spend grant (still
-    /// one contact, one use, and the first-contact caps). A new spend grant or
-    /// a breaker reset always needs a different device.
+    /// one contact, one use, and the first-contact caps), and one act on an
+    /// invite. A new spend grant or a breaker reset always needs a different
+    /// device.
     fn self_approvable(&self) -> bool {
-        matches!(
-            self,
-            Self::WeeklyBudget { .. } | Self::FirstContact { .. } | Self::PayInvoice { .. }
-        )
+        self.is_invite()
+            || matches!(
+                self,
+                Self::WeeklyBudget { .. } | Self::FirstContact { .. } | Self::PayInvoice { .. }
+            )
     }
     fn normalize(mut self) -> Result<Self, PairingError> {
         let recipient = match &mut self {
-            Self::BreakerReset {} | Self::WeeklyBudget { .. } | Self::PayInvoice { .. } => None,
+            Self::BreakerReset {}
+            | Self::WeeklyBudget { .. }
+            | Self::PayInvoice { .. }
+            | Self::InviteCreate { .. }
+            | Self::InviteAccept { .. }
+            | Self::InviteCancel { .. } => None,
             Self::SpendGrant { recipient, .. } => recipient.as_mut(),
             Self::FirstContact { recipient, .. } => Some(recipient),
         };
@@ -354,14 +434,17 @@ pub struct ApprovalOperation {
     /// Present only for pay_invoice: what the node read from the invoice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payment: Option<PaymentTerms>,
+    /// Present only for the invite kinds; supplied exclusively by the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite: Option<InviteTerms>,
     /// Canonical bounded terms.
     pub request: ApprovalRequest,
     /// Server-generated 16-byte nonce, hex.
     pub nonce: String,
     /// Absolute approval deadline, included in the signed bytes.
     pub expires_at: i64,
-    /// Set by the node on a `weekly_budget` or `first_contact` request from
-    /// the pairing that holds the box's only owner device key: that key
+    /// Set by the node on a `weekly_budget`, `first_contact` or invite request
+    /// from the pairing that holds the box's only owner device key: that key
     /// approves it itself. No other kind is ever marked.
     /// Signed as a final `self_approval:true` line; absent otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -424,6 +507,15 @@ impl ApprovalOperation {
                 "-".into(),
                 "-".into(),
             ),
+            ApprovalRequest::InviteCreate { .. }
+            | ApprovalRequest::InviteAccept { .. }
+            | ApprovalRequest::InviteCancel { .. } => (
+                self.invite.as_ref().map_or("-", |i| i.peer.as_str()),
+                0,
+                "-".into(),
+                "-".into(),
+                "-".into(),
+            ),
         };
         // A weekly budget appends its daily cap, after the base fields.
         let weekly = match &self.request {
@@ -435,6 +527,7 @@ impl ApprovalOperation {
         };
         format!("bitsov-owner-approval-v1\nnode:{}\nkind:{}\nclient:{}\nclient_pubkey:{}\nepoch:{}\ngrant_op:{}\nrecipient:{}\nmax_total_msat:{}\nbudget_msat:{}\nper_call_max_msat:{}\nwindow_secs:{}\nop_id:{}\nnonce:{}\nexpires_at:{}", self.node, self.request.kind(), self.client_id, self.client_pubkey, self.epoch, self.grant_op.as_deref().unwrap_or("-"), recipient, max, budget, per_call, window, self.op_id, self.nonce, self.expires_at) + &self.breaker_reset.as_ref().map_or_else(String::new, BreakerResetTerms::message) + &weekly
             + &self.payment.as_ref().map_or_else(String::new, PaymentTerms::message)
+            + &self.invite.as_ref().map_or_else(String::new, InviteTerms::message)
             + if self.self_approval { "\nself_approval:true" } else { "" }
     }
 }
@@ -812,7 +905,7 @@ impl PairingService {
         epoch: u64,
         request: ApprovalRequest,
     ) -> Result<ApprovalView, PairingError> {
-        self.request_approval(client_id, epoch, request, None)
+        self.request_approval(client_id, epoch, request, None, None)
     }
     /// Whether this pairing is the app on the box's own machine: a
     /// `--local-owner-device` start, and no tunnel key. Read before the node
@@ -836,7 +929,20 @@ impl PairingService {
         terms: PaymentTerms,
     ) -> Result<ApprovalView, PairingError> {
         self.may_ask_for_payment(client_id, epoch)?;
-        self.request_approval(client_id, epoch, request, Some(terms))
+        self.request_approval(client_id, epoch, request, Some(terms), None)
+    }
+    /// Ask to create, accept or cancel one invite. `terms` is what the node
+    /// read out of the checked request, and what is signed. Only on a
+    /// `--local-owner-device` start, from the pairing without a tunnel key that
+    /// holds the box's only owner device key: anyone else gets no operation.
+    pub fn request_invite_approval(
+        &self,
+        client_id: &str,
+        epoch: u64,
+        request: ApprovalRequest,
+        terms: InviteTerms,
+    ) -> Result<ApprovalView, PairingError> {
+        self.request_approval(client_id, epoch, request, None, Some(terms.checked()?))
     }
     fn request_approval(
         &self,
@@ -844,23 +950,32 @@ impl PairingService {
         epoch: u64,
         request: ApprovalRequest,
         payment: Option<PaymentTerms>,
+        invite: Option<InviteTerms>,
     ) -> Result<ApprovalView, PairingError> {
         self.approval_mode()?;
         let request = request.normalize()?;
-        if request.is_payment() != payment.is_some() {
-            return Err(PairingError::Malformed("not a payment request".into()));
+        if request.is_payment() != payment.is_some() || request.is_invite() != invite.is_some() {
+            return Err(PairingError::Malformed("these terms do not belong to this request".into()));
         }
         let mut inner = self.lock();
         let client = self.approval_client(&inner, client_id, epoch)?.clone();
+        if request.is_invite()
+            && (!self.local_owner_device
+                || client.remote_transport_pubkey.is_some()
+                || !self.holds_single_owner_key(&inner, client_id, epoch))
+        {
+            return Err(PairingError::LocalApprovalRefused(LOCAL_APP_ONLY));
+        }
         let now = chrono::Utc::now().timestamp();
         if let Some(terms) = &payment {
             self.owner_root_ready(&inner, now)?;
             self.check_payment(&inner.file, terms, now)?;
         }
-        // A payment has its own record and is bound to no spend grant.
+        // Neither a payment, which has its own record, nor an invite, which
+        // spends nothing, is bound to a spend grant.
         let grant_op = self
             .approval_grant(&inner, client_id, epoch, now)
-            .filter(|_| !request.is_payment())
+            .filter(|_| !request.is_payment() && !request.is_invite())
             .map(|g| g.op_id.clone());
         if matches!(request, ApprovalRequest::FirstContact { .. }) && grant_op.is_none() {
             return Err(PairingError::NotGrantable(
@@ -904,6 +1019,7 @@ impl PairingService {
             grant_op,
             breaker_reset,
             payment,
+            invite,
             request,
             nonce: hex::encode(nonce),
             expires_at: now + TTL,
@@ -1072,10 +1188,11 @@ impl PairingService {
         if channel == ApprovalChannel::Local && !pending.operation.self_approval {
             return Err(PairingError::LocalApprovalRefused(LOCAL_NEEDS_SELF_APPROVAL).into());
         }
-        // Its own payment, the app on this machine approves on this machine.
+        // The local route is what carries an approved invite out, and what
+        // the app on this machine approves its own payment on.
         if channel == ApprovalChannel::Tunnel
-            && pending.operation.self_approval
-            && pending.operation.request.is_payment()
+            && (pending.operation.request.is_invite()
+                || (pending.operation.self_approval && pending.operation.request.is_payment()))
         {
             return Err(PairingError::LocalApprovalRefused(LOCAL_APP_ONLY).into());
         }
@@ -1110,10 +1227,15 @@ impl PairingService {
         let live_op = self
             .approval_grant(&inner, &op.client_id, op.epoch, now)
             .map(|g| g.op_id.clone());
-        if !op.request.is_payment() && live_op != op.grant_op {
+        if !op.request.is_payment() && !op.request.is_invite() && live_op != op.grant_op {
             return Err(PairingError::BindingMismatch.into());
         }
         match &op.request {
+            // Nothing is stored or armed: the caller carries out this one act
+            // after the operation is used up below.
+            ApprovalRequest::InviteCreate { .. }
+            | ApprovalRequest::InviteAccept { .. }
+            | ApprovalRequest::InviteCancel { .. } => {}
             ApprovalRequest::PayInvoice { .. } => {
                 let terms = op.payment.as_ref().ok_or(PairingError::BadProof)?;
                 self.check_payment(&inner.file, terms, now)?;
