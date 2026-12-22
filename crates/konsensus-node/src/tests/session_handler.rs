@@ -8611,3 +8611,27 @@ async fn an_unpaid_final_refusal_is_never_reselected() {
         assert!(db.mark_pending_sent(&env.id, &peer).await.is_err(), "amount {amount_msat} could be re-sent");
     }
 }
+
+/// A contact's first handshake is kept with it, written once, and never
+/// writes back a contact that is gone.
+#[tokio::test]
+async fn a_first_handshake_is_kept_and_never_restores_a_removed_contact() {
+    let storage: Arc<dyn Storage> =
+        Arc::new(konsensus_storage::SqliteStorage::in_memory().await.unwrap());
+    let registry = Arc::new(tokio::sync::RwLock::new(PeerRegistry::new()));
+    let (invited, removed) = (NodeId::from_bytes([7; 32]), NodeId::from_bytes([8; 32]));
+    let mut contact = konsensus_storage::Peer::new(invited);
+    contact.metadata = serde_json::json!({"whitelist_source": "invite", "invite_ref": "first"});
+    storage.upsert_peer(&contact).await.unwrap();
+
+    record_first_handshake(storage.clone(), registry.clone(), invited).await;
+    let seen = storage.get_peer(&invited).await.unwrap().unwrap();
+    let first = seen.last_seen.clone().expect("first handshake recorded");
+    assert_eq!(seen.metadata["invite_ref"], "first");
+    record_first_handshake(storage.clone(), registry.clone(), invited).await;
+    let again = storage.get_peer(&invited).await.unwrap().unwrap();
+    assert_eq!(again.last_seen, Some(first));
+
+    record_first_handshake(storage.clone(), registry, removed).await;
+    assert!(storage.get_peer(&removed).await.unwrap().is_none());
+}

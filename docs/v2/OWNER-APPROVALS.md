@@ -631,8 +631,10 @@ and ask again. Accepting the same invite again is safe.
   The node's defaults hold, as for an invite that leaves them out.
 - Cancelling ends the invite and takes back the admission it gave, so the
   invited node can no longer connect with it (`contact_removed: true`). A
-  contact added another way, or one that already connected, stays
-  (`contact_removed: false`): ending that is the owner's `DELETE /peers/{id}`.
+  contact added another way (an invite this node accepted, by hand, from its
+  config), or one that has completed a handshake even once (also while it is
+  offline now), stays (`contact_removed: false`): ending that is the owner's
+  `DELETE /peers/{id}`.
 
 Listing needs no signature: `GET /invites` takes `read`.
 
