@@ -221,6 +221,23 @@ also live on the corresponding GitHub pre-release pages.
 - Issuing an invite now admits the invited node at the payment gate at once,
   not only at the transport. On a `whitelist` node its first paid messages were
   refused until the inviter restarted.
+- A new optional `[spend]` config section raises the spend bounds an owner
+  device may approve, each under a hard maximum: `max_per_payment_sats`
+  (6,010), `max_daily_sats` (25,000), `max_weekly_sats` (25,000) and
+  `breaker_sats_per_10_minutes` (12,100, count limits unchanged). A key left
+  unset keeps its default (2,500 per payment, 2,500 a day, 17,500 a week,
+  1,000 sats per 10 minutes) and never grows with another key; the values
+  in effect must hold per payment ≤ daily ≤ weekly, and a per-payment bound
+  raised above 2,500 needs a breaker at least as large (the defaults are
+  unchanged). A value of zero or above
+  its maximum refuses to load; raised bounds on a node not on a test network
+  also need `allow_on_mainnet = true`. The breaker stored with a weekly
+  budget or device-approved spend grant verifies while it is at or below what
+  the node allows now; a stricter config applies to it at the next start, and
+  one stored above what is now allowed authorizes nothing. A paired app
+  with `wallet_read` reads the bounds in effect as `spend_bounds` in
+  `GET /api/v1/pair/grant`, advertised as `spend_bounds_v1`. See
+  `docs/SPEND_BUDGET_GRANTS.md`.
 
 ## [0.3.0-rc25] — 2026-11-22
 

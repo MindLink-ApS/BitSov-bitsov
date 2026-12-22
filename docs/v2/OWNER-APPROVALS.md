@@ -188,9 +188,10 @@ POST /pair/approval-request
 ```
 
 Spend terms use the console's normalized budget/per-call/window limits and
-conservative default circuit breakers. An optional `recipient` is a 64-hex
+conservative default circuit breakers (the 10-minute amount follows
+`[spend] breaker_sats_per_10_minutes` when set). An optional `recipient` is a 64-hex
 node id; when present, that recipient is the exclusive payee and its cap is
-the total budget. This version cannot customize breakers, authorize liquidity
+the total budget. A request cannot customize breakers, authorize liquidity
 fees, grant other scopes, or specify multiple recipients.
 
 ```http
@@ -380,6 +381,12 @@ POST /pair/approval-request
 | `daily_msat` | `weekly_msat`, at most 2,500,000 | 1 – 2,500,000 msat over any rolling 24 hours |
 | `per_call_max_msat` | 700,000, at most `daily_msat` | 1 – `daily_msat`; messages keep the 6-sat cap |
 | `days` | 7 | 1 – 7 |
+
+These are the default bounds. The node config's `[spend]` section may raise
+them up to hard maximums: daily 25,000,000, weekly 25,000,000 (and never
+above `daily_msat` × `days`), per call 6,010,000, and the windows' breaker to
+12,100,000 msat per 10 minutes. See
+[Spend bounds](../SPEND_BUDGET_GRANTS.md#spend-bounds-spend).
 
 The node normalizes every default into the operation before anyone signs, so
 the displayed and signed numbers are the enforced ones. The message uses the
