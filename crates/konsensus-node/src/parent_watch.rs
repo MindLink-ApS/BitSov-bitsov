@@ -4,6 +4,7 @@
 //! pid exist". When a parent ends, the kernel gives its children another one at once, so a
 //! reused pid cannot pass for the old parent.
 
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// How often the parent is looked at. A look is one system call.
@@ -34,6 +35,40 @@ pub(crate) async fn gone(expected: Option<u32>) {
     };
     while is_parent(expected) {
         tokio::time::sleep(EVERY).await;
+    }
+}
+
+/// Watches the parent while the main thread waits for somebody to type at the terminal, where
+/// [`gone`] cannot be polled. No store, wallet or listener is open then, so a lost parent ends
+/// the process at once. Dropped, it never ends anything again. Without the flag it does nothing.
+pub(crate) struct WhileTyping(Option<Arc<Mutex<bool>>>);
+
+impl WhileTyping {
+    pub(crate) fn watch(expected: Option<u32>) -> Self {
+        Self(expected.map(|expected| {
+            let over = Arc::new(Mutex::new(false));
+            let seen = Arc::clone(&over);
+            std::thread::spawn(move || loop {
+                std::thread::sleep(EVERY);
+                // Held across the exit, so it cannot come after the typing is over.
+                let over = seen.lock().unwrap_or_else(PoisonError::into_inner);
+                if *over {
+                    return;
+                }
+                if !is_parent(expected) {
+                    std::process::exit(0);
+                }
+            });
+            over
+        }))
+    }
+}
+
+impl Drop for WhileTyping {
+    fn drop(&mut self) {
+        if let Some(over) = &self.0 {
+            *over.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        }
     }
 }
 

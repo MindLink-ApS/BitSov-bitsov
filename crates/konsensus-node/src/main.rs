@@ -1644,8 +1644,10 @@ async fn cmd_start(
     // If the mnemonic file is encrypted and no password was provided via CLI,
     // prompt interactively. This avoids silently using an empty password which
     // would produce a decryption error.
-    let (mnemonic_password, prompted) =
-        mnemonic_password(&config.identity.mnemonic_file, password)?;
+    let (mnemonic_password, prompted) = {
+        let _parent = parent_watch::WhileTyping::watch(exit_with_parent);
+        mnemonic_password(&config.identity.mnemonic_file, password)?
+    };
     if prompted {
         password_source = PasswordSource::Typed;
     }

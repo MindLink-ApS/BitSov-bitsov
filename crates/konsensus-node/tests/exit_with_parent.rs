@@ -34,6 +34,42 @@ fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
+/// A directory with a config and nothing else: the node serves its first run.
+fn first_run() -> (tempfile::TempDir, PathBuf, std::net::SocketAddr) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("konsensus.toml");
+    let api = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let at = |name: &str| dir.path().join(name).display().to_string();
+    let text = format!(
+        r#"
+tier = "light"
+[identity]
+mnemonic_file = {:?}
+[network]
+listen_addr = "127.0.0.1:0"
+[lightning]
+backend = "mock"
+[chain]
+backend = "mock"
+[storage]
+backend = "sqlite"
+path = {:?}
+[backup]
+scb_dir = {:?}
+[api]
+listen_addr = "{api}"
+"#,
+        at("words.txt"),
+        at("node.db"),
+        at("backups"),
+    );
+    std::fs::write(&config, text).unwrap();
+    (dir, config, api)
+}
+
 fn init() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let init = std::process::Command::new(env!("CARGO_BIN_EXE_konsensus"))
@@ -58,6 +94,10 @@ fn init() -> (tempfile::TempDir, PathBuf) {
 impl Started {
     async fn new(flag: &str) -> Self {
         let (dir, config) = init();
+        Self::start(dir, config, flag).await
+    }
+
+    async fn start(dir: tempfile::TempDir, config: PathBuf, flag: &str) -> Self {
         let mut parent = tokio::process::Command::new("/bin/sh")
             .args(["-c", PARENT, "parent", env!("CARGO_BIN_EXE_konsensus")])
             .arg(&config)
@@ -116,7 +156,11 @@ impl Started {
     }
 
     async fn ended(&self) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        self.ended_within(Duration::from_secs(20)).await;
+    }
+
+    async fn ended_within(&self, time: Duration) {
+        let deadline = std::time::Instant::now() + time;
         while alive(self.node) {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -188,6 +232,34 @@ async fn a_parent_lost_during_startup_leaves_no_node_behind() {
     let mut node = Started::new("watched").await;
     node.lose_parent().await;
     node.ended().await;
+}
+
+#[tokio::test]
+async fn a_half_sent_request_cannot_hold_a_first_run_whose_parent_is_lost() {
+    let (dir, config, api) = first_run();
+    let mut node = Started::start(dir, config, "watched").await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut client = loop {
+        match tokio::net::TcpStream::connect(api).await {
+            Ok(client) => break client,
+            Err(error) => assert!(
+                std::time::Instant::now() < deadline && alive(node.node),
+                "{error}: {}",
+                node.said()
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    // A body that is announced and never comes, on a connection that stays open.
+    client
+        .write_all(b"POST /api/v1/pair/request HTTP/1.1\r\nHost: node\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"a\":")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    node.lose_parent().await;
+    // A look at the parent, the shutdown deadline, and room for a busy machine.
+    node.ended_within(Duration::from_secs(2 + 30 + 10)).await;
+    drop(client);
 }
 
 #[tokio::test]

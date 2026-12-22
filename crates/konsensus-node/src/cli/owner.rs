@@ -1377,7 +1377,11 @@ pub async fn serve_bootstrap_mode(
     tokio::spawn(async move {
         let stop = tokio::select! {
             signal = tokio::signal::ctrl_c() => signal.is_ok(),
-            () = crate::parent_watch::gone(parent) => true,
+            () = crate::parent_watch::gone(parent) => {
+                // As on SIGTERM: a client that never finishes its request cannot hold the drain.
+                crate::arm_shutdown_deadline();
+                true
+            }
         };
         if stop {
             let _ = shutdown_tx.send(true);

@@ -10,8 +10,9 @@ also live on the corresponding GitHub pre-release pages.
   runs the node as its own child: when the app crashes, no node is left behind
   holding the data directory. The node asks who its parent is, so a reused pid
   cannot stand in for it, and a pid that is not the parent refuses the start
-  (`parent_mismatch`) before any data is touched. Unix only. Without the flag
-  nothing changes.
+  (`parent_mismatch`) before any data is touched. A node in first-run setup or
+  waiting for its password, on the terminal or from a device, ends too. Unix
+  only. Without the flag nothing changes.
 - A node whose console pipe has no reader any more (its launcher crashed) still
   shuts down in order. Before, its next log line could panic, also in the middle
   of a shutdown, before Lightning state was saved the ordinary way.
