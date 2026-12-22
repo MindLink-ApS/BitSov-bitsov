@@ -1068,3 +1068,35 @@ stale or false share can make the route fail, so the caller retries once with
 the invoice's own hints when the hinted send fails before dispatch.
 
     cargo test --offline --locked -p konsensus-lightning --lib bolt11_chains_contact_hops
+
+## Waits end when the machine wakes up
+
+Timers run on the monotonic clock, which stands still while a computer sleeps.
+The age of the last wallet and fee sync is judged by the wall clock. After a
+night asleep the last sync is hours old, while the wait for the next one has up
+to its whole period still to run (ten minutes for fees), and the node is not
+ready for payments in the meantime.
+
+`awake::AwakeClock::pause` waits by either clock. It looks every five seconds and
+ends early when the wall clock got 30 seconds or more further than the monotonic
+one since the last look. A wall clock set back only loses that one look: the wait
+is then as long as before. One set ahead ends one wait early. No wait takes longer
+than its delay in time awake.
+
+- `chain/sync_retry.rs`: after a sleep the wallet or fee sync runs at once, and
+  its retry delays start again from ten seconds. This is the loop of the Esplora
+  and Electrum sources. The schedule of a machine that does not sleep is the same.
+- `chain/bitcoind.rs`: the same for the two waits between failed attempts of the
+  first sync. After a sleep the next try runs at once, and the waits after
+  connection errors start again from two seconds. Other errors still wait 300
+  seconds. Its poller runs every two seconds and is unchanged.
+- `lib.rs`: the reconnect to saved Lightning peers runs at once after a sleep and
+  every ten seconds for the next minute, then every 60 seconds again.
+
+Readiness rules are unchanged. Not covered: the timers for gossip snapshots,
+scores and node announcements, and LDK's own.
+
+Files: `awake.rs` (new), `chain/{sync_retry,bitcoind}.rs`, `lib.rs`.
+
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_retry_tests
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_wake_tests

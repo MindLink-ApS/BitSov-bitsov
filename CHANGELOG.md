@@ -159,6 +159,11 @@ also live on the corresponding GitHub pre-release pages.
   entry and the weekly total at every use of a window, not only when it opens;
   a ledger or window grants edited on disk fail their seal and the budget is
   removed.
+- A node on a computer that slept is ready for payments again soon after it
+  wakes. Its wallet and fee syncs waited on a clock that stands still during
+  sleep, so it could refuse paid messages, calls and payments for up to ten
+  minutes. They now run within seconds of waking, and so do the reconnects to
+  Lightning peers and to contacts. What counts as ready is unchanged.
 - On a box with exactly one owner device, that device may approve its own
   weekly budget (`owner_device_approval_weekly_budget_self_v1`, operation field
   `self_approval`, signed `self_approval:true` line), with the same limits and a

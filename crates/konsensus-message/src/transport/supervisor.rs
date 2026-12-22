@@ -10,9 +10,18 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use super::{
-    handshake::connect_to_peer, NoiseTransport, TransportCtx, HANDSHAKE_TIMEOUT,
+    awake::AwakeClock, handshake::connect_to_peer, NoiseTransport, TransportCtx, HANDSHAKE_TIMEOUT,
     RECONNECT_MAX_DELAY, RECONNECT_MIN_DELAY,
 };
+
+/// Twice the last delay, up to the longest. After the machine slept, the shortest again.
+fn next_backoff(backoff: Duration, slept: bool) -> Duration {
+    if slept {
+        RECONNECT_MIN_DELAY
+    } else {
+        (backoff * 2).min(RECONNECT_MAX_DELAY)
+    }
+}
 
 pub(super) type SupervisionMap = Arc<Mutex<HashMap<NodeId, Supervision>>>;
 
@@ -190,6 +199,7 @@ impl NoiseTransport {
                     return;
                 }
                 let mut backoff = RECONNECT_MIN_DELAY;
+                let mut clock = AwakeClock::new();
                 loop {
                     if ctx.peers.read().await.contains_key(&peer) {
                         backoff = RECONNECT_MIN_DELAY;
@@ -215,8 +225,8 @@ impl NoiseTransport {
                         .get(&peer)
                         .is_some_and(|until| *until > std::time::Instant::now());
                     if banned {
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(RECONNECT_MAX_DELAY);
+                        let slept = clock.pause(backoff).await;
+                        backoff = next_backoff(backoff, slept);
                         continue;
                     }
                     // Bound the whole dial, including the TCP connect. Cancellation
@@ -228,8 +238,8 @@ impl NoiseTransport {
                     .await;
                     if !matches!(result, Ok(Ok(()))) {
                         warn!(%peer, ?result, "supervisor: dial failed");
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(RECONNECT_MAX_DELAY);
+                        let slept = clock.pause(backoff).await;
+                        backoff = next_backoff(backoff, slept);
                     }
                 }
             };
@@ -262,6 +272,16 @@ impl NoiseTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_redial_delay_grows_to_its_limit_and_starts_over_after_a_sleep() {
+        let mut backoff = RECONNECT_MIN_DELAY;
+        for _ in 0..10 {
+            backoff = next_backoff(backoff, false);
+        }
+        assert_eq!(backoff, RECONNECT_MAX_DELAY);
+        assert_eq!(next_backoff(backoff, true), RECONNECT_MIN_DELAY);
+    }
 
     #[tokio::test]
     async fn inbound_only_supervision_cancels_stale_retry_without_revoking_whitelist() {
