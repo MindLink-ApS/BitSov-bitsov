@@ -230,6 +230,36 @@ async fn only_the_enrolled_keys_signature_over_these_bytes_approves() {
     assert!(!mac.audit().contains(&signature), "signatures are never logged");
 }
 
+/// Bad attempts never use up the owner's: a program holding the app's token
+/// runs into its own limit, and the owner's signature still gets through.
+#[tokio::test]
+async fn failed_attempts_do_not_lock_the_owner_out() {
+    let mac = Mac::new().await.with_window().await;
+    let token = mac.token().await;
+    let op = mac.ask_ok(first_contact(PEER, 4000)).await;
+    let stranger = p256();
+    let wrong = sign(&stranger, op["approval_message"].as_str().unwrap());
+    let mut limited = false;
+    for _ in 0..40 {
+        let (status, body) = mac.approve_as(&token, &op, &mac.key_id, &wrong).await;
+        match status {
+            StatusCode::FORBIDDEN => assert!(!limited, "the limit holds once reached"),
+            StatusCode::TOO_MANY_REQUESTS => limited = true,
+            other => panic!("{other}: {body}"),
+        }
+        assert!(!mac.armed(PEER));
+    }
+    assert!(limited, "failed attempts are limited too");
+    let (status, body) = mac.approve(&op).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(mac.armed(PEER));
+    assert_eq!(
+        mac.approve_as(&token, &op, &mac.key_id, &wrong).await.0,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a good signature does not reset the others' limit"
+    );
+}
+
 /// 100 sats is the most a first contact may cover, whatever is signed.
 #[tokio::test]
 async fn a_first_contact_above_100_sats_is_not_even_a_request() {
