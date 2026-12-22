@@ -309,7 +309,7 @@ impl Home {
     }
 }
 
-fn reason<'a>(answer: &'a (StatusCode, Value)) -> (StatusCode, &'a str) {
+fn reason(answer: &(StatusCode, Value)) -> (StatusCode, &str) {
     (answer.0, answer.1["reason"].as_str().unwrap_or(""))
 }
 
