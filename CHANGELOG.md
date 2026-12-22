@@ -5,15 +5,6 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
-- A message, file, room message, calendar invite, update or RSVP sent right
-  after adding a contact no longer fails with `E2EE encryption failed (session
-  may not be established)`. When the contact's node started the session, this
-  node can send on it only after that node's first message arrives, usually one
-  round trip later. The send now waits for it, at most 5 seconds (2 for call
-  signals), before anything is priced, recorded, reserved or paid. If the
-  session is still not ready, or the contact went offline, the send is refused
-  `400 not_dispatched` with reason `session_handover`, unpaid and safe to try
-  again. In a room or a calendar event only that recipient is refused.
 - `POST /api/v1/invites/accept` now dials the inviter at once, at the address
   the signed invite carries, on the same path as `POST /peers/{id}/connect`
   (first dial, then supervised retries). Before, both sides were whitelisted
@@ -191,6 +182,15 @@ also live on the corresponding GitHub pre-release pages.
   without it, hangups are paid as before. Unpaid and duration-cap notices
   keep their existing path. No migration: the invoice is bound in the
   existing call invoice bindings (#623).
+- A message, file, room message, calendar invite, update or RSVP sent right
+  after adding a contact no longer fails with `E2EE encryption failed (session
+  may not be established)`. When the contact's node started the session, this
+  node can send on it only after that node's first message arrives, usually one
+  round trip later. The send now waits for it, at most 5 seconds (2 for call
+  signals), before anything is priced, recorded, reserved or paid. If the
+  session is still not ready, or the contact went offline, the send is refused
+  `400 not_dispatched` with reason `session_handover`, unpaid and safe to try
+  again. In a room or a calendar event only that recipient is refused.
 
 ## [0.3.0-rc25] — 2026-11-22
 
