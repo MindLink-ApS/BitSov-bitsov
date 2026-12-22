@@ -36,6 +36,7 @@ mod offline_safety;
 mod onboarding;
 #[path = "cli/owner.rs"]
 mod owner_cmd;
+mod parent_watch;
 mod password;
 mod peer_exchange;
 mod peer_invoices;
@@ -168,6 +169,7 @@ async fn main() -> Result<()> {
             local_owner_device,
             remote_unlock,
             home,
+            exit_with_parent,
         } => {
             // Wrap before any fallible step so a later error still zeroizes it.
             let password = password.map(Zeroizing::new);
@@ -194,6 +196,7 @@ async fn main() -> Result<()> {
                 owner_control,
                 local_owner_device,
                 home,
+                exit_with_parent,
                 &file_logging,
             )
             .await?;
@@ -1481,8 +1484,10 @@ async fn cmd_start(
     owner_control: bool,
     local_owner_device: bool,
     home: bool,
+    exit_with_parent: Option<u32>,
     file_logging: &logging::FileLogging,
 ) -> Result<()> {
+    parent_watch::ensure_parent(exit_with_parent)?;
     // Relative configs must become absolute before any parent()/data_dir use.
     let config_path = owner_cmd::absolute_config_path(config_path)?;
     let config_path = config_path.as_path();
@@ -1540,7 +1545,16 @@ async fn cmd_start(
             file_logging
                 .enable(&config_path.with_file_name("node.log"), config.logging)
                 .context("failed to initialize bounded node logging")?;
-            if owner_cmd::serve_bootstrap_mode(config_path, &config, local, remote, home).await? {
+            if owner_cmd::serve_bootstrap_mode(
+                config_path,
+                &config,
+                local,
+                remote,
+                home,
+                exit_with_parent,
+            )
+            .await?
+            {
                 // EX_TEMPFAIL: `Restart=on-failure` restarts the same
                 // `--remote-unlock` command, which now serves locked mode.
                 std::process::exit(REMOTE_BOOTSTRAP_RESTART_EXIT);
@@ -1590,7 +1604,7 @@ async fn cmd_start(
 
     let password = if password_source == PasswordSource::RemoteUnlock {
         // No node, wallet, peer transport or live API exists before this returns.
-        let signal = shutdown_signal()?;
+        let signal = shutdown_signal(exit_with_parent)?;
         tokio::pin!(signal);
         tokio::select! {
             biased;
@@ -1630,8 +1644,10 @@ async fn cmd_start(
     // If the mnemonic file is encrypted and no password was provided via CLI,
     // prompt interactively. This avoids silently using an empty password which
     // would produce a decryption error.
-    let (mnemonic_password, prompted) =
-        mnemonic_password(&config.identity.mnemonic_file, password)?;
+    let (mnemonic_password, prompted) = {
+        let _parent = parent_watch::WhileTyping::watch(exit_with_parent);
+        mnemonic_password(&config.identity.mnemonic_file, password)?
+    };
     if prompted {
         password_source = PasswordSource::Typed;
     }
@@ -1675,7 +1691,7 @@ async fn cmd_start(
     // readiness/API serving is only established after construction succeeds.
     // Poll signals independently of startup/cleanup I/O so the process deadline
     // also covers a stalled startup and Tokio's blocking-pool teardown.
-    let signal_task = tokio::spawn(shutdown_signal()?);
+    let signal_task = tokio::spawn(shutdown_signal(exit_with_parent)?);
     let shutdown_signal = async move { signal_task.await.context("shutdown signal task failed")? };
     tokio::pin!(shutdown_signal);
     let node = tokio::select! {
@@ -2742,14 +2758,21 @@ fn arm_shutdown_deadline() {
         // process exit, including after cmd_start returns successfully.
         std::thread::spawn(|| {
             std::thread::sleep(SHUTDOWN_DEADLINE);
-            eprintln!("shutdown deadline exceeded; forcing exit; channel monitor persistence may be incomplete");
+            // Never eprintln!: with nobody reading stderr it panics, and the exit is not reached.
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"shutdown deadline exceeded; forcing exit; channel monitor persistence may be incomplete\n",
+            );
             std::process::exit(1);
         });
     });
 }
 
 /// Register both Unix handlers before returning, including SIGINT during startup.
-fn shutdown_signal() -> Result<impl std::future::Future<Output = Result<()>>> {
+/// A lost parent (`--exit-with-parent`) is one more reason to stop, on the same path.
+fn shutdown_signal(
+    parent: Option<u32>,
+) -> Result<impl std::future::Future<Output = Result<()>>> {
     #[cfg(unix)]
     let (mut sigint, mut sigterm) = (
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
@@ -2762,7 +2785,12 @@ fn shutdown_signal() -> Result<impl std::future::Future<Output = Result<()>>> {
         tokio::select! {
             signal = sigint.recv() => { signal.context("SIGINT stream closed")?; }
             signal = sigterm.recv() => { signal.context("SIGTERM stream closed")?; }
+            () = parent_watch::gone(parent) => {
+                info!(code = "PARENT_GONE", "the process that started this node is gone; shutting down as on SIGTERM");
+            }
         }
+        #[cfg(not(unix))]
+        let _ = parent;
         #[cfg(not(unix))]
         tokio::signal::ctrl_c()
             .await

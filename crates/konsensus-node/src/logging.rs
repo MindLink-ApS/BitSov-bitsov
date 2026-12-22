@@ -147,6 +147,10 @@ pub(crate) fn init() -> FileLogging {
                     std::env::var_os("NO_COLOR"),
                 ))
                 .with_target(true)
+                // A launcher that is gone takes the reading end of both pipes with it. The
+                // layer would report the failed write on stderr, whose own failure panics:
+                // the first log line of a shutdown would then end it before state is saved.
+                .log_internal_errors(false)
                 .with_filter(env_filter),
         )
         .init();
