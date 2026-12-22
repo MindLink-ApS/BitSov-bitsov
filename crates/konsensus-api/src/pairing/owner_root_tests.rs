@@ -2019,3 +2019,27 @@ fn removing_the_section_never_lets_a_stored_breaker_lift_anything() {
     let plain = open(g.dir.path(), false);
     assert_eq!(breaker_on(&plain, &g.requester.client_id), Some(1_000_000));
 }
+
+/// A box whose per-payment bound is below the 700-sat default still takes the
+/// documented request that names only the weekly total: the default per-call
+/// cap is the bound in effect.
+#[test]
+fn a_per_payment_bound_below_700_caps_the_default_per_call() {
+    let f = Fixture::with_bounds(
+        false,
+        "console",
+        SpendBounds::from_sats(Some(300), None, None, None).unwrap(),
+    );
+    let op = f.ask(weekly(10_000_000)).unwrap();
+    assert!(matches!(
+        op.operation.request,
+        ApprovalRequest::WeeklyBudget { per_call_max_msat: Some(300_000), .. }
+    ));
+    assert!(op.approval_message.contains("\nper_call_max_msat:300000\n"), "{}", op.approval_message);
+    // Without the section the default stays 700 sats.
+    let plain = Fixture::new(false, "console");
+    assert!(matches!(
+        plain.ask(weekly(10_000_000)).unwrap().operation.request,
+        ApprovalRequest::WeeklyBudget { per_call_max_msat: Some(700_000), .. }
+    ));
+}

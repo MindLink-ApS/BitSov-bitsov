@@ -150,7 +150,9 @@ impl ApprovalRequest {
             )));
         }
         let max_per_call = bounds.per_payment_msat(daily);
-        let per_call = per_call_max_msat.unwrap_or((DEFAULT_PER_CALL_SATS * 1_000).min(daily));
+        // The 700-sat default never exceeds the per-payment bound in effect.
+        let per_call =
+            per_call_max_msat.unwrap_or((DEFAULT_PER_CALL_SATS * 1_000).min(max_per_call));
         if per_call == 0 || per_call > max_per_call {
             return Err(PairingError::Malformed(format!(
                 "the per-call cap must be 1 to {max_per_call} msat (at most the daily cap)"
