@@ -221,6 +221,53 @@ impl Side {
         assert!(!scopes.as_array().unwrap().contains(&json!("admin")), "{scopes}");
     }
 
+    /// Quote, ask the person once (this device signs), send: a message whose
+    /// recipient charges this box admission. Refused unpaid before the
+    /// signature. Returns what it spent.
+    async fn first_paid_message(&self, to: &NodeId, text: &str) -> u64 {
+        // A new connection is quoted only after a moment, and at a limited rate.
+        let quote = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let (status, quote) = self
+                    .app
+                    .post(
+                        "/api/v1/messages/first-contact/quote",
+                        json!({"recipient": to.to_hex()}),
+                        false,
+                    )
+                    .await;
+                if status == StatusCode::OK {
+                    break quote;
+                }
+                println!("first-contact quote not ready: {status} {quote}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        })
+        .await
+        .expect("first-contact quote");
+        let total = quote["total_msat"].as_u64().unwrap();
+        assert!(total <= 100_000, "{quote}");
+        let message = json!({"recipient": to.to_hex(), "kind": 0, "plaintext": text, "max_total_msat": total});
+        let (used, paid) = (self.app.used(), outgoing_hashes(&self.wallet).await.len());
+        let (status, body) = self
+            .app
+            .post("/api/v1/messages/compose", message.clone(), false)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["reason"], "first_contact", "{body}");
+        assert_eq!(self.app.used(), used, "a refusal spends nothing");
+        assert_eq!(outgoing_hashes(&self.wallet).await.len(), paid, "a refusal pays nothing");
+        self.signed(json!({"kind":"first_contact","terms":{
+            "recipient": to.to_hex(), "max_total_msat": total}}))
+            .await;
+        let (status, body) = self.app.post("/api/v1/messages/compose", message, false).await;
+        assert_eq!(status, StatusCode::OK, "{text}: {body}");
+        assert_eq!(body["delivered"], true, "{body}");
+        let spent = self.app.used() - used;
+        assert!(spent > 0 && spent <= total, "spent {spent} of {total}");
+        spent
+    }
+
     async fn signal(&self, to: &NodeId, kind: u16, body: Value) -> Value {
         let media = matches!(kind, 400 | 404);
         let mut request = json!({
@@ -236,6 +283,20 @@ impl Side {
         assert_eq!(status, StatusCode::OK, "call signal {kind}: {body}");
         body
     }
+}
+
+/// Wait until `app` has decrypted `text` from `from`.
+async fn hears(app: &mut app::App, from: &NodeId, text: &str) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let message = app.received.recv().await.unwrap();
+            if message.envelope.sender == *from && message.plaintext.as_deref() == Some(text) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never heard {text:?}"));
 }
 
 struct Boxes {
@@ -423,8 +484,9 @@ async fn invite_accept_message_each_way_and_call() {
 }
 
 /// Write to somebody by their card, with no invite: the first message is a paid
-/// first contact this device approves itself, once. A call before it is
-/// refused unpaid; after it, a call goes through with no further approval.
+/// first contact this device approves itself, once, and so is the first answer.
+/// A call before it is refused unpaid; after it, a call goes through with no
+/// further approval.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real Bitcoin Core + electrs; scripts/regress/two_node_local_owner_e2e.sh"]
 async fn first_contact_by_card_then_reply_and_call() {
@@ -445,8 +507,7 @@ async fn first_contact_by_card_then_reply_and_call() {
         .await;
     assert_eq!(status, StatusCode::OK, "{opened}");
     assert_eq!(opened["node_id"], bid.to_hex());
-    let paid = |wallet: Arc<LdkProvider>| async move { outgoing_hashes(&wallet).await.len() };
-    let before = paid(boxes.a.wallet.clone()).await;
+    let before = outgoing_hashes(&boxes.a.wallet).await.len();
 
     // A new contact cannot be called yet, and nothing is paid for trying.
     let (status, body) = boxes
@@ -461,55 +522,18 @@ async fn first_contact_by_card_then_reply_and_call() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["reason"], "call_needs_contact", "{body}");
+    assert_eq!(outgoing_hashes(&boxes.a.wallet).await.len(), before);
 
-    // A new connection is quoted only after a moment, and at a limited rate.
-    let quote = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let (status, quote) = boxes
-                .a
-                .app
-                .post(
-                    "/api/v1/messages/first-contact/quote",
-                    json!({"recipient": bid.to_hex()}),
-                    false,
-                )
-                .await;
-            if status == StatusCode::OK {
-                break quote;
-            }
-            println!("first-contact quote not ready: {status} {quote}");
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-    })
-    .await
-    .expect("first-contact quote");
-    let total = quote["total_msat"].as_u64().unwrap();
-    assert!(total <= 100_000, "{quote}");
-    let message = json!({"recipient": bid.to_hex(), "kind": 0,
-        "plaintext": "hello from a stranger", "max_total_msat": total});
-    let (status, body) = boxes
-        .a
-        .app
-        .post("/api/v1/messages/compose", message.clone(), false)
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["reason"], "first_contact", "{body}");
-    assert_eq!(paid(boxes.a.wallet.clone()).await, before, "refusals pay nothing");
+    let spent = boxes.a.first_paid_message(&bid, "hello from a stranger").await;
+    hears(&mut boxes.b.app, &boxes.a.id(), "hello from a stranger").await;
+    println!("LOCAL OWNER PASS first_contact spent_msat={spent}");
 
-    boxes
-        .a
-        .signed(json!({"kind":"first_contact","terms":{
-            "recipient": bid.to_hex(), "max_total_msat": total}}))
-        .await;
-    let (status, body) = boxes.a.app.post("/api/v1/messages/compose", message, false).await;
-    assert_eq!(status, StatusCode::OK, "first message: {body}");
-    assert_eq!(body["delivered"], true, "{body}");
-    let spent = boxes.a.app.used();
-    assert!(spent > 0 && spent <= total, "spent {spent} of {total}");
-    println!("LOCAL OWNER PASS first_contact approved_msat={total} spent_msat={spent}");
-
-    let Boxes { a, b, .. } = &mut boxes;
-    b.app.compose(&mut a.app, "nice to meet you").await;
+    // Admission is one-way: A paid B's door, and B never listed A's node nor
+    // paid A's. So B's box asks B once too, before it pays A's door to answer.
+    // With an invite both sides are listed and neither step exists.
+    let spent = boxes.b.first_paid_message(&boxes.a.id(), "nice to meet you").await;
+    hears(&mut boxes.a.app, &bid, "nice to meet you").await;
+    println!("LOCAL OWNER PASS reply_to_first_contact spent_msat={spent}");
     boxes.call("112233445566778899aabbccddeeff03").await;
     println!("LOCAL OWNER PASS call_after_first_contact paid_blocks=1");
     boxes.stop().await;
