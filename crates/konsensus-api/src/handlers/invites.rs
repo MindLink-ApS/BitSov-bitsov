@@ -318,8 +318,9 @@ async fn pending_invite(state: &AppState, id: &str) -> Result<InviteIssuedRecord
 /// Issuing an invite admits the invited node, so cancelling it has to take that
 /// back: the token stays valid to its holder, who could otherwise still accept
 /// it and connect. Only an admission this invite alone made is withdrawn. A
-/// contact added another way (it has an address), or one that already connected
-/// (the invite did its work), stays: ending a relationship is `DELETE /peers`.
+/// contact added another way (it has an address), or one that is connected now
+/// or ever completed a handshake (the invite did its work), stays: ending a
+/// relationship is `DELETE /peers`.
 async fn withdraw_admission(state: &AppState, invite: &InviteIssuedRecord) -> Result<bool, ApiError> {
     let node = NodeId::from_bytes(invite.invitee_pubkey);
     // Ordered with every other change to the contacts, as when removing one.
@@ -331,6 +332,9 @@ async fn withdraw_admission(state: &AppState, invite: &InviteIssuedRecord) -> Re
         .map_err(|e| ApiError::Storage(e.to_string()))?;
     let only_this_invite = stored.is_some_and(|peer| {
         peer.address.is_none()
+            // Set at its first completed handshake: a node that has connected
+            // once keeps its place while it is offline.
+            && peer.last_seen.is_none()
             && peer.metadata["whitelist_source"] == "invite"
             && peer.metadata["invite_ref"] == invite.id.to_string()
     });
@@ -556,6 +560,9 @@ async fn create_invite(
     // node then refuses until its next start reloads the stored contact.
     let invitee = NodeId::from_bytes(invitee_pubkey);
     let mut registry = state.peer_registry.write().await;
+    // Checked again under the lock: two issues for one node at once both pass
+    // the early check above, and only one of them may store its invite.
+    refuse_second_pending(state, &invitee_pubkey, now).await?;
     let stored = state
         .storage
         .get_peer(&invitee)

@@ -485,6 +485,9 @@ async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Durat
                             debug!(peer = %peer_id, "PriceOpen: unprivileged peer connected — withholding prekey/onboarding until payment");
                             continue;
                         }
+                        tokio::spawn(record_first_handshake(
+                            storage.clone(), peer_registry.clone(), peer_id,
+                        ));
                         handle_peer_connected(
                             &peer_id, &identity, &session_manager, &transport, &pricing,
                             &chain, &pending_tx, &lightning, &routing,
@@ -1094,6 +1097,31 @@ async fn send_lightning_info(
 // ── Individual event handlers ─────────────────────────────────────────────
 
 #[allow(clippy::too_many_arguments)]
+/// A contact keeps its first completed handshake: cancelling the invite that
+/// admitted it then no longer removes a node that has connected, also while it
+/// is offline. Written under the contacts lock, so a contact that a cancel or a
+/// removal has just deleted is never written back.
+async fn record_first_handshake(
+    storage: Arc<dyn konsensus_storage::Storage>,
+    peer_registry: Arc<tokio::sync::RwLock<PeerRegistry>>,
+    peer: NodeId,
+) {
+    let unseen = |found: Result<Option<konsensus_storage::Peer>, konsensus_storage::StorageError>| {
+        found.ok().flatten().filter(|contact| contact.last_seen.is_none())
+    };
+    if unseen(storage.get_peer(&peer).await).is_none() {
+        return;
+    }
+    let _contacts = peer_registry.write().await;
+    let Some(mut contact) = unseen(storage.get_peer(&peer).await) else {
+        return;
+    };
+    contact.last_seen = Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+    if let Err(e) = storage.upsert_peer(&contact).await {
+        warn!(peer = %peer, error = %e, "failed to record the first handshake");
+    }
+}
+
 async fn handle_peer_connected(
     peer_id: &NodeId,
     identity: &NodeIdentity,

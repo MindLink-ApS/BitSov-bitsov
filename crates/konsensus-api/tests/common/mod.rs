@@ -63,6 +63,9 @@ pub struct MemStorage {
     pub peer_delete_gate: Mutex<Option<Arc<PeerWriteGate>>>,
     /// Parks the next issued invite after it and its contact are stored.
     pub invite_store_gate: Mutex<Option<Arc<PeerWriteGate>>>,
+    /// Parks the next invite capability check, which an issue makes after its
+    /// early check for a pending invite and before it stores its own.
+    pub invite_caps_gate: Mutex<Option<Arc<PeerWriteGate>>>,
     pub call_block_dispatch_gate: Mutex<Option<Arc<PeerWriteGate>>>,
     pub outbox_dispatch_gate: Mutex<Option<Arc<PeerWriteGate>>>,
     pub call_offer_dispatch_gate: Mutex<Option<Arc<PeerWriteGate>>>,
@@ -130,6 +133,7 @@ impl MemStorage {
             peer_upsert_gate: Mutex::new(None),
             peer_delete_gate: Mutex::new(None),
             invite_store_gate: Mutex::new(None),
+            invite_caps_gate: Mutex::new(None),
             call_block_dispatch_gate: Mutex::new(None),
             outbox_dispatch_gate: Mutex::new(None),
             call_offer_dispatch_gate: Mutex::new(None),
@@ -543,6 +547,10 @@ impl Storage for MemStorage {
     }
 
     async fn invite_schema_capabilities(&self) -> Result<InviteSchemaCapabilities, StorageError> {
+        let gate = self.invite_caps_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.run().await?;
+        }
         Ok(self.invite_schema_capabilities)
     }
 

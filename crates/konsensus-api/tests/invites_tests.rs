@@ -1232,3 +1232,73 @@ async fn cancelling_an_invite_back_keeps_the_contact_from_an_accepted_invite() {
     let issued = reopened.find_invite_issued(&id).await.unwrap().unwrap();
     assert_eq!(issued.state, InviteState::Revoked);
 }
+
+/// A node that has completed a handshake once keeps its place when the invite
+/// that admitted it is cancelled, also while it is offline.
+#[tokio::test]
+async fn cancelling_keeps_a_node_that_has_connected_once() {
+    let state = test_state();
+    let auth = own_auth(&state);
+    let invitee = [0xC2u8; 32];
+    let node = NodeId::from_bytes(invitee);
+    let (status, body) = json_of(
+        build_router(Arc::clone(&state))
+            .oneshot(issue_request(&auth, invitee))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = uuid::Uuid::parse_str(body["invite_id"].as_str().unwrap()).unwrap();
+    // As the node records the first handshake; the link is down again now.
+    let mut contact = state.storage.get_peer(&node).await.unwrap().unwrap();
+    contact.last_seen = Some("2026-12-22T06:00:00.000000Z".into());
+    state.storage.upsert_peer(&contact).await.unwrap();
+
+    let (status, body) = json_of(
+        build_router(Arc::clone(&state))
+            .oneshot(cancel_request(&auth, id))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({"revoked": true, "contact_removed": false})
+    );
+    assert!(state.peer_registry.read().await.whitelist().contains(&node));
+    assert!(state.storage.get_peer(&node).await.unwrap().is_some());
+}
+
+/// Two issues for one node at once: only one stores a pending invite.
+#[tokio::test]
+async fn two_issues_for_one_node_at_once_store_one_invite() {
+    let storage = Arc::new(MemStorage::new());
+    let gate = Arc::new(PeerWriteGate::default());
+    *storage.invite_caps_gate.lock().unwrap() = Some(gate.clone());
+    let state = test_state_with_storage(Arc::clone(&storage) as Arc<dyn Storage>);
+    let auth = own_auth(&state);
+    let invitee = [0xC3u8; 32];
+
+    // The first is past its early check, parked before it stores.
+    let first =
+        tokio::spawn(build_router(Arc::clone(&state)).oneshot(issue_request(&auth, invitee)));
+    gate.entered.notified().await;
+    let second = build_router(Arc::clone(&state))
+        .oneshot(issue_request(&auth, invitee))
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    gate.release.notify_one();
+    let first = first.await.unwrap().unwrap();
+    assert_eq!(first.status(), StatusCode::CONFLICT);
+    let pending = storage
+        .list_invites_issued()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|invite| invite.state == InviteState::Pending)
+        .count();
+    assert_eq!(pending, 1);
+}
