@@ -198,6 +198,12 @@ pub enum Command {
         /// owner devices can instead use --local-owner-device's limited envelopes.
         #[arg(long)]
         owner_control: bool,
+
+        /// End the node in order, as on SIGTERM, once the process that started it is gone.
+        /// For an app that runs the node as its own child: give the app's own pid. The start
+        /// is refused if that is not this process's parent. Unix only; off when omitted.
+        #[arg(long, value_name = "PID", value_parser = clap::value_parser!(u32).range(2..))]
+        exit_with_parent: Option<u32>,
     },
 
     /// Print the node ID derived from a mnemonic file.
