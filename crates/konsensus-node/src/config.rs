@@ -469,6 +469,15 @@ impl SpendConfig {
         )
         .map_err(anyhow::Error::msg)
     }
+    /// Whether the section sets any amount; without one the node runs on
+    /// this version's own numbers.
+    pub fn sets_bounds(&self) -> bool {
+        self.max_per_payment_sats.is_some()
+            || self.max_daily_sats.is_some()
+            || self.max_weekly_sats.is_some()
+            || self.breaker_sats_per_10_minutes.is_some()
+    }
+
 }
 
 /// `[payments]`: how this node pays its contacts.

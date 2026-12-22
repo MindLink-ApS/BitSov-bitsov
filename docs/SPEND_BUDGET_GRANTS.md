@@ -621,10 +621,10 @@ effect where that is lower, also when it was stored above what is allowed
 now; a grant approved under an earlier, lower raise keeps its lower breaker
 after a further raise. A stored breaker never lifts a limit.
 
-When the ten-minute breaker in effect is below the per-payment maximum (as
-with no section: 1,000 against 2,500), the node logs one warning line at
-start: a payment between the two is approved and then always stopped by the
-breaker.
+When a `[spend]` section leaves the ten-minute breaker below the per-payment
+maximum, the node logs one warning line at start: a payment between the two
+is approved and then always stopped by the breaker. A node with no amounts in
+the section runs on this version's own numbers and does not warn about them.
 Console grants (`konsensus grant`) and `pair-ticket --allow` keep their own
 flags and defaults.
 

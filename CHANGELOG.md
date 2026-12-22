@@ -237,7 +237,8 @@ also live on the corresponding GitHub pre-release pages.
   approved under higher bounds stays as signed, but every payment from it is
   held to the lower of its numbers and the bounds in effect (per payment, day
   and week, counting what was spent), and the grant status reports those. A
-  breaker below the per-payment maximum logs one warning line at start. A paired app
+  `[spend]` section whose breaker is below its per-payment maximum logs one warning
+  line at start. A paired app
   with `wallet_read` reads the bounds in effect as `spend_bounds` in
   `GET /api/v1/pair/grant`, advertised as `spend_bounds_v1`. See
   `docs/SPEND_BUDGET_GRANTS.md`.
