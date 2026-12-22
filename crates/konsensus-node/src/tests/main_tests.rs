@@ -649,3 +649,61 @@ fn init_encrypted_then_read_with_wrong_password_fails() -> Result<()> {
     assert!(err.is_err(), "wrong password must fail decryption");
     Ok(())
 }
+
+// ── [spend] bounds reach the pairing service a start builds ─────────
+
+/// Load `spend` as a start does, build the pairing service the way a start
+/// does, and ask for a weekly budget with `per_call_max_msat`.
+fn ask_weekly_on_started_node(spend: &str, weekly_msat: u64, per_call_max_msat: u64) -> bool {
+    let tmp = TempDir::new().unwrap();
+    let config_path = tmp.path().join("konsensus.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[identity]\nmnemonic_file = \"/dev/null\"\n[network]\n[lightning]\nbackend = \"mock\"\n\
+             [chain]\nbackend = \"mock\"\n[storage]\nbackend = \"sqlite\"\n{spend}"
+        ),
+    )
+    .unwrap();
+    let config = NodeConfig::load(&config_path).unwrap();
+    let service = konsensus_api::pairing::PairingService::open(tmp.path(), "node-test".into(), true).unwrap();
+    let service = pairing_from_config(service, &config).unwrap();
+    // What the running service holds is what the config said.
+    let view = service.spend_bounds().view();
+    if spend.is_empty() {
+        assert_eq!(view.per_payment_max_msat, 2_500_000);
+    } else {
+        assert_eq!(view.per_payment_max_msat, 6_010_000);
+        assert_eq!(view.max_msat_per_10_minutes, 12_100_000);
+    }
+    let client = service
+        .create_ticket_remote_pairing(
+            "mac",
+            &hex::encode(ed25519_dalek::SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes()),
+            &[4; 32],
+        )
+        .unwrap();
+    service
+        .request_owner_approval(
+            &client.client_id,
+            client.epoch,
+            konsensus_api::pairing::approval::ApprovalRequest::WeeklyBudget {
+                weekly_msat,
+                daily_msat: None,
+                per_call_max_msat: Some(per_call_max_msat),
+                days: None,
+            },
+        )
+        .is_ok()
+}
+
+#[test]
+fn a_started_node_enforces_the_spend_bounds_of_its_config() {
+    let beta = "[spend]\nmax_per_payment_sats = 6010\nmax_daily_sats = 25000\n\
+                max_weekly_sats = 25000\nbreaker_sats_per_10_minutes = 12100\n";
+    assert!(ask_weekly_on_started_node(beta, 25_000_000, 6_010_000), "6,010 allowed");
+    assert!(!ask_weekly_on_started_node(beta, 25_000_000, 6_011_000), "6,011 refused");
+    // Without the section: the defaults, 2,500 per payment.
+    assert!(ask_weekly_on_started_node("", 17_500_000, 2_500_000), "2,500 allowed");
+    assert!(!ask_weekly_on_started_node("", 17_500_000, 2_501_000), "2,501 refused");
+}

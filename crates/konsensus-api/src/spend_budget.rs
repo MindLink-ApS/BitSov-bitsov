@@ -41,7 +41,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
+mod bounds;
 mod calls;
+pub use bounds::{SpendBounds, SpendBoundsView, SPEND_BOUNDS_CAPABILITY};
 pub use calls::{CallSpend, CallSpendStatus, CallSpendTerms, CALL_MAX_MINUTES};
 pub(crate) use calls::{CallPayment, CALL_CLOSING_MSAT};
 
@@ -1039,6 +1041,13 @@ pub enum BudgetRefusal {
     RateLimitHour,
     #[error("grant spend velocity exceeds the rolling 10 minute limit")]
     VelocityLimit,
+    /// Payments that settled and what messages and calls cost, together, have
+    /// reached the most that may leave the box. The owner's limit, not a fault.
+    #[error("Payments and messages together have reached this box's limit for {}. Nothing was sent or paid. There is room again as earlier spending gets older than that.", .period.text())]
+    BoxLimit {
+        /// Which limit.
+        period: BoxPeriod,
+    },
     #[error(
         "payment hash or request ID already used within this grant — no new payment dispatched"
     )]
@@ -1083,6 +1092,27 @@ pub enum BudgetRefusal {
     FirstContact(String),
 }
 
+/// The periods the box's own limits are counted over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxPeriod {
+    /// Any ten minutes.
+    TenMinutes,
+    /// Any 24 hours.
+    Day,
+    /// Any seven days.
+    Week,
+}
+
+impl BoxPeriod {
+    fn text(self) -> &'static str {
+        match self {
+            Self::TenMinutes => "ten minutes",
+            Self::Day => "24 hours",
+            Self::Week => "seven days",
+        }
+    }
+}
+
 impl BudgetRefusal {
     /// Stable machine-readable reason, returned alongside `budget_exceeded`.
     pub fn reason(&self) -> &'static str {
@@ -1095,6 +1125,11 @@ impl BudgetRefusal {
             BudgetRefusal::RateLimitMinute => "rate_limit_minute",
             BudgetRefusal::RateLimitHour => "rate_limit_hour",
             BudgetRefusal::VelocityLimit => "velocity_limit",
+            BudgetRefusal::BoxLimit { period } => match period {
+                BoxPeriod::TenMinutes => "box_limit_10_minutes",
+                BoxPeriod::Day => "box_limit_daily",
+                BoxPeriod::Week => "box_limit_weekly",
+            },
             BudgetRefusal::DuplicatePayment => "duplicate_payment",
             BudgetRefusal::PayeeNotAllowed { .. } => "payee_not_allowed",
             BudgetRefusal::MessagingGrant => "messaging_grant",

@@ -514,6 +514,7 @@ async fn build_status(
                 crate::pairing::approval::WEEKLY_BUDGET_SELF_CAPABILITY,
                 crate::pairing::approval::FIRST_CONTACT_SELF_CAPABILITY,
                 crate::pairing::approval::LOCAL_SELF_CAPABILITY,
+                crate::pairing::approved_payment::PAY_INVOICE_CAPABILITY,
                 crate::pairing::approval::LOCAL_INVITES_CAPABILITY,
                 "storage_list_diagnostics_v1",
                 "offline_readiness_v1",
@@ -540,6 +541,7 @@ async fn build_status(
                 konsensus_core::payloads::room::ROOM_BINDING_CAPABILITY,
                 konsensus_message::wire::CALL_MEDIA_CAPABILITY,
                 crate::calls::CALL_HOLD_RENEW_CAPABILITY,
+                crate::spend_budget::SPEND_BOUNDS_CAPABILITY,
             ];
             if state.starter.config.enabled {
                 capabilities.push("starter_channel_request_v1");

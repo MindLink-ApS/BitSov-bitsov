@@ -486,7 +486,8 @@ fn normalize(value: &mut serde_json::Value) {
             for key in keys {
                 let mut inner = map.remove(&key).unwrap();
                 normalize(&mut inner);
-                let generated = uuid::Uuid::parse_str(&key).is_ok() || key.len() == 32 || key.parse::<i64>().is_ok();
+                let operation = key.len() == 24 && key.bytes().all(|b| b.is_ascii_hexdigit());
+                let generated = operation || uuid::Uuid::parse_str(&key).is_ok() || key.len() == 32 || key.parse::<i64>().is_ok();
                 let key = if generated { "<id>".to_owned() } else { key };
                 map.insert(key, inner);
             }

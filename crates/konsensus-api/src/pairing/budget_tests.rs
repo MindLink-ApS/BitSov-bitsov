@@ -1948,7 +1948,7 @@ fn settle_after_the_grant_ended(dir: &Path, second_budget: Option<u64>) -> (Pair
         let mut inner = service.lock();
         let now = chrono::Utc::now().timestamp();
         let first = &mut inner.file.grants[0];
-        first.end_keeping_in_flight(now);
+        first.end_keeping_in_flight(now, &mut Default::default());
         first.ended = Some(GrantEnd::Replaced);
         first.expires_at = now - 1;
         first.granted_at = now - 61;

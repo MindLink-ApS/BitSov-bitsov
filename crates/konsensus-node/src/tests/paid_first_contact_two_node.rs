@@ -3550,3 +3550,127 @@ async fn m15_a_long_readmission_gap_still_delivers_the_same_paid_envelope_once()
     assert_eq!(resent.payment_proof, proof, "same proof");
     net.stop();
 }
+
+/// Two mutual contacts, reconnected through a proxy that delays every byte the
+/// payee sends the payer by `delay`. The payer has the higher id, so the payee
+/// starts the session and the payer can send only once the payee's RatchetInit
+/// arrives.
+async fn contacts_whose_session_is_started_by_the_payee(delay: Duration) -> Pair {
+    let net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::Plain, Wallet::Plain).await;
+    let (payer, payee) = (net.payer.id, net.payee.id);
+    // Disconnected first: listing each other must not start a session on the
+    // direct link.
+    net.payee.transport.disconnect(&payer).await.unwrap();
+    wait_until("the payer sees the drop", LOAD_WAIT, || async {
+        !net.payer.transport.is_connected(&payee).await
+    })
+    .await;
+    net.payer.transport.add_to_whitelist(&payee).await;
+    net.payee.transport.add_to_whitelist(&payer).await;
+    let proxy = slow_return_proxy(net.payee.addr(), delay).await;
+    net.payer.transport.connect(&payee, &proxy).await.unwrap();
+    net
+}
+
+/// A person opens the chat right after adding a contact and sends at once: the
+/// session exists here, the payee's RatchetInit is still on its way. The send
+/// waits for it and goes out, paid once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_to_a_new_contact_waits_until_its_session_can_send() {
+    let mut net = contacts_whose_session_is_started_by_the_payee(Duration::from_millis(700)).await;
+    let payee = net.payee.id;
+    wait_until("the payer accepted the session", LOAD_WAIT, || async {
+        net.payer.sessions.has_session(&payee).await
+    })
+    .await;
+    assert!(!net.payer.sessions.can_send(&payee).await, "sent inside the gap");
+    let (status, body) = net.payer.compose(&payee, "right after adding").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["delivered"], true, "{body}");
+    net.payee.delivered_once("right after adding").await;
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT], "the message, once");
+    net.stop();
+}
+
+/// Both halves of the session are dropped while the payee's SessionInit is on
+/// its way. The payer then holds a session the payee knows nothing of, until a
+/// self-heal tick. A send meanwhile is refused unpaid with the reason a client
+/// may retry on, and the same operation delivers once the session is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_on_a_session_the_contact_lost_is_refused_unpaid_and_retried() {
+    let mut net = contacts_whose_session_is_started_by_the_payee(Duration::from_millis(700)).await;
+    let (payer, payee) = (net.payer.id, net.payee.id);
+    let deadline = tokio::time::Instant::now() + LOAD_WAIT;
+    while !net.payee.sessions.has_session(&payer).await {
+        assert!(tokio::time::Instant::now() < deadline, "the payee never started the session");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!net.payer.sessions.has_session(&payee).await, "the SessionInit is still on its way");
+    net.payee.sessions.remove_session(&payer).await;
+    wait_until("the late SessionInit is accepted", LOAD_WAIT, || async {
+        net.payer.sessions.has_session(&payee).await
+    })
+    .await;
+
+    let operation = uuid::Uuid::new_v4().to_string();
+    let (status, body) = net.payer.compose_op(&payee, "kept for the retry", &operation).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "not_dispatched", "{body}");
+    assert_eq!(body["reason"], "session_handover", "{body}");
+    assert_eq!(body["state"], "released", "{body}");
+    assert_eq!(body["paid"], false, "{body}");
+    assert_eq!(body["retry_allowed"], true, "{body}");
+    assert_eq!(net.payer.paid_out().await, Vec::<u64>::new(), "nothing was paid");
+
+    wait_until("self-heal completed the session", LOAD_WAIT, || async {
+        net.payer.sessions.can_send(&payee).await
+    })
+    .await;
+    let (status, body) = net.payer.compose_op(&payee, "kept for the retry", &operation).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    net.payee.delivered_once("kept for the retry").await;
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT], "the message, once");
+    net.stop();
+}
+
+/// The first try paid admission and could not pay the message. Then the
+/// contact starts a new session whose first message is still on its way. The
+/// retry says the admission is paid, never that nothing was, and pays nothing.
+/// Once the session can send, the same operation pays the message only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paid_admission_is_reported_and_not_paid_again_after_a_pending_session() {
+    let mut net = pair(Shape::CardOnly, Order::PayerHigher, Wallet::Plain, Wallet::FailFirstMessageInvoice).await;
+    let (payer, payee) = (net.payer.id, net.payee.id);
+    let operation = uuid::Uuid::new_v4().to_string();
+    let (status, body) = net.payer.compose_op(&payee, "paid in two steps", &operation).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT], "the admission only: {body}");
+
+    // Self-heal does not end this early: both sides negotiated a session a
+    // moment ago, inside the negotiation cooldown.
+    net.payee.sessions.remove_session(&payer).await;
+    net.payer.sessions.remove_session(&payee).await;
+    let init = net.payee.sessions.initiate_session(&payer, &net.payer.sessions.prekey_bundle().await).await.unwrap();
+    net.payer.sessions.accept_session(&payee, &init).await.unwrap();
+    assert!(!net.payer.sessions.can_send(&payee).await);
+
+    let (status, body) = net.payer.compose_op(&payee, "paid in two steps", &operation).await;
+    let row = net.payer.operation_row(&operation).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body} {row}");
+    assert_eq!(body["code"], "payment_settled_send_incomplete", "{body}");
+    assert_ne!(body["paid"], false, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains(&format!("prior admission: {CHAT_MSAT} msat; current call: 0 msat")),
+        "{body}"
+    );
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT], "the refused retry paid nothing");
+
+    net.payee.sessions.confirm_session(&payer).await;
+    let first = net.payee.sessions.encrypt(&payer, b"ratchet-init").await.unwrap();
+    net.payer.sessions.decrypt(&payee, &first).await.unwrap();
+    let (status, body) = net.payer.compose_op(&payee, "paid in two steps", &operation).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    net.payee.delivered_once("paid in two steps").await;
+    assert_eq!(net.payer.paid_out().await, vec![CHAT_MSAT, CHAT_MSAT], "no second admission: only the message");
+    net.stop();
+}

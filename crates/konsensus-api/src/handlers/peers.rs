@@ -660,6 +660,7 @@ async fn import_peer_entry(
         auto_connect: entry.auto_connect,
     });
     state.transport.add_to_whitelist(&node_id).await;
+    super::invites::mark_connected_contact(state, &node_id).await;
     if !inbound_only {
         state
             .transport

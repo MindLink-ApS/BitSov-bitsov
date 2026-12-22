@@ -321,6 +321,7 @@ impl PairingService {
         let before = inner.file.clone();
         let op_id = inner.file.grants[idx].op_id.clone();
         let now = chrono::Utc::now().timestamp();
+        self.check_beside_payments(&inner.file, amount, now).map_err(CallRenewRefusal::Budget)?;
         let budget = inner.file.grants[idx].budget.as_mut().ok_or(CallRenewRefusal::Budget(BudgetRefusal::NoGrant))?;
         if let Some(refusal) = budget.close_holds_over_limit(Some((peer, call_id))) {
             if let Err(error) = self.persist(&mut inner.file) {
@@ -339,6 +340,7 @@ impl PairingService {
             tracing::warn!(client_id = client, grant_op_id = %op_id, reason = refusal.reason(), "call hold renewal refused");
             return Err(CallRenewRefusal::Budget(refusal));
         }
+        inner.file.box_spend.reserved(&format!("{id}+{}", terms.max_call_minutes), amount, now);
         if let Err(error) = self.persist(&mut inner.file) {
             inner.file = before;
             return Err(CallRenewRefusal::Budget(BudgetRefusal::Ledger(error.undone().to_string())));

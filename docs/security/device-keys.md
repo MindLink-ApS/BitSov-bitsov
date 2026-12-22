@@ -180,7 +180,7 @@ Console recovery and revocation remain available even for the last key.
 | `GET/DELETE /api/v1/pair/device-key/{op}` | paired, own | status (`pending/registered/expired/lost/absent`) / cancel |
 | `DELETE /api/v1/pair/device-keys/{key_id}` | paired, own | retire own key; its envelopes end |
 | `POST /api/v1/pair/relation-intent` | paired + device signature | opens or renews one peer's envelope |
-| `POST /api/v1/pair/approval/{op}/approve` | local mode, own paired token + signature of the box's only owner device | approves this pairing's own `self_approval` operation (weekly budget, first contact, or one act on an invite). A pairing with a tunnel key uses it over its tunnel. See [owner approvals](../v2/OWNER-APPROVALS.md#an-app-on-the-boxs-own-machine) |
+| `POST /api/v1/pair/approval/{op}/approve` | local mode, own paired token + signature of the box's only owner device | approves this pairing's own `self_approval` operation (weekly budget, first contact, or one act on an invite). A pairing with a tunnel key approves a weekly budget or first contact over its tunnel instead (`noise_required` here); an invite act is never approved over a tunnel, and such a pairing is refused it with `local_app_required` already when asking. See [owner approvals](../v2/OWNER-APPROVALS.md#an-app-on-the-boxs-own-machine) |
 | `DELETE /api/v1/pair/elevation/{op}` | paired, own | cancel a pending console grant request |
 | `GET /api/v1/owner/claim-code` | loopback only: local console session, or paired token with an enrolled owner device key | `{state}` plus `code`, `expires_at`, `device_name` while a claim-bound (SAS v1) enrollment is pending; `claimed`, `closed` or `unavailable` otherwise. Not on the tunnel router. 5 reads/minute per actor, `no-store`, never logged. See [owner claim-code display](pairing.md#owner-claim-code-display) |
 | control socket `ApproveDeviceKey` | owner | registers the key (short code or full line) |
@@ -439,6 +439,12 @@ expiry and restrictions. Three device resets per grant per rolling day are
 persisted across restart and console reset; successful and refused approvals
 are audited. Pairing storage v7 prevents older binaries discarding this state.
 Console reset and root-of-trust operations retain their existing authority paths.
+
+The node checks each approval's signature and numbers, not how the app
+obtained the signature. Whether the app asks Touch ID for each payment inside
+an approved weekly budget or spend grant is the app's choice, and the node's
+bounds (`[spend]`, see [spend bounds](../SPEND_BUDGET_GRANTS.md#spend-bounds-spend))
+apply either way.
 
 ### Claimless second devices (rc20, opt-in)
 
