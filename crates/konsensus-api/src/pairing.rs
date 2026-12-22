@@ -308,9 +308,9 @@ pub enum PairingError {
         until: i64,
     },
     /// An approval sent to the box's own local API that only the tunnel route
-    /// may take; the `&str` is the stable reason code (see
+    /// may take, or an act only the app on that machine may ask for; the `&str` is the stable reason code (see
     /// [`approval::LOCAL_NEEDS_OWNER_DEVICE_MODE`] and its neighbours).
-    #[error("this approval cannot be given on the box's local API: {}", approval::local_refusal_message(.0))]
+    #[error("this cannot be approved here: {}", approval::local_refusal_message(.0))]
     LocalApprovalRefused(&'static str),
     /// Durable state could not be read or written.
     #[error("pairing store error: {0}")]

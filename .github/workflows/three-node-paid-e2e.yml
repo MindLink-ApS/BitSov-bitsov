@@ -22,7 +22,7 @@ concurrency:
 jobs:
   paid-regtest:
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: 90
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -118,6 +118,22 @@ jobs:
           grep -q '^APP GRANT PASS paid_call paid_blocks=2 ' app-grant.log
           grep -q '^APP GRANT PASS refusal_total ' app-grant.log
           grep -q '^APP GRANT PASS refusal_per_call ' app-grant.log
+      - name: Two people with their own boxes (invite, first contact, reply, call)
+        shell: bash
+        env:
+          REGTEST_TIMEOUT_SECONDS: '1200'
+        run: |
+          set -euo pipefail
+          # Exit 77 is a failure here: a compiled/skipped run is not proof.
+          scripts/regress/two_node_local_owner_e2e.sh 2>&1 | tee local-owner.log
+          grep -q '^LOCAL OWNER PASS invite_accept ' local-owner.log
+          grep -q '^LOCAL OWNER PASS messages_each_way ' local-owner.log
+          grep -q '^LOCAL OWNER PASS invited_call ' local-owner.log
+          grep -q '^LOCAL OWNER PASS first_contact ' local-owner.log
+          grep -q '^LOCAL OWNER KNOWN LIMIT approved_answer_refused ' local-owner.log
+          grep -q '^LOCAL OWNER PASS reply_to_first_contact ' local-owner.log
+          grep -q '^LOCAL OWNER PASS call_after_first_contact ' local-owner.log
+          grep -q '^test result: ok\. 2 passed; 0 failed;' local-owner.log
       - name: Automated peer pays for a service within owner limits
         shell: bash
         env:
@@ -229,6 +245,8 @@ jobs:
           # and the PASS marker below prove it passed.
           grep -q '^test regtest_e2e::three_node::starter_hub_e2e::invited_newcomer_gets_a_starter_channel_and_pays_its_first_message ' regtest.log
           grep -q '^STARTER HUB E2E PASS ' regtest.log
+          # A box set up by its own app: hub channel, invite, message, call.
+          grep -q '^LOCAL FIRST HOUR PASS ' regtest.log
           if [[ "$REGTEST_GHOST_AFTER_PR200" == 1 ]]; then
             grep -q '^GHOST UNFUNDED CHANNEL PASS:' regtest.log
           fi
@@ -251,5 +269,6 @@ jobs:
             catalogue.log
             paid-call.log
             app-grant.log
+            local-owner.log
             recover-regtest.log
           if-no-files-found: ignore

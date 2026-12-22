@@ -7,6 +7,7 @@
       "owner_device_approval_weekly_budget_self_v1",
       "owner_device_approval_first_contact_self_v1",
       "owner_device_approval_local_self_v1",
+      "owner_device_approval_local_invites_v1",
       "storage_list_diagnostics_v1",
       "offline_readiness_v1",
       "message_operations_v1",
