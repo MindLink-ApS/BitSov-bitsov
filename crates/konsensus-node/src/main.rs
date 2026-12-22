@@ -2117,6 +2117,7 @@ async fn start_node_services<'a>(
                 .join("ldk")
         }),
     });
+    api_state.require_data_dir().map_err(|e| anyhow::anyhow!(e))?;
     // Callers whose invite the restart ended hear "not reachable" once they
     // are connected, instead of ringing out their answer window.
     api_state.call_devices.queue_notices(

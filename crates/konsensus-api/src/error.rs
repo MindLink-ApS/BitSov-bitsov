@@ -177,14 +177,16 @@ impl ApiError {
     pub(crate) fn is_session_save_failure(&self) -> bool {
         matches!(self, Self::Reasoned { reason, .. } if *reason == SESSION_SAVE_FAILED)
     }
-    /// A send refused, unpaid by this attempt, because its session cannot send
-    /// yet; under any routing-fee or operation wrapper.
-    pub(crate) fn is_session_refusal(&self) -> bool {
+    /// The `reason` of a send refused before this attempt paid, because its
+    /// session cannot send yet or could not be saved; under any routing-fee or
+    /// operation wrapper.
+    pub(crate) fn session_refusal(&self) -> Option<&'static str> {
         match self {
-            Self::RoutingFee { source, .. } | Self::Operation { source, .. } => source.is_session_refusal(),
-            Self::Reasoned { source, reason } => (*reason == SESSION_HANDOVER
-                && matches!(source.without_reason(), Self::NotDispatched(_))) || source.is_session_refusal(),
-            _ => false,
+            Self::RoutingFee { source, .. } | Self::Operation { source, .. } => source.session_refusal(),
+            Self::Reasoned { source, reason } => (matches!(*reason, SESSION_HANDOVER | SESSION_SAVE_FAILED)
+                && matches!(source.without_reason(), Self::NotDispatched(_))).then_some(*reason)
+                .or_else(|| source.session_refusal()),
+            _ => None,
         }
     }
     /// The payment outcome under any routing-fee, reason or operation
@@ -242,7 +244,7 @@ impl ApiError {
             let (status, mut body) = source.response_parts();
             body["reason"] = (*reason).into();
             // An operation states its own below; a file or RSVP has none.
-            if self.is_session_refusal() { body["retry_allowed"] = true.into(); }
+            if self.session_refusal() == Some(SESSION_HANDOVER) { body["retry_allowed"] = true.into(); }
             return (status, body);
         }
         if let Self::NotDispatched(reason) = self {

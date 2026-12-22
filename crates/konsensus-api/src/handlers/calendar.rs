@@ -1185,7 +1185,8 @@ async fn create_rsvp(
     let payload_bytes = serde_json::to_vec(&payload)
         .map_err(|e| ApiError::Internal(format!("payload serialization: {e}")))?;
 
-    crate::session_setup::wait(&state, &organizer_id, crate::session_setup::SEND_WAIT).await?;
+    crate::session_setup::wait(&state, &organizer_id, crate::session_setup::SEND_WAIT).await
+        .map_err(|e| super::messages::keep_earlier_admission(&state, &organizer_id, e))?;
     // The organizer's price, asked before the ratchet advances.
     let price_msat = super::messages::session_peer_price(&state, &organizer_id, KIND_RSVP).await?;
 
@@ -1195,9 +1196,9 @@ async fn create_rsvp(
         .encrypt(&organizer_id, &payload_bytes)
         .await
         .map_err(|e| {
-            ApiError::from_encrypt_failure(e, |e| ApiError::BadRequest(format!(
+            super::messages::keep_earlier_admission(&state, &organizer_id, ApiError::from_encrypt_failure(e, |e| ApiError::BadRequest(format!(
                 "E2EE encryption failed (session may not be established): {e}"
-            )))
+            ))))
         })?;
     let ciphertext = ratchet_message_to_bytes(&ratchet_msg);
 

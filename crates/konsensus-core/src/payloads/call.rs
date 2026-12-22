@@ -920,6 +920,12 @@ pub enum Settlement {
 /// and never be released for a resend, even when the operation settled 0 (a
 /// free or privileged send). What was spent is the operation's settled amount;
 /// a reader that reports money uses that (see the API's `paid`).
+///
+/// `prepared` is `Unpaid` for the same reason, also where the API reports
+/// `paid: null` for it: an attempt is only put back to `prepared` when its own
+/// payment was never handed to the wallet. What may be unproven there is an
+/// admission paid to the contact, which carries no call signal. Keeping the
+/// reservation for it would block the call's next answer, block or hangup.
 pub fn settlement(state: Option<&str>) -> Settlement {
     match state {
         None | Some("prepared" | "released" | "abandoned") => Settlement::Unpaid,

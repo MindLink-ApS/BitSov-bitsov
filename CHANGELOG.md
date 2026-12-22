@@ -119,6 +119,12 @@ also live on the corresponding GitHub pre-release pages.
   event only that recipient is refused. A retry of a message whose admission
   an earlier attempt already paid says so instead
   (`502 payment_settled_send_incomplete`, same reason).
+- A message refused because its session could not be saved
+  (`session_save_failed`) now names an admission an earlier attempt already
+  paid, instead of answering `not_dispatched`. A file or RSVP refused for its
+  session says that this send paid nothing, and mentions an earlier admission
+  payment to the contact, or that its record cannot be read. A node without a
+  data directory refuses to start: its payment records would read as empty.
 - On a box that reads its password from a file or descriptor with `[pairing]
   unattended_device_approvals = true`, the enrolled owner devices are now the
   approval root, not the password: every owner device added or removed after

@@ -398,3 +398,40 @@ async fn waiting_sends_to_one_contact_are_bounded() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!((fx.lightning.money(), fx.sent_to(&fx.peer)), (2, 1));
 }
+
+/// A file or RSVP keeps no operation, so its refusal speaks for that send
+/// only: an earlier admission payment to the contact is named, not denied.
+#[tokio::test]
+async fn a_file_or_rsvp_refusal_does_not_deny_an_earlier_admission() {
+    let paid = json!({"dispatch_started": true, "payment_hash": "ab".repeat(32), "amount_msat": 2000,
+        "quote": [0, 2000], "envelope": null, "proof_delivered": true}).to_string();
+    for (record, expected) in [(None, None), (Some(paid.as_str()), Some("is on record and is not affected")), (Some("unreadable"), Some("cannot be read"))] {
+        let mut fx = fixture().await;
+        let dir = fx._dir.path().join("admission-attempts");
+        std::fs::create_dir_all(&dir).unwrap();
+        if let Some(record) = record { std::fs::write(dir.join(fx.peer.to_hex()), record).unwrap(); }
+        fx.state = Arc::new(AppState { data_dir: Some(fx._dir.path().to_path_buf()), ..(*fx.state).clone() });
+        let path = fx.file().await;
+        let (file, rsvp) = tokio::join!(
+            fx.call("POST", &path, json!({"recipient": fx.peer.to_hex(), "max_total_msat": 2000, "max_routing_fee_msat": 1000})),
+            fx.call("POST", "/api/v1/calendar/events/event/rsvp", fx.rsvp()),
+        );
+        for (status, body) in [file, rsvp] {
+            assert_refused_unpaid(status, &body);
+            let error = body["error"].as_str().unwrap();
+            match expected {
+                Some(words) => assert!(error.contains("This send paid nothing") && error.contains(words), "{body}"),
+                None => assert!(!error.contains("admission"), "{body}"),
+            }
+        }
+        fx.nothing_paid_or_sent();
+    }
+}
+
+#[tokio::test]
+async fn a_node_without_a_data_directory_does_not_start() {
+    let fx = fixture().await;
+    let with = |data_dir| AppState { data_dir, ..(*fx.state).clone() };
+    assert!(with(None).require_data_dir().is_err());
+    assert!(with(Some(fx._dir.path().to_path_buf())).require_data_dir().is_ok());
+}

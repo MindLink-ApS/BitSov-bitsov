@@ -367,6 +367,16 @@ pub struct InvoiceResponseData {
 }
 
 impl AppState {
+    /// A node that pays keeps its admission and payment records under its data
+    /// directory. Without one they read as "no record". Tests run so; a node
+    /// refuses to start so.
+    pub fn require_data_dir(&self) -> Result<(), &'static str> {
+        match &self.data_dir {
+            Some(_) => Ok(()),
+            None => Err("no data directory: earlier admission payments could not be recorded or read"),
+        }
+    }
+
     /// The peer's Lightning key, only if it is the peer's verified key and
     /// its holder proved it names this peer's identity. `None` for a peer
     /// that sent no proof, a proof that did not verify, or no verified key.

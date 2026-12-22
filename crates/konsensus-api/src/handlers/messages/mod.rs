@@ -42,6 +42,22 @@ pub(crate) use compose::{
 pub use query::{ListMessagesQuery, MessageResponse, RoomCopy};
 pub use send::{SendMessageRequest, SendMessageResponse};
 
+/// A session refusal of a send that keeps no operation (a file, an RSVP). It
+/// speaks for this send only: where the contact's admission record holds an
+/// earlier payment, or cannot be read, it says so instead of leaving "nothing
+/// was paid" to stand for the contact.
+pub(crate) fn keep_earlier_admission(state: &AppState, peer: &konsensus_core::NodeId, error: ApiError) -> ApiError {
+    let Some(reason) = error.session_refusal() else { return error };
+    let ApiError::NotDispatched(text) = error.payment_state() else { return error };
+    let note = match admission_journal::load(state, peer) {
+        Ok(Some(attempt)) if attempt.dispatch_started =>
+            "an earlier admission payment to this contact is on record and is not affected",
+        Ok(_) => return error,
+        Err(_) => "whether admission to this contact was paid earlier is not known: its record cannot be read",
+    };
+    ApiError::NotDispatched(format!("{text}. This send paid nothing; {note}")).with_reason(reason)
+}
+
 // Membrane (N2), outbound side: a paid send this node refused before any
 // payment left (price above the confirmed cap, budget grant exhausted) is a
 // decision at the other node's door, recorded for the owner's own client.

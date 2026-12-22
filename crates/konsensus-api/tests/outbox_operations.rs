@@ -2953,3 +2953,96 @@ async fn a_first_attempt_says_unpaid_only_when_the_admission_record_allows_it() 
         assert_eq!(f.db.count_pending_deliveries().await.unwrap(), 0, "{case}: nothing sent");
     }
 }
+
+/// Saving the session failed after an earlier attempt paid the admission: the
+/// answer names that payment. Without one the refusal stays plainly unpaid.
+#[tokio::test]
+async fn a_failed_session_save_names_an_admission_already_paid() {
+    for paid in [true, false] {
+        let mut f = Fixture::new().await;
+        f.fail_before_payment().await;
+        f.post().await;
+        f.allow_payment().await;
+        if paid {
+            f.stick_prepared().await;
+            f.recovery_set("$.admission_msat", "2000").await;
+        }
+        let store = Arc::new(common::FlakySessionStore::default());
+        let sessions = Arc::new(konsensus_crypto::SessionManager::with_store(f.state.identity.clone(), store.clone()));
+        assert_eq!(common::setup_e2ee_session(&sessions).await, f.peer);
+        f.state = Arc::new(AppState { session_manager: sessions, ..(*f.state).clone() });
+        store.fail_all(true);
+        let (status, body) = f.post().await;
+        assert_eq!(body["reason"], "session_save_failed", "{body}");
+        assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 0, "{body}");
+        if paid {
+            never_says_unpaid(&body);
+            assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("payment_settled_send_incomplete")), "{body}");
+            assert!(body["error"].as_str().unwrap().contains("prior admission: 2000 msat; current call: 0 msat"), "{body}");
+        } else {
+            assert_eq!((status, body["code"].as_str(), body["paid"].as_bool()), (StatusCode::BAD_REQUEST, Some("not_dispatched"), Some(false)), "{body}");
+        }
+        store.fail_all(false);
+        let (status, body) = f.post().await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 1, "the message, once");
+    }
+}
+
+/// A call signal whose attempt failed because the contact's admission record
+/// cannot be read is `prepared` and answers `paid: null`. Its own payment was
+/// never handed to the wallet, so its call reservation is let go, at once and
+/// at a restart: the call takes its next signal and nothing is left stuck.
+#[tokio::test]
+async fn a_signal_not_proven_unpaid_never_leaves_its_call_stuck() {
+    use konsensus_core::payloads::call as rules;
+    let now = || chrono::Utc::now().timestamp_millis() as u64;
+    let call = format!("{:032x}", 0xca11_u128);
+    let offer = format!(r#"{{"v":1,"call_id":"{call}","media":"audio","sdp":"v=0"}}"#);
+    let answer = format!(r#"{{"v":1,"call_id":"{call}","sdp":"v=0"}}"#);
+    let block = format!(r#"{{"call_id":"{call}","seq":0}}"#);
+    let hangup = format!(r#"{{"v":1,"call_id":"{call}","reason":"hangup"}}"#);
+    let ringing = |now: u64| rules::commit(rules::reserve(None, 400, "o", "h", now).unwrap(), "o", now).unwrap();
+    for (kind, plaintext) in [(400u16, &offer), (401, &answer), (404, &block), (403, &hangup)] {
+        for restart in [false, true] {
+            let case = format!("kind {kind}, restart {restart}");
+            let mut f = Fixture::new().await;
+            f.journal(Some(b"unreadable evidence"));
+            let start = match kind {
+                400 => None,
+                401 => Some(rules::receive(None, 400, None, now()).unwrap().device_fetched(now()).unwrap()),
+                _ => Some(rules::receive(Some(ringing(now())), 401, None, now()).unwrap()),
+            };
+            if let Some(entry) = &start { f.db.call_put(&f.peer, &call, entry).await.unwrap(); }
+            let send = |id: String| Request::builder().method("POST").uri("/api/v1/messages/compose")
+                .header("authorization", common::auth_header(&f.state)).header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({"operation_id": id, "recipient": f.peer.to_hex(), "kind": kind,
+                    "plaintext": plaintext, "wait_ack_ms": 0}).to_string())).unwrap();
+            let response = common::test_router(f.state.clone()).oneshot(send(f.id.clone())).await.unwrap();
+            let status = response.status();
+            let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+            assert!(status.is_server_error(), "{case}: {status} {body}");
+            assert_eq!((body["state"].as_str(), &body["paid"]), (Some("prepared"), &serde_json::Value::Null), "{case}: {body}");
+            let op = f.op().await;
+            assert!(op.payment_hash.is_none() && op.settled_msat == 0, "{case}: {op:?}");
+            assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 0, "{case}: never handed to the wallet");
+
+            if restart {
+                // As a stop between the failure and its cleanup left it.
+                let reserved = match kind {
+                    404 => rules::reserve_block(start.clone(), 0, &f.id, &op.request_hash, now()),
+                    _ => rules::reserve(start.clone(), kind, &f.id, &op.request_hash, now()),
+                }.unwrap();
+                f.db.call_put(&f.peer, &call, &reserved).await.unwrap();
+                assert_eq!(konsensus_api::calls::recover(f.db.as_ref()).await.unwrap(), (0, 1), "{case}");
+            }
+            assert!(f.db.call_pending().await.unwrap().is_empty(), "{case}: nothing reserved");
+            let entry = f.db.call_get(&f.peer, &call).await.unwrap();
+            assert_eq!(entry.as_ref().map(|e| e.phase), start.as_ref().map(|e| e.phase), "{case}: the call is where it was");
+            // The next signal of the call is free to go, under a new operation.
+            let next = match kind { 401 | 404 => (403, &hangup), _ => (kind, plaintext) };
+            konsensus_api::calls::reserve_outgoing(f.db.as_ref(), f.state.identity.node_id(), &f.peer, next.0, next.1,
+                &uuid::Uuid::new_v4().to_string(), "next").await.unwrap_or_else(|e| panic!("{case}: {e}"));
+        }
+    }
+}

@@ -1192,16 +1192,16 @@ async fn compose_locked(
     }
 }
 
-/// A session that cannot send yet refuses this attempt before it pays, as
+/// A session that cannot send yet, or be saved, refuses this attempt before it pays, as
 /// `not_dispatched`, which a client reads as "nothing was paid". That is true
 /// of the operation only once it is `released` (proven unpaid). An earlier
 /// attempt may have paid its admission: then the answer states that, and never
 /// says unpaid while a payment is not ruled out, such as an admission record
 /// for this contact that does not say which message it belongs to.
 fn keep_paid_outcome(error: ApiError, op: &OutboxOperation) -> ApiError {
-    if !error.is_session_refusal() || op.state == "released" {
+    let Some(reason) = error.session_refusal().filter(|_| op.state != "released") else {
         return error;
-    }
+    };
     let fee = match &error { ApiError::RoutingFee { max_routing_fee_msat, .. } => Some(*max_routing_fee_msat), _ => None };
     let paid = recovery(op).map(|data| data.admission_msat).unwrap_or(0)
         .saturating_add(op.readmission_msat.max(0) as u64)
@@ -1219,7 +1219,7 @@ fn keep_paid_outcome(error: ApiError, op: &OutboxOperation) -> ApiError {
                  only within the request's max_total_msat)"
             ),
         }
-    }.with_reason(crate::error::SESSION_HANDOVER);
+    }.with_reason(reason);
     match fee { Some(fee) => answer.with_routing_fee(fee), None => answer }
 }
 
