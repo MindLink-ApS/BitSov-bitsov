@@ -218,6 +218,14 @@ also live on the corresponding GitHub pre-release pages.
   the admission it gave. Before, the invited node stayed admitted, so its holder
   could still accept the cancelled invite and connect. A contact added another
   way, or one that already connected, stays. The answer adds `contact_removed`.
+- Cancelling an invite no longer removes a contact the invite did not make or
+  that has connected. A cancel arriving while the invite was still being
+  issued could leave the cancelled invite's node admitted; a contact from an
+  invite this node accepted earlier was removed when the invite back was
+  cancelled; and a node that had connected once but was offline was removed by
+  a late cancel. The node now records a contact's first completed handshake,
+  and issuing, accepting and cancelling are ordered with each other. Two
+  invites issued for the same node at once no longer both stay pending.
 - Issuing an invite now admits the invited node at the payment gate at once,
   not only at the transport. On a `whitelist` node its first paid messages were
   refused until the inviter restarted.
