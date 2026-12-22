@@ -320,6 +320,8 @@ const SIDE_EFFECT_READ_ROUTES: &[(Mount, &str, &str, &str)] = &[
     (Mount::Local, "POST", "/api/v1/pair/elevation-request", "{}"),
     (Mount::Local, "POST", "/api/v1/identity/replacement-request", "{}"),
     (Mount::Local, "POST", "/api/v1/pair/approval-request", "{}"),
+    // `read` gets a caller as far as the signature check, which authorises.
+    (Mount::Local, "POST", "/api/v1/pair/approval/no-such-op/approve", "{}"),
     (Mount::Local, "POST", "/api/v1/pair/device-key/no-such-op/delegate", "{}"),
     (Mount::Local, "POST", "/api/v1/pair/relation-intent", "{}"),
     (Mount::Local, "DELETE", "/api/v1/pair/elevation/no-such-op", ""),

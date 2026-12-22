@@ -159,7 +159,11 @@ paired token, and its own matching authenticated Noise session. Possession of
 a token, a requester signature, or a claimed biometric result is insufficient.
 `intent_key` re-verifies the enrolled key's seed-derived owner attestation for
 this node. Unknown, revoked, forged and old-epoch keys cannot approve.
-Even an enrolled owner device cannot approve its own pairing's request.
+Even an enrolled owner device cannot approve its own pairing's request, except
+one the node marks `self_approval` for the box's only owner device
+([below](#one-owner-device-approves-its-own-weekly-budget)). An app on the same
+machine as its box approves those, and only those,
+[on the local API](#an-app-on-the-boxs-own-machine).
 
 The node must be running with `--owner-control` or `--local-owner-device`
 (including `--home`), with device approvals enabled. Capability advertisement
@@ -252,7 +256,9 @@ POST /pair/approval/{op_id}/approve
 {"approver_key_id":"<owner key id>","signature":"<hex DER P-256/SHA-256 signature>"}
 ```
 
-This route and owner discovery are exposed only on the unlocked remote router.
+Owner discovery is exposed only on the unlocked remote router. So is approval,
+except for a pairing's own `self_approval` operation on a
+`--local-owner-device` start ([below](#an-app-on-the-boxs-own-machine)).
 Requests and own status are also available locally. Approval checks mode,
 `intent_key`, expiry, consumption, distinct pairing, requester/node bindings,
 signature and the live grant snapshot while holding the pairing mutex.
@@ -485,6 +491,74 @@ the node's `self_approval` on the operation. `owner_key_cooldown_until` is
 null on starts whose root is not the owner devices (password typed, local
 owner authority), while a self approval still waits out the pause there;
 `self_approval_cooldown_until` reports it on every start.
+
+### An app on the box's own machine
+
+`owner_device_approval_local_self_v1` advertises this. An app that runs its own
+box on the same machine is paired over the local API and has no tunnel, so it
+could ask for a self approval but never give it. On a `--local-owner-device`
+start (`--home` includes it) the same route is therefore also on the local API:
+
+```http
+POST /pair/approval/{op_id}/approve
+{"approver_key_id":"<its own key id>","signature":"<hex DER over approval_message>"}
+```
+
+It takes only an operation the node marked `self_approval`: the caller's own
+`weekly_budget` or `first_contact`, on a box with exactly one owner device.
+The signed bytes, the limits and the checks at request and at signature are
+those of the two sections above, run by the same code.
+
+Reaching the local API authorizes nothing, and neither does a paired token. The
+owner key's signature over that exact operation does. Another program on the
+machine without a paired token gets HTTP 401. One that is paired itself gets
+unmarked operations, which this route refuses. One that holds the app's token
+can ask but not sign. The app must keep the key where every signature needs the
+owner (Touch ID, for instance); the node cannot check that. An approval widens
+no pairing: `spend` still comes only from a live grant, as before.
+
+HTTP 403 refusals that only this route gives carry a `reason`:
+
+| `reason` | Meaning |
+|---|---|
+| `local_owner_device_required` | The node was not started with `--local-owner-device`. |
+| `noise_required` | The pairing has a tunnel key: it approves over its own Noise session. |
+| `self_approval_required` | The operation is not marked `self_approval`: a different owner device approves it, over its tunnel. |
+
+On this route an attempt without a valid owner signature counts against the
+pairing (30 per hour), not against the key, so a program that got hold of the
+app's token cannot use up the owner's attempts: a valid signature still gets
+through. Valid ones count against the key's 30 per hour. (Such a program can
+still fill the pairing's limits on *asking*. It gains nothing by it.)
+
+`GET /pair/approvals/pending` stays tunnel-only; the app signs the
+`approval_message` its own request returned.
+
+A first message from such an app:
+
+1. Check `owner_device_approval_local_self_v1` in `GET /status`, and in
+   `GET /pair/device-keys` that `local_owner_device` is true,
+   `device_approvals` is `enabled`, `owner_device_count` is 1 and
+   `self_approval_cooldown_until` is null.
+2. Hold a live grant: either a window inside a weekly budget (`weekly_budget`
+   signed once, then `POST /pair/elevation-request`), or a signed contact
+   envelope for this contact (`POST /pair/relation-intent`). Its per-payment
+   limit must cover the whole first contact. One kind at a time: while one is
+   live the node does not open the other. Then refresh the paired token.
+3. `POST /pair/approval-request` with `first_contact`, the contact's node id and
+   the total shown to the person: admission, message and both routing-fee
+   ceilings.
+4. Check that `self_approval` is true, sign `approval_message`, and approve.
+5. `POST /messages/compose` within 120 seconds, with `max_total_msat` at most
+   that total.
+
+A call never pays a first contact: without a session it is refused with
+`call_needs_contact`, so the first message comes first. The call is then paid
+from the live grant with no first-contact approval. The grant's per-payment
+limit (`per_call_max_msat` of a window, `per_act_max_msat` of an envelope) must
+cover the contact's call price plus the routing-fee ceiling, for the offer and
+for each block, and what is left of the grant must hold the offer, every block
+the call may last, and the closing signal.
 
 `GET /pair/grant` adds an `allowance` object whenever the pairing has one:
 `daily_msat`, `per_call_max_msat`, `until`, `set_by`, `set_at`,

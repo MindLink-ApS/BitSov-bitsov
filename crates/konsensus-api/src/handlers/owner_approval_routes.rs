@@ -1,4 +1,5 @@
-//! Proposal-only paired requests and explicit tunnel-only owner approval.
+//! Proposal-only paired requests, owner approval over the approver's tunnel,
+//! and, on a `--local-owner-device` start, self approval on the local API.
 use super::{
     device_routes::{binding, map_err, service},
     owner_device_routes::tunnel,
@@ -6,13 +7,14 @@ use super::{
 use crate::{
     auth::scoped::{Read, ScopedAuth},
     error::ApiError,
-    pairing::approval::{ApprovalError, ApprovalRequest},
+    pairing::approval::{ApprovalError, ApprovalRequest, ApprovalView},
     rate_limit::AuthenticatedNoise,
     state::AppState,
 };
 use axum::{
     extract::{Path, Query, State},
     http::header::CACHE_CONTROL,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Extension, Json, Router,
 };
@@ -24,6 +26,7 @@ pub(super) fn request_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/v1/pair/approval-request", post(request))
         .route("/api/v1/pair/approval/:op_id", get(status))
+        .route("/api/v1/pair/approval/:op_id/approve", post(approve_local))
 }
 pub(crate) async fn request(
     auth: ScopedAuth<Read>,
@@ -81,8 +84,8 @@ pub(crate) async fn approve(
     Path(op): Path<String>,
     noise: Option<Extension<AuthenticatedNoise>>,
     Json(body): Json<Approval>,
-) -> Result<impl axum::response::IntoResponse, ApiError> {
-    // Include transport failures in refusal audits. Never log submitted signatures.
+) -> Result<Response, ApiError> {
+    // Include transport failures in refusal audits.
     let result = (|| {
         let binding = tunnel(&auth, &state, noise)?;
         service(&state)?
@@ -93,17 +96,59 @@ pub(crate) async fn approve(
                 &body.approver_key_id,
                 &body.signature,
             )
-            .map_err(|e| match e {
-                ApprovalError::Pairing(e) => map_err(e),
-                ApprovalError::Budget(e) => ApiError::BudgetExceeded(e),
-            })
+            .map_err(approval_error)
     })();
+    answer(&auth, &state, &op, &body, result)
+}
+
+/// The same approval on the box's local API, for an app on the same machine
+/// as its box. Local reach and a paired token authorize nothing: the enrolled
+/// owner key must have signed this exact operation, and only an operation the
+/// node marked `self_approval` for that key is taken here (see
+/// `PairingService::approve_own_request_locally`).
+pub(crate) async fn approve_local(
+    auth: ScopedAuth<Read>,
+    _not_agent: crate::auth::NotAgent,
+    State(state): State<Arc<AppState>>,
+    Path(op): Path<String>,
+    Json(body): Json<Approval>,
+) -> Result<Response, ApiError> {
+    let result = (|| {
+        let binding = binding(&auth)?;
+        service(&state)?
+            .approve_own_request_locally(
+                &binding.client_id,
+                binding.epoch,
+                &op,
+                &body.approver_key_id,
+                &body.signature,
+            )
+            .map_err(approval_error)
+    })();
+    answer(&auth, &state, &op, &body, result)
+}
+
+fn approval_error(e: ApprovalError) -> ApiError {
+    match e {
+        ApprovalError::Pairing(e) => map_err(e),
+        ApprovalError::Budget(e) => ApiError::BudgetExceeded(e),
+    }
+}
+
+/// Audit the outcome, then answer it. Never log submitted signatures.
+fn answer(
+    auth: &ScopedAuth<Read>,
+    state: &AppState,
+    op: &str,
+    body: &Approval,
+    result: Result<ApprovalView, ApiError>,
+) -> Result<Response, ApiError> {
     let client = auth
         .pairing
         .as_ref()
         .map_or("unpaired", |b| b.client_id.as_str());
-    let kind = service(&state)?.approval_kind_for_audit(&op);
+    let kind = service(state)?.approval_kind_for_audit(op);
     // Bound untrusted audit strings even on malformed key/op identifiers.
     state.audit_log.record(if result.is_ok(){"pair.owner_approved"}else{"pair.owner_approval_refused"},client,Some(json!({"key_id":body.approver_key_id.chars().take(64).collect::<String>(),"op_id":op.chars().take(64).collect::<String>(),"kind":kind})));
-    Ok(([(CACHE_CONTROL, "no-store")], Json(result?)))
+    Ok(([(CACHE_CONTROL, "no-store")], Json(result?)).into_response())
 }

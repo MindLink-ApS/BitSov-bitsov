@@ -210,8 +210,12 @@ eliminated until pairing constrains *who* may obtain a token at all.
 ## Explicit local owner device starts
 
 `start --password-fd <n> --local-owner-device` can add `spend` to a paired
-client only from a live `device:` grant with a recipient-only budget, bound to
-the same identity and epoch. Base pairing scopes cannot smuggle in grantable
+client only from a live `device:` grant with a recipient-only budget, or from a
+grant backed by a verified owner device approval (a spend window, or a window of
+a weekly budget), bound to the same identity and epoch. The box's only owner
+device may approve its own weekly budget and first contacts on the local API:
+its signature authorizes, not local reach or the token. See
+[owner approvals](../v2/OWNER-APPROVALS.md#an-app-on-the-boxs-own-machine). Base pairing scopes cannot smuggle in grantable
 scopes. This mode never adds `front_door` or honours console (`cli`) grants.
 Device intents require an owner-approved device signature; startup derives the
 owner authority from the encrypted seed and descriptor password. In local mode
