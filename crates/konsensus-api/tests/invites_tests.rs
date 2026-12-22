@@ -1302,3 +1302,41 @@ async fn two_issues_for_one_node_at_once_store_one_invite() {
         .count();
     assert_eq!(pending, 1);
 }
+
+/// A stranger already connected when it is invited is promoted without a new
+/// handshake. It has connected, so a cancel after it went offline keeps it.
+#[tokio::test]
+async fn cancelling_keeps_a_stranger_that_was_connected_when_invited() {
+    let invitee = [0xC4u8; 32];
+    let node = NodeId::from_bytes(invitee);
+    let mut state = test_state();
+    let transport = Arc::new(ConnectedStubTransport::answering(vec![node], &state));
+    Arc::get_mut(&mut state).unwrap().transport = transport.clone();
+    let auth = own_auth(&state);
+    let (status, body) = json_of(
+        build_router(Arc::clone(&state))
+            .oneshot(issue_request(&auth, invitee))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = uuid::Uuid::parse_str(body["invite_id"].as_str().unwrap()).unwrap();
+    transport.connected.lock().unwrap().remove(&node);
+
+    let (status, body) = json_of(
+        build_router(Arc::clone(&state))
+            .oneshot(cancel_request(&auth, id))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({"revoked": true, "contact_removed": false})
+    );
+    assert!(state.peer_registry.read().await.whitelist().contains(&node));
+    let contact = state.storage.get_peer(&node).await.unwrap().unwrap();
+    assert!(contact.last_seen.is_some());
+}

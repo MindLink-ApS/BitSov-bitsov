@@ -473,6 +473,29 @@ async fn refuse_second_pending(state: &AppState, invitee_pubkey: &[u8; 32], now:
     Ok(())
 }
 
+/// Admitting a node that is already connected (a stranger's live link, which
+/// admission promotes without a new handshake) means it has completed one:
+/// record it on the stored contact, once, as its first handshake would, so a
+/// later cancel keeps it while it is offline. Call under the contacts lock.
+pub(crate) async fn mark_connected_contact(state: &AppState, node: &NodeId) {
+    if !state.transport.is_connected(node).await {
+        return;
+    }
+    let mut contact = match state.storage.get_peer(node).await {
+        Ok(Some(contact)) if contact.last_seen.is_none() => contact,
+        Ok(_) => return,
+        Err(e) => {
+            tracing::warn!(peer = %node, error = %e, "could not read a connected contact");
+            return;
+        }
+    };
+    contact.last_seen =
+        Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+    if let Err(e) = state.storage.upsert_peer(&contact).await {
+        tracing::warn!(peer = %node, error = %e, "could not record a connected contact");
+    }
+}
+
 /// Issue one invite. The caller has the owner's authority for it: the owner's
 /// own credential, or the owner device's signature over exactly this invite.
 async fn create_invite(
@@ -598,6 +621,7 @@ async fn create_invite(
         });
     }
     state.transport.add_to_whitelist(&invitee).await;
+    mark_connected_contact(state, &invitee).await;
     drop(registry);
 
     Ok(IssueInviteResponse {
@@ -747,6 +771,7 @@ async fn accept_token(state: &Arc<AppState>, token: &str) -> Result<AcceptInvite
             .await
             .map_err(|e| ApiError::Internal(format!("failed to upsert inviter peer: {e}")))?;
         state.transport.add_to_whitelist(&inviter_node_id).await;
+        mark_connected_contact(state, &inviter_node_id).await;
         let entry = konsensus_message::PeerEntry {
             node_id: inviter_node_id,
             addr: inviter_addr.unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0))),
