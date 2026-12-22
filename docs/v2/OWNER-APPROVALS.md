@@ -680,6 +680,8 @@ with more owner devices, another one approves over its tunnel. A signature is
 needed every time, and nothing stands afterwards.
 For three days after an owner key was added or removed no payment can be asked for
 or approved, by any device (HTTP 409 `approval_key_cooldown`).
+`GET /pair/device-keys` says until when (`self_approval_cooldown_until`, Unix
+seconds). The key a box is set up with is not a change.
 
 The approval answers with the operation and `result`, the body
 `POST /payments/pay` gives: HTTP 200 with `status: settled`, or HTTP 202 with

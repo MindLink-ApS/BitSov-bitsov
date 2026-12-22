@@ -812,6 +812,43 @@ async fn a_box_without_a_payment_is_as_it_was() {
     assert!(!std::fs::read_to_string(home.store()).unwrap().contains("approved_payments"));
 }
 
+/// The key a box is set up with is no change: whoever set up today pays today,
+/// also after a restart.
+#[tokio::test]
+async fn a_box_set_up_today_pays_today() {
+    let mut home = Home::new().await;
+    let set_up = &home.mac.svc.device_keys()[0];
+    assert_eq!(set_up.enrolled_by, "local_first_run");
+    assert!(chrono::Utc::now().timestamp() - set_up.registered_at < 60);
+    assert_eq!(home.mac.svc.self_approval_cooldown_until(), None);
+    let (_, status, body) = home.pay(1_000, 0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    home.restart();
+    let (_, status, body) = home.pay(1_000, 0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// One owner device again, but another key than before: it waits, and the app
+/// can say why and until when, before anybody signs.
+#[tokio::test]
+async fn a_replaced_key_waits_and_says_until_when() {
+    let mut home = Home::new().await;
+    let (other, _) = home.mac.second_owner_device().await;
+    home.mac.svc.revoke_device_key(&home.mac.key_id, Some(&home.mac.client)).unwrap();
+    assert_eq!(home.mac.svc.owner_device_count(), 1);
+    home.restart();
+    let (token, _) = home.mac.token_for(&other, [33; 32]).await;
+    let invoice = home.invoice(PRICE).await;
+    let answer = home.mac.ask(&token, json!({"kind":"pay_invoice","terms":{"invoice":invoice}})).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "approval_key_cooldown"), "{}", answer.1);
+    let (status, keys) = home.mac.call(&token, "GET", "/api/v1/pair/device-keys", json!(null)).await;
+    assert_eq!(status, StatusCode::OK, "{keys}");
+    let until = keys["self_approval_cooldown_until"].as_i64().unwrap();
+    let left = until - chrono::Utc::now().timestamp();
+    assert!((3 * 86_400 - 120..=3 * 86_400).contains(&left), "{left}");
+    assert_eq!(home.wallet.sent(), 0);
+}
+
 /// After a new owner key nobody pays for three days: not the first device, and
 /// not the new one. It is said when asking, before anything is signed.
 #[tokio::test]
