@@ -86,3 +86,33 @@ was still in flight. The breaking changes are: `request_id` is required
 that the backend reports failed is `502` instead of `200` with
 `status: "Failed"`, and `keysend`'s `status` strings are lowercase. Gate the
 new handling on the `direct_payment_operations_v1` capability.
+
+## Naming who a bill pays: `proven_ln_pubkey`
+
+`GET /api/v1/peers` and `GET /api/v1/peers/{id}` carry an optional
+`proven_ln_pubkey` per contact (lowercase hex). It is present only while both
+of these hold for the contact's latest Lightning announcement to this node,
+and both are for the same key:
+
+- the contact's identity key signed the Lightning key (the binding of
+  `konsensus_core::lightning_binding`), and
+- the Lightning key's own holder signed a proof naming the contact's identity
+  (`konsensus_lightning::key_proof`).
+
+It is absent for a contact that has not announced a key since this node
+started, a key without an identity signature, a key bound without its proof
+(a wallet that cannot sign, such as a non-embedded backend), a binding and a
+proof of different keys, a key another contact proved, and a key replaced by
+a later announcement or a signed invoice binding until the new key is proven
+too. The node never fills it from a guess. A client may name the contact as
+the payee of a bill only when the bill's payee key equals it.
+
+When it appears: a node sends its announcement, with the proof when its wallet
+can sign, on every privileged connection (on connect, after a promotion by a
+paid message, and when its wallet becomes ready), and repeats it with each
+route-hop share. Two contacts that have just met by invitation are connected
+and privileged on both sides once the invite is accepted, so each holds the
+other's proven key within seconds, before either writes a message. Both maps
+live in memory: after a restart, and within five minutes after a contact
+disconnects, the field is absent until the contact connects and announces
+again.

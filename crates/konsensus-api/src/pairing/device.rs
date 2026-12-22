@@ -1316,12 +1316,13 @@ impl PairingService {
 
     pub(super) fn end_relation_grants(inner: &mut Inner, client_id: &str) {
         let now = chrono::Utc::now().timestamp();
-        for grant in &mut inner.file.grants {
+        let file = &mut inner.file;
+        for grant in &mut file.grants {
             if grant.client_id == client_id
                 && grant.budget.as_ref().is_some_and(|b| b.recipients_only)
             {
                 // A block already sent still settles here, once.
-                grant.end_keeping_in_flight(now);
+                grant.end_keeping_in_flight(now, &mut file.box_spend);
                 grant.ended = Some(GrantEnd::Revoked);
             }
         }

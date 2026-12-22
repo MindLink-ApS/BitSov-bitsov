@@ -43,6 +43,16 @@ pub struct PeerResponse {
     /// Only present when the peer is connected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
+    /// The contact's Lightning node key (lowercase hex), present only while it
+    /// is proven to be this contact's: the contact's identity signed it in
+    /// its latest Lightning announcement to this node, and the key's own
+    /// holder signed a proof naming this contact's identity, both verified
+    /// and for the same key. Absent in every other case (no announcement yet
+    /// on this run, an unsigned key, a key bound without its proof, a key
+    /// another contact proved, or a key replaced since), never a guess. A
+    /// payee key equal to it is this contact's wallet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proven_ln_pubkey: Option<String>,
 }
 
 /// Request to add a peer.
@@ -159,6 +169,7 @@ fn peer_response(
     connected: bool,
     local_id: &NodeId,
     info: Option<konsensus_core::traits::ConnectedPeerInfo>,
+    proven_ln_pubkey: Option<String>,
 ) -> PeerResponse {
     PeerResponse {
         node_id: entry.node_id.to_hex(),
@@ -170,6 +181,7 @@ fn peer_response(
         safety_number: local_id.safety_number(&entry.node_id),
         tier: info.as_ref().map(|i| i.tier.clone()),
         capabilities: info.map(|i| i.capabilities),
+        proven_ln_pubkey,
     }
 }
 
@@ -190,6 +202,8 @@ async fn list_peers(
         .await
         .map_err(|e| ApiError::Storage(e.to_string()))?;
     let diagnostics = (&stored).into();
+    // Read before the registry: the key maps are never taken under it.
+    let mut proven = state.proven_ln_keys().await;
     let registry = state.peer_registry.read().await;
     let connected = state.transport.connected_peers().await;
     let local_id = state.identity.node_id();
@@ -202,7 +216,14 @@ async fn list_peers(
         } else {
             None
         };
-        peers.push(peer_response(entry, is_connected, local_id, info));
+        let proven_ln_pubkey = proven.remove(&entry.node_id);
+        peers.push(peer_response(
+            entry,
+            is_connected,
+            local_id,
+            info,
+            proven_ln_pubkey,
+        ));
     }
 
     Ok((read_at, diagnostics, Json(peers)))
@@ -225,11 +246,13 @@ async fn add_peer(
     Json(req): Json<AddPeerRequest>,
 ) -> Result<Json<PeerResponse>, ApiError> {
     let outcome = admit_peer(&state, &_auth.node_id, "http_admin", req, false).await?;
+    let proven_ln_pubkey = state.proven_ln_key(&outcome.entry.node_id).await;
     Ok(Json(peer_response(
         &outcome.entry,
         false,
         state.identity.node_id(),
         None,
+        proven_ln_pubkey,
     )))
 }
 
@@ -402,6 +425,8 @@ async fn get_peer(
     let node_id = NodeId::from_hex(&node_id_hex)
         .map_err(|e| ApiError::BadRequest(format!("invalid node ID: {e}")))?;
 
+    // Read before the registry: the key maps are never taken under it.
+    let proven_ln_pubkey = state.proven_ln_key(&node_id).await;
     let registry = state.peer_registry.read().await;
     let entry = registry
         .get(&node_id)
@@ -415,7 +440,13 @@ async fn get_peer(
     };
 
     let local_id = state.identity.node_id();
-    Ok(Json(peer_response(entry, is_connected, local_id, info)))
+    Ok(Json(peer_response(
+        entry,
+        is_connected,
+        local_id,
+        info,
+        proven_ln_pubkey,
+    )))
 }
 
 /// `PUT /api/v1/peers/:node_id` — update a peer's label, address, or auto-connect.
@@ -510,11 +541,13 @@ async fn update_peer(
         label: new_label,
         auto_connect: new_auto_connect,
     };
+    let proven_ln_pubkey = state.proven_ln_key(&node_id).await;
     Ok(Json(peer_response(
         &result_entry,
         is_connected,
         local_id,
         info,
+        proven_ln_pubkey,
     )))
 }
 
@@ -660,6 +693,7 @@ async fn import_peer_entry(
         auto_connect: entry.auto_connect,
     });
     state.transport.add_to_whitelist(&node_id).await;
+    super::invites::mark_connected_contact(state, &node_id).await;
     if !inbound_only {
         state
             .transport

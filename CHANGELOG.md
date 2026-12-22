@@ -16,6 +16,13 @@ also live on the corresponding GitHub pre-release pages.
 - A node whose console pipe has no reader any more (its launcher crashed) still
   shuts down in order. Before, its next log line could panic, also in the middle
   of a shutdown, before Lightning state was saved the ordinary way.
+- `GET /api/v1/peers` and `GET /api/v1/peers/{id}` (and the add and update
+  answers) gain an optional `proven_ln_pubkey`: the contact's Lightning node
+  key, present only while both the contact's identity-signed binding and the
+  key's own proof naming that contact were received in its latest
+  announcement and are for the same key. It is absent in every other case,
+  so an app can name the person a bill pays only when its payee key equals
+  it. See `docs/v2/API_PAYMENTS.md`.
 - Starter channels now work in the shipped node on signet and regtest. The
   starter capability and the peer and channel calls it needs reach embedded
   Lightning through the startup wrapper; before, a newcomer's request answered
@@ -230,6 +237,22 @@ also live on the corresponding GitHub pre-release pages.
   paired token does not. Any other operation, a pairing that has a tunnel key,
   and a start without the flag are refused (HTTP 403 with a `reason`). The
   tunnel route is unchanged.
+- An app on its box's own machine can pay an invoice
+  (`owner_device_approval_pay_invoice_v1`). It asks with
+  `{"kind":"pay_invoice","terms":{"invoice":…}}`; the node reads the invoice and
+  states amount, fee ceiling, payee, hash and expiry; the owner device signs
+  that, and `POST /pair/approval/{op_id}/approve` pays it, once. Before, no
+  approval such a box can give paid an invoice. One payment can be open at a
+  time, and one of unknown outcome is never paid again.
+- Once such a payment settled, payments, messages and calls share one total per
+  ten minutes, day and week for the whole box. New `budget_exceeded` reasons:
+  `box_limit_10_minutes`, `box_limit_daily`, `box_limit_weekly`. A payment that
+  has not settled never holds back messages, so the total can be passed by at
+  most that one payment.
+- One-way step: after the first approved payment the pairing store is version
+  10. An older node refuses to start with it and asks to upgrade, instead of
+  forgetting open and paid invoices. Boxes that never approved a payment keep
+  version 9 (see `docs/v2/OWNER-APPROVALS.md`).
 - That same app can create, accept and cancel invites
   (`owner_device_approval_local_invites_v1`), so two people who each run a box
   from their own computer can add each other. `POST /pair/approval-request`
@@ -241,6 +264,14 @@ also live on the corresponding GitHub pre-release pages.
   the admission it gave. Before, the invited node stayed admitted, so its holder
   could still accept the cancelled invite and connect. A contact added another
   way, or one that already connected, stays. The answer adds `contact_removed`.
+- Cancelling an invite no longer removes a contact the invite did not make or
+  that has connected. A cancel arriving while the invite was still being
+  issued could leave the cancelled invite's node admitted; a contact from an
+  invite this node accepted earlier was removed when the invite back was
+  cancelled; and a node that had connected once but was offline was removed by
+  a late cancel. The node now records a contact's first completed handshake,
+  and issuing, accepting and cancelling are ordered with each other. Two
+  invites issued for the same node at once no longer both stay pending.
 - Issuing an invite now admits the invited node at the payment gate at once,
   not only at the transport. On a `whitelist` node its first paid messages were
   refused until the inviter restarted.
