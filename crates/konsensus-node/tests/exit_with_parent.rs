@@ -23,6 +23,8 @@ wait
 struct Started {
     parent: tokio::process::Child,
     node: i32,
+    /// Seen to have ended: its pid may be somebody else's from here on.
+    over: std::cell::Cell<bool>,
     console: Option<tokio::task::JoinHandle<()>>,
     dir: tempfile::TempDir,
 }
@@ -75,6 +77,7 @@ impl Started {
         Self {
             parent,
             node,
+            over: Default::default(),
             console: Some(console),
             dir,
         }
@@ -122,13 +125,16 @@ impl Started {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        self.over.set(true);
     }
 }
 
 impl Drop for Started {
     fn drop(&mut self) {
-        // SAFETY: the node this test started; at worst it has already ended.
-        unsafe { libc::kill(self.node, libc::SIGKILL) };
+        if !self.over.get() {
+            // SAFETY: the node this test started, not seen to have ended.
+            unsafe { libc::kill(self.node, libc::SIGKILL) };
+        }
     }
 }
 
