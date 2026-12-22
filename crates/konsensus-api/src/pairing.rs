@@ -982,6 +982,9 @@ pub struct PairingService {
     /// `[calls] max_renewed_call_minutes`: the most minutes one call's hold
     /// may cover once renewed (see `renew_call_spend`).
     max_renewed_call_minutes: u16,
+    /// `[spend]` bounds on what an owner device may approve; defaults unless
+    /// the config raises them.
+    spend_bounds: crate::spend_budget::SpendBounds,
     enrollment_audit: Option<std::sync::Arc<crate::audit::AuditLog>>,
     /// Whether a safe protected-file instruction is written to stdout. The
     /// code/challenge itself is never printed.
@@ -1375,6 +1378,7 @@ impl PairingService {
             standing_allowance: false,
             call_continuity: false,
             max_renewed_call_minutes: DEFAULT_MAX_RENEWED_CALL_MINUTES,
+            spend_bounds: Default::default(),
             enrollment_audit: None,
             print_pairing_instruction: true,
             owner_console: Mutex::new(Box::new(OwnerTerminal)),
@@ -1490,6 +1494,18 @@ impl PairingService {
     pub fn with_call_continuity(mut self, enabled: bool) -> Self {
         self.call_continuity = enabled;
         self
+    }
+
+    /// Startup-only `[spend]` bounds: what an owner device may approve in a
+    /// weekly budget, and the breaker amount of what it approves.
+    pub fn with_spend_bounds(mut self, bounds: crate::spend_budget::SpendBounds) -> Self {
+        self.spend_bounds = bounds;
+        self
+    }
+
+    /// The `[spend]` bounds of this node run.
+    pub fn spend_bounds(&self) -> crate::spend_budget::SpendBounds {
+        self.spend_bounds
     }
 
     /// Startup-only `[calls] max_renewed_call_minutes`: the most minutes a

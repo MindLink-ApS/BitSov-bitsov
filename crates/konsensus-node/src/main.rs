@@ -1881,6 +1881,7 @@ async fn start_node_services<'a>(
         .with_standing_allowance(config.pairing.standing_allowance_v1)
         .with_call_continuity(config.calls.call_continuity_v1)
         .with_max_renewed_call_minutes(config.calls.max_renewed_call_minutes)
+        .with_spend_bounds(config.spend.bounds()?)
         .with_enrollment_audit(Arc::clone(&audit_log));
         let service = if local_owner_device {
             service.with_local_owner_device()

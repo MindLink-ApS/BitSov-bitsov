@@ -4397,3 +4397,90 @@ fn renewed_call_cap_defaults_to_120_and_rejects_out_of_bounds() {
         assert!(toml::from_str::<crate::config::CallsConfig>(&format!("max_renewed_call_minutes = {minutes}")).is_err(), "{minutes}");
     }
 }
+
+fn spend_config(lightning: &str, spend: &str) -> NodeConfig {
+    let toml = format!(
+        r#"
+[identity]
+mnemonic_file = "/dev/null"
+
+[network]
+
+[lightning]
+{lightning}
+
+[chain]
+backend = "mock"
+
+[storage]
+backend = "sqlite"
+
+[spend]
+{spend}
+"#
+    );
+    toml::from_str(&toml).unwrap_or_else(|error| panic!("parse [spend] {spend}: {error}"))
+}
+
+const BETA_SPEND: &str = "max_per_payment_sats = 6010\nmax_daily_sats = 25000\n\
+                          max_weekly_sats = 25000\nbreaker_sats_per_10_minutes = 12100";
+
+#[test]
+fn spend_bounds_default_to_this_versions_numbers() {
+    let config = spend_config("backend = \"mock\"", "");
+    config.validate().unwrap();
+    assert_eq!(config.spend.bounds().unwrap(), konsensus_api::spend_budget::SpendBounds::default());
+    let omitted: NodeConfig = toml::from_str(
+        "[identity]\nmnemonic_file = \"/dev/null\"\n[network]\n[lightning]\nbackend = \"mock\"\n\
+         [chain]\nbackend = \"mock\"\n[storage]\nbackend = \"sqlite\"\n",
+    )
+    .unwrap();
+    assert!(!omitted.spend.bounds().unwrap().raised());
+}
+
+#[test]
+fn beta_spend_bounds_load_on_a_test_network() {
+    let config = spend_config("backend = \"mock\"", BETA_SPEND);
+    config.validate().unwrap();
+    let bounds = config.spend.bounds().unwrap();
+    assert_eq!(bounds.per_payment_msat(bounds.daily_msat()), 6_010_000);
+    assert_eq!(bounds.weekly_msat(bounds.daily_msat(), 7), 25_000_000);
+    assert_eq!(bounds.breakers().max_msat_per_10_minutes, 12_100_000);
+}
+
+#[test]
+fn spend_bounds_above_a_hard_maximum_refuse_to_load() {
+    for (key, too_high) in [
+        ("max_per_payment_sats", "max_daily_sats = 25000\nmax_per_payment_sats = 6011"),
+        ("max_daily_sats", "max_daily_sats = 25001"),
+        ("max_weekly_sats", "max_weekly_sats = 25001"),
+        ("breaker_sats_per_10_minutes", "breaker_sats_per_10_minutes = 12101"),
+        ("breaker_sats_per_10_minutes", "breaker_sats_per_10_minutes = 0"),
+    ] {
+        let error = spend_config("backend = \"mock\"", too_high).validate().unwrap_err().to_string();
+        assert!(error.contains(&format!("spend.{key}")), "{too_high}: {error}");
+    }
+    assert!(toml::from_str::<NodeConfig>(
+        "[identity]\nmnemonic_file = \"/dev/null\"\n[network]\n[lightning]\nbackend = \"mock\"\n\
+         [chain]\nbackend = \"mock\"\n[storage]\nbackend = \"sqlite\"\n[spend]\nbeta = true\n",
+    )
+    .is_err(), "an unknown [spend] key is refused");
+}
+
+#[test]
+fn raised_spend_bounds_need_an_explicit_mainnet_switch() {
+    let mainnet = "backend = \"ldk\"\nnetwork = \"bitcoin\"";
+    let error = spend_config(mainnet, BETA_SPEND).validate_spend().unwrap_err().to_string();
+    assert!(error.contains("allow_on_mainnet = true"), "{error}");
+    // A backend that states no network counts as mainnet.
+    let unstated = "backend = \"lnbits\"\napi_url = \"https://lnbits.example\"\nadmin_key = \"k\"";
+    assert!(spend_config(unstated, BETA_SPEND).validate_spend().is_err());
+    // Only the value `true` turns it on.
+    let not_true = format!("{BETA_SPEND}\nallow_on_mainnet = \"yes\"");
+    assert!(spend_config(mainnet, &not_true).validate_spend().is_err());
+    let on = format!("{BETA_SPEND}\nallow_on_mainnet = true");
+    spend_config(mainnet, &on).validate_spend().unwrap();
+    // Unset bounds need nothing on mainnet.
+    spend_config(mainnet, "").validate_spend().unwrap();
+    spend_config("backend = \"ldk\"\nnetwork = \"signet\"", BETA_SPEND).validate_spend().unwrap();
+}

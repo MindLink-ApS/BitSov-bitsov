@@ -1,0 +1,277 @@
+//! Node-wide spend bounds the owner may raise in the node config (`[spend]`).
+//!
+//! Unset, every bound is this version's fixed number and nothing changes. Set,
+//! each is held under a hard maximum the node will not go above, whatever the
+//! config says: these are the limits of a small mainnet beta, not a dial.
+use super::BreakerLimits;
+
+/// Highest per-payment bound a weekly budget may carry: 6,010 sats, a
+/// 6,000-sat payment plus its 10-sat routing allowance.
+pub const HARD_MAX_PER_PAYMENT_MSAT: u64 = 6_010_000;
+/// Highest daily cap a weekly budget may carry: 25,000 sats.
+pub const HARD_MAX_DAILY_MSAT: u64 = 25_000_000;
+/// Highest weekly total a weekly budget may carry: 25,000 sats.
+pub const HARD_MAX_WEEKLY_MSAT: u64 = 25_000_000;
+/// Highest amount the breaker lets out in any rolling 10 minutes: 12,100
+/// sats, two payments at the per-payment maximum.
+pub const HARD_MAX_BREAKER_MSAT_PER_10_MINUTES: u64 = 12_100_000;
+
+/// The bounds this node enforces on what an owner device may approve and on
+/// the breaker of the spend windows it approves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpendBounds {
+    /// Highest daily cap of a weekly budget, msat.
+    daily_msat: u64,
+    /// Highest per-payment cap of a weekly budget, msat; `None`: the daily cap.
+    per_payment_msat: Option<u64>,
+    /// Highest weekly total, msat; `None`: the daily cap times the days.
+    weekly_msat: Option<u64>,
+    /// Breaker amount per rolling 10 minutes for device-approved spending.
+    breaker_msat_per_10_minutes: u64,
+}
+
+impl Default for SpendBounds {
+    fn default() -> Self {
+        Self {
+            daily_msat: crate::pairing::allowance::WEEKLY_MAX_DAILY_MSAT,
+            per_payment_msat: None,
+            weekly_msat: None,
+            breaker_msat_per_10_minutes: BreakerLimits::default().max_msat_per_10_minutes,
+        }
+    }
+}
+
+fn sats_to_msat(name: &str, sats: u64, hard_max_msat: u64) -> Result<u64, String> {
+    let max_sats = hard_max_msat / 1_000;
+    match sats.checked_mul(1_000) {
+        Some(msat) if sats > 0 && msat <= hard_max_msat => Ok(msat),
+        _ => Err(format!(
+            "spend.{name} must be between 1 and {max_sats} sats, not {sats}"
+        )),
+    }
+}
+
+impl SpendBounds {
+    /// Bounds from the config's sats values; `None` keeps the default.
+    /// Refuses zero, anything above a hard maximum, and a per-payment bound
+    /// above the daily cap or the weekly total (it could never be used).
+    pub fn from_sats(
+        per_payment_sats: Option<u64>,
+        daily_sats: Option<u64>,
+        weekly_sats: Option<u64>,
+        breaker_sats_per_10_minutes: Option<u64>,
+    ) -> Result<Self, String> {
+        let mut bounds = Self::default();
+        if let Some(sats) = daily_sats {
+            bounds.daily_msat = sats_to_msat("max_daily_sats", sats, HARD_MAX_DAILY_MSAT)?;
+        }
+        if let Some(sats) = per_payment_sats {
+            bounds.per_payment_msat = Some(sats_to_msat(
+                "max_per_payment_sats",
+                sats,
+                HARD_MAX_PER_PAYMENT_MSAT,
+            )?);
+        }
+        if let Some(sats) = weekly_sats {
+            bounds.weekly_msat = Some(sats_to_msat("max_weekly_sats", sats, HARD_MAX_WEEKLY_MSAT)?);
+        }
+        if let Some(sats) = breaker_sats_per_10_minutes {
+            bounds.breaker_msat_per_10_minutes = sats_to_msat(
+                "breaker_sats_per_10_minutes",
+                sats,
+                HARD_MAX_BREAKER_MSAT_PER_10_MINUTES,
+            )?;
+        }
+        if let Some(per_payment) = bounds.per_payment_msat {
+            if per_payment > bounds.daily_msat {
+                return Err(format!(
+                    "spend.max_per_payment_sats ({}) is above the daily cap ({} sats); \
+                     raise spend.max_daily_sats or lower the per-payment bound",
+                    per_payment / 1_000,
+                    bounds.daily_msat / 1_000
+                ));
+            }
+            if bounds
+                .weekly_msat
+                .is_some_and(|weekly| per_payment > weekly)
+            {
+                return Err("spend.max_per_payment_sats is above spend.max_weekly_sats".into());
+            }
+        }
+        Ok(bounds)
+    }
+
+    /// Whether any bound differs from the default.
+    pub fn raised(&self) -> bool {
+        *self != Self::default()
+    }
+
+    /// Highest daily cap of a weekly budget, msat.
+    pub fn daily_msat(&self) -> u64 {
+        self.daily_msat
+    }
+
+    /// Highest per-payment cap of a weekly budget whose daily cap is `daily`.
+    pub fn per_payment_msat(&self, daily: u64) -> u64 {
+        self.per_payment_msat.map_or(daily, |cap| cap.min(daily))
+    }
+
+    /// Highest weekly total of a budget with `daily` over `days`.
+    pub fn weekly_msat(&self, daily: u64, days: u32) -> u64 {
+        let by_days = daily.saturating_mul(u64::from(days));
+        self.weekly_msat.map_or(by_days, |cap| cap.min(by_days))
+    }
+
+    /// Breakers for the spend windows and grants an owner device approves:
+    /// the defaults, with the configured amount per 10 minutes. Count limits
+    /// never change.
+    pub fn breakers(&self) -> BreakerLimits {
+        BreakerLimits {
+            max_msat_per_10_minutes: self.breaker_msat_per_10_minutes,
+            ..BreakerLimits::default()
+        }
+    }
+
+    /// Whether stored breakers are ones this node writes today: the defaults
+    /// or the configured ones. Breakers written under bounds the config no
+    /// longer sets stop verifying, so lowering the config takes effect.
+    pub fn breakers_allowed(&self, breakers: &BreakerLimits) -> bool {
+        *breakers == BreakerLimits::default() || *breakers == self.breakers()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Charge, GrantBudget, GrantTerms};
+    use super::*;
+
+    fn beta() -> SpendBounds {
+        SpendBounds::from_sats(Some(6_010), Some(25_000), Some(25_000), Some(12_100)).unwrap()
+    }
+
+    #[test]
+    fn default_bounds_are_unchanged() {
+        let unset = SpendBounds::from_sats(None, None, None, None).unwrap();
+        assert_eq!(unset, SpendBounds::default());
+        assert!(!unset.raised());
+        assert_eq!(unset.daily_msat(), 2_500_000);
+        assert_eq!(unset.per_payment_msat(2_500_000), 2_500_000);
+        assert_eq!(unset.weekly_msat(2_500_000, 7), 17_500_000);
+        assert_eq!(unset.breakers(), BreakerLimits::default());
+        assert_eq!(BreakerLimits::default().max_msat_per_10_minutes, 1_000_000);
+        assert!(unset.breakers_allowed(&BreakerLimits::default()));
+        assert!(!unset.breakers_allowed(&beta().breakers()));
+    }
+
+    #[test]
+    fn beta_bounds_hold_the_owners_numbers() {
+        let b = beta();
+        assert!(b.raised());
+        assert_eq!(b.per_payment_msat(b.daily_msat()), 6_010_000);
+        assert_eq!(b.weekly_msat(b.daily_msat(), 7), 25_000_000);
+        let breakers = b.breakers();
+        assert_eq!(breakers.max_msat_per_10_minutes, 12_100_000);
+        // Count limits never change.
+        let defaults = BreakerLimits::default();
+        assert_eq!(
+            breakers.max_payments_per_minute,
+            defaults.max_payments_per_minute
+        );
+        assert_eq!(
+            breakers.max_payments_per_hour,
+            defaults.max_payments_per_hour
+        );
+        assert_eq!(
+            breakers.max_consecutive_failures,
+            defaults.max_consecutive_failures
+        );
+        assert!(b.breakers_allowed(&defaults) && b.breakers_allowed(&breakers));
+    }
+
+    #[test]
+    fn values_above_the_hard_maximums_are_refused() {
+        for (case, result) in [
+            (
+                "per payment 6,011",
+                SpendBounds::from_sats(Some(6_011), Some(25_000), None, None),
+            ),
+            (
+                "daily 25,001",
+                SpendBounds::from_sats(None, Some(25_001), None, None),
+            ),
+            (
+                "weekly 25,001",
+                SpendBounds::from_sats(None, None, Some(25_001), None),
+            ),
+            (
+                "breaker 12,101",
+                SpendBounds::from_sats(None, None, None, Some(12_101)),
+            ),
+            (
+                "zero breaker",
+                SpendBounds::from_sats(None, None, None, Some(0)),
+            ),
+            (
+                "zero daily",
+                SpendBounds::from_sats(None, Some(0), None, None),
+            ),
+            (
+                "overflow",
+                SpendBounds::from_sats(None, None, Some(u64::MAX), None),
+            ),
+            (
+                "per payment above daily",
+                SpendBounds::from_sats(Some(6_010), None, None, None),
+            ),
+            (
+                "per payment above weekly",
+                SpendBounds::from_sats(Some(6_010), Some(25_000), Some(6_000), None),
+            ),
+        ] {
+            let error = result.expect_err(case);
+            assert!(error.starts_with("spend."), "{case}: {error}");
+        }
+        assert!(SpendBounds::from_sats(None, None, None, Some(12_100)).is_ok());
+    }
+
+    fn pay(msat: u64) -> [Charge; 1] {
+        [Charge {
+            recipient: "aa".into(),
+            amount_msat: msat,
+        }]
+    }
+
+    fn budget(breakers: BreakerLimits) -> GrantBudget {
+        let mut terms = GrantTerms::new(25_000_000).per_call(6_010_000);
+        terms.breakers = breakers;
+        GrantBudget::from_terms(&terms)
+    }
+
+    /// Three 5,000-sat payments (5,010 all-in) in one hour: two inside one
+    /// 10-minute window and a third later.
+    #[test]
+    fn three_5000_payments_in_an_hour_pass_the_beta_breaker_only() {
+        let mut beta_budget = budget(beta().breakers());
+        for at in [0, 300, 1_200] {
+            beta_budget
+                .reserve_at(&pay(5_010_000), at)
+                .unwrap_or_else(|e| panic!("at {at}: {e:?}"));
+        }
+        let mut default_budget = budget(BreakerLimits::default());
+        assert_eq!(
+            default_budget
+                .reserve_at(&pay(5_010_000), 0)
+                .unwrap_err()
+                .reason(),
+            "velocity_limit"
+        );
+        // A third inside the same 10 minutes is still too fast under beta.
+        let mut burst = budget(beta().breakers());
+        burst.reserve_at(&pay(5_010_000), 0).unwrap();
+        burst.reserve_at(&pay(5_010_000), 60).unwrap();
+        assert_eq!(
+            burst.reserve_at(&pay(5_010_000), 120).unwrap_err().reason(),
+            "velocity_limit"
+        );
+    }
+}

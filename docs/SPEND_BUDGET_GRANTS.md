@@ -126,7 +126,10 @@ No payment identifiers are exposed in the grant view.
 
 New grants default to **10 payment attempts per rolling minute, 60 per rolling
 hour, 5 consecutive failures, and 1,000 sats per rolling 10 minutes**. These
-limits supplement the total, recipient and per-call caps. The owner chooses
+limits supplement the total, recipient and per-call caps. A node with
+`[spend] breaker_sats_per_10_minutes` set gives the grants an owner device
+approves that amount instead (at most 12,100 sats; see
+[Spend bounds](#spend-bounds-spend)); the count limits do not change. The owner chooses
 other positive limits when granting, for example:
 
 ```sh
@@ -564,3 +567,37 @@ The new fields are optional in `pairing/clients.json`, and the file version
 does not change: an older node ignores the allowance (and drops it on its
 next write); a window it finds is treated like a console window, so it is
 honoured on an owner-run node until it expires, never longer than 24 hours.
+
+## Spend bounds (`[spend]`)
+
+Every key is optional. Unset, the node uses the numbers above and in
+[owner approvals](v2/OWNER-APPROVALS.md#weekly-budget-v1-sub-flag): nothing
+changes for a box that does not set them. Each key has a hard maximum; a
+value of zero or above it refuses to load, as does an unknown key.
+
+| Key | Default | Hard maximum | Bounds |
+|---|---|---|---|
+| `max_per_payment_sats` | the daily cap | 6,010 | `per_call_max_msat` of a weekly budget |
+| `max_daily_sats` | 2,500 | 25,000 | `daily_msat` of a weekly budget |
+| `max_weekly_sats` | daily cap × days (17,500) | 25,000 | `weekly_msat` of a weekly budget |
+| `breaker_sats_per_10_minutes` | 1,000 | 12,100 | the 10-minute breaker of spend grants and weekly budgets an owner device approves |
+| `allow_on_mainnet` | `false` | – | must be `true` for raised bounds on a node that is not on signet, testnet or regtest |
+
+The beta setting (6,000 sats per payment plus a 10-sat routing allowance,
+25,000 sats in any 7 days, two such payments per 10 minutes):
+
+```toml
+[spend]
+max_per_payment_sats = 6010
+max_daily_sats = 25000
+max_weekly_sats = 25000
+breaker_sats_per_10_minutes = 12100
+allow_on_mainnet = true
+```
+
+A per-payment bound above the daily cap or the weekly total refuses to load.
+The bounds are read at start. Approvals already signed keep their numbers.
+A weekly budget or device-approved grant that a lowered config no longer
+allows stops verifying and authorizes nothing until it is approved again.
+Console grants (`konsensus grant`) and `pair-ticket --allow` keep their own
+flags and defaults.

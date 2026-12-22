@@ -437,6 +437,12 @@ persisted across restart and console reset; successful and refused approvals
 are audited. Pairing storage v7 prevents older binaries discarding this state.
 Console reset and root-of-trust operations retain their existing authority paths.
 
+The node checks each approval's signature and numbers, not how the app
+obtained the signature. Whether the app asks Touch ID for each payment inside
+an approved weekly budget or spend grant is the app's choice, and the node's
+bounds (`[spend]`, see [spend bounds](../SPEND_BUDGET_GRANTS.md#spend-bounds-spend))
+apply either way.
+
 ### Claimless second devices (rc20, opt-in)
 
 `[pairing] second_device_enrollment = false` remains the default. With it enabled

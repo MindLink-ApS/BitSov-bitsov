@@ -3,7 +3,7 @@
 use super::{device, DeviceKey, Inner, PairingError, PairingService, SpendGrant};
 use crate::auth::Scope;
 use crate::spend_budget::{
-    BreakerStatus, BudgetRefusal, DeviceBreakerReset, GrantBudget, GrantTerms,
+    BreakerStatus, BudgetRefusal, DeviceBreakerReset, GrantBudget, GrantTerms, SpendBounds,
 };
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -90,8 +90,9 @@ impl ApprovalRequest {
         }
     }
     /// Normalized weekly terms: (weekly, daily, per call, window seconds).
-    fn weekly_terms(&self) -> Result<WeeklyTerms, PairingError> {
-        use super::allowance::{DEFAULT_PER_CALL_SATS, WEEKLY_MAX_DAILY_MSAT, WEEKLY_MAX_DAYS};
+    /// `bounds` are the node's `[spend]` bounds (defaults unless raised).
+    fn weekly_terms(&self, bounds: &SpendBounds) -> Result<WeeklyTerms, PairingError> {
+        use super::allowance::{DEFAULT_PER_CALL_SATS, WEEKLY_MAX_DAYS};
         let Self::WeeklyBudget {
             weekly_msat,
             daily_msat,
@@ -107,24 +108,26 @@ impl ApprovalRequest {
                 "a weekly budget lasts 1 to {WEEKLY_MAX_DAYS} days"
             )));
         }
-        let daily = daily_msat.unwrap_or_else(|| (*weekly_msat).min(WEEKLY_MAX_DAILY_MSAT));
-        if daily == 0 || daily > WEEKLY_MAX_DAILY_MSAT {
+        let max_daily = bounds.daily_msat();
+        let daily = daily_msat.unwrap_or_else(|| (*weekly_msat).min(max_daily));
+        if daily == 0 || daily > max_daily {
             return Err(PairingError::Malformed(format!(
-                "the daily cap must be 1 to {WEEKLY_MAX_DAILY_MSAT} msat"
+                "the daily cap must be 1 to {max_daily} msat"
             )));
         }
-        if *weekly_msat < daily || *weekly_msat > daily.saturating_mul(u64::from(days)) {
-            return Err(PairingError::Malformed(
-                "the weekly total must be at least the daily cap and at most the daily cap \
-                 times the days"
-                    .into(),
-            ));
+        let max_weekly = bounds.weekly_msat(daily, days);
+        if *weekly_msat < daily || *weekly_msat > max_weekly {
+            return Err(PairingError::Malformed(format!(
+                "the weekly total must be at least the daily cap and at most {max_weekly} msat \
+                 (the daily cap times the days, within this node's weekly bound)"
+            )));
         }
+        let max_per_call = bounds.per_payment_msat(daily);
         let per_call = per_call_max_msat.unwrap_or((DEFAULT_PER_CALL_SATS * 1_000).min(daily));
-        if per_call == 0 || per_call > daily {
-            return Err(PairingError::Malformed(
-                "the per-call cap must be 1 msat to the daily cap".into(),
-            ));
+        if per_call == 0 || per_call > max_per_call {
+            return Err(PairingError::Malformed(format!(
+                "the per-call cap must be 1 to {max_per_call} msat (at most the daily cap)"
+            )));
         }
         Ok(WeeklyTerms {
             weekly_msat: *weekly_msat,
@@ -133,7 +136,8 @@ impl ApprovalRequest {
             window_secs: i64::from(days) * 86_400,
         })
     }
-    fn spend_terms(&self) -> Result<GrantTerms, PairingError> {
+    /// Device-approved spend grants carry the node's `[spend]` breakers.
+    fn spend_terms(&self, bounds: &SpendBounds) -> Result<GrantTerms, PairingError> {
         let Self::SpendGrant {
             budget_msat,
             per_call_max_msat,
@@ -146,6 +150,7 @@ impl ApprovalRequest {
         let mut terms = GrantTerms::new(*budget_msat)
             .per_call(per_call_max_msat.unwrap_or(*budget_msat))
             .for_secs(*window_secs);
+        terms.breakers = bounds.breakers();
         if let Some(recipient) = recipient {
             terms = terms.recipient(recipient, *budget_msat);
             terms.payee_allowlist = Some([recipient.clone()].into_iter().collect());
@@ -159,7 +164,7 @@ impl ApprovalRequest {
     fn self_approvable(&self) -> bool {
         matches!(self, Self::WeeklyBudget { .. } | Self::FirstContact { .. })
     }
-    fn normalize(mut self) -> Result<Self, PairingError> {
+    fn normalize(mut self, bounds: &SpendBounds) -> Result<Self, PairingError> {
         let recipient = match &mut self {
             Self::BreakerReset {} | Self::WeeklyBudget { .. } => None,
             Self::SpendGrant { recipient, .. } => recipient.as_mut(),
@@ -172,11 +177,11 @@ impl ApprovalRequest {
         }
         match &self {
             Self::SpendGrant { .. } => {
-                self.spend_terms()?;
+                self.spend_terms(bounds)?;
             }
             Self::WeeklyBudget { .. } => {
                 // Present and sign every number the node will enforce.
-                let terms = self.weekly_terms()?;
+                let terms = self.weekly_terms(bounds)?;
                 if let Self::WeeklyBudget {
                     daily_msat,
                     per_call_max_msat,
@@ -504,7 +509,7 @@ impl ApprovalReceipt {
         now: i64,
     ) -> bool {
         let op = &self.operation;
-        let Ok(terms) = op.request.weekly_terms() else {
+        let Ok(terms) = op.request.weekly_terms(&service.spend_bounds()) else {
             return false;
         };
         // A budget its own device approved holds only while that device is
@@ -529,7 +534,7 @@ impl ApprovalReceipt {
             && allowance.weekly_msat == Some(terms.weekly_msat)
             && allowance.terms.daily_msat == terms.daily_msat
             && allowance.terms.per_call_max_msat == terms.per_call_max_msat
-            && allowance.terms.breakers == crate::spend_budget::BreakerLimits::default()
+            && service.spend_bounds().breakers_allowed(&allowance.terms.breakers)
             && allowance.set_at < op.expires_at
             && allowance.set_at >= op.expires_at - TTL
             && allowance.set_at.checked_add(terms.window_secs) == Some(allowance.terms.until)
@@ -539,7 +544,7 @@ impl ApprovalReceipt {
     /// have opened: same pairing, inside its numbers and its life.
     pub(super) fn verifies_weekly_window(&self, service: &PairingService, grant: &SpendGrant) -> bool {
         let op = &self.operation;
-        let Ok(terms) = op.request.weekly_terms() else {
+        let Ok(terms) = op.request.weekly_terms(&service.spend_bounds()) else {
             return false;
         };
         let Some(budget) = &grant.budget else {
@@ -555,7 +560,7 @@ impl ApprovalReceipt {
             && grant.expires_at <= op.expires_at.saturating_add(terms.window_secs)
             && budget.budget_msat <= terms.daily_msat
             && budget.per_call_max_msat <= terms.per_call_max_msat
-            && budget.breakers == crate::spend_budget::BreakerLimits::default()
+            && service.spend_bounds().breakers_allowed(&budget.breakers)
             && !budget.allow_liquidity_fees
             && !budget.recipients_only
     }
@@ -599,7 +604,7 @@ impl ApprovalReceipt {
         {
             return false;
         }
-        let Ok(terms) = op.request.spend_terms() else {
+        let Ok(terms) = op.request.spend_terms(&service.spend_bounds()) else {
             return false;
         };
         let Some(budget) = &grant.budget else {
@@ -615,7 +620,7 @@ impl ApprovalReceipt {
         grant.granted_at.checked_add(terms.ttl_secs) == Some(grant.expires_at)
             && budget.budget_msat == terms.budget_msat
             && budget.per_call_max_msat == terms.per_call_max_msat
-            && budget.breakers == terms.breakers
+            && service.spend_bounds().breakers_allowed(&budget.breakers)
             && budget.payee_allowlist == terms.payee_allowlist
             && !budget.allow_liquidity_fees
             && !budget.recipients_only
@@ -725,7 +730,7 @@ impl PairingService {
         request: ApprovalRequest,
     ) -> Result<ApprovalView, PairingError> {
         self.approval_mode()?;
-        let request = request.normalize()?;
+        let request = request.normalize(&self.spend_bounds())?;
         let mut inner = self.lock();
         let client = self.approval_client(&inner, client_id, epoch)?.clone();
         let now = chrono::Utc::now().timestamp();
@@ -946,7 +951,7 @@ impl PairingService {
                 }
             }
             ApprovalRequest::SpendGrant { .. } => {
-                let terms = op.request.spend_terms()?;
+                let terms = op.request.spend_terms(&self.spend_bounds())?;
                 let budget = GrantBudget::from_terms(&terms);
                 let mut grant = SpendGrant {
                     op_id: op.op_id.clone(),
@@ -980,12 +985,12 @@ impl PairingService {
                 }
             }
             ApprovalRequest::WeeklyBudget { .. } => {
-                let terms = op.request.weekly_terms()?;
+                let terms = op.request.weekly_terms(&self.spend_bounds())?;
                 let allowance_terms = super::allowance::AllowanceTerms {
                     daily_msat: terms.daily_msat,
                     per_call_max_msat: terms.per_call_max_msat,
                     until: now.saturating_add(terms.window_secs),
-                    breakers: Default::default(),
+                    breakers: self.spend_bounds().breakers(),
                 };
                 allowance_terms
                     .validate(now)
