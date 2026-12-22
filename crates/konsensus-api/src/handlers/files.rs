@@ -463,6 +463,10 @@ async fn send_file(
 ) -> Result<Json<SendFileResponse>, ApiError> {
     // Refuse before pricing, grant debits, staged-file claims, or ratchet changes.
     crate::error::require_money_ready(&state).await?;
+    // Outside the deadline below, whose error says a payment may have gone.
+    if let Ok(peer) = NodeId::from_hex(&req.recipient) {
+        crate::session_setup::wait(&state, &peer, crate::session_setup::SEND_WAIT).await?;
+    }
     let deadline = state.file_staging.lock().unwrap_or_else(|e| e.into_inner()).deadline(&file_id);
     // Keep authorized ceilings outside the cancelled future, including any
     // separately approved re-admission recorded before its wallet dispatch.

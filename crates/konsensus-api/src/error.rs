@@ -156,6 +156,11 @@ impl ApiError {
             konsensus_crypto::SessionError::HandoverPending => ApiError::NotDispatched(
                 "session recovery handover is pending; retry shortly".into(),
             ).with_reason("session_handover"),
+            // The peer started this session and its first message under it is
+            // still on the way: the ratchet cannot send yet.
+            konsensus_crypto::SessionError::Ratchet(konsensus_crypto::RatchetError::NotInitialized) => {
+                crate::session_setup::refusal()
+            }
             other => otherwise(other),
         }
     }
