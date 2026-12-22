@@ -57,6 +57,8 @@ fn directory(state: &AppState) -> Option<std::path::PathBuf> {
         .as_ref()
         .map(|p| p.join("admission-attempts"))
 }
+/// `None` means the contact has no record. A state without a data directory
+/// (tests only: [`AppState::require_data_dir`] stops a node's start) has none.
 pub(super) fn load(state: &AppState, peer: &NodeId) -> Result<Option<Attempt>, ApiError> {
     let Some(dir) = directory(state) else {
         return Ok(None);

@@ -107,6 +107,24 @@ also live on the corresponding GitHub pre-release pages.
   `scripts/test-rebuild-compare.sh` (offline) and
   `scripts/test-verify-guide-tag.sh` (against the real `v0.3.0-rc25` and
   `v0.3.0-rc26` tags) run in CI.
+- A message, file, room message, calendar invite, update or RSVP sent right
+  after adding a contact no longer fails with `E2EE encryption failed (session
+  may not be established)`. When the contact's node started the session, this
+  node can send on it only after that node's first message arrives, usually one
+  round trip later. The send now waits for it, until the session is at most 5
+  seconds old (2 for call signals), before anything is priced, recorded,
+  reserved or paid. If the session is still not ready, or the contact went
+  offline, the send is refused `400 not_dispatched` with reason
+  `session_handover`, unpaid and safe to try again. In a room or a calendar
+  event only that recipient is refused. A retry of a message whose admission
+  an earlier attempt already paid says so instead
+  (`502 payment_settled_send_incomplete`, same reason).
+- A message refused because its session could not be saved
+  (`session_save_failed`) now names an admission an earlier attempt already
+  paid, instead of answering `not_dispatched`. A file or RSVP refused for its
+  session says that this send paid nothing, and mentions an earlier admission
+  payment to the contact, or that its record cannot be read. A node without a
+  data directory refuses to start: its payment records would read as empty.
 - On a box that reads its password from a file or descriptor with `[pairing]
   unattended_device_approvals = true`, the enrolled owner devices are now the
   approval root, not the password: every owner device added or removed after

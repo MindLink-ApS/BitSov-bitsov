@@ -463,6 +463,15 @@ async fn send_file(
 ) -> Result<Json<SendFileResponse>, ApiError> {
     // Refuse before pricing, grant debits, staged-file claims, or ratchet changes.
     crate::error::require_money_ready(&state).await?;
+    // Outside the deadline below, whose error says a payment may have gone.
+    if let Ok(peer) = NodeId::from_hex(&req.recipient) {
+        // A missing file is 404 at once, never after a wait.
+        if crate::session_setup::pending(&state, &peer).await {
+            drop(load_file(&state, &auth, &file_id).await?);
+        }
+        crate::session_setup::wait(&state, &peer, crate::session_setup::SEND_WAIT).await
+            .map_err(|e| super::messages::keep_earlier_admission(&state, &peer, e))?;
+    }
     let deadline = state.file_staging.lock().unwrap_or_else(|e| e.into_inner()).deadline(&file_id);
     // Keep authorized ceilings outside the cancelled future, including any
     // separately approved re-admission recorded before its wallet dispatch.
@@ -539,9 +548,9 @@ async fn send_file_inner(
         .await
         .map_err(|e| {
             debit.released(&peer_key);
-            ApiError::from_encrypt_failure(e, |e| ApiError::BadRequest(format!(
+            super::messages::keep_earlier_admission(&state, &peer_id, ApiError::from_encrypt_failure(e, |e| ApiError::BadRequest(format!(
                 "E2EE encryption failed (session may not be established): {e}"
-            )))
+            ))))
         })?;
     let ciphertext = ratchet_message_to_bytes(&ratchet_msg);
 

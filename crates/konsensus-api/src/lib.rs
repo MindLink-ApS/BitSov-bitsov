@@ -90,6 +90,7 @@ pub mod peer_validation;
 pub mod rate_limit;
 pub mod remote_access;
 pub mod room_binding;
+mod session_setup;
 pub mod spend_budget;
 pub mod state;
 pub mod ws;

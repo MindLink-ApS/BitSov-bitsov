@@ -335,8 +335,11 @@ impl AttendeeFailure {
 /// the encrypt to skip: a session made in between would carry an unpaid
 /// envelope the recipient refuses, while the response listed it as sent.
 async fn require_session(sessions: &konsensus_crypto::SessionManager, peer: &NodeId) -> Result<(), AttendeeFailure> {
-    if sessions.has_session(peer).await {
+    if sessions.can_send(peer).await {
         return Ok(());
+    }
+    if sessions.has_session(peer).await {
+        return Err(AttendeeFailure::refused(peer, format!("not encrypted: {}", crate::session_setup::refusal())));
     }
     Err(AttendeeFailure::refused(peer, format!("not encrypted: {}", konsensus_crypto::SessionError::NoSession(*peer))))
 }
@@ -638,6 +641,9 @@ async fn create_event(
     .validate()
     .map_err(calendar_cap_rejected)?;
 
+    // Before the event is stored and before the first attendee is paid.
+    crate::session_setup::wait_for_all(&state, &peer_ids, crate::session_setup::SEND_WAIT).await;
+
     let attendees_json = serde_json::to_string(&req.attendees)
         .map_err(|e| ApiError::Internal(format!("attendees serialization: {e}")))?;
     let recurrence_json = wire_rrule
@@ -851,6 +857,18 @@ async fn update_event(
 ) -> Result<Json<EventActionResponse>, ApiError> {
     // Refuse before persisting an unsent update or advancing attendee ratchets.
     crate::error::require_money_ready(&state).await?;
+    // The wait comes before the event is read for the change: what is written
+    // back below must not be a copy that aged during it.
+    if let Ok(Some(event)) = state.storage.get_calendar_event(&event_id).await {
+        if event.organizer == auth.node_id {
+            let attendees: Vec<NodeId> = konsensus_core::wire_json::from_str::<Vec<String>>(&event.attendees_json)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|a| NodeId::from_hex(a).ok())
+                .collect();
+            crate::session_setup::wait_for_all(&state, &attendees, crate::session_setup::SEND_WAIT).await;
+        }
+    }
     let existing = state
         .storage
         .get_calendar_event(&event_id)
@@ -1167,6 +1185,8 @@ async fn create_rsvp(
     let payload_bytes = serde_json::to_vec(&payload)
         .map_err(|e| ApiError::Internal(format!("payload serialization: {e}")))?;
 
+    crate::session_setup::wait(&state, &organizer_id, crate::session_setup::SEND_WAIT).await
+        .map_err(|e| super::messages::keep_earlier_admission(&state, &organizer_id, e))?;
     // The organizer's price, asked before the ratchet advances.
     let price_msat = super::messages::session_peer_price(&state, &organizer_id, KIND_RSVP).await?;
 
@@ -1176,9 +1196,9 @@ async fn create_rsvp(
         .encrypt(&organizer_id, &payload_bytes)
         .await
         .map_err(|e| {
-            ApiError::from_encrypt_failure(e, |e| ApiError::BadRequest(format!(
+            super::messages::keep_earlier_admission(&state, &organizer_id, ApiError::from_encrypt_failure(e, |e| ApiError::BadRequest(format!(
                 "E2EE encryption failed (session may not be established): {e}"
-            )))
+            ))))
         })?;
     let ciphertext = ratchet_message_to_bytes(&ratchet_msg);
 

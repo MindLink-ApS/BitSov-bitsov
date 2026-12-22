@@ -783,6 +783,12 @@ pub(crate) fn paid_proven(op: &OutboxOperation, admission_msat: u64) -> Option<b
         }
         return (!never_paid).then_some(true);
     }
+    // A failed attempt proven unpaid is `released`. One left `prepared` with its
+    // error was not proven: an admission record that cannot be read, or that
+    // does not say which message it paid for.
+    if op.state == "prepared" && op.last_error.is_some() {
+        return None;
+    }
     matches!(op.state.as_str(), "prepared" | "released" | "abandoned" | "expired_unpaid" | "failed_paid").then_some(false)
 }
 
@@ -1180,9 +1186,41 @@ async fn compose_locked(
                 op.last_error = Some(error.to_string());
                 save(&state, &mut op).await?;
             }
+            let error = keep_paid_outcome(error, &op);
             Err(contextual(error, &op))
         }
     }
+}
+
+/// A session that cannot send yet, or be saved, refuses this attempt before it pays, as
+/// `not_dispatched`, which a client reads as "nothing was paid". That is true
+/// of the operation only once it is `released` (proven unpaid). An earlier
+/// attempt may have paid its admission: then the answer states that, and never
+/// says unpaid while a payment is not ruled out, such as an admission record
+/// for this contact that does not say which message it belongs to.
+fn keep_paid_outcome(error: ApiError, op: &OutboxOperation) -> ApiError {
+    let Some(reason) = error.session_refusal().filter(|_| op.state != "released") else {
+        return error;
+    };
+    let fee = match &error { ApiError::RoutingFee { max_routing_fee_msat, .. } => Some(*max_routing_fee_msat), _ => None };
+    let paid = recovery(op).map(|data| data.admission_msat).unwrap_or(0)
+        .saturating_add(op.readmission_msat.max(0) as u64)
+        .saturating_add(op.settled_msat.max(0) as u64);
+    let answer = if paid == 0 {
+        ApiError::PaymentUnresolved(format!(
+            "an earlier payment is not ruled out; this attempt paid nothing: {error}"
+        ))
+    } else {
+        ApiError::PaymentProofUnavailable {
+            amount_msat: 0,
+            reason: format!(
+                "payment settled but send did not complete (prior admission: {paid} msat; current call: 0 msat): {error}; \
+                 on this connection the retry will not pay admission again (after a reconnect a new admission is paid \
+                 only within the request's max_total_msat)"
+            ),
+        }
+    }.with_reason(reason);
+    match fee { Some(fee) => answer.with_routing_fee(fee), None => answer }
 }
 
 /// Most admissions bought again for one already-paid envelope refused with

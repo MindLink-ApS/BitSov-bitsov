@@ -128,6 +128,8 @@ struct ErrorBody {
 
 /// `reason` of a send refused because the session state could not be saved.
 pub const SESSION_SAVE_FAILED: &str = "session_save_failed";
+/// `reason` of a send refused because its session cannot send yet.
+pub(crate) const SESSION_HANDOVER: &str = "session_handover";
 /// A final refusal the store refused because the operation's payment is
 /// still in flight or unresolved: 409 with `code` and `reason` both this,
 /// never the session-handover 409 (`not_dispatched`, `session_handover`).
@@ -156,6 +158,11 @@ impl ApiError {
             konsensus_crypto::SessionError::HandoverPending => ApiError::NotDispatched(
                 "session recovery handover is pending; retry shortly".into(),
             ).with_reason("session_handover"),
+            // The peer started this session and its first message under it is
+            // still on the way: the ratchet cannot send yet.
+            konsensus_crypto::SessionError::Ratchet(konsensus_crypto::RatchetError::NotInitialized) => {
+                crate::session_setup::refusal()
+            }
             other => otherwise(other),
         }
     }
@@ -169,6 +176,18 @@ impl ApiError {
     /// Whether this is a send refused because its session state could not be saved.
     pub(crate) fn is_session_save_failure(&self) -> bool {
         matches!(self, Self::Reasoned { reason, .. } if *reason == SESSION_SAVE_FAILED)
+    }
+    /// The `reason` of a send refused before this attempt paid, because its
+    /// session cannot send yet or could not be saved; under any routing-fee or
+    /// operation wrapper.
+    pub(crate) fn session_refusal(&self) -> Option<&'static str> {
+        match self {
+            Self::RoutingFee { source, .. } | Self::Operation { source, .. } => source.session_refusal(),
+            Self::Reasoned { source, reason } => (matches!(*reason, SESSION_HANDOVER | SESSION_SAVE_FAILED)
+                && matches!(source.without_reason(), Self::NotDispatched(_))).then_some(*reason)
+                .or_else(|| source.session_refusal()),
+            _ => None,
+        }
     }
     /// The payment outcome under any routing-fee, reason or operation
     /// wrapper, for classifying what moved: `PaymentUnresolved` (unknown),
@@ -224,6 +243,8 @@ impl ApiError {
         if let Self::Reasoned { source, reason } = self {
             let (status, mut body) = source.response_parts();
             body["reason"] = (*reason).into();
+            // An operation states its own below; a file or RSVP has none.
+            if self.session_refusal() == Some(SESSION_HANDOVER) { body["retry_allowed"] = true.into(); }
             return (status, body);
         }
         if let Self::NotDispatched(reason) = self {
