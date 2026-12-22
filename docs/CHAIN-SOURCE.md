@@ -160,7 +160,8 @@ Only the two configured URLs are used, each only after it has shown the
 configured network. One that did not answer at start is not used until the
 60-second check sees it answer. That check now asks both; a source found on
 another network still stops the node's money for the rest of the run. The log
-names a source by its role, never its address.
+line about a switch names the source by its role; the existing 429 line names
+its host.
 
 This needs two different URLs without a login, query or fragment in them. With
 one that has, LDK keeps the source it chose at start until a restart.
