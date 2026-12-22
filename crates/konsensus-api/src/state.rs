@@ -374,6 +374,20 @@ impl AppState {
         proven_ln_key(peer, &self.peer_ln_pubkeys, &self.peer_ln_key_proofs).await
     }
 
+    /// [`Self::proven_ln_key`] for every peer at once, read under one hold of
+    /// both locks (verified keys, then proofs).
+    pub async fn proven_ln_keys(&self) -> HashMap<NodeId, String> {
+        let keys = self.peer_ln_pubkeys.lock().await;
+        let proofs = self.peer_ln_key_proofs.lock().await;
+        proofs
+            .iter()
+            .filter(|(peer, proven)| {
+                keys.get(*peer).and_then(PeerLightningKey::verified) == Some(proven.as_str())
+            })
+            .map(|(peer, proven)| (*peer, proven.clone()))
+            .collect()
+    }
+
     /// Build the whitelist as a HashSet for the payment gate.
     ///
     /// Clones the registry's internally cached whitelist set (kept in sync on
