@@ -2870,3 +2870,71 @@ async fn a_retry_whose_earlier_payment_is_not_ruled_out_never_says_nothing_was_p
     assert!(body["error"].as_str().unwrap().contains("not ruled out"), "{body}");
     assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 0);
 }
+
+/// The session is replaced after the retry's session check, while its price is
+/// worked out: the refusal comes back wrapped with the routing-fee ceiling and
+/// still says what was paid.
+#[tokio::test]
+async fn a_session_replaced_while_the_retry_is_priced_still_names_the_paid_admission() {
+    for paid in [true, false] {
+        let f = Fixture::new().await;
+        f.fail_before_payment().await;
+        f.post().await;
+        f.allow_payment().await;
+        if paid {
+            f.stick_prepared().await;
+            f.recovery_set("$.admission_msat", "2000").await;
+        }
+        f.wallet.pause_next_ready.store(true, Ordering::SeqCst);
+        let replace = async {
+            f.wallet.ready_started.notified().await;
+            assert_eq!(f.op().await.state, "paying", "past the session check's wait");
+            f.pending_session().await;
+            f.wallet.ready_continue.notify_one();
+        };
+        let ((status, body), ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(f.post(), replace) })
+            .await.expect("the retry reached its price step");
+        assert_eq!(body["reason"], "session_handover", "{body}");
+        assert!(body["max_routing_fee_msat"].is_u64(), "wrapped with the fee ceiling: {body}");
+        assert_eq!(body["retry_allowed"], true, "{body}");
+        if paid {
+            never_says_unpaid(&body);
+            assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("payment_settled_send_incomplete")), "{body}");
+            assert!(body["error"].as_str().unwrap().contains("prior admission: 2000 msat; current call: 0 msat"), "{body}");
+        } else {
+            assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("not_dispatched")), "{body}");
+            assert_eq!((body["state"].as_str(), body["paid"].as_bool()), (Some("released"), Some(false)), "{body}");
+        }
+        assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 0, "paid={paid}");
+    }
+}
+
+/// A new message is refused as unpaid although the contact's admission record
+/// belongs to another message, whose payment is unresolved.
+#[tokio::test]
+async fn a_first_attempt_is_unpaid_whatever_another_messages_admission_record_says() {
+    let mut f = Fixture::new().await;
+    let record = attempt(&"fe".repeat(32), serde_json::json!({"dispatch_started": true}));
+    f.journal(Some(&serde_json::to_vec(&record).unwrap()));
+    f.pending_session().await;
+    let (status, body) = f.post().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "not_dispatched", "{body}");
+    assert_eq!(body["reason"], "session_handover", "{body}");
+    assert_eq!(body["paid"], false, "{body}");
+    assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 0);
+}
+
+/// An admission record that cannot be read stops the send before anything is
+/// paid. The answer is that error, not a session refusal.
+#[tokio::test]
+async fn an_unreadable_admission_record_is_reported_as_itself() {
+    let mut f = Fixture::new().await;
+    f.journal(Some(b"unreadable evidence"));
+    f.pending_session().await;
+    let (status, body) = f.post().await;
+    assert!(status.is_server_error(), "{status} {body}");
+    assert_ne!(body["reason"], "session_handover", "{body}");
+    assert_ne!(body["code"], "not_dispatched", "{body}");
+    assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 0);
+}

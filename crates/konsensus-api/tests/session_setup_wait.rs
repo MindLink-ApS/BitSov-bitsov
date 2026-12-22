@@ -147,6 +147,7 @@ fn assert_refused_unpaid(status: StatusCode, body: &Value) {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], "not_dispatched", "{body}");
     assert_eq!(body["reason"], "session_handover", "{body}");
+    assert_eq!(body["retry_allowed"], true, "{body}");
 }
 
 #[tokio::test]
@@ -336,6 +337,8 @@ async fn a_session_that_stays_pending_delays_others_only_once() {
     let room = fx.room().await;
     let (status, body) = fx.call("POST", "/api/v1/messages/compose", room.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let row = body["member_outcomes"].as_array().unwrap().iter().find(|r| r["recipient"] == fx.peer.to_hex()).unwrap();
+    assert_eq!((row["status"].as_str(), row["code"].as_str(), row["amount_msat"].as_u64()), (Some("refused"), Some("session_handover"), Some(0)), "{body}");
     assert_eq!((fx.sent_to(&fx.peer), fx.sent_to(&fx.other)), (0, 1), "{body}");
     fx.stored_event(&[fx.other, fx.peer]).await;
     let event = json!({"title": "new", "start": 1000, "end": 2000, "attendees": [fx.other.to_hex(), fx.peer.to_hex()]});
@@ -353,4 +356,45 @@ async fn a_session_that_stays_pending_delays_others_only_once() {
         assert_eq!((fx.sent_to(&fx.peer), fx.sent_to(&fx.other)), (0, sent), "{path}: {body}");
     }
     assert_eq!(fx.lightning.money(), sent, "only the ready contact was paid");
+}
+
+#[tokio::test]
+async fn a_missing_file_is_not_found_at_once() {
+    let fx = fixture().await;
+    let started = Instant::now();
+    let (status, body) = fx.call("POST", "/api/v1/files/no-such-file/send", json!({"recipient": fx.peer.to_hex()})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+}
+
+/// Eight sends may wait for one contact. The ninth is refused at once, unpaid,
+/// and another contact is not affected. A place is given back when its client leaves.
+#[tokio::test]
+async fn waiting_sends_to_one_contact_are_bounded() {
+    let fx = fixture().await;
+    let id = || uuid::Uuid::new_v4().to_string();
+    let waiting = futures::future::join_all((0..8).map(|n| {
+        fx.call("POST", "/api/v1/messages/compose", fx.chat(&fx.peer, &id(), &format!("waiting {n}")))
+    }));
+    let ninth = async {
+        tokio::time::sleep(LATE).await;
+        let started = Instant::now();
+        let (status, body) = fx.call("POST", "/api/v1/messages/compose", fx.chat(&fx.peer, &id(), "ninth")).await;
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert_refused_unpaid(status, &body);
+        assert_eq!(body["paid"], false, "{body}");
+        fx.nothing_paid_or_sent();
+        let (status, body) = fx.call("POST", "/api/v1/messages/compose", fx.chat(&fx.other, &id(), "hi")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    };
+    // The eight clients leave with the ninth's answer.
+    tokio::select! {
+        done = waiting => panic!("the eight were still waiting: {done:?}"),
+        () = ninth => {}
+    }
+    let landing = fx.first_message_lands(LATE);
+    let (status, body) = fx.call("POST", "/api/v1/messages/compose", fx.chat(&fx.peer, &id(), "a place again")).await;
+    landing.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((fx.lightning.money(), fx.sent_to(&fx.peer)), (2, 1));
 }

@@ -167,7 +167,8 @@ pub struct MemberPaymentOutcome {
     pub amount_msat: u64,
     pub message_id: Option<String>,
     pub reason: Option<String>,
-    /// Stable code for a member skipped before any quote (bound rooms).
+    /// Stable code for a member skipped before any quote (bound rooms), or
+    /// refused because its session cannot send yet (`session_handover`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<&'static str>,
 }
@@ -4190,6 +4191,15 @@ async fn compose_room_member(
         Err(konsensus_crypto::SessionError::NotPersisted) => {
             tracing::warn!(peer = %member, "skipping room member: session state could not be saved");
             return RoomMemberOutcome::stopped(member, "refused", 0, "session state could not be saved; nothing paid to this member".into());
+        }
+        // Its session is still being set up, or being replaced: worth another try.
+        Err(konsensus_crypto::SessionError::HandoverPending
+            | konsensus_crypto::SessionError::Ratchet(konsensus_crypto::RatchetError::NotInitialized)) => {
+            tracing::warn!(peer = %member, "skipping room member: its session cannot send yet");
+            let mut outcome = RoomMemberOutcome::stopped(member, "refused", 0,
+                "the secure session with this member is still being set up; nothing paid; try again in a moment".into());
+            outcome.receipt.code = Some(crate::error::SESSION_HANDOVER);
+            return outcome;
         }
         Err(e) => {
             tracing::warn!(

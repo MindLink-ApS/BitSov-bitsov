@@ -1183,7 +1183,7 @@ async fn compose_locked(
                 op.last_error = Some(error.to_string());
                 save(&state, &mut op).await?;
             }
-            let error = keep_paid_outcome(error, &op);
+            let error = keep_paid_outcome(error, &op, inserted);
             Err(contextual(error, &op))
         }
     }
@@ -1191,31 +1191,41 @@ async fn compose_locked(
 
 /// A session that cannot send yet refuses this attempt before it pays, as
 /// `not_dispatched`, which a client reads as "nothing was paid". That is true
-/// of the operation only once it is `released` (proven unpaid). An earlier
-/// attempt may have paid its admission: then the answer states that, and never
-/// says unpaid while a payment is not ruled out.
-fn keep_paid_outcome(error: ApiError, op: &OutboxOperation) -> ApiError {
-    let session_refusal = matches!(&error, ApiError::Reasoned { reason: "session_handover", .. })
-        && matches!(error.without_reason(), ApiError::NotDispatched(_));
-    if !session_refusal || op.state == "released" {
+/// of the operation once it is `released` (proven unpaid), or when this was its
+/// `first` attempt and nothing was started for it. An earlier attempt may have
+/// paid its admission: then the answer states that, and never says unpaid
+/// while a payment is not ruled out.
+fn keep_paid_outcome(error: ApiError, op: &OutboxOperation, first: bool) -> ApiError {
+    if !error.is_session_refusal() || op.state == "released" {
         return error;
     }
-    let paid = recovery(op).map(|data| data.admission_msat).unwrap_or(0)
+    let fee = match &error { ApiError::RoutingFee { max_routing_fee_msat, .. } => Some(*max_routing_fee_msat), _ => None };
+    let data = recovery(op).ok();
+    let paid = data.as_ref().map_or(0, |data| data.admission_msat)
         .saturating_add(op.readmission_msat.max(0) as u64)
         .saturating_add(op.settled_msat.max(0) as u64);
-    if paid == 0 {
-        return ApiError::PaymentUnresolved(format!(
-            "an earlier payment for this message is not ruled out; this attempt paid nothing: {error}"
-        )).with_reason("session_handover");
+    // Another message's admission record can keep a new row from being
+    // `released`. It says nothing about this message.
+    if first && paid == 0 && op.payment_hash.is_none() && op.admission_payment_hash.is_none()
+        && data.is_some_and(|data| !data.dispatched && !data.admission_pending && !data.envelope_ready)
+    {
+        return error;
     }
-    ApiError::PaymentProofUnavailable {
-        amount_msat: 0,
-        reason: format!(
-            "payment settled but send did not complete (prior admission: {paid} msat; current call: 0 msat): {error}; \
-             on this connection the retry will not pay admission again (after a reconnect a new admission is paid \
-             only within the request's max_total_msat)"
-        ),
-    }.with_reason("session_handover")
+    let answer = if paid == 0 {
+        ApiError::PaymentUnresolved(format!(
+            "an earlier payment for this message is not ruled out; this attempt paid nothing: {error}"
+        ))
+    } else {
+        ApiError::PaymentProofUnavailable {
+            amount_msat: 0,
+            reason: format!(
+                "payment settled but send did not complete (prior admission: {paid} msat; current call: 0 msat): {error}; \
+                 on this connection the retry will not pay admission again (after a reconnect a new admission is paid \
+                 only within the request's max_total_msat)"
+            ),
+        }
+    }.with_reason(crate::error::SESSION_HANDOVER);
+    match fee { Some(fee) => answer.with_routing_fee(fee), None => answer }
 }
 
 /// Most admissions bought again for one already-paid envelope refused with

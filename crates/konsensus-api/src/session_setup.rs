@@ -24,6 +24,34 @@ pub(crate) const SEND_WAIT: Duration = Duration::from_secs(5);
 /// The same for a call signal: a call must not look dead.
 pub(crate) const CALL_WAIT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(50);
+/// Sends that may wait at the same time, for one contact and in all. One more
+/// is refused at once, with the same unpaid answer.
+const WAITS_PER_PEER: usize = 8;
+const WAITS_IN_ALL: usize = 64;
+
+/// One waiting send's place; given back when the wait ends or is dropped.
+struct Slot<'a>(&'a AppState, NodeId);
+
+impl<'a> Slot<'a> {
+    fn take(state: &'a AppState, peer: &NodeId) -> Option<Self> {
+        let mut waits = state.message_runtime.session_waits.lock().unwrap_or_else(|e| e.into_inner());
+        if waits.values().sum::<usize>() >= WAITS_IN_ALL || waits.get(peer).is_some_and(|n| *n >= WAITS_PER_PEER) {
+            return None;
+        }
+        *waits.entry(*peer).or_default() += 1;
+        Some(Self(state, *peer))
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut waits = self.0.message_runtime.session_waits.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = waits.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 { waits.remove(&self.1); }
+        }
+    }
+}
 
 /// The peer started a session with us that we cannot send on yet.
 pub(crate) async fn pending(state: &AppState, peer: &NodeId) -> bool {
@@ -37,7 +65,7 @@ pub(crate) fn refusal() -> ApiError {
     ApiError::NotDispatched(
         "the secure session with this contact is still being set up; try again in a moment".into(),
     )
-    .with_reason("session_handover")
+    .with_reason(crate::error::SESSION_HANDOVER)
 }
 
 /// Wait while the session with `peer` is [`pending`], until it is `limit` old.
@@ -46,8 +74,15 @@ pub(crate) fn refusal() -> ApiError {
 /// self-heal brings it. So a session that stays pending delays the sends made
 /// in its first `limit`, never each later one. Returns at once when the
 /// session can send, or when the peer is not connected (nothing can arrive).
+/// A session read back after a restart counts from the restart.
 pub(crate) async fn wait(state: &AppState, peer: &NodeId, limit: Duration) -> Result<(), ApiError> {
     let started = std::time::Instant::now();
+    if !pending(state, peer).await {
+        return Ok(());
+    }
+    let Some(_slot) = Slot::take(state, peer) else {
+        return Err(refusal());
+    };
     while let Some(since) = state.session_manager.cannot_send_since(peer).await {
         if since.elapsed() >= limit || !state.transport.is_connected(peer).await {
             tracing::info!(peer = %peer, waited_ms = started.elapsed().as_millis() as u64,
