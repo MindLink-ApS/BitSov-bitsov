@@ -1507,9 +1507,9 @@ impl PairingService {
     pub fn with_spend_bounds(mut self, bounds: crate::spend_budget::SpendBounds) -> Self {
         self.spend_bounds = bounds;
         // Where the config is now stricter than what an owner device approved
-        // earlier, the stricter breaker applies from this start on. A stored
-        // breaker never lifts anything, and one above what the config allows
-        // is left as it is: it no longer verifies.
+        // earlier, the stricter breaker applies from this start on, also to
+        // one stored above what the config allows now. A stored breaker never
+        // lifts anything and is never the reason an approval stops counting.
         {
             let mut inner = self.lock_without_cleanup();
             for grant in inner.file.grants.iter_mut().filter(|g| g.owner_approval.is_some()) {
@@ -3911,6 +3911,7 @@ impl PairingService {
         // Inside a standing allowance, the per-call cap bounds the whole call.
         let allowance_offer = Self::check_allowance_call(
             &inner.file,
+            &self.spend_bounds,
             &inner.file.grants[idx],
             authority.call.as_ref(),
             authority.call_offer.filter(|_| authority.call.is_none()).map(|(call_id, _)| call_id),
@@ -4025,6 +4026,17 @@ impl PairingService {
                     return Err(BudgetRefusal::Ledger(e.undone().to_string()));
                 }
             }
+            tracing::warn!(client_id, grant_op_id = %op_id, reason = refusal.reason(), "grant reservation refused");
+            return Err(refusal);
+        }
+        // A weekly budget's window stays within the `[spend]` bounds in effect
+        // now, also when it was approved under higher ones.
+        let added = inner.file.grants[idx].budget.as_ref().map_or(0, |b| {
+            b.used_msat
+                .saturating_sub(before.as_ref().map_or(0, |b| b.used_msat))
+        });
+        if let Err(refusal) = self.check_window_bounds(&inner.file, &inner.file.grants[idx], added, added, now) {
+            restore_budget(&mut inner.file, client_id, &op_id, before);
             tracing::warn!(client_id, grant_op_id = %op_id, reason = refusal.reason(), "grant reservation refused");
             return Err(refusal);
         }
@@ -4588,6 +4600,21 @@ impl PairingService {
                 inner.file.grants[grant_idx].budget = before;
                 return Err(e);
             }
+            // The whole repriced act is one payment under the bounds in effect.
+            if let Err(e) = self.check_window_bounds(
+                &inner.file,
+                &inner.file.grants[grant_idx],
+                total,
+                message_top_up,
+                now,
+            ) {
+                inner.file.grants[grant_idx].budget = before;
+                return Err(e);
+            }
+            let budget = inner.file.grants[grant_idx]
+                .budget
+                .as_mut()
+                .ok_or(BudgetRefusal::NoGrant)?;
             if let Some(amount) = budget
                 .pending
                 .get_mut(&parent.id)
@@ -5097,12 +5124,26 @@ impl PairingService {
     pub fn grant_view_for(&self, client_id: &str) -> Option<GrantView> {
         let inner = self.lock();
         let now = chrono::Utc::now().timestamp();
-        inner
+        let grant = inner
             .file
             .grants
             .iter()
-            .filter(|g| g.client_id == client_id && g.is_live(now) && self.permits_spend_grant(&inner, g))
-            .find_map(grant_view)
+            .find(|g| {
+                g.client_id == client_id
+                    && g.is_live(now)
+                    && self.permits_spend_grant(&inner, g)
+                    && g.budget.is_some()
+            })?;
+        let mut view = grant_view(grant)?;
+        // A weekly budget's window reports what the bounds in effect let it
+        // spend, not only what it opened with.
+        if let Some((remaining, limit)) = self.bounded_window_remaining(&inner.file, grant, now) {
+            view.remaining_msat = remaining;
+            view.per_call_max_msat = view.per_call_max_msat.min(limit.per_payment_msat);
+            view.message_per_payment_max_msat = view.message_per_payment_max_msat.min(limit.per_payment_msat);
+            view.call_per_payment_max_msat = view.call_per_payment_max_msat.map(|max| max.min(limit.per_payment_msat));
+        }
+        Some(view)
     }
 
     // ── Durable persistence ────────────────────────────────────────

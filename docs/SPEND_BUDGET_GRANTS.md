@@ -608,15 +608,23 @@ payments the breaker then stops. The rule applies only to a raised
 per-payment value. A box without the section keeps its old defaults, 2,500
 per payment against 1,000 per 10 minutes, unchanged.
 
-The bounds are read at start. Approvals already signed keep their numbers.
-The breaker stored with a weekly budget or a device-approved grant verifies
-while it is at or below what the node allows now: the default, or the
-configured amount where that is higher. A grant approved under an earlier,
-lower raise keeps its lower breaker after a further raise. A breaker set
-below the default applies from the next start to grants stored with a
-breaker that still verifies. One stored above what is now allowed (after the
-section is removed, or the breaker lowered below it) authorizes nothing until
-it is approved again. A stored breaker never lifts a limit.
+The bounds are read at start. A weekly budget approved earlier is never
+changed, raised or voided by them, but every payment from it is held to the
+lower of its own numbers and the bounds in effect: per payment (for a call,
+the call in all), per rolling day and in the week, counted with what its
+windows have already used. Lowering the section therefore reaches budgets
+approved under higher bounds at the next start; raising it again gives back
+at most the approval's own numbers. `GET /api/v1/pair/grant` reports these
+limited numbers for the allowance and its window. The breaker stored with a
+weekly budget or a device-approved grant is tightened at start to the one in
+effect where that is lower, also when it was stored above what is allowed
+now; a grant approved under an earlier, lower raise keeps its lower breaker
+after a further raise. A stored breaker never lifts a limit.
+
+When the ten-minute breaker in effect is below the per-payment maximum (as
+with no section: 1,000 against 2,500), the node logs one warning line at
+start: a payment between the two is approved and then always stopped by the
+breaker.
 Console grants (`konsensus grant`) and `pair-ticket --allow` keep their own
 flags and defaults.
 

@@ -232,9 +232,12 @@ also live on the corresponding GitHub pre-release pages.
   unchanged). A value of zero or above
   its maximum refuses to load; raised bounds on a node not on a test network
   also need `allow_on_mainnet = true`. The breaker stored with a weekly
-  budget or device-approved spend grant verifies while it is at or below what
-  the node allows now; a stricter config applies to it at the next start, and
-  one stored above what is now allowed authorizes nothing. A paired app
+  budget or device-approved spend grant is tightened at start to the one in
+  effect where that is lower, and never lifts a limit. A weekly budget
+  approved under higher bounds stays as signed, but every payment from it is
+  held to the lower of its numbers and the bounds in effect (per payment, day
+  and week, counting what was spent), and the grant status reports those. A
+  breaker below the per-payment maximum logs one warning line at start. A paired app
   with `wallet_read` reads the bounds in effect as `spend_bounds` in
   `GET /api/v1/pair/grant`, advertised as `spend_bounds_v1`. See
   `docs/SPEND_BUDGET_GRANTS.md`.

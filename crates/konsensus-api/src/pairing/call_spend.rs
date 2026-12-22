@@ -309,7 +309,7 @@ impl PairingService {
         let mut terms = call.terms.clone();
         terms.max_call_minutes = renewed.unwrap_or(u16::MAX);
         terms.reserved_msat = reserved_msat;
-        Self::check_allowance_call(&inner.file, &inner.file.grants[idx], Some(&terms), None, &[])
+        Self::check_allowance_call(&inner.file, &self.spend_bounds(), &inner.file.grants[idx], Some(&terms), None, &[])
             .map_err(CallRenewRefusal::Budget)?;
         let held = inner.file.grants.iter().filter_map(|g| g.budget.as_ref())
             .flat_map(|b| b.call_reservations.values())
@@ -337,6 +337,17 @@ impl PairingService {
                 }
             }
             tracing::warn!(client_id = client, grant_op_id = %op_id, reason = refusal.reason(), "call hold renewal refused");
+            return Err(CallRenewRefusal::Budget(refusal));
+        }
+        // The call in all was held to the per-payment limit above; the renewal
+        // also stays within the daily and weekly room of a weekly budget.
+        let used =
+            |file: &super::PairingFile| file.grants[idx].budget.as_ref().map_or(0, |b| b.used_msat);
+        let added = used(&inner.file).saturating_sub(used(&before));
+        if let Err(refusal) =
+            self.check_window_bounds(&inner.file, &inner.file.grants[idx], 0, added, now)
+        {
+            inner.file = before;
             return Err(CallRenewRefusal::Budget(refusal));
         }
         if let Err(error) = self.persist(&mut inner.file) {

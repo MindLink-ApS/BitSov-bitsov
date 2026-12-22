@@ -707,3 +707,20 @@ fn a_started_node_enforces_the_spend_bounds_of_its_config() {
     assert!(ask_weekly_on_started_node("", 17_500_000, 2_500_000), "2,500 allowed");
     assert!(!ask_weekly_on_started_node("", 17_500_000, 2_501_000), "2,501 refused");
 }
+
+/// One warning line at start when the ten-minute breaker is below the
+/// per-payment maximum; none when the breaker lets a whole payment through.
+#[test]
+fn a_breaker_below_the_per_payment_maximum_warns_at_start() {
+    use konsensus_api::spend_budget::SpendBounds;
+    let low = SpendBounds::from_sats(Some(2_000), None, None, Some(500)).unwrap();
+    let line = spend_breaker_warning(&low).expect("warned");
+    assert!(
+        line.contains("500 sats") && line.contains("2000-sat"),
+        "{line}"
+    );
+    assert!(!line.contains('\n'), "one line: {line}");
+    let beta =
+        SpendBounds::from_sats(Some(6_010), Some(25_000), Some(25_000), Some(12_100)).unwrap();
+    assert_eq!(spend_breaker_warning(&beta), None);
+}

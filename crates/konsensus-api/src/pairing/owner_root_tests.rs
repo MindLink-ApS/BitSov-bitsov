@@ -1904,10 +1904,10 @@ fn beta_weekly_total_refuses_above_25000() {
     assert!(f.open_window_at(5_000_000, day_three).is_ok());
 }
 
-/// A spend grant an owner device approves carries the configured breaker,
-/// and stops verifying once the config no longer raises it.
+/// A spend grant an owner device approves carries the configured breaker;
+/// once the config no longer raises it, the lower breaker applies to it.
 #[test]
-fn a_device_spend_grant_carries_the_beta_breaker_until_the_config_drops_it() {
+fn a_device_spend_grant_carries_the_beta_breaker_until_the_config_lowers_it() {
     let f = Fixture::with_bounds(false, "console", beta());
     let op = f
         .ask(ApprovalRequest::SpendGrant {
@@ -1930,9 +1930,10 @@ fn a_device_spend_grant_carries_the_beta_breaker_until_the_config_drops_it() {
     assert_eq!(breakers, beta().breakers());
     f.persist();
     let reopened = open(f.dir.path(), false);
-    assert!(
-        reopened.grant_view_for(&f.requester.client_id).is_none(),
-        "a beta breaker on a node without [spend] authorizes nothing"
+    assert_eq!(
+        breaker_on(&reopened, &f.requester.client_id),
+        Some(1_000_000),
+        "on a node without [spend] the grant keeps counting, at the default breaker"
     );
 }
 
@@ -2001,20 +2002,23 @@ fn a_lowered_breaker_applies_to_grants_stored_with_the_default() {
     let f = spend_grant_under(SpendBounds::default());
     let lowered = open_with(f.dir.path(), false, breaker_only(500));
     assert_eq!(breaker_on(&lowered, &f.requester.client_id), Some(500_000));
-    // Lowered below a raised grant's breaker: that grant is above what is
-    // allowed now, so it authorizes nothing until approved again.
+    // Lowered below a raised grant's breaker: the lower breaker applies to
+    // it; the approval is not voided.
     let g = spend_grant_under(breaker_only(12_100));
     let lower = open_with(g.dir.path(), false, breaker_only(6_000));
-    assert_eq!(breaker_on(&lower, &g.requester.client_id), None);
+    assert_eq!(breaker_on(&lower, &g.requester.client_id), Some(6_000_000));
 }
 
-/// The section removed: a grant stored above what is now allowed authorizes
-/// nothing, and a default one is unchanged.
+/// The section removed: a grant stored above what is now allowed keeps
+/// counting at the default breaker, and a default one is unchanged.
 #[test]
 fn removing_the_section_never_lets_a_stored_breaker_lift_anything() {
     let f = spend_grant_under(breaker_only(12_100));
     let removed = open(f.dir.path(), false);
-    assert_eq!(breaker_on(&removed, &f.requester.client_id), None);
+    assert_eq!(
+        breaker_on(&removed, &f.requester.client_id),
+        Some(1_000_000)
+    );
     let g = spend_grant_under(SpendBounds::default());
     let plain = open(g.dir.path(), false);
     assert_eq!(breaker_on(&plain, &g.requester.client_id), Some(1_000_000));
@@ -2042,4 +2046,137 @@ fn a_per_payment_bound_below_700_caps_the_default_per_call() {
         plain.ask(weekly(10_000_000)).unwrap().operation.request,
         ApprovalRequest::WeeklyBudget { per_call_max_msat: Some(700_000), .. }
     ));
+}
+
+/// A one-minute call of `msat` in all, to `"aa" * 32`.
+fn hold(id: &str, msat: u64) -> crate::spend_budget::CallSpendTerms {
+    crate::spend_budget::CallSpendTerms::new(&"aa".repeat(32), id, msat - 500, 500, 1).unwrap()
+}
+
+/// A weekly budget approved under the beta bounds (25,000 a week, 6,000 per
+/// payment), with a window it opened, on a box restarted with lower bounds
+/// (5,000 a week, 2,000 per payment, the default 2,500 a day): every message,
+/// call and invoice is held to the lower numbers, what was already spent
+/// counts, nothing is raised or voided, and the grant status reports what
+/// applies. The same after a second restart.
+#[test]
+fn lowered_bounds_reach_a_stored_weekly_budget_at_every_payment() {
+    let f = Fixture::with_bounds(false, "console", beta());
+    f.approve(&f.ask(beta_weekly(25_000_000, 6_000_000)).unwrap())
+        .unwrap();
+    let (client, epoch) = (f.requester.client_id.clone(), f.requester.epoch);
+    let terms = GrantTerms::new(20_000_000)
+        .per_call(6_000_000)
+        .for_secs(3_600);
+    f.svc
+        .create_budget_elevation_request(&client, vec![Scope::Spend], Some(terms))
+        .unwrap();
+    // Under the bounds it was approved with, its own numbers apply; a
+    // 1,000-sat call is held.
+    assert_eq!(
+        f.svc.grant_view_for(&client).unwrap().per_call_max_msat,
+        6_000_000
+    );
+    assert!(f
+        .svc
+        .reserve_call_spend(&client, epoch, hold("first", 1_000_000), u64::MAX / 4)
+        .is_ok());
+    f.persist();
+    let message = |svc: &PairingService, msat: u64| {
+        svc.reserve_spend(
+            &client,
+            epoch,
+            vec![Charge {
+                recipient: "bb".repeat(32),
+                amount_msat: msat,
+            }],
+        )
+    };
+    // The breaker is set too, so it is not what refuses below.
+    let lowered = SpendBounds::from_sats(Some(2_000), None, Some(5_000), Some(5_000)).unwrap();
+
+    let svc = open_with(f.dir.path(), false, lowered);
+    let view = svc
+        .allowance_view(&client)
+        .expect("the approval still counts");
+    assert_eq!(
+        (view.daily_msat, view.per_call_max_msat, view.weekly_msat),
+        (2_500_000, 2_000_000, Some(5_000_000))
+    );
+    let grant = svc
+        .grant_view_for(&client)
+        .expect("its window still counts");
+    assert_eq!(grant.per_call_max_msat, 2_000_000);
+    assert_eq!(
+        grant.remaining_msat, 1_500_000,
+        "2,500 a day less the 1,000 already used"
+    );
+    // Call: above the lowered per-payment limit, then above the day's room.
+    assert_eq!(
+        svc.reserve_call_spend(
+            &client,
+            epoch,
+            hold("above-per-payment", 2_001_000),
+            u64::MAX / 4
+        ),
+        Err(BudgetRefusal::PerCall {
+            max_msat: 2_000_000
+        })
+    );
+    assert_eq!(
+        svc.reserve_call_spend(&client, epoch, hold("above-room", 1_500_001), u64::MAX / 4),
+        Err(BudgetRefusal::Total {
+            remaining_msat: 1_500_000
+        })
+    );
+    // Message: within the room it is paid as before.
+    assert!(message(&svc, 6_000).is_ok());
+    // Invoice: a weekly budget's window never pays one, lowered or not.
+    assert_eq!(
+        svc.reserve_payment(
+            &client,
+            epoch,
+            vec![Charge {
+                recipient: "bb".repeat(32),
+                amount_msat: 1
+            }],
+            vec!["h".into()],
+        ),
+        Err(BudgetRefusal::MessagingGrant)
+    );
+    let remaining = svc.grant_view_for(&client).unwrap().remaining_msat;
+    assert_eq!(remaining, 1_494_000);
+    {
+        let mut inner = svc.lock();
+        let stored = inner.file.allowances.get(&client).unwrap().clone();
+        assert_eq!(
+            stored.weekly_msat,
+            Some(25_000_000),
+            "the approval itself is kept as signed"
+        );
+        assert_eq!(stored.terms.per_call_max_msat, 6_000_000);
+        svc.persist(&mut inner.file).unwrap();
+    }
+
+    let again = open_with(f.dir.path(), false, lowered);
+    assert_eq!(
+        again.grant_view_for(&client).unwrap().remaining_msat,
+        1_494_000,
+        "spent money counts after a restart"
+    );
+    assert_eq!(message(&again, 6_000).map(|_| ()), Ok(()));
+    assert!(again
+        .reserve_call_spend(&client, epoch, hold("rest", 1_488_000), u64::MAX / 4)
+        .is_ok());
+    assert_eq!(
+        message(&again, 1),
+        Err(BudgetRefusal::Total { remaining_msat: 0 })
+    );
+    // Raised back: the approval's own numbers apply again, never more.
+    let raised = open_with(f.dir.path(), false, beta());
+    let view = raised.allowance_view(&client).unwrap();
+    assert_eq!(
+        (view.per_call_max_msat, view.weekly_msat),
+        (6_000_000, Some(25_000_000))
+    );
 }
