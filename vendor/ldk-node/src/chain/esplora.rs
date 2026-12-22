@@ -1089,6 +1089,8 @@ mod bitsov_two_source_tests {
 	struct Two {
 		servers: [Mutex<Server>; 2],
 		first_failed: std::sync::atomic::AtomicBool,
+		/// Requests that named no source.
+		unbound: std::sync::atomic::AtomicUsize,
 	}
 	impl std::fmt::Debug for Two {
 		fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Two") }
@@ -1115,7 +1117,10 @@ mod bitsov_two_source_tests {
 			if !ok { self.prefer(1 - source); }
 		}
 		fn execute(&self, request: reqwest::RequestBuilder) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<reqwest::Response, esplora_client::Error>> + Send + '_>> {
-			let source = esplora_client::source::current().expect("every request here belongs to one source");
+			let source = esplora_client::source::current().unwrap_or_else(|| {
+				self.unbound.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				self.sources()[0]
+			});
 			Box::pin(async move {
 				let path = request.build().unwrap().url().path().trim_start_matches("/api/").to_owned();
 				let mut server = self.servers[source].lock().unwrap();
@@ -1192,6 +1197,7 @@ mod bitsov_two_source_tests {
 			let two = Arc::new(Two {
 				servers: [first, second].map(|headers| Mutex::new(Server { headers, ..Default::default() })),
 				first_failed: false.into(),
+				unbound: 0.into(),
 			});
 			let mut builder = crate::Builder::new();
 			builder.set_storage_dir_path(dir.path().to_str().unwrap().to_owned());
@@ -1207,6 +1213,39 @@ mod bitsov_two_source_tests {
 		}
 		async fn onchain(&self) -> Result<(), Error> { self.source().sync_onchain_wallet(self.node.wallet.clone()).await }
 		fn height(&self) -> u32 { self.node.channel_manager.current_best_block().height }
+	}
+
+	/// The binding belongs to one task. A request from a task that a library
+	/// started during a sync would carry none and could go to the other source.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn every_request_of_every_sync_is_bound_to_its_source() {
+		let f = Fixture::new(headers(8, 0), headers(8, 0));
+		let unbound = || f.two.unbound.load(std::sync::atomic::Ordering::SeqCst);
+		// Each sync, first on one source and then on the other.
+		for source in [0, 1] {
+			f.two.prefer(source);
+			f.onchain().await.unwrap();
+			let scan = f.two.asked(source);
+			let scripts = scan.iter().filter(|path| path.starts_with("scripthash")).count();
+			assert_eq!(scripts, if source == 0 { 40 } else { 1 }, "a full scan, then only addresses in use");
+			// Something for the next, incremental sync to ask about.
+			f.node.wallet.get_new_address().unwrap();
+			f.onchain().await.unwrap();
+			let paths = f.two.asked(source);
+			assert!(paths.iter().any(|path| path.starts_with("scripthash")), "{paths:?}");
+			f.lightning().await.unwrap();
+			assert!(!f.two.asked(source).is_empty());
+			f.source().update_fee_rate_estimates().await.unwrap();
+			assert_eq!(f.two.asked(source), ["fee-estimates"]);
+			assert_eq!(f.two.asked(1 - source), [""; 0], "the other source was asked nothing");
+			assert_eq!(unbound(), 0);
+			for server in &f.two.servers { server.lock().unwrap().headers = headers(9, 0); }
+		}
+		// The count does see such a request.
+		let client = f.source().esplora_client.clone();
+		esplora_client::source::within(0, async { tokio::spawn(async move { client.get_height().await }).await })
+			.await.unwrap().unwrap();
+		assert_eq!(unbound(), 1);
 	}
 
 	#[tokio::test]
