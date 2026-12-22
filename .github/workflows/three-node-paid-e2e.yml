@@ -243,6 +243,8 @@ jobs:
           # and the PASS marker below prove it passed.
           grep -q '^test regtest_e2e::three_node::starter_hub_e2e::invited_newcomer_gets_a_starter_channel_and_pays_its_first_message ' regtest.log
           grep -q '^STARTER HUB E2E PASS ' regtest.log
+          # A box set up by its own app: hub channel, invite, message, call.
+          grep -q '^LOCAL FIRST HOUR PASS ' regtest.log
           if [[ "$REGTEST_GHOST_AFTER_PR200" == 1 ]]; then
             grep -q '^GHOST UNFUNDED CHANNEL PASS:' regtest.log
           fi

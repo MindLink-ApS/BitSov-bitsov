@@ -22,17 +22,17 @@ use tower::ServiceExt;
 const APP: [u8; 32] = [7; 32];
 /// Unlocks each disposable box's seed (test value).
 const UNLOCK: &str = "disposable regtest unlock words";
-const CHAT: u64 = 1_000;
-const CALL_PRICE: u64 = 10_000;
+pub(super) const CHAT: u64 = 1_000;
+pub(super) const CALL_PRICE: u64 = 10_000;
 /// The production routing-fee floor each payment may owe.
 const FEE: u64 = 5_000;
-const MINUTES: u16 = 3;
+pub(super) const MINUTES: u16 = 3;
 
 /// What one first run left behind.
-struct Own {
-    service: Arc<PairingService>,
-    client: String,
-    phrase: String,
+pub(super) struct Own {
+    pub service: Arc<PairingService>,
+    pub client: String,
+    pub phrase: String,
     device: EcdsaKeyPair,
     key_id: String,
 }
@@ -46,7 +46,7 @@ impl Own {
 
 /// The production first run on an empty directory, then the live pairing
 /// service of a `--local-owner-device` start.
-async fn set_up(dir: &Path) -> Own {
+pub(super) async fn set_up(dir: &Path) -> Own {
     let service = Arc::new(
         PairingService::open(dir, String::new(), false)
             .unwrap()
@@ -149,19 +149,19 @@ async fn set_up(dir: &Path) -> Own {
 }
 
 /// A running box and the app that owns it.
-struct Side {
-    app: app::App,
-    own: Own,
-    wallet: Arc<LdkProvider>,
+pub(super) struct Side {
+    pub app: app::App,
+    pub own: Own,
+    pub wallet: Arc<LdkProvider>,
 }
 
 impl Side {
-    fn id(&self) -> NodeId {
+    pub fn id(&self) -> NodeId {
         *self.app.state.identity.node_id()
     }
 
     /// Redeem a new paired token, which carries the scopes held now.
-    async fn refresh(&mut self) -> Value {
+    pub async fn refresh(&mut self) -> Value {
         let challenge = self.own.service.issue_token_challenge(&self.own.client).unwrap();
         let key = ed25519_dalek::SigningKey::from_bytes(&APP);
         let (status, body) = self
@@ -181,7 +181,7 @@ impl Side {
     }
 
     /// Ask, sign on this device, approve: all on the box's local API.
-    async fn signed(&self, request: Value) -> Value {
+    pub async fn signed(&self, request: Value) -> Value {
         let (status, op) = self
             .app
             .post("/api/v1/pair/approval-request", request.clone(), false)
@@ -203,7 +203,7 @@ impl Side {
     }
 
     /// The one approval at setup: a weekly budget. Windows then open inside it.
-    async fn budget(&mut self) {
+    pub async fn budget(&mut self) {
         self.signed(json!({"kind":"weekly_budget","terms":{"weekly_msat":10_000_000}}))
             .await;
         let (status, body) = self
@@ -236,6 +236,71 @@ impl Side {
         assert_eq!(status, StatusCode::OK, "call signal {kind}: {body}");
         body
     }
+}
+
+/// One settled call minute, offered by A: ring, answer, pay, hang up.
+pub(super) async fn call(a: &mut Side, b: &mut Side, call_id: &str) {
+    let (aid, bid) = (a.id(), b.id());
+    let used = a.app.used();
+    a.signal(&bid, 400, json!({"v":1,"call_id":call_id,"media":"audio","sdp":paid_call::SDP}))
+        .await;
+    device_rings(&mut b.app, &aid, call_id).await;
+    b.signal(&aid, 401, json!({"v":1,"call_id":call_id,"sdp":paid_call::SDP}))
+        .await;
+    recv_kind(&mut a.app, &bid, 401).await;
+    let block = a.signal(&bid, 404, json!({"call_id":call_id,"seq":0})).await;
+    recv_kind(&mut b.app, &aid, 404).await;
+    settle(&b.wallet, block["payment_hash"].as_str().unwrap()).await;
+    a.signal(&bid, 403, json!({"v":1,"call_id":call_id,"reason":"hangup"}))
+        .await;
+    recv_kind(&mut b.app, &aid, 403).await;
+    wait("the unused hold is released", || async {
+        a.own
+            .service
+            .call_spend_status(&bid.to_hex(), call_id)
+            .is_some_and(|hold| hold.closed)
+    })
+    .await;
+    assert!(a.app.used() > used, "the call was paid from A's budget");
+}
+
+/// Start the box `own` set up. `starter` makes it a starter-hub newcomer, on
+/// the Lightning wrappers and settlement check a shipped node runs.
+pub(super) async fn side(
+    dir: &Path,
+    chain: &infra::Chain,
+    own: Own,
+    wallet: Arc<LdkProvider>,
+    starter: Option<app::StarterRole>,
+) -> Side {
+    let app = app::App::start_local_owner(
+        dir,
+        chain,
+        wallet.clone(),
+        app::Options {
+            identity: Arc::new(NodeIdentity::from_mnemonic(&own.phrase, "").unwrap()),
+            chain_url: chain.api_url.clone(),
+            calls: Some(app::CallOptions {
+                block_msat: CALL_PRICE,
+                max_minutes: MINUTES,
+                offer_msat: CALL_PRICE,
+                chat_msat: CHAT,
+            }),
+            readiness_gated: starter.is_some(),
+            owner_approval_key: None,
+            chain: None,
+        },
+        (own.service.clone(), own.client.clone()),
+        starter,
+    )
+    .await;
+    let mut side = Side { app, own, wallet };
+    // Exactly what setup left: no spend, no admin.
+    assert_eq!(
+        side.refresh().await,
+        json!(["read", "wallet_read", "messages_read", "receive"])
+    );
+    side
 }
 
 struct Boxes {
@@ -288,69 +353,13 @@ impl Boxes {
                 && wallet_b.money_ready().await
         })
         .await;
-        let a = Self::side(dirs[0].path(), &chain, own_a, wallet_a).await;
-        let b = Self::side(dirs[1].path(), &chain, own_b, wallet_b).await;
+        let a = side(dirs[0].path(), &chain, own_a, wallet_a, None).await;
+        let b = side(dirs[1].path(), &chain, own_b, wallet_b, None).await;
         Self { a, b, _dirs: dirs, _chain: chain }
     }
 
-    async fn side(dir: &Path, chain: &infra::Chain, own: Own, wallet: Arc<LdkProvider>) -> Side {
-        let app = app::App::start_local_owner(
-            dir,
-            chain,
-            wallet.clone(),
-            app::Options {
-                identity: Arc::new(NodeIdentity::from_mnemonic(&own.phrase, "").unwrap()),
-                chain_url: chain.api_url.clone(),
-                calls: Some(app::CallOptions {
-                    block_msat: CALL_PRICE,
-                    max_minutes: MINUTES,
-                    offer_msat: CALL_PRICE,
-                    chat_msat: CHAT,
-                }),
-                readiness_gated: false,
-                owner_approval_key: None,
-                chain: None,
-            },
-            (own.service.clone(), own.client.clone()),
-        )
-        .await;
-        let mut side = Side { app, own, wallet };
-        // Exactly what setup left: no spend, no admin.
-        assert_eq!(
-            side.refresh().await,
-            json!(["read", "wallet_read", "messages_read", "receive"])
-        );
-        side
-    }
-
-    /// One settled call minute, offered by A: ring, answer, pay, hang up.
     async fn call(&mut self, call_id: &str) {
-        let (aid, bid) = (self.a.id(), self.b.id());
-        let used = self.a.app.used();
-        self.a
-            .signal(&bid, 400, json!({"v":1,"call_id":call_id,"media":"audio","sdp":paid_call::SDP}))
-            .await;
-        device_rings(&mut self.b.app, &aid, call_id).await;
-        self.b
-            .signal(&aid, 401, json!({"v":1,"call_id":call_id,"sdp":paid_call::SDP}))
-            .await;
-        recv_kind(&mut self.a.app, &bid, 401).await;
-        let block = self.a.signal(&bid, 404, json!({"call_id":call_id,"seq":0})).await;
-        recv_kind(&mut self.b.app, &aid, 404).await;
-        settle(&self.b.wallet, block["payment_hash"].as_str().unwrap()).await;
-        self.a
-            .signal(&bid, 403, json!({"v":1,"call_id":call_id,"reason":"hangup"}))
-            .await;
-        recv_kind(&mut self.b.app, &aid, 403).await;
-        wait("the unused hold is released", || async {
-            self.a
-                .own
-                .service
-                .call_spend_status(&bid.to_hex(), call_id)
-                .is_some_and(|hold| hold.closed)
-        })
-        .await;
-        assert!(self.a.app.used() > used, "the call was paid from A's budget");
+        call(&mut self.a, &mut self.b, call_id).await;
     }
 
     async fn stop(self) {

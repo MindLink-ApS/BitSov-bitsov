@@ -253,8 +253,9 @@ impl App {
         wallet: Arc<LdkProvider>,
         options: Options,
         own_box: OwnBox,
+        starter: Option<StarterRole>,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, Some(options), None, None, None, None, None, None, Some(own_box)).await
+        Self::start_configured(dir, chain, wallet, Some(options), None, None, None, None, None, starter, Some(own_box)).await
     }
 
     /// A legacy-setup node playing a starter-channel role.
