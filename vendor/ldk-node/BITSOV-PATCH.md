@@ -1100,3 +1100,25 @@ Files: `awake.rs` (new), `chain/{sync_retry,bitcoind}.rs`, `lib.rs`.
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_retry_tests
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_wake_tests
+
+## Two Esplora sources in one running node
+
+A transport given to `set_chain_source_esplora_with_transport` may have several
+sources (`HttpTransport::sources`, see `../esplora-client/BITSOV-PATCH.md`). One
+with a single source, and a node without such a transport, sync as before.
+
+- `chain/esplora.rs`, `on_one_source`: an on-chain, Lightning or fee sync makes
+  all its requests to one source. If it fails there, for any reason, the whole
+  sync runs again on the next source, each at most once per attempt. The overall
+  deadline is one attempt's per source.
+- `knows_our_tip`: on another source than last time, and after a start with more
+  than one, the sync first asks whether the wallet's best block is in the best
+  chain there. A source without it is refused unless its chain is longer. LDK
+  would take a shorter chain for a reorganisation, and a funding transaction that
+  loses its confirmations closes the channel.
+- The first on-chain sync on another source ignores missing unconfirmed
+  transactions (`evicted_ats`), which may not have reached it yet.
+- `funding_present`: false only if every source answers 404. One that does not
+  answer leaves the result unknown.
+
+    cargo test --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_two_source_tests

@@ -58,7 +58,7 @@ impl fmt::Debug for BearerAuth {
 fn unavailable() -> esplora_client::Error {
     esplora_client::Error::HttpResponse {
         status: 503,
-        message: "authenticated chain source unavailable".into(),
+        message: "chain source unavailable".into(),
     }
 }
 
@@ -319,19 +319,77 @@ impl HttpTransport for BearerTransport {
 #[path = "tests/bearer.rs"]
 pub(crate) mod tests;
 
+/// How long a source that failed is tried last: doubled on each failure, from
+/// the first value up to the second.
+const FIRST_PAUSE: Duration = Duration::from_secs(10);
+const LONGEST_PAUSE: Duration = Duration::from_secs(300);
+/// Without a failure for this long, the next pause is the first one again.
+const PAUSE_MEMORY: Duration = Duration::from_secs(600);
+
+#[derive(Default)]
+struct Pause {
+    failures: u32,
+    failed_at: Option<Instant>,
+    until: Option<Instant>,
+}
+
+struct Endpoint {
+    url: String,
+    limiter: Arc<esplora_client::rate_limit::RateLimitedTransport>,
+    /// Shown to be on the configured network. Never used before that.
+    verified: std::sync::atomic::AtomicBool,
+    pause: std::sync::Mutex<Pause>,
+}
+
+impl Endpoint {
+    fn failed(&self) {
+        let mut pause = self.pause.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        // Requests in flight together belong to one failure.
+        if pause.until.is_some_and(|until| now < until) {
+            return;
+        }
+        pause.failures = pause.failures.saturating_add(1);
+        pause.failed_at = Some(now);
+        let length = FIRST_PAUSE * (1 << (pause.failures - 1).min(5));
+        pause.until = Some(now + length.min(LONGEST_PAUSE));
+    }
+
+    fn succeeded(&self) {
+        let mut pause = self.pause.lock().unwrap_or_else(|p| p.into_inner());
+        pause.until = None;
+        if pause
+            .failed_at
+            .is_some_and(|failed| failed.elapsed() >= PAUSE_MEMORY)
+        {
+            *pause = Pause::default();
+        }
+    }
+
+    fn paused_for(&self) -> Duration {
+        let pause = self.pause.lock().unwrap_or_else(|p| p.into_inner());
+        pause.until.map_or(Duration::ZERO, |until| {
+            until.saturating_duration_since(Instant::now())
+        })
+    }
+}
+
 /// LDK's live primary + explicit fallback transport. Each endpoint keeps its own
-/// shared 429 admission state; only the primary receives OAuth credentials.
+/// shared 429 admission state; only an authenticated primary receives OAuth
+/// credentials.
+///
+/// A source that fails is tried last for a while, whatever the reason. That
+/// pause only orders the sources: with no better one left it is asked anyway,
+/// so a computer that was offline is not kept waiting. An HTTP 429 cooldown is
+/// different, it holds back every request to that source until it ends.
 pub struct BearerFailover {
-    primary: Arc<BearerTransport>,
-    endpoints: Vec<(
-        String,
-        Arc<esplora_client::rate_limit::RateLimitedTransport>,
-    )>,
+    /// Present when the primary needs credentials.
+    primary: Option<Arc<BearerTransport>>,
+    endpoints: Vec<Endpoint>,
     active: std::sync::atomic::AtomicUsize,
     failed: std::sync::atomic::AtomicBool,
-    /// False when the primary has not shown its network: it is never used,
-    /// and no token is requested, until a later start.
-    use_primary: bool,
+    #[cfg(test)]
+    wire: Option<Arc<dyn HttpTransport>>,
 }
 impl fmt::Debug for BearerFailover {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -345,7 +403,9 @@ impl BearerFailover {
         primary: &str,
         fallbacks: Vec<String>,
     ) -> Result<Arc<Self>, CredentialsError> {
-        Self::build(auth, primary, fallbacks, true)
+        let primary = auth.transport(primary)?;
+        let url = primary.endpoint.clone();
+        Self::build(Some(primary), url, fallbacks, |_| true)
     }
 
     /// Requests keep the primary's URL as their routing prefix but go only to
@@ -356,18 +416,37 @@ impl BearerFailover {
         primary: &str,
         fallbacks: Vec<String>,
     ) -> Result<Arc<Self>, CredentialsError> {
-        Self::build(auth, primary, fallbacks, false)
+        let primary = auth.transport(primary)?;
+        let url = primary.endpoint.clone();
+        Self::build(Some(primary), url, fallbacks, |index| index > 0)
+    }
+
+    /// Two sources without credentials. `verified` says which of them has shown
+    /// the configured network; [`Self::verified`] admits the other one later.
+    /// Fails for a URL that carries a login, query or fragment and for two that
+    /// are the same, which leaves nothing to switch between.
+    pub fn without_credentials(
+        primary: &str,
+        fallback: &str,
+        verified: [bool; 2],
+    ) -> Result<Arc<Self>, CredentialsError> {
+        let transport = Self::build(None, primary.to_owned(), vec![fallback.to_owned()], |i| {
+            verified[i]
+        })?;
+        if transport.endpoints.len() != 2 {
+            return Err(CredentialsError("no second chain source to switch to"));
+        }
+        Ok(transport)
     }
 
     fn build(
-        auth: Arc<BearerAuth>,
-        primary: &str,
+        primary: Option<Arc<BearerTransport>>,
+        primary_url: String,
         fallbacks: Vec<String>,
-        use_primary: bool,
+        verified: impl Fn(usize) -> bool,
     ) -> Result<Arc<Self>, CredentialsError> {
-        let primary = auth.transport(primary)?;
-        let mut endpoints = Vec::new();
-        for endpoint in std::iter::once(primary.endpoint.clone()).chain(fallbacks) {
+        let mut endpoints: Vec<Endpoint> = Vec::new();
+        for endpoint in std::iter::once(primary_url).chain(fallbacks) {
             let url = reqwest::Url::parse(&endpoint)
                 .map_err(|_| CredentialsError("invalid chain fallback URL"))?;
             if !matches!(url.scheme(), "https" | "http")
@@ -379,28 +458,76 @@ impl BearerFailover {
             {
                 return Err(CredentialsError("invalid chain fallback URL"));
             }
-            let endpoint = url.as_str().trim_end_matches('/').to_owned();
-            if !endpoints.iter().any(|(url, _)| url == &endpoint) {
-                let limiter = esplora_client::rate_limit::RateLimitedTransport::shared(&endpoint);
-                endpoints.push((endpoint, limiter));
+            let url = url.as_str().trim_end_matches('/').to_owned();
+            if !endpoints.iter().any(|endpoint| endpoint.url == url) {
+                endpoints.push(Endpoint {
+                    limiter: esplora_client::rate_limit::RateLimitedTransport::shared(&url),
+                    verified: verified(endpoints.len()).into(),
+                    pause: Default::default(),
+                    url,
+                });
             }
         }
+        let active = usize::from(endpoints.len() > 1 && !verified(0));
         Ok(Arc::new(Self {
             primary,
-            active: usize::from(!use_primary && endpoints.len() > 1).into(),
+            active: active.into(),
             endpoints,
             failed: false.into(),
-            use_primary,
+            #[cfg(test)]
+            wire: None,
         }))
+    }
+
+    /// The source at `index` has shown the configured network.
+    pub fn verified(&self, index: usize) {
+        if let Some(endpoint) = self.endpoints.get(index) {
+            endpoint
+                .verified
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Whether both the primary and a fallback may be used now.
+    pub fn can_switch(&self) -> bool {
+        self.sources().len() > 1
+    }
+
+    /// The primary answered, but not with data LDK can use: try it last.
+    pub fn primary_unusable(&self) {
+        self.endpoints[0].failed();
     }
 
     /// Host only, for truthful diagnostics after a live fallback.
     pub fn active_host(&self) -> Option<String> {
         reqwest::Url::parse(
-            &self.endpoints[self.active.load(std::sync::atomic::Ordering::Relaxed)].0,
+            &self.endpoints[self.active.load(std::sync::atomic::Ordering::Relaxed)].url,
         )
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
+    }
+
+    async fn send(
+        &self,
+        index: usize,
+        client: Client,
+        attempt: reqwest::Request,
+    ) -> Result<Response, esplora_client::Error> {
+        if let Some(primary) = &self.primary {
+            let attempt = RequestBuilder::from_parts(primary.auth.client.clone(), attempt);
+            return if index == 0 {
+                primary.execute(attempt).await
+            } else {
+                primary.auth.send(attempt).await
+            };
+        }
+        #[cfg(test)]
+        if let Some(wire) = &self.wire {
+            return wire
+                .execute(RequestBuilder::from_parts(client, attempt))
+                .await;
+        }
+        client.execute(attempt).await.map_err(|_| unavailable())
     }
 }
 impl HttpTransport for BearerFailover {
@@ -413,7 +540,7 @@ impl HttpTransport for BearerFailover {
         }
         self.endpoints
             .iter()
-            .filter_map(|(_, limiter)| limiter.failure())
+            .filter_map(|endpoint| endpoint.limiter.failure())
             .min_by_key(|f| f.since)
     }
     fn retry_delay(&self) -> Duration {
@@ -424,10 +551,32 @@ impl HttpTransport for BearerFailover {
         // Zero-delay endpoints just failed for another reason (e.g. OAuth).
         self.endpoints
             .iter()
-            .map(|(_, limiter)| limiter.retry_delay())
+            .map(|endpoint| endpoint.limiter.retry_delay())
             .filter(|delay| !delay.is_zero())
             .min()
             .unwrap_or_default()
+    }
+    fn sources(&self) -> Vec<usize> {
+        let mut sources: Vec<usize> = (0..self.endpoints.len())
+            .filter(|index| {
+                self.endpoints[*index]
+                    .verified
+                    .load(std::sync::atomic::Ordering::Acquire)
+            })
+            .collect();
+        // Stable: the primary comes first among equals.
+        sources.sort_by_key(|index| {
+            let endpoint = &self.endpoints[*index];
+            (endpoint.limiter.retry_delay(), endpoint.paused_for())
+        });
+        sources
+    }
+    fn finished(&self, source: usize, ok: bool) {
+        match self.endpoints.get(source) {
+            Some(endpoint) if ok => endpoint.succeeded(),
+            Some(endpoint) => endpoint.failed(),
+            None => {}
+        }
     }
     fn execute(
         &self,
@@ -435,51 +584,50 @@ impl HttpTransport for BearerFailover {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Response, esplora_client::Error>> + Send + '_>,
     > {
+        // Read here: the caller's binding belongs to the task that asks.
+        let bound = esplora_client::source::current();
         Box::pin(async move {
-            let request = request.build().map_err(|_| unavailable())?;
+            let (client, request) = request.build_split();
+            let request = request.map_err(|_| unavailable())?;
             let suffix = request
                 .url()
                 .as_str()
-                .strip_prefix(&format!("{}/", self.primary.endpoint))
-                .ok_or_else(unavailable)?;
+                .strip_prefix(&format!("{}/", self.endpoints[0].url))
+                .ok_or_else(unavailable)?
+                .trim_start_matches('/');
             let broadcast = request.method() == reqwest::Method::POST;
             let mut rate_limited = false;
-            // Prefer the primary's HTTP status if all endpoints fail. Never retain
+            // Prefer the first source's HTTP status if all fail. Never retain
             // response bodies or transport errors, which may contain credentials.
             let mut upstream_status = None;
-            for (index, (endpoint, limiter)) in self.endpoints.iter().enumerate() {
-                if index == 0 && !self.use_primary {
+            let sources = bound.map_or_else(|| self.sources(), |source| vec![source]);
+            for &index in &sources {
+                let Some(endpoint) = self.endpoints.get(index) else {
                     continue;
-                }
+                };
                 if broadcast
-                    && !limiter.retry_delay().is_zero()
-                    && self
-                        .endpoints
-                        .iter()
-                        .enumerate()
-                        .any(|(other, (_, limiter))| {
-                            other != index
-                                && (other != 0 || self.use_primary)
-                                && limiter.retry_delay().is_zero()
-                        })
+                    && !endpoint.limiter.retry_delay().is_zero()
+                    && sources.iter().any(|&other| {
+                        other != index && self.endpoints[other].limiter.retry_delay().is_zero()
+                    })
                 {
                     rate_limited = true;
                     continue;
                 }
                 let mut attempt = request.try_clone().ok_or_else(unavailable)?;
-                *attempt.url_mut() = reqwest::Url::parse(&format!("{endpoint}/{suffix}"))
+                *attempt.url_mut() = reqwest::Url::parse(&format!("{}/{suffix}", endpoint.url))
                     .map_err(|_| unavailable())?;
                 attempt.headers_mut().remove(AUTHORIZATION);
-                let attempt = RequestBuilder::from_parts(self.primary.auth.client.clone(), attempt);
-                let response = limiter
-                    .run(broadcast, || async {
-                        if index == 0 {
-                            self.primary.execute(attempt).await
-                        } else {
-                            self.primary.auth.send(attempt).await
-                        }
-                    })
+                let response = endpoint
+                    .limiter
+                    .run(broadcast, || self.send(index, client.clone(), attempt))
                     .await;
+                // Bound work reports its own end through `finished`.
+                let failed = || {
+                    if bound.is_none() {
+                        endpoint.failed();
+                    }
+                };
                 match response {
                     Ok(response)
                         if response.status().is_success()
@@ -494,7 +642,9 @@ impl HttpTransport for BearerFailover {
                             tracing::warn!(
                                 backend = "esplora",
                                 trust_level = "third_party",
-                                host = self.active_host(),
+                                source = if index == 0 { "primary" } else { "fallback" },
+                                // An unauthenticated source may be a private address.
+                                host = self.primary.as_ref().and_then(|_| self.active_host()),
                                 "LDK chain source changed"
                             );
                         }
@@ -508,12 +658,17 @@ impl HttpTransport for BearerFailover {
                         return Ok(response);
                     }
                     Err(esplora_client::Error::HttpResponse { status: 429, .. }) => {
+                        failed();
                         rate_limited = true
                     }
                     Ok(response) => {
+                        // "Bad request" is an answer about the request.
+                        if response.status() != reqwest::StatusCode::BAD_REQUEST {
+                            failed();
+                        }
                         upstream_status.get_or_insert(response.status().as_u16());
                     }
-                    _ => {}
+                    _ => failed(),
                 }
             }
             self.failed

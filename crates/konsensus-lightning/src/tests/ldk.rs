@@ -2322,6 +2322,7 @@ async fn running_node_rechecks_its_source_and_refuses_another_network() {
         SourceProbe::Esplora {
             urls: vec![url],
             primary: None,
+            failover: None,
         },
         interval,
     ));
@@ -2354,6 +2355,7 @@ async fn running_node_is_not_ready_while_its_source_stays_unverified() {
         SourceProbe::Esplora {
             urls: vec![url],
             primary: None,
+            failover: None,
         },
         interval,
     ));
@@ -2486,15 +2488,17 @@ async fn slow_answer_is_kept_while_another_esplora_endpoint_is_silent() {
     let probe = SourceProbe::Esplora {
         urls: vec![slow.clone(), silent.clone()],
         primary: None,
+        failover: None,
     };
     let (install, check) = tokio::join!(
         select_verified_esplora_urls(bitcoin::Network::Signet, &mut config, None),
         probe.check(bitcoin::Network::Signet),
     );
     let install = install.expect("the endpoint that answered is used");
-    assert_eq!(install.urls, std::slice::from_ref(&slow));
+    // The silent one stays configured and watched, but serves nothing yet.
+    assert_eq!(install.urls, [slow.clone(), silent]);
     assert_eq!(config.esplora_url, slow);
-    assert_eq!(config.esplora_url_fallback, None);
+    assert!(!install.transport.unwrap().can_switch());
     assert_eq!(check, konsensus_chain::NetworkCheck::Verified);
     server.abort();
     hold.abort();

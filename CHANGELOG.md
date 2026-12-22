@@ -5,6 +5,10 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- A node with a fallback Esplora source now switches to it while it runs, not
+  only at start. Before, a first source that began to limit requests or stopped
+  answering left the wallet not ready until a restart, although the fallback
+  worked. See "While the node runs" in `docs/CHAIN-SOURCE.md`.
 - `konsensus start --exit-with-parent <pid>` ends the node in order, exactly as
   SIGTERM does, once the process that started it is gone. It is for an app that
   runs the node as its own child: when the app crashes, no node is left behind

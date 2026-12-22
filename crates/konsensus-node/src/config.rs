@@ -723,9 +723,8 @@ pub enum LightningConfig {
         /// Esplora server URL for chain data; empty when chain selects Core/Electrum.
         #[serde(default = "default_ldk_esplora")]
         esplora_url: String,
-        /// Optional fallback Esplora URL. Used by `LdkProvider::new` (L4b)
-        /// when the primary endpoint fails its startup fee-fetch probe — the
-        /// root cause of the 2026-04-23 alpha crash-loop.
+        /// Optional fallback Esplora URL, used whenever the primary does not
+        /// serve the node, at startup and while it runs.
         ///
         /// #66: explicit Esplora init writes a fallback, but parsing
         /// deliberately leaves this `None` when a config

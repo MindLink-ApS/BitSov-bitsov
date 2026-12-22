@@ -45,3 +45,12 @@ native-tls. The workspace's locked, shipped async-rustls combination is verified
 `rate_limit::ChainSyncFailure` gains `auth_failed: bool`, false for every
 Esplora rate-limit failure. The vendored LDK sets it for a Bitcoin Core source
 that rejects its RPC credentials. No request, retry or error behavior changes.
+
+## Several sources (2026-12-22)
+
+`HttpTransport` gains `sources` (the usable sources, best first; default one) and
+`finished` (work on a source ended; default no-op). `src/source.rs` (new) binds
+every request made on a task to one source with a Tokio task-local, because the
+wallet sync code of the crates above owns its client and cannot be handed another
+one per sync. This uses Tokio's `rt` feature. Transports with one source and
+clients without a transport behave as before.

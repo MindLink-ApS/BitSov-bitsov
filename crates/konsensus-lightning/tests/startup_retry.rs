@@ -324,12 +324,12 @@ async fn actual_primary_failure_uses_configured_fallback() {
         .lines()
         .filter(|line| line.contains("Starting up LDK Node with node ID"))
         .collect();
-    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts.len(), 1, "the same start asks the fallback");
     assert!(
         attempts
             .iter()
             .all(|line| line.contains(&provider.node().node_id().to_string())),
-        "fallback rebuild must preserve the original identity"
+        "the fallback serves the original identity"
     );
     assert_eq!(log.matches("Startup complete.").count(), 1);
     provider.shutdown().await.unwrap();
