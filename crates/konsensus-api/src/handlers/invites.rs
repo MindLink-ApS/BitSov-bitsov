@@ -548,32 +548,50 @@ async fn create_invite(
         accepted_at: None,
         revoked_at: None,
     };
-    state
-        .storage
-        .add_invite_and_whitelist(&issued, invitee_pubkey)
-        .await
-        .map_err(|e| {
-            ApiError::Internal(format!(
-                "failed to persist issued invite + invite-derived whitelist atomically: {e}"
-            ))
-        })?;
-
+    // The invite, the contact and the live admission are one change under the
+    // contacts lock, so a cancel can't come between them: it would withdraw an
+    // admission that this then puts back, leaving a revoked invite admitted.
     // The payment gate reads its members from the registry: admitted only by
     // the transport, the invited node would connect and pay for messages this
     // node then refuses until its next start reloads the stored contact.
     let invitee = NodeId::from_bytes(invitee_pubkey);
-    {
-        let mut registry = state.peer_registry.write().await;
-        if registry.get(&invitee).is_none() {
-            registry.add(konsensus_message::PeerEntry {
-                node_id: invitee,
-                addr: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-                label: None,
-                auto_connect: false,
-            });
-        }
-        state.transport.add_to_whitelist(&invitee).await;
+    let mut registry = state.peer_registry.write().await;
+    let stored = state
+        .storage
+        .get_peer(&invitee)
+        .await
+        .map_err(|e| ApiError::Storage(e.to_string()))?;
+    // Only an admission an invite made is this invite's to take over, and so to
+    // withdraw on cancel. A contact this node already has another way (an
+    // invite it accepted, one added by hand or from its config) stays as it is:
+    // the invite is stored alone and cancelling it never removes that contact.
+    let admits = match &stored {
+        Some(peer) => peer.metadata["whitelist_source"] == "invite",
+        None => registry.get(&invitee).is_none(),
+    };
+    let written = if admits {
+        state
+            .storage
+            .add_invite_and_whitelist(&issued, invitee_pubkey)
+            .await
+    } else {
+        state.storage.add_invite_issued(&issued).await
+    };
+    written.map_err(|e| {
+        ApiError::Internal(format!(
+            "failed to persist issued invite + invite-derived whitelist atomically: {e}"
+        ))
+    })?;
+    if registry.get(&invitee).is_none() {
+        registry.add(konsensus_message::PeerEntry {
+            node_id: invitee,
+            addr: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+            label: None,
+            auto_connect: false,
+        });
     }
+    state.transport.add_to_whitelist(&invitee).await;
+    drop(registry);
 
     Ok(IssueInviteResponse {
         invite_id: invite_id.to_string(),
@@ -709,17 +727,19 @@ async fn accept_token(state: &Arc<AppState>, token: &str) -> Result<AcceptInvite
     let inviter_addr: Option<std::net::SocketAddr> = invite.addr.parse().ok();
     let mut inviter_peer = Peer::new(inviter_node_id);
     inviter_peer.address = inviter_addr.map(|a| a.to_string());
-    state
-        .storage
-        .upsert_peer(&inviter_peer)
-        .await
-        .map_err(|e| ApiError::Internal(format!("failed to upsert inviter peer: {e}")))?;
-    state.transport.add_to_whitelist(&inviter_node_id).await;
     // Accepting is the owner's decision to connect, so the inviter is dialed
     // from here once the accept is fully stored. Only an address the invite
-    // itself carried, and only one a contact may be dialed at.
+    // itself carried, and only one a contact may be dialed at. The contact is
+    // stored under the contacts lock, ordered with issuing an invite to the
+    // same node, which reads it to know the admission isn't its own.
     let dial = {
         let mut registry = state.peer_registry.write().await;
+        state
+            .storage
+            .upsert_peer(&inviter_peer)
+            .await
+            .map_err(|e| ApiError::Internal(format!("failed to upsert inviter peer: {e}")))?;
+        state.transport.add_to_whitelist(&inviter_node_id).await;
         let entry = konsensus_message::PeerEntry {
             node_id: inviter_node_id,
             addr: inviter_addr.unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0))),

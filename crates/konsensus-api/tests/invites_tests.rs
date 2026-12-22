@@ -1075,3 +1075,160 @@ async fn accepting_an_invite_does_not_wait_for_an_unreachable_inviter() {
     assert_eq!(peer.address.as_deref(), Some(closed.as_str()));
     assert!(state.peer_registry.read().await.get(&inviter_id).is_some());
 }
+
+/// Its own caller, so the per-caller issue limit this file shares never trips.
+fn own_auth(state: &konsensus_api::AppState) -> String {
+    let user = format!("invite-cancel-user-{}", uuid::Uuid::new_v4());
+    let token = konsensus_api::auth::create_token(
+        &user,
+        &state.jwt_secret,
+        konsensus_api::auth::Scope::all(),
+    )
+    .expect("token");
+    format!("Bearer {token}")
+}
+
+fn issue_request(auth: &str, invitee: [u8; 32]) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/v1/invites")
+        .header("authorization", auth)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "invitee_pubkey": hex::encode(invitee),
+                "expiry_unix": now_unix() + 3600,
+                "addr": TEST_INVITER_ADDR,
+            })
+            .to_string(),
+        ))
+        .unwrap()
+}
+
+fn cancel_request(auth: &str, id: uuid::Uuid) -> Request<Body> {
+    Request::builder()
+        .method("DELETE")
+        .uri(format!("/api/v1/invites/{id}"))
+        .header("authorization", auth)
+        .body(Body::empty())
+        .unwrap()
+}
+
+async fn json_of(response: axum::response::Response) -> (StatusCode, serde_json::Value) {
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+/// A cancel that arrives while the invite is still being issued waits for it,
+/// then takes the admission back: a revoked invite never leaves its node admitted.
+#[tokio::test]
+async fn a_cancel_while_issuing_leaves_the_node_out() {
+    let storage = Arc::new(MemStorage::new());
+    let gate = Arc::new(PeerWriteGate::default());
+    *storage.invite_store_gate.lock().unwrap() = Some(gate.clone());
+    let state = test_state_with_storage(Arc::clone(&storage) as Arc<dyn Storage>);
+    let auth = own_auth(&state);
+    let invitee = [0xC1u8; 32];
+    let node = NodeId::from_bytes(invitee);
+
+    let issuing =
+        tokio::spawn(build_router(Arc::clone(&state)).oneshot(issue_request(&auth, invitee)));
+    // The invite and its contact are stored; the issue has not finished.
+    gate.entered.notified().await;
+    let id = storage.list_invites_issued().await.unwrap()[0].id;
+    let mut cancelling =
+        tokio::spawn(build_router(Arc::clone(&state)).oneshot(cancel_request(&auth, id)));
+    // Unordered, the cancel finishes in here and the issue then re-admits.
+    let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut cancelling).await;
+    gate.release.notify_one();
+    assert_eq!(issuing.await.unwrap().unwrap().status(), StatusCode::OK);
+    let cancelled = match early {
+        Ok(done) => done,
+        Err(_) => cancelling.await,
+    };
+    let (status, body) = json_of(cancelled.unwrap().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({"revoked": true, "contact_removed": true})
+    );
+
+    assert!(
+        !state.peer_registry.read().await.whitelist().contains(&node),
+        "revoked but admitted"
+    );
+    assert!(
+        storage.get_peer(&node).await.unwrap().is_none(),
+        "nor after a restart"
+    );
+    assert_eq!(
+        storage.list_invites_issued().await.unwrap()[0].state,
+        InviteState::Revoked
+    );
+}
+
+/// A node this one accepted an invite from, stored without an address because
+/// that invite named none, is a contact the invite back did not make:
+/// cancelling the invite back keeps it, now and after a restart.
+#[tokio::test]
+async fn cancelling_an_invite_back_keeps_the_contact_from_an_accepted_invite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node.db");
+    let storage = Arc::new(SqliteStorage::open(path.to_str().unwrap()).await.unwrap());
+    let state = test_state_with_storage(Arc::clone(&storage) as Arc<dyn Storage>);
+    let auth = own_auth(&state);
+
+    let token = signed_invite_token_for(state.identity.ed25519_verifying_key().to_bytes());
+    assert_eq!(accept(&state, token).await, StatusCode::ACCEPTED);
+    let inviter = NodeId::from_bytes(
+        ed25519_dalek::SigningKey::from_bytes(&[0x33; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    let contact = storage
+        .get_peer(&inviter)
+        .await
+        .unwrap()
+        .expect("accepted contact");
+    assert!(contact.address.is_none());
+
+    let (status, body) = json_of(
+        build_router(Arc::clone(&state))
+            .oneshot(issue_request(&auth, *inviter.as_bytes()))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = uuid::Uuid::parse_str(body["invite_id"].as_str().unwrap()).unwrap();
+    let (status, body) = json_of(
+        build_router(Arc::clone(&state))
+            .oneshot(cancel_request(&auth, id))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({"revoked": true, "contact_removed": false})
+    );
+    assert!(state
+        .peer_registry
+        .read()
+        .await
+        .whitelist()
+        .contains(&inviter));
+
+    storage.pool().close().await;
+    let reopened = SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+    assert!(
+        reopened.get_peer(&inviter).await.unwrap().is_some(),
+        "kept after a restart"
+    );
+    let issued = reopened.find_invite_issued(&id).await.unwrap().unwrap();
+    assert_eq!(issued.state, InviteState::Revoked);
+}
