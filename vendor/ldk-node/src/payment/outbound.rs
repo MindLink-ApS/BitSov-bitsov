@@ -96,13 +96,17 @@ pub(crate) fn settle_not_in_flight(
 ) {
 	for payment in payments {
 		match store.replace_if_unchanged(&payment, Some(failed(&payment))) {
-			Ok(true) => log_info!(
-				logger,
-				"Payment {} is not in flight: it was never sent, or failed before the last stop.",
-				payment.id
-			),
+			Ok(true) => {
+				log_info!(
+					logger,
+					"Payment {} is not in flight: it was never sent, or failed before the last stop.",
+					payment.id
+				);
+			},
 			Ok(false) => {},
-			Err(e) => log_error!(logger, "Failed to settle payment {}: {}", payment.id, e),
+			Err(e) => {
+				log_error!(logger, "Failed to settle payment {}: {}", payment.id, e);
+			},
 		}
 	}
 }

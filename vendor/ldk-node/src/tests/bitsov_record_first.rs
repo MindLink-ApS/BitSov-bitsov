@@ -5,6 +5,7 @@ use crate::payment::outbound::{not_in_flight, record_then_send, settle_not_in_fl
 use bitcoin::hashes::{sha256, Hash};
 use lightning::ln::channelmanager::{RecipientOnionFields, Retry};
 use lightning::ln::functional_test_utils::*;
+use lightning::ln::msgs::BaseMessageHandler;
 use lightning::util::persist::{
 	KVStoreSync, CHANNEL_MANAGER_PERSISTENCE_KEY, CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
 	CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE,
