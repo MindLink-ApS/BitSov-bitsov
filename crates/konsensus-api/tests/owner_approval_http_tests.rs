@@ -812,7 +812,8 @@ async fn status_advertises_capability_and_console_cannot_approve_device_operatio
         .uri(format!("/api/v1/pair/approval/{}/approve",op["op_id"].as_str().unwrap()))
         .header("content-type","application/json").header("authorization",format!("Bearer {}",f.owner_token))
         .body(Body::from(json!({"approver_key_id":f.key_id,"signature":f.sign(op["approval_message"].as_str().unwrap())}).to_string())).unwrap()).await.unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    // The local route takes only the marked request of a pairing without a tunnel.
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert!(f.svc.grant_view_for(&f.requester.client_id).is_none());
 }
 

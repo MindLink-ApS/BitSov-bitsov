@@ -197,6 +197,16 @@ also live on the corresponding GitHub pre-release pages.
   without it, hangups are paid as before. Unpaid and duration-cap notices
   keep their existing path. No migration: the invoice is bound in the
   existing call invoice bindings (#623).
+- An app that runs its own box on the same machine can approve its own weekly
+  budget and first contacts (`owner_device_approval_local_self_v1`), so it can
+  write to a new contact without a second device or a terminal. On a
+  `--local-owner-device` start, `POST /pair/approval/{op_id}/approve` is also
+  on the local API, for operations the node marked `self_approval` only. The
+  enrolled owner key's signature over the exact operation authorizes, with the
+  checks and limits of the tunnel route; reaching the local API or holding a
+  paired token does not. Any other operation, a pairing that has a tunnel key,
+  and a start without the flag are refused (HTTP 403 with a `reason`). The
+  tunnel route is unchanged.
 - A new optional `[spend]` config section raises the spend bounds an owner
   device may approve, each under a hard maximum: `max_per_payment_sats`
   (6,010), `max_daily_sats` (25,000), `max_weekly_sats` (25,000) and

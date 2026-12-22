@@ -307,6 +307,11 @@ pub enum PairingError {
         /// Unix seconds the cooldown ends.
         until: i64,
     },
+    /// An approval sent to the box's own local API that only the tunnel route
+    /// may take; the `&str` is the stable reason code (see
+    /// [`approval::LOCAL_NEEDS_OWNER_DEVICE_MODE`] and its neighbours).
+    #[error("this approval cannot be given on the box's local API: {}", approval::local_refusal_message(.0))]
+    LocalApprovalRefused(&'static str),
     /// Durable state could not be read or written.
     #[error("pairing store error: {0}")]
     Io(String),
@@ -368,6 +373,7 @@ impl From<PairingError> for PairingRefusal {
             PairingError::BindingMismatch => "pairing_refused:BindingMismatch",
             PairingError::OwnerApprovalUnavailable => "pairing_refused:OwnerApprovalUnavailable",
             PairingError::OwnerKeyCooldown { .. } => owner_keys::KEY_COOLDOWN,
+            PairingError::LocalApprovalRefused(reason) => *reason,
         };
         Self::new(error, reason)
     }

@@ -22,10 +22,37 @@ pub const WEEKLY_BUDGET_SELF_CAPABILITY: &str = "owner_device_approval_weekly_bu
 /// Additive feature detection: that same device may also approve its own
 /// `first_contact`, under the same rules.
 pub const FIRST_CONTACT_SELF_CAPABILITY: &str = "owner_device_approval_first_contact_self_v1";
+/// Additive feature detection: on a `--local-owner-device` start, the approve
+/// route is also on the local API, for operations marked `self_approval` only.
+pub const LOCAL_SELF_CAPABILITY: &str = "owner_device_approval_local_self_v1";
+/// The node was not started with `--local-owner-device`.
+pub const LOCAL_NEEDS_OWNER_DEVICE_MODE: &str = "local_owner_device_required";
+/// The pairing has a tunnel key: it approves over its own Noise session.
+pub const LOCAL_NEEDS_NOISE: &str = "noise_required";
+/// The operation is not marked `self_approval`.
+pub const LOCAL_NEEDS_SELF_APPROVAL: &str = "self_approval_required";
 const RESET_PER_DAY: usize = 3;
 const RESET_WINDOW: i64 = 86_400;
 const TTL: i64 = 300;
 const PER_HOUR: usize = 30;
+
+pub(super) fn local_refusal_message(reason: &str) -> &'static str {
+    match reason {
+        LOCAL_NEEDS_OWNER_DEVICE_MODE => "the node was not started with --local-owner-device",
+        LOCAL_NEEDS_NOISE => "this pairing approves over its own authenticated tunnel",
+        _ => "only the box's one owner device may approve here, and only its own request",
+    }
+}
+
+/// How an approval reached the node. The signature authorizes on both; the
+/// channel only narrows what may be approved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalChannel {
+    /// The approver's own authenticated Noise session, checked by the route.
+    Tunnel,
+    /// The box's local API, which proves nothing about the caller.
+    Local,
+}
 
 /// Strict request vocabulary: no caller-supplied identity, nonce or operation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -429,6 +456,8 @@ pub(super) struct OwnerApprovals {
     pending: HashMap<String, Pending>,
     requests: HashMap<String, VecDeque<Instant>>,
     approvals: HashMap<String, VecDeque<Instant>>,
+    /// Local attempts that carried no valid owner signature, per pairing.
+    local_failures: HashMap<String, VecDeque<Instant>>,
 }
 fn rate(map: &mut HashMap<String, VecDeque<Instant>>, key: &str) -> Result<(), PairingError> {
     map.retain(|_, times| {
@@ -852,7 +881,7 @@ impl PairingService {
     pub fn pending_owner_approvals(&self) -> Vec<ApprovalView> {
         Self::pending_approval_views(&self.lock())
     }
-    /// Authenticates, verifies, writes and consumes under one pairing mutex.
+    /// Approve an operation from the approver's own authenticated tunnel.
     pub fn approve_owner_request(
         &self,
         client_id: &str,
@@ -861,11 +890,69 @@ impl PairingService {
         key_id: &str,
         signature: &str,
     ) -> Result<ApprovalView, ApprovalError> {
+        self.approve_on(ApprovalChannel::Tunnel, client_id, epoch, op_id, key_id, signature)
+    }
+    /// Approve this pairing's own `self_approval` operation on the box's local
+    /// API: an app on the same machine as its box has no tunnel. Reaching that
+    /// API proves nothing, so the enrolled owner key's signature over the exact
+    /// operation is what authorizes, with every check of the tunnel route. Only
+    /// on a `--local-owner-device` start, never for a pairing that has a tunnel
+    /// key, and never for an operation another device must approve.
+    pub fn approve_own_request_locally(
+        &self,
+        client_id: &str,
+        epoch: u64,
+        op_id: &str,
+        key_id: &str,
+        signature: &str,
+    ) -> Result<ApprovalView, ApprovalError> {
+        self.approve_on(ApprovalChannel::Local, client_id, epoch, op_id, key_id, signature)
+    }
+    /// Authenticates, verifies, writes and consumes under one pairing mutex.
+    fn approve_on(
+        &self,
+        channel: ApprovalChannel,
+        client_id: &str,
+        epoch: u64,
+        op_id: &str,
+        key_id: &str,
+        signature: &str,
+    ) -> Result<ApprovalView, ApprovalError> {
+        if channel == ApprovalChannel::Local && !self.local_owner_device {
+            return Err(PairingError::LocalApprovalRefused(LOCAL_NEEDS_OWNER_DEVICE_MODE).into());
+        }
         self.approval_mode()?;
         let mut inner = self.lock();
+        if channel == ApprovalChannel::Local
+            && self
+                .approval_client(&inner, client_id, epoch)?
+                .remote_transport_pubkey
+                .is_some()
+        {
+            return Err(PairingError::LocalApprovalRefused(LOCAL_NEEDS_NOISE).into());
+        }
         let approver = self.intent_key(&inner, client_id, epoch, key_id)?;
-        // Count attempts, including bad signatures, so an enrolled key cannot flood verification.
-        rate(&mut inner.owner_approvals.approvals, key_id)?;
+        let signed_here = channel == ApprovalChannel::Local
+            && inner.owner_approvals.pending.get(op_id).is_some_and(|p| {
+                p.live(chrono::Utc::now().timestamp())
+                    && !p.consumed
+                    && p.operation.self_approval
+                    && p.operation.client_id == client_id
+                    && device::parse_public_key(&approver.public_key).is_ok_and(|key| {
+                        device::verify_p256(&key, p.operation.message().as_bytes(), signature).is_ok()
+                    })
+            });
+        if channel == ApprovalChannel::Local && !signed_here {
+            // Any program on this machine that got hold of the app's token can
+            // send these. They count against the pairing, never against the
+            // key, so they cannot use up the owner's own attempts. The general
+            // request limit bounds the verification they cost.
+            rate(&mut inner.owner_approvals.local_failures, client_id)?;
+        } else {
+            // Over a tunnel every attempt counts, including bad signatures, so
+            // an enrolled key cannot flood verification.
+            rate(&mut inner.owner_approvals.approvals, key_id)?;
+        }
         // On a box whose approval root is its owner devices, a recent owner
         // key change pauses every device approval.
         self.owner_root_ready(&inner, chrono::Utc::now().timestamp())?;
@@ -878,6 +965,9 @@ impl PairingService {
         let now = chrono::Utc::now().timestamp();
         if !pending.live(now) {
             return Err(PairingError::Expired.into());
+        }
+        if channel == ApprovalChannel::Local && !pending.operation.self_approval {
+            return Err(PairingError::LocalApprovalRefused(LOCAL_NEEDS_SELF_APPROVAL).into());
         }
         let by_requester = pending.operation.client_id == client_id;
         if pending.consumed || by_requester != pending.operation.self_approval {
@@ -1228,6 +1318,140 @@ mod tests {
                 Err(ApprovalError::Pairing(PairingError::Expired))
             ));
             f.inert();
+        }
+    }
+    /// The local route keeps both clocks: an expired self approval is refused
+    /// however well it is signed.
+    #[test]
+    fn an_expired_local_self_approval_never_grants() {
+        for wall in [true, false] {
+            let mut f = Fixture::new();
+            f.svc = f.svc.with_local_owner_device();
+            let owner = f.owner.clone();
+            {
+                let mut inner = f.svc.lock();
+                // An app on the box's own machine: no tunnel key.
+                for client in &mut inner.file.clients {
+                    client.remote_transport_pubkey = None;
+                }
+                inner.file.owner_keys = Some(super::super::owner_keys::OwnerKeyHistory {
+                    keys: [f.key_id.clone()].into(),
+                    ..Default::default()
+                });
+            }
+            let ask = || {
+                let request = ApprovalRequest::WeeklyBudget {
+                    weekly_msat: 1_000_000,
+                    daily_msat: None,
+                    per_call_max_msat: None,
+                    days: None,
+                };
+                f.svc.request_owner_approval(&owner.client_id, owner.epoch, request).unwrap()
+            };
+            let approve = |op: &ApprovalView| {
+                let rng = ring::rand::SystemRandom::new();
+                let signature = f.key.sign(&rng, op.approval_message.as_bytes()).unwrap();
+                f.svc.approve_own_request_locally(
+                    &owner.client_id,
+                    owner.epoch,
+                    &op.operation.op_id,
+                    &f.key_id,
+                    &hex::encode(signature.as_ref()),
+                )
+            };
+            let op = ask();
+            assert!(op.operation.self_approval);
+            {
+                let mut inner = f.svc.lock();
+                let pending = inner.owner_approvals.pending.get_mut(&op.operation.op_id).unwrap();
+                if wall {
+                    pending.operation.expires_at = chrono::Utc::now().timestamp();
+                } else {
+                    pending.created = Instant::now() - std::time::Duration::from_secs(301);
+                }
+            }
+            assert!(matches!(
+                approve(&op),
+                Err(ApprovalError::Pairing(PairingError::Expired))
+            ));
+            assert!(f.svc.allowance_view(&owner.client_id).is_none());
+            // The control: the same request in time is approved.
+            approve(&ask()).unwrap();
+            assert!(f.svc.allowance_view(&owner.client_id).is_some());
+        }
+    }
+    /// On the box's own machine, a self-approved weekly budget and first
+    /// contact obey the configured `[spend]` bounds like the tunnel route.
+    #[test]
+    fn a_local_self_approval_obeys_the_spend_bounds() {
+        for raised in [false, true] {
+            let mut f = Fixture::new();
+            let bounds = if raised {
+                SpendBounds::from_sats(Some(6_010), Some(25_000), Some(25_000), Some(12_100)).unwrap()
+            } else {
+                SpendBounds::default()
+            };
+            f.svc = f.svc.with_local_owner_device().with_spend_bounds(bounds);
+            let owner = f.owner.clone();
+            {
+                let mut inner = f.svc.lock();
+                for client in &mut inner.file.clients {
+                    client.remote_transport_pubkey = None;
+                }
+                inner.file.owner_keys = Some(super::super::owner_keys::OwnerKeyHistory {
+                    keys: [f.key_id.clone()].into(),
+                    ..Default::default()
+                });
+            }
+            let ask = |per_call: u64| {
+                f.svc.request_owner_approval(
+                    &owner.client_id,
+                    owner.epoch,
+                    ApprovalRequest::WeeklyBudget {
+                        weekly_msat: 25_000_000,
+                        daily_msat: None,
+                        per_call_max_msat: Some(per_call),
+                        days: None,
+                    },
+                )
+            };
+            // Above the per-payment bound in effect: no operation to sign.
+            assert!(matches!(ask(6_011_000), Err(PairingError::Malformed(_))), "raised={raised}");
+            // The first-contact cap stays 100 sats whatever the bounds.
+            assert!(matches!(
+                f.svc.request_owner_approval(
+                    &owner.client_id,
+                    owner.epoch,
+                    ApprovalRequest::FirstContact {
+                        recipient: "ab".repeat(32),
+                        max_total_msat: 100_001,
+                        budget_msat: None,
+                    },
+                ),
+                Err(PairingError::Malformed(_))
+            ));
+            if !raised {
+                assert!(matches!(ask(6_010_000), Err(PairingError::Malformed(_))));
+                continue;
+            }
+            let op = ask(6_010_000).unwrap();
+            assert!(op.operation.self_approval);
+            let rng = ring::rand::SystemRandom::new();
+            let signature = f.key.sign(&rng, op.approval_message.as_bytes()).unwrap();
+            f.svc
+                .approve_own_request_locally(
+                    &owner.client_id,
+                    owner.epoch,
+                    &op.operation.op_id,
+                    &f.key_id,
+                    &hex::encode(signature.as_ref()),
+                )
+                .unwrap();
+            let allowance = f.svc.lock().file.allowances[&owner.client_id].clone();
+            assert_eq!(allowance.weekly_msat, Some(25_000_000));
+            assert_eq!(allowance.terms.per_call_max_msat, 6_010_000);
+            assert_eq!(allowance.terms.breakers.max_msat_per_10_minutes, 12_100_000);
+            assert!(f.svc.allowance_view(&owner.client_id).is_some(), "it verifies");
         }
     }
     #[test]
