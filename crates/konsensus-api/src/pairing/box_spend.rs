@@ -255,6 +255,31 @@ mod tests {
         assert_eq!(day(&file, NOW), 3_000);
     }
 
+    /// A store from before this record: its breakers' history is taken over
+    /// with its own times. A window starts from the last one's history, so the
+    /// same reservation can stand there twice; it counts once.
+    #[test]
+    fn an_older_store_brings_its_recent_reservations() {
+        let mut file = PairingFile { grants: vec![grant("old"), grant("new"), grant("other")], ..Default::default() };
+        let reserve = |file: &mut PairingFile, n: usize, msat: u64, at: i64| {
+            let charge = Charge { recipient: "peer".into(), amount_msat: msat };
+            file.grants[n].budget.as_mut().unwrap().reserve_at(&[charge], at).unwrap();
+        };
+        for n in [0, 1] {
+            file.grants[n].granted_by = crate::pairing::allowance::ALLOWANCE_GRANTED_BY.into();
+        }
+        reserve(&mut file, 0, 700, NOW - 500);
+        let history = file.grants[0].budget.as_ref().unwrap().breaker_state.clone();
+        file.grants[1].budget.as_mut().unwrap().breaker_state = history;
+        reserve(&mut file, 1, 200, NOW - 100);
+        reserve(&mut file, 2, 50, NOW - 100);
+        file.seed_box_spend();
+        assert_eq!(file.box_spend.reserved_since(NOW - TEN_MINUTES), 950);
+        assert_eq!(file.box_spend.reserved_since(NOW - 200), 250, "with their own times");
+        file.seed_box_spend();
+        assert_eq!(file.box_spend.reserved_since(NOW - TEN_MINUTES), 950, "once");
+    }
+
     #[test]
     fn a_reservation_counts_for_ten_minutes_even_if_released() {
         let mut spend = BoxSpend::default();
