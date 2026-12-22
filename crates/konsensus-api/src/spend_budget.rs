@@ -41,7 +41,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
+mod bounds;
 mod calls;
+pub use bounds::{SpendBounds, SpendBoundsView, SPEND_BOUNDS_CAPABILITY};
 pub use calls::{CallSpend, CallSpendStatus, CallSpendTerms, CALL_MAX_MINUTES};
 pub(crate) use calls::{CallPayment, CALL_CLOSING_MSAT};
 

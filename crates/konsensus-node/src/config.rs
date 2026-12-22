@@ -417,6 +417,58 @@ pub struct NodeConfig {
     /// (`deny_unknown_fields`).
     #[serde(default)]
     pub payments: PaymentsConfig,
+
+    /// Spend bounds (`[spend]`): what an owner device may approve in a weekly
+    /// budget and the breaker of what it approves. Unset: this version's
+    /// fixed numbers. `#[serde(default)]` is mandatory (`deny_unknown_fields`).
+    #[serde(default)]
+    pub spend: SpendConfig,
+}
+
+/// `[spend]`: raise the owner-device approval bounds and the spend breaker,
+/// each up to a hard maximum the node never goes above. Every key is optional
+/// and an unset key keeps today's number:
+///
+/// | Key | Default | Hard maximum |
+/// |---|---|---|
+/// | `max_per_payment_sats` | 2,500 | 6,010 |
+/// | `max_daily_sats` | 2,500 | 25,000 |
+/// | `max_weekly_sats` | 17,500 | 25,000 |
+/// | `breaker_sats_per_10_minutes` | 1,000 | 12,100 |
+///
+/// An unset key keeps its default and never grows with another key; the
+/// values in effect must hold per payment ≤ daily ≤ weekly, and a per-payment
+/// bound raised above 2,500 needs a breaker at least as large. A value of zero
+/// or above its maximum refuses to load. On a node that is
+/// not on a test network (signet, testnet, regtest) a raised bound also needs
+/// `allow_on_mainnet = true`, or the node refuses to load.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_payment_sats: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_daily_sats: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_weekly_sats: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaker_sats_per_10_minutes: Option<u64>,
+    /// Let raised bounds apply on mainnet. Only the value `true` turns it on.
+    #[serde(default, deserialize_with = "deserialize_fail_closed_switch", skip_serializing_if = "std::ops::Not::not")]
+    pub allow_on_mainnet: bool,
+}
+
+impl SpendConfig {
+    /// The bounds these keys set, checked against the hard maximums.
+    pub fn bounds(&self) -> anyhow::Result<konsensus_api::spend_budget::SpendBounds> {
+        konsensus_api::spend_budget::SpendBounds::from_sats(
+            self.max_per_payment_sats,
+            self.max_daily_sats,
+            self.max_weekly_sats,
+            self.breaker_sats_per_10_minutes,
+        )
+        .map_err(anyhow::Error::msg)
+    }
 }
 
 /// `[payments]`: how this node pays its contacts.
@@ -1964,6 +2016,23 @@ impl NodeConfig {
 
     /// Start-time network policy: refuse an unapproved mainnet, then a known
     /// server URL on another network. Reads no file and contacts no source.
+    /// `[spend]` within its hard maximums; raised bounds on a node that is
+    /// not on a test network need `allow_on_mainnet = true`.
+    pub(crate) fn validate_spend(&self) -> anyhow::Result<()> {
+        let bounds = self.spend.bounds()?;
+        let test_network = matches!(
+            self.lightning.bitcoin_network().as_deref(),
+            Some("signet" | "testnet" | "regtest")
+        );
+        if bounds.raised() && !test_network && !self.spend.allow_on_mainnet {
+            anyhow::bail!(
+                "[spend] raises the spend bounds on a node that may pay on mainnet; set \
+                 [spend] allow_on_mainnet = true to use them there, or remove the [spend] keys"
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_bitcoin_network(&self) -> anyhow::Result<()> {
         self.refuse_unapproved_mainnet()?;
         self.refuse_starter_liquidity_on_mainnet()?;
@@ -2160,6 +2229,7 @@ impl NodeConfig {
         }
         anyhow::ensure!((1..=240).contains(&self.calls.max_call_minutes), "calls.max_call_minutes must be between 1 and 240");
         anyhow::ensure!((1..=240).contains(&self.calls.max_renewed_call_minutes), "calls.max_renewed_call_minutes must be between 1 and 240");
+        self.validate_spend()?;
         self.lightning.validate_address_lengths()?;
         self.validate_starter_hub(false)?;
         self.tower.validate()?;
@@ -2731,6 +2801,7 @@ impl NodeConfig {
             // No STUN responder unless the owner sets `[calls] stun_listen`.
             calls: CallsConfig::default(),
             payments: PaymentsConfig::default(),
+            spend: SpendConfig::default(),
         }
     }
 }

@@ -368,6 +368,31 @@ async fn session_persistence_and_restore() {
     assert_eq!(mgr_a2.decrypt(&node_b, &msg4).await.unwrap(), b"after restart B");
 }
 
+/// An accepted session cannot send until the starter's first message arrives.
+/// Read back after a restart it counts from the restart.
+#[tokio::test]
+async fn an_accepted_session_says_since_when_it_cannot_send() {
+    let (id_a, id_b) = (make_identity(TEST_MNEMONIC_A), make_identity(TEST_MNEMONIC_B));
+    let (node_a, node_b) = (*id_a.node_id(), *id_b.node_id());
+    let store = MemorySessionStore::new();
+    let a = SessionManager::new(id_a);
+    let b = SessionManager::with_store(Arc::clone(&id_b), store.clone());
+    assert!(b.cannot_send_since(&node_a).await.is_none(), "no session");
+    let init = a.initiate_session(&node_b, &b.prekey_bundle().await).await.unwrap();
+    assert!(a.cannot_send_since(&node_b).await.is_none(), "the starter can send at once");
+    b.accept_session(&node_a, &init).await.unwrap();
+    let accepted = b.cannot_send_since(&node_a).await.expect("accepted, cannot send");
+
+    let restarted = std::time::Instant::now();
+    let b = SessionManager::with_store(id_b, store);
+    assert_eq!(b.restore_sessions().await, 1);
+    let since = b.cannot_send_since(&node_a).await.expect("still cannot send");
+    assert!(since >= restarted && since > accepted, "counted from the restart");
+
+    b.decrypt(&node_a, &a.encrypt(&node_b, b"first").await.unwrap()).await.unwrap();
+    assert!(b.cannot_send_since(&node_a).await.is_none(), "can send");
+}
+
 #[tokio::test]
 async fn remove_session_deletes_from_store() {
     let id_a = make_identity(TEST_MNEMONIC_A);

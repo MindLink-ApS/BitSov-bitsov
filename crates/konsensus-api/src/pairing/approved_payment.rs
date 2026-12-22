@@ -243,15 +243,16 @@ impl PairingFile {
 }
 
 impl PairingService {
-    /// The limits in effect on this box. The one place that knows them, so
-    /// that raising them raises them for payments and messages alike.
+    /// The limits in effect on this box: its `[spend]` bounds, or the defaults
+    /// without them. The one place that reads them here, for payments and for
+    /// messages and calls beside them alike.
     fn payment_bounds(&self) -> Bounds {
-        let daily_msat = super::allowance::WEEKLY_MAX_DAILY_MSAT;
+        let bounds = self.spend_bounds().view();
         Bounds {
-            per_payment_msat: daily_msat,
-            ten_minutes_msat: crate::spend_budget::BreakerLimits::default().max_msat_per_10_minutes,
-            daily_msat,
-            weekly_msat: daily_msat.saturating_mul(u64::from(super::allowance::WEEKLY_MAX_DAYS)),
+            per_payment_msat: bounds.per_payment_max_msat,
+            ten_minutes_msat: bounds.max_msat_per_10_minutes,
+            daily_msat: bounds.daily_max_msat,
+            weekly_msat: bounds.weekly_max_msat,
         }
     }
 

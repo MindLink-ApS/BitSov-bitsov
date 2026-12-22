@@ -1034,6 +1034,13 @@ impl SessionManager {
             .unwrap_or(false)
     }
 
+    /// When we accepted the session a peer started, while we still cannot send
+    /// on it: its first message under it has not arrived. `None` when there is
+    /// no session, or it can send.
+    pub async fn cannot_send_since(&self, peer_id: &NodeId) -> Option<std::time::Instant> {
+        self.sessions.read().await.get(peer_id).filter(|s| !s.ratchet.can_send()).map(|s| s.progressed_at)
+    }
+
     /// Whether the session we hold with a peer was derived after `timestamp_ms`.
     /// `false` when there is no session, or none whose age this node knows.
     pub async fn session_newer_than(&self, peer_id: &NodeId, timestamp_ms: u64) -> bool {

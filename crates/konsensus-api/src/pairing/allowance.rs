@@ -101,8 +101,9 @@ const WEEKLY_SEAL_DOMAIN: &str = "device-weekly-budget";
 
 /// Longest weekly budget an owner device may approve, and its default.
 pub const WEEKLY_MAX_DAYS: u32 = 7;
-/// Highest daily cap an owner device may approve inside a weekly budget:
-/// 2,500 sats, the owner's daily ceiling. The console sets its own terms.
+/// Highest daily cap an owner device may approve inside a weekly budget by
+/// default: 2,500 sats, the owner's daily ceiling. `[spend] max_daily_sats`
+/// may raise it (see `SpendBounds`). The console sets its own terms.
 pub const WEEKLY_MAX_DAILY_MSAT: u64 = DEFAULT_DAILY_SATS * 1_000;
 
 /// File, next to the pairing link, that binds owner terms to one ticket.
