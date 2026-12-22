@@ -450,6 +450,25 @@ fn unix_now() -> Result<u64, ApiError> {
         .as_secs())
 }
 
+async fn refuse_second_pending(state: &AppState, invitee_pubkey: &[u8; 32], now: u64) -> Result<(), ApiError> {
+    let existing_invites = state
+        .storage
+        .list_invites_issued()
+        .await
+        .map_err(|e| ApiError::Internal(format!("failed to list invites: {e}")))?;
+    let has_live_pending_for_invitee = existing_invites.iter().any(|invite| {
+        invite.invitee_pubkey == *invitee_pubkey
+            && invite.state == InviteState::Pending
+            && invite.expiry_unix > now
+    });
+    if has_live_pending_for_invitee {
+        return Err(ApiError::Conflict(
+            "pending invite already exists for this invitee; revoke it before re-issuing".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Issue one invite. The caller has the owner's authority for it: the owner's
 /// own credential, or the owner device's signature over exactly this invite.
 async fn create_invite(
@@ -473,21 +492,7 @@ async fn create_invite(
         ));
     }
 
-    let existing_invites = state
-        .storage
-        .list_invites_issued()
-        .await
-        .map_err(|e| ApiError::Internal(format!("failed to list invites: {e}")))?;
-    let has_live_pending_for_invitee = existing_invites.iter().any(|invite| {
-        invite.invitee_pubkey == invitee_pubkey
-            && invite.state == InviteState::Pending
-            && invite.expiry_unix > now
-    });
-    if has_live_pending_for_invitee {
-        return Err(ApiError::Conflict(
-            "pending invite already exists for this invitee; revoke it before re-issuing".into(),
-        ));
-    }
+    refuse_second_pending(state, &invitee_pubkey, now).await?;
 
     let storage_caps = state
         .storage
@@ -814,6 +819,7 @@ pub(super) async fn signed_terms(state: &AppState, request: &ApprovalRequest) ->
     match request {
         ApprovalRequest::InviteCreate { invitee_pubkey, addr, expiry_unix } => {
             let checked = check_invite(state, &signed_create(invitee_pubkey, addr, *expiry_unix), now)?;
+            refuse_second_pending(state, &checked.invitee_pubkey, now).await?;
             Ok(InviteTerms {
                 peer: hex::encode(checked.invitee_pubkey),
                 address: checked.addr,

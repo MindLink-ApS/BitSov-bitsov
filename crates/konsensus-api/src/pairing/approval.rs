@@ -36,6 +36,9 @@ pub const LOCAL_NEEDS_NOISE: &str = "noise_required";
 pub const LOCAL_NEEDS_SELF_APPROVAL: &str = "self_approval_required";
 /// An invite kind from anyone but the app on the box's own machine.
 pub const LOCAL_APP_ONLY: &str = "local_app_required";
+/// The signed act failed after its approval was used up: sending the same
+/// signature again can never work, a new request can.
+pub const APPROVAL_USED: &str = "approval_used";
 /// The longest address an invite may carry.
 const MAX_INVITE_ADDRESS: usize = 255;
 const RESET_PER_DAY: usize = 3;

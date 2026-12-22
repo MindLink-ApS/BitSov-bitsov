@@ -593,8 +593,10 @@ Approve it on the local route above, within five minutes. The signature uses the
 operation up and the act runs at once. The answer is the operation plus
 `result`: what the owner's route for that act returns (`invite_id`,
 `invite_token_b64` and `invite_link`; or `inviter_pubkey`, `addr` and the rest;
-or `revoked` and `contact_removed`). If the act itself fails, the answer is its error and the operation
-stays used: ask again. Accepting the same invite again is safe.
+or `revoked` and `contact_removed`). If the act
+itself fails, the answer is its error with `reason: "approval_used"`: the
+operation is spent and the same signature can never work, so make a new request
+and ask again. Accepting the same invite again is safe.
 
 - Only the pairing without a tunnel key that holds the box's only owner device
   key, on a `--local-owner-device` start, gets such an operation. Anyone else is

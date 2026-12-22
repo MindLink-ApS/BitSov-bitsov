@@ -196,6 +196,32 @@ async fn only_this_devices_signature_over_these_bytes_acts_and_once() {
     assert_eq!(invites(&mac).await.len(), 1);
 }
 
+/// The operation is used up before the act. An act that then fails says so, so
+/// the app asks again instead of sending the same signature.
+#[tokio::test]
+async fn a_failed_act_says_its_approval_is_used() {
+    let mac = Mac::new().await;
+    let expiry = in_an_hour();
+    let first = mac.ask_ok(create(PEER, ADDR, expiry)).await;
+    let second = mac.ask_ok(create(PEER, ADDR, expiry)).await;
+    let (status, body) = mac.approve(&first).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Asked before there was one, signed after: only one pending per node.
+    let (status, body) = mac.approve(&second).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reason"], "approval_used", "{body}");
+    assert_eq!(mac.approve(&second).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(invites(&mac).await.len(), 1);
+    // Asked now, it is refused before there is anything to sign.
+    let (status, body) = mac.ask(&mac.token().await, create(PEER, ADDR, expiry)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    // Cancelling and asking again works.
+    let id = invites(&mac).await[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(mac.approve(&mac.ask_ok(cancel(&id)).await).await.0, StatusCode::OK);
+    let (status, body) = mac.approve(&mac.ask_ok(create(PEER, ADDR, expiry)).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 /// Terms the owner's own route refuses are refused before anyone signs, and
 /// an address can't smuggle lines into what is signed.
 #[tokio::test]

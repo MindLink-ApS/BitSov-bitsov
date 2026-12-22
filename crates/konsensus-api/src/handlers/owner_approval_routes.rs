@@ -7,7 +7,7 @@ use super::{
 use crate::{
     auth::scoped::{Read, ScopedAuth},
     error::ApiError,
-    pairing::approval::{ApprovalError, ApprovalRequest, ApprovalView},
+    pairing::approval::{ApprovalError, ApprovalRequest, ApprovalView, APPROVAL_USED},
     rate_limit::AuthenticatedNoise,
     state::AppState,
 };
@@ -136,7 +136,9 @@ pub(crate) async fn approve_local(
     let response = answer(&auth, &state, &op, &body, result)?;
     match approved {
         Some(view) if view.operation.request.is_invite() => {
-            let done = super::invites::carry_out(&state, &auth.node_id, &view.operation.request).await?;
+            let done = super::invites::carry_out(&state, &auth.node_id, &view.operation.request)
+                .await
+                .map_err(|e| e.with_reason(APPROVAL_USED))?;
             let mut body = serde_json::to_value(view)
                 .map_err(|e| ApiError::Internal(format!("approval encoding failed: {e}")))?;
             body["result"] = done;
