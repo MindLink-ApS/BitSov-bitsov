@@ -871,6 +871,18 @@ impl App {
         }
     }
 
+    /// Stop the app, then its Lightning node, as a node's own shutdown does. A test
+    /// calls this while the box's data folder is still there. The onboarding poll is
+    /// a task of its own and may hold the wallet for as long as the runtime lives;
+    /// that is harmless for a node already stopped, but a node still running when its
+    /// folder goes panics in its background work, and again when it is dropped, which
+    /// ends the whole test program.
+    pub async fn stop_with_wallet(self) {
+        let lightning = self.state.lightning.clone();
+        self.stop().await;
+        lightning.shutdown().await.unwrap();
+    }
+
     pub fn used(&self) -> u64 {
         self.service.grant_view_for(&self.client).unwrap().used_msat
     }

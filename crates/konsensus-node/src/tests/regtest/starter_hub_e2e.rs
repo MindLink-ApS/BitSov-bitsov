@@ -365,6 +365,9 @@ async fn invited_newcomer_gets_a_starter_channel_and_pays_its_first_message() {
         started.elapsed().as_secs(),
         payments
     );
+    for app in [newcomer, third, hub] {
+        app.stop_with_wallet().await;
+    }
 }
 
 /// What the newcomer says about its own request.
@@ -708,4 +711,11 @@ async fn five_uninvited_newcomers_get_channels_and_two_pay_each_other_through_th
         "STARTER HUB OPEN PASS boxes=5 invites=0 hub_coins=1 blocks=0 ready_secs={} first_message_msat={first} reply_msat={reply} bills=2",
         ready.as_secs()
     );
+    // Every node ends before its folder goes.
+    a.app.stop_with_wallet().await;
+    b.app.stop_with_wallet().await;
+    for (app, _wallet, _dir) in others {
+        app.stop_with_wallet().await;
+    }
+    hub.stop_with_wallet().await;
 }

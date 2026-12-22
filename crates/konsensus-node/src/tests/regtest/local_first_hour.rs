@@ -196,4 +196,7 @@ async fn own_box_gets_a_hub_channel_then_a_friend_a_message_and_a_call() {
         first_hour.elapsed().as_secs(),
         started.elapsed().as_secs()
     );
+    for app in [me.app, friend.app, hub] {
+        app.stop_with_wallet().await;
+    }
 }
