@@ -230,8 +230,9 @@ also live on the corresponding GitHub pre-release pages.
   in effect must hold per payment ≤ daily ≤ weekly, and a per-payment bound
   raised above 2,500 needs a breaker at least as large (the defaults are
   unchanged). A value of zero or above
-  its maximum refuses to load; raised bounds on a node not on a test network
-  also need `allow_on_mainnet = true`. The breaker stored with a weekly
+  its maximum refuses to load; raised bounds (any bound above its default)
+  on a node not on a test network also need `allow_on_mainnet = true`, while
+  bounds set below their defaults need nothing. The breaker stored with a weekly
   budget or device-approved spend grant is tightened at start to the one in
   effect where that is lower, and never lifts a limit. A weekly budget
   approved under higher bounds stays as signed, but every payment from it is

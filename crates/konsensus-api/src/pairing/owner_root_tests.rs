@@ -2180,3 +2180,56 @@ fn lowered_bounds_reach_a_stored_weekly_budget_at_every_payment() {
         (6_000_000, Some(25_000_000))
     );
 }
+
+/// Under the raised beta numbers (6,010 sats per payment, 12,100 per ten
+/// minutes) a call of 6,010 sats in all meets the breaker, whether its hold
+/// is taken at once or reached by a renewal: two such calls fit in ten
+/// minutes. A renewal past 6,010 is refused per payment, before the breaker
+/// counts it, and the breaker stops the first sat above 12,100.
+#[test]
+fn a_6010_sat_call_and_its_renewal_meet_the_beta_breaker() {
+    let f = Fixture::with_bounds(false, "console", beta());
+    f.approve(&f.ask(beta_weekly(25_000_000, 6_010_000)).unwrap())
+        .unwrap();
+    let (client, epoch) = (f.requester.client_id.clone(), f.requester.epoch);
+    let terms = GrantTerms::new(25_000_000)
+        .per_call(6_010_000)
+        .for_secs(3_600);
+    f.svc
+        .create_budget_elevation_request(&client, vec![Scope::Spend], Some(terms))
+        .unwrap();
+    let peer = "aa".repeat(32);
+    let call = |id: &str, per_minute_msat: u64| {
+        crate::spend_budget::CallSpendTerms::new(&peer, id, per_minute_msat - 500, 500, 1).unwrap()
+    };
+    let capacity = u64::MAX / 4;
+    f.svc
+        .reserve_call_spend(&client, epoch, call("whole", 6_010_000), capacity)
+        .unwrap();
+    f.svc
+        .reserve_call_spend(&client, epoch, call("renewed", 3_005_000), capacity)
+        .unwrap();
+    f.svc
+        .renew_call_spend(&client, epoch, &peer, "renewed", 1, 1, u64::MAX, capacity)
+        .unwrap();
+    assert_eq!(
+        f.svc
+            .renew_call_spend(&client, epoch, &peer, "renewed", 2, 1, u64::MAX, capacity)
+            .map(|_| ()),
+        Err(super::call_spend::CallRenewRefusal::Budget(
+            BudgetRefusal::PerCall {
+                max_msat: 6_010_000
+            }
+        ))
+    );
+    // 12,020 sats held in these ten minutes: 80 more fit, then one more does not.
+    f.svc
+        .reserve_call_spend(&client, epoch, call("within-breaker", 80_000), capacity)
+        .unwrap();
+    assert_eq!(
+        f.svc
+            .reserve_call_spend(&client, epoch, call("past-breaker", 1_000), capacity)
+            .map(|_| ()),
+        Err(BudgetRefusal::VelocityLimit)
+    );
+}

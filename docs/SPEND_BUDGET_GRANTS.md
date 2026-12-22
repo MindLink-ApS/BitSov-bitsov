@@ -581,7 +581,7 @@ value of zero or above it refuses to load, as does an unknown key.
 | `max_daily_sats` | 2,500 | 25,000 | `daily_msat` of a weekly budget |
 | `max_weekly_sats` | 17,500 | 25,000 | `weekly_msat` of a weekly budget |
 | `breaker_sats_per_10_minutes` | 1,000 | 12,100 | the 10-minute breaker of spend grants and weekly budgets an owner device approves |
-| `allow_on_mainnet` | `false` | – | must be `true` for raised bounds on a node that is not on signet, testnet or regtest |
+| `allow_on_mainnet` | `false` | – | must be `true` for raised bounds (any bound above its default) on a node that is not on signet, testnet or regtest; bounds set below their defaults need nothing |
 
 The beta setting (6,000 sats per payment plus a 10-sat routing allowance,
 25,000 sats in any 7 days, two such payments per 10 minutes):

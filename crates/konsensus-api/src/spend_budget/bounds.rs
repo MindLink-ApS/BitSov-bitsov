@@ -159,9 +159,14 @@ impl SpendBounds {
         Ok(bounds)
     }
 
-    /// Whether any bound differs from the default.
+    /// Whether any bound is above its default. A bound set below its default
+    /// only narrows what an approval may spend and is not a raise.
     pub fn raised(&self) -> bool {
-        *self != Self::default()
+        let default = Self::default();
+        self.per_payment_msat > default.per_payment_msat
+            || self.daily_msat > default.daily_msat
+            || self.weekly_msat > default.weekly_msat
+            || self.breaker_msat_per_10_minutes > default.breaker_msat_per_10_minutes
     }
 
     /// The per-payment bound, clamped to its hard maximum.
