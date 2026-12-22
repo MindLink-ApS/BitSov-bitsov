@@ -560,6 +560,13 @@ cover the contact's call price plus the routing-fee ceiling, for the offer and
 for each block, and what is left of the grant must hold the offer, every block
 the call may last, and the closing signal.
 
+Answering a stranger's first message can need the same steps. Admission is
+one-way and per connection: the writer paid for our door, and a `price_open`
+node still charges for its own unless it listed us. The send then answers HTTP
+409 `first_contact` although there is a session; quote, approve and send again
+as above. Two nodes that added each other by invite list each other, so neither
+pays admission nor needs this approval.
+
 ### Invites from an app on the box's own machine
 
 `owner_device_approval_local_invites_v1` advertises three more kinds. The
