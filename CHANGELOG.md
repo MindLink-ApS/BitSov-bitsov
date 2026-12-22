@@ -5,6 +5,16 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- `konsensus start --exit-with-parent <pid>` ends the node in order, exactly as
+  SIGTERM does, once the process that started it is gone. It is for an app that
+  runs the node as its own child: when the app crashes, no node is left behind
+  holding the data directory. The node asks who its parent is, so a reused pid
+  cannot stand in for it, and a pid that is not the parent refuses the start
+  (`parent_mismatch`) before any data is touched. Unix only. Without the flag
+  nothing changes.
+- A node whose console pipe has no reader any more (its launcher crashed) still
+  shuts down in order. Before, its next log line could panic, also in the middle
+  of a shutdown, before Lightning state was saved the ordinary way.
 - Starter channels now work in the shipped node on signet and regtest. The
   starter capability and the peer and channel calls it needs reach embedded
   Lightning through the startup wrapper; before, a newcomer's request answered

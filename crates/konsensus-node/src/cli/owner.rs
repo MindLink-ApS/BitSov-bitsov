@@ -1307,6 +1307,7 @@ pub async fn serve_bootstrap_mode(
     local: Option<LocalOwnerBootstrap>,
     remote_unlock: bool,
     home: bool,
+    parent: Option<u32>,
 ) -> Result<bool> {
     anyhow::ensure!(!remote_unlock || home,
         "remote first run requires --home for LAN box approval; use --home instead of --remote-unlock --local-owner-device on an empty box");
@@ -1374,7 +1375,11 @@ pub async fn serve_bootstrap_mode(
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
+        let stop = tokio::select! {
+            signal = tokio::signal::ctrl_c() => signal.is_ok(),
+            () = crate::parent_watch::gone(parent) => true,
+        };
+        if stop {
             let _ = shutdown_tx.send(true);
         }
     });
