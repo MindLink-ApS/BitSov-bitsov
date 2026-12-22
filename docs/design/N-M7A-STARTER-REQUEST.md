@@ -8,6 +8,8 @@ Original design baseline. Source read at `origin/main` `e8ed587` (v0.3.0-rc19 pr
 
 **Decided (21 Oct):** invite-only admission for v1 (no open mode); `receive` scope + verified paired session, no Admin; signet caps 20 opens/day, 2,000,000 sats lifetime, 2,000-sat funding-fee cap; ship without idle reclaim on signet (reclaim is required before mainnet); the hub logs node id and amount only, and retains no IP address or LN alias.
 
+**Amended (22 Dec):** a hub on signet or regtest may set `admit_without_invite`, off by default. A new box has no identity to invite before it is set up, so invite-only refused every one of them on the day it was needed. This adds one exception to §3: such a hub answers a `StarterRequest` from an unprivileged connection. The frame gives that connection no standing and moves nothing but the starter grant, whose limits are in [starter-hub.md](../ops/starter-hub.md). Everything below describes the default.
+
 ## 1. Why rc18/rc19 has no app-callable path
 
 | Path | Why it does not work from the app | Where |
@@ -373,7 +375,7 @@ push_sats = 10000          # T4a signet decision
 funding_priority = "economy"
 max_funding_fee_sats = 2000
 max_opens_per_day = 20
-max_concurrent_opens = 4
+max_concurrent_opens = 8
 lifetime_budget_sats = 2000000
 allow_mainnet = false      # true refused at startup in this release
 ```

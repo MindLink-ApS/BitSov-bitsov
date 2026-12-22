@@ -5,6 +5,16 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- A starter hub on signet or regtest can serve boxes it holds no invite for:
+  `[starter_hub] admit_without_invite = true`, off by default, refused on every
+  other network and without `admission_mode = "price_open"`. A new box has no
+  identity to invite until it is set up, and by then it has already asked. Such
+  boxes are limited to `max_uninvited_opens_per_hour` (10) on top of the hub's
+  existing limits, get one grant per identity and per Lightning key, and give
+  back their slot after `uninvited_slot_minutes` (10) if their channel does not
+  complete. The hub's default `max_concurrent_opens` is now 8 (was 4), so that
+  five boxes set up together do not wait for each other. A hub logs its settings
+  in one line at start. All other nodes behave as before. No migration.
 - `konsensus start --exit-with-parent <pid>` ends the node in order, exactly as
   SIGTERM does, once the process that started it is gone. It is for an app that
   runs the node as its own child: when the app crashes, no node is left behind

@@ -11,16 +11,16 @@ use konsensus_api::handlers::starter_channel::{StarterConfig, StarterSettings};
 use konsensus_lightning::liquidity::{LiquidityConfig, LspConfig};
 use super::super::local_owner::{call, set_up, side, Side};
 
-fn mesh_address(app: &app::App) -> String {
+pub(super) fn mesh_address(app: &app::App) -> String {
     app.transport.listen_addr().unwrap().to_string()
 }
 
-fn in_a_day() -> u64 {
+pub(super) fn in_a_day() -> u64 {
     u64::try_from(chrono::Utc::now().timestamp()).unwrap() + 86_400
 }
 
 /// `to` accepts an invite with its device key's signature; the accept dials.
-async fn accept(to: &Side, from: &app::App, token: &str) {
+pub(super) async fn accept(to: &Side, from: &app::App, token: &str) {
     let done = to
         .signed(json!({"kind":"invite_accept","terms":{"token": token}}))
         .await;
@@ -196,4 +196,7 @@ async fn own_box_gets_a_hub_channel_then_a_friend_a_message_and_a_call() {
         first_hour.elapsed().as_secs(),
         started.elapsed().as_secs()
     );
+    for app in [me.app, friend.app, hub] {
+        app.stop_with_wallet().await;
+    }
 }

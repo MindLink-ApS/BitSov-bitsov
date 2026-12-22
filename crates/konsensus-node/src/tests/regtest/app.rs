@@ -575,6 +575,10 @@ impl App {
         match starter {
             Some(StarterRole::Hub(config)) => {
                 let (tx, rx) = tokio::sync::mpsc::channel(64);
+                let door = crate::onboarding::starter_hub::StarterDoor {
+                    tx,
+                    uninvited: config.admit_without_invite,
+                };
                 let hub = crate::onboarding::starter_hub::StarterHub {
                     request_windows: Default::default(),
                     network: state.lightning.starter_network().expect("hub network"),
@@ -589,7 +593,7 @@ impl App {
                     rx,
                     shutdown_rx.clone(),
                 )));
-                starter_hub_tx = Some(tx);
+                starter_hub_tx = Some(door);
             }
             Some(StarterRole::Newcomer(settings)) => {
                 let (tx, rx) = tokio::sync::mpsc::channel(128);
@@ -865,6 +869,18 @@ impl App {
             task.abort();
             let _ = task.await;
         }
+    }
+
+    /// Stop the app, then its Lightning node, as a node's own shutdown does. A test
+    /// calls this while the box's data folder is still there. The onboarding poll is
+    /// a task of its own and may hold the wallet for as long as the runtime lives;
+    /// that is harmless for a node already stopped, but a node still running when its
+    /// folder goes panics in its background work, and again when it is dropped, which
+    /// ends the whole test program.
+    pub async fn stop_with_wallet(self) {
+        let lightning = self.state.lightning.clone();
+        self.stop().await;
+        lightning.shutdown().await.unwrap();
     }
 
     pub fn used(&self) -> u64 {
