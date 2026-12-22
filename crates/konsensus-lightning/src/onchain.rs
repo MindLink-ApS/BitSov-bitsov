@@ -5,6 +5,28 @@ use std::{future::Future, sync::Arc, time::Duration};
 use konsensus_core::traits::lightning::{ChannelOpenResult, ChannelOpenStatus, LightningError};
 use tokio::sync::Mutex;
 
+/// Read a destination address and require it to be one on `network`.
+///
+/// The address alone cannot tell every network apart. Mainnet is always told
+/// from the test networks, and regtest from testnet and signet in the
+/// `bcrt1`/`tb1` forms. Testnet and signet share `tb1`, and all test networks
+/// share the older base58 forms (`m`, `n`, `2`), so those pass on each other.
+pub(crate) fn destination(
+    address: &str,
+    network: bitcoin::Network,
+) -> Result<bitcoin::Address, LightningError> {
+    use bitcoin::address::{Address, NetworkUnchecked};
+    address
+        .parse::<Address<NetworkUnchecked>>()
+        .map_err(|e| LightningError::PaymentNotDispatched(format!("invalid address: {e}")))?
+        .require_network(network)
+        .map_err(|_| {
+            LightningError::PaymentNotDispatched(format!(
+                "address belongs to another Bitcoin network; this node is on {network}, so nothing was sent"
+            ))
+        })
+}
+
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const FUNDING_TIMEOUT: Duration = Duration::from_secs(60);
 const BROADCAST_TIMEOUT: Duration = Duration::from_secs(10);
