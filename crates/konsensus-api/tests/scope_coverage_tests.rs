@@ -476,6 +476,12 @@ fn only_cfg_test_store_modules_are_exempt_from_the_front_door_scan() {
 /// approval, a relation intent). Each must take the `NotAgent` guard, so an
 /// agent-kind pairing is refused there once pairings have kinds. `(file under
 /// src/handlers, handler)`: several handler names repeat across files.
+/// `read` only opens the door on the approval, delegation and intent handlers:
+/// what authorises there is an enrolled owner device key's signature over the
+/// exact operation, never the scope, the token or where the caller connects
+/// from. For the approve route on the local API
+/// (`owner_approval_routes.rs: approve_local`), `local_owner_first_contact_tests.rs`
+/// shows a token with the right scopes and no such signature gets nothing.
 /// The same routes are named by `SIDE_EFFECT_READ_ROUTES` in
 /// `scope_enforcement_tests.rs`.
 const SIDE_EFFECT_READ_HANDLERS: &[(&str, &str)] = &[
@@ -488,6 +494,7 @@ const SIDE_EFFECT_READ_HANDLERS: &[(&str, &str)] = &[
     ("pairing_routes.rs", "replacement_request"),
     ("owner_approval_routes.rs", "request"),
     ("owner_approval_routes.rs", "approve"),
+    ("owner_approval_routes.rs", "approve_local"),
     ("owner_device_routes.rs", "ticket_challenge"),
     ("owner_device_routes.rs", "mint_ticket"),
     ("owner_device_routes.rs", "delegate"),
