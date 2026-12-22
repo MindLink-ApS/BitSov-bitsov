@@ -74,6 +74,8 @@ pub struct MessageRuntime {
     pub(crate) operation_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     pub(crate) resend_paces: Mutex<HashMap<String, crate::handlers::messages::operations::Pace>>,
     pub(crate) held_admission: tokio::sync::Mutex<()>,
+    /// Sends waiting now for a session that cannot send yet, per contact.
+    pub(crate) session_waits: Mutex<HashMap<NodeId, usize>>,
 }
 
 /// Shared state for the API server.

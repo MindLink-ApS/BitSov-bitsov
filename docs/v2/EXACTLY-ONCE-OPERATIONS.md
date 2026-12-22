@@ -38,7 +38,7 @@ A send reply and an operation error body carry `paid`, read from the operation's
 
 - `true`: a message, admission or readmission amount was settled.
 - `false`: proven unpaid, only for an operation never attempted (`prepared`, `released`, `abandoned`, `expired_unpaid`) or a final refusal (`failed_paid`) with nothing settled.
-- `null`: not proven either way: a payment in flight or unresolved (`paying`, `payment_unknown`, `held`), a free send that was sent or delivered, or an impossible negative stored amount. Show neither.
+- `null`: not proven either way: a payment in flight or unresolved (`paying`, `payment_unknown`, `held`), an attempt that failed and could not be proven unpaid (`prepared` with an error, for example because the contact's admission record cannot be read), a free send that was sent or delivered, or an impossible negative stored amount. Show neither.
 
 A group reply is never `false`: it is `null` while any member's payment is unresolved, otherwise `true` only when something was settled. The error body also carries the stored `settled_msat`, shown as 0 if a stored amount is ever negative.
 
