@@ -3007,9 +3007,32 @@ async fn three_hop_contacts(options: LineOptions) -> Line {
             if j - i == 3 {
                 let d = apps[j].state.identity.node_id();
                 let a = apps[i].state.identity.node_id();
-                // A session can already form while the line is set up; drop
-                // both halves so the compose is a fresh, sessionless first
-                // contact paid by D's admission invoice.
+                // A session forms while the line is set up (never with a
+                // stranger: D answers it nothing before it pays). Let it
+                // finish first: a SessionInit still on its way when both
+                // halves are dropped would leave A holding a session it
+                // cannot send on, and D none, until a self-heal tick.
+                if !stranger {
+                    let ready = tokio::time::timeout(Duration::from_secs(60), async {
+                        while !(apps[i].state.session_manager.can_send(d).await
+                            && apps[j].state.session_manager.can_send(a).await)
+                        {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    })
+                    .await;
+                    assert!(
+                        ready.is_ok(),
+                        "timeout: the A--D session did not finish forming in 60 s: \
+                         A has a session={} and can send={}, D has a session={} and can send={}",
+                        apps[i].state.session_manager.has_session(d).await,
+                        apps[i].state.session_manager.can_send(d).await,
+                        apps[j].state.session_manager.has_session(a).await,
+                        apps[j].state.session_manager.can_send(a).await,
+                    );
+                }
+                // Drop both halves so the compose is a fresh, sessionless
+                // first contact paid by D's admission invoice.
                 apps[i].state.session_manager.remove_session(d).await;
                 apps[j].state.session_manager.remove_session(a).await;
                 let sessionless = !apps[i].state.session_manager.has_session(d).await;
