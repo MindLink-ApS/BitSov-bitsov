@@ -155,13 +155,18 @@ pub(crate) async fn pay(state: &Arc<AppState>, view: &ApprovalView) -> direct::R
             caller,
             op_id.clone(),
             || Ok(op),
-            // Reserved with the approval, under the pairing lock.
-            |_| Ok(None),
+            // The amount was reserved with the approval, under the pairing
+            // lock. What is left to save before the wallet is asked is that
+            // it is being asked.
+            |_| match service.mark_payment_started(&op_id) {
+                Ok(()) => Ok(None),
+                Err(e) => Err(ApiError::Internal(format!("not paid, the record could not be saved: {e}"))),
+            },
             |op| state.lightning.pay_invoice_with_fee_limit(&invoice, op.max_routing_fee_msat),
         )
         .await;
         drop(attempt);
-        settle(&state, &op_id).await;
+        look_up(&state, &op_id, true).await;
         result
     })
     .await
@@ -171,12 +176,19 @@ pub(crate) async fn pay(state: &Arc<AppState>, view: &ApprovalView) -> direct::R
 /// Look up an approved payment without a final outcome and write down what is
 /// proven. Reads only: nothing is ever sent from here.
 pub(crate) async fn settle(state: &Arc<AppState>, op_id: &str) {
+    look_up(state, op_id, false).await;
+}
+
+/// [`settle`]; `just_tried` right after an attempt of this run ended. Only then
+/// does a ledger entry that is gone say that the wallet refused before it sent
+/// anything. Later it can also be a ledger that lost it.
+async fn look_up(state: &Arc<AppState>, op_id: &str, just_tried: bool) {
     let Some(service) = state.pairing.as_ref() else { return };
     let Some(payment) = service.approved_payment(op_id) else { return };
     if payment.outcome.is_proven() || service.payment_running(op_id) {
         return;
     }
-    let mut outcome = proven_outcome(state, &payment).await;
+    let mut outcome = proven_outcome(state, &payment, just_tried).await;
     if outcome.is_none() && payment.outcome == PaymentState::Unresolved && given_up(state, &payment).await {
         outcome = Some(PaymentState::Unknown { at: chrono::Utc::now().timestamp() });
     }
@@ -187,15 +199,19 @@ pub(crate) async fn settle(state: &Arc<AppState>, op_id: &str) {
     }
 }
 
-async fn proven_outcome(state: &Arc<AppState>, payment: &ApprovedPayment) -> Option<PaymentState> {
+/// What is proven. That the wallet has no record of a payment proves nothing
+/// by itself: it can send before it writes its record, and a stop in between
+/// loses the record for good.
+async fn proven_outcome(
+    state: &Arc<AppState>,
+    payment: &ApprovedPayment,
+    just_tried: bool,
+) -> Option<PaymentState> {
     let now = chrono::Utc::now().timestamp();
     let view = payment.view();
     let (_, op) = dispatch(&view)?;
     let terms = payment.terms()?;
     match direct::recorded(state, ROUTE, &caller(&view), payment.op_id(), op).await.ok()? {
-        // The ledger row is written before the wallet is asked to pay, and no
-        // attempt is running: this one never got there. A wallet that knows
-        // better is believed.
         None => match direct::terminal_outgoing(state, &terms.payment_hash).await {
             Some(d) if d.status == PaymentStatus::Settled => Some(PaymentState::Settled {
                 spent_msat: d.amount_msat.saturating_add(d.fee_msat.unwrap_or(terms.max_fee_msat)),
@@ -203,13 +219,17 @@ async fn proven_outcome(state: &Arc<AppState>, payment: &ApprovedPayment) -> Opt
             }),
             Some(_) => Some(PaymentState::Failed),
             None if wallet_may_hold(state, &terms.payment_hash).await => None,
-            None => Some(PaymentState::Failed),
+            None => (just_tried || !payment.started).then_some(PaymentState::Failed),
         },
         Some(direct::Outcome::Settled(body)) => Some(PaymentState::Settled {
             spent_msat: body.amount_msat.saturating_add(body.fee_paid_msat.unwrap_or(terms.max_fee_msat)),
             at: now,
         }),
         Some(direct::Outcome::Failed) => Some(PaymentState::Failed),
+        // Entered in the ledger, but the wallet was never asked.
+        Some(direct::Outcome::Unknown(_)) if !payment.started => {
+            (!wallet_may_hold(state, &terms.payment_hash).await).then_some(PaymentState::Failed)
+        }
         Some(direct::Outcome::Unknown(_)) => None,
     }
 }

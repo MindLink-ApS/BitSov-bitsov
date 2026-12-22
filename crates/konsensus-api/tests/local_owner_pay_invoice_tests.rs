@@ -580,25 +580,6 @@ async fn a_failed_payment_needs_a_new_signature() {
     assert_eq!(home.mac.approve(&op).await.0, StatusCode::OK);
 }
 
-/// The node stopped between recording the approval and paying: nothing was
-/// ever handed to the wallet, unless the wallet says otherwise.
-#[tokio::test]
-async fn a_stop_before_paying_is_told_apart_from_an_unknown_payment() {
-    for (wallet_knows, expected) in [(false, "failed"), (true, "in_flight")] {
-        let mut home = Home::new().await;
-        home.wallet.set(Mode::Held);
-        let (op, ..) = home.pay(PRICE, 5_000).await;
-        if !wallet_knows {
-            home.wallet.known.lock().unwrap().clear();
-        }
-        // A start whose payment ledger has no entry for it.
-        home.mac.start(true);
-        home.connect(None);
-        assert_eq!(home.read(&op).await["status"], expected);
-        assert_eq!(home.wallet.sent(), 1);
-    }
-}
-
 /// Between the record of the approval and the ledger entry nothing was sent
 /// yet, but it is about to be: a reader is told so, and never "failed".
 #[tokio::test]
@@ -623,26 +604,36 @@ async fn a_payment_about_to_be_sent_never_reads_as_failed() {
     assert_eq!(home.wallet.sent(), 1);
 }
 
+fn on_record(store: &[u8]) -> Value {
+    serde_json::from_slice::<Value>(store).unwrap()["approved_payments"][0].clone()
+}
+
 /// Stop the box after each step of a payment, start it from exactly what was
 /// on disk then, and ask what became of the payment. It never says failed or
 /// expired about one the wallet paid, and never pays again.
 #[tokio::test]
 async fn a_stop_at_any_step_neither_loses_nor_repeats_a_payment() {
     use PaymentStatus::{InFlight, Settled};
-    // (step, ledger entry, outcome on record, what the wallet knows, answer)
+    // (step, ledger entry, started, outcome on record, what the wallet knows, answer)
     let steps = [
-        ("approval recorded", 0, false, None, "failed"),
-        ("ledger entry written", 1, false, None, "in_flight"),
-        ("wallet asked", 1, false, Some(InFlight), "in_flight"),
-        ("wallet paid, answer not seen", 1, false, Some(Settled), "settled"),
-        ("result in the ledger", 2, false, Some(Settled), "settled"),
-        ("wallet forgot it since", 2, false, None, "settled"),
-        ("outcome on the record", 2, true, Some(Settled), "settled"),
-        // A ledger that lost its entry: the wallet knows better.
-        ("entry lost, on its way", 0, false, Some(InFlight), "in_flight"),
-        ("entry lost, paid", 0, false, Some(Settled), "settled"),
+        ("approval recorded", 0, false, false, None, "failed"),
+        ("ledger entry written", 1, false, false, None, "failed"),
+        ("marked as started", 1, true, false, None, "in_flight"),
+        ("wallet asked", 1, true, false, Some(InFlight), "in_flight"),
+        ("wallet paid, answer not seen", 1, true, false, Some(Settled), "settled"),
+        ("result in the ledger", 2, true, false, Some(Settled), "settled"),
+        ("wallet forgot it since", 2, true, false, None, "settled"),
+        ("outcome on the record", 2, true, true, Some(Settled), "settled"),
+        // A ledger that lost its entry. The wallet may have sent and stopped
+        // before it wrote that down, so its silence proves nothing.
+        ("entry lost, wallet silent", 0, true, false, None, "in_flight"),
+        ("entry lost, on its way", 0, true, false, Some(InFlight), "in_flight"),
+        ("entry lost, paid", 0, true, false, Some(Settled), "settled"),
+        // A mark that is wrong is overruled by a wallet that knows.
+        ("not marked, on its way", 1, false, false, Some(InFlight), "in_flight"),
+        ("not marked, paid", 0, false, false, Some(Settled), "settled"),
     ];
-    for (step, entry, recorded, wallet, expected) in steps {
+    for (step, entry, started, recorded, wallet, expected) in steps {
         let mut home = Home::new().await;
         home.watch();
         let ledger = home.mac.state.storage.clone();
@@ -651,13 +642,16 @@ async fn a_stop_at_any_step_neither_loses_nor_repeats_a_payment() {
         let asking = home.wallet.seen.lock().unwrap().clone().unwrap();
         assert!(asking.row.is_some(), "the ledger entry is there before the wallet is asked");
         assert!(String::from_utf8_lossy(&asking.store).contains(r#""unresolved""#));
+        assert!(on_record(&asking.store)["started"] == true, "and so is the mark");
         let done = OnDisk::read(&home.store(), &ledger).await;
         let state = |disk: &OnDisk| disk.row.as_ref().map(|row| row.state.clone());
         assert_ne!(state(&done), state(&asking), "the result is written down");
         *home.wallet.watch.lock().unwrap() = None;
 
+        let mut store: Value = serde_json::from_slice(if recorded { &done.store } else { &asking.store }).unwrap();
+        store["approved_payments"][0]["started"] = json!(started);
         let disk = OnDisk {
-            store: if recorded { done.store } else { asking.store },
+            store: store.to_string().into_bytes(),
             row: match entry {
                 0 => None,
                 1 => asking.row,

@@ -632,8 +632,16 @@ The same checks run again, with the record, when the signature arrives.
 wallet reports that it settled or failed, its amount stays reserved and no other
 invoice can be approved, however long that takes. Messages and calls go on.
 
-If the node stopped around the moment it handed a payment to the wallet, the
-wallet may have no record of it. That does not prove that nothing was sent, so the
+A wallet that does not know a payment proves nothing. The wallet sends first and
+writes its own record second (`vendor/ldk-node/src/payment/bolt11.rs`: `send`
+calls `pay_for_bolt11_invoice`, then `payment_store.insert`). A stop in between
+loses the record for good, because a later settlement only updates one that
+exists (`event.rs`, `PaymentSent`). So "not known" must never be read as "not
+paid". `failed` needs positive proof: the wallet reported a failure or refused
+before sending, or the node's own mark, saved before the wallet is asked, shows
+that it never was.
+
+If the node stopped after that mark and the wallet does not know the payment, the
 node reports `in_flight` and does not guess. It ends such a payment as
 `status: unknown` once the wallet is ready, still does not know it, and the
 invoice expired more than 14 days ago: a payment can be held for about a week

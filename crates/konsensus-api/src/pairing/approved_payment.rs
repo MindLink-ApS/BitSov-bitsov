@@ -147,8 +147,17 @@ pub struct ApprovedPayment {
     pub(super) approval: ApprovalReceipt,
     /// Unix seconds of the approval.
     pub approved_at: i64,
+    /// Whether the wallet may have been asked to pay. Saved before it is
+    /// asked, so `false` proves that nothing was sent. A record that does not
+    /// say counts as asked.
+    #[serde(default = "assume_asked")]
+    pub started: bool,
     /// Its outcome.
     pub outcome: PaymentState,
+}
+
+fn assume_asked() -> bool {
+    true
 }
 
 impl ApprovedPayment {
@@ -347,6 +356,20 @@ impl PairingService {
     /// The attempt to pay `op_id` is over, whatever came of it.
     pub(crate) fn payment_attempt_over(&self, op_id: &str) {
         self.lock().payments_running.remove(op_id);
+    }
+
+    /// Save that the wallet is about to be asked. If that cannot be saved, it
+    /// must not be asked.
+    pub(crate) fn mark_payment_started(&self, op_id: &str) -> Result<(), PairingError> {
+        let mut inner = self.lock();
+        let payment = inner
+            .file
+            .approved_payments
+            .iter_mut()
+            .find(|p| p.op_id() == op_id && p.outcome == PaymentState::Unresolved)
+            .ok_or(PairingError::UnknownOperation)?;
+        payment.started = true;
+        self.persist(&mut inner.file)
     }
 
     /// Write down an outcome. A proven one is never changed; one that ended as

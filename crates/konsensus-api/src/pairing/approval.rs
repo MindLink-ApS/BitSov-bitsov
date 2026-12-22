@@ -1127,6 +1127,7 @@ impl PairingService {
                             signature: signature.into(),
                         },
                         approved_at: now,
+                        started: false,
                         outcome: PaymentState::Unresolved,
                     },
                     now,
