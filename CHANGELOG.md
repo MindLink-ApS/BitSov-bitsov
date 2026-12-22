@@ -221,6 +221,13 @@ also live on the corresponding GitHub pre-release pages.
 - Issuing an invite now admits the invited node at the payment gate at once,
   not only at the transport. On a `whitelist` node its first paid messages were
   refused until the inviter restarted.
+- `GET /api/v1/peers` and `GET /api/v1/peers/{id}` (and the add and update
+  answers) gain an optional `proven_ln_pubkey`: the contact's Lightning node
+  key, present only while both the contact's identity-signed binding and the
+  key's own proof naming that contact were received in its latest
+  announcement and are for the same key. It is absent in every other case,
+  so an app can name the person a bill pays only when its payee key equals
+  it. See `docs/v2/API_PAYMENTS.md`.
 
 ## [0.3.0-rc25] — 2026-11-22
 
