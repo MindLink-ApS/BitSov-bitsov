@@ -158,3 +158,105 @@ impl PairingFile {
             })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spend_budget::{Charge, GrantTerms};
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn grant(op_id: &str) -> SpendGrant {
+        SpendGrant {
+            op_id: op_id.into(),
+            client_id: "app".into(),
+            scopes: vec![crate::auth::Scope::Spend],
+            granted_at: NOW,
+            expires_at: NOW + 3_600,
+            identity_fingerprint: "node".into(),
+            epoch: 1,
+            granted_by: "test".into(),
+            budget: Some(GrantBudget::from_terms(&GrantTerms::new(1_000_000))),
+            owner_approval: None,
+            ended: None,
+        }
+    }
+
+    /// Reserve `msat` under `id`, and settle it at `paid` if that is known.
+    fn spend(file: &mut PairingFile, grant: usize, id: &str, msat: u64, paid: Option<u64>) {
+        let budget = file.grants[grant].budget.as_mut().unwrap();
+        let charge = Charge { recipient: "peer".into(), amount_msat: msat };
+        budget.reserve_at(&[charge], NOW).unwrap();
+        match paid {
+            Some(paid) => budget.resolve("peer", msat, paid),
+            None => {
+                budget.pending.insert(id.into(), [("peer".to_string(), msat)].into());
+            }
+        }
+    }
+
+    fn day(file: &PairingFile, now: i64) -> u64 {
+        file.messages_since(now - 86_400)
+    }
+
+    #[test]
+    fn every_msat_counts_once_while_a_budget_lives_and_after() {
+        let mut file = PairingFile { grants: vec![grant("one")], ..Default::default() };
+        spend(&mut file, 0, "a", 1_000, Some(700));
+        spend(&mut file, 0, "b", 2_000, None);
+        for _ in 0..3 {
+            assert_eq!(day(&file, NOW), 2_700, "noted or not, written or not");
+            file.note_box_spend(NOW);
+        }
+        // Read back, as after a restart.
+        let mut file: PairingFile = serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
+        file.seed_box_spend();
+        assert_eq!(day(&file, NOW), 2_700);
+        // The open payment turns out cheaper.
+        let budget = file.grants[0].budget.as_mut().unwrap();
+        budget.pending.clear();
+        budget.resolve("peer", 2_000, 300);
+        file.note_box_spend(NOW);
+        assert_eq!(day(&file, NOW), 1_000);
+        // Dropped with something still open: that counts as spent.
+        spend(&mut file, 0, "c", 500, None);
+        file.revoke_grants(None);
+        assert_eq!(day(&file, NOW), 1_500);
+        file.grants.clear();
+        file.note_box_spend(NOW);
+        assert_eq!(day(&file, NOW), 1_500);
+        // It ages out of the day, and stays for the week.
+        assert_eq!(day(&file, NOW + 86_400 + STEP_SECS), 0);
+        assert_eq!(file.messages_since(NOW + 86_400 + STEP_SECS - 7 * 86_400), 1_500);
+        // A clock that jumps ahead and comes back finds it again.
+        file.note_box_spend(NOW + 20 * 86_400);
+        assert_eq!(day(&file, NOW), 1_500);
+    }
+
+    /// A held amount that moves to the next budget is not counted again.
+    #[test]
+    fn a_moved_payment_counts_once() {
+        let mut file = PairingFile { grants: vec![grant("old"), grant("new")], ..Default::default() };
+        spend(&mut file, 0, "a", 1_000, Some(1_000));
+        spend(&mut file, 0, "b", 2_000, None);
+        file.note_box_spend(NOW);
+        let moved = file.grants[0].budget.as_mut().unwrap().take_open_payments();
+        file.grants[1].budget.as_mut().unwrap().accept_open_payments(moved);
+        assert_eq!(day(&file, NOW), 3_000);
+        let old = file.grants[0].budget.take().unwrap();
+        file.box_spend.close("old", &old, NOW);
+        file.grants.remove(0);
+        file.note_box_spend(NOW);
+        assert_eq!(day(&file, NOW), 3_000);
+    }
+
+    #[test]
+    fn a_reservation_counts_for_ten_minutes_even_if_released() {
+        let mut spend = BoxSpend::default();
+        spend.reserved("a", 700, NOW);
+        spend.reserved("b", 300, NOW + 60);
+        spend.unreserved("b");
+        assert_eq!(spend.reserved_since(NOW + 599 - TEN_MINUTES), 700);
+        assert_eq!(spend.reserved_since(NOW + 600 - TEN_MINUTES), 0);
+    }
+}
