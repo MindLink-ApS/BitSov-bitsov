@@ -175,7 +175,7 @@ pub(super) fn required_request_id(id: Option<&str>) -> Result<String, ApiError> 
 
 fn failure_text(route: &str) -> String {
     match route {
-        "pay" => "invoice payment failed before settlement".into(),
+        "pay" | "pay_approved" => "invoice payment failed before settlement".into(),
         _ => format!("{route} payment failed before settlement"),
     }
 }
@@ -343,6 +343,59 @@ where
             super::resolve_payment(guard, &op.recipient, &Ok(details.clone()));
             conclude(state, &ident, &op, &pending, details, false).await
         }
+    }
+}
+
+/// What the ledger proves about one operation.
+pub(super) enum Outcome {
+    Settled(DirectPaymentResponse),
+    /// A positive backend failure.
+    Failed,
+    /// Dispatched or about to be; not final.
+    Unknown(DirectPaymentResponse),
+}
+
+/// Look one operation up, asking the backend if it is not final yet. `None`:
+/// nothing was ever recorded under this id. Never dispatches.
+pub(super) async fn recorded(
+    state: &Arc<AppState>,
+    route: &'static str,
+    caller: &Caller,
+    request_id: &str,
+    mut op: Dispatch,
+) -> Result<Option<Outcome>, ApiError> {
+    let scope = caller.scope();
+    let ident = Ident {
+        route,
+        key: format!("{route}:{scope}:{request_id}"),
+        request_id: request_id.into(),
+    };
+    let read = || state.storage.get_channel_open_operation(&ident.key);
+    let Some(row) = read().await.map_err(storage)? else {
+        return Ok(None);
+    };
+    op.fingerprint["caller"] = scope.into();
+    let hash = hex::encode(Sha256::digest(serde_json::to_vec(&op.fingerprint).map_err(storage)?));
+    match replay(state, row, &ident, &op, &hash).await {
+        Ok((_, Json(body))) => {
+            let body: DirectPaymentResponse = serde_json::from_value(body).map_err(storage)?;
+            Ok(Some(if body.status == STATUS_SETTLED {
+                Outcome::Settled(body)
+            } else {
+                Outcome::Unknown(body)
+            }))
+        }
+        // Only the final record says that it failed; any other error is not
+        // an answer.
+        Err(error) => match read().await.map_err(storage)? {
+            Some(row) if row.state == CHANNEL_OPEN_OPENED && row.request_hash == hash => {
+                match row.result.as_deref().map(serde_json::from_slice::<Receipt>) {
+                    Some(Ok(Receipt::Failed { .. })) => Ok(Some(Outcome::Failed)),
+                    _ => Err(error),
+                }
+            }
+            _ => Err(error),
+        },
     }
 }
 
@@ -561,7 +614,7 @@ async fn settle_briefly(
 /// The backend's final word on an outgoing payment, if it has one. An
 /// incoming record under the same hash (a self-payment's invoice, or someone
 /// else paying it) is not proof that this payment settled.
-async fn terminal_outgoing(state: &AppState, payment_hash: &str) -> Option<PaymentDetails> {
+pub(super) async fn terminal_outgoing(state: &AppState, payment_hash: &str) -> Option<PaymentDetails> {
     let details = tokio::time::timeout(
         STATUS_READ_TIMEOUT,
         state.lightning.get_payment_status(payment_hash),

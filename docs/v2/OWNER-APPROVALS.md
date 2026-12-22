@@ -459,7 +459,8 @@ requester at its epoch, and that no owner key was added or removed in the last
 3 days on **any** start (HTTP 409 `approval_key_cooldown`). The limits are
 those of every weekly budget. With two or more owner devices nothing is marked
 and a different device must approve; a self-marked operation can only be
-approved by its requester, and no kind but `weekly_budget` and `first_contact`
+approved by its requester, and no kind but `weekly_budget`, `first_contact` and
+`pay_invoice`
 (next section) is ever self-approved (HTTP 403).
 A self-approved budget opens windows only while its device is still the only
 owner device and no key-change pause is running, and the window it already
@@ -512,6 +513,9 @@ POST /pair/approval/{op_id}/approve
 ```
 
 It takes only an operation the node marked `self_approval`: the caller's own
+`weekly_budget`, `first_contact` or `pay_invoice`, on a box with exactly one
+owner device.
+The signed bytes, the limits and the checks at request and at signature are
 `weekly_budget` or `first_contact` (and the invite kinds of the next section),
 on a box with exactly one owner device. The signed bytes, the limits and the checks at request and at signature are
 those of the two sections above, run by the same code.
@@ -642,6 +646,123 @@ Listing needs no signature: `GET /invites` takes `read`.
 `daily_msat`, `per_call_max_msat`, `until`, `set_by`, `set_at`,
 `remaining_msat` (daily), and for a weekly budget `weekly_msat` and
 `weekly_remaining_msat`. Pairing storage is **v9**.
+
+### Paying one invoice
+
+`owner_device_approval_pay_invoice_v1` advertises the `pay_invoice` kind. Every
+budget above pays messages and calls only. This kind pays one invoice, once, and
+approving it is what pays it. Only an app on the box's own machine may ask (a
+`--local-owner-device` start, a pairing without a tunnel key; otherwise HTTP 403
+`local_app_required`).
+
+```http
+POST /pair/approval-request
+{"kind":"pay_invoice","terms":{"invoice":"<BOLT11>","max_fee_msat":5000}}
+```
+
+The node reads the amount, payee, hash and expiry from the invoice itself.
+`max_fee_msat` is optional and can only lower the node's own routing-fee
+ceiling. Where the limit for one payment leaves less than that ceiling, the node
+lowers it, but never below the smallest ceiling it uses (5 sats by default). The
+answer has the usual fields and `payment`:
+
+```json
+{"payment_hash":"…","payee":"…","amount_msat":400000,"max_fee_msat":5000,
+ "max_total_msat":405000,"invoice_expires_at":1766400000}
+```
+
+In the signed message `grant_op`, `budget_msat`, `per_call_max_msat` and
+`window_secs` are `-`, `recipient` is the payee's Lightning key and
+`max_total_msat` is the most the payment can cost. After `expires_at` follow:
+
+```text
+payment_amount_msat:400000
+payment_max_fee_msat:5000
+payment_hash:<64 hex>
+payment_expires_at:<Unix seconds>
+self_approval:true
+```
+
+`self_approval:true` is there when the box's only owner device asked. It then
+approves with `POST /pair/approval/{op_id}/approve` on the local API; on a box
+with more owner devices, another one approves over its tunnel. A signature is
+needed every time, and nothing stands afterwards.
+For three days after an owner key was added or removed no payment can be asked for
+or approved, by any device (HTTP 409 `approval_key_cooldown`).
+`GET /pair/device-keys` says until when (`self_approval_cooldown_until`, Unix
+seconds). The key a box is set up with is not a change. The three days count
+only while the node runs, so that time moves on while the computer sleeps or is
+off. A box set up before version 0.3.0-rc27 has no record of its key: its first
+start with rc27 or later begins the same three days, once.
+
+The approval answers with the operation and `result`, the body
+`POST /payments/pay` gives: HTTP 200 with `status: settled`, or HTTP 202 with
+`status: in_flight`. `GET /pair/approval/{op_id}` answers the same later, also
+after a restart, with `status: failed` once it is proven that nothing was paid.
+The pairing that asked and the one that approved read `result` with `read`;
+nobody else reads it. Approving again never pays again: it answers what
+became of the payment. After a failed payment it is refused with
+`approval_used`; ask for a new approval.
+
+Asking is refused, before anything is signed, with:
+
+| HTTP | `reason` |
+|---|---|
+| 400 | `payment_invoice_invalid`, `payment_no_amount`, `payment_invoice_expired`, `payment_own_invoice`, `payment_wrong_network` |
+| 409 | `payment_unresolved`: an earlier payment has no final outcome yet; `open_op_id` names it if it is yours, `unknown_from` (Unix seconds) is the earliest it can end as unknown |
+| 409 | `payment_invoice_used`: the wallet tried this invoice before; ask for a new one |
+| 409 | `payment_already_made`: this invoice was paid |
+| 409 | `payment_limit_per_payment`, `payment_limit_10_minutes`, `payment_limit_daily`, `payment_limit_weekly` |
+
+The same checks run again, with the record, when the signature arrives.
+
+**One payment at a time.** A payee can hold a payment for a long time. Until the
+wallet reports that it settled or failed, its amount stays reserved and no other
+invoice can be approved, however long that takes. Messages and calls go on.
+
+A wallet that does not know a payment proves nothing. The wallet sends first and
+writes its own record second (`vendor/ldk-node/src/payment/bolt11.rs`: `send`
+calls `pay_for_bolt11_invoice`, then `payment_store.insert`). A stop in between
+loses the record for good, because a later settlement only updates one that
+exists (`event.rs`, `PaymentSent`). So "not known" must never be read as "not
+paid". `failed` needs positive proof: the wallet reported a failure or refused
+before sending, or the node's own mark, saved before the wallet is asked, shows
+that it never was.
+
+If the node stopped after that mark and the wallet does not know the payment, the
+node reports `in_flight` and does not guess. It ends such a payment as
+`status: unknown` once the wallet is ready, still does not know it, and the
+invoice expired more than 14 days ago: a payment can be held for about a week
+after that and count for another. Nothing is sent again, and new payments work
+from then on. `unknown` is not `failed`: the recipient can tell whether the money
+arrived.
+
+**One total for the box.** Per ten minutes, day and week, settled payments,
+messages and calls count together, over all pairings, against the box's spend
+bounds: 1,000, 2,500 and 17,500 sats, and at most 2,500 sats for one payment,
+unless the owner raised them in `[spend]` (`GET /pair/grant` reports them as
+`spend_bounds`). With the defaults the ten-minute one is the one a payment meets
+first. The node keeps this record itself, so it survives restarts and budgets
+that end or are replaced. Spending counts for its period and up to ten minutes
+longer. What a message or a call would cost beyond the total is refused with HTTP
+409 `budget_exceeded` and `box_limit_10_minutes`, `box_limit_daily` or
+`box_limit_weekly`. That is the owner's limit, not a fault: nothing was sent or
+paid, and there is room again as earlier spending ages.
+
+A payment that is not settled yet does not count against messages; otherwise a
+payee could stop them by holding it. It counts from the moment it settles. So the
+total, the weekly one included, can be passed by at most that one unsettled
+payment.
+
+**Going back to an older version.** Once a payment was approved, the pairing
+store (`pairing/clients.json`) is written as version 10. An older node refuses to
+start with it, and says that the store was written by a newer node and to upgrade.
+It would otherwise forget which payment is still open and which invoices were
+paid. Go back up to a current version; removing the file instead means pairing
+every app again. The store returns to version 9 by itself when no payment is on
+record any more: 30 days after the last one settled, or a day after it was
+approved if it failed. A box on which no payment was ever approved is not
+affected.
 
 ## Boundaries and fallback
 

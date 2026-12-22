@@ -219,6 +219,22 @@ also live on the corresponding GitHub pre-release pages.
   paired token does not. Any other operation, a pairing that has a tunnel key,
   and a start without the flag are refused (HTTP 403 with a `reason`). The
   tunnel route is unchanged.
+- An app on its box's own machine can pay an invoice
+  (`owner_device_approval_pay_invoice_v1`). It asks with
+  `{"kind":"pay_invoice","terms":{"invoice":…}}`; the node reads the invoice and
+  states amount, fee ceiling, payee, hash and expiry; the owner device signs
+  that, and `POST /pair/approval/{op_id}/approve` pays it, once. Before, no
+  approval such a box can give paid an invoice. One payment can be open at a
+  time, and one of unknown outcome is never paid again.
+- Once such a payment settled, payments, messages and calls share one total per
+  ten minutes, day and week for the whole box. New `budget_exceeded` reasons:
+  `box_limit_10_minutes`, `box_limit_daily`, `box_limit_weekly`. A payment that
+  has not settled never holds back messages, so the total can be passed by at
+  most that one payment.
+- One-way step: after the first approved payment the pairing store is version
+  10. An older node refuses to start with it and asks to upgrade, instead of
+  forgetting open and paid invoices. Boxes that never approved a payment keep
+  version 9 (see `docs/v2/OWNER-APPROVALS.md`).
 - That same app can create, accept and cancel invites
   (`owner_device_approval_local_invites_v1`), so two people who each run a box
   from their own computer can add each other. `POST /pair/approval-request`

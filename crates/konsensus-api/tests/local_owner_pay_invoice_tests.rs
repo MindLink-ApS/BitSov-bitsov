@@ -1,0 +1,948 @@
+//! `pay_invoice`: one invoice, approved once by the owner device of the app on
+//! the box's own machine, paid once, inside the box's one total.
+#![allow(dead_code)]
+mod common;
+#[path = "common/local_owner.rs"]
+mod local_owner;
+use axum::http::StatusCode;
+use konsensus_api::pairing::approved_payment::PaymentState;
+use konsensus_api::spend_budget::{Charge, Reservation};
+use konsensus_api::pairing;
+use konsensus_core::traits::lightning::{
+    Invoice, LightningError, LightningProvider, PaymentDetails, PaymentDirection, PaymentStatus,
+};
+use konsensus_lightning::shared_mock::SharedMockProvider;
+use konsensus_storage::{ChannelOpenOperation, Storage};
+use local_owner::*;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+const START: u64 = 10_000_000;
+const PRICE: u64 = 400_000;
+
+/// What the wallet does with a payment.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Settles,
+    /// On its way; the payee holds it.
+    Held,
+    Fails,
+    /// The wallet's answer is lost after it may have sent.
+    AnswerLost,
+    /// Refused before anything left.
+    NotSent,
+}
+
+struct Wallet {
+    own: SharedMockProvider,
+    mode: Mutex<Mode>,
+    /// Every dispatch: payment hash and fee ceiling.
+    sent: Mutex<Vec<(String, u64)>>,
+    known: Mutex<HashMap<String, (u64, PaymentStatus)>>,
+    /// What the box had on disk when it asked this wallet to pay.
+    seen: Mutex<Option<OnDisk>>,
+    /// The box's store and payment ledger, to look at while it pays.
+    watch: Mutex<Option<(std::path::PathBuf, Arc<dyn Storage>)>>,
+    /// Hold the box between recording an approval and its ledger entry.
+    hold: AtomicBool,
+    /// The wallet is not ready, or cannot answer about a payment.
+    down: AtomicBool,
+    mute: AtomicBool,
+    held: tokio::sync::Notify,
+    go_on: tokio::sync::Notify,
+}
+
+/// The pairing store and the ledger entry of the approved payment.
+#[derive(Clone)]
+struct OnDisk {
+    store: Vec<u8>,
+    row: Option<ChannelOpenOperation>,
+}
+
+impl OnDisk {
+    async fn read(store: &std::path::Path, ledger: &Arc<dyn Storage>) -> Self {
+        let bytes = std::fs::read(store).unwrap();
+        let file: Value = serde_json::from_slice(&bytes).unwrap();
+        let op = &file["approved_payments"][0]["approval"]["operation"];
+        let key = format!("pay_approved:client:{}:{}", op["client_id"].as_str().unwrap(), op["op_id"].as_str().unwrap());
+        Self { store: bytes, row: ledger.get_channel_open_operation(&key).await.unwrap() }
+    }
+}
+
+impl Wallet {
+    fn set(&self, mode: Mode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+
+    fn sent(&self) -> usize {
+        self.sent.lock().unwrap().len()
+    }
+
+    /// The payee settles, or lets go of, everything it holds.
+    fn finish(&self, status: PaymentStatus) {
+        for (_, known) in self.known.lock().unwrap().values_mut() {
+            if *known == PaymentStatus::InFlight {
+                *known = status;
+            }
+        }
+    }
+
+    fn details(hash: &str, amount_msat: u64, status: PaymentStatus) -> PaymentDetails {
+        PaymentDetails {
+            payment_hash: hash.into(),
+            preimage: (status == PaymentStatus::Settled).then(|| "cc".repeat(32)),
+            amount_msat,
+            status,
+            direction: PaymentDirection::Outgoing,
+            timestamp: 1,
+            memo: None,
+            fee_msat: Some(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl LightningProvider for Wallet {
+    async fn create_invoice(&self, amount: u64, memo: &str, expiry: u32) -> Result<Invoice, LightningError> {
+        self.own.create_invoice(amount, memo, expiry).await
+    }
+    async fn get_node_pubkey(&self) -> Option<String> {
+        self.own.get_node_pubkey().await
+    }
+    async fn pay_invoice(&self, _: &str) -> Result<PaymentDetails, LightningError> {
+        unreachable!("always with a fee ceiling")
+    }
+    async fn keysend(&self, _: &str, _: u64, _: Option<&str>) -> Result<PaymentDetails, LightningError> {
+        unreachable!()
+    }
+    async fn pay_invoice_with_fee_limit(&self, bolt11: &str, fee: u64) -> Result<PaymentDetails, LightningError> {
+        let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
+        let hash = invoice.payment_hash().to_string();
+        let amount = invoice.amount_milli_satoshis().unwrap();
+        self.sent.lock().unwrap().push((hash.clone(), fee));
+        let watch = self.watch.lock().unwrap().clone();
+        if let Some((store, ledger)) = watch {
+            let seen = OnDisk::read(&store, &ledger).await;
+            *self.seen.lock().unwrap() = Some(seen);
+        }
+        // Long enough for a second request to arrive meanwhile.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let mode = *self.mode.lock().unwrap();
+        let status = match mode {
+            Mode::NotSent => return Err(LightningError::PaymentNotDispatched("no route".into())),
+            Mode::Settles => PaymentStatus::Settled,
+            Mode::Held | Mode::AnswerLost => PaymentStatus::InFlight,
+            Mode::Fails => PaymentStatus::Failed,
+        };
+        self.known.lock().unwrap().insert(hash.clone(), (amount, status));
+        if mode == Mode::AnswerLost {
+            return Err(LightningError::Connection("answer lost".into()));
+        }
+        Ok(Self::details(&hash, amount, status))
+    }
+    async fn get_payment_status(&self, hash: &str) -> Result<PaymentDetails, LightningError> {
+        if self.mute.load(Ordering::SeqCst) {
+            return Err(LightningError::Connection("no answer".into()));
+        }
+        let known = self.known.lock().unwrap().get(hash).copied();
+        known
+            .map(|(amount, status)| Self::details(hash, amount, status))
+            .ok_or_else(|| LightningError::PaymentNotFound(hash.into()))
+    }
+    async fn get_balance_msat(&self) -> Result<u64, LightningError> {
+        Ok(START)
+    }
+    async fn is_available(&self) -> bool {
+        true
+    }
+    async fn money_ready(&self) -> bool {
+        // The box asks this again after it recorded the approval, before it
+        // writes the ledger entry.
+        let recorded = self.watch.lock().unwrap().as_ref().is_some_and(|(store, _)| {
+            std::fs::read_to_string(store).unwrap().contains("approved_payments")
+        });
+        if recorded && self.hold.swap(false, Ordering::SeqCst) {
+            self.held.notify_one();
+            self.go_on.notified().await;
+        }
+        !self.down.load(Ordering::SeqCst)
+    }
+}
+
+struct Home {
+    mac: Mac,
+    wallet: Arc<Wallet>,
+    payee: SharedMockProvider,
+}
+
+impl Home {
+    async fn new() -> Self {
+        Self::of(Mac::new().await)
+    }
+
+    async fn with_window() -> Self {
+        Self::of(Mac::new().await.with_window().await)
+    }
+
+    fn of(mac: Mac) -> Self {
+        let dir = mac.dir.path().to_owned();
+        let mock = |name: &str| SharedMockProvider::new(&dir.join(format!("{name}.db")), name, START).unwrap();
+        let wallet = Arc::new(Wallet {
+            own: mock("own"),
+            mode: Mutex::new(Mode::Settles),
+            sent: Default::default(),
+            known: Default::default(),
+            seen: Default::default(),
+            watch: Default::default(),
+            hold: Default::default(),
+            down: Default::default(),
+            mute: Default::default(),
+            held: Default::default(),
+            go_on: Default::default(),
+        });
+        let payee = mock("payee");
+        let mut this = Self { mac, wallet, payee };
+        this.connect(None);
+        this
+    }
+
+    /// Give the box its wallet, and `storage` if it is not the one it has.
+    fn connect(&mut self, storage: Option<Arc<dyn konsensus_storage::Storage>>) {
+        let mut state = (*self.mac.state).clone();
+        state.lightning = self.wallet.clone();
+        // The backend whose fees are believed.
+        state.lightning_backend = "ldk".into();
+        if let Some(storage) = storage {
+            state.storage = storage;
+        }
+        self.mac.state = Arc::new(state);
+    }
+
+    /// Stop and start the node: same files, same wallet, same database.
+    fn restart(&mut self) {
+        let storage = self.mac.state.storage.clone();
+        self.mac.start(true);
+        self.connect(Some(storage));
+    }
+
+    fn store(&self) -> std::path::PathBuf {
+        self.mac.svc.dir().join("clients.json")
+    }
+
+    /// Start again from what was on disk when the box stopped.
+    async fn start_from(&mut self, disk: &OnDisk) {
+        std::fs::write(self.store(), &disk.store).unwrap();
+        self.mac.start(true);
+        self.connect(None);
+        if let Some(row) = &disk.row {
+            assert!(self.mac.state.storage.insert_channel_open_operation(row).await.unwrap());
+        }
+    }
+
+    fn watch(&self) {
+        *self.wallet.watch.lock().unwrap() = Some((self.store(), self.mac.state.storage.clone()));
+    }
+
+    /// Change the pairing store while the node is stopped, as time would.
+    fn edit_store(&mut self, edit: impl FnOnce(&mut Value)) {
+        let path = self.store();
+        let mut store: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        edit(&mut store);
+        std::fs::write(&path, store.to_string()).unwrap();
+        self.restart();
+    }
+
+    /// The one settled payment cost `msat`, `ago` seconds ago.
+    fn settled(&mut self, msat: u64, ago: i64) {
+        let at = chrono::Utc::now().timestamp() - ago;
+        self.edit_store(|store| {
+            let payment = &mut store["approved_payments"][0];
+            assert_eq!(payment["outcome"]["state"], "settled", "{payment}");
+            payment["approved_at"] = json!(at);
+            payment["outcome"] = json!({"state":"settled","spent_msat":msat,"at":at});
+        });
+    }
+
+    async fn invoice(&self, amount_msat: u64) -> String {
+        self.payee.create_invoice(amount_msat, "please", 600).await.unwrap().bolt11
+    }
+
+    async fn ask(&self, invoice: &str, max_fee_msat: Option<u64>) -> (StatusCode, Value) {
+        let mut request = json!({"kind":"pay_invoice","terms":{"invoice":invoice}});
+        if let Some(fee) = max_fee_msat {
+            request["terms"]["max_fee_msat"] = json!(fee);
+        }
+        self.mac.ask(&self.mac.token().await, request).await
+    }
+
+    /// Ask for a fresh invoice, approve it, and return the operation with the answer.
+    async fn pay(&self, amount_msat: u64, max_fee_msat: u64) -> (Value, StatusCode, Value) {
+        let (status, op) = self.ask(&self.invoice(amount_msat).await, Some(max_fee_msat)).await;
+        assert_eq!(status, StatusCode::OK, "{op}");
+        let (status, body) = self.mac.approve(&op).await;
+        (op, status, body)
+    }
+
+    async fn read(&self, op: &Value) -> Value {
+        let path = format!("/api/v1/pair/approval/{}", op["op_id"].as_str().unwrap());
+        let (status, body) = self.mac.call(&self.mac.token().await, "GET", &path, json!(null)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["result"].clone()
+    }
+
+    async fn refused(&self, amount_msat: u64, max_fee_msat: u64, reason: &str) {
+        let (status, body) = self.ask(&self.invoice(amount_msat).await, Some(max_fee_msat)).await;
+        assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some(reason)), "{body}");
+    }
+
+    /// A message reserves what it may cost, as every send does.
+    fn message(&self, msat: u64) -> Result<Reservation, &'static str> {
+        let epoch = self.mac.svc.device_keys_for(&self.mac.client)[0].epoch;
+        let charge = Charge { recipient: PEER.into(), amount_msat: msat };
+        self.mac.svc.reserve_spend(&self.mac.client, epoch, vec![charge]).map_err(|e| e.reason())
+    }
+
+    fn outcome(&self, op: &Value) -> PaymentState {
+        self.mac.svc.approved_payment(op["op_id"].as_str().unwrap()).unwrap().outcome
+    }
+}
+
+fn reason(answer: &(StatusCode, Value)) -> (StatusCode, &str) {
+    (answer.0, answer.1["reason"].as_str().unwrap_or(""))
+}
+
+#[tokio::test]
+async fn one_signature_pays_one_invoice_once() {
+    let home = Home::with_window().await;
+    let window = home.mac.svc.snapshot().grants;
+    let invoice = home.invoice(PRICE).await;
+    let (status, op) = home.ask(&invoice, None).await;
+    assert_eq!(status, StatusCode::OK, "{op}");
+    assert_eq!(home.wallet.sent(), 0, "asking pays nothing");
+    let parsed: lightning_invoice::Bolt11Invoice = invoice.parse().unwrap();
+    let hash = parsed.payment_hash().to_string();
+    let payee = home.payee.get_node_pubkey().await.unwrap();
+    let expires = parsed.expires_at().unwrap().as_secs();
+    assert_eq!(
+        op["payment"],
+        json!({"payment_hash":hash,"payee":payee,"amount_msat":PRICE,"max_fee_msat":5000,
+            "max_total_msat":PRICE + 5000,"invoice_expires_at":expires})
+    );
+    let message = op["approval_message"].as_str().unwrap();
+    for line in [
+        "\nkind:pay_invoice\n",
+        "\ngrant_op:-\n",
+        "\nmax_total_msat:405000\n",
+        &format!("\nrecipient:{payee}\n"),
+    ] {
+        assert!(message.contains(line), "{line:?} in {message}");
+    }
+    let tail = format!(
+        "\npayment_amount_msat:400000\npayment_max_fee_msat:5000\npayment_hash:{hash}\
+         \npayment_expires_at:{expires}\nself_approval:true"
+    );
+    assert!(message.ends_with(&tail), "{message}");
+
+    let (status, paid) = home.mac.approve(&op).await;
+    assert_eq!(status, StatusCode::OK, "{paid}");
+    assert_eq!(paid["status"], "consumed", "{paid}");
+    assert_eq!(paid["result"]["status"], "settled", "{paid}");
+    assert_eq!(paid["result"]["payment_hash"], json!(hash));
+    assert_eq!(*home.wallet.sent.lock().unwrap(), [(hash.clone(), 5000)], "that hash, under the signed ceiling");
+
+    // Approved again, or asked for again: it is paid already.
+    let (status, again) = home.mac.approve(&op).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["result"]["preimage"], paid["result"]["preimage"]);
+    let answer = home.ask(&invoice, None).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_already_made"));
+    assert_eq!(home.read(&op).await["status"], "settled");
+    assert_eq!(home.wallet.sent(), 1);
+
+    // The messaging window is as it was, and still pays no invoice.
+    assert_eq!(home.mac.svc.snapshot().grants, window);
+    let body = json!({"bolt11": home.invoice(1_000).await, "request_id": "again"});
+    let answer = home.mac.call(&home.mac.token().await, "POST", "/api/v1/payments/pay", body).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "messaging_grant"));
+    let audit = home.mac.audit();
+    assert!(audit.contains("pair.owner_approved") && audit.contains("pay_approved"));
+    assert!(!audit.contains(&invoice), "no invoice in the audit log");
+}
+
+#[tokio::test]
+async fn two_approvals_at_once_pay_once() {
+    let home = Home::new().await;
+    let (_, op) = home.ask(&home.invoice(PRICE).await, None).await;
+    let answers = tokio::join!(home.mac.approve(&op), home.mac.approve(&op), home.mac.approve(&op));
+    for (status, body) in [answers.0, answers.1, answers.2] {
+        assert!(status == StatusCode::OK || status == StatusCode::ACCEPTED, "{status} {body}");
+    }
+    assert_eq!(home.wallet.sent(), 1);
+    assert_eq!(home.read(&op).await["status"], "settled");
+}
+
+/// Every number is signed, by the enrolled key and no other.
+#[tokio::test]
+async fn only_the_exact_signed_text_pays() {
+    let home = Home::new().await;
+    let (_, op) = home.ask(&home.invoice(PRICE).await, None).await;
+    let (_, other) = home.ask(&home.invoice(PRICE).await, None).await;
+    let token = home.mac.token().await;
+    let text = op["approval_message"].as_str().unwrap().to_owned();
+    let field = |name: &str| op["payment"][name].as_str().unwrap().to_owned();
+    let expires = format!("payment_expires_at:{}", op["payment"]["invoice_expires_at"]);
+    let mut forged = vec![
+        text.replace("payment_amount_msat:400000", "payment_amount_msat:1000"),
+        text.replace("payment_max_fee_msat:5000", "payment_max_fee_msat:1"),
+        text.replace("max_total_msat:405000", "max_total_msat:1000"),
+        text.replace(&field("payment_hash"), &"ab".repeat(32)),
+        text.replace(&field("payee"), &format!("02{}", "ab".repeat(32))),
+        text.replace(&expires, "payment_expires_at:9999999999"),
+        text.replace("\nself_approval:true", ""),
+    ];
+    assert!(forged.iter().all(|f| *f != text));
+    forged.push(other["approval_message"].as_str().unwrap().into());
+    for forged in &forged {
+        let signature = sign(&home.mac.device, forged);
+        let (status, body) = home.mac.approve_as(&token, &op, &home.mac.key_id, &signature).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    let (status, _) = home.mac.approve_as(&token, &op, &home.mac.key_id, &sign(&p256(), &text)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(home.wallet.sent(), 0);
+    assert!(home.mac.svc.snapshot().approved_payments.is_empty());
+    assert_eq!(home.mac.approve(&op).await.0, StatusCode::OK, "still good for the real signature");
+}
+
+#[tokio::test]
+async fn what_cannot_be_paid_is_refused_before_anything_is_signed() {
+    let mut home = Home::new().await;
+    let own = home.wallet.create_invoice(PRICE, "me", 600).await.unwrap().bolt11;
+    let expired = home.payee.create_invoice(PRICE, "old", 1).await.unwrap().bolt11;
+    tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+    for (invoice, why) in [
+        ("lnbcrt-nonsense".to_owned(), "payment_invoice_invalid"),
+        ("x".repeat(5_000), "payment_invoice_invalid"),
+        (amountless_invoice(), "payment_no_amount"),
+        (expired, "payment_invoice_expired"),
+        (own, "payment_own_invoice"),
+    ] {
+        let answer = home.ask(&invoice, None).await;
+        assert_eq!(reason(&answer), (StatusCode::BAD_REQUEST, why), "{}", answer.1);
+    }
+    // More than one payment may cost, and more than ten minutes may.
+    home.refused(2_500_001, 0, "payment_limit_per_payment").await;
+    home.refused(1_000_001, 0, "payment_limit_10_minutes").await;
+    home.refused(995_001, 5_000, "payment_limit_10_minutes").await;
+    // The caller never raises the ceiling. The box lowers it only while an
+    // ordinary route still fits; then only the ten minutes object here.
+    let (_, op) = home.ask(&home.invoice(PRICE).await, Some(1_000_000)).await;
+    assert_eq!(op["payment"]["max_fee_msat"], 5_000);
+    home.refused(2_495_001, 1_000_000, "payment_limit_per_payment").await;
+    home.refused(2_494_000, 1_000_000, "payment_limit_10_minutes").await;
+
+    let mut state = (*home.mac.state).clone();
+    state.introduction = konsensus_api::handlers::introduction::IntroductionSettings::fixed(Some("signet"), None);
+    home.mac.state = Arc::new(state);
+    let answer = home.ask(&home.invoice(PRICE).await, None).await;
+    assert_eq!(reason(&answer), (StatusCode::BAD_REQUEST, "payment_wrong_network"));
+    assert_eq!(home.wallet.sent(), 0);
+}
+
+/// The same checks run again when the signature arrives, on the box's own
+/// record, whatever the wallet remembers.
+#[tokio::test]
+async fn what_changed_since_asking_is_checked_at_the_signature() {
+    use konsensus_api::pairing::{approval::ApprovalRequest, approved_payment::PaymentTerms, PairingError};
+    let home = Home::new().await;
+    // The invoice runs out while the person thinks about it.
+    let short = home.payee.create_invoice(PRICE, "quick", 2).await.unwrap().bolt11;
+    let (status, op) = home.ask(&short, None).await;
+    assert_eq!(status, StatusCode::OK, "{op}");
+    tokio::time::sleep(std::time::Duration::from_millis(3_100)).await;
+    let answer = home.mac.approve(&op).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_invoice_expired"), "{}", answer.1);
+    assert_eq!(home.wallet.sent(), 0);
+
+    // Asked for twice, paid once, and the wallet has forgotten it.
+    let invoice = home.invoice(1_000).await;
+    let (_, first) = home.ask(&invoice, Some(0)).await;
+    let (_, second) = home.ask(&invoice, Some(0)).await;
+    assert_eq!(home.mac.approve(&first).await.0, StatusCode::OK);
+    home.wallet.known.lock().unwrap().clear();
+    let answer = home.mac.approve(&second).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_already_made"), "{}", answer.1);
+    let answer = home.ask(&invoice, Some(0)).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_already_made"), "{}", answer.1);
+    assert_eq!(home.wallet.sent(), 1);
+
+    // The limit for one payment holds in the box's own rules too.
+    let epoch = home.mac.svc.device_keys_for(&home.mac.client)[0].epoch;
+    let terms = PaymentTerms {
+        payment_hash: "ab".repeat(32),
+        payee: format!("02{}", "ab".repeat(32)),
+        amount_msat: 2_500_001,
+        max_fee_msat: 0,
+        max_total_msat: 2_500_001,
+        invoice_expires_at: chrono::Utc::now().timestamp() + 600,
+    };
+    let request = ApprovalRequest::PayInvoice { invoice, max_fee_msat: Some(0) };
+    let refused = home.mac.svc.request_payment_approval(&home.mac.client, epoch, request, terms).unwrap_err();
+    assert!(matches!(refused, PairingError::PaymentRefused("payment_limit_per_payment")), "{refused:?}");
+}
+
+/// Only the app on the box's own machine, on a start with its owner device.
+#[tokio::test]
+async fn nobody_else_can_ask() {
+    let mut home = Home::new().await;
+    let key = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
+    let public = hex::encode(key.verifying_key().to_bytes());
+    let phone = home.mac.svc.create_ticket_remote_pairing("Phone", &public, &[4; 32]).unwrap();
+    let refused = home.mac.svc.may_ask_for_payment(&phone.client_id, phone.epoch).unwrap_err();
+    assert!(
+        matches!(refused, pairing::PairingError::LocalApprovalRefused("local_app_required")),
+        "{refused:?}"
+    );
+    let invoice = home.invoice(PRICE).await;
+    let storage = home.mac.state.storage.clone();
+    home.mac.start(false);
+    home.connect(Some(storage));
+    let (status, body) = home.ask(&invoice, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+/// A second local pairing can ask, but its request is never one this Mac's key
+/// approves, and it cannot use the Mac's own request either.
+#[tokio::test]
+async fn another_program_on_the_machine_gains_nothing() {
+    let home = Home::new().await;
+    home.mac.svc.open_pairing_window(std::time::Duration::from_secs(60));
+    let seed = [61; 32];
+    let other = pair_locally(&home.mac.svc, "Other", seed, pairing::default_pairing_scopes());
+    let (token, _) = home.mac.token_for(&other, seed).await;
+    let invoice = home.invoice(PRICE).await;
+    let (_, theirs) = home.mac.ask(&token, json!({"kind":"pay_invoice","terms":{"invoice":invoice}})).await;
+    let (_, op) = home.ask(&invoice, None).await;
+    let signed = sign(&home.mac.device, op["approval_message"].as_str().unwrap());
+    let (status, body) = home.mac.approve_as(&token, &op, &home.mac.key_id, &signed).await;
+    assert_ne!(status, StatusCode::OK, "a signature is good from its own pairing only: {body}");
+    if theirs["op_id"].is_string() {
+        assert!(theirs["self_approval"].is_null(), "{theirs}");
+        assert_ne!(home.mac.approve(&theirs).await.0, StatusCode::OK);
+    }
+    assert_eq!(home.wallet.sent(), 0);
+}
+
+/// The payee holds the payment. It blocks other payments and nothing else,
+/// however long, across a restart, and is never sent again.
+#[tokio::test]
+async fn a_held_payment_blocks_payments_but_no_message() {
+    let mut home = Home::with_window().await;
+    // Asked for before the first one is held.
+    let (_, later) = home.ask(&home.invoice(1_000).await, None).await;
+    home.wallet.set(Mode::Held);
+    let (op, status, body) = home.pay(990_000, 5_000).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["result"]["status"], "in_flight", "{body}");
+    home.wallet.set(Mode::Settles);
+    // The refusal names the open payment and from when it could be given up.
+    let (status, body) = home.ask(&home.invoice(1_000).await, Some(0)).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("payment_unresolved")), "{body}");
+    let from = op["payment"]["invoice_expires_at"].as_i64().unwrap() + 14 * 86_400;
+    assert_eq!((&body["open_op_id"], &body["unknown_from"]), (&op["op_id"], &json!(from)), "{body}");
+    assert_eq!(home.read(&op).await["unknown_from"], json!(from));
+    let answer = home.mac.approve(&later).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_unresolved"));
+
+    // 990 sats are held. Messages do not notice.
+    let sent = home.message(6_000).unwrap();
+    home.mac.svc.resolve_spend(&sent, PEER, 6_000);
+    home.message(5_000).unwrap();
+
+    home.restart();
+    assert_eq!(home.mac.svc.snapshot().version, 10);
+    // That it was long ago changes nothing.
+    home.edit_store(|store| store["approved_payments"][0]["approved_at"] = json!(1));
+    assert_eq!(home.read(&op).await["status"], "in_flight");
+    home.refused(1_000, 0, "payment_unresolved").await;
+    assert_eq!(home.mac.approve(&op).await.0, StatusCode::ACCEPTED, "approving again only looks");
+    assert_eq!(home.wallet.sent(), 1);
+
+    // It settles. Now it counts for messages too: 990 + 11 of 1,000.
+    home.wallet.finish(PaymentStatus::Settled);
+    assert_eq!(home.read(&op).await["status"], "settled");
+    assert!(matches!(home.outcome(&op), PaymentState::Settled { spent_msat: 990_000, .. }));
+    assert_eq!(home.message(1_000).unwrap_err(), "box_limit_10_minutes");
+    home.refused(1_000, 0, "payment_limit_10_minutes").await;
+    assert_eq!(home.wallet.sent(), 1);
+}
+
+#[tokio::test]
+async fn a_lost_answer_stays_unknown_until_the_wallet_says() {
+    let home = Home::new().await;
+    home.wallet.set(Mode::AnswerLost);
+    let (op, status, body) = home.pay(PRICE, 5_000).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["result"]["status"], "in_flight", "{body}");
+    assert_eq!(home.outcome(&op), PaymentState::Unresolved);
+    home.refused(1_000, 0, "payment_unresolved").await;
+    home.wallet.finish(PaymentStatus::Failed);
+    home.wallet.set(Mode::Settles);
+    // Asking for the next payment looks the last one up first.
+    let (_, status, body) = home.pay(1_000, 0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(home.outcome(&op), PaymentState::Failed);
+    assert_eq!(home.read(&op).await["status"], "failed");
+}
+
+/// Proven failures cost nothing, use the approval up, and pause nothing.
+#[tokio::test]
+async fn a_failed_payment_needs_a_new_signature() {
+    let home = Home::with_window().await;
+    let window = home.mac.svc.snapshot().grants;
+    for mode in [Mode::Fails, Mode::NotSent] {
+        for _ in 0..3 {
+            home.wallet.set(mode);
+            let before = home.wallet.sent();
+            let (op, status, body) = home.pay(PRICE, 5_000).await;
+            assert_eq!(reason(&(status, body)), (StatusCode::CONFLICT, "approval_used"));
+            assert_eq!(home.outcome(&op), PaymentState::Failed);
+            assert_eq!(home.read(&op).await["status"], "failed");
+            home.wallet.set(Mode::Settles);
+            let answer = home.mac.approve(&op).await;
+            assert_eq!(reason(&answer), (StatusCode::CONFLICT, "approval_used"));
+            assert_eq!(home.wallet.sent(), before + 1);
+        }
+    }
+    assert_eq!(home.mac.svc.snapshot().grants, window, "no breaker of the messaging window moved");
+    home.message(6_000).unwrap();
+    // The wallet takes an invoice once: tried and failed, it needs a new one,
+    // and that is said before anybody signs again.
+    let invoice = home.invoice(PRICE).await;
+    home.wallet.set(Mode::Fails);
+    let (_, op) = home.ask(&invoice, None).await;
+    assert_eq!(home.mac.approve(&op).await.0, StatusCode::CONFLICT);
+    home.wallet.set(Mode::Settles);
+    let answer = home.ask(&invoice, None).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_invoice_used"), "{}", answer.1);
+    // One the wallet never took on is paid after a new signature.
+    let invoice = home.invoice(PRICE).await;
+    home.wallet.set(Mode::NotSent);
+    let (_, op) = home.ask(&invoice, None).await;
+    assert_eq!(home.mac.approve(&op).await.0, StatusCode::CONFLICT);
+    home.wallet.set(Mode::Settles);
+    let (status, op) = home.ask(&invoice, None).await;
+    assert_eq!(status, StatusCode::OK, "{op}");
+    assert_eq!(home.mac.approve(&op).await.0, StatusCode::OK);
+}
+
+/// Between the record of the approval and the ledger entry nothing was sent
+/// yet, but it is about to be: a reader is told so, and never "failed".
+#[tokio::test]
+async fn a_payment_about_to_be_sent_never_reads_as_failed() {
+    let home = Home::new().await;
+    home.watch();
+    let (_, op) = home.ask(&home.invoice(PRICE).await, None).await;
+    home.wallet.hold.store(true, Ordering::SeqCst);
+    let look = async {
+        home.wallet.held.notified().await;
+        let disk = OnDisk::read(&home.store(), &home.mac.state.storage).await;
+        assert!(disk.row.is_none());
+        assert_eq!(home.read(&op).await["status"], "in_flight");
+        assert_eq!(home.outcome(&op), PaymentState::Unresolved);
+        let (status, again) = home.mac.approve(&op).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{again}");
+        assert_eq!(home.wallet.sent(), 0);
+        home.wallet.go_on.notify_one();
+    };
+    let ((status, body), ()) = tokio::join!(home.mac.approve(&op), look);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(home.wallet.sent(), 1);
+}
+
+fn on_record(store: &[u8]) -> Value {
+    serde_json::from_slice::<Value>(store).unwrap()["approved_payments"][0].clone()
+}
+
+/// Stop the box after each step of a payment, start it from exactly what was
+/// on disk then, and ask what became of the payment. It never says failed or
+/// expired about one the wallet paid, and never pays again.
+#[tokio::test]
+async fn a_stop_at_any_step_neither_loses_nor_repeats_a_payment() {
+    use PaymentStatus::{InFlight, Settled};
+    // (step, ledger entry, started, outcome on record, what the wallet knows, answer)
+    let steps = [
+        ("approval recorded", 0, false, false, None, "failed"),
+        ("ledger entry written", 1, false, false, None, "failed"),
+        ("marked as started", 1, true, false, None, "in_flight"),
+        ("wallet asked", 1, true, false, Some(InFlight), "in_flight"),
+        ("wallet paid, answer not seen", 1, true, false, Some(Settled), "settled"),
+        ("result in the ledger", 2, true, false, Some(Settled), "settled"),
+        ("wallet forgot it since", 2, true, false, None, "settled"),
+        ("outcome on the record", 2, true, true, Some(Settled), "settled"),
+        // A ledger that lost its entry. The wallet may have sent and stopped
+        // before it wrote that down, so its silence proves nothing.
+        ("entry lost, wallet silent", 0, true, false, None, "in_flight"),
+        ("entry lost, on its way", 0, true, false, Some(InFlight), "in_flight"),
+        ("entry lost, paid", 0, true, false, Some(Settled), "settled"),
+        // A mark that is wrong is overruled by a wallet that knows.
+        ("not marked, on its way", 1, false, false, Some(InFlight), "in_flight"),
+        ("not marked, no entry, on its way", 0, false, false, Some(InFlight), "in_flight"),
+        ("not marked, paid", 0, false, false, Some(Settled), "settled"),
+    ];
+    for (step, entry, started, recorded, wallet, expected) in steps {
+        let mut home = Home::new().await;
+        home.watch();
+        let ledger = home.mac.state.storage.clone();
+        let (op, status, body) = home.pay(PRICE, 5_000).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let asking = home.wallet.seen.lock().unwrap().clone().unwrap();
+        assert!(asking.row.is_some(), "the ledger entry is there before the wallet is asked");
+        assert!(String::from_utf8_lossy(&asking.store).contains(r#""unresolved""#));
+        assert!(on_record(&asking.store)["started"] == true, "and so is the mark");
+        let done = OnDisk::read(&home.store(), &ledger).await;
+        let state = |disk: &OnDisk| disk.row.as_ref().map(|row| row.state.clone());
+        assert_ne!(state(&done), state(&asking), "the result is written down");
+        *home.wallet.watch.lock().unwrap() = None;
+
+        let mut store: Value = serde_json::from_slice(if recorded { &done.store } else { &asking.store }).unwrap();
+        store["approved_payments"][0]["started"] = json!(started);
+        let disk = OnDisk {
+            store: store.to_string().into_bytes(),
+            row: match entry {
+                0 => None,
+                1 => asking.row,
+                _ => done.row,
+            },
+        };
+        let hash = op["payment"]["payment_hash"].as_str().unwrap().to_owned();
+        {
+            let mut known = home.wallet.known.lock().unwrap();
+            known.clear();
+            if let Some(status) = wallet {
+                known.insert(hash, (PRICE, status));
+            }
+        }
+        home.start_from(&disk).await;
+        assert_eq!(home.read(&op).await["status"], expected, "{step}");
+        // Approved again with the very same signature: a look, not a payment.
+        let (status, body) = home.mac.approve(&op).await;
+        let answer = match expected {
+            "failed" => StatusCode::CONFLICT,
+            "in_flight" => StatusCode::ACCEPTED,
+            _ => StatusCode::OK,
+        };
+        assert_eq!(status, answer, "{step}: {body}");
+        if wallet == Some(InFlight) {
+            // It arrives after all, and the box finds out.
+            home.wallet.finish(Settled);
+            assert_eq!(home.read(&op).await["status"], "settled", "{step}");
+        }
+        assert_eq!(home.wallet.sent(), 1, "{step}: only the first run ever sent");
+        if expected == "settled" {
+            home.refused(999_000, 0, "payment_limit_10_minutes").await;
+        }
+    }
+}
+
+/// The box stopped around the moment it handed a payment to the wallet, and
+/// the wallet has no record of it. It waits until nothing could be left of the
+/// payment, then says that it does not know; it never claims that it failed.
+#[tokio::test]
+async fn a_payment_nobody_knows_stops_blocking_only_when_it_cannot_matter() {
+    const HELD_AT_MOST: i64 = 14 * 86_400;
+    let mut home = Home::new().await;
+    home.watch();
+    let (op, ..) = home.pay(PRICE, 5_000).await;
+    let asking = home.wallet.seen.lock().unwrap().clone().unwrap();
+    *home.wallet.watch.lock().unwrap() = None;
+    let hash = op["payment"]["payment_hash"].as_str().unwrap().to_owned();
+    let stopped = |home: &Home, expired_ago: i64| {
+        home.wallet.known.lock().unwrap().clear();
+        let mut store: Value = serde_json::from_slice(&asking.store).unwrap();
+        let expired = chrono::Utc::now().timestamp() - expired_ago;
+        store["approved_payments"][0]["approval"]["operation"]["payment"]["invoice_expires_at"] = json!(expired);
+        OnDisk { store: store.to_string().into_bytes(), row: asking.row.clone() }
+    };
+    let blocked = |home: &Home| home.outcome(&op) == PaymentState::Unresolved;
+
+    // Not old enough.
+    let disk = stopped(&home, HELD_AT_MOST - 60);
+    home.start_from(&disk).await;
+    assert_eq!(home.read(&op).await["status"], "in_flight");
+    home.refused(1_000, 0, "payment_unresolved").await;
+    assert!(blocked(&home));
+
+    // Old enough, but the wallet cannot say, is not ready, or knows it.
+    let disk = stopped(&home, HELD_AT_MOST + 60);
+    home.start_from(&disk).await;
+    home.wallet.mute.store(true, Ordering::SeqCst);
+    assert_eq!(home.read(&op).await["status"], "in_flight");
+    home.wallet.mute.store(false, Ordering::SeqCst);
+    home.wallet.down.store(true, Ordering::SeqCst);
+    assert_eq!(home.read(&op).await["status"], "in_flight");
+    home.wallet.down.store(false, Ordering::SeqCst);
+    home.wallet.known.lock().unwrap().insert(hash.clone(), (PRICE, PaymentStatus::InFlight));
+    assert_eq!(home.read(&op).await["status"], "in_flight");
+    home.restart();
+    assert_eq!(home.read(&op).await["status"], "in_flight");
+    assert!(blocked(&home));
+
+    // All of it: it ends, as unknown, and the next payment works.
+    home.wallet.known.lock().unwrap().clear();
+    assert_eq!(home.read(&op).await["status"], "unknown");
+    home.restart();
+    let (status, body) = home.mac.approve(&op).await;
+    assert_eq!((status, &body["result"]["status"]), (StatusCode::OK, &json!("unknown")), "{body}");
+    assert_eq!(home.wallet.sent(), 1, "and it is not sent again");
+    let (_, status, body) = home.pay(1_000, 0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The wallet learns of it after all.
+    home.wallet.known.lock().unwrap().insert(hash, (PRICE, PaymentStatus::Settled));
+    assert_eq!(home.read(&op).await["status"], "settled");
+    assert!(matches!(home.outcome(&op), PaymentState::Settled { .. }));
+}
+
+/// Payments leave room for messages and messages for payments, to the msat.
+#[tokio::test]
+async fn payments_and_messages_share_the_ten_minutes() {
+    let mut home = Home::with_window().await;
+    let sent = home.message(6_000).unwrap();
+    home.mac.svc.resolve_spend(&sent, PEER, 6_000);
+    home.refused(993_001, 1_000, "payment_limit_10_minutes").await;
+    // Room for each when asked for; not for both when the second is signed.
+    let (_, second) = home.ask(&home.invoice(500_000).await, Some(0)).await;
+    let (_, status, body) = home.pay(990_000, 4_000).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer = home.mac.approve(&second).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_limit_10_minutes"));
+    home.restart();
+    home.message(4_000).unwrap();
+    assert_eq!(home.message(1).unwrap_err(), "box_limit_10_minutes");
+    assert_eq!(home.wallet.sent(), 1);
+}
+
+#[tokio::test]
+async fn payments_and_messages_share_the_day_and_the_week() {
+    for (ago, limit, asked, sending) in [
+        (3_600, 2_500_000, "payment_limit_daily", "box_limit_daily"),
+        (3 * 86_400, 17_500_000, "payment_limit_weekly", "box_limit_weekly"),
+    ] {
+        let mut home = Home::with_window().await;
+        let (_, status, body) = home.pay(1_000, 0).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        home.settled(limit - 20_000, ago);
+        let sent = home.message(6_000).unwrap();
+        home.mac.svc.resolve_spend(&sent, PEER, 5_000);
+        // Still held, so it counts in full: 8,000 in all.
+        home.message(3_000).unwrap();
+        home.restart();
+        home.refused(11_001, 1_000, asked).await;
+        let (status, body) = home.ask(&home.invoice(11_000).await, Some(1_000)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        home.message(6_000).unwrap();
+        home.message(6_000).unwrap();
+        assert_eq!(home.message(1).unwrap_err(), sending);
+        // The budget ends. What it cost is not forgotten, nor counted twice.
+        home.mac.svc.revoke_grants(Some(&home.mac.client)).unwrap();
+        home.settled(limit - 24_000, ago);
+        home.refused(3_001, 1_000, asked).await;
+        let (status, body) = home.ask(&home.invoice(3_000).await, Some(1_000)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // Out of its period, it is out of the total.
+        home.settled(limit, 8 * 86_400);
+        let (status, body) = home.ask(&home.invoice(PRICE).await, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+}
+
+/// Without a payment nothing about messages changes.
+#[tokio::test]
+async fn a_box_without_a_payment_is_as_it_was() {
+    let home = Home::with_window().await;
+    home.message(6_000).unwrap();
+    let file = home.mac.svc.snapshot();
+    assert_eq!((file.version, file.approved_payments.len()), (9, 0));
+    assert!(!std::fs::read_to_string(home.store()).unwrap().contains("approved_payments"));
+}
+
+/// The key a box is set up with is no change: whoever set up today pays today,
+/// also after a restart.
+#[tokio::test]
+async fn a_box_set_up_today_pays_today() {
+    let mut home = Home::new().await;
+    let set_up = &home.mac.svc.device_keys()[0];
+    assert_eq!(set_up.enrolled_by, "local_first_run");
+    assert!(chrono::Utc::now().timestamp() - set_up.registered_at < 60);
+    assert_eq!(home.mac.svc.self_approval_cooldown_until(), None);
+    let (_, status, body) = home.pay(1_000, 0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    home.restart();
+    let (_, status, body) = home.pay(1_000, 0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// One owner device again, but another key than before: it waits, and the app
+/// can say why and until when, before anybody signs.
+#[tokio::test]
+async fn a_replaced_key_waits_and_says_until_when() {
+    let mut home = Home::new().await;
+    let (other, other_key) = home.mac.second_owner_device().await;
+    // Its owner takes the first key off the box, at the console.
+    home.mac.start(false);
+    let options = pairing::console::RevokeOptions {
+        root: home.mac.key_id.clone(),
+        cascade: true,
+        with_pairing: false,
+        keep: vec![other_key],
+        allow_zero_owner: false,
+    };
+    let plan = home.mac.svc.console_revoke_devices(&options, None).unwrap();
+    home.mac.svc.console_revoke_devices(&options, Some(&plan.confirmation)).unwrap();
+    assert_eq!(home.mac.svc.owner_device_count(), 1);
+    home.restart();
+    let (token, _) = home.mac.token_for(&other, [33; 32]).await;
+    let invoice = home.invoice(PRICE).await;
+    let answer = home.mac.ask(&token, json!({"kind":"pay_invoice","terms":{"invoice":invoice}})).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "approval_key_cooldown"), "{}", answer.1);
+    let (status, keys) = home.mac.call(&token, "GET", "/api/v1/pair/device-keys", json!(null)).await;
+    assert_eq!(status, StatusCode::OK, "{keys}");
+    let until = keys["self_approval_cooldown_until"].as_i64().unwrap();
+    let left = until - chrono::Utc::now().timestamp();
+    assert!((3 * 86_400 - 120..=3 * 86_400).contains(&left), "{left}");
+    assert_eq!(home.wallet.sent(), 0);
+}
+
+/// After a new owner key nobody pays for three days: not the first device, and
+/// not the new one. It is said when asking, before anything is signed.
+#[tokio::test]
+async fn a_key_change_pauses_payments_too() {
+    let home = Home::new().await;
+    let (_, op) = home.ask(&home.invoice(PRICE).await, None).await;
+    home.mac.second_owner_device().await;
+    let (status, body) = home.mac.approve(&op).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    let answer = home.ask(&home.invoice(PRICE).await, None).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "approval_key_cooldown"), "{}", answer.1);
+    assert_eq!(home.wallet.sent(), 0);
+}
+
+/// A signed regtest invoice that names no amount. Generated with a fixed
+/// throwaway key; nobody can be paid with it.
+fn amountless_invoice() -> String {
+    use bitcoin::hashes::{sha256, Hash};
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    let key = SecretKey::from_slice(&[42; 32]).unwrap();
+    lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
+        .description("any amount".into())
+        .payment_hash(sha256::Hash::hash(&[1; 32]))
+        .payment_secret(lightning_invoice::PaymentSecret([2; 32]))
+        .current_timestamp()
+        .min_final_cltv_expiry_delta(144)
+        .build_signed(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &key))
+        .unwrap()
+        .to_string()
+}

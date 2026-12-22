@@ -44,6 +44,18 @@ impl Own {
     }
 }
 
+/// The pairing service of a `--local-owner-device` start on `dir`.
+fn live_service(dir: &Path, phrase: &str, node_id: &str) -> PairingService {
+    let root = crate::owner_cmd::setup_owner_key(UNLOCK, phrase, node_id)
+        .unwrap_or_else(|_| panic!("the owner key of this identity"));
+    let node = pairing::identity_fingerprint(node_id);
+    PairingService::open_sealed(dir, node, false, Some(root.state_seal_key()))
+        .unwrap()
+        .without_stdout_code()
+        .with_local_owner_device()
+        .with_owner_signing_key(root)
+}
+
 /// The production first run on an empty directory, then the live pairing
 /// service of a `--local-owner-device` start.
 pub(super) async fn set_up(dir: &Path) -> Own {
@@ -130,13 +142,7 @@ pub(super) async fn set_up(dir: &Path) -> Own {
     .await;
     let key_id = done["device_key_id"].as_str().unwrap().to_owned();
 
-    let root = crate::owner_cmd::setup_owner_key(UNLOCK, &phrase, &node_id)
-        .unwrap_or_else(|_| panic!("the owner key of the new identity"));
-    let service = PairingService::open_sealed(dir, fingerprint, false, Some(root.state_seal_key()))
-        .unwrap()
-        .without_stdout_code()
-        .with_local_owner_device()
-        .with_owner_signing_key(root);
+    let service = live_service(dir, &phrase, &node_id);
     assert_eq!(service.owner_device_count(), 1);
     assert_eq!(service.self_approval_cooldown_until(), None);
     Own {
@@ -341,6 +347,23 @@ pub(super) async fn side(
     wallet: Arc<LdkProvider>,
     starter: Option<app::StarterRole>,
 ) -> Side {
+    let mut side = boot(dir, chain, own, wallet, starter).await;
+    // Exactly what setup left: no spend, no admin.
+    assert_eq!(
+        side.refresh().await,
+        json!(["read", "wallet_read", "messages_read", "receive"])
+    );
+    side
+}
+
+/// Start a box, its first time or again.
+async fn boot(
+    dir: &Path,
+    chain: &infra::Chain,
+    own: Own,
+    wallet: Arc<LdkProvider>,
+    starter: Option<app::StarterRole>,
+) -> Side {
     let app = app::App::start_local_owner(
         dir,
         chain,
@@ -362,20 +385,130 @@ pub(super) async fn side(
         starter,
     )
     .await;
-    let mut side = Side { app, own, wallet };
-    // Exactly what setup left: no spend, no admin.
-    assert_eq!(
-        side.refresh().await,
-        json!(["read", "wallet_read", "messages_read", "receive"])
-    );
-    side
+    Side { app, own, wallet }
+}
+
+/// B's box makes an invoice. Returns it with its payment hash.
+async fn asks_for(b: &Side, amount_msat: u64) -> (Value, String) {
+    let (status, invoice) = b
+        .app
+        .post(
+            "/api/v1/payments/invoice",
+            json!({"amount_msat": amount_msat, "description": "please", "expiry_secs": 600}),
+            false,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{invoice}");
+    let hash = invoice["payment_hash"].as_str().unwrap().to_owned();
+    (json!({"kind":"pay_invoice","terms":{"invoice": invoice["bolt11"]}}), hash)
+}
+
+/// Whether B's box says that it received `amount_msat` for `hash`.
+async fn has_it(b: &Side, hash: &str, amount_msat: u64) -> bool {
+    let (status, record) = b.app.get(&format!("/api/v1/payments/{hash}"), false).await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert_eq!(record["amount_msat"], amount_msat, "{record}");
+    record["status"] == "Settled"
+}
+
+/// B asks for 400 sats. A approves that one invoice once and it is paid; B's
+/// box has it; paying it again is refused. A's messages go on as before.
+async fn pays_an_invoice(a: &mut Side, b: &mut Side) {
+    const ASKED: u64 = 400_000;
+    let (request, hash) = asks_for(b, ASKED).await;
+    let used = a.app.used();
+    let paid = a.signed(request.clone()).await;
+    assert_eq!(paid["payment"]["amount_msat"], ASKED, "{paid}");
+    assert_eq!(paid["result"]["status"], "settled", "{paid}");
+    assert_eq!(paid["result"]["payment_hash"], json!(hash), "{paid}");
+    assert_eq!(a.app.used(), used, "not from the messaging budget");
+    settle(&b.wallet, &hash).await;
+    assert!(has_it(b, &hash, ASKED).await);
+
+    let sent = outgoing_hashes(&a.wallet).await.len();
+    let (status, again) = a.app.post("/api/v1/pair/approval-request", request, false).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{again}");
+    assert_eq!(again["reason"], "payment_already_made", "{again}");
+    assert_eq!(outgoing_hashes(&a.wallet).await.len(), sent);
+    a.app.compose(&mut b.app, "paid you back").await;
+    println!("LOCAL OWNER PASS pays_an_invoice amount_msat={ASKED} approvals=1");
+}
+
+/// A's box stops as soon as its wallet has the payment, wherever that payment
+/// is by then. Started again, it says what B's box says, never pays twice, and
+/// pays the next invoice.
+async fn stops_while_paying(boxes: Boxes) -> Boxes {
+    const ASKED: u64 = 200_000;
+    let (request, hash) = asks_for(&boxes.b, ASKED).await;
+    let a = &boxes.a;
+    let (status, op) = a.app.post("/api/v1/pair/approval-request", request, false).await;
+    assert_eq!(status, StatusCode::OK, "{op}");
+    let path = format!("/api/v1/pair/approval/{}", op["op_id"].as_str().unwrap());
+    let signature = a.own.sign(op["approval_message"].as_str().unwrap());
+    let approval = json!({"approver_key_id": a.own.key_id, "signature": signature});
+    let approve = format!("{path}/approve");
+    let pull_the_plug = async {
+        let seen = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(payment) = a.wallet.get_payment_status(&hash).await {
+                    break payment.status;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the wallet was asked");
+        a.wallet.shutdown().await.unwrap();
+        seen
+    };
+    let (_, seen) = tokio::join!(a.app.post(&approve, approval.clone(), false), pull_the_plug);
+
+    let boxes = boxes.start_a_again().await;
+    let (a, b) = (&boxes.a, &boxes.b);
+    wait("A can pay again", || async { a.wallet.money_ready().await && capacity(a.wallet.node()) > 1_000_000 }).await;
+    let result = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let (status, now) = a.app.get(&path, false).await;
+            assert_eq!(status, StatusCode::OK, "{now}");
+            match now["result"]["status"].as_str() {
+                Some("in_flight") => tokio::time::sleep(Duration::from_millis(500)).await,
+                Some(end) => break end.to_owned(),
+                None => panic!("no result: {now}"),
+            }
+        }
+    })
+    .await
+    .expect("the payment ends once both wallets are back");
+    match result.as_str() {
+        "settled" => {
+            settle(&b.wallet, &hash).await;
+            assert!(has_it(b, &hash, ASKED).await);
+        }
+        "failed" => assert!(!has_it(b, &hash, ASKED).await, "B has what A calls failed"),
+        other => panic!("unexpected end: {other}"),
+    }
+    let (_, again) = a.app.post(&approve, approval, false).await;
+    let payments = a.wallet.list_payments(500).await.unwrap();
+    let sent = payments
+        .iter()
+        .filter(|p| p.direction == PaymentDirection::Outgoing && p.payment_hash == hash)
+        .count();
+    assert_eq!(sent, 1, "sent once: {again}");
+
+    let (request, next) = asks_for(b, 50_000).await;
+    let paid = a.signed(request).await;
+    assert_eq!(paid["result"]["status"], "settled", "{paid}");
+    settle(&b.wallet, &next).await;
+    println!("LOCAL OWNER PASS stop_while_paying stopped_at={seen:?} ended={result} next=settled");
+    boxes
 }
 
 struct Boxes {
     a: Side,
     b: Side,
-    _dirs: [tempfile::TempDir; 2],
-    _chain: infra::Chain,
+    dirs: [tempfile::TempDir; 2],
+    chain: infra::Chain,
+    config_a: konsensus_lightning::LdkConfig,
 }
 
 impl Boxes {
@@ -384,12 +517,14 @@ impl Boxes {
         let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
         let mut sides = Vec::new();
         let mut addresses = Vec::new();
+        let mut configs = Vec::new();
         for dir in &dirs {
             let own = set_up(dir.path()).await;
             let mut config = infra::lightning_config(dir.path(), &chain.url);
             config.mnemonic = own.phrase.clone();
             addresses.push(config.listening_address.clone().unwrap());
             // The production fee policy: every cap below includes its floor.
+            configs.push(config.clone());
             let wallet = Arc::new(LdkProvider::new(config).await.unwrap());
             chain.fund(wallet.node()).await;
             sides.push((own, wallet));
@@ -423,11 +558,25 @@ impl Boxes {
         .await;
         let a = side(dirs[0].path(), &chain, own_a, wallet_a, None).await;
         let b = side(dirs[1].path(), &chain, own_b, wallet_b, None).await;
-        Self { a, b, _dirs: dirs, _chain: chain }
+        Self { a, b, dirs, chain, config_a: configs.swap_remove(0) }
     }
 
     async fn call(&mut self, call_id: &str) {
         call(&mut self.a, &mut self.b, call_id).await;
+    }
+
+    /// Start A again after its wallet was shut down: same files, same keys.
+    async fn start_a_again(self) -> Self {
+        let Self { a, b, dirs, chain, config_a } = self;
+        let node_id = a.id().to_hex();
+        let Side { app, mut own, wallet } = a;
+        app.stop().await;
+        drop(wallet);
+        own.service = Arc::new(live_service(dirs[0].path(), &own.phrase, &node_id));
+        let wallet = Arc::new(LdkProvider::new(config_a.clone()).await.unwrap());
+        let mut a = boot(dirs[0].path(), &chain, own, wallet, None).await;
+        a.refresh().await;
+        Self { a, b, dirs, chain, config_a }
     }
 
     async fn stop(self) {
@@ -496,6 +645,8 @@ async fn invite_accept_message_each_way_and_call() {
     println!("LOCAL OWNER PASS messages_each_way first_contact_approvals=0");
     boxes.call("112233445566778899aabbccddeeff01").await;
     println!("LOCAL OWNER PASS invited_call paid_blocks=1");
+    pays_an_invoice(&mut boxes.a, &mut boxes.b).await;
+    let boxes = stops_while_paying(boxes).await;
     boxes.stop().await;
 }
 
