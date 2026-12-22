@@ -1096,7 +1096,6 @@ async fn send_lightning_info(
 
 // ── Individual event handlers ─────────────────────────────────────────────
 
-#[allow(clippy::too_many_arguments)]
 /// A contact keeps its first completed handshake: cancelling the invite that
 /// admitted it then no longer removes a node that has connected, also while it
 /// is offline. Written under the contacts lock, so a contact that a cancel or a
@@ -1122,6 +1121,7 @@ async fn record_first_handshake(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_peer_connected(
     peer_id: &NodeId,
     identity: &NodeIdentity,
