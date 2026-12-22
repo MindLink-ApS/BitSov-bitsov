@@ -125,6 +125,9 @@ pub enum StarterRole {
     Newcomer(konsensus_api::handlers::starter_channel::StarterSettings),
 }
 
+/// The live pairing service of a box its own app set up, and that app's client id.
+pub type OwnBox = (Arc<konsensus_api::pairing::PairingService>, String);
+
 /// Production call settings; the block clock is never shortened by the fixture.
 pub struct CallOptions {
     pub block_msat: u64,
@@ -238,7 +241,21 @@ impl App {
         wallet: Arc<LdkProvider>,
         options: Option<Options>,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, options, None, None, None, None, None, None).await
+        Self::start_configured(dir, chain, wallet, options, None, None, None, None, None, None, None).await
+    }
+
+    /// A box run by the app on the same computer: that app's own pairing
+    /// service and client, only the local API, and no owner control socket.
+    /// The caller redeems the first token.
+    pub async fn start_local_owner(
+        dir: &std::path::Path,
+        chain: &infra::Chain,
+        wallet: Arc<LdkProvider>,
+        options: Options,
+        own_box: OwnBox,
+        starter: Option<StarterRole>,
+    ) -> Self {
+        Self::start_configured(dir, chain, wallet, Some(options), None, None, None, None, None, starter, Some(own_box)).await
     }
 
     /// A legacy-setup node playing a starter-channel role.
@@ -248,7 +265,7 @@ impl App {
         wallet: Arc<LdkProvider>,
         role: StarterRole,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, None, None, None, None, None, None, Some(role)).await
+        Self::start_configured(dir, chain, wallet, None, None, None, None, None, None, Some(role), None).await
     }
 
     /// Opt in to the production Porch handlers without changing legacy fixtures.
@@ -271,6 +288,7 @@ impl App {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -283,7 +301,7 @@ impl App {
         wallet: Arc<LdkProvider>,
         every: Duration,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, None, None, None, Some(every), None, None, None).await
+        Self::start_configured(dir, chain, wallet, None, None, None, Some(every), None, None, None, None).await
     }
 
     /// A legacy-setup node whose own chat, file and calendar tariffs are
@@ -294,7 +312,7 @@ impl App {
         wallet: Arc<LdkProvider>,
         chat_msat: u64,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, None, None, None, None, Some(chat_msat), None, None).await
+        Self::start_configured(dir, chain, wallet, None, None, None, None, Some(chat_msat), None, None, None).await
     }
 
     /// As [`App::start`] (or with `reshare`, as
@@ -307,7 +325,7 @@ impl App {
         reshare: Option<Duration>,
         pricing: Arc<dyn konsensus_core::traits::pricing::PricingEngine>,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, None, None, None, reshare, None, Some(pricing), None).await
+        Self::start_configured(dir, chain, wallet, None, None, None, reshare, None, Some(pricing), None, None).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -322,6 +340,7 @@ impl App {
         chat_msat: Option<u64>,
         pricing: Option<Arc<dyn konsensus_core::traits::pricing::PricingEngine>>,
         starter: Option<StarterRole>,
+        own_box: Option<OwnBox>,
     ) -> Self {
         let content_server = content_dir.as_ref().map(|dir| {
             Arc::new(
@@ -376,7 +395,10 @@ impl App {
             SessionManager::new(identity.clone())
         });
         sessions.restore_sessions().await;
-        let pairing = if options.is_some() {
+        let local_app = own_box.is_some();
+        let pairing = if let Some((service, client)) = own_box {
+            (service, client, String::new())
+        } else if options.is_some() {
             read_only_client(
                 &dir.join("pairing"),
                 identity,
@@ -660,7 +682,7 @@ impl App {
         let router = konsensus_api::build_router(state.clone()).layer(
             axum::extract::connect_info::MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50000))),
         );
-        let remote_router = options.as_ref().map(|_| {
+        let remote_router = options.as_ref().filter(|_| !local_app).map(|_| {
             konsensus_api::build_remote_router(state.clone())
                 .layer(axum::extract::connect_info::MockConnectInfo(
                     SocketAddr::from(([127, 0, 0, 1], 50001)),
@@ -700,7 +722,7 @@ impl App {
             None
         };
         #[cfg(unix)]
-        if options.is_some() {
+        if options.is_some() && !local_app {
             use konsensus_api::control::{ControlContext, ControlServer, ReplacementGuard};
             let control = ControlServer::bind(
                 dir,

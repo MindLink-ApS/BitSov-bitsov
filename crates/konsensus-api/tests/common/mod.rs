@@ -1010,6 +1010,19 @@ impl Storage for MemStorage {
         Ok(self.invites_issued.lock().unwrap().get(id).cloned())
     }
 
+    async fn revoke_invite(&self, id: &uuid::Uuid, now_unix: u64) -> Result<bool, StorageError> {
+        let mut invites = self.invites_issued.lock().unwrap();
+        let Some(invite) = invites
+            .get_mut(id)
+            .filter(|i| i.state == konsensus_storage::InviteState::Pending)
+        else {
+            return Ok(false);
+        };
+        invite.state = konsensus_storage::InviteState::Revoked;
+        invite.revoked_at = Some(now_unix);
+        Ok(true)
+    }
+
     async fn list_invites_issued(
         &self,
     ) -> Result<Vec<konsensus_storage::InviteIssuedRecord>, StorageError> {

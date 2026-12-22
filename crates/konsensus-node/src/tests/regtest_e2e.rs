@@ -23,6 +23,9 @@ mod paid_call;
 #[path = "regtest/app_grant.rs"]
 mod app_grant;
 #[cfg(unix)]
+#[path = "regtest/local_owner.rs"]
+mod local_owner;
+#[cfg(unix)]
 #[path = "regtest/peer_price.rs"]
 mod peer_price;
 #[cfg(unix)]

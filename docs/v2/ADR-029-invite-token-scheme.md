@@ -130,7 +130,9 @@ A second attempt to accept an already-accepted invite is rejected with HTTP 409.
 ### Revocation
 
 Inviter's `DELETE /api/v1/invites/:id`:
-1. If the invite is `pending`, mark it `revoked` locally.
+1. If the invite is `pending`, mark it `revoked` locally and withdraw the
+   admission it gave, unless the invited node already connected or is a contact
+   added another way. The answer's `contact_removed` says which.
 2. If the invite has been `accepted`, the channel and whitelist entry remain (the revocation is for issuance, not for the relationship). Operator removes the peer separately via `peers remove`.
 
 A pending revoked invite, if presented to the invitee node, fails at the inviter-side handshake (the inviter's node has marked it revoked locally and won't auto-channel-open). The invitee sees a "this invite has been revoked by the inviter" error.

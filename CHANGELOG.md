@@ -219,6 +219,20 @@ also live on the corresponding GitHub pre-release pages.
   paired token does not. Any other operation, a pairing that has a tunnel key,
   and a start without the flag are refused (HTTP 403 with a `reason`). The
   tunnel route is unchanged.
+- That same app can create, accept and cancel invites
+  (`owner_device_approval_local_invites_v1`), so two people who each run a box
+  from their own computer can add each other. `POST /pair/approval-request`
+  takes `invite_create`, `invite_accept` and `invite_cancel`; the owner device
+  signs the act, the other node, the address and the end, and the node carries
+  out that one act once. Only the app on the box's own machine that holds the
+  only owner device key can ask. No pairing gains `admin`.
+- Cancelling a pending invite (`DELETE /invites/{id}` too) now also withdraws
+  the admission it gave. Before, the invited node stayed admitted, so its holder
+  could still accept the cancelled invite and connect. A contact added another
+  way, or one that already connected, stays. The answer adds `contact_removed`.
+- Issuing an invite now admits the invited node at the payment gate at once,
+  not only at the transport. On a `whitelist` node its first paid messages were
+  refused until the inviter restarted.
 
 ## [0.3.0-rc25] — 2026-11-22
 
