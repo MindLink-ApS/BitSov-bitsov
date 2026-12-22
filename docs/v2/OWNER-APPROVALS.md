@@ -564,12 +564,17 @@ A first contact opens one door, not two. The writer paid for the other node's
 admission; a `price_open` writer still charges that node for its own, and
 refuses its answer and its call signals until it paid or was listed. The answer
 is then refused unpaid with HTTP 409 `first_contact`, although there is a
-session. An approval alone does not carry it: admission and message together
-must also fit the 6-sat messaging limit, which the default routing-fee ceilings
-already use up (`per_call`). So let the other person in when writing to them:
-have the owner device sign an `invite_create` for that node (next section). It
-lists the node at once, on the live connection too, and its answers then cost
-the message price only.
+session. Do not ask for a first-contact approval there: it is granted, but does
+not carry the send. With a session, admission and message together stay under
+the 6-sat messaging limit, which the default routing-fee ceilings exceed, and
+the send is refused unpaid with `per_call`. The approved total raises that limit
+only for a contact without a session.
+
+So let the other person in when writing to them: have the owner device sign an
+`invite_create` for that node (next section). It lists the node at once, on the
+live connection too, and its answers then cost the message price only. The other
+person should accept it as well: until they list the writer, the writer owes
+admission again after every reconnect, and meets the same limit.
 
 ### Invites from an app on the box's own machine
 

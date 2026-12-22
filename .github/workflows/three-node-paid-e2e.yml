@@ -130,6 +130,7 @@ jobs:
           grep -q '^LOCAL OWNER PASS messages_each_way ' local-owner.log
           grep -q '^LOCAL OWNER PASS invited_call ' local-owner.log
           grep -q '^LOCAL OWNER PASS first_contact ' local-owner.log
+          grep -q '^LOCAL OWNER KNOWN LIMIT approved_answer_refused ' local-owner.log
           grep -q '^LOCAL OWNER PASS reply_to_first_contact ' local-owner.log
           grep -q '^LOCAL OWNER PASS call_after_first_contact ' local-owner.log
           grep -q '^test result: ok\. 2 passed; 0 failed;' local-owner.log

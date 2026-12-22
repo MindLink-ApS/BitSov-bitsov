@@ -221,10 +221,10 @@ impl Side {
         assert!(!scopes.as_array().unwrap().contains(&json!("admin")), "{scopes}");
     }
 
-    /// Quote, ask the person once (this device signs), send: a message whose
-    /// recipient charges this box admission. Refused unpaid before the
-    /// signature. Returns what it spent.
-    async fn first_paid_message(&self, to: &NodeId, text: &str) -> u64 {
+    /// Quote and ask the person once (this device signs), for a message whose
+    /// recipient charges this box admission. Without the signature it is
+    /// refused unpaid. Returns the approved total and the message to send.
+    async fn approve_first_contact(&self, to: &NodeId, text: &str) -> (u64, Value) {
         // A new connection is quoted only after a moment, and at a limited rate.
         let quote = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
@@ -260,6 +260,13 @@ impl Side {
         self.signed(json!({"kind":"first_contact","terms":{
             "recipient": to.to_hex(), "max_total_msat": total}}))
             .await;
+        (total, message)
+    }
+
+    /// The first message to a stranger. Returns what it spent.
+    async fn first_paid_message(&self, to: &NodeId, text: &str) -> u64 {
+        let used = self.app.used();
+        let (total, message) = self.approve_first_contact(to, text).await;
         let (status, body) = self.app.post("/api/v1/messages/compose", message, false).await;
         assert_eq!(status, StatusCode::OK, "{text}: {body}");
         assert_eq!(body["delivered"], true, "{body}");
@@ -538,15 +545,20 @@ async fn first_contact_by_card_then_reply_and_call() {
     println!("LOCAL OWNER PASS first_contact spent_msat={spent}");
 
     // Admission is one-way: A paid B's door, and A's own door still charges B,
-    // which A never listed. B's answer is refused, with nothing paid.
+    // which A never listed. Known limit, pinned here: B is asked to approve,
+    // approves, and is still refused. The approval raises the messaging limit
+    // for a contact without a session only, and admission plus message do not
+    // fit it under the default routing ceilings. Nothing is paid.
     let aid = boxes.a.id();
     let paid = outgoing_hashes(&boxes.b.wallet).await.len();
-    let answer = json!({"recipient": aid.to_hex(), "kind": 0, "plaintext": "nice to meet you"});
+    let (total, answer) = boxes.b.approve_first_contact(&aid, "nice to meet you").await;
     let (status, body) = boxes.b.app.post("/api/v1/messages/compose", answer, false).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["reason"], "first_contact", "{body}");
+    assert_eq!(body["reason"], "per_call", "{body}");
+    assert_eq!(body["paid"], false, "{body}");
     assert_eq!(outgoing_hashes(&boxes.b.wallet).await.len(), paid);
     assert_eq!(boxes.b.app.used(), 0);
+    println!("LOCAL OWNER KNOWN LIMIT approved_answer_refused reason=per_call approved_msat={total} paid_msat=0");
 
     // A lets B in: creating B's invite lists B at once, also on the connection
     // they already have. B need not accept it to answer.
