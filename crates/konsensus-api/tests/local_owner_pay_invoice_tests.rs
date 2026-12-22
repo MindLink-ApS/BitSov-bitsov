@@ -547,7 +547,12 @@ async fn a_held_payment_blocks_payments_but_no_message() {
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["result"]["status"], "in_flight", "{body}");
     home.wallet.set(Mode::Settles);
-    home.refused(1_000, 0, "payment_unresolved").await;
+    // The refusal names the open payment and from when it could be given up.
+    let (status, body) = home.ask(&home.invoice(1_000).await, Some(0)).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("payment_unresolved")), "{body}");
+    let from = op["payment"]["invoice_expires_at"].as_i64().unwrap() + 14 * 86_400;
+    assert_eq!((&body["open_op_id"], &body["unknown_from"]), (&op["op_id"], &json!(from)), "{body}");
+    assert_eq!(home.read(&op).await["unknown_from"], json!(from));
     let answer = home.mac.approve(&later).await;
     assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_unresolved"));
 
@@ -613,9 +618,18 @@ async fn a_failed_payment_needs_a_new_signature() {
     }
     assert_eq!(home.mac.svc.snapshot().grants, window, "no breaker of the messaging window moved");
     home.message(6_000).unwrap();
-    // The same invoice, signed anew, is paid.
+    // The wallet takes an invoice once: tried and failed, it needs a new one,
+    // and that is said before anybody signs again.
     let invoice = home.invoice(PRICE).await;
     home.wallet.set(Mode::Fails);
+    let (_, op) = home.ask(&invoice, None).await;
+    assert_eq!(home.mac.approve(&op).await.0, StatusCode::CONFLICT);
+    home.wallet.set(Mode::Settles);
+    let answer = home.ask(&invoice, None).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_invoice_used"), "{}", answer.1);
+    // One the wallet never took on is paid after a new signature.
+    let invoice = home.invoice(PRICE).await;
+    home.wallet.set(Mode::NotSent);
     let (_, op) = home.ask(&invoice, None).await;
     assert_eq!(home.mac.approve(&op).await.0, StatusCode::CONFLICT);
     home.wallet.set(Mode::Settles);

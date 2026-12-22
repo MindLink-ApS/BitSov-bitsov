@@ -435,6 +435,73 @@ fn an_upgraded_store_starts_in_a_cooldown() {
     assert!(raw["owner_keys"]["changed_at"].as_i64().is_some());
 }
 
+/// A one-Mac box set up before the key history existed cannot confirm its key
+/// at a console. Its first start with this build writes the history down, once:
+/// it waits three days in all, over any number of restarts, and then pays. A
+/// key changed after that waits again.
+#[test]
+fn a_box_from_before_the_history_waits_once_then_pays() {
+    fn start(f: Fixture) -> Fixture {
+        let Fixture { dir, svc, owner, requester, key, key_id } = f;
+        drop(svc);
+        let svc = open(dir.path(), false).with_local_owner_device();
+        Fixture { dir, svc, owner, requester, key, key_id }
+    }
+    /// The node ran for `secs`, as a checkpoint writes it down.
+    fn ran(f: &Fixture, secs: i64) {
+        let mut inner = f.svc.lock();
+        let history = inner.file.owner_keys.as_mut().unwrap();
+        *history.pause_left_secs.as_mut().unwrap() -= secs;
+        f.svc.persist(&mut inner.file).unwrap();
+    }
+    let ask = |f: &Fixture| {
+        f.svc.request_payment_approval(
+            &f.owner.client_id,
+            f.owner.epoch,
+            ApprovalRequest::PayInvoice { invoice: "an invoice".into(), max_fee_msat: None },
+            super::approved_payment::PaymentTerms {
+                payment_hash: "ab".repeat(32),
+                payee: "02".repeat(33),
+                amount_msat: 1_000,
+                max_fee_msat: 0,
+                max_total_msat: 1_000,
+                invoice_expires_at: now() + 600,
+            },
+        )
+    };
+    let waits = |f: &Fixture| match ask(f) {
+        Err(PairingError::OwnerKeyCooldown { until }) => Some(until - now()),
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => None,
+    };
+    let f = Fixture::new(false, "local_first_run");
+    for client in &mut f.svc.lock().file.clients {
+        client.remote_transport_pubkey = None;
+    }
+    let f = start(upgraded(f, false));
+    assert!(waits(&f).is_some_and(|left| left > COOLDOWN_SECS - 60));
+    ran(&f, 2 * 86_400);
+    let f = start(f);
+    assert!(waits(&f).is_some_and(|left| (86_400 - 60..=86_400).contains(&left)), "not counted anew");
+    ran(&f, 86_400 - 120);
+    let f = start(f);
+    assert!(waits(&f).is_some_and(|left| left <= 120), "two minutes left");
+    ran(&f, 180);
+    let f = start(f);
+    assert_eq!(waits(&f), None, "three days and one minute");
+    let f = start(f);
+    assert_eq!(waits(&f), None);
+
+    // Another key today.
+    {
+        let mut inner = f.svc.lock();
+        inner.file.device_keys[0].key_id = "another".into();
+        f.svc.persist(&mut inner.file).unwrap();
+    }
+    assert!(waits(&f).is_some_and(|left| left > COOLDOWN_SECS - 60));
+    assert!(waits(&start(f)).is_some_and(|left| left > COOLDOWN_SECS - 60));
+}
+
 /// Starts with the password typed, or with local owner authority, are
 /// unchanged: no cooldown.
 #[test]

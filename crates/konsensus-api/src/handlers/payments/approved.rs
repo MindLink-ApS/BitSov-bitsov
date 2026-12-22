@@ -10,7 +10,7 @@ use super::{direct, invoice_terms, MAX_BOLT11_LEN};
 use crate::error::ApiError;
 use crate::pairing::approval::{ApprovalRequest, ApprovalView};
 use crate::pairing::approved_payment::{
-    ApprovedPayment, PaymentState, PaymentTerms, ALREADY_MADE, HELD_AT_MOST_SECS, INVOICE_EXPIRED, LIMIT_PER_PAYMENT, UNRESOLVED,
+    ApprovedPayment, PaymentState, PaymentTerms, ALREADY_MADE, HELD_AT_MOST_SECS, INVOICE_USED, INVOICE_EXPIRED, LIMIT_PER_PAYMENT, UNRESOLVED,
 };
 use crate::pairing::PairingService;
 use crate::state::AppState;
@@ -82,7 +82,11 @@ pub(crate) async fn read_invoice(
             (_, PaymentStatus::Pending | PaymentStatus::InFlight) => {
                 return Err(conflict(UNRESOLVED, "this invoice is being paid already"))
             }
-            (_, PaymentStatus::Failed | PaymentStatus::Expired) => {}
+            // The wallet takes a payment hash once, also after a failure: a
+            // new signature for this invoice could only fail.
+            (_, PaymentStatus::Failed | PaymentStatus::Expired) => {
+                return Err(conflict(INVOICE_USED, "this invoice was tried before; ask for a new one"))
+            }
         }
     }
     // The caller may lower the fee ceiling. The box lowers its own to what the
@@ -284,6 +288,9 @@ pub(crate) async fn result(state: &Arc<AppState>, payment: &ApprovedPayment) -> 
         "max_routing_fee_msat": op.max_routing_fee_msat,
         "preimage": "",
     });
+    if payment.outcome == PaymentState::Unresolved {
+        body["unknown_from"] = json!(payment.unknown_from());
+    }
     if payment.outcome == PaymentState::Failed {
         body["status"] = "failed".into();
         return (StatusCode::OK, body);
@@ -295,7 +302,11 @@ pub(crate) async fn result(state: &Arc<AppState>, payment: &ApprovedPayment) -> 
     let hash = op.payment_hash.clone().unwrap_or_default();
     match direct::recorded(state, ROUTE, &caller(&view), payment.op_id(), op).await {
         Ok(Some(direct::Outcome::Settled(body))) => (StatusCode::OK, json!(body)),
-        Ok(Some(direct::Outcome::Unknown(body))) => (StatusCode::ACCEPTED, json!(body)),
+        Ok(Some(direct::Outcome::Unknown(open))) => {
+            let mut open = json!(open);
+            open["unknown_from"] = body["unknown_from"].take();
+            (StatusCode::ACCEPTED, open)
+        }
         // The ledger lost its entry; the record knows that it settled.
         _ if matches!(payment.outcome, PaymentState::Settled { .. }) => {
             body["status"] = direct::STATUS_SETTLED.into();

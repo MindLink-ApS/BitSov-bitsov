@@ -681,7 +681,10 @@ needed every time, and nothing stands afterwards.
 For three days after an owner key was added or removed no payment can be asked for
 or approved, by any device (HTTP 409 `approval_key_cooldown`).
 `GET /pair/device-keys` says until when (`self_approval_cooldown_until`, Unix
-seconds). The key a box is set up with is not a change.
+seconds). The key a box is set up with is not a change. The three days count
+only while the node runs, so that time moves on while the computer sleeps or is
+off. A box set up before version 0.3.0-rc27 has no record of its key: its first
+start with rc27 or later begins the same three days, once.
 
 The approval answers with the operation and `result`, the body
 `POST /payments/pay` gives: HTTP 200 with `status: settled`, or HTTP 202 with
@@ -697,7 +700,8 @@ Asking is refused, before anything is signed, with:
 | HTTP | `reason` |
 |---|---|
 | 400 | `payment_invoice_invalid`, `payment_no_amount`, `payment_invoice_expired`, `payment_own_invoice`, `payment_wrong_network` |
-| 409 | `payment_unresolved`: an earlier payment has no final outcome yet |
+| 409 | `payment_unresolved`: an earlier payment has no final outcome yet; `open_op_id` names it if it is yours, `unknown_from` (Unix seconds) is the earliest it can end as unknown |
+| 409 | `payment_invoice_used`: the wallet tried this invoice before; ask for a new one |
 | 409 | `payment_already_made`: this invoice was paid |
 | 409 | `payment_limit_per_payment`, `payment_limit_10_minutes`, `payment_limit_daily`, `payment_limit_weekly` |
 

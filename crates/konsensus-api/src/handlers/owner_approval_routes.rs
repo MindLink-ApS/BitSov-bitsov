@@ -9,7 +9,8 @@ use crate::{
     error::ApiError,
     handlers::payments::approved,
     pairing::approval::{ApprovalError, ApprovalRequest, ApprovalView, APPROVAL_USED},
-    pairing::approved_payment::PaymentState,
+    pairing::approved_payment::{PaymentState, UNRESOLVED},
+    pairing::{PairingError, PairingService},
     rate_limit::AuthenticatedNoise,
     state::AppState,
 };
@@ -44,7 +45,11 @@ pub(crate) async fn request(
         // An earlier payment may be over by now.
         approved::settle_all(&state).await;
         let (body, terms) = approved::read_invoice(&state, service, body).await?;
-        service.request_payment_approval(&binding.client_id, binding.epoch, body, terms)
+        let asked = service.request_payment_approval(&binding.client_id, binding.epoch, body, terms);
+        if matches!(asked, Err(PairingError::PaymentRefused(UNRESOLVED))) {
+            return Ok(held_back(service, &binding.client_id));
+        }
+        asked
     } else if body.is_invite() {
         let terms = super::invites::signed_terms(&state, &body).await?;
         service.request_invite_approval(&binding.client_id, binding.epoch, body, terms)
@@ -52,7 +57,21 @@ pub(crate) async fn request(
         service.request_owner_approval(&binding.client_id, binding.epoch, body)
     }
     .map_err(map_err)?;
-    Ok(([(CACHE_CONTROL, "no-store")], Json(view)))
+    Ok(([(CACHE_CONTROL, "no-store")], Json(view)).into_response())
+}
+/// Refused because an earlier payment is open: which one, if it is the
+/// caller's own, and from when it can end as unknown.
+fn held_back(service: &PairingService, client_id: &str) -> Response {
+    let open = service.open_payment();
+    let own = open.as_ref().filter(|p| p.client_id() == client_id);
+    let body = json!({
+        "error": PairingError::PaymentRefused(UNRESOLVED).to_string(),
+        "code": 409,
+        "reason": UNRESOLVED,
+        "open_op_id": own.map(|p| p.op_id()),
+        "unknown_from": open.as_ref().and_then(|p| p.unknown_from()),
+    });
+    (StatusCode::CONFLICT, [(CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 pub(crate) async fn status(
     auth: ScopedAuth<Read>,

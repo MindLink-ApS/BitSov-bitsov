@@ -45,6 +45,8 @@ pub const INVOICE_EXPIRED: &str = "payment_invoice_expired";
 pub const UNRESOLVED: &str = "payment_unresolved";
 /// This invoice was paid already.
 pub const ALREADY_MADE: &str = "payment_already_made";
+/// The wallet tried this invoice before; it takes each payment hash once.
+pub const INVOICE_USED: &str = "payment_invoice_used";
 /// The most one payment may cost, routing fee included.
 pub const LIMIT_PER_PAYMENT: &str = "payment_limit_per_payment";
 /// The most that may leave the box in ten minutes.
@@ -161,6 +163,11 @@ fn assume_asked() -> bool {
 }
 
 impl ApprovedPayment {
+    /// The earliest this payment can end as unknown, if the wallet turns out
+    /// not to know it. Unix seconds.
+    pub(crate) fn unknown_from(&self) -> Option<i64> {
+        self.terms().map(|t| t.invoice_expires_at.saturating_add(HELD_AT_MOST_SECS))
+    }
     /// The approval operation; it pays nothing else.
     pub fn op_id(&self) -> &str {
         &self.approval.operation().op_id
@@ -332,6 +339,16 @@ impl PairingService {
             .approved_payments
             .iter()
             .find(|p| p.op_id() == op_id)
+            .cloned()
+    }
+
+    /// The payment without a final outcome that holds back others, if any.
+    pub(crate) fn open_payment(&self) -> Option<ApprovedPayment> {
+        self.lock()
+            .file
+            .approved_payments
+            .iter()
+            .find(|p| p.outcome == PaymentState::Unresolved)
             .cloned()
     }
 
