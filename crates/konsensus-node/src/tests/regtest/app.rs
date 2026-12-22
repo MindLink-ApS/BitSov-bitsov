@@ -430,7 +430,9 @@ impl App {
         });
         let readiness_gated = options.as_ref().is_some_and(|o| o.readiness_gated);
         let owned_chain = options.as_ref().and_then(|o| o.chain.clone());
-        let lightning: Arc<dyn LightningProvider> = if readiness_gated {
+        // A starter role always runs behind the readiness wrappers the node
+        // ships with: the starter capability has to reach the wallet through them.
+        let lightning: Arc<dyn LightningProvider> = if readiness_gated || starter.is_some() {
             let policy = wallet.routing_fee_policy();
             let backend = wallet.clone() as Arc<dyn LightningProvider>;
             let recovering = konsensus_lightning::RecoveringLightning::new(

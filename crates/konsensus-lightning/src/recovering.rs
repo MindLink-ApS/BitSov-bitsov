@@ -597,8 +597,56 @@ impl LightningProvider for RecoveringLightning {
             None => None,
         }
     }
+    // The starter capability, for test networks only: any other network reads
+    // as "no starter" here, whatever the layers above were configured with.
+    // None while no backend exists yet. The backend is never rebuilt once
+    // constructed, so a starter open always meets the node that claimed it.
+    fn starter_network(&self) -> Option<String> {
+        self.state
+            .read()
+            .unwrap()
+            .backend
+            .as_ref()
+            .and_then(|p| p.starter_network())
+            .filter(|network| matches!(network.as_str(), "signet" | "regtest"))
+    }
+    // Checking a signature moves no money, so like signing it needs a backend
+    // but not money readiness: a hub that is still syncing must not call a good
+    // starter signature invalid.
+    async fn verify_message(
+        &self,
+        message: &[u8],
+        signature: &str,
+        pubkey: &str,
+    ) -> Result<bool, LightningError> {
+        let backend = self.state.read().unwrap().backend.clone();
+        match backend {
+            Some(p) => p.verify_message(message, signature, pubkey).await,
+            None => Err(LightningError::NotReady),
+        }
+    }
+    // The rest of the starter surface is peer and channel work, gated on money
+    // readiness like every channel open. Without these the trait defaults would
+    // answer for the backend: no peers, no suppression, never ready.
+    async fn connect_peer(
+        &self,
+        pubkey: &str,
+        address: &str,
+        persist: bool,
+    ) -> Result<(), LightningError> {
+        self.backend()?.connect_peer(pubkey, address, persist).await
+    }
+    async fn list_peers(&self) -> Result<Vec<LightningPeer>, LightningError> {
+        self.backend()?.list_peers().await
+    }
+    async fn suppress_peer_address(&self, pubkey: &str) -> Result<(), LightningError> {
+        self.backend()?.suppress_peer_address(pubkey).await
+    }
+    async fn channel_is_ready(&self, id: &str) -> Result<bool, LightningError> {
+        self.backend()?.channel_is_ready(id).await
+    }
     // Signs with the recovered backend's node key, the key `get_node_pubkey`
-    // reports. Starter stays off: `starter_network` is not forwarded.
+    // reports.
     async fn sign_message(&self, message: &[u8]) -> Result<String, LightningError> {
         let backend = self.state.read().unwrap().backend.clone();
         match backend {
