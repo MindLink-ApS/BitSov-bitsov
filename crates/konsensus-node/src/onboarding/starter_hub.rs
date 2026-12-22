@@ -157,6 +157,12 @@ impl StarterHub {
         windows.insert(peer, last.unwrap_or(now));
         Ok(last.map(|last| last.saturating_add(600)))
     }
+    /// Lightning stopped being ready after this request opened its window.
+    /// Nothing was stored for it, so give the window back and ask for a retry.
+    async fn busy(&self, peer: NodeId, id: Uuid, now: i64) -> anyhow::Result<Frame> {
+        self.request_windows.lock().await.remove(&peer);
+        Ok(refusal(id, "hub_busy", Some(now + 60), None))
+    }
     /// `peer` comes from the privileged, authenticated Noise control event,
     /// never from a request field or the claimed Lightning key.
     pub async fn handle(
@@ -179,6 +185,35 @@ impl StarterHub {
         if !self.config.enabled {
             return Ok(refusal(request_id, "starter_disabled", None, None));
         }
+        let key = ln_pubkey.to_ascii_lowercase();
+        // A replay of a stored grant is a storage read and needs no Lightning,
+        // so it is answered before any readiness refusal and before the
+        // throttle. A transient refusal here would make the newcomer give up a
+        // request the hub may still open. Only an exact match on this Noise
+        // identity, its LN key and the hub's network is answered; anything else
+        // falls through to the checks below, as if no grant existed.
+        if v == 1 && request_id.get_version_num() == 4 && network == self.network {
+            if let Some(g) = self
+                .storage
+                .starter_query(StarterQuery::Request(request_id.to_string()))
+                .await?
+                .first()
+                .filter(|g| {
+                    g.requester_node_id == peer.to_hex()
+                        && g.ln_pubkey == key
+                        && g.network == network
+                })
+            {
+                return Ok(status(g));
+            }
+        }
+        if self.lightning.starter_network().is_none() {
+            // A started hub runs embedded Lightning on a test network (startup
+            // validation), so no starter network means its backend is not up
+            // yet. That is not the newcomer's mistake: ask it to come back.
+            // Nothing is stored and no attempt window is opened.
+            return Ok(refusal(request_id, "hub_busy", Some(now + 60), None));
+        }
         if !self.network_allowed() || network != self.network {
             return Ok(refusal(request_id, "network_mismatch", None, None));
         }
@@ -188,8 +223,12 @@ impl StarterHub {
         if ln_pubkey.len() != 66 || ln_sig.len() > 1024 {
             return Ok(refusal(request_id, "ln_signature_invalid", None, None));
         }
+        if !self.lightning.money_ready().await {
+            // The backend exists but is still synchronizing, so channel and peer
+            // reads would fail after the window opened. Same answer as no backend.
+            return Ok(refusal(request_id, "hub_busy", Some(now + 60), None));
+        }
         let retry = self.throttle(peer, now).await?;
-        let key = ln_pubkey.to_ascii_lowercase();
         if let Some(g) = self
             .storage
             .starter_query(StarterQuery::Request(request_id.to_string()))
@@ -199,10 +238,8 @@ impl StarterHub {
             if g.requester_node_id != peer.to_hex() || g.ln_pubkey != key || g.network != network {
                 return Ok(refusal(request_id, "operation_mismatch", None, None));
             }
-            // A replay is a read of an already authenticated grant, bound to
-            // this Noise identity and its stored LN key. Returning it without
-            // re-verification preserves lost-reply/adoption recovery during the
-            // window and cannot dispatch another open.
+            // A grant stored after the read above (a concurrent request with
+            // the same UUID). Same rule: a read, never another open.
             return Ok(status(g));
         }
         if let Some(retry) = retry {
@@ -279,7 +316,10 @@ impl StarterHub {
             self.config.push_sats as i64,
             now,
         );
-        let channels = self.lightning.list_channels().await?;
+        let channels = match self.lightning.list_channels().await {
+            Err(LightningError::NotReady) => return self.busy(peer, request_id, now).await,
+            channels => channels?,
+        };
         let onb5 = self
             .storage
             .starter_has_served_invite(peer.as_bytes())
@@ -293,27 +333,30 @@ impl StarterHub {
         } else {
             None
         };
-        if deny.is_none()
-            && !self
-                .lightning
-                .list_peers()
-                .await?
+        if deny.is_none() {
+            let peers = match self.lightning.list_peers().await {
+                Err(LightningError::NotReady) => return self.busy(peer, request_id, now).await,
+                peers => peers?,
+            };
+            if !peers
                 .iter()
                 .any(|p| p.connected && p.pubkey.eq_ignore_ascii_case(&key))
-        {
-            deny = Some(("ln_peer_not_connected", Some(now + 600)));
+            {
+                deny = Some(("ln_peer_not_connected", Some(now + 600)));
+            }
         }
         let required = self.config.capacity_sats + self.config.max_funding_fee_sats + 25_000;
-        if deny.is_none()
-            && (!self.lightning.money_ready().await
-                || self
-                    .lightning
-                    .get_balance_breakdown()
-                    .await?
-                    .onchain_spendable_sats
-                    .is_none_or(|v| v < required))
-        {
-            deny = Some(("hub_insufficient_funds", Some(now + 3600)));
+        if deny.is_none() {
+            if !self.lightning.money_ready().await {
+                return self.busy(peer, request_id, now).await;
+            }
+            let balance = match self.lightning.get_balance_breakdown().await {
+                Err(LightningError::NotReady) => return self.busy(peer, request_id, now).await,
+                balance => balance?,
+            };
+            if balance.onchain_spendable_sats.is_none_or(|v| v < required) {
+                deny = Some(("hub_insufficient_funds", Some(now + 3600)));
+            }
         }
         if deny.is_none() {
             if let Some(safety) = self.lightning.channel_safety() {

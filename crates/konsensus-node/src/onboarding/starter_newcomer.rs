@@ -3,7 +3,10 @@
 use super::starter_hub::canonical;
 use konsensus_api::handlers::starter_channel::StarterSettings;
 use konsensus_core::{
-    traits::{lightning::LightningProvider, transport::MessageTransport},
+    traits::{
+        lightning::{LightningError, LightningProvider},
+        transport::MessageTransport,
+    },
     NodeId,
 };
 use konsensus_message::{wire::Frame, NoiseTransport};
@@ -87,6 +90,16 @@ impl StarterNewcomer {
         // nonterminal lifecycle before a queued status can make it terminal again.
         self.audit_log.starter_progress_async(&r).await?;
         if !matches!(state.as_str(), "received" | "opening" | "ready" | "refused") {
+            return Ok(());
+        }
+        // hub_busy and rate_limited are answers about a request the hub has no
+        // grant for. Once the hub has given terms for this UUID, such a reply
+        // (from a hub that is resynchronizing) says nothing about the grant:
+        // keep waiting for its status or the channel, and spend no successor.
+        if state == "refused"
+            && (r.capacity_sats.is_some() || r.state == "opening")
+            && matches!(reason.as_deref(), Some("hub_busy" | "rate_limited"))
+        {
             return Ok(());
         }
         if state == "refused" {
@@ -184,7 +197,12 @@ impl StarterNewcomer {
         if r.terminal() {
             return Ok(r);
         }
-        let channels = self.lightning.list_channels().await?;
+        let channels = match self.lightning.list_channels().await {
+            // Still synchronizing: nothing can be observed yet, so leave the
+            // request as it is. Sending waits for readiness as well.
+            Err(LightningError::NotReady) => return Ok(r),
+            channels => channels?,
+        };
         let peers: Vec<_> = channels
             .iter()
             .filter(|c| c.peer_pubkey.eq_ignore_ascii_case(&r.hub_ln_pubkey))

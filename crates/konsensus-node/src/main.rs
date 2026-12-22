@@ -4235,6 +4235,43 @@ mod init_network_tests {
         assert!(error.starts_with("mainnet_not_approved: "), "{error}");
     }
 
+    #[test]
+    fn a_starter_hub_names_the_lightning_settings_it_cannot_run_without() {
+        for network in ["signet", "regtest"] {
+            let (_d, mut config) = on(NodeTier::Full, network);
+            config.validate_starter_hub(false).unwrap();
+            config.starter_hub.enabled = true;
+            let refused = |config: &NodeConfig, named: &[&str], unnamed: &[&str]| {
+                let error = config.validate_starter_hub(false).unwrap_err().to_string();
+                assert!(
+                    error.starts_with("starter_hub_requires_lightning_settings: "),
+                    "{error}"
+                );
+                for key in named {
+                    assert!(error.contains(key), "{error}");
+                }
+                for key in unnamed {
+                    assert!(!error.contains(key), "{error}");
+                }
+            };
+            let (open, forward) = ("hub_only_channels = false", "forward_to_private_channels = true");
+            refused(&config, &[open, forward], &[]);
+            let LightningConfig::Ldk { forward_to_private_channels, .. } = &mut config.lightning
+            else {
+                panic!("full tier writes an LDK backend");
+            };
+            *forward_to_private_channels = true;
+            refused(&config, &[open], &[forward]);
+            let LightningConfig::Ldk { hub_only_channels, .. } = &mut config.lightning else {
+                panic!("full tier writes an LDK backend");
+            };
+            *hub_only_channels = Some(false);
+            config.validate_starter_hub(false).unwrap();
+            // A lockable start stays refused whatever the settings say.
+            assert!(config.validate_starter_hub(true).is_err());
+        }
+    }
+
     fn with_lsps2_service(config: &mut NodeConfig) {
         let LightningConfig::Ldk { lsps2_service, .. } = &mut config.lightning else {
             panic!("full tier writes an LDK backend");
