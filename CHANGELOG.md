@@ -8,12 +8,13 @@ also live on the corresponding GitHub pre-release pages.
 - A new optional `[spend]` config section raises the spend bounds an owner
   device may approve, each under a hard maximum: `max_per_payment_sats`
   (6,010), `max_daily_sats` (25,000), `max_weekly_sats` (25,000) and
-  `breaker_sats_per_10_minutes` (12,100, count limits unchanged). Unset, the
-  bounds stay 2,500 a day, 17,500 a week, per payment at most the daily cap,
-  and 1,000 sats per 10 minutes. A value of zero or above its maximum refuses
-  to load; raised bounds on a node not on a test network also need
-  `allow_on_mainnet = true`. A weekly budget or device-approved spend grant
-  that the config no longer allows stops verifying. See
+  `breaker_sats_per_10_minutes` (12,100, count limits unchanged). A key left
+  unset keeps its default (2,500 per payment, 2,500 a day, 17,500 a week,
+  1,000 sats per 10 minutes) and never grows with another key; the values
+  in effect must hold per payment ≤ daily ≤ weekly. A value of zero or above
+  its maximum refuses to load; raised bounds on a node not on a test network
+  also need `allow_on_mainnet = true`. A weekly budget or device-approved
+  spend grant that the config no longer allows stops verifying. See
   `docs/SPEND_BUDGET_GRANTS.md`.
 - `POST /api/v1/invites/accept` now dials the inviter at once, at the address
   the signed invite carries, on the same path as `POST /peers/{id}/connect`

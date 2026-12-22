@@ -1935,3 +1935,18 @@ fn a_device_spend_grant_carries_the_beta_breaker_until_the_config_drops_it() {
         "a beta breaker on a node without [spend] authorizes nothing"
     );
 }
+
+/// A key left unset keeps its default: raising the daily and weekly caps does
+/// not lift the per-payment bound with them.
+#[test]
+fn a_partial_spend_config_never_lifts_an_unset_bound() {
+    let bounds = SpendBounds::from_sats(None, Some(25_000), Some(25_000), None).unwrap();
+    let f = Fixture::with_bounds(false, "console", bounds);
+    for per_call in [2_500_001, 6_011_000, 25_000_000] {
+        assert!(
+            matches!(f.ask(beta_weekly(25_000_000, per_call)), Err(PairingError::Malformed(_))),
+            "per call {per_call}"
+        );
+    }
+    assert!(f.ask(beta_weekly(25_000_000, 2_500_000)).is_ok());
+}

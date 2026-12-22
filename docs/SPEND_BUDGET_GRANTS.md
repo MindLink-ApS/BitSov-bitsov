@@ -577,9 +577,9 @@ value of zero or above it refuses to load, as does an unknown key.
 
 | Key | Default | Hard maximum | Bounds |
 |---|---|---|---|
-| `max_per_payment_sats` | the daily cap | 6,010 | `per_call_max_msat` of a weekly budget |
+| `max_per_payment_sats` | 2,500 | 6,010 | `per_call_max_msat` of a weekly budget |
 | `max_daily_sats` | 2,500 | 25,000 | `daily_msat` of a weekly budget |
-| `max_weekly_sats` | daily cap × days (17,500) | 25,000 | `weekly_msat` of a weekly budget |
+| `max_weekly_sats` | 17,500 | 25,000 | `weekly_msat` of a weekly budget |
 | `breaker_sats_per_10_minutes` | 1,000 | 12,100 | the 10-minute breaker of spend grants and weekly budgets an owner device approves |
 | `allow_on_mainnet` | `false` | – | must be `true` for raised bounds on a node that is not on signet, testnet or regtest |
 
@@ -595,7 +595,11 @@ breaker_sats_per_10_minutes = 12100
 allow_on_mainnet = true
 ```
 
-A per-payment bound above the daily cap or the weekly total refuses to load.
+Each key stands alone: one that is not set keeps its default and never
+grows with another key. The values in effect must then hold per payment ≤
+daily ≤ weekly, or the node refuses to load; raising the daily cap alone, for
+example, is refused because the week stays 17,500. A request is also never
+above the daily cap times its days.
 The bounds are read at start. Approvals already signed keep their numbers.
 A weekly budget or device-approved grant that a lowered config no longer
 allows stops verifying and authorizes nothing until it is approved again.

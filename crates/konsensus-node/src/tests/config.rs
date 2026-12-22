@@ -4430,6 +4430,12 @@ fn spend_bounds_default_to_this_versions_numbers() {
     let config = spend_config("backend = \"mock\"", "");
     config.validate().unwrap();
     assert_eq!(config.spend.bounds().unwrap(), konsensus_api::spend_budget::SpendBounds::default());
+    // The numbers themselves, not only equality with the default.
+    let bounds = config.spend.bounds().unwrap();
+    assert_eq!(bounds.daily_msat(), 2_500_000);
+    assert_eq!(bounds.per_payment_msat(u64::MAX), 2_500_000);
+    assert_eq!(bounds.weekly_msat(u64::MAX, 7), 17_500_000);
+    assert_eq!(bounds.breakers().max_msat_per_10_minutes, 1_000_000);
     let omitted: NodeConfig = toml::from_str(
         "[identity]\nmnemonic_file = \"/dev/null\"\n[network]\n[lightning]\nbackend = \"mock\"\n\
          [chain]\nbackend = \"mock\"\n[storage]\nbackend = \"sqlite\"\n",
@@ -4483,4 +4489,17 @@ fn raised_spend_bounds_need_an_explicit_mainnet_switch() {
     // Unset bounds need nothing on mainnet.
     spend_config(mainnet, "").validate_spend().unwrap();
     spend_config("backend = \"ldk\"\nnetwork = \"signet\"", BETA_SPEND).validate_spend().unwrap();
+}
+
+#[test]
+fn a_raised_daily_cap_alone_does_not_lift_the_week() {
+    // The week keeps its 17,500 default, below a 25,000 daily cap.
+    let error = spend_config("backend = \"mock\"", "max_daily_sats = 25000")
+        .validate()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("spend.max_weekly_sats"), "{error}");
+    spend_config("backend = \"mock\"", "max_daily_sats = 25000\nmax_weekly_sats = 25000")
+        .validate()
+        .unwrap();
 }

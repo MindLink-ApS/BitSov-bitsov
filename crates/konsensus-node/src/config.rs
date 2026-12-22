@@ -431,12 +431,14 @@ pub struct NodeConfig {
 ///
 /// | Key | Default | Hard maximum |
 /// |---|---|---|
-/// | `max_per_payment_sats` | the daily cap | 6,010 |
+/// | `max_per_payment_sats` | 2,500 | 6,010 |
 /// | `max_daily_sats` | 2,500 | 25,000 |
-/// | `max_weekly_sats` | daily cap × days (17,500) | 25,000 |
+/// | `max_weekly_sats` | 17,500 | 25,000 |
 /// | `breaker_sats_per_10_minutes` | 1,000 | 12,100 |
 ///
-/// A value of zero or above its maximum refuses to load. On a node that is
+/// An unset key keeps its default and never grows with another key; the
+/// values in effect must hold per payment ≤ daily ≤ weekly. A value of zero
+/// or above its maximum refuses to load. On a node that is
 /// not on a test network (signet, testnet, regtest) a raised bound also needs
 /// `allow_on_mainnet = true`, or the node refuses to load.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

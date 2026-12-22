@@ -16,16 +16,30 @@ pub const HARD_MAX_WEEKLY_MSAT: u64 = 25_000_000;
 /// sats, two payments at the per-payment maximum.
 pub const HARD_MAX_BREAKER_MSAT_PER_10_MINUTES: u64 = 12_100_000;
 
+/// Default per-payment bound of a weekly budget: 2,500 sats, the default
+/// daily cap.
+const DEFAULT_PER_PAYMENT_MSAT: u64 = crate::pairing::allowance::WEEKLY_MAX_DAILY_MSAT;
+/// Default daily cap bound of a weekly budget: 2,500 sats.
+const DEFAULT_DAILY_MSAT: u64 = crate::pairing::allowance::WEEKLY_MAX_DAILY_MSAT;
+/// Default weekly total bound: 17,500 sats, the default daily cap times the
+/// longest weekly budget.
+const DEFAULT_WEEKLY_MSAT: u64 =
+    DEFAULT_DAILY_MSAT * crate::pairing::allowance::WEEKLY_MAX_DAYS as u64;
+
 /// The bounds this node enforces on what an owner device may approve and on
 /// the breaker of the spend windows it approves.
+///
+/// Each key stands alone: one left unset keeps its default and never grows
+/// with another key. Every reader clamps to the hard maximum, so no caller
+/// can see a number above it whatever was stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpendBounds {
+    /// Highest per-payment cap of a weekly budget, msat.
+    per_payment_msat: u64,
     /// Highest daily cap of a weekly budget, msat.
     daily_msat: u64,
-    /// Highest per-payment cap of a weekly budget, msat; `None`: the daily cap.
-    per_payment_msat: Option<u64>,
-    /// Highest weekly total, msat; `None`: the daily cap times the days.
-    weekly_msat: Option<u64>,
+    /// Highest weekly total, msat.
+    weekly_msat: u64,
     /// Breaker amount per rolling 10 minutes for device-approved spending.
     breaker_msat_per_10_minutes: u64,
 }
@@ -33,9 +47,9 @@ pub struct SpendBounds {
 impl Default for SpendBounds {
     fn default() -> Self {
         Self {
-            daily_msat: crate::pairing::allowance::WEEKLY_MAX_DAILY_MSAT,
-            per_payment_msat: None,
-            weekly_msat: None,
+            per_payment_msat: DEFAULT_PER_PAYMENT_MSAT,
+            daily_msat: DEFAULT_DAILY_MSAT,
+            weekly_msat: DEFAULT_WEEKLY_MSAT,
             breaker_msat_per_10_minutes: BreakerLimits::default().max_msat_per_10_minutes,
         }
     }
@@ -52,9 +66,10 @@ fn sats_to_msat(name: &str, sats: u64, hard_max_msat: u64) -> Result<u64, String
 }
 
 impl SpendBounds {
-    /// Bounds from the config's sats values; `None` keeps the default.
-    /// Refuses zero, anything above a hard maximum, and a per-payment bound
-    /// above the daily cap or the weekly total (it could never be used).
+    /// Bounds from the config's sats values; `None` keeps that key's default
+    /// (per payment 2,500, daily 2,500, weekly 17,500, breaker 1,000).
+    /// Refuses zero and anything above a hard maximum, then checks the
+    /// values in effect: per payment ≤ daily ≤ weekly.
     pub fn from_sats(
         per_payment_sats: Option<u64>,
         daily_sats: Option<u64>,
@@ -62,18 +77,15 @@ impl SpendBounds {
         breaker_sats_per_10_minutes: Option<u64>,
     ) -> Result<Self, String> {
         let mut bounds = Self::default();
+        if let Some(sats) = per_payment_sats {
+            bounds.per_payment_msat =
+                sats_to_msat("max_per_payment_sats", sats, HARD_MAX_PER_PAYMENT_MSAT)?;
+        }
         if let Some(sats) = daily_sats {
             bounds.daily_msat = sats_to_msat("max_daily_sats", sats, HARD_MAX_DAILY_MSAT)?;
         }
-        if let Some(sats) = per_payment_sats {
-            bounds.per_payment_msat = Some(sats_to_msat(
-                "max_per_payment_sats",
-                sats,
-                HARD_MAX_PER_PAYMENT_MSAT,
-            )?);
-        }
         if let Some(sats) = weekly_sats {
-            bounds.weekly_msat = Some(sats_to_msat("max_weekly_sats", sats, HARD_MAX_WEEKLY_MSAT)?);
+            bounds.weekly_msat = sats_to_msat("max_weekly_sats", sats, HARD_MAX_WEEKLY_MSAT)?;
         }
         if let Some(sats) = breaker_sats_per_10_minutes {
             bounds.breaker_msat_per_10_minutes = sats_to_msat(
@@ -82,21 +94,23 @@ impl SpendBounds {
                 HARD_MAX_BREAKER_MSAT_PER_10_MINUTES,
             )?;
         }
-        if let Some(per_payment) = bounds.per_payment_msat {
-            if per_payment > bounds.daily_msat {
-                return Err(format!(
-                    "spend.max_per_payment_sats ({}) is above the daily cap ({} sats); \
-                     raise spend.max_daily_sats or lower the per-payment bound",
-                    per_payment / 1_000,
-                    bounds.daily_msat / 1_000
-                ));
-            }
-            if bounds
-                .weekly_msat
-                .is_some_and(|weekly| per_payment > weekly)
-            {
-                return Err("spend.max_per_payment_sats is above spend.max_weekly_sats".into());
-            }
+        let (per_payment, daily, weekly) =
+            (bounds.per_payment(), bounds.daily_msat(), bounds.weekly());
+        if per_payment > daily {
+            return Err(format!(
+                "spend.max_per_payment_sats ({} sats) is above spend.max_daily_sats ({} sats; \
+                 2,500 when unset): set both",
+                per_payment / 1_000,
+                daily / 1_000
+            ));
+        }
+        if daily > weekly {
+            return Err(format!(
+                "spend.max_daily_sats ({} sats) is above spend.max_weekly_sats ({} sats; \
+                 17,500 when unset): set both",
+                daily / 1_000,
+                weekly / 1_000
+            ));
         }
         Ok(bounds)
     }
@@ -106,20 +120,29 @@ impl SpendBounds {
         *self != Self::default()
     }
 
+    /// The per-payment bound, clamped to its hard maximum.
+    fn per_payment(&self) -> u64 {
+        self.per_payment_msat.min(HARD_MAX_PER_PAYMENT_MSAT)
+    }
+
+    /// The weekly bound, clamped to its hard maximum.
+    fn weekly(&self) -> u64 {
+        self.weekly_msat.min(HARD_MAX_WEEKLY_MSAT)
+    }
+
     /// Highest daily cap of a weekly budget, msat.
     pub fn daily_msat(&self) -> u64 {
-        self.daily_msat
+        self.daily_msat.min(HARD_MAX_DAILY_MSAT)
     }
 
     /// Highest per-payment cap of a weekly budget whose daily cap is `daily`.
     pub fn per_payment_msat(&self, daily: u64) -> u64 {
-        self.per_payment_msat.map_or(daily, |cap| cap.min(daily))
+        self.per_payment().min(daily)
     }
 
     /// Highest weekly total of a budget with `daily` over `days`.
     pub fn weekly_msat(&self, daily: u64, days: u32) -> u64 {
-        let by_days = daily.saturating_mul(u64::from(days));
-        self.weekly_msat.map_or(by_days, |cap| cap.min(by_days))
+        self.weekly().min(daily.saturating_mul(u64::from(days)))
     }
 
     /// Breakers for the spend windows and grants an owner device approves:
@@ -127,7 +150,9 @@ impl SpendBounds {
     /// never change.
     pub fn breakers(&self) -> BreakerLimits {
         BreakerLimits {
-            max_msat_per_10_minutes: self.breaker_msat_per_10_minutes,
+            max_msat_per_10_minutes: self
+                .breaker_msat_per_10_minutes
+                .min(HARD_MAX_BREAKER_MSAT_PER_10_MINUTES),
             ..BreakerLimits::default()
         }
     }
@@ -157,6 +182,9 @@ mod tests {
         assert_eq!(unset.daily_msat(), 2_500_000);
         assert_eq!(unset.per_payment_msat(2_500_000), 2_500_000);
         assert_eq!(unset.weekly_msat(2_500_000, 7), 17_500_000);
+        // Read against a larger daily cap, the defaults still hold.
+        assert_eq!(unset.per_payment_msat(u64::MAX), 2_500_000);
+        assert_eq!(unset.weekly_msat(u64::MAX, 7), 17_500_000);
         assert_eq!(unset.breakers(), BreakerLimits::default());
         assert_eq!(BreakerLimits::default().max_msat_per_10_minutes, 1_000_000);
         assert!(unset.breakers_allowed(&BreakerLimits::default()));
@@ -232,6 +260,92 @@ mod tests {
             assert!(error.starts_with("spend."), "{case}: {error}");
         }
         assert!(SpendBounds::from_sats(None, None, None, Some(12_100)).is_ok());
+    }
+
+    /// Every subset of the four keys, each unset or at its minimum, default,
+    /// maximum or maximum + 1: what loads stays inside every hard maximum,
+    /// keeps per payment ≤ daily ≤ weekly, and an unset key keeps its default.
+    #[test]
+    fn every_subset_of_keys_stays_within_the_hard_maximums() {
+        // (default, hard maximum) in sats: per payment, daily, weekly, breaker.
+        const KEYS: [(u64, u64); 4] = [
+            (2_500, 6_010),
+            (2_500, 25_000),
+            (17_500, 25_000),
+            (1_000, 12_100),
+        ];
+        let mut loaded = 0;
+        for case in 0..5u32.pow(4) {
+            let values: Vec<Option<u64>> = (0..4)
+                .map(|i| {
+                    let (default, max) = KEYS[i];
+                    match case / 5u32.pow(i as u32) % 5 {
+                        0 => None,
+                        1 => Some(1),
+                        2 => Some(default),
+                        3 => Some(max),
+                        _ => Some(max + 1),
+                    }
+                })
+                .collect();
+            let result = SpendBounds::from_sats(values[0], values[1], values[2], values[3]);
+            let over = values
+                .iter()
+                .zip(KEYS)
+                .any(|(v, (_, max))| *v == Some(max + 1));
+            let Ok(b) = result else {
+                continue;
+            };
+            assert!(!over, "{values:?} is above a hard maximum but loaded");
+            loaded += 1;
+            // The bounds themselves: read against an unlimited request.
+            let effective = [
+                b.per_payment_msat(u64::MAX),
+                b.daily_msat(),
+                b.weekly_msat(u64::MAX, 7),
+                b.breakers().max_msat_per_10_minutes,
+            ];
+            for (i, (default, max)) in KEYS.iter().enumerate() {
+                assert!(
+                    effective[i] <= max * 1_000,
+                    "{values:?}: key {i} reads {}",
+                    effective[i]
+                );
+                if values[i].is_none() {
+                    assert_eq!(
+                        effective[i],
+                        default * 1_000,
+                        "{values:?}: unset key {i} moved"
+                    );
+                }
+            }
+            assert!(
+                effective[0] <= effective[1] && effective[1] <= effective[2],
+                "{values:?}: per payment {} daily {} weekly {}",
+                effective[0],
+                effective[1],
+                effective[2]
+            );
+        }
+        assert!(loaded > 1, "only {loaded} configs loaded");
+    }
+
+    /// Whatever is stored, every reader stays under the hard maximums.
+    #[test]
+    fn reading_bounds_clamps_to_the_hard_maximums() {
+        let stored = SpendBounds {
+            per_payment_msat: u64::MAX,
+            daily_msat: u64::MAX,
+            weekly_msat: u64::MAX,
+            breaker_msat_per_10_minutes: u64::MAX,
+        };
+        assert_eq!(stored.daily_msat(), HARD_MAX_DAILY_MSAT);
+        assert_eq!(stored.per_payment_msat(u64::MAX), HARD_MAX_PER_PAYMENT_MSAT);
+        assert_eq!(stored.weekly_msat(u64::MAX, 7), HARD_MAX_WEEKLY_MSAT);
+        assert_eq!(
+            stored.breakers().max_msat_per_10_minutes,
+            HARD_MAX_BREAKER_MSAT_PER_10_MINUTES
+        );
     }
 
     fn pay(msat: u64) -> [Charge; 1] {
