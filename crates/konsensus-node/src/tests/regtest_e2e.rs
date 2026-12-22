@@ -2923,9 +2923,13 @@ async fn three_hop_contacts(options: LineOptions) -> Line {
             assert_eq!(status, StatusCode::OK, "contact setup: {body}");
         }
     }
+    let mut ad_dialed = std::time::Instant::now();
     for i in 0..4 {
         for j in i + 1..4 {
             let addr = addr_of(i, j);
+            if (i, j) == (0, 3) {
+                ad_dialed = std::time::Instant::now();
+            }
             apps[i]
                 .transport
                 .connect(apps[j].state.identity.node_id(), &addr)
@@ -3013,6 +3017,7 @@ async fn three_hop_contacts(options: LineOptions) -> Line {
                 // halves are dropped would leave A holding a session it
                 // cannot send on, and D none, until a self-heal tick.
                 if !stranger {
+                    let waited = std::time::Instant::now();
                     let ready = tokio::time::timeout(Duration::from_secs(60), async {
                         while !(apps[i].state.session_manager.can_send(d).await
                             && apps[j].state.session_manager.can_send(a).await)
@@ -3029,6 +3034,11 @@ async fn three_hop_contacts(options: LineOptions) -> Line {
                         apps[i].state.session_manager.can_send(d).await,
                         apps[j].state.session_manager.has_session(a).await,
                         apps[j].state.session_manager.can_send(a).await,
+                    );
+                    println!(
+                        "A--D SESSION READY waited_ms={} after_dial_ms={}",
+                        waited.elapsed().as_millis(),
+                        ad_dialed.elapsed().as_millis(),
                     );
                 }
                 // Drop both halves so the compose is a fresh, sessionless

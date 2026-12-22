@@ -1180,9 +1180,39 @@ async fn compose_locked(
                 op.last_error = Some(error.to_string());
                 save(&state, &mut op).await?;
             }
+            let error = keep_paid_outcome(error, &op);
             Err(contextual(error, &op))
         }
     }
+}
+
+/// A session that cannot send yet refuses this attempt before it pays, as
+/// `not_dispatched`, which a client reads as "nothing was paid". That is true
+/// of the operation only once it is `released` (proven unpaid). An earlier
+/// attempt may have paid its admission: then the answer states that, and never
+/// says unpaid while a payment is not ruled out.
+fn keep_paid_outcome(error: ApiError, op: &OutboxOperation) -> ApiError {
+    let session_refusal = matches!(&error, ApiError::Reasoned { reason: "session_handover", .. })
+        && matches!(error.without_reason(), ApiError::NotDispatched(_));
+    if !session_refusal || op.state == "released" {
+        return error;
+    }
+    let paid = recovery(op).map(|data| data.admission_msat).unwrap_or(0)
+        .saturating_add(op.readmission_msat.max(0) as u64)
+        .saturating_add(op.settled_msat.max(0) as u64);
+    if paid == 0 {
+        return ApiError::PaymentUnresolved(format!(
+            "an earlier payment for this message is not ruled out; this attempt paid nothing: {error}"
+        )).with_reason("session_handover");
+    }
+    ApiError::PaymentProofUnavailable {
+        amount_msat: 0,
+        reason: format!(
+            "payment settled but send did not complete (prior admission: {paid} msat; current call: 0 msat): {error}; \
+             on this connection the retry will not pay admission again (after a reconnect a new admission is paid \
+             only within the request's max_total_msat)"
+        ),
+    }.with_reason("session_handover")
 }
 
 /// Most admissions bought again for one already-paid envelope refused with

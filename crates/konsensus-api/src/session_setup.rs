@@ -19,18 +19,20 @@ use konsensus_core::NodeId;
 use crate::error::ApiError;
 use crate::state::AppState;
 
-/// Longest wait for a message, a file or a calendar item.
+/// Age up to which a session is waited for: a message, a file, a calendar item.
 pub(crate) const SEND_WAIT: Duration = Duration::from_secs(5);
-/// Longest wait for a call signal: a call must not look dead.
+/// The same for a call signal: a call must not look dead.
 pub(crate) const CALL_WAIT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(50);
 
 /// The peer started a session with us that we cannot send on yet.
 pub(crate) async fn pending(state: &AppState, peer: &NodeId) -> bool {
-    state.session_manager.has_session(peer).await && !state.session_manager.can_send(peer).await
+    state.session_manager.cannot_send_since(peer).await.is_some()
 }
 
-/// Nothing was sent or paid, and the same send can be tried again.
+/// This attempt sent and paid nothing, and the same send can be tried again. An
+/// operation that already paid answers with that instead: see
+/// `operations::keep_paid_outcome`.
 pub(crate) fn refusal() -> ApiError {
     ApiError::NotDispatched(
         "the secure session with this contact is still being set up; try again in a moment".into(),
@@ -38,16 +40,25 @@ pub(crate) fn refusal() -> ApiError {
     .with_reason("session_handover")
 }
 
-/// Wait, at most `limit`, while the session with `peer` is [`pending`]. Returns
-/// at once when it is not, or when the peer is not connected (nothing can
-/// arrive then).
+/// Wait while the session with `peer` is [`pending`], until it is `limit` old.
+/// The age counts from when we accepted the session, not from this send: a
+/// first message that is not here by then was lost, and only the next
+/// self-heal brings it. So a session that stays pending delays the sends made
+/// in its first `limit`, never each later one. Returns at once when the
+/// session can send, or when the peer is not connected (nothing can arrive).
 pub(crate) async fn wait(state: &AppState, peer: &NodeId, limit: Duration) -> Result<(), ApiError> {
-    let deadline = tokio::time::Instant::now() + limit;
-    while pending(state, peer).await {
-        if tokio::time::Instant::now() >= deadline || !state.transport.is_connected(peer).await {
+    let started = std::time::Instant::now();
+    while let Some(since) = state.session_manager.cannot_send_since(peer).await {
+        if since.elapsed() >= limit || !state.transport.is_connected(peer).await {
+            tracing::info!(peer = %peer, waited_ms = started.elapsed().as_millis() as u64,
+                session_age_ms = since.elapsed().as_millis() as u64, "session still cannot send; the send is refused unpaid");
             return Err(refusal());
         }
         tokio::time::sleep(POLL).await;
+    }
+    let waited = started.elapsed();
+    if waited >= POLL {
+        tracing::info!(peer = %peer, waited_ms = waited.as_millis() as u64, "a send waited for its session");
     }
     Ok(())
 }

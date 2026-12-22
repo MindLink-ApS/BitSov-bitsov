@@ -177,7 +177,8 @@ async fn a_chat_whose_session_never_completes_is_refused_unpaid_and_retryable() 
     };
     let ((status, body), other_done) = tokio::join!(refused, meanwhile);
     let waited = started.elapsed();
-    assert!(waited >= Duration::from_secs(5), "waited only {waited:?}");
+    // Counted from when the session was accepted, just before.
+    assert!(waited >= Duration::from_secs(4), "waited only {waited:?}");
     assert!(other_done < waited, "another contact's send went through during the wait");
     assert_refused_unpaid(status, &body);
     assert_eq!(body["state"], "released", "{body}");
@@ -233,7 +234,7 @@ async fn a_call_waits_less_and_is_refused_unpaid() {
     let waited = started.elapsed();
     assert_refused_unpaid(status, &body);
     assert_eq!(body["paid"], false, "{body}");
-    assert!(waited >= Duration::from_secs(2) && waited < Duration::from_secs(5), "{waited:?}");
+    assert!(waited >= Duration::from_secs(1) && waited < Duration::from_secs(5), "{waited:?}");
     assert!(fx.state.storage.call_pending().await.unwrap().is_empty(), "no reservation left");
     fx.nothing_paid_or_sent();
 }
@@ -325,4 +326,31 @@ async fn a_room_member_is_waited_for() {
     landing.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!((fx.lightning.money(), fx.sent_to(&fx.peer), fx.sent_to(&fx.other)), (2, 1, 1), "{body}");
+}
+
+/// One contact whose session stays pending costs the wait once. Later room
+/// messages and events go straight to the others.
+#[tokio::test]
+async fn a_session_that_stays_pending_delays_others_only_once() {
+    let fx = fixture().await;
+    let room = fx.room().await;
+    let (status, body) = fx.call("POST", "/api/v1/messages/compose", room.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((fx.sent_to(&fx.peer), fx.sent_to(&fx.other)), (0, 1), "{body}");
+    fx.stored_event(&[fx.other, fx.peer]).await;
+    let event = json!({"title": "new", "start": 1000, "end": 2000, "attendees": [fx.other.to_hex(), fx.peer.to_hex()]});
+    let mut sent = 1;
+    for (method, path, body) in [
+        ("POST", "/api/v1/messages/compose", room),
+        ("POST", "/api/v1/calendar/events", event),
+        ("PUT", "/api/v1/calendar/events/event", json!({"title": "after"})),
+    ] {
+        let started = Instant::now();
+        let (status, body) = fx.call(method, path, body).await;
+        sent += 1;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert!(started.elapsed() < Duration::from_secs(3), "{method} {path} waited again: {:?}", started.elapsed());
+        assert_eq!((fx.sent_to(&fx.peer), fx.sent_to(&fx.other)), (0, sent), "{path}: {body}");
+    }
+    assert_eq!(fx.lightning.money(), sent, "only the ready contact was paid");
 }
