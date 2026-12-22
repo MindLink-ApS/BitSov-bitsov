@@ -791,6 +791,8 @@ fn contextual(error: ApiError, op: &OutboxOperation) -> ApiError {
         op.state.as_str(),
         "prepared" | "released" | "paid" | "sent" | "rejected_retryable"
     );
+    // An error that leaves a payment unresolved is never beside `paid: false`.
+    let unresolved = matches!(error.payment_state(), ApiError::PaymentUnresolved(_));
     ApiError::Operation {
         source: Box::new(error),
         operation_id: op.operation_id.clone(),
@@ -799,7 +801,8 @@ fn contextual(error: ApiError, op: &OutboxOperation) -> ApiError {
         retry_allowed,
         settled_msat: op.settled_msat,
         // An undecodable recovery record proves nothing about its admission.
-        paid: recovery(op).ok().and_then(|data| paid_proven(op, data.admission_msat)),
+        paid: recovery(op).ok().and_then(|data| paid_proven(op, data.admission_msat))
+            .filter(|paid| *paid || !unresolved),
     }
 }
 
