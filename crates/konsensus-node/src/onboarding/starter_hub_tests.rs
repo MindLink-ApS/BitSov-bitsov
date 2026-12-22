@@ -1778,3 +1778,202 @@ async fn synchronizing_newcomer_waits_without_error_or_send_attempt() {
     assert!(client.poll(200, true).await.unwrap().is_some());
     wrapper.shutdown().await.unwrap();
 }
+fn starter_state(reply: &Frame) -> (&str, Option<&str>, Option<u64>) {
+    let Frame::StarterStatus {
+        state,
+        reason,
+        capacity_sats,
+        ..
+    } = reply
+    else {
+        panic!("status expected: {reply:?}")
+    };
+    (state.as_str(), reason.as_deref(), *capacity_sats)
+}
+#[tokio::test]
+async fn replay_during_resync_returns_the_stored_status() {
+    let (hub, backend, peer) = setup(3).await;
+    let id = Uuid::new_v4();
+    let first = hub
+        .handle(peer, request(&hub, peer, id), Some(10))
+        .await
+        .unwrap();
+    assert_eq!(starter_state(&first), ("received", None, Some(100_000)));
+    let windows = hub.request_windows.lock().await.clone();
+    backend.synced.store(false, Ordering::SeqCst);
+    let replay = hub
+        .handle(peer, request(&hub, peer, id), Some(20))
+        .await
+        .unwrap();
+    assert_eq!(starter_state(&replay), ("received", None, Some(100_000)));
+    // Nothing opens while the hub is synchronizing.
+    hub.tick(Some(20)).await.unwrap();
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    backend.synced.store(true, Ordering::SeqCst);
+    hub.tick(Some(30)).await.unwrap();
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    backend.synced.store(false, Ordering::SeqCst);
+    let replay = hub
+        .handle(peer, request(&hub, peer, id), Some(40))
+        .await
+        .unwrap();
+    assert_eq!(starter_state(&replay), ("opening", None, Some(100_000)));
+    hub.tick(Some(40)).await.unwrap();
+    backend.synced.store(true, Ordering::SeqCst);
+    let replay = hub
+        .handle(peer, request(&hub, peer, id), Some(50))
+        .await
+        .unwrap();
+    assert_eq!(starter_state(&replay), ("opening", None, Some(100_000)));
+    hub.tick(Some(50)).await.unwrap();
+    // One open and one signature check, however often the newcomer replays.
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.verifications.load(Ordering::SeqCst), 1);
+    assert_eq!(*hub.request_windows.lock().await, windows);
+}
+#[tokio::test]
+async fn other_requester_with_the_same_uuid_learns_nothing_during_resync() {
+    let (hub, backend, peer) = setup(3).await;
+    let id = Uuid::new_v4();
+    hub.handle(peer, request(&hub, peer, id), Some(10))
+        .await
+        .unwrap();
+    backend.synced.store(false, Ordering::SeqCst);
+    let other = NodeId::from_bytes([9; 32]);
+    let stolen = hub
+        .handle(other, request(&hub, peer, id), Some(20))
+        .await
+        .unwrap();
+    let fresh_id = Uuid::new_v4();
+    let fresh = hub
+        .handle(other, request(&hub, other, fresh_id), Some(20))
+        .await
+        .unwrap();
+    // The same answer a request with no grant gets: nothing about the grant.
+    assert_eq!(
+        format!("{:?}", stolen),
+        format!("{:?}", refusal(id, "hub_busy", Some(80), None))
+    );
+    assert_eq!(
+        format!("{:?}", fresh),
+        format!("{:?}", refusal(fresh_id, "hub_busy", Some(80), None))
+    );
+    // The same key under another identity, and the same identity with another
+    // key, are not the grant's binding either.
+    let mut changed_key = request(&hub, peer, id);
+    if let Frame::StarterRequest { ln_pubkey, .. } = &mut changed_key {
+        *ln_pubkey = "03".repeat(33);
+    }
+    let changed = hub.handle(peer, changed_key, Some(20)).await.unwrap();
+    assert_eq!(
+        format!("{:?}", changed),
+        format!("{:?}", refusal(id, "hub_busy", Some(80), None))
+    );
+    // A new request during the resync uses no throttle window.
+    assert!(!hub.request_windows.lock().await.contains_key(&other));
+    assert_eq!(hub.storage.starter_grants().await.unwrap().len(), 1);
+}
+#[tokio::test]
+async fn final_successor_survives_a_resync_and_becomes_ready() {
+    let (hub, backend, peer) = setup(3).await;
+    let (client, db, client_backend) = newcomer_fixture(&hub, peer).await;
+    let root = newcomer_create(&client).await;
+    backend.connected.store(false, Ordering::SeqCst);
+    for now in [100, 700, 1900] {
+        let request = client.poll(now, true).await.unwrap().unwrap();
+        let reply = hub.handle(peer, request, Some(now)).await.unwrap();
+        client.handle(hub.hub_id, reply, now).await.unwrap();
+    }
+    backend.connected.store(true, Ordering::SeqCst);
+    let request = client.poll(4300, true).await.unwrap().unwrap();
+    let Frame::StarterRequest {
+        request_id: last, ..
+    } = request.clone()
+    else {
+        panic!("request")
+    };
+    let reply = hub.handle(peer, request, Some(4300)).await.unwrap();
+    assert_eq!(starter_state(&reply).0, "received");
+    client.handle(hub.hub_id, reply, 4300).await.unwrap();
+    // The hub resynchronizes. The newcomer keeps replaying its final successor.
+    backend.synced.store(false, Ordering::SeqCst);
+    let mut replays = 0;
+    for now in (4315..=4900).step_by(15) {
+        if let Some(replay) = client.poll(now, true).await.unwrap() {
+            assert!(
+                matches!(&replay, Frame::StarterRequest { request_id, .. } if *request_id == last)
+            );
+            let reply = hub.handle(peer, replay, Some(now)).await.unwrap();
+            assert_eq!(starter_state(&reply).0, "received");
+            client.handle(hub.hub_id, reply, now).await.unwrap();
+            replays += 1;
+        }
+        hub.tick(Some(now)).await.unwrap();
+    }
+    assert!(replays > 0);
+    // A transient refusal from a hub that still answers before reading its
+    // grants must not end the request either.
+    client
+        .handle(
+            hub.hub_id,
+            newcomer_refusal(last, "hub_busy", Some(0), None),
+            4900,
+        )
+        .await
+        .unwrap();
+    client
+        .handle(
+            hub.hub_id,
+            newcomer_refusal(last, "rate_limited", Some(0), None),
+            4900,
+        )
+        .await
+        .unwrap();
+    let current = db.starter_request_current().await.unwrap().unwrap();
+    assert_eq!(current.request_id, last.to_string());
+    assert_eq!(current.root_id(), root.to_string());
+    assert_ne!(current.state, "refused");
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    // Back in sync: one open, and the newcomer sees the funded channel ready.
+    backend.synced.store(true, Ordering::SeqCst);
+    hub.tick(Some(4910)).await.unwrap();
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    let grant = hub
+        .storage
+        .starter_query(StarterQuery::Request(last.to_string()))
+        .await
+        .unwrap()
+        .remove(0);
+    client_backend.channels.lock().unwrap().push(ChannelInfo {
+        channel_id: grant.channel_id.unwrap(),
+        user_channel_id: Some("1".into()),
+        funding_txo: grant.funding_txid.map(|t| format!("{t}:0")),
+        peer_pubkey: "03".repeat(33),
+        capacity_msat: 100_000_000,
+        local_balance_msat: 10_000_000,
+        outbound_capacity_msat: None,
+        remote_balance_msat: 90_000_000,
+        active: true,
+        short_channel_id: None,
+        is_outbound: Some(false),
+        is_announced: Some(false),
+        is_channel_ready: Some(true),
+        local_reserve_msat: Some(0),
+        initial_push_msat: Some(10_000_000),
+    });
+    client.poll(4920, true).await.unwrap();
+    let ready = db
+        .starter_request_get(&last.to_string())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ready.state, "ready");
+    assert_eq!(
+        db.starter_request_current()
+            .await
+            .unwrap()
+            .unwrap()
+            .request_id,
+        last.to_string()
+    );
+}

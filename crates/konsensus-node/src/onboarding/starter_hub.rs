@@ -185,6 +185,28 @@ impl StarterHub {
         if !self.config.enabled {
             return Ok(refusal(request_id, "starter_disabled", None, None));
         }
+        let key = ln_pubkey.to_ascii_lowercase();
+        // A replay of a stored grant is a storage read and needs no Lightning,
+        // so it is answered before any readiness refusal and before the
+        // throttle. A transient refusal here would make the newcomer give up a
+        // request the hub may still open. Only an exact match on this Noise
+        // identity, its LN key and the hub's network is answered; anything else
+        // falls through to the checks below, as if no grant existed.
+        if v == 1 && request_id.get_version_num() == 4 && network == self.network {
+            if let Some(g) = self
+                .storage
+                .starter_query(StarterQuery::Request(request_id.to_string()))
+                .await?
+                .first()
+                .filter(|g| {
+                    g.requester_node_id == peer.to_hex()
+                        && g.ln_pubkey == key
+                        && g.network == network
+                })
+            {
+                return Ok(status(g));
+            }
+        }
         if self.lightning.starter_network().is_none() {
             // A started hub runs embedded Lightning on a test network (startup
             // validation), so no starter network means its backend is not up
@@ -207,7 +229,6 @@ impl StarterHub {
             return Ok(refusal(request_id, "hub_busy", Some(now + 60), None));
         }
         let retry = self.throttle(peer, now).await?;
-        let key = ln_pubkey.to_ascii_lowercase();
         if let Some(g) = self
             .storage
             .starter_query(StarterQuery::Request(request_id.to_string()))
@@ -217,10 +238,8 @@ impl StarterHub {
             if g.requester_node_id != peer.to_hex() || g.ln_pubkey != key || g.network != network {
                 return Ok(refusal(request_id, "operation_mismatch", None, None));
             }
-            // A replay is a read of an already authenticated grant, bound to
-            // this Noise identity and its stored LN key. Returning it without
-            // re-verification preserves lost-reply/adoption recovery during the
-            // window and cannot dispatch another open.
+            // A grant stored after the read above (a concurrent request with
+            // the same UUID). Same rule: a read, never another open.
             return Ok(status(g));
         }
         if let Some(retry) = retry {

@@ -92,6 +92,16 @@ impl StarterNewcomer {
         if !matches!(state.as_str(), "received" | "opening" | "ready" | "refused") {
             return Ok(());
         }
+        // hub_busy and rate_limited are answers about a request the hub has no
+        // grant for. Once the hub has given terms for this UUID, such a reply
+        // (from a hub that is resynchronizing) says nothing about the grant:
+        // keep waiting for its status or the channel, and spend no successor.
+        if state == "refused"
+            && (r.capacity_sats.is_some() || r.state == "opening")
+            && matches!(reason.as_deref(), Some("hub_busy" | "rate_limited"))
+        {
+            return Ok(());
+        }
         if state == "refused" {
             r.state = "refused".into();
             r.reason = reason.filter(|v| v.len() <= 64);
