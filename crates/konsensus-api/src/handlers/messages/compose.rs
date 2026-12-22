@@ -4730,12 +4730,14 @@ pub(super) async fn compose_peer(
         }
         let _admission_guard = acquire_peer_admission_lock(&state, &peer_id).await.ok_or_else(||
             ApiError::Internal("too many concurrent peer sends".into()))?;
+        // First: an admission record that cannot be read is reported as itself,
+        // never as a refusal that reads as unpaid.
+        reconcile_admission_budget(&state, &peer_id, None).await?;
         // `wait_for_session_setup` gave it its time, before this lock. Not a
         // first contact and not able to send: refused before any quote or debit.
         if crate::session_setup::pending(&state, &peer_id).await {
             return Err(crate::session_setup::refusal());
         }
-        reconcile_admission_budget(&state, &peer_id, None).await?;
         let mut admission = FirstContactCharge { operation: Some(operation.clone()), ..Default::default() };
         let recipient = Recipient::Node(peer_id);
         // An answer or a decline to a call this node is ringing for, sent to a

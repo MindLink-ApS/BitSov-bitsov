@@ -2909,32 +2909,47 @@ async fn a_session_replaced_while_the_retry_is_priced_still_names_the_paid_admis
     }
 }
 
-/// A new message is refused as unpaid although the contact's admission record
-/// belongs to another message, whose payment is unresolved.
+/// The contact's admission record decides what a first attempt may say. It
+/// names another message: this one is unpaid. It does not say whose it is, or
+/// cannot be read: the box does not know, and never says unpaid. Nothing is
+/// sent or paid in any case, and reading the operation later says the same.
 #[tokio::test]
-async fn a_first_attempt_is_unpaid_whatever_another_messages_admission_record_says() {
-    let mut f = Fixture::new().await;
-    let record = attempt(&"fe".repeat(32), serde_json::json!({"dispatch_started": true}));
-    f.journal(Some(&serde_json::to_vec(&record).unwrap()));
-    f.pending_session().await;
-    let (status, body) = f.post().await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["code"], "not_dispatched", "{body}");
-    assert_eq!(body["reason"], "session_handover", "{body}");
-    assert_eq!(body["paid"], false, "{body}");
-    assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 0);
-}
-
-/// An admission record that cannot be read stops the send before anything is
-/// paid. The answer is that error, not a session refusal.
-#[tokio::test]
-async fn an_unreadable_admission_record_is_reported_as_itself() {
-    let mut f = Fixture::new().await;
-    f.journal(Some(b"unreadable evidence"));
-    f.pending_session().await;
-    let (status, body) = f.post().await;
-    assert!(status.is_server_error(), "{status} {body}");
-    assert_ne!(body["reason"], "session_handover", "{body}");
-    assert_ne!(body["code"], "not_dispatched", "{body}");
-    assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 0);
+async fn a_first_attempt_says_unpaid_only_when_the_admission_record_allows_it() {
+    let dispatched = serde_json::json!({"dispatch_started": true});
+    let mut another = attempt(&"fe".repeat(32), dispatched.clone());
+    another["operation"] = serde_json::json!({"operation_id": uuid::Uuid::new_v4().to_string(), "execution_id": "e", "readmission": false});
+    let bytes = |v: &serde_json::Value| serde_json::to_vec(v).unwrap();
+    for (case, record) in [
+        ("another message", bytes(&another)),
+        ("does not say whose", bytes(&attempt(&"fe".repeat(32), dispatched))),
+        ("unreadable", b"unreadable evidence".to_vec()),
+    ] {
+        let mut f = Fixture::new().await;
+        f.journal(Some(&record));
+        f.pending_session().await;
+        let (status, body) = f.post().await;
+        if case == "another message" {
+            assert_eq!((status, body["code"].as_str(), body["reason"].as_str()),
+                (StatusCode::BAD_REQUEST, Some("not_dispatched"), Some("session_handover")), "{case}: {body}");
+            assert_eq!((body["state"].as_str(), body["paid"].as_bool()), (Some("released"), Some(false)), "{case}: {body}");
+        } else {
+            assert!(status.is_server_error(), "{case}: {status} {body}");
+            never_says_unpaid(&body);
+            assert_eq!(body["paid"], serde_json::Value::Null, "{case}: {body}");
+            assert_eq!(body["state"], "prepared", "{case}: {body}");
+            let view = f.get().await;
+            assert_eq!(view["paid"], serde_json::Value::Null, "{case}: {view}");
+        }
+        let error = body["error"].as_str().unwrap();
+        match case {
+            "does not say whose" => assert!(error.contains("not ruled out"), "{case}: {body}"),
+            "unreadable" => {
+                assert!(error.contains("admission journal"), "its own storage error: {body}");
+                assert_ne!(body["reason"], "session_handover", "{body}");
+            }
+            _ => {}
+        }
+        assert_eq!(f.wallet.calls.load(Ordering::SeqCst), 0, "{case}");
+        assert_eq!(f.db.count_pending_deliveries().await.unwrap(), 0, "{case}: nothing sent");
+    }
 }
