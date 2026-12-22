@@ -2352,6 +2352,15 @@ async fn start_node_services<'a>(
             config:config.starter_hub.clone(),storage:Arc::clone(node.storage()),lightning:Arc::clone(node.lightning()),
             hub_id:*node.node_id(),network:config.lightning.bitcoin_network().expect("validated starter network"),
         };
+        // One line an operator can check. The first two are what startup insists on:
+        // without them the boxes get channels but cannot pay each other.
+        let c=&config.starter_hub;
+        info!(
+            hub_only_channels=false, forward_to_private_channels=true,
+            admit_without_invite=c.admit_without_invite, max_uninvited_opens_per_hour=c.max_uninvited_opens_per_hour,
+            max_concurrent_opens=c.max_concurrent_opens, max_opens_per_day=c.max_opens_per_day,
+            lifetime_budget_sats=c.lifetime_budget_sats, "starter hub on"
+        );
         let door=onboarding::starter_hub::StarterDoor {tx,uninvited:config.starter_hub.admit_without_invite};
         (Some(door),Some(tokio::spawn(onboarding::starter_hub::run(hub,Arc::clone(node.transport()),rx,node.shutdown_rx()))))
     } else {(None,None)};

@@ -10,7 +10,7 @@ push_sats = 10000
 funding_priority = "economy"
 max_funding_fee_sats = 2000
 max_opens_per_day = 20
-max_concurrent_opens = 4
+max_concurrent_opens = 8
 lifetime_budget_sats = 2000000
 allow_mainnet = false
 ```
@@ -44,7 +44,7 @@ admission_mode = "price_open"      # top level, not in a section
 [starter_hub]
 enabled = true
 admit_without_invite = true        # default false
-max_uninvited_opens_per_hour = 8   # 1-100, any 60 minutes, not clock hours
+max_uninvited_opens_per_hour = 10  # 1-100, any 60 minutes, not clock hours
 uninvited_slot_minutes = 10        # 5-1440
 ```
 
@@ -87,7 +87,7 @@ described below.
 **What someone with any number of identities can take.** At most
 `max_uninvited_opens_per_hour` opens an hour, `max_opens_per_day` a day and
 `lifetime_budget_sats` in all, plus the funding fee of each open (at most
-`max_funding_fee_sats`). With the defaults: 8 opens in an hour, and 20 opens
+`max_funding_fee_sats`). With the defaults: 10 opens in an hour, and 20 opens
 (2,000,000 sats of channels and at most 40,000 sats of funding fees) in the life
 of the hub. Of each channel only the push (10,000 sats) is given away; the rest
 comes back when it closes, less closing fees. A refused request leaves no row and
@@ -102,9 +102,9 @@ channels already open stay. Leave it on only while you expect people.
 ## Funding the hub for several opens in a row
 
 Each admission needs `capacity_sats + max_funding_fee_sats + 25,000` spendable
-sats on-chain: 127,000 with the defaults. Four opens need 508,000 (each keeps a
-25,000-sat anchor reserve behind), eight need 1,016,000. Your deposit must have
-one confirmation first.
+sats on-chain: 127,000 with the defaults. Five opens need 635,000 (each keeps a
+25,000-sat anchor reserve behind), a full hour of ten needs 1,270,000. Your deposit
+must have one confirmation first.
 
 One coin is enough in principle. Opens run one after another, and the change of one
 is spendable for the next, unconfirmed, as soon as the hub's chain source shows the
@@ -118,32 +118,63 @@ expect.** Send them as separate outputs or separate payments to fresh addresses.
 hub's channels, also those that are not starters. When it is reached the answer is
 `hub_capacity`, which a box does not retry. Leave room for 100,000 sats per box.
 
-## Checklist: four friends in ten minutes
+## Checklist: five boxes in ten minutes
+
+Four friends and **you**. Friends reach each other, and you, only through the hub:
+each box has one channel, to it. A box without one can neither pay nor be paid, and
+that includes the owner's own. Yours is served like the others when its app asks.
 
 The day before:
 
-1. The hub runs on signet with `price_open` and the settings above, and with
-   `max_concurrent_opens = 8`. Four is exactly enough; one retry would then wait
-   ten minutes.
-2. Both ports of the hub (mesh and Lightning) answer from another network, at the
+1. The hub runs on signet with these keys, all set before it is started on this
+   version. Without the two under `[lightning]` it refuses to start
+   (`starter_hub_requires_lightning_settings`, naming the missing one).
+
+   ```toml
+   admission_mode = "price_open"
+
+   [lightning]
+   hub_only_channels = false
+   forward_to_private_channels = true
+
+   [starter_hub]
+   enabled = true
+   admit_without_invite = true
+   ```
+
+2. Read this line in the hub's log after the start. If it is not there, the hub is
+   not serving anyone:
+
+   ```text
+   starter hub on hub_only_channels=false forward_to_private_channels=true admit_without_invite=true max_uninvited_opens_per_hour=10 max_concurrent_opens=8 …
+   ```
+
+   An older config may name `max_concurrent_opens = 4` itself. Raise it to 8, or the
+   fifth box waits at least ten minutes.
+3. Both ports of the hub (mesh and Lightning) answer from another network, at the
    addresses the app build names.
-3. At least four confirmed coins of 150,000 sats, better eight.
-4. Room under `max_total_channel_capacity_sats`, `max_opens_per_day` and
-   `lifetime_budget_sats` for the friends and for your own rehearsals: every
-   rehearsal is charged to the budget for good.
-5. One rehearsal from another network with the final app and a new box, from set-up
-   to a usable balance, with a clock. No invite.
-6. Look at the hub's channel list: every rehearsal channel is ready or closed.
+4. **Ten separate confirmed coins of 150,000 sats** (1,500,000 in all). Five are the
+   least; the rest cover a box that is set up again, and your rehearsals.
+5. Room for five boxes and the rehearsals under `max_total_channel_capacity_sats`,
+   `max_opens_per_day` and `lifetime_budget_sats`. Every rehearsal is charged to the
+   budget for good.
+6. One rehearsal with **two** new boxes and the final app, one of them on another
+   network, no invite: from set-up to a usable balance with a clock, then one paid
+   message each way.
+7. Look at the hub's channel list: every rehearsal channel is ready or closed.
 
-On the evening, the same hour:
+On the evening:
 
-7. No rehearsals in the last hour: they count in the hour.
-8. Let them start when they like. Watch `GET /api/v1/payments/channels` on the hub:
-   one private channel of 100,000 sats per friend, usually within a minute of the
-   request, no block needed.
-9. If one is refused, its box asks again by itself after ten minutes or more, at most
-   three times. The owner of the box can also ask again in the app after a refusal.
-10. Afterwards: `admit_without_invite = false` and restart.
+8. No rehearsals in the last hour: they count in the hour.
+9. Set up your own box first and wait for its channel. Then let the others start when
+   they like.
+10. Watch `GET /api/v1/payments/channels` on the hub: one private channel of 100,000
+    sats per box. No block is needed.
+11. A box that is refused asks again by itself after ten minutes or more, at most three
+    times. Its owner can also ask again in the app after a refusal.
+12. Keep the hub running. While it is off, nobody can pay anybody.
+13. Afterwards: `admit_without_invite = false` and restart. Keep the two `[lightning]`
+    keys; the boxes still pay each other through the hub.
 
 ## Resolve an uncertain grant
 
@@ -169,7 +200,7 @@ back by itself.
 A channel that still matches the grant but never reports durable readiness remains
 `opening` and holds one concurrency slot indefinitely. The ten-minute uncertain
 rule does **not** apply while that channel is listed, even if its peer is offline.
-At the default limit, four such channels block new admissions with `hub_busy`.
+At the default limit, eight such channels block new admissions with `hub_busy`.
 Calling `resolve` at this point returns a conflict; it cannot release the slot.
 
 1. Inspect `GET /api/v1/payments/channels` and the funding transaction. Confirm the

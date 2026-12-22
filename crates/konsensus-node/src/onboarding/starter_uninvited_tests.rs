@@ -118,31 +118,34 @@ async fn without_the_setting_a_box_without_an_invite_is_refused_as_before() {
 }
 
 #[tokio::test]
-async fn four_new_boxes_at_once_all_get_their_channel() {
+async fn five_new_boxes_at_once_all_get_their_channel_on_the_defaults() {
     let (hub, backend) = open_hub(3).await;
-    let (a, b, c, d) = tokio::join!(
+    let (a, b, c, d, e) = tokio::join!(
         ask(&hub, &backend, 1, T),
         ask(&hub, &backend, 2, T),
         ask(&hub, &backend, 3, T),
-        ask(&hub, &backend, 4, T)
+        ask(&hub, &backend, 4, T),
+        ask(&hub, &backend, 5, T)
     );
-    for reply in [a, b, c, d] {
+    for reply in [a, b, c, d, e] {
         assert_eq!(reply, ("received".into(), None, None));
     }
+    // Room to spare in the same minute, for a box that is set up again.
+    assert_eq!(ask(&hub, &backend, 6, T).await.0, "received");
     hub.tick(Some(T + 1)).await.unwrap();
-    assert_eq!(backend.calls.load(Ordering::SeqCst), 4);
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 6);
     // The mock names every channel alike; give each box its own.
-    for n in 1..=4 {
+    for n in 1..=6 {
         let mut opened = channel(n);
         opened.user_channel_id = Some("1".into());
         backend.channels.lock().unwrap().push(opened);
     }
     hub.tick(Some(T + 15)).await.unwrap();
-    assert_eq!(states(&hub).await, vec![("ready".into(), None); 4]);
+    assert_eq!(states(&hub).await, vec![("ready".into(), None); 6]);
     let c = hub.storage.starter_counters().await.unwrap();
     assert_eq!(
         (c.inflight_count, c.day_count, c.committed_sats),
-        (0, 4, 400_000)
+        (0, 6, 600_000)
     );
     // Once per box, for ever: also with a new request and after a week.
     let again = ask(&hub, &backend, 1, T + 7 * 86_400).await;
@@ -151,7 +154,7 @@ async fn four_new_boxes_at_once_all_get_their_channel() {
         ("refused".into(), Some("already_served".into()), None)
     );
     hub.tick(Some(T + 7 * 86_400)).await.unwrap();
-    assert_eq!(backend.calls.load(Ordering::SeqCst), 4);
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 6);
 }
 
 #[tokio::test]

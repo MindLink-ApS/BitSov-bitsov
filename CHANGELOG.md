@@ -9,10 +9,12 @@ also live on the corresponding GitHub pre-release pages.
   `[starter_hub] admit_without_invite = true`, off by default, refused on every
   other network and without `admission_mode = "price_open"`. A new box has no
   identity to invite until it is set up, and by then it has already asked. Such
-  boxes are limited to `max_uninvited_opens_per_hour` (8) on top of the hub's
+  boxes are limited to `max_uninvited_opens_per_hour` (10) on top of the hub's
   existing limits, get one grant per identity and per Lightning key, and give
   back their slot after `uninvited_slot_minutes` (10) if their channel does not
-  complete. Invited boxes and all other nodes behave as before. No migration.
+  complete. The hub's default `max_concurrent_opens` is now 8 (was 4), so that
+  five boxes set up together do not wait for each other. A hub logs its settings
+  in one line at start. All other nodes behave as before. No migration.
 - Starter channels now work in the shipped node on signet and regtest. The
   starter capability and the peer and channel calls it needs reach embedded
   Lightning through the startup wrapper; before, a newcomer's request answered

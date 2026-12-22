@@ -375,7 +375,7 @@ push_sats = 10000          # T4a signet decision
 funding_priority = "economy"
 max_funding_fee_sats = 2000
 max_opens_per_day = 20
-max_concurrent_opens = 4
+max_concurrent_opens = 8
 lifetime_budget_sats = 2000000
 allow_mainnet = false      # true refused at startup in this release
 ```

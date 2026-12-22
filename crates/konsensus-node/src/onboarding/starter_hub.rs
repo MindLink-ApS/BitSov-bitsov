@@ -44,11 +44,11 @@ impl Default for StarterHubConfig {
             funding_priority: FundingPriority::Economy,
             max_funding_fee_sats: 2_000,
             max_opens_per_day: 20,
-            max_concurrent_opens: 4,
+            max_concurrent_opens: 8,
             lifetime_budget_sats: 2_000_000,
             allow_mainnet: false,
             admit_without_invite: false,
-            max_uninvited_opens_per_hour: 8,
+            max_uninvited_opens_per_hour: 10,
             uninvited_slot_minutes: 10,
         }
     }

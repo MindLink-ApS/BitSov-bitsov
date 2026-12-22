@@ -17,6 +17,71 @@ fn height(chain: &infra::Chain) -> u64 {
     chain.bitcoin.client.call("getblockcount", &[]).unwrap()
 }
 
+/// `from`'s first paid message to `to`: a first contact, confirmed by the owner
+/// once at the quoted total. Returns what left the wallet (msat) and in how many
+/// payments.
+async fn first_paid_message(
+    from: &app::App,
+    from_wallet: &LdkProvider,
+    to: &mut app::App,
+    to_wallet: &LdkProvider,
+    text: &str,
+) -> (u64, usize) {
+    wait("the payer holds the payee's proven Lightning key", || async {
+        from.state.proven_ln_key(to.state.identity.node_id()).await
+            == Some(to_wallet.node().node_id().to_string())
+    })
+    .await;
+    let recipient = to.state.identity.node_id().to_hex();
+    let (status, quote) = loop {
+        let answer = from
+            .post("/api/v1/messages/first-contact/quote", json!({"recipient": recipient}), false)
+            .await;
+        if answer.0 != StatusCode::TOO_MANY_REQUESTS {
+            break answer;
+        }
+        tokio::time::sleep(Duration::from_secs(11)).await;
+    };
+    assert_eq!(status, StatusCode::OK, "first-contact quote: {quote}");
+    let grant_view = from.service.grant_view_for(&from.client).unwrap();
+    let (status, body) = from
+        .post(
+            "/api/v1/pair/first-contact-grant",
+            json!({
+                "client_id": from.client, "grant_op_id": grant_view.op_id, "recipient": recipient,
+                "max_total_msat": quote["total_msat"], "contact_budget_msat": 100_000
+            }),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "first-contact grant: {body}");
+    paid_message(from, from_wallet, to, text).await
+}
+
+/// One message, delivered, and what it cost.
+async fn paid_message(
+    from: &app::App,
+    from_wallet: &LdkProvider,
+    to: &mut app::App,
+    text: &str,
+) -> (u64, usize) {
+    let outgoing_before = outgoing_hashes(from_wallet).await;
+    let spendable_before = capacity(from_wallet.node());
+    let reply = from.compose(to, text).await;
+    let paid: Vec<String> = outgoing_hashes(from_wallet)
+        .await
+        .difference(&outgoing_before)
+        .cloned()
+        .collect();
+    assert!(!paid.is_empty(), "the message paid nothing: {reply}");
+    for hash in &paid {
+        settle(from_wallet, hash).await;
+    }
+    let spent = spendable_before - capacity(from_wallet.node());
+    assert!(spent > 0, "the channel balance did not move");
+    (spent, paid.len())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Core/electrs; scripts/regress/starter_hub_e2e.sh"]
 async fn invited_newcomer_gets_a_starter_channel_and_pays_its_first_message() {
@@ -282,70 +347,33 @@ async fn invited_newcomer_gets_a_starter_channel_and_pays_its_first_message() {
     );
 
     // The newcomer's first paid message: a first contact to the third node,
-    // confirmed by the owner once at the quoted total and paid over the
-    // starter channel and the hub's private channel to the third node.
-    wait("the newcomer holds the third node's proven Lightning key", || async {
-        newcomer
-            .state
-            .proven_ln_key(third.state.identity.node_id())
-            .await
-            == Some(third_wallet.node().node_id().to_string())
-    })
+    // paid over the starter channel and the hub's private channel to that node.
+    let (spent, payments) = first_paid_message(
+        &newcomer,
+        &newcomer_wallet,
+        &mut third,
+        &third_wallet,
+        "first paid message over a starter channel",
+    )
     .await;
-    let third_id = third.state.identity.node_id().to_hex();
-    let (status, quote) = loop {
-        let answer = newcomer
-            .post("/api/v1/messages/first-contact/quote", json!({"recipient": third_id}), false)
-            .await;
-        if answer.0 != StatusCode::TOO_MANY_REQUESTS {
-            break answer;
-        }
-        tokio::time::sleep(Duration::from_secs(11)).await;
-    };
-    assert_eq!(status, StatusCode::OK, "first-contact quote: {quote}");
-    let grant_view = newcomer.service.grant_view_for(&newcomer.client).unwrap();
-    let (status, body) = newcomer
-        .post(
-            "/api/v1/pair/first-contact-grant",
-            json!({
-                "client_id": newcomer.client, "grant_op_id": grant_view.op_id, "recipient": third_id,
-                "max_total_msat": quote["total_msat"], "contact_budget_msat": 100_000
-            }),
-            true,
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "first-contact grant: {body}");
-    let outgoing_before = outgoing_hashes(&newcomer_wallet).await;
-    let spendable_before = capacity(newcomer_wallet.node());
-    let text = "first paid message over a starter channel";
-    let reply = newcomer.compose(&mut third, text).await;
-    let paid: Vec<String> = outgoing_hashes(&newcomer_wallet)
-        .await
-        .difference(&outgoing_before)
-        .cloned()
-        .collect();
-    assert!(!paid.is_empty(), "the first message paid nothing: {reply}");
-    for hash in &paid {
-        settle(&newcomer_wallet, hash).await;
-    }
-    let spent = spendable_before - capacity(newcomer_wallet.node());
-    assert!(spent > 0, "the starter channel balance did not move");
     assert_eq!(newcomer_wallet.node().list_channels().len(), 1);
     assert_eq!(height(&chain), height_before, "a block was mined before the first message");
     println!(
         "STARTER HUB E2E PASS ready_secs={} first_message_msat={spent} payments={} height={height_before}",
         started.elapsed().as_secs(),
-        paid.len()
+        payments
     );
 }
 
-/// Four new boxes nobody invited ask one `admit_without_invite` hub in the same
-/// moment. The hub holds a single confirmed coin, so the second, third and
-/// fourth open can only be paid with the change of the one before, unconfirmed.
-/// No block is mined from the first request to the fourth usable channel.
+/// Five new boxes nobody invited ask one `admit_without_invite` hub in the same
+/// moment. The hub holds a single confirmed coin, so every open after the first
+/// can only be paid with the change of the one before, unconfirmed. Then two of
+/// them write to each other: each has only its starter channel, 100,000 sats with
+/// 10,000 of its own, and the money goes through the hub, both ways. No block is
+/// mined from the first request to the last message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Core/electrs; scripts/regress/starter_hub_e2e.sh"]
-async fn four_uninvited_newcomers_at_once_each_get_a_starter_channel() {
+async fn five_uninvited_newcomers_get_channels_and_two_pay_each_other_through_the_hub() {
     for exe in ["BITCOIND_EXE", "ELECTRS_EXE"] {
         let path = std::env::var(exe).unwrap_or_else(|_| panic!("{exe} must be set"));
         assert!(std::path::Path::new(&path).exists(), "{exe}={path} does not exist");
@@ -380,7 +408,7 @@ async fn four_uninvited_newcomers_at_once_each_get_a_starter_channel() {
     let hub_mesh = hub.transport.listen_addr().unwrap().to_string();
 
     let mut boxes = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..5 {
         let dir = tempfile::tempdir().unwrap();
         let mut config = infra::lightning_config(dir.path(), &fee_url);
         config.listening_address = None;
@@ -455,7 +483,7 @@ async fn four_uninvited_newcomers_at_once_each_get_a_starter_channel() {
         id
     });
     let ids = futures::future::join_all(requests).await;
-    eventually("all four starter channels ready", || async {
+    eventually("all five starter channels ready", || async {
         for ((app, _, _), id) in boxes.iter().zip(&ids) {
             let uri = format!("/api/v1/onboarding/starter-channel/{id}");
             let (status, body) = app.get(&uri, false).await;
@@ -482,18 +510,51 @@ async fn four_uninvited_newcomers_at_once_each_get_a_starter_channel() {
         assert!(mempool.contains(&txid), "funding tx not in the mempool: {mempool:?}");
         funding.insert(txid);
     }
-    assert_eq!(funding.len(), 4, "four separate openings");
-    eventually("the hub's four grants ready", || async {
+    assert_eq!(funding.len(), 5, "five separate openings");
+    eventually("the hub's five grants ready", || async {
         let grants = hub.state.storage.starter_grants().await.unwrap();
-        grants.len() == 4 && grants.iter().all(|g| g.uninvited() && g.state == "ready")
+        grants.len() == 5 && grants.iter().all(|g| g.uninvited() && g.state == "ready")
     })
     .await;
     let counters = hub.state.storage.starter_counters().await.unwrap();
-    assert_eq!((counters.inflight_count, counters.committed_sats), (0, 400_000));
+    assert_eq!((counters.inflight_count, counters.committed_sats), (0, 500_000));
     // Served, but not admitted to anything else.
     assert!(hub.transport.connected_privileged_peers().await.is_empty());
+    println!("STEP PASS five boxes, no invite, one hub coin: ready in {ready:?}");
+
+    // Two of them add each other and write, one in each direction.
+    let (mut a, a_wallet, _a_dir) = boxes.remove(0);
+    let (mut b, b_wallet, _b_dir) = boxes.remove(0);
+    let mesh = |x: &app::App| (*x.state.identity.node_id(), x.transport.listen_addr().unwrap().to_string());
+    let ((a_id, a_addr), (b_id, b_addr)) = (mesh(&a), mesh(&b));
+    for (x, id, addr) in [(&a, b_id, &b_addr), (&b, a_id, &a_addr)] {
+        let (status, body) = x
+            .post(
+                "/api/v1/peers",
+                json!({"node_id": id.to_hex(), "addr": addr, "auto_connect": false}),
+                true,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "the two boxes add each other: {body}");
+    }
+    a.transport.connect(&b_id, &b_addr).await.unwrap();
+    wait("the two boxes are connected as contacts", || async {
+        a.transport.connected_privileged_peers().await.contains(&b_id)
+            && b.transport.connected_privileged_peers().await.contains(&a_id)
+    })
+    .await;
+    let received_before = capacity(b_wallet.node());
+    let (first, _) = first_paid_message(&a, &a_wallet, &mut b, &b_wallet, "hello through the hub").await;
+    assert!(capacity(b_wallet.node()) > received_before, "the payee's own balance grew");
+    let (reply, _) = paid_message(&b, &b_wallet, &mut a, "hello back through the hub").await;
+    for wallet in [&a_wallet, &b_wallet] {
+        let channels = wallet.node().list_channels();
+        assert_eq!(channels.len(), 1, "only the starter channel");
+        assert_eq!(channels[0].counterparty_node_id.to_string(), hub_ln);
+    }
+    assert_eq!(height(&chain), height_before, "a block was mined before the messages");
     println!(
-        "STARTER HUB OPEN PASS boxes=4 invites=0 hub_coins=1 blocks=0 ready_secs={}",
+        "STARTER HUB OPEN PASS boxes=5 invites=0 hub_coins=1 blocks=0 ready_secs={} first_message_msat={first} reply_msat={reply}",
         ready.as_secs()
     );
 }
