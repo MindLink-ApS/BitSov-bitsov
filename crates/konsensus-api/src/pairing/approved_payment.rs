@@ -112,7 +112,7 @@ pub enum PaymentState {
 }
 
 /// One approved payment, kept while it is unresolved or counts for a limit.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovedPayment {
     /// The operation the owner device signed, with the signature: what is paid,
     /// for whom, and on whose word.
