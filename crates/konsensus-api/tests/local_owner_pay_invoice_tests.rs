@@ -642,7 +642,7 @@ async fn a_stop_at_any_step_neither_loses_nor_repeats_a_payment() {
         assert_eq!(status, StatusCode::OK, "{body}");
         let asking = home.wallet.seen.lock().unwrap().clone().unwrap();
         assert!(asking.row.is_some(), "the ledger entry is there before the wallet is asked");
-        assert!(String::from_utf8_lossy(&asking.store).contains(""unresolved""));
+        assert!(String::from_utf8_lossy(&asking.store).contains(r#""unresolved""#));
         let done = OnDisk::read(&home.store(), &ledger).await;
         let state = |disk: &OnDisk| disk.row.as_ref().map(|row| row.state.clone());
         assert_ne!(state(&done), state(&asking), "the result is written down");
