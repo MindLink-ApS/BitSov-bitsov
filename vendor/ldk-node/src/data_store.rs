@@ -131,6 +131,50 @@ where
 		Ok(true)
 	}
 
+	/// Store `object` unless `refuse` objects to the one already stored under its id. The check,
+	/// the durable write and the change happen under one lock. Returns the replaced object.
+	pub(crate) fn claim<F: FnOnce(&SO) -> Result<(), Error>>(
+		&self, object: SO, refuse: F,
+	) -> Result<Option<SO>, Error> {
+		let mut objects = self.objects.lock().unwrap();
+		if let Some(existing) = objects.get(&object.id()) {
+			refuse(existing)?;
+		}
+		self.persist(&object)?;
+		Ok(objects.insert(object.id(), object))
+	}
+
+	/// Put `with` in the place of `ours` (`None` removes it), only if the stored object is still
+	/// exactly `ours`. Returns whether it was.
+	pub(crate) fn replace_if_unchanged(&self, ours: &SO, with: Option<SO>) -> Result<bool, Error>
+	where
+		SO: PartialEq,
+	{
+		let id = ours.id();
+		let mut objects = self.objects.lock().unwrap();
+		if objects.get(&id) != Some(ours) {
+			return Ok(false);
+		}
+		match with {
+			Some(object) => {
+				self.persist(&object)?;
+				objects.insert(id, object);
+			},
+			None => {
+				KVStoreSync::remove(
+					&*self.kv_store,
+					&self.primary_namespace,
+					&self.secondary_namespace,
+					&id.encode_to_hex_str(),
+					false,
+				)
+				.map_err(|_| Error::PersistenceFailed)?;
+				objects.remove(&id);
+			},
+		}
+		Ok(true)
+	}
+
 	pub(crate) fn get(&self, id: &SO::Id) -> Option<SO> {
 		self.objects.lock().unwrap().get(id).cloned()
 	}

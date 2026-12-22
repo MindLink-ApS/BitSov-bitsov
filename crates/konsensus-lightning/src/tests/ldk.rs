@@ -576,6 +576,7 @@ fn convert_bolt11_payment_details() {
         direction: ldk_node::payment::PaymentDirection::Outbound,
         status: LdkPaymentStatus::Succeeded,
         latest_update_timestamp: 1_700_000_000,
+        recorded_before_send: false,
     };
 
     let result = convert_payment_details(&ldk_details);
@@ -606,6 +607,7 @@ fn convert_spontaneous_payment_details() {
         direction: ldk_node::payment::PaymentDirection::Inbound,
         status: LdkPaymentStatus::Pending,
         latest_update_timestamp: 1_700_000_100,
+        recorded_before_send: false,
     };
 
     let result = convert_payment_details(&ldk_details);
@@ -637,6 +639,7 @@ fn convert_failed_payment_zero_amount() {
         direction: ldk_node::payment::PaymentDirection::Outbound,
         status: LdkPaymentStatus::Failed,
         latest_update_timestamp: 0,
+        recorded_before_send: false,
     };
 
     let result = convert_payment_details(&ldk_details);
@@ -816,6 +819,7 @@ fn keysend_inflight_hash_matches_settled_payment() {
         direction: ldk_node::payment::PaymentDirection::Outbound,
         status: LdkPaymentStatus::Succeeded,
         latest_update_timestamp: 43,
+        recorded_before_send: false,
     });
     assert_eq!(settled.status, PaymentStatus::Settled);
     assert_eq!(inflight.payment_hash, settled.payment_hash);
@@ -1100,6 +1104,7 @@ fn jit_purpose_fee_and_net_survive_ldk_serialization_without_admission_proof() {
             direction: ldk_node::payment::PaymentDirection::Inbound,
             status: LdkPaymentStatus::Succeeded,
             latest_update_timestamp: 1_700_000_000,
+            recorded_before_send: false,
         };
         let bytes = details.encode();
         let restored = LdkDetails::read(&mut &bytes[..]).unwrap();
@@ -1481,6 +1486,7 @@ fn actual_fee_conversion_preserves_zero_and_unknown() {
             direction: ldk_node::payment::PaymentDirection::Outbound,
             status: LdkPaymentStatus::Succeeded,
             latest_update_timestamp: 0,
+            recorded_before_send: false,
         };
         let result = convert_payment_details(&details);
         assert_eq!(result.fee_msat, fee);

@@ -1589,6 +1589,7 @@ fn build_with_store_internal(
 		Arc::new(MessageRouter::new(Arc::clone(&network_graph), Arc::clone(&keys_manager)));
 
 	// Initialize the ChannelManager
+	let channel_manager_was_stored;
 	let channel_manager = {
 		let channel_manager_bytes = match KVStoreSync::read(
 			&*kv_store,
@@ -1604,6 +1605,7 @@ fn build_with_store_internal(
 			},
 		};
 
+		channel_manager_was_stored = channel_manager_bytes.is_some();
 		if let Some(res) = channel_manager_bytes {
 			let mut reader = Cursor::new(res);
 			let channel_monitor_references =
@@ -1919,6 +1921,7 @@ fn build_with_store_internal(
 		scorer,
 		peer_store,
 		payment_store,
+		channel_manager_was_stored,
 		is_running,
 		node_metrics,
 		om_mailbox,

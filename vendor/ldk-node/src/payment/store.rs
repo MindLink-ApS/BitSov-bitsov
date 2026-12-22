@@ -46,6 +46,9 @@ pub struct PaymentDetails {
 	pub status: PaymentStatus,
 	/// The timestamp, in seconds since start of the UNIX epoch, when this entry was last updated.
 	pub latest_update_timestamp: u64,
+	/// Written before the payment was handed to LDK (BitSov patch). Only such a record may be
+	/// settled at start because LDK does not know the payment, see `payment::outbound`.
+	pub recorded_before_send: bool,
 }
 
 impl PaymentDetails {
@@ -57,7 +60,16 @@ impl PaymentDetails {
 			.duration_since(UNIX_EPOCH)
 			.unwrap_or(Duration::from_secs(0))
 			.as_secs();
-		Self { id, kind, amount_msat, fee_paid_msat, direction, status, latest_update_timestamp }
+		Self {
+			id,
+			kind,
+			amount_msat,
+			fee_paid_msat,
+			direction,
+			status,
+			latest_update_timestamp,
+			recorded_before_send: false,
+		}
 	}
 }
 
@@ -77,6 +89,7 @@ impl Writeable for PaymentDetails {
 			(6, self.amount_msat, required),
 			(7, self.fee_paid_msat, option),
 			(8, self.direction, required),
+			(9, self.recorded_before_send.then_some(true), option), // BitSov patch
 			(10, self.status, required)
 		});
 		Ok(())
@@ -99,6 +112,7 @@ impl Readable for PaymentDetails {
 			(6, amount_msat, required),
 			(7, fee_paid_msat, option),
 			(8, direction, required),
+			(9, recorded_before_send, option),
 			(10, status, required)
 		});
 
@@ -153,6 +167,7 @@ impl Readable for PaymentDetails {
 			direction,
 			status,
 			latest_update_timestamp,
+			recorded_before_send: recorded_before_send.unwrap_or(false),
 		})
 	}
 }
