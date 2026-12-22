@@ -203,10 +203,16 @@ also live on the corresponding GitHub pre-release pages.
   `breaker_sats_per_10_minutes` (12,100, count limits unchanged). A key left
   unset keeps its default (2,500 per payment, 2,500 a day, 17,500 a week,
   1,000 sats per 10 minutes) and never grows with another key; the values
-  in effect must hold per payment ≤ daily ≤ weekly. A value of zero or above
+  in effect must hold per payment ≤ daily ≤ weekly, and a per-payment bound
+  raised above 2,500 needs a breaker at least as large (the defaults are
+  unchanged). A value of zero or above
   its maximum refuses to load; raised bounds on a node not on a test network
-  also need `allow_on_mainnet = true`. A weekly budget or device-approved
-  spend grant that the config no longer allows stops verifying. See
+  also need `allow_on_mainnet = true`. The breaker stored with a weekly
+  budget or device-approved spend grant verifies while it is at or below what
+  the node allows now; a stricter config applies to it at the next start, and
+  one stored above what is now allowed authorizes nothing. A paired app
+  with `wallet_read` reads the bounds in effect as `spend_bounds` in
+  `GET /api/v1/pair/grant`, advertised as `spend_bounds_v1`. See
   `docs/SPEND_BUDGET_GRANTS.md`.
 
 ## [0.3.0-rc25] — 2026-11-22

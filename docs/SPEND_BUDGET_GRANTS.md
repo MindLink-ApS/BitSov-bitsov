@@ -600,8 +600,29 @@ grows with another key. The values in effect must then hold per payment ≤
 daily ≤ weekly, or the node refuses to load; raising the daily cap alone, for
 example, is refused because the week stays 17,500. A request is also never
 above the daily cap times its days.
+
+A per-payment bound raised above 2,500 also needs a breaker in effect at
+least as large, or the node refuses to start and names both keys:
+`max_per_payment_sats = 6000` with the breaker left at 1,000 would approve
+payments the breaker then stops. The rule applies only to a raised
+per-payment value. A box without the section keeps its old defaults, 2,500
+per payment against 1,000 per 10 minutes, unchanged.
+
 The bounds are read at start. Approvals already signed keep their numbers.
-A weekly budget or device-approved grant that a lowered config no longer
-allows stops verifying and authorizes nothing until it is approved again.
+The breaker stored with a weekly budget or a device-approved grant verifies
+while it is at or below what the node allows now: the default, or the
+configured amount where that is higher. A grant approved under an earlier,
+lower raise keeps its lower breaker after a further raise. A breaker set
+below the default applies from the next start to grants stored with a
+breaker that still verifies. One stored above what is now allowed (after the
+section is removed, or the breaker lowered below it) authorizes nothing until
+it is approved again. A stored breaker never lifts a limit.
 Console grants (`konsensus grant`) and `pair-ticket --allow` keep their own
 flags and defaults.
+
+A paired app with `wallet_read` reads the bounds in effect in
+`GET /api/v1/pair/grant`, next to its grant, as `spend_bounds` (msat, the
+same for every client): `per_payment_max_msat`, `daily_max_msat`,
+`weekly_max_msat` (over 7 days) and `max_msat_per_10_minutes`. A box that
+reports them advertises `spend_bounds_v1` in `GET /api/v1/status`; an older
+box has neither.

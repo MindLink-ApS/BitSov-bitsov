@@ -1500,6 +1500,30 @@ impl PairingService {
     /// weekly budget, and the breaker amount of what it approves.
     pub fn with_spend_bounds(mut self, bounds: crate::spend_budget::SpendBounds) -> Self {
         self.spend_bounds = bounds;
+        // Where the config is now stricter than what an owner device approved
+        // earlier, the stricter breaker applies from this start on. A stored
+        // breaker never lifts anything, and one above what the config allows
+        // is left as it is: it no longer verifies.
+        {
+            let mut inner = self.lock_without_cleanup();
+            for grant in inner.file.grants.iter_mut().filter(|g| g.owner_approval.is_some()) {
+                if let Some(budget) = grant.budget.as_mut() {
+                    if let Some(tight) = bounds.tightened(&budget.breakers) {
+                        budget.breakers = tight;
+                    }
+                }
+            }
+            for allowance in inner
+                .file
+                .allowances
+                .values_mut()
+                .filter(|a| a.owner_approval.is_some())
+            {
+                if let Some(tight) = bounds.tightened(&allowance.terms.breakers) {
+                    allowance.terms.breakers = tight;
+                }
+            }
+        }
         self
     }
 

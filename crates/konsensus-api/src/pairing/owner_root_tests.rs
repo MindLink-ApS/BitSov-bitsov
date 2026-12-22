@@ -1950,3 +1950,72 @@ fn a_partial_spend_config_never_lifts_an_unset_bound() {
     }
     assert!(f.ask(beta_weekly(25_000_000, 2_500_000)).is_ok());
 }
+
+/// A device spend grant approved on a node with `bounds`, and the dir it
+/// lives in, saved.
+fn spend_grant_under(bounds: SpendBounds) -> Fixture {
+    let f = Fixture::with_bounds(false, "console", bounds);
+    let op = f
+        .ask(ApprovalRequest::SpendGrant {
+            budget_msat: 25_000_000,
+            per_call_max_msat: Some(2_500_000),
+            window_secs: 3_600,
+            recipient: None,
+        })
+        .unwrap();
+    f.approve(&op).unwrap();
+    assert!(f.granted());
+    f.persist();
+    f
+}
+
+/// The stored grant's 10-minute amount as `svc` holds it, if it verifies.
+fn breaker_on(svc: &PairingService, client_id: &str) -> Option<u64> {
+    svc.grant_view_for(client_id)?;
+    let inner = svc.lock();
+    inner
+        .file
+        .grants
+        .iter()
+        .find(|g| g.client_id == client_id && g.owner_approval.is_some())
+        .and_then(|g| g.budget.as_ref().map(|b| b.breakers.max_msat_per_10_minutes))
+}
+
+fn breaker_only(sats: u64) -> SpendBounds {
+    SpendBounds::from_sats(None, None, None, Some(sats)).unwrap()
+}
+
+/// Raised further: a grant approved under the earlier, lower raise still
+/// verifies, and keeps its own lower breaker.
+#[test]
+fn a_further_raise_keeps_earlier_grants_at_their_lower_breaker() {
+    let f = spend_grant_under(breaker_only(6_000));
+    let raised = open_with(f.dir.path(), false, breaker_only(12_100));
+    assert_eq!(breaker_on(&raised, &f.requester.client_id), Some(6_000_000));
+}
+
+/// Lowered below the default: a grant stored with the default still
+/// verifies, and the tighter configured breaker applies to it.
+#[test]
+fn a_lowered_breaker_applies_to_grants_stored_with_the_default() {
+    let f = spend_grant_under(SpendBounds::default());
+    let lowered = open_with(f.dir.path(), false, breaker_only(500));
+    assert_eq!(breaker_on(&lowered, &f.requester.client_id), Some(500_000));
+    // Lowered below a raised grant's breaker: that grant is above what is
+    // allowed now, so it authorizes nothing until approved again.
+    let g = spend_grant_under(breaker_only(12_100));
+    let lower = open_with(g.dir.path(), false, breaker_only(6_000));
+    assert_eq!(breaker_on(&lower, &g.requester.client_id), None);
+}
+
+/// The section removed: a grant stored above what is now allowed authorizes
+/// nothing, and a default one is unchanged.
+#[test]
+fn removing_the_section_never_lets_a_stored_breaker_lift_anything() {
+    let f = spend_grant_under(breaker_only(12_100));
+    let removed = open(f.dir.path(), false);
+    assert_eq!(breaker_on(&removed, &f.requester.client_id), None);
+    let g = spend_grant_under(SpendBounds::default());
+    let plain = open(g.dir.path(), false);
+    assert_eq!(breaker_on(&plain, &g.requester.client_id), Some(1_000_000));
+}

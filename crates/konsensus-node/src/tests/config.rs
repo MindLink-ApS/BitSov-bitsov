@@ -4492,6 +4492,21 @@ fn raised_spend_bounds_need_an_explicit_mainnet_switch() {
 }
 
 #[test]
+fn a_raised_per_payment_bound_with_the_default_breaker_refuses_to_load() {
+    let raised = "max_per_payment_sats = 6000\nmax_daily_sats = 25000\nmax_weekly_sats = 25000";
+    let error = spend_config("backend = \"mock\"", raised).validate().unwrap_err().to_string();
+    assert!(
+        error.contains("spend.breaker_sats_per_10_minutes") && error.contains("spend.max_per_payment_sats"),
+        "{error}"
+    );
+    spend_config("backend = \"mock\"", &format!("{raised}\nbreaker_sats_per_10_minutes = 6000"))
+        .validate()
+        .unwrap();
+    // A box without the section keeps 2,500 per payment against 1,000.
+    spend_config("backend = \"mock\"", "").validate().unwrap();
+}
+
+#[test]
 fn a_raised_daily_cap_alone_does_not_lift_the_week() {
     // The week keeps its 17,500 default, below a 25,000 daily cap.
     let error = spend_config("backend = \"mock\"", "max_daily_sats = 25000")

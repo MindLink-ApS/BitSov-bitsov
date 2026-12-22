@@ -4,6 +4,26 @@
 //! each is held under a hard maximum the node will not go above, whatever the
 //! config says: these are the limits of a small mainnet beta, not a dial.
 use super::BreakerLimits;
+use serde::Serialize;
+
+/// `GET /api/v1/status` advertises this when `GET /api/v1/pair/grant` carries
+/// `spend_bounds`: the bounds in effect on this box.
+pub const SPEND_BOUNDS_CAPABILITY: &str = "spend_bounds_v1";
+
+/// The spend bounds in effect, as `GET /api/v1/pair/grant` reports them to a
+/// paired client: effective values only, the same for every client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SpendBoundsView {
+    /// Most one payment may cost all-in in a weekly budget, msat.
+    pub per_payment_max_msat: u64,
+    /// Most a weekly budget may spend in any rolling 24 hours, msat.
+    pub daily_max_msat: u64,
+    /// Most a weekly budget may spend in its 7 days, msat.
+    pub weekly_max_msat: u64,
+    /// Most the breaker lets out in any rolling 10 minutes under an approval
+    /// an owner device gives, msat.
+    pub max_msat_per_10_minutes: u64,
+}
 
 /// Highest per-payment bound a weekly budget may carry: 6,010 sats, a
 /// 6,000-sat payment plus its 10-sat routing allowance.
@@ -104,6 +124,19 @@ impl SpendBounds {
                 daily / 1_000
             ));
         }
+        // A raised per-payment bound the breaker could never let through
+        // would approve payments only to stop them. The defaults (2,500 per
+        // payment against 1,000 per 10 minutes) predate this rule and stay.
+        let breaker = bounds.breakers().max_msat_per_10_minutes;
+        if per_payment > DEFAULT_PER_PAYMENT_MSAT && breaker < per_payment {
+            return Err(format!(
+                "spend.breaker_sats_per_10_minutes ({} sats; 1,000 when unset) is below \
+                 spend.max_per_payment_sats ({} sats): raise the breaker to at least the \
+                 per-payment bound",
+                breaker / 1_000,
+                per_payment / 1_000
+            ));
+        }
         if daily > weekly {
             return Err(format!(
                 "spend.max_daily_sats ({} sats) is above spend.max_weekly_sats ({} sats; \
@@ -145,6 +178,17 @@ impl SpendBounds {
         self.weekly().min(daily.saturating_mul(u64::from(days)))
     }
 
+    /// The bounds in effect, for a paired client to read.
+    pub fn view(&self) -> SpendBoundsView {
+        let daily = self.daily_msat();
+        SpendBoundsView {
+            per_payment_max_msat: self.per_payment_msat(daily),
+            daily_max_msat: daily,
+            weekly_max_msat: self.weekly_msat(daily, crate::pairing::allowance::WEEKLY_MAX_DAYS),
+            max_msat_per_10_minutes: self.breakers().max_msat_per_10_minutes,
+        }
+    }
+
     /// Breakers for the spend windows and grants an owner device approves:
     /// the defaults, with the configured amount per 10 minutes. Count limits
     /// never change.
@@ -157,11 +201,55 @@ impl SpendBounds {
         }
     }
 
-    /// Whether stored breakers are ones this node writes today: the defaults
-    /// or the configured ones. Breakers written under bounds the config no
-    /// longer sets stop verifying, so lowering the config takes effect.
+    /// The most any stored breaker may allow and still verify: the default,
+    /// or the configured amount where that is higher. Count limits are the
+    /// defaults.
+    fn ceiling(&self) -> BreakerLimits {
+        let defaults = BreakerLimits::default();
+        BreakerLimits {
+            max_msat_per_10_minutes: defaults
+                .max_msat_per_10_minutes
+                .max(self.breakers().max_msat_per_10_minutes),
+            ..defaults
+        }
+    }
+
+    /// Whether stored breakers verify: every limit is positive and at or
+    /// below what this node allows now. A breaker stored under an earlier,
+    /// lower raise stays valid; one above what the config now allows (the
+    /// section removed or lowered past it) authorizes nothing.
     pub fn breakers_allowed(&self, breakers: &BreakerLimits) -> bool {
-        *breakers == BreakerLimits::default() || *breakers == self.breakers()
+        let c = self.ceiling();
+        breakers.valid()
+            && breakers.max_payments_per_minute <= c.max_payments_per_minute
+            && breakers.max_payments_per_hour <= c.max_payments_per_hour
+            && breakers.max_consecutive_failures <= c.max_consecutive_failures
+            && breakers.max_msat_per_10_minutes <= c.max_msat_per_10_minutes
+    }
+
+    /// A stored breaker that verifies, tightened to the configured one where
+    /// the config is stricter; `None` when nothing changes or it does not
+    /// verify. Never lifts a limit.
+    pub fn tightened(&self, breakers: &BreakerLimits) -> Option<BreakerLimits> {
+        if !self.breakers_allowed(breakers) {
+            return None;
+        }
+        let now = self.breakers();
+        let tight = BreakerLimits {
+            max_payments_per_minute: breakers
+                .max_payments_per_minute
+                .min(now.max_payments_per_minute),
+            max_payments_per_hour: breakers
+                .max_payments_per_hour
+                .min(now.max_payments_per_hour),
+            max_consecutive_failures: breakers
+                .max_consecutive_failures
+                .min(now.max_consecutive_failures),
+            max_msat_per_10_minutes: breakers
+                .max_msat_per_10_minutes
+                .min(now.max_msat_per_10_minutes),
+        };
+        (tight != *breakers).then_some(tight)
     }
 }
 
@@ -319,6 +407,12 @@ mod tests {
                     );
                 }
             }
+            if effective[0] > 2_500_000 {
+                assert!(
+                    effective[3] >= effective[0],
+                    "{values:?}: breaker below a raised per payment"
+                );
+            }
             assert!(
                 effective[0] <= effective[1] && effective[1] <= effective[2],
                 "{values:?}: per payment {} daily {} weekly {}",
@@ -328,6 +422,28 @@ mod tests {
             );
         }
         assert!(loaded > 1, "only {loaded} configs loaded");
+    }
+
+    /// A raised per-payment bound needs a breaker at least as large; the
+    /// defaults, and a per-payment bound not above them, are untouched.
+    #[test]
+    fn a_raised_per_payment_bound_needs_a_breaker_that_lets_it_through() {
+        let error =
+            SpendBounds::from_sats(Some(6_000), Some(25_000), Some(25_000), None).unwrap_err();
+        assert!(
+            error.contains("spend.breaker_sats_per_10_minutes")
+                && error.contains("spend.max_per_payment_sats"),
+            "{error}"
+        );
+        assert!(
+            SpendBounds::from_sats(Some(6_000), Some(25_000), Some(25_000), Some(5_999)).is_err()
+        );
+        assert!(
+            SpendBounds::from_sats(Some(6_000), Some(25_000), Some(25_000), Some(6_000)).is_ok()
+        );
+        assert!(SpendBounds::from_sats(Some(2_500), None, None, None).is_ok());
+        assert!(SpendBounds::from_sats(Some(2_000), None, None, Some(500)).is_ok());
+        assert!(SpendBounds::from_sats(None, None, None, None).is_ok());
     }
 
     /// Whatever is stored, every reader stays under the hard maximums.

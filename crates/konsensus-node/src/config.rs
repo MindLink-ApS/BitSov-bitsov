@@ -437,7 +437,8 @@ pub struct NodeConfig {
 /// | `breaker_sats_per_10_minutes` | 1,000 | 12,100 |
 ///
 /// An unset key keeps its default and never grows with another key; the
-/// values in effect must hold per payment ≤ daily ≤ weekly. A value of zero
+/// values in effect must hold per payment ≤ daily ≤ weekly, and a per-payment
+/// bound raised above 2,500 needs a breaker at least as large. A value of zero
 /// or above its maximum refuses to load. On a node that is
 /// not on a test network (signet, testnet, regtest) a raised bound also needs
 /// `allow_on_mainnet = true`, or the node refuses to load.
