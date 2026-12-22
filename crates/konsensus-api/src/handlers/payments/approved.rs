@@ -10,7 +10,7 @@ use super::{direct, invoice_terms, MAX_BOLT11_LEN};
 use crate::error::ApiError;
 use crate::pairing::approval::{ApprovalRequest, ApprovalView};
 use crate::pairing::approved_payment::{
-    ApprovedPayment, PaymentState, PaymentTerms, ALREADY_MADE, INVOICE_EXPIRED, LIMIT_PER_PAYMENT, UNRESOLVED,
+    ApprovedPayment, PaymentState, PaymentTerms, ALREADY_MADE, HELD_AT_MOST_SECS, INVOICE_EXPIRED, LIMIT_PER_PAYMENT, UNRESOLVED,
 };
 use crate::pairing::PairingService;
 use crate::state::AppState;
@@ -173,10 +173,14 @@ pub(crate) async fn pay(state: &Arc<AppState>, view: &ApprovalView) -> direct::R
 pub(crate) async fn settle(state: &Arc<AppState>, op_id: &str) {
     let Some(service) = state.pairing.as_ref() else { return };
     let Some(payment) = service.approved_payment(op_id) else { return };
-    if payment.outcome != PaymentState::Unresolved || service.payment_running(op_id) {
+    if payment.outcome.is_proven() || service.payment_running(op_id) {
         return;
     }
-    if let Some(outcome) = proven_outcome(state, &payment).await {
+    let mut outcome = proven_outcome(state, &payment).await;
+    if outcome.is_none() && payment.outcome == PaymentState::Unresolved && given_up(state, &payment).await {
+        outcome = Some(PaymentState::Unknown { at: chrono::Utc::now().timestamp() });
+    }
+    if let Some(outcome) = outcome {
         if let Err(error) = service.resolve_payment_record(op_id, outcome) {
             tracing::warn!(operation_id = %op_id, %error, "approved payment outcome not written; looked up again");
         }
@@ -210,6 +214,20 @@ async fn proven_outcome(state: &Arc<AppState>, payment: &ApprovedPayment) -> Opt
     }
 }
 
+/// Whether to stop waiting for a payment nobody can tell the outcome of: the
+/// wallet is ready and does not know it, and it is older than any payment can
+/// be held and still count. Never on time alone, and never while the wallet
+/// cannot answer.
+async fn given_up(state: &Arc<AppState>, payment: &ApprovedPayment) -> bool {
+    let Some(terms) = payment.terms() else { return false };
+    let old = chrono::Utc::now().timestamp().saturating_sub(terms.invoice_expires_at) > HELD_AT_MOST_SECS;
+    old && state.lightning.money_ready().await
+        && matches!(
+            state.lightning.get_payment_status(&terms.payment_hash).await,
+            Err(konsensus_core::traits::lightning::LightningError::PaymentNotFound(_))
+        )
+}
+
 /// Whether the wallet has an outgoing payment under this hash that is not over,
 /// or cannot say.
 async fn wallet_may_hold(state: &AppState, payment_hash: &str) -> bool {
@@ -231,7 +249,8 @@ pub(crate) async fn settle_all(state: &Arc<AppState>) {
 }
 
 /// What became of an approved payment: the body `POST /payments/pay` gives, or
-/// `status: failed` when it is proven that nothing was paid.
+/// `status: failed` when it is proven that nothing was paid, or
+/// `status: unknown` when that can no longer be learned.
 pub(crate) async fn result(state: &Arc<AppState>, payment: &ApprovedPayment) -> (StatusCode, Value) {
     let view = payment.view();
     let Some((_, op)) = dispatch(&view) else {
@@ -247,6 +266,10 @@ pub(crate) async fn result(state: &Arc<AppState>, payment: &ApprovedPayment) -> 
     });
     if payment.outcome == PaymentState::Failed {
         body["status"] = "failed".into();
+        return (StatusCode::OK, body);
+    }
+    if matches!(payment.outcome, PaymentState::Unknown { .. }) {
+        body["status"] = "unknown".into();
         return (StatusCode::OK, body);
     }
     match direct::recorded(state, ROUTE, &caller(&view), payment.op_id(), op).await {

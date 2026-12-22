@@ -21,7 +21,16 @@
 //! At most one approved payment is unresolved at a time. A payment whose
 //! outcome is unknown keeps its hash and its whole amount, however long that
 //! takes: only the durable payment ledger and the wallet decide it, never the
-//! clock.
+//! clock alone.
+//!
+//! One case would never end: the node stopped around the moment it handed the
+//! payment to the wallet, and the wallet has no record of it. That is no proof
+//! that nothing was sent, because a wallet can send before it writes its own
+//! record. So it is never called failed. Once the wallet is ready, still does
+//! not know the payment, and the money could not leave any more and would be out
+//! of every limit if it had ([`HELD_AT_MOST_SECS`]), the payment ends as
+//! unknown and stops holding back others. The invoice has long expired, so it
+//! cannot be paid again.
 use super::approval::{ApprovalReceipt, ApprovalView};
 use super::{PairingError, PairingFile, PairingService};
 use crate::spend_budget::{BoxPeriod, BudgetRefusal};
@@ -48,6 +57,12 @@ pub const LIMIT_WEEKLY: &str = "payment_limit_weekly";
 const TEN_MINUTES: i64 = 600;
 const DAY: i64 = 86_400;
 const WEEK: i64 = 7 * DAY;
+/// How long after its invoice expired a payment the wallet does not know may
+/// hold back others. A payee can take a payment until the invoice expires and
+/// hold it for at most 1,008 blocks, about a week, the most the wallet allows
+/// for a whole route. It would then count for another week. Twice 1,008 blocks
+/// covers both.
+pub(crate) const HELD_AT_MOST_SECS: i64 = super::STALE_IN_FLIGHT_SECS;
 /// Final records are kept well past the week they count for, so that a clock
 /// that jumped ahead and came back finds them again.
 const KEEP: i64 = 30 * DAY;
@@ -109,6 +124,19 @@ pub enum PaymentState {
     },
     /// Proven not to have left the wallet. Counts nothing.
     Failed,
+    /// Never learned, and too old to matter for any limit. Not paid as far as
+    /// the wallet knows, which is no proof.
+    Unknown {
+        /// When the node stopped waiting, Unix seconds.
+        at: i64,
+    },
+}
+
+impl PaymentState {
+    /// Whether the wallet's final word is known.
+    pub(crate) fn is_proven(&self) -> bool {
+        matches!(self, Self::Settled { .. } | Self::Failed)
+    }
 }
 
 /// One approved payment, kept while it is unresolved or counts for a limit.
@@ -152,7 +180,9 @@ impl ApprovedPayment {
         let payable_until = self.terms().map_or(0, |t| t.invoice_expires_at);
         match self.outcome {
             PaymentState::Unresolved => true,
-            PaymentState::Settled { at, .. } => at > now - KEEP || payable_until > now,
+            PaymentState::Settled { at, .. } | PaymentState::Unknown { at } => {
+                at > now - KEEP || payable_until > now
+            }
             PaymentState::Failed => self.approved_at > now - DAY,
         }
     }
@@ -319,24 +349,24 @@ impl PairingService {
         self.lock().payments_running.remove(op_id);
     }
 
-    /// Write down a proven outcome. An unresolved payment stays as it is until
-    /// then, and a final outcome is never changed.
+    /// Write down an outcome. A proven one is never changed; one that ended as
+    /// unknown still can become proven.
     pub(crate) fn resolve_payment_record(&self, op_id: &str, outcome: PaymentState) -> Result<(), PairingError> {
         let mut inner = self.lock();
         let Some(payment) = inner
             .file
             .approved_payments
             .iter_mut()
-            .find(|p| p.op_id() == op_id && p.outcome == PaymentState::Unresolved)
+            .find(|p| p.op_id() == op_id && !p.outcome.is_proven())
         else {
             return Ok(());
         };
-        payment.outcome = outcome;
+        let before = std::mem::replace(&mut payment.outcome, outcome);
         match self.persist(&mut inner.file) {
             Err(e) if !matches!(e, PairingError::MaybeSaved(_)) => {
                 // Not written: it still counts in full, and is looked up again.
                 if let Some(p) = inner.file.approved_payments.iter_mut().find(|p| p.op_id() == op_id) {
-                    p.outcome = PaymentState::Unresolved;
+                    p.outcome = before;
                 }
                 Err(e)
             }

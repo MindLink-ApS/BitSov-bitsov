@@ -47,6 +47,9 @@ struct Wallet {
     watch: Mutex<Option<(std::path::PathBuf, Arc<dyn Storage>)>>,
     /// Hold the box between recording an approval and its ledger entry.
     hold: AtomicBool,
+    /// The wallet is not ready, or cannot answer about a payment.
+    down: AtomicBool,
+    mute: AtomicBool,
     held: tokio::sync::Notify,
     go_on: tokio::sync::Notify,
 }
@@ -140,6 +143,9 @@ impl LightningProvider for Wallet {
         Ok(Self::details(&hash, amount, status))
     }
     async fn get_payment_status(&self, hash: &str) -> Result<PaymentDetails, LightningError> {
+        if self.mute.load(Ordering::SeqCst) {
+            return Err(LightningError::Connection("no answer".into()));
+        }
         let known = self.known.lock().unwrap().get(hash).copied();
         known
             .map(|(amount, status)| Self::details(hash, amount, status))
@@ -161,7 +167,7 @@ impl LightningProvider for Wallet {
             self.held.notify_one();
             self.go_on.notified().await;
         }
-        true
+        !self.down.load(Ordering::SeqCst)
     }
 }
 
@@ -191,6 +197,8 @@ impl Home {
             seen: Default::default(),
             watch: Default::default(),
             hold: Default::default(),
+            down: Default::default(),
+            mute: Default::default(),
             held: Default::default(),
             go_on: Default::default(),
         });
@@ -684,6 +692,65 @@ async fn a_stop_at_any_step_neither_loses_nor_repeats_a_payment() {
             home.refused(999_000, 0, "payment_limit_10_minutes").await;
         }
     }
+}
+
+/// The box stopped around the moment it handed a payment to the wallet, and
+/// the wallet has no record of it. It waits until nothing could be left of the
+/// payment, then says that it does not know; it never claims that it failed.
+#[tokio::test]
+async fn a_payment_nobody_knows_stops_blocking_only_when_it_cannot_matter() {
+    const HELD_AT_MOST: i64 = 14 * 86_400;
+    let mut home = Home::new().await;
+    home.watch();
+    let (op, ..) = home.pay(PRICE, 5_000).await;
+    let asking = home.wallet.seen.lock().unwrap().clone().unwrap();
+    *home.wallet.watch.lock().unwrap() = None;
+    let hash = op["payment"]["payment_hash"].as_str().unwrap().to_owned();
+    let stopped = |home: &Home, expired_ago: i64| {
+        home.wallet.known.lock().unwrap().clear();
+        let mut store: Value = serde_json::from_slice(&asking.store).unwrap();
+        let expired = chrono::Utc::now().timestamp() - expired_ago;
+        store["approved_payments"][0]["approval"]["operation"]["payment"]["invoice_expires_at"] = json!(expired);
+        OnDisk { store: store.to_string().into_bytes(), row: asking.row.clone() }
+    };
+    let blocked = |home: &Home| home.outcome(&op) == PaymentState::Unresolved;
+
+    // Not old enough.
+    let disk = stopped(&home, HELD_AT_MOST - 60);
+    home.start_from(&disk).await;
+    assert_eq!(home.read(&op).await["status"], "in_flight");
+    home.refused(1_000, 0, "payment_unresolved").await;
+    assert!(blocked(&home));
+
+    // Old enough, but the wallet cannot say, is not ready, or knows it.
+    let disk = stopped(&home, HELD_AT_MOST + 60);
+    home.start_from(&disk).await;
+    home.wallet.mute.store(true, Ordering::SeqCst);
+    assert_eq!(home.read(&op).await["status"], "in_flight");
+    home.wallet.mute.store(false, Ordering::SeqCst);
+    home.wallet.down.store(true, Ordering::SeqCst);
+    assert_eq!(home.read(&op).await["status"], "in_flight");
+    home.wallet.down.store(false, Ordering::SeqCst);
+    home.wallet.known.lock().unwrap().insert(hash.clone(), (PRICE, PaymentStatus::InFlight));
+    assert_eq!(home.read(&op).await["status"], "in_flight");
+    home.restart();
+    assert_eq!(home.read(&op).await["status"], "in_flight");
+    assert!(blocked(&home));
+
+    // All of it: it ends, as unknown, and the next payment works.
+    home.wallet.known.lock().unwrap().clear();
+    assert_eq!(home.read(&op).await["status"], "unknown");
+    home.restart();
+    let (status, body) = home.mac.approve(&op).await;
+    assert_eq!((status, &body["result"]["status"]), (StatusCode::OK, &json!("unknown")), "{body}");
+    assert_eq!(home.wallet.sent(), 1, "and it is not sent again");
+    let (_, status, body) = home.pay(1_000, 0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The wallet learns of it after all.
+    home.wallet.known.lock().unwrap().insert(hash, (PRICE, PaymentStatus::Settled));
+    assert_eq!(home.read(&op).await["status"], "settled");
+    assert!(matches!(home.outcome(&op), PaymentState::Settled { .. }));
 }
 
 /// Payments leave room for messages and messages for payments, to the msat.

@@ -630,9 +630,16 @@ The same checks run again, with the record, when the signature arrives.
 
 **One payment at a time.** A payee can hold a payment for a long time. Until the
 wallet reports that it settled or failed, its amount stays reserved and no other
-invoice can be approved, however long that takes. If the node stopped in the
-moment between writing a payment down and handing it to the wallet, that can stay
-so: the node does not guess. Messages and calls go on.
+invoice can be approved, however long that takes. Messages and calls go on.
+
+If the node stopped around the moment it handed a payment to the wallet, the
+wallet may have no record of it. That does not prove that nothing was sent, so the
+node reports `in_flight` and does not guess. It ends such a payment as
+`status: unknown` once the wallet is ready, still does not know it, and the
+invoice expired more than 14 days ago: a payment can be held for about a week
+after that and count for another. Nothing is sent again, and new payments work
+from then on. `unknown` is not `failed`: the recipient can tell whether the money
+arrived.
 
 **One total for the box.** Per ten minutes, day and week, settled payments,
 messages and calls count together, over all pairings, against the limits an
@@ -647,7 +654,8 @@ paid, and there is room again as earlier spending ages.
 
 A payment that is not settled yet does not count against messages; otherwise a
 payee could stop them by holding it. It counts from the moment it settles. So the
-total can be passed by at most that one payment.
+total, the weekly one included, can be passed by at most that one unsettled
+payment.
 
 **Going back to an older version.** Once a payment was approved, the pairing
 store (`pairing/clients.json`) is written as version 10. An older node refuses to
