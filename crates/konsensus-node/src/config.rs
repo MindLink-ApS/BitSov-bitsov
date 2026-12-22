@@ -2202,6 +2202,19 @@ impl NodeConfig {
         Ok(())
     }
 
+    /// A box without an invite is not on this node's list, so with whitelist
+    /// admission it could never connect to ask. Say so at start, not in silence.
+    /// Read after the `--admission-mode` override.
+    pub(crate) fn validate_starter_door(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !(self.starter_hub.enabled && self.starter_hub.admit_without_invite)
+                || self.admission_mode == konsensus_message::ReachabilityMode::PriceOpen,
+            "starter_uninvited_requires_price_open: [starter_hub] admit_without_invite = true \
+             needs admission_mode = \"price_open\""
+        );
+        Ok(())
+    }
+
     /// Refuse `0.0.0.0`, `::`, and every other non-loopback owner API bind
     /// unless `[api].allow_non_loopback_bind` is explicitly true.
     fn reject_non_loopback_api_bind(&self) -> anyhow::Result<()> {

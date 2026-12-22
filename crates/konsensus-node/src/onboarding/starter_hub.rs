@@ -1,5 +1,6 @@
-//! Invite-only, explicitly requested starter grants. The database claim is the
-//! dispatch boundary; a timeout or missing channel never authorizes a retry.
+//! Explicitly requested starter grants, for invited boxes and, when the operator
+//! says so on a test network, for others within limits of their own. The database
+//! claim is the dispatch boundary; a timeout or missing channel never authorizes a retry.
 use konsensus_core::{
     traits::lightning::{
         unique_channel_match, FundingOptions, FundingPriority, LightningError, LightningProvider,
@@ -26,6 +27,13 @@ pub struct StarterHubConfig {
     pub max_concurrent_opens: u32,
     pub lifetime_budget_sats: u64,
     pub allow_mainnet: bool,
+    /// Also serve a box the hub holds no invite for. Signet and regtest only, and
+    /// only behind `admission_mode = "price_open"`, or such a box cannot connect.
+    pub admit_without_invite: bool,
+    /// How many boxes without an invite are admitted in any 60 minutes.
+    pub max_uninvited_opens_per_hour: u32,
+    /// After this long a box without an invite no longer holds a concurrency slot.
+    pub uninvited_slot_minutes: u32,
 }
 impl Default for StarterHubConfig {
     fn default() -> Self {
@@ -39,6 +47,9 @@ impl Default for StarterHubConfig {
             max_concurrent_opens: 4,
             lifetime_budget_sats: 2_000_000,
             allow_mainnet: false,
+            admit_without_invite: false,
+            max_uninvited_opens_per_hour: 8,
+            uninvited_slot_minutes: 10,
         }
     }
 }
@@ -50,6 +61,10 @@ impl StarterHubConfig {
         lockable: bool,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(!self.allow_mainnet, "starter_mainnet_not_approved");
+        anyhow::ensure!(
+            !self.admit_without_invite || matches!(network, Some("signet" | "regtest")),
+            "starter_uninvited_network_not_allowed"
+        );
         if !self.enabled {
             return Ok(());
         }
@@ -73,6 +88,13 @@ impl StarterHubConfig {
                 && self.max_concurrent_opens > 0,
             "starter_invalid_caps"
         );
+        // An open takes at most two minutes, so five cannot cut off a live one.
+        anyhow::ensure!(
+            !self.admit_without_invite
+                || ((1..=100).contains(&self.max_uninvited_opens_per_hour)
+                    && (5..=1440).contains(&self.uninvited_slot_minutes)),
+            "starter_invalid_uninvited_limits"
+        );
         Ok(())
     }
     fn limits(&self) -> StarterLimits {
@@ -80,12 +102,41 @@ impl StarterHubConfig {
             max_opens_per_day: i64::from(self.max_opens_per_day),
             max_concurrent_opens: i64::from(self.max_concurrent_opens),
             lifetime_budget_sats: self.lifetime_budget_sats as i64,
+            max_uninvited_opens_per_hour: if self.admit_without_invite {
+                i64::from(self.max_uninvited_opens_per_hour)
+            } else {
+                0
+            },
         }
     }
 }
 pub fn canonical(network: &str, hub: &NodeId, peer: &NodeId, id: Uuid, key: &str) -> String {
     format!("bitsov-starter-v1\n{network}\n{hub}\n{peer}\n{id}\n{key}")
 }
+/// The way from the session handler to the hub worker.
+#[derive(Clone)]
+pub struct StarterDoor {
+    pub tx: mpsc::Sender<(NodeId, Frame)>,
+    /// Pass on requests from connections that are neither invited nor paid.
+    pub uninvited: bool,
+}
+impl StarterDoor {
+    /// Boxes without standing never take the second half of the queue, so they
+    /// cannot crowd out an invited one.
+    pub fn offer(&self, peer: NodeId, frame: Frame, privileged: bool) -> Result<(), &'static str> {
+        if !privileged && self.tx.capacity() <= self.tx.max_capacity() / 2 {
+            return Err("queue_full");
+        }
+        self.tx
+            .try_send((peer, frame))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => "queue_full",
+                mpsc::error::TrySendError::Closed(_) => "worker_unavailable",
+            })
+    }
+}
+/// Attempt windows kept for boxes without an invite; ids are free to make.
+const MAX_UNINVITED_WINDOWS: usize = 10_000;
 pub struct StarterHub {
     pub config: StarterHubConfig,
     pub storage: Arc<dyn Storage>,
@@ -156,6 +207,35 @@ impl StarterHub {
             .filter(|last| now < last.saturating_add(600));
         windows.insert(peer, last.unwrap_or(now));
         Ok(last.map(|last| last.saturating_add(600)))
+    }
+    /// Cheap answer before any signature, Lightning call or new window: when a box
+    /// without an invite may ask again, if the hour or the window table is full.
+    /// Admission checks the hour again, in one transaction.
+    async fn uninvited_wait(&self, peer: NodeId, now: i64) -> anyhow::Result<Option<i64>> {
+        let admitted: Vec<i64> = self
+            .storage
+            .starter_query(StarterQuery::Uninvited {
+                since: now - UNINVITED_WINDOW_SECS,
+            })
+            .await?
+            .iter()
+            .map(|g| g.created_at)
+            .collect();
+        if let Some(at) = uninvited_retry(
+            &admitted,
+            i64::from(self.config.max_uninvited_opens_per_hour),
+        ) {
+            metrics::counter!("konsensus_starter_uninvited_hour_full_total").increment(1);
+            return Ok(Some(at.max(now + 600)));
+        }
+        let mut windows = self.request_windows.lock().await;
+        if windows.len() >= MAX_UNINVITED_WINDOWS && !windows.contains_key(&peer) {
+            windows.retain(|_, last| now < last.saturating_add(600));
+            if windows.len() >= MAX_UNINVITED_WINDOWS {
+                return Ok(Some(now + 600));
+            }
+        }
+        Ok(None)
     }
     /// Lightning stopped being ready after this request opened its window.
     /// Nothing was stored for it, so give the window back and ask for a retry.
@@ -228,7 +308,20 @@ impl StarterHub {
             // reads would fail after the window opened. Same answer as no backend.
             return Ok(refusal(request_id, "hub_busy", Some(now + 60), None));
         }
-        let retry = self.throttle(peer, now).await?;
+        let invite = self
+            .storage
+            .find_pending_invite_for_invitee(peer.as_bytes())
+            .await?
+            .filter(|i| i.expiry_unix > now as u64);
+        let wait = if invite.is_none() && self.config.admit_without_invite {
+            self.uninvited_wait(peer, now).await?
+        } else {
+            None
+        };
+        let retry = match wait {
+            Some(wait) => Some(wait),
+            None => self.throttle(peer, now).await?,
+        };
         if let Some(g) = self
             .storage
             .starter_query(StarterQuery::Request(request_id.to_string()))
@@ -299,19 +392,17 @@ impl StarterHub {
                 Some(g.request_id.clone()),
             ));
         }
-        let invite = self
-            .storage
-            .find_pending_invite_for_invitee(peer.as_bytes())
-            .await?;
-        let Some(invite) = invite.filter(|i| i.expiry_unix > now as u64) else {
-            return Ok(refusal(request_id, "not_invited", None, None));
+        let invite_id = match &invite {
+            Some(invite) => invite.id.to_string(),
+            None if self.config.admit_without_invite => UNINVITED.into(),
+            None => return Ok(refusal(request_id, "not_invited", None, None)),
         };
         let mut grant = StarterGrant::new(
             request_id.to_string(),
             peer.to_hex(),
             key.clone(),
             network,
-            invite.id.to_string(),
+            invite_id,
             self.config.capacity_sats as i64,
             self.config.push_sats as i64,
             now,
@@ -397,7 +488,7 @@ impl StarterHub {
             None => refusal(
                 request_id,
                 out.reason.as_deref().unwrap_or("already_served"),
-                None,
+                out.retry_after_unix,
                 out.original_request_id,
             ),
         })
@@ -406,6 +497,16 @@ impl StarterHub {
         let now = time.unwrap_or_else(|| chrono::Utc::now().timestamp());
         self.storage
             .starter_update(StarterUpdate::Rebuild, time)
+            .await?;
+        // Dispatch runs in this same task, so no open is in progress here.
+        self.storage
+            .starter_update(
+                StarterUpdate::ExpireUninvited {
+                    max_age_secs: i64::from(self.config.uninvited_slot_minutes.max(5)) * 60,
+                    allowed: self.config.admit_without_invite,
+                },
+                time,
+            )
             .await?;
         let mut after = String::new();
         loop {
@@ -425,7 +526,7 @@ impl StarterHub {
                         self.dispatch(&g, time).await?;
                     }
                     // Repair invite bookkeeping if ready committed before a crash.
-                    if g.state == "ready" {
+                    if g.state == "ready" && !g.uninvited() {
                         self.storage
                             .mark_invite_accepted(&g.invite_id.parse()?, now as u64)
                             .await?;
@@ -602,9 +703,11 @@ impl StarterHub {
                 }
             }
             if ready {
-                self.storage
-                    .mark_invite_accepted(&g.invite_id.parse()?, now as u64)
-                    .await?;
+                if !g.uninvited() {
+                    self.storage
+                        .mark_invite_accepted(&g.invite_id.parse()?, now as u64)
+                        .await?;
+                }
                 metrics::counter!("konsensus_starter_gift_sats_total")
                     .increment(g.push_sats as u64);
             }

@@ -338,3 +338,162 @@ async fn invited_newcomer_gets_a_starter_channel_and_pays_its_first_message() {
         paid.len()
     );
 }
+
+/// Four new boxes nobody invited ask one `admit_without_invite` hub in the same
+/// moment. The hub holds a single confirmed coin, so the second, third and
+/// fourth open can only be paid with the change of the one before, unconfirmed.
+/// No block is mined from the first request to the fourth usable channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Core/electrs; scripts/regress/starter_hub_e2e.sh"]
+async fn four_uninvited_newcomers_at_once_each_get_a_starter_channel() {
+    for exe in ["BITCOIND_EXE", "ELECTRS_EXE"] {
+        let path = std::env::var(exe).unwrap_or_else(|_| panic!("{exe} must be set"));
+        assert!(std::path::Path::new(&path).exists(), "{exe}={path} does not exist");
+    }
+    let chain = infra::Chain::start().await;
+    let (fee_url, _fees) = fee_source(chain.url.clone()).await;
+    let hub_dir = tempfile::tempdir().unwrap();
+    let mut hub_config = infra::lightning_config(hub_dir.path(), &fee_url);
+    hub_config.forward_to_private_channels = true;
+    let hub_ln_addr = hub_config.listening_address.clone().unwrap();
+    let hub_wallet = Arc::new(
+        LdkProvider::new(hub_config)
+            .await
+            .unwrap()
+            .with_routing_fee_policy(routed_fee_policy()),
+    );
+    // One transaction with one output to the hub.
+    chain.fund(hub_wallet.node()).await;
+    let hub_ln = hub_wallet.node().node_id().to_string();
+    let hub = app::App::start_starter(
+        hub_dir.path(),
+        &chain,
+        hub_wallet.clone(),
+        app::StarterRole::Hub(crate::onboarding::starter_hub::StarterHubConfig {
+            enabled: true,
+            admit_without_invite: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let hub_id = *hub.state.identity.node_id();
+    let hub_mesh = hub.transport.listen_addr().unwrap().to_string();
+
+    let mut boxes = Vec::new();
+    for _ in 0..4 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = infra::lightning_config(dir.path(), &fee_url);
+        config.listening_address = None;
+        config.liquidity = LiquidityConfig {
+            enabled: true,
+            selected_provider: Some(hub_ln.clone()),
+            providers: vec![LspConfig {
+                node_id: hub_ln.clone(),
+                address: hub_ln_addr.clone(),
+                token: None,
+                trust_no_reserve: true,
+            }],
+        };
+        let wallet = Arc::new(
+            LdkProvider::new(config)
+                .await
+                .unwrap()
+                .with_routing_fee_policy(routed_fee_policy()),
+        );
+        wallet.node().sync_wallets().unwrap();
+        let app = app::App::start_starter(
+            dir.path(),
+            &chain,
+            wallet.clone(),
+            app::StarterRole::Newcomer(StarterSettings {
+                config: StarterConfig {
+                    enabled: true,
+                    hub_node_id: hub_id.to_hex(),
+                    hub_alias: None,
+                    allow_mainnet: false,
+                },
+                network: "regtest".into(),
+                hub_ln_pubkey: hub_ln.clone(),
+                hub_ln_address: hub_ln_addr.clone(),
+                hub_whitelisted: true,
+                trust_no_reserve: true,
+            }),
+        )
+        .await;
+        // The box knows the hub; the hub has never heard of the box.
+        let (status, body) = app
+            .post(
+                "/api/v1/peers",
+                json!({"node_id": hub_id.to_hex(), "addr": hub_mesh, "auto_connect": false}),
+                true,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "newcomer adds the hub: {body}");
+        app.transport.connect(&hub_id, &hub_mesh).await.unwrap();
+        boxes.push((app, wallet, dir));
+    }
+    eventually("hub and newcomer wallets ready", || async {
+        for (app, _, _) in &boxes {
+            if !app.state.lightning.money_ready().await {
+                return false;
+            }
+        }
+        hub.state.lightning.money_ready().await
+    })
+    .await;
+    assert!(hub.state.storage.list_invites_issued().await.unwrap().is_empty());
+    assert!(hub.transport.connected_privileged_peers().await.is_empty());
+
+    let height_before = height(&chain);
+    let started = std::time::Instant::now();
+    let requests = boxes.iter().map(|(app, _, _)| async move {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (status, body) = app
+            .post("/api/v1/onboarding/starter-channel", json!({"request_id": id}), false)
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "starter request: {body}");
+        id
+    });
+    let ids = futures::future::join_all(requests).await;
+    eventually("all four starter channels ready", || async {
+        for ((app, _, _), id) in boxes.iter().zip(&ids) {
+            let uri = format!("/api/v1/onboarding/starter-channel/{id}");
+            let (status, body) = app.get(&uri, false).await;
+            assert_eq!(status, StatusCode::OK, "starter status: {body}");
+            assert_ne!(body["state"], "refused", "{body}");
+            if body["state"] != "ready" {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    let ready = started.elapsed();
+
+    assert_eq!(height(&chain), height_before, "a block was mined before ready");
+    let mempool: Vec<String> = chain.bitcoin.client.call("getrawmempool", &[]).unwrap();
+    let mut funding = std::collections::HashSet::new();
+    for (_, wallet, _) in &boxes {
+        let channels = wallet.node().list_channels();
+        assert_eq!(channels.len(), 1);
+        assert!(channels[0].is_usable, "usable before any confirmation");
+        assert_eq!(channels[0].confirmations_required, Some(0));
+        let txid = channels[0].funding_txo.unwrap().txid.to_string();
+        assert!(mempool.contains(&txid), "funding tx not in the mempool: {mempool:?}");
+        funding.insert(txid);
+    }
+    assert_eq!(funding.len(), 4, "four separate openings");
+    eventually("the hub's four grants ready", || async {
+        let grants = hub.state.storage.starter_grants().await.unwrap();
+        grants.len() == 4 && grants.iter().all(|g| g.uninvited() && g.state == "ready")
+    })
+    .await;
+    let counters = hub.state.storage.starter_counters().await.unwrap();
+    assert_eq!((counters.inflight_count, counters.committed_sats), (0, 400_000));
+    // Served, but not admitted to anything else.
+    assert!(hub.transport.connected_privileged_peers().await.is_empty());
+    println!(
+        "STARTER HUB OPEN PASS boxes=4 invites=0 hub_coins=1 blocks=0 ready_secs={}",
+        ready.as_secs()
+    );
+}

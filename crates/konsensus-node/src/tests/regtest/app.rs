@@ -575,6 +575,10 @@ impl App {
         match starter {
             Some(StarterRole::Hub(config)) => {
                 let (tx, rx) = tokio::sync::mpsc::channel(64);
+                let door = crate::onboarding::starter_hub::StarterDoor {
+                    tx,
+                    uninvited: config.admit_without_invite,
+                };
                 let hub = crate::onboarding::starter_hub::StarterHub {
                     request_windows: Default::default(),
                     network: state.lightning.starter_network().expect("hub network"),
@@ -589,7 +593,7 @@ impl App {
                     rx,
                     shutdown_rx.clone(),
                 )));
-                starter_hub_tx = Some(tx);
+                starter_hub_tx = Some(door);
             }
             Some(StarterRole::Newcomer(settings)) => {
                 let (tx, rx) = tokio::sync::mpsc::channel(128);

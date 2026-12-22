@@ -4976,7 +4976,11 @@ impl metrics::Recorder for StarterQueueRecorder {
 
 #[tokio::test]
 async fn starter_full_or_closed_queue_disconnects_noise_peer_with_counted_reason() {
-    for closed in [false, true] {
+    // A stranger's request is dropped with its connection, unless the hub's operator
+    // serves boxes without an invite: then it reaches the worker and stays connected.
+    for (closed, stranger, uninvited) in
+        [(false, false, false), (true, false, false), (false, true, false), (false, true, true)]
+    {
         let recorder = StarterQueueRecorder::default();
         let _guard = metrics::set_default_local_recorder(&recorder);
         use konsensus_message::{ReachabilityMode, TransportConfig};
@@ -4988,19 +4992,19 @@ async fn starter_full_or_closed_queue_disconnects_noise_peer_with_counted_reason
         let b = Arc::new(b);
         let peer = *a.node_id();
         let recipient = *b.node_id();
-        let transport = |id: Arc<NodeIdentity>| {
+        let transport = |id: Arc<NodeIdentity>, whitelist: Vec<NodeId>| {
             Arc::new(NoiseTransport::new(
                 id,
                 TransportConfig {
                     listen_addr: "127.0.0.1:0".parse().unwrap(),
                     admission_mode: ReachabilityMode::PriceOpen,
-                    whitelist: vec![peer, recipient],
+                    whitelist,
                     ..Default::default()
                 },
             ))
         };
-        let source = transport(a);
-        let target = transport(b.clone());
+        let source = transport(a, vec![recipient]);
+        let target = transport(b.clone(), if stranger { vec![] } else { vec![peer] });
         target.start_listener().await.unwrap();
         let storage = Arc::new(konsensus_storage::SqliteStorage::in_memory().await.unwrap());
         let sessions = Arc::new(SessionManager::new(b.clone()));
@@ -5019,7 +5023,7 @@ async fn starter_full_or_closed_queue_disconnects_noise_peer_with_counted_reason
         let (delivery, _delivery_rx) = broadcast::channel(8);
         let (pending, _pending_rx) = mpsc::channel(8);
         let (auto, _auto_rx) = mpsc::channel(8);
-        let (starter_tx, mut starter_rx) = mpsc::channel(1);
+        let (starter_tx, mut starter_rx) = mpsc::channel(if stranger { 4 } else { 1 });
         let queued = Frame::StarterRequest {
             v: 1,
             request_id: uuid::Uuid::new_v4(),
@@ -5027,7 +5031,9 @@ async fn starter_full_or_closed_queue_disconnects_noise_peer_with_counted_reason
             ln_pubkey: "02".repeat(33),
             ln_sig: "signature".into(),
         };
-        starter_tx.try_send((peer, queued.clone())).unwrap();
+        if !stranger {
+            starter_tx.try_send((peer, queued.clone())).unwrap();
+        }
         if closed {
             starter_rx.close();
         }
@@ -5065,7 +5071,7 @@ async fn starter_full_or_closed_queue_disconnects_noise_peer_with_counted_reason
             ws_broadcast: ws,
             ws_delivery_tx: delivery,
             pending_tx: pending,
-            starter_hub_tx: Some(starter_tx),
+            starter_hub_tx: Some(crate::onboarding::starter_hub::StarterDoor { tx: starter_tx, uninvited }),
             starter_newcomer_tx: None,
             auto_channel_tx: auto,
             shutdown_rx,
@@ -5075,11 +5081,23 @@ async fn starter_full_or_closed_queue_disconnects_noise_peer_with_counted_reason
             .await
             .unwrap();
 
-        assert!(target.connected_session_peers().await.contains(&peer));
+        assert!(target.is_connected(&peer).await);
         source.send_frame(&recipient, &queued).await.unwrap();
+        if uninvited {
+            let got = tokio::time::timeout(Duration::from_secs(5), starter_rx.recv()).await;
+            assert!(matches!(got, Ok(Some((id, _))) if id == peer), "the request did not reach the hub");
+            assert!(target.is_connected(&peer).await);
+            // Only the request passes: the connection has gained no standing.
+            assert!(target.connected_privileged_peers().await.is_empty());
+            shutdown.send(true).unwrap();
+            worker.await.unwrap();
+            source.shutdown();
+            target.shutdown();
+            continue;
+        }
         let disconnected = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if !target.connected_session_peers().await.contains(&peer) {
+                if !target.is_connected(&peer).await {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -5094,6 +5112,10 @@ async fn starter_full_or_closed_queue_disconnects_noise_peer_with_counted_reason
             disconnected.is_ok(),
             "overloaded starter queue silently dropped request"
         );
+        if stranger {
+            assert!(starter_rx.try_recv().is_err(), "a stranger reached the hub");
+            continue;
+        }
         let reason = if closed {
             "worker_unavailable"
         } else {

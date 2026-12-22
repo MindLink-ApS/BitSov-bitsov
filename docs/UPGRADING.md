@@ -2206,7 +2206,8 @@ cannot be automatically verified as starter gifts. Ordinary channels and balance
 remain usable. Automatic retries preserve an uncertain operation's UUID, and only
 a proven hub refusal allows a bounded successor. The node never opens an
 onboarding channel by itself: each starter still requires an owner request and a
-hub invite. An app built for a test network (`BITSOV_BUILD_NETWORK=signet` or
+hub invite, or a signet or regtest hub whose operator set `admit_without_invite`
+(off by default; see [the hub guide](ops/starter-hub.md)). An app built for a test network (`BITSOV_BUILD_NETWORK=signet` or
 `regtest`, which turns on `VITE_STARTER_AUTO`) sends that request on the owner's
 behalf once, only right after a local box is set up on that Mac, and never after
 the owner chose "Not now". Builds for any other network cannot send it.

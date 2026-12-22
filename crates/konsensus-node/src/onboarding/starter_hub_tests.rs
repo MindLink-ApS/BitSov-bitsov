@@ -1,4 +1,6 @@
 use super::*;
+#[path = "starter_uninvited_tests.rs"]
+mod uninvited;
 use async_trait::async_trait;
 use konsensus_core::traits::lightning::*;
 use konsensus_storage::{InviteIssuedRecord, InviteState, SqliteStorage};
@@ -17,6 +19,9 @@ struct Backend {
     connected: std::sync::atomic::AtomicBool,
     fail_channel_read: std::sync::atomic::AtomicBool,
     synced: std::sync::atomic::AtomicBool,
+    /// Lightning peers besides the usual one.
+    others: Mutex<Vec<String>>,
+    never_ready: std::sync::atomic::AtomicBool,
 }
 #[async_trait]
 impl LightningProvider for Backend {
@@ -59,11 +64,16 @@ impl LightningProvider for Backend {
     }
     async fn list_peers(&self) -> Result<Vec<LightningPeer>, LightningError> {
         self.peer_reads.fetch_add(1, Ordering::SeqCst);
-        Ok(vec![LightningPeer {
-            pubkey: "02".repeat(33),
-            address: "192.0.2.4:9735".into(),
-            connected: self.connected.load(Ordering::SeqCst),
-        }])
+        let mut peers = self.others.lock().unwrap().clone();
+        peers.push("02".repeat(33));
+        Ok(peers
+            .into_iter()
+            .map(|pubkey| LightningPeer {
+                pubkey,
+                address: "192.0.2.4:9735".into(),
+                connected: self.connected.load(Ordering::SeqCst),
+            })
+            .collect())
     }
     async fn suppress_peer_address(&self, _: &str) -> Result<(), LightningError> {
         Ok(())
@@ -83,7 +93,7 @@ impl LightningProvider for Backend {
         Ok(self.channels.lock().unwrap().clone())
     }
     async fn channel_is_ready(&self, _: &str) -> Result<bool, LightningError> {
-        Ok(true)
+        Ok(!self.never_ready.load(Ordering::SeqCst))
     }
     async fn open_channel_with_funding(
         &self,
@@ -158,6 +168,8 @@ async fn setup(outcome: u8) -> (StarterHub, Arc<Backend>, NodeId) {
         connected: std::sync::atomic::AtomicBool::new(true),
         fail_channel_read: std::sync::atomic::AtomicBool::new(false),
         synced: std::sync::atomic::AtomicBool::new(true),
+        others: Default::default(),
+        never_ready: Default::default(),
     });
     let hub = StarterHub {
         request_windows: Default::default(),
@@ -491,6 +503,8 @@ async fn newcomer_replays_timeout_without_duplicate_hub_open_and_waits_for_push(
         connected: std::sync::atomic::AtomicBool::new(true),
         fail_channel_read: std::sync::atomic::AtomicBool::new(false),
         synced: std::sync::atomic::AtomicBool::new(true),
+        others: Default::default(),
+        never_ready: Default::default(),
     });
     let audit_dir = tempfile::tempdir().unwrap();
     let newcomer = StarterNewcomer {
@@ -639,6 +653,8 @@ async fn newcomer_fixture(
         connected: std::sync::atomic::AtomicBool::new(true),
         fail_channel_read: std::sync::atomic::AtomicBool::new(false),
         synced: std::sync::atomic::AtomicBool::new(true),
+        others: Default::default(),
+        never_ready: Default::default(),
     });
     let client = super::super::starter_newcomer::StarterNewcomer {
         audit_log: Arc::new(
