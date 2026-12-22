@@ -120,14 +120,42 @@ async fn cancelling_needs_its_own_signature() {
     assert!(message.contains(&format!("\nrecipient:{PEER}\n")), "{message}");
     assert!(message.contains(&format!("\ninvite:{id}\n")), "{message}");
     assert_eq!(invites(&mac).await[0]["state"], "pending");
+    assert!(admits(&mac, PEER).await, "the gate knows the invited node at once");
     let (status, body) = mac.approve(&op).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["result"]["revoked"], true);
+    assert_eq!(body["result"], json!({"revoked": true, "contact_removed": true}));
+    // The token still verifies for whoever holds it, but its node is kept out.
+    assert!(!admits(&mac, PEER).await);
+    let node = NodeId::from_hex(PEER).unwrap();
+    assert!(mac.state.storage.get_peer(&node).await.unwrap().is_none(), "nor after a restart");
     assert_eq!(invites(&mac).await[0]["state"], "revoked");
     // Nothing left to cancel, and no such invite.
     let token = mac.token().await;
     for id in [id.as_str(), "7f0c1f0e-0000-4000-8000-000000000000"] {
         assert_eq!(mac.ask(&token, cancel(id)).await.0, StatusCode::NOT_FOUND);
+    }
+}
+
+/// Cancelling takes back only what the invite gave: a contact added another way,
+/// or one that already connected, stays.
+#[tokio::test]
+async fn cancelling_keeps_a_contact_the_invite_did_not_make() {
+    let mac = Mac::new().await;
+    let expiry = in_an_hour();
+    let known = NodeId::from_hex(PEER).unwrap();
+    let mut contact = konsensus_storage::Peer::new(known);
+    contact.address = Some(ADDR.into());
+    mac.state.storage.upsert_peer(&contact).await.unwrap();
+    let joined = setup_e2ee_session(&mac.state.session_manager).await;
+    for node in [known, joined] {
+        let node = node.to_hex();
+        let (status, body) = mac.approve(&mac.ask_ok(create(&node, ADDR, expiry)).await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let id = body["result"]["invite_id"].as_str().unwrap().to_owned();
+        let (status, body) = mac.approve(&mac.ask_ok(cancel(&id)).await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"], json!({"revoked": true, "contact_removed": false}));
+        assert!(admits(&mac, &node).await);
     }
 }
 

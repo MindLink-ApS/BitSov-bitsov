@@ -278,14 +278,12 @@ async fn revoke_invite(
 }
 
 async fn cancel_invite(state: &AppState, id: &str) -> Result<serde_json::Value, ApiError> {
-    let invite_id = Uuid::parse_str(id)
-        .map_err(|e| ApiError::BadRequest(format!("invalid invite id: {e}")))?;
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| ApiError::Internal(format!("system clock before UNIX_EPOCH: {e}")))?
-        .as_secs();
-
+    let invite = pending_invite(state, id).await?;
+    let invite_id = invite.id;
+    let now = unix_now()?;
+    // The admission goes first: if a write fails in between, the invited node
+    // is already kept out and the invite is still there to cancel again.
+    let contact_removed = withdraw_admission(state, &invite).await?;
     let revoked = state
         .storage
         .revoke_invite(&invite_id, now)
@@ -293,12 +291,63 @@ async fn cancel_invite(state: &AppState, id: &str) -> Result<serde_json::Value, 
         .map_err(|e| ApiError::Internal(format!("failed to revoke invite: {e}")))?;
 
     if revoked {
-        Ok(serde_json::json!({ "revoked": true }))
+        Ok(serde_json::json!({ "revoked": true, "contact_removed": contact_removed }))
     } else {
-        Err(ApiError::NotFound(
-            "invite not found or already revoked/accepted".into(),
-        ))
+        Err(no_pending_invite())
     }
+}
+
+fn no_pending_invite() -> ApiError {
+    ApiError::NotFound("invite not found or already revoked/accepted".into())
+}
+
+/// This node's invite `id`, while it can still be cancelled.
+async fn pending_invite(state: &AppState, id: &str) -> Result<InviteIssuedRecord, ApiError> {
+    let id = Uuid::parse_str(id)
+        .map_err(|e| ApiError::BadRequest(format!("invalid invite id: {e}")))?;
+    state
+        .storage
+        .list_invites_issued()
+        .await
+        .map_err(|e| ApiError::Internal(format!("failed to list invites: {e}")))?
+        .into_iter()
+        .find(|i| i.id == id && i.state == InviteState::Pending)
+        .ok_or_else(no_pending_invite)
+}
+
+/// Issuing an invite admits the invited node, so cancelling it has to take that
+/// back: the token stays valid to its holder, who could otherwise still accept
+/// it and connect. Only an admission this invite alone made is withdrawn. A
+/// contact added another way (it has an address), or one that already connected
+/// (the invite did its work), stays: ending a relationship is `DELETE /peers`.
+async fn withdraw_admission(state: &AppState, invite: &InviteIssuedRecord) -> Result<bool, ApiError> {
+    let node = NodeId::from_bytes(invite.invitee_pubkey);
+    // Ordered with every other change to the contacts, as when removing one.
+    let mut registry = state.peer_registry.write().await;
+    let stored = state
+        .storage
+        .get_peer(&node)
+        .await
+        .map_err(|e| ApiError::Storage(e.to_string()))?;
+    let only_this_invite = stored.is_some_and(|peer| {
+        peer.address.is_none()
+            && peer.metadata["whitelist_source"] == "invite"
+            && peer.metadata["invite_ref"] == invite.id.to_string()
+    });
+    if !only_this_invite
+        || state.session_manager.has_session(&node).await
+        || state.transport.is_connected(&node).await
+    {
+        return Ok(false);
+    }
+    state
+        .storage
+        .delete_peer(&node)
+        .await
+        .map_err(|e| ApiError::Storage(e.to_string()))?;
+    registry.remove(&node);
+    state.transport.remove_from_whitelist(&node).await;
+    Ok(true)
 }
 
 /// `POST /api/v1/invites` — issue an invite bound to a specific invitee pubkey.
@@ -504,10 +553,22 @@ async fn create_invite(
             ))
         })?;
 
-    state
-        .transport
-        .add_to_whitelist(&NodeId::from_bytes(invitee_pubkey))
-        .await;
+    // The payment gate reads its members from the registry: admitted only by
+    // the transport, the invited node would connect and pay for messages this
+    // node then refuses until its next start reloads the stored contact.
+    let invitee = NodeId::from_bytes(invitee_pubkey);
+    {
+        let mut registry = state.peer_registry.write().await;
+        if registry.get(&invitee).is_none() {
+            registry.add(konsensus_message::PeerEntry {
+                node_id: invitee,
+                addr: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+                label: None,
+                auto_connect: false,
+            });
+        }
+        state.transport.add_to_whitelist(&invitee).await;
+    }
 
     Ok(IssueInviteResponse {
         invite_id: invite_id.to_string(),
@@ -770,21 +831,12 @@ pub(super) async fn signed_terms(state: &AppState, request: &ApprovalRequest) ->
             })
         }
         ApprovalRequest::InviteCancel { invite_id } => {
-            let id = Uuid::parse_str(invite_id)
-                .map_err(|e| ApiError::BadRequest(format!("invalid invite id: {e}")))?;
-            let invite = state
-                .storage
-                .list_invites_issued()
-                .await
-                .map_err(|e| ApiError::Internal(format!("failed to list invites: {e}")))?
-                .into_iter()
-                .find(|i| i.id == id && i.state == InviteState::Pending)
-                .ok_or_else(|| ApiError::NotFound("invite not found or already revoked/accepted".into()))?;
+            let invite = pending_invite(state, invite_id).await?;
             Ok(InviteTerms {
                 peer: hex::encode(invite.invitee_pubkey),
                 address: if invite.addr.is_empty() { "-".into() } else { invite.addr },
                 expiry_unix: invite.expiry_unix,
-                invite: id.to_string(),
+                invite: invite.id.to_string(),
             })
         }
         _ => Err(ApiError::BadRequest("not an invite request".into())),

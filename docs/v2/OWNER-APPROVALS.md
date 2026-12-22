@@ -587,7 +587,7 @@ Approve it on the local route above, within five minutes. The signature uses the
 operation up and the act runs at once. The answer is the operation plus
 `result`: what the owner's route for that act returns (`invite_id`,
 `invite_token_b64` and `invite_link`; or `inviter_pubkey`, `addr` and the rest;
-or `revoked`). If the act itself fails, the answer is its error and the operation
+or `revoked` and `contact_removed`). If the act itself fails, the answer is its error and the operation
 stays used: ask again. Accepting the same invite again is safe.
 
 - Only the pairing without a tunnel key that holds the box's only owner device
@@ -598,8 +598,10 @@ stays used: ask again. Accepting the same invite again is safe.
   the act.
 - An invite created here names no channel size, fee rate or channel deadline.
   The node's defaults hold, as for an invite that leaves them out.
-- Cancelling ends the invite. It does not remove the invited node from the
-  contacts it was admitted to when the invite was made.
+- Cancelling ends the invite and takes back the admission it gave, so the
+  invited node can no longer connect with it (`contact_removed: true`). A
+  contact added another way, or one that already connected, stays
+  (`contact_removed: false`): ending that is the owner's `DELETE /peers/{id}`.
 
 Listing needs no signature: `GET /invites` takes `read`.
 

@@ -11,8 +11,14 @@ also live on the corresponding GitHub pre-release pages.
   takes `invite_create`, `invite_accept` and `invite_cancel`; the owner device
   signs the act, the other node, the address and the end, and the node carries
   out that one act once. Only the app on the box's own machine that holds the
-  only owner device key can ask. No pairing gains `admin`; the owner's invite
-  routes are unchanged.
+  only owner device key can ask. No pairing gains `admin`.
+- Cancelling a pending invite (`DELETE /invites/{id}` too) now also withdraws
+  the admission it gave. Before, the invited node stayed admitted, so its holder
+  could still accept the cancelled invite and connect. A contact added another
+  way, or one that already connected, stays. The answer adds `contact_removed`.
+- Issuing an invite now admits the invited node at the payment gate at once,
+  not only at the transport. On a `whitelist` node its first paid messages were
+  refused until the inviter restarted.
 - An app that runs its own box on the same machine can approve its own weekly
   budget and first contacts (`owner_device_approval_local_self_v1`), so it can
   write to a new contact without a second device or a terminal. On a
