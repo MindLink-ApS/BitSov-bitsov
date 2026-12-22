@@ -12,6 +12,7 @@
 //!   here as spent.
 //!
 //! Moving a held amount from one budget to its successor changes neither.
+use super::allowance::ALLOWANCE_GRANTED_BY;
 use super::{PairingFile, SpendGrant};
 use crate::spend_budget::GrantBudget;
 use serde::{Deserialize, Serialize};
@@ -125,7 +126,8 @@ impl PairingFile {
     }
 
     /// A store from before this record existed: take over what its weekly
-    /// budgets have written down about windows that ended.
+    /// budgets have written down about windows that ended, and the recent
+    /// reservations its breakers remember.
     pub(super) fn seed_box_spend(&mut self) {
         if !self.box_spend.is_empty() {
             return;
@@ -140,6 +142,34 @@ impl PairingFile {
                 }
             }
         }
+        // The windows of one weekly budget hand their history on, so the same
+        // reservation can stand in several of them: per pairing and second the
+        // largest counts. Every other budget has a history of its own.
+        let mut handed_on = BTreeMap::<(&str, i64), u64>::new();
+        let mut recent = Vec::new();
+        let histories = self.allowances.iter().filter_map(|(client, allowance)| {
+            Some((client.as_str(), &allowance.carried_breakers.as_ref()?.state))
+        });
+        let windows = self.grants.iter().filter_map(|grant| {
+            let own = grant.granted_by == ALLOWANCE_GRANTED_BY;
+            own.then_some((grant.client_id.as_str(), &grant.budget.as_ref()?.breaker_state))
+        });
+        for (client, history) in histories.chain(windows) {
+            for (at, msat) in history.reservations() {
+                let most = handed_on.entry((client, at)).or_default();
+                *most = msat.max(*most);
+            }
+        }
+        for ((client, at), msat) in handed_on {
+            recent.push(Recent { id: format!("before:{client}:{at}"), at, msat });
+        }
+        for grant in self.grants.iter().filter(|g| g.granted_by != ALLOWANCE_GRANTED_BY) {
+            for (at, msat) in grant.budget.iter().flat_map(|b| b.breaker_state.reservations()) {
+                recent.push(Recent { id: format!("before:{}:{at}", grant.op_id), at, msat });
+            }
+        }
+        recent.retain(|r| r.msat > 0);
+        self.box_spend.recent = recent;
     }
 
     /// What messages and calls cost after `from`, with all that is still held.

@@ -10,7 +10,7 @@ use super::{direct, invoice_terms, MAX_BOLT11_LEN};
 use crate::error::ApiError;
 use crate::pairing::approval::{ApprovalRequest, ApprovalView};
 use crate::pairing::approved_payment::{
-    ApprovedPayment, PaymentState, PaymentTerms, ALREADY_MADE, HELD_AT_MOST_SECS, INVOICE_USED, INVOICE_EXPIRED, LIMIT_PER_PAYMENT, UNRESOLVED,
+    ApprovedPayment, PaymentState, PaymentTerms, ALREADY_MADE, INVOICE_USED, INVOICE_EXPIRED, LIMIT_PER_PAYMENT, UNRESOLVED,
 };
 use crate::pairing::PairingService;
 use crate::state::AppState;
@@ -153,6 +153,9 @@ pub(crate) async fn pay(state: &Arc<AppState>, view: &ApprovalView) -> direct::R
     let caller = caller(view);
     let state = Arc::clone(state);
     tokio::spawn(async move {
+        // Kept with the mark below. Without one, the first height seen later
+        // takes its place.
+        let height = crate::error::chain_tip(&state).await.ok();
         let result = direct::run(
             &state,
             ROUTE,
@@ -162,7 +165,7 @@ pub(crate) async fn pay(state: &Arc<AppState>, view: &ApprovalView) -> direct::R
             // The amount was reserved with the approval, under the pairing
             // lock. What is left to save before the wallet is asked is that
             // it is being asked.
-            |_| match service.mark_payment_started(&op_id) {
+            |_| match service.mark_payment_started(&op_id, height) {
                 Ok(()) => Ok(None),
                 Err(e) => Err(ApiError::Internal(format!("not paid, the record could not be saved: {e}"))),
             },
@@ -193,7 +196,7 @@ async fn look_up(state: &Arc<AppState>, op_id: &str, just_tried: bool) {
         return;
     }
     let mut outcome = proven_outcome(state, &payment, just_tried).await;
-    if outcome.is_none() && payment.outcome == PaymentState::Unresolved && given_up(state, &payment).await {
+    if outcome.is_none() && payment.outcome == PaymentState::Unresolved && given_up(state, service, &payment).await {
         outcome = Some(PaymentState::Unknown { at: chrono::Utc::now().timestamp() });
     }
     if let Some(outcome) = outcome {
@@ -211,59 +214,86 @@ async fn proven_outcome(
     payment: &ApprovedPayment,
     just_tried: bool,
 ) -> Option<PaymentState> {
-    let now = chrono::Utc::now().timestamp();
     let view = payment.view();
     let (_, op) = dispatch(&view)?;
     let terms = payment.terms()?;
-    match direct::recorded(state, ROUTE, &caller(&view), payment.op_id(), op).await.ok()? {
-        None => match direct::terminal_outgoing(state, &terms.payment_hash).await {
-            Some(d) if d.status == PaymentStatus::Settled => Some(PaymentState::Settled {
-                spent_msat: d.amount_msat.saturating_add(d.fee_msat.unwrap_or(terms.max_fee_msat)),
-                at: now,
-            }),
-            Some(_) => Some(PaymentState::Failed),
-            None if wallet_may_hold(state, &terms.payment_hash).await => None,
-            None => (just_tried || !payment.started).then_some(PaymentState::Failed),
-        },
-        Some(direct::Outcome::Settled(body)) => Some(PaymentState::Settled {
-            spent_msat: body.amount_msat.saturating_add(body.fee_paid_msat.unwrap_or(terms.max_fee_msat)),
-            at: now,
-        }),
-        Some(direct::Outcome::Failed) => Some(PaymentState::Failed),
-        // Entered in the ledger, but the wallet was never asked.
-        Some(direct::Outcome::Unknown(_)) if !payment.started => {
-            (!wallet_may_hold(state, &terms.payment_hash).await).then_some(PaymentState::Failed)
+    let settled = |amount_msat: u64, fee_msat: Option<u64>| PaymentState::Settled {
+        spent_msat: amount_msat.saturating_add(fee_msat.unwrap_or(terms.max_fee_msat)),
+        at: chrono::Utc::now().timestamp(),
+    };
+    let recorded = direct::recorded(state, ROUTE, &caller(&view), payment.op_id(), op).await.ok()?;
+    match &recorded {
+        Some(direct::Outcome::Settled(body)) => return Some(settled(body.amount_msat, body.fee_paid_msat)),
+        Some(direct::Outcome::Failed) => return Some(PaymentState::Failed),
+        Some(direct::Outcome::Unknown(_)) | None => {}
+    }
+    // No final ledger entry: the wallet may know more.
+    match ask_wallet(state, &terms.payment_hash).await {
+        WalletSays::Over(d) if d.status == PaymentStatus::Settled => Some(settled(d.amount_msat, d.fee_msat)),
+        WalletSays::Over(_) => Some(PaymentState::Failed),
+        WalletSays::Open | WalletSays::Nothing => None,
+        // Never asked, or refused just now before anything was sent.
+        WalletSays::NotKnown => {
+            (!payment.started || (just_tried && recorded.is_none())).then_some(PaymentState::Failed)
         }
-        Some(direct::Outcome::Unknown(_)) => None,
     }
 }
 
 /// Whether to stop waiting for a payment nobody can tell the outcome of: the
-/// wallet is ready and does not know it, and it is older than any payment can
-/// be held and still count. Never on time alone, and never while the wallet
-/// cannot answer.
-async fn given_up(state: &Arc<AppState>, payment: &ApprovedPayment) -> bool {
+/// wallet is ready and does not know it, and so many blocks have passed that
+/// nothing of it can be held or counted any more. Never on time alone, never
+/// without a height, and never while the wallet cannot answer.
+async fn given_up(state: &Arc<AppState>, service: &PairingService, payment: &ApprovedPayment) -> bool {
     let Some(terms) = payment.terms() else { return false };
-    let old = chrono::Utc::now().timestamp().saturating_sub(terms.invoice_expires_at) > HELD_AT_MOST_SECS;
-    old && state.lightning.money_ready().await
-        && matches!(
-            state.lightning.get_payment_status(&terms.payment_hash).await,
-            Err(konsensus_core::traits::lightning::LightningError::PaymentNotFound(_))
-        )
+    let Ok(height) = crate::error::chain_tip(state).await else { return false };
+    if payment.sent_height.is_none() {
+        if let Err(error) = service.note_sent_height(payment.op_id(), height) {
+            tracing::warn!(operation_id = %payment.op_id(), %error, "block height of a payment not written");
+        }
+        return false;
+    }
+    payment.blocks_left(height) == 0
+        && state.lightning.money_ready().await
+        && matches!(ask_wallet(state, &terms.payment_hash).await, WalletSays::NotKnown)
 }
 
-/// Whether the wallet has an outgoing payment under this hash that is not over,
-/// or cannot say.
-async fn wallet_may_hold(state: &AppState, payment_hash: &str) -> bool {
+/// About when an open payment could end as unknown, at ten minutes a block.
+/// Unix seconds, for a person to read; nothing is decided by it.
+pub(crate) async fn unknown_from(state: &AppState, payment: &ApprovedPayment) -> Option<i64> {
+    let height = crate::error::chain_tip(state).await.ok()?;
+    let secs = i64::try_from(payment.blocks_left(height)).ok()?.saturating_mul(600);
+    Some(chrono::Utc::now().timestamp().saturating_add(secs))
+}
+
+/// How long the wallet may take to say what it knows of one payment.
+const WALLET_ANSWER: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// What the wallet knows of an outgoing payment.
+enum WalletSays {
+    /// Settled or failed: an outcome.
+    Over(konsensus_core::traits::lightning::PaymentDetails),
+    /// On its way.
+    Open,
+    NotKnown,
+    /// No answer, or none that says.
+    Nothing,
+}
+
+async fn ask_wallet(state: &AppState, payment_hash: &str) -> WalletSays {
     use konsensus_core::traits::lightning::LightningError;
-    match state.lightning.get_payment_status(payment_hash).await {
-        Ok(details) => details.direction == PaymentDirection::Outgoing,
-        Err(LightningError::PaymentNotFound(_)) => false,
-        Err(_) => true,
+    let answer = tokio::time::timeout(WALLET_ANSWER, state.lightning.get_payment_status(payment_hash));
+    match answer.await {
+        Ok(Ok(details)) if details.direction != PaymentDirection::Outgoing => WalletSays::NotKnown,
+        Ok(Ok(details)) => match details.status {
+            PaymentStatus::Settled | PaymentStatus::Failed | PaymentStatus::Expired => WalletSays::Over(details),
+            PaymentStatus::Pending | PaymentStatus::InFlight => WalletSays::Open,
+        },
+        Ok(Err(LightningError::PaymentNotFound(_))) => WalletSays::NotKnown,
+        Ok(Err(_)) | Err(_) => WalletSays::Nothing,
     }
 }
 
-/// Every approved payment without a final outcome, looked up once. Run with the
+/// Every approved payment without a proven outcome, looked up once. Run with the
 /// message recovery sweep, so a late settlement counts without anybody asking.
 pub(crate) async fn settle_all(state: &Arc<AppState>) {
     let Some(service) = state.pairing.as_ref() else { return };
@@ -289,7 +319,7 @@ pub(crate) async fn result(state: &Arc<AppState>, payment: &ApprovedPayment) -> 
         "preimage": "",
     });
     if payment.outcome == PaymentState::Unresolved {
-        body["unknown_from"] = json!(payment.unknown_from());
+        body["unknown_from"] = json!(unknown_from(state, payment).await);
     }
     if payment.outcome == PaymentState::Failed {
         body["status"] = "failed".into();
@@ -302,12 +332,12 @@ pub(crate) async fn result(state: &Arc<AppState>, payment: &ApprovedPayment) -> 
     let hash = op.payment_hash.clone().unwrap_or_default();
     match direct::recorded(state, ROUTE, &caller(&view), payment.op_id(), op).await {
         Ok(Some(direct::Outcome::Settled(body))) => (StatusCode::OK, json!(body)),
-        Ok(Some(direct::Outcome::Unknown(open))) => {
+        Ok(Some(direct::Outcome::Unknown(open))) if payment.outcome == PaymentState::Unresolved => {
             let mut open = json!(open);
             open["unknown_from"] = body["unknown_from"].take();
             (StatusCode::ACCEPTED, open)
         }
-        // The ledger lost its entry; the record knows that it settled.
+        // The ledger has no final entry; the record knows that it settled.
         _ if matches!(payment.outcome, PaymentState::Settled { .. }) => {
             body["status"] = direct::STATUS_SETTLED.into();
             if let Some(details) = direct::terminal_outgoing(state, &hash).await {

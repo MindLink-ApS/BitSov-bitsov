@@ -210,6 +210,13 @@ pub struct BreakerStatus {
     pub paused: bool,
 }
 
+impl BreakerState {
+    /// Every reservation the rolling history holds: when, and how much.
+    pub(crate) fn reservations(&self) -> impl Iterator<Item = (i64, u64)> + '_ {
+        self.buckets.iter().map(|(at, bucket)| (*at, bucket.msat))
+    }
+}
+
 /// What the owner approves: the numbers that bound one budget window.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

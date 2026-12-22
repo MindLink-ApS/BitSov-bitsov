@@ -9,7 +9,7 @@ use crate::{
     error::ApiError,
     handlers::payments::approved,
     pairing::approval::{ApprovalError, ApprovalRequest, ApprovalView, APPROVAL_USED},
-    pairing::approved_payment::{PaymentState, UNRESOLVED},
+    pairing::approved_payment::{ApprovedPayment, PaymentState, UNRESOLVED},
     pairing::{PairingError, PairingService},
     rate_limit::AuthenticatedNoise,
     state::AppState,
@@ -47,7 +47,7 @@ pub(crate) async fn request(
         let (body, terms) = approved::read_invoice(&state, service, body).await?;
         let asked = service.request_payment_approval(&binding.client_id, binding.epoch, body, terms);
         if matches!(asked, Err(PairingError::PaymentRefused(UNRESOLVED))) {
-            return Ok(held_back(service, &binding.client_id));
+            return Ok(held_back(&state, service, &binding.client_id).await);
         }
         asked
     } else if body.is_invite() {
@@ -60,16 +60,20 @@ pub(crate) async fn request(
     Ok(([(CACHE_CONTROL, "no-store")], Json(view)).into_response())
 }
 /// Refused because an earlier payment is open: which one, if it is the
-/// caller's own, and from when it can end as unknown.
-fn held_back(service: &PairingService, client_id: &str) -> Response {
+/// caller's own, and about when it can end as unknown.
+async fn held_back(state: &AppState, service: &PairingService, client_id: &str) -> Response {
     let open = service.open_payment();
+    let unknown_from = match &open {
+        Some(payment) => approved::unknown_from(state, payment).await,
+        None => None,
+    };
     let own = open.as_ref().filter(|p| p.client_id() == client_id);
     let body = json!({
         "error": PairingError::PaymentRefused(UNRESOLVED).to_string(),
         "code": 409,
         "reason": UNRESOLVED,
         "open_op_id": own.map(|p| p.op_id()),
-        "unknown_from": open.as_ref().and_then(|p| p.unknown_from()),
+        "unknown_from": unknown_from,
     });
     (StatusCode::CONFLICT, [(CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
@@ -81,10 +85,7 @@ pub(crate) async fn status(
     let binding = binding(&auth)?;
     // A payment that was approved outlives its operation, also a restart.
     approved::settle(&state, &op).await;
-    let payment = service(&state)?
-        .approved_payment(&op)
-        .filter(|p| p.client_id() == binding.client_id);
-    if let Some(payment) = payment {
+    if let Some(payment) = own_payment(service(&state)?, &op, &binding.client_id) {
         let (_, result) = approved::result(&state, &payment).await;
         return Ok(paid_answer(StatusCode::OK, &payment.view(), result));
     }
@@ -92,6 +93,13 @@ pub(crate) async fn status(
         .owner_approval_status(&binding.client_id, binding.epoch, &op)
         .map_err(map_err)?;
     Ok(([(CACHE_CONTROL, "no-store")], Json(view)).into_response())
+}
+/// An approved payment, for the pairing that asked for it and the one that
+/// approved it. For anyone else it does not exist.
+fn own_payment(service: &PairingService, op: &str, client_id: &str) -> Option<ApprovedPayment> {
+    service
+        .approved_payment(op)
+        .filter(|p| p.client_id() == client_id || p.approver_client_id() == client_id)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -233,9 +241,7 @@ async fn already_paid(
 ) -> Result<Option<Response>, ApiError> {
     let binding = binding(auth)?;
     approved::settle(state, op).await;
-    let Some(payment) = service(state)?.approved_payment(op).filter(|p| {
-        p.client_id() == binding.client_id || p.approver_client_id() == binding.client_id
-    }) else {
+    let Some(payment) = own_payment(service(state)?, op, &binding.client_id) else {
         return Ok(None);
     };
     if payment.outcome == PaymentState::Failed {

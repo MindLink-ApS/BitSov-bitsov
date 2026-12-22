@@ -235,6 +235,13 @@ also live on the corresponding GitHub pre-release pages.
   10. An older node refuses to start with it and asks to upgrade, instead of
   forgetting open and paid invoices. Boxes that never approved a payment keep
   version 9 (see `docs/v2/OWNER-APPROVALS.md`).
+- An approved payment the wallet does not know ends as `unknown` after 2,016
+  blocks, no longer after 14 days by the clock, which could jump while the
+  payment was still on its way. If it settles after all, it counts for the box's
+  limits without being asked about. A slow answer from the wallet that a payment
+  is over is taken as its outcome. The device that approved a payment can read
+  what became of it, not only the one that asked. The first start on an older
+  store takes over the reservations of the last ten minutes.
 - That same app can create, accept and cancel invites
   (`owner_device_approval_local_invites_v1`), so two people who each run a box
   from their own computer can add each other. `POST /pair/approval-request`
