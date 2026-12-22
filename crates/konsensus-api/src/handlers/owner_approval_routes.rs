@@ -7,13 +7,15 @@ use super::{
 use crate::{
     auth::scoped::{Read, ScopedAuth},
     error::ApiError,
-    pairing::approval::{ApprovalError, ApprovalRequest, ApprovalView},
+    handlers::payments::approved,
+    pairing::approval::{ApprovalError, ApprovalRequest, ApprovalView, APPROVAL_USED},
+    pairing::approved_payment::PaymentState,
     rate_limit::AuthenticatedNoise,
     state::AppState,
 };
 use axum::{
     extract::{Path, Query, State},
-    http::header::CACHE_CONTROL,
+    http::{header::CACHE_CONTROL, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Extension, Json, Router,
@@ -35,9 +37,18 @@ pub(crate) async fn request(
     Json(body): Json<ApprovalRequest>,
 ) -> Result<impl axum::response::IntoResponse, ApiError> {
     let binding = binding(&auth)?;
-    let view = service(&state)?
-        .request_owner_approval(&binding.client_id, binding.epoch, body)
-        .map_err(map_err)?;
+    let service = service(&state)?;
+    let view = if body.is_payment() {
+        service.may_ask_for_payment(&binding.client_id, binding.epoch).map_err(map_err)?;
+        crate::error::require_money_ready(&state).await?;
+        // An earlier payment may be over by now.
+        approved::settle_all(&state).await;
+        let (body, terms) = approved::read_invoice(&state, service, body).await?;
+        service.request_payment_approval(&binding.client_id, binding.epoch, body, terms)
+    } else {
+        service.request_owner_approval(&binding.client_id, binding.epoch, body)
+    }
+    .map_err(map_err)?;
     Ok(([(CACHE_CONTROL, "no-store")], Json(view)))
 }
 pub(crate) async fn status(
@@ -46,10 +57,19 @@ pub(crate) async fn status(
     Path(op): Path<String>,
 ) -> Result<impl axum::response::IntoResponse, ApiError> {
     let binding = binding(&auth)?;
+    // A payment that was approved outlives its operation, also a restart.
+    approved::settle(&state, &op).await;
+    let payment = service(&state)?
+        .approved_payment(&op)
+        .filter(|p| p.client_id() == binding.client_id);
+    if let Some(payment) = payment {
+        let (_, result) = approved::result(&state, &payment).await;
+        return Ok(paid_answer(&auth, StatusCode::OK, &payment.view(), result));
+    }
     let view = service(&state)?
         .owner_approval_status(&binding.client_id, binding.epoch, &op)
         .map_err(map_err)?;
-    Ok(([(CACHE_CONTROL, "no-store")], Json(view)))
+    Ok(([(CACHE_CONTROL, "no-store")], Json(view)).into_response())
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,6 +105,12 @@ pub(crate) async fn approve(
     noise: Option<Extension<AuthenticatedNoise>>,
     Json(body): Json<Approval>,
 ) -> Result<Response, ApiError> {
+    if tunnel(&auth, &state, noise.clone()).is_ok() {
+        if let Some(answer) = already_paid(&auth, &state, &op).await? {
+            return Ok(answer);
+        }
+    }
+    ready_to_pay(&state, &op).await?;
     // Include transport failures in refusal audits.
     let result = (|| {
         let binding = tunnel(&auth, &state, noise)?;
@@ -98,7 +124,7 @@ pub(crate) async fn approve(
             )
             .map_err(approval_error)
     })();
-    answer(&auth, &state, &op, &body, result)
+    answer(&auth, &state, &op, &body, result).await
 }
 
 /// The same approval on the box's local API, for an app on the same machine
@@ -113,6 +139,10 @@ pub(crate) async fn approve_local(
     Path(op): Path<String>,
     Json(body): Json<Approval>,
 ) -> Result<Response, ApiError> {
+    if let Some(answer) = already_paid(&auth, &state, &op).await? {
+        return Ok(answer);
+    }
+    ready_to_pay(&state, &op).await?;
     let result = (|| {
         let binding = binding(&auth)?;
         service(&state)?
@@ -125,7 +155,7 @@ pub(crate) async fn approve_local(
             )
             .map_err(approval_error)
     })();
-    answer(&auth, &state, &op, &body, result)
+    answer(&auth, &state, &op, &body, result).await
 }
 
 fn approval_error(e: ApprovalError) -> ApiError {
@@ -135,10 +165,61 @@ fn approval_error(e: ApprovalError) -> ApiError {
     }
 }
 
-/// Audit the outcome, then answer it. Never log submitted signatures.
-fn answer(
+/// A wallet that cannot pay now must not use up a signature.
+async fn ready_to_pay(state: &Arc<AppState>, op: &str) -> Result<(), ApiError> {
+    if service(state)?.approval_kind_for_audit(op) == Some("pay_invoice") {
+        crate::error::require_money_ready(state).await?;
+    }
+    Ok(())
+}
+
+/// The operation with what became of its payment. The outcome is wallet data:
+/// a pairing without `wallet_read` sees the operation only.
+fn paid_answer(
     auth: &ScopedAuth<Read>,
-    state: &AppState,
+    status: StatusCode,
+    view: &ApprovalView,
+    result: serde_json::Value,
+) -> Response {
+    let mut body = json!(view);
+    if auth.has(crate::auth::Scope::WalletRead) {
+        body["result"] = result;
+    }
+    (status, [(CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+/// An approval of a payment that is approved already pays nothing: it answers
+/// what became of the payment. Only for the pairing that asked for it and the
+/// one that approved it.
+async fn already_paid(
+    auth: &ScopedAuth<Read>,
+    state: &Arc<AppState>,
+    op: &str,
+) -> Result<Option<Response>, ApiError> {
+    let binding = binding(auth)?;
+    approved::settle(state, op).await;
+    let Some(payment) = service(state)?.approved_payment(op).filter(|p| {
+        p.client_id() == binding.client_id || p.approver_client_id() == binding.client_id
+    }) else {
+        return Ok(None);
+    };
+    if payment.outcome == PaymentState::Failed {
+        return Err(payment_failed());
+    }
+    let (status, result) = approved::result(state, &payment).await;
+    Ok(Some(paid_answer(auth, status, &payment.view(), result)))
+}
+
+fn payment_failed() -> ApiError {
+    ApiError::Conflict("the payment failed and nothing was paid; this approval is used up, ask for a new one".into())
+        .with_reason(APPROVAL_USED)
+}
+
+/// Audit the outcome, then answer it. Never log submitted signatures. An
+/// approved payment is made here, before the answer.
+async fn answer(
+    auth: &ScopedAuth<Read>,
+    state: &Arc<AppState>,
     op: &str,
     body: &Approval,
     result: Result<ApprovalView, ApiError>,
@@ -150,5 +231,18 @@ fn answer(
     let kind = service(state)?.approval_kind_for_audit(op);
     // Bound untrusted audit strings even on malformed key/op identifiers.
     state.audit_log.record(if result.is_ok(){"pair.owner_approved"}else{"pair.owner_approval_refused"},client,Some(json!({"key_id":body.approver_key_id.chars().take(64).collect::<String>(),"op_id":op.chars().take(64).collect::<String>(),"kind":kind})));
-    Ok(([(CACHE_CONTROL, "no-store")], Json(result?)).into_response())
+    let view = result?;
+    if view.operation.request.is_payment() {
+        let paid = approved::pay(state, &view).await;
+        super::payments::audit_paired_payment(state, auth.pairing.as_ref(), "pay_approved", &paid);
+        return match paid {
+            Ok((status, Json(result))) => Ok(paid_answer(auth, status, &view, result)),
+            // Failed for certain, or unknown: the record says which.
+            Err(error) => match already_paid(auth, state, op).await? {
+                Some(answer) => Ok(answer),
+                None => Err(error.with_reason(APPROVAL_USED)),
+            },
+        };
+    }
+    Ok(([(CACHE_CONTROL, "no-store")], Json(view)).into_response())
 }

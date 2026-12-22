@@ -2446,6 +2446,7 @@ pub async fn reconcile_operations(state: &Arc<AppState>) -> Result<(), ApiError>
         }
     }
     prune_paces(state, &ids);
+    crate::handlers::payments::approved::settle_all(state).await;
     if let Err(error) = held::sweep(state).await {
         tracing::warn!(%error, "held operation sweep deferred");
     }

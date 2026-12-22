@@ -19,6 +19,7 @@ use crate::error::ApiError;
 use crate::freshness::DataFreshness;
 use crate::state::AppState;
 
+pub(crate) mod approved;
 pub(crate) mod direct;
 mod onchain;
 
@@ -684,7 +685,7 @@ async fn list_payments(
 }
 
 // Pairing attribution without retaining invoices, payees, memos or request IDs.
-fn audit_paired_payment<T>(
+pub(crate) fn audit_paired_payment<T>(
     state: &AppState,
     pairing: Option<&crate::auth::PairingBinding>,
     route: &str,

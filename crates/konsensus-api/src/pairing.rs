@@ -64,6 +64,8 @@ mod allowance_tests;
 #[cfg(test)]
 mod owner_root_tests;
 pub mod approval;
+pub mod approved_payment;
+pub mod box_spend;
 pub mod console;
 mod call_spend;
 pub(crate) use call_spend::CallRenewRefusal;
@@ -312,6 +314,10 @@ pub enum PairingError {
     /// [`approval::LOCAL_NEEDS_OWNER_DEVICE_MODE`] and its neighbours).
     #[error("this approval cannot be given on the box's local API: {}", approval::local_refusal_message(.0))]
     LocalApprovalRefused(&'static str),
+    /// An invoice payment the box will not make; the `&str` is the stable
+    /// reason code (see [`approved_payment`]).
+    #[error("{}", approved_payment::refusal_message(.0))]
+    PaymentRefused(&'static str),
     /// Durable state could not be read or written.
     #[error("pairing store error: {0}")]
     Io(String),
@@ -374,6 +380,7 @@ impl From<PairingError> for PairingRefusal {
             PairingError::OwnerApprovalUnavailable => "pairing_refused:OwnerApprovalUnavailable",
             PairingError::OwnerKeyCooldown { .. } => owner_keys::KEY_COOLDOWN,
             PairingError::LocalApprovalRefused(reason) => *reason,
+            PairingError::PaymentRefused(reason) => *reason,
         };
         Self::new(error, reason)
     }
@@ -559,7 +566,8 @@ impl SpendGrant {
     /// here until it settles (see [`Self::settles_in_flight_block`]): every
     /// open call is closed, releasing what it has not drawn, and the window
     /// ends now. Without such a block the budget is dropped, as before.
-    fn end_keeping_in_flight(&mut self, now: i64) {
+    /// What it cost stays counted in `box_spend`.
+    fn end_keeping_in_flight(&mut self, now: i64, box_spend: &mut box_spend::BoxSpend) {
         let keep = self.budget.as_mut().is_some_and(|budget| {
             if !budget.has_payment_in_flight() {
                 return false;
@@ -569,8 +577,8 @@ impl SpendGrant {
         });
         if keep {
             self.expires_at = self.expires_at.min(now);
-        } else {
-            self.budget = None;
+        } else if let Some(budget) = self.budget.take() {
+            box_spend.close(&self.op_id, &budget, now);
         }
     }
 }
@@ -706,6 +714,13 @@ pub struct PairingFile {
     /// before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_keys: Option<owner_keys::OwnerKeyHistory>,
+    /// Invoices an owner device approved one by one (see
+    /// [`approved_payment`]). Absent while there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_payments: Vec<approved_payment::ApprovedPayment>,
+    /// What messages and calls cost, whichever budget paid (see [`box_spend`]).
+    #[serde(default, skip_serializing_if = "box_spend::BoxSpend::is_empty")]
+    pub box_spend: box_spend::BoxSpend,
 }
 
 impl PairingFile {
@@ -719,7 +734,7 @@ impl PairingFile {
         for grant in &mut self.grants {
             if client_id.is_none_or(|id| grant.client_id == id) {
                 // A block already sent still settles here, once.
-                grant.end_keeping_in_flight(now);
+                grant.end_keeping_in_flight(now, &mut self.box_spend);
                 grant.ended = Some(GrantEnd::Revoked);
                 revoked += 1;
             }
@@ -755,6 +770,11 @@ impl PairingFile {
         // Allowance windows are settled first, against the grants as they
         // are, then the same keep rule as every grant applies.
         self.settle_allowance_windows(now);
+        for grant in self.grants.iter().filter(|g| !g.is_kept(now, continuity)) {
+            if let Some(budget) = &grant.budget {
+                self.box_spend.close(&grant.op_id, budget, now);
+            }
+        }
         self.grants.retain(|g| g.is_kept(now, continuity));
         for grant in self.grants.iter_mut().filter(|g| !g.is_live(now)) {
             grant.ended.get_or_insert(GrantEnd::Expired);
@@ -803,7 +823,7 @@ impl PairingFile {
             // grant; one with a block still in flight keeps the grant until
             // that settles, with or without continuity. Its window ends now,
             // also for a node that does not know the end reason.
-            old.end_keeping_in_flight(now);
+            old.end_keeping_in_flight(now, &mut self.box_spend);
             if old.ended != Some(GrantEnd::Revoked) {
                 old.ended = Some(GrantEnd::Replaced);
             }
@@ -842,6 +862,12 @@ fn close_open_calls(budget: &mut GrantBudget) {
 /// owner device approved. An older node must refuse the store: it would drop
 /// the history and could not read a device-approved budget.
 pub const PAIRING_FILE_VERSION: u32 = 9;
+
+/// Version of a store that holds approved invoice payments. An older node would
+/// drop their record, and with it what is unresolved, what must not be paid
+/// again and what counts for the box's limits, so it must refuse the store. A
+/// store without any stays at [`PAIRING_FILE_VERSION`].
+pub const PAYMENTS_PAIRING_FILE_VERSION: u32 = 10;
 
 /// A pending pairing request. Held in memory; the challenge itself lives in the
 /// protected file under `data_dir`, which is the actual control.
@@ -1032,6 +1058,8 @@ struct Inner {
     second_device: second_device::State,
     owner_tickets: ticket::OwnerTickets,
     owner_approvals: approval::OwnerApprovals,
+    // Approved payments this run is paying at this moment, by operation id.
+    payments_running: HashSet<String>,
     // Requests cancelled by wrong codes in this run, so their status reads
     // `lost` (their durable records are deleted, so a restart cannot revive them).
     cancelled_ops: std::collections::HashMap<String, String>,
@@ -1267,7 +1295,7 @@ impl PairingService {
         let file_path = dir.join("clients.json");
         let mut file = if file_path.exists() {
             let raw = std::fs::read(&file_path)?;
-            let parsed: PairingFile = serde_json::from_slice(&raw).map_err(|e| {
+            let mut parsed: PairingFile = serde_json::from_slice(&raw).map_err(|e| {
                 // Fail closed and demand repair. Treating an unreadable pairing
                 // file as "no pairings" would reopen the ceremony on a node
                 // that has a paired client — exactly the state an attacker
@@ -1280,15 +1308,16 @@ impl PairingService {
                     file_path.display()
                 ))
             })?;
-            if parsed.version > PAIRING_FILE_VERSION {
+            if parsed.version > PAYMENTS_PAIRING_FILE_VERSION {
                 return Err(PairingError::Io(format!(
                     "pairing store at {} was written by a newer node (version {} > {}). \
                      Repair: upgrade the node, or remove the file to re-pair from scratch.",
                     file_path.display(),
                     parsed.version,
-                    PAIRING_FILE_VERSION
+                    PAYMENTS_PAIRING_FILE_VERSION
                 )));
             }
+            parsed.seed_box_spend();
             parsed
         } else {
             PairingFile {
@@ -1366,6 +1395,7 @@ impl PairingService {
                 second_device: second_device::State::default(),
                 owner_tickets: ticket::OwnerTickets::default(),
                 owner_approvals: approval::OwnerApprovals::default(),
+                payments_running: HashSet::new(),
                 cancelled_ops: std::collections::HashMap::new(),
                 first_contact: HashMap::new(),
                 first_contact_parents: HashMap::new(),
@@ -3877,6 +3907,8 @@ impl PairingService {
             &charges,
         )?;
         let call_binding = authority.call.as_ref().map(|terms| format!("{}:{}", terms.peer, terms.call_id));
+        let total_msat = charges.iter().fold(0u64, |sum, c| sum.saturating_add(c.amount_msat));
+        let beside_payments = self.check_beside_payments(&inner.file, total_msat, now);
         let before = inner.file.grants[idx].budget.clone();
         let op_id = inner.file.grants[idx].op_id.clone();
         let id = uuid::Uuid::new_v4().to_string();
@@ -3965,7 +3997,7 @@ impl PairingService {
                 })
                 .map(|_| ())
         };
-        let reserved = purpose_limit.and_then(|()| match (hold_ceiling, offer_limit) {
+        let reserved = purpose_limit.and(beside_payments).and_then(|()| match (hold_ceiling, offer_limit) {
             (Some(ceiling), _) => budget.reserve_call_at(&charges, ceiling, now),
             (None, Some(_)) => budget.reserve_call_at(&charges, offer_msat, now),
             (None, None) if authority.first_contact_total_msat.is_some() => {
@@ -4031,6 +4063,7 @@ impl PairingService {
         let recorded_ids = allowance_payment_ids.is_some_and(|ids| {
             Self::record_allowance_payment_ids(&mut inner.file, client_id, &op_id, &reservation.id, ids)
         });
+        inner.file.box_spend.reserved(&reservation.id, total_msat, now);
         if in_memory {
             return Ok(reservation);
         }
@@ -4063,6 +4096,7 @@ impl PairingService {
             if let Some(g) = inner.file.grants.iter_mut().find(|g| g.op_id == op_id) {
                 g.budget = before;
             }
+            inner.file.box_spend.unreserved(&reservation.id);
             // The refused reservation was written: it is never dispatched, so
             // it must not stay booked as a payment in flight, which would keep
             // the ended grant alive with nothing left to settle. Write the
@@ -5188,7 +5222,11 @@ impl PairingService {
         // Do not forget a failed deletion: subsequent accesses and the expiry
         // scheduler must still see it until removal is durable.
         let mut candidate = file.clone();
-        candidate.version = PAIRING_FILE_VERSION;
+        candidate.version = if candidate.approved_payments.is_empty() {
+            PAIRING_FILE_VERSION
+        } else {
+            PAYMENTS_PAIRING_FILE_VERSION
+        };
         let tmp = self.file_path.with_extension("json.tmp");
         #[cfg(test)]
         let fault = if PERSIST_FAULT_SKIP.with(|n| n.replace(n.get().saturating_sub(1))) > 0 {
@@ -5229,6 +5267,7 @@ impl PairingService {
             })?;
             let now = clock();
             candidate.retain_live_grants(now, self.call_continuity);
+            candidate.note_box_spend(now);
             // Pruning at `now` leaves nothing dead at that same instant; only
             // time passing during the write may (the retry below). A flag the
             // prune cannot clear would rewrite this file forever under the

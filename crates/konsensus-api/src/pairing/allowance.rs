@@ -891,7 +891,7 @@ impl super::PairingFile {
                 // A block already sent still settles here, once. Its
                 // allowance is gone: the window is revoked, so it never
                 // reads as still funding a call, and never donates.
-                grant.end_keeping_in_flight(now);
+                grant.end_keeping_in_flight(now, &mut self.box_spend);
                 grant.ended = Some(super::GrantEnd::Revoked);
             }
         }
