@@ -5,6 +5,16 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- An app that runs its own box on the same machine can approve its own weekly
+  budget and first contacts (`owner_device_approval_local_self_v1`), so it can
+  write to a new contact without a second device or a terminal. On a
+  `--local-owner-device` start, `POST /pair/approval/{op_id}/approve` is also
+  on the local API, for operations the node marked `self_approval` only. The
+  enrolled owner key's signature over the exact operation authorizes, with the
+  checks and limits of the tunnel route; reaching the local API or holding a
+  paired token does not. Any other operation, a pairing that has a tunnel key,
+  and a start without the flag are refused (HTTP 403 with a `reason`). The
+  tunnel route is unchanged.
 - `POST /api/v1/invites/accept` now dials the inviter at once, at the address
   the signed invite carries, on the same path as `POST /peers/{id}/connect`
   (first dial, then supervised retries). Before, both sides were whitelisted
