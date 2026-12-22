@@ -451,6 +451,8 @@ pub(super) struct OwnerApprovals {
     pending: HashMap<String, Pending>,
     requests: HashMap<String, VecDeque<Instant>>,
     approvals: HashMap<String, VecDeque<Instant>>,
+    /// Local attempts that carried no valid owner signature, per pairing.
+    local_failures: HashMap<String, VecDeque<Instant>>,
 }
 fn rate(map: &mut HashMap<String, VecDeque<Instant>>, key: &str) -> Result<(), PairingError> {
     map.retain(|_, times| {
@@ -925,8 +927,27 @@ impl PairingService {
             return Err(PairingError::LocalApprovalRefused(LOCAL_NEEDS_NOISE).into());
         }
         let approver = self.intent_key(&inner, client_id, epoch, key_id)?;
-        // Count attempts, including bad signatures, so an enrolled key cannot flood verification.
-        rate(&mut inner.owner_approvals.approvals, key_id)?;
+        let signed_here = channel == ApprovalChannel::Local
+            && inner.owner_approvals.pending.get(op_id).is_some_and(|p| {
+                p.live(chrono::Utc::now().timestamp())
+                    && !p.consumed
+                    && p.operation.self_approval
+                    && p.operation.client_id == client_id
+                    && device::parse_public_key(&approver.public_key).is_ok_and(|key| {
+                        device::verify_p256(&key, p.operation.message().as_bytes(), signature).is_ok()
+                    })
+            });
+        if channel == ApprovalChannel::Local && !signed_here {
+            // Any program on this machine that got hold of the app's token can
+            // send these. They count against the pairing, never against the
+            // key, so they cannot use up the owner's own attempts. The general
+            // request limit bounds the verification they cost.
+            rate(&mut inner.owner_approvals.local_failures, client_id)?;
+        } else {
+            // Over a tunnel every attempt counts, including bad signatures, so
+            // an enrolled key cannot flood verification.
+            rate(&mut inner.owner_approvals.approvals, key_id)?;
+        }
         // On a box whose approval root is its owner devices, a recent owner
         // key change pauses every device approval.
         self.owner_root_ready(&inner, chrono::Utc::now().timestamp())?;

@@ -525,6 +525,12 @@ HTTP 403 refusals that only this route gives carry a `reason`:
 | `noise_required` | The pairing has a tunnel key: it approves over its own Noise session. |
 | `self_approval_required` | The operation is not marked `self_approval`: a different owner device approves it, over its tunnel. |
 
+On this route an attempt without a valid owner signature counts against the
+pairing (30 per hour), not against the key, so a program that got hold of the
+app's token cannot use up the owner's attempts: a valid signature still gets
+through. Valid ones count against the key's 30 per hour. (Such a program can
+still fill the pairing's limits on *asking*. It gains nothing by it.)
+
 `GET /pair/approvals/pending` stays tunnel-only; the app signs the
 `approval_message` its own request returned.
 
