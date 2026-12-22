@@ -203,7 +203,9 @@ impl Side {
                 false,
             )
             .await;
-        assert_eq!(status, StatusCode::OK, "approve {request}: {body}");
+        // A payment that has not settled within three seconds is answered 202.
+        let still_paying = status == StatusCode::ACCEPTED && request["kind"] == "pay_invoice";
+        assert!(status == StatusCode::OK || still_paying, "approve {request}: {status} {body}");
         assert_eq!(body["status"], "consumed", "{body}");
         body
     }

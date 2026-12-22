@@ -4,7 +4,9 @@
 //! verifies it ready, and its first paid message to a third node settles at
 //! that node's gate over the starter channel and the hub. No block is mined
 //! from the request to the delivered message.
+use super::super::local_owner::{set_up, side, Side};
 use super::super::*;
+use super::local_first_hour::{accept, in_a_day, mesh_address};
 use super::lsps2_service::fee_source;
 use super::{eventually, StatusCode};
 use konsensus_api::handlers::starter_channel::{StarterConfig, StarterSettings};
@@ -365,12 +367,142 @@ async fn invited_newcomer_gets_a_starter_channel_and_pays_its_first_message() {
     );
 }
 
+/// What the newcomer says about its own request.
+async fn starter_ready(app: &app::App, id: &str) -> bool {
+    let (status, body) = app
+        .get(&format!("/api/v1/onboarding/starter-channel/{id}"), false)
+        .await;
+    assert_eq!(status, StatusCode::OK, "starter status: {body}");
+    assert_ne!(body["state"], "refused", "{body}");
+    body["state"] == "ready"
+}
+
+/// What one bill asks for: 500 sats.
+const BILL_MSAT: u64 = 500_000;
+/// The most a payment through the hub may cost on top: 5 sats.
+const BILL_FEE_MSAT: u64 = 5_000;
+
+/// `payee`'s box makes a bill as its app does (`POST /payments/invoice`), and the
+/// bill has to name the way in through the hub: nobody can find a private channel.
+/// A bill made before the box knows the hub's terms has no way in, and a friend who
+/// paid that one would see the payment fail. So the time until the first bill that
+/// can be paid is printed, never waited away in silence.
+async fn bill_through_hub(
+    payee: &Side,
+    hub: &ldk_node::bitcoin::secp256k1::PublicKey,
+    when: &str,
+) -> (String, String) {
+    let asked = std::time::Instant::now();
+    let mut useless = 0u32;
+    loop {
+        let (status, bill) = payee
+            .app
+            .post(
+                "/api/v1/payments/invoice",
+                json!({"amount_msat": BILL_MSAT, "description": "please", "expiry_secs": 600}),
+                false,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "bill {when}: {bill}");
+        let bolt11 = bill["bolt11"].as_str().unwrap().to_owned();
+        let parsed: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
+        let through_hub = parsed
+            .route_hints()
+            .iter()
+            .any(|hint| hint.0.iter().any(|hop| hop.src_node_id == *hub));
+        if through_hub {
+            println!(
+                "BILL ROUTE HINT {when}: after {} ms, {useless} bills before it without one",
+                asked.elapsed().as_millis()
+            );
+            return (bolt11, bill["payment_hash"].as_str().unwrap().to_owned());
+        }
+        if useless == 0 {
+            println!("BILL WITHOUT A ROUTE HINT {when}: a payment of it would fail");
+        }
+        useless += 1;
+        assert!(
+            asked.elapsed() < Duration::from_secs(60),
+            "bill {when}: no route hint through the hub for a minute"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// `payee` asks for 500 sats and `payer` pays, as two apps do it: the owner device
+/// of `payer` approves that one bill (`pay_invoice`), with no other approval, no
+/// budget and no owner console. Paid once, through the hub, for at most 5 sats.
+async fn pays_a_bill(
+    payer: &Side,
+    payee: &Side,
+    hub: &ldk_node::bitcoin::secp256k1::PublicKey,
+    when: &str,
+) {
+    let (bolt11, hash) = bill_through_hub(payee, hub, when).await;
+    let paid_before = outgoing_hashes(&payer.wallet).await;
+    let (payer_before, payee_before) =
+        (capacity(payer.wallet.node()), capacity(payee.wallet.node()));
+    let started = std::time::Instant::now();
+    let request = json!({"kind":"pay_invoice","terms":{"invoice": bolt11}});
+    let done = payer.signed(request.clone()).await;
+    assert_eq!(done["payment"]["amount_msat"], BILL_MSAT, "{done}");
+    assert_eq!(done["result"]["payment_hash"], json!(hash), "{done}");
+    settle(&payer.wallet, &hash).await;
+    settle(&payee.wallet, &hash).await;
+    let took = started.elapsed();
+    let fee = payer
+        .wallet
+        .get_payment_status(&hash)
+        .await
+        .unwrap()
+        .fee_msat
+        .expect("the wallet knows what the route cost");
+    assert!(fee > 0 && fee <= BILL_FEE_MSAT, "{when}: the hub took {fee} msat");
+
+    // Both balances moved. A message that was still settling may add a few sats.
+    wait("both balances moved by the bill", || async {
+        let sent = payer_before.saturating_sub(capacity(payer.wallet.node()));
+        let received = capacity(payee.wallet.node()).saturating_sub(payee_before);
+        sent + BILL_FEE_MSAT >= BILL_MSAT + fee && received >= BILL_MSAT
+    })
+    .await;
+
+    // Once: the same bill is refused, and nothing more left the wallet.
+    let (status, again) = payer.app.post("/api/v1/pair/approval-request", request, false).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{again}");
+    assert_eq!(again["reason"], "payment_already_made", "{again}");
+    let paid: Vec<_> = outgoing_hashes(&payer.wallet)
+        .await
+        .difference(&paid_before)
+        .cloned()
+        .collect();
+    assert_eq!(paid, [hash], "{when}: one payment for one bill");
+    println!(
+        "STEP PASS bill {when}: {BILL_MSAT} msat approved as pay_invoice and paid once through the hub, fee {fee} msat, {} ms, the app was told {}",
+        took.as_millis(),
+        done["result"]["status"]
+    );
+}
+
+/// What is left to spend, as the wallet itself counts it.
+fn print_can_send(who: &str, wallet: &LdkProvider) {
+    let channels = wallet.node().list_channels();
+    let channel = &channels[0];
+    let reserve = channel.unspendable_punishment_reserve.unwrap_or(0) * 1_000;
+    println!(
+        "CAN STILL SEND {who}: {} msat in one payment, the hub's fee included; own balance {} msat, of which {reserve} msat is the channel reserve",
+        channel.next_outbound_htlc_limit_msat,
+        channel.outbound_capacity_msat + reserve,
+    );
+}
+
 /// Five new boxes nobody invited ask one `admit_without_invite` hub in the same
 /// moment. The hub holds a single confirmed coin, so every open after the first
-/// can only be paid with the change of the one before, unconfirmed. Then two of
-/// them write to each other: each has only its starter channel, 100,000 sats with
-/// 10,000 of its own, and the money goes through the hub, both ways. No block is
-/// mined from the first request to the last message.
+/// can only be paid with the change of the one before, unconfirmed. Two of them are
+/// boxes their own apps set up. Each has only its starter channel, 100,000 sats with
+/// 10,000 of its own, so what they send each other goes through the hub: a bill
+/// right after the channels are ready, a message each way, and a bill the other
+/// way. No block is mined from the first request to the last payment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Core/electrs; scripts/regress/starter_hub_e2e.sh"]
 async fn five_uninvited_newcomers_get_channels_and_two_pay_each_other_through_the_hub() {
@@ -407,10 +539,10 @@ async fn five_uninvited_newcomers_get_channels_and_two_pay_each_other_through_th
     let hub_id = *hub.state.identity.node_id();
     let hub_mesh = hub.transport.listen_addr().unwrap().to_string();
 
-    let mut boxes = Vec::new();
-    for _ in 0..5 {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = infra::lightning_config(dir.path(), &fee_url);
+    // Every box has an empty wallet, cannot be dialed over Lightning, and names the
+    // hub in its own config. The hub has never heard of any of them.
+    let newcomer_config = |dir: &std::path::Path| {
+        let mut config = infra::lightning_config(dir, &fee_url);
         config.listening_address = None;
         config.liquidity = LiquidityConfig {
             enabled: true,
@@ -422,46 +554,55 @@ async fn five_uninvited_newcomers_get_channels_and_two_pay_each_other_through_th
                 trust_no_reserve: true,
             }],
         };
-        let wallet = Arc::new(
-            LdkProvider::new(config)
-                .await
-                .unwrap()
-                .with_routing_fee_policy(routed_fee_policy()),
-        );
+        config
+    };
+    let newcomer = || {
+        app::StarterRole::Newcomer(StarterSettings {
+            config: StarterConfig {
+                enabled: true,
+                hub_node_id: hub_id.to_hex(),
+                hub_alias: None,
+                allow_mainnet: false,
+            },
+            network: "regtest".into(),
+            hub_ln_pubkey: hub_ln.clone(),
+            hub_ln_address: hub_ln_addr.clone(),
+            hub_whitelisted: true,
+            trust_no_reserve: true,
+        })
+    };
+    // Two boxes as their own apps set them up, on the production fee policy.
+    let mut own_boxes = Vec::new();
+    for _ in 0..2 {
+        let dir = tempfile::tempdir().unwrap();
+        let own = set_up(dir.path()).await;
+        let mut config = newcomer_config(dir.path());
+        config.mnemonic = own.phrase.clone();
+        let wallet = Arc::new(LdkProvider::new(config).await.unwrap());
         wallet.node().sync_wallets().unwrap();
-        let app = app::App::start_starter(
-            dir.path(),
-            &chain,
-            wallet.clone(),
-            app::StarterRole::Newcomer(StarterSettings {
-                config: StarterConfig {
-                    enabled: true,
-                    hub_node_id: hub_id.to_hex(),
-                    hub_alias: None,
-                    allow_mainnet: false,
-                },
-                network: "regtest".into(),
-                hub_ln_pubkey: hub_ln.clone(),
-                hub_ln_address: hub_ln_addr.clone(),
-                hub_whitelisted: true,
-                trust_no_reserve: true,
-            }),
-        )
-        .await;
-        // The box knows the hub; the hub has never heard of the box.
-        let (status, body) = app
-            .post(
-                "/api/v1/peers",
-                json!({"node_id": hub_id.to_hex(), "addr": hub_mesh, "auto_connect": false}),
-                true,
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "newcomer adds the hub: {body}");
+        own_boxes.push((side(dir.path(), &chain, own, wallet, Some(newcomer())).await, dir));
+    }
+    let (mut b, _b_dir) = own_boxes.pop().unwrap();
+    let (mut a, _a_dir) = own_boxes.pop().unwrap();
+    let mut others = Vec::new();
+    for _ in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet = Arc::new(LdkProvider::new(newcomer_config(dir.path())).await.unwrap());
+        wallet.node().sync_wallets().unwrap();
+        let app = app::App::start_starter(dir.path(), &chain, wallet.clone(), newcomer()).await;
+        others.push((app, wallet, dir));
+    }
+    let boxes: Vec<(&app::App, &Arc<LdkProvider>)> = [(&a.app, &a.wallet), (&b.app, &b.wallet)]
+        .into_iter()
+        .chain(others.iter().map(|(app, wallet, _)| (app, wallet)))
+        .collect();
+    for (app, wallet) in &boxes {
+        assert!(wallet.node().list_channels().is_empty());
+        app.transport.add_to_whitelist(&hub_id).await;
         app.transport.connect(&hub_id, &hub_mesh).await.unwrap();
-        boxes.push((app, wallet, dir));
     }
     eventually("hub and newcomer wallets ready", || async {
-        for (app, _, _) in &boxes {
+        for (app, _) in &boxes {
             if !app.state.lightning.money_ready().await {
                 return false;
             }
@@ -474,7 +615,7 @@ async fn five_uninvited_newcomers_get_channels_and_two_pay_each_other_through_th
 
     let height_before = height(&chain);
     let started = std::time::Instant::now();
-    let requests = boxes.iter().map(|(app, _, _)| async move {
+    let requests = boxes.iter().map(|(app, _)| async move {
         let id = uuid::Uuid::new_v4().to_string();
         let (status, body) = app
             .post("/api/v1/onboarding/starter-channel", json!({"request_id": id}), false)
@@ -483,13 +624,16 @@ async fn five_uninvited_newcomers_get_channels_and_two_pay_each_other_through_th
         id
     });
     let ids = futures::future::join_all(requests).await;
+    // The moment two of them have their channel, one asks the other for money.
+    eventually("the first two starter channels ready", || async {
+        starter_ready(&a.app, &ids[0]).await && starter_ready(&b.app, &ids[1]).await
+    })
+    .await;
+    let hub_node = hub_wallet.node().node_id();
+    pays_a_bill(&a, &b, &hub_node, "right after ready, A pays B").await;
     eventually("all five starter channels ready", || async {
-        for ((app, _, _), id) in boxes.iter().zip(&ids) {
-            let uri = format!("/api/v1/onboarding/starter-channel/{id}");
-            let (status, body) = app.get(&uri, false).await;
-            assert_eq!(status, StatusCode::OK, "starter status: {body}");
-            assert_ne!(body["state"], "refused", "{body}");
-            if body["state"] != "ready" {
+        for ((app, _), id) in boxes.iter().zip(&ids) {
+            if !starter_ready(app, id).await {
                 return false;
             }
         }
@@ -501,10 +645,11 @@ async fn five_uninvited_newcomers_get_channels_and_two_pay_each_other_through_th
     assert_eq!(height(&chain), height_before, "a block was mined before ready");
     let mempool: Vec<String> = chain.bitcoin.client.call("getrawmempool", &[]).unwrap();
     let mut funding = std::collections::HashSet::new();
-    for (_, wallet, _) in &boxes {
+    for (_, wallet) in &boxes {
         let channels = wallet.node().list_channels();
         assert_eq!(channels.len(), 1);
         assert!(channels[0].is_usable, "usable before any confirmation");
+        assert!(!channels[0].is_announced, "private");
         assert_eq!(channels[0].confirmations_required, Some(0));
         let txid = channels[0].funding_txo.unwrap().txid.to_string();
         assert!(mempool.contains(&txid), "funding tx not in the mempool: {mempool:?}");
@@ -522,39 +667,45 @@ async fn five_uninvited_newcomers_get_channels_and_two_pay_each_other_through_th
     assert!(hub.transport.connected_privileged_peers().await.is_empty());
     println!("STEP PASS five boxes, no invite, one hub coin: ready in {ready:?}");
 
-    // Two of them add each other and write, one in each direction.
-    let (mut a, a_wallet, _a_dir) = boxes.remove(0);
-    let (mut b, b_wallet, _b_dir) = boxes.remove(0);
-    let mesh = |x: &app::App| (*x.state.identity.node_id(), x.transport.listen_addr().unwrap().to_string());
-    let ((a_id, a_addr), (b_id, b_addr)) = (mesh(&a), mesh(&b));
-    for (x, id, addr) in [(&a, b_id, &b_addr), (&b, a_id, &a_addr)] {
-        let (status, body) = x
-            .post(
-                "/api/v1/peers",
-                json!({"node_id": id.to_hex(), "addr": addr, "auto_connect": false}),
-                true,
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "the two boxes add each other: {body}");
-    }
-    a.transport.connect(&b_id, &b_addr).await.unwrap();
-    wait("the two boxes are connected as contacts", || async {
-        a.transport.connected_privileged_peers().await.contains(&b_id)
-            && b.transport.connected_privileged_peers().await.contains(&a_id)
+    // The first two become contacts by an invite, as in the app, and write to each
+    // other, one message each way.
+    a.budget().await;
+    b.budget().await;
+    let created = a
+        .signed(json!({"kind":"invite_create","terms":{
+            "invitee_pubkey": b.id().to_hex(), "addr": mesh_address(&a.app), "expiry_unix": in_a_day()}}))
+        .await;
+    accept(&b, &a.app, created["result"]["invite_token_b64"].as_str().unwrap()).await;
+    let (a_id, b_id) = (a.id(), b.id());
+    wait("both hold a session and each other's Lightning key", || async {
+        a.app.state.session_manager.can_send(&b_id).await
+            && b.app.state.session_manager.can_send(&a_id).await
+            && !a.app.state.session_manager.awaiting_confirmation(&b_id).await
+            && !b.app.state.session_manager.awaiting_confirmation(&a_id).await
+            && a.app.state.proven_ln_key(&b_id).await.is_some()
+            && b.app.state.proven_ln_key(&a_id).await.is_some()
     })
     .await;
-    let received_before = capacity(b_wallet.node());
-    let (first, _) = first_paid_message(&a, &a_wallet, &mut b, &b_wallet, "hello through the hub").await;
-    assert!(capacity(b_wallet.node()) > received_before, "the payee's own balance grew");
-    let (reply, _) = paid_message(&b, &b_wallet, &mut a, "hello back through the hub").await;
-    for wallet in [&a_wallet, &b_wallet] {
+    let received_before = capacity(b.wallet.node());
+    let (first, _) = paid_message(&a.app, &a.wallet, &mut b.app, "hello through the hub").await;
+    wait("the payee's own balance grew", || async {
+        capacity(b.wallet.node()) > received_before
+    })
+    .await;
+    let (reply, _) = paid_message(&b.app, &b.wallet, &mut a.app, "hello back through the hub").await;
+    // Then a bill the other way. (A second one for A inside ten minutes would pass
+    // the 1,000 sats a box may spend in that time.)
+    pays_a_bill(&b, &a, &hub_node, "after the messages, B pays A").await;
+    print_can_send("A", &a.wallet);
+    print_can_send("B", &b.wallet);
+    for wallet in [&a.wallet, &b.wallet] {
         let channels = wallet.node().list_channels();
         assert_eq!(channels.len(), 1, "only the starter channel");
         assert_eq!(channels[0].counterparty_node_id.to_string(), hub_ln);
     }
-    assert_eq!(height(&chain), height_before, "a block was mined before the messages");
+    assert_eq!(height(&chain), height_before, "a block was mined before the last payment");
     println!(
-        "STARTER HUB OPEN PASS boxes=5 invites=0 hub_coins=1 blocks=0 ready_secs={} first_message_msat={first} reply_msat={reply}",
+        "STARTER HUB OPEN PASS boxes=5 invites=0 hub_coins=1 blocks=0 ready_secs={} first_message_msat={first} reply_msat={reply} bills=2",
         ready.as_secs()
     );
 }
