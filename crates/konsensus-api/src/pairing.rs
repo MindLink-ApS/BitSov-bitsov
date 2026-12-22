@@ -303,7 +303,8 @@ pub enum PairingError {
     /// approval root is its owner devices; device approvals resume at `until`.
     #[error(
         "an owner device was added or removed recently, so device approvals on this box are \
-         paused until {until} (Unix time). Approve at the node's terminal until then"
+         paused until {until} (Unix time). They work again by themselves after that. On a box \
+         with an owner console, the owner can approve there before then"
     )]
     OwnerKeyCooldown {
         /// Unix seconds the cooldown ends.
