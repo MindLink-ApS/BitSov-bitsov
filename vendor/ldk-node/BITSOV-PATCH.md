@@ -1087,7 +1087,9 @@ than its delay in time awake.
   its retry delays start again from ten seconds. This is the loop of the Esplora
   and Electrum sources. The schedule of a machine that does not sleep is the same.
 - `chain/bitcoind.rs`: the same for the two waits between failed attempts of the
-  first sync. Its poller runs every two seconds and is unchanged.
+  first sync. After a sleep the next try runs at once, and the waits after
+  connection errors start again from two seconds. Other errors still wait 300
+  seconds. Its poller runs every two seconds and is unchanged.
 - `lib.rs`: the reconnect to saved Lightning peers runs at once after a sleep and
   every ten seconds for the next minute, then every 60 seconds again.
 
@@ -1097,3 +1099,4 @@ scores and node announcements, and LDK's own.
 Files: `awake.rs` (new), `chain/{sync_retry,bitcoind}.rs`, `lib.rs`.
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_retry_tests
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_wake_tests

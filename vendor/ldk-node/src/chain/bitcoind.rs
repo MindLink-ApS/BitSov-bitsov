@@ -44,6 +44,20 @@ use super::sync_health::{ChainSyncFailure, SyncHealth};
 
 const CHAIN_POLLING_INTERVAL_SECS: u64 = 2;
 const CHAIN_POLLING_TIMEOUT_SECS: u64 = 10;
+/// The longest wait between two tries of the first sync.
+const MAX_BACKOFF_SECS: u64 = 300;
+
+/// Wait `backoff` seconds before the next try of the first sync (BitSov patch). Returns the wait
+/// after that one: twice as long, or the shortest again if the machine slept.
+async fn wait_to_retry<W: Fn() -> SystemTime>(
+	clock: &mut crate::awake::AwakeClock<W>, backoff: u64,
+) -> u64 {
+	if clock.pause(Duration::from_secs(backoff)).await {
+		CHAIN_POLLING_INTERVAL_SECS
+	} else {
+		std::cmp::min(backoff * 2, MAX_BACKOFF_SECS)
+	}
+}
 
 pub(super) struct BitcoindChainSource {
 	sync_health: Box<RwLock<SyncHealth>>,
@@ -163,7 +177,6 @@ impl BitcoindChainSource {
 		);
 
 		let mut backoff = CHAIN_POLLING_INTERVAL_SECS;
-		const MAX_BACKOFF_SECS: u64 = 300;
 		let mut clock = crate::awake::AwakeClock::new();
 
 		loop {
@@ -261,9 +274,8 @@ impl BitcoindChainSource {
 								);
 								return;
 							}
-							_ = clock.pause(Duration::from_secs(backoff)) => {}
+							next = wait_to_retry(&mut clock, backoff) => backoff = next,
 						}
-						backoff = std::cmp::min(backoff * 2, MAX_BACKOFF_SECS);
 					} else {
 						log_error!(
 									self.logger,
@@ -281,7 +293,11 @@ impl BitcoindChainSource {
 								);
 								return;
 							}
-							_ = clock.pause(Duration::from_secs(MAX_BACKOFF_SECS)) => {}
+							slept = clock.pause(Duration::from_secs(MAX_BACKOFF_SECS)) => {
+								if slept {
+									backoff = CHAIN_POLLING_INTERVAL_SECS;
+								}
+							}
 						}
 					}
 				},
@@ -1535,6 +1551,46 @@ impl std::fmt::Display for HttpError {
 	fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
 		let contents = String::from_utf8_lossy(&self.contents);
 		write!(f, "status_code: {}, contents: {}", self.status_code, contents)
+	}
+}
+
+#[cfg(test)]
+mod bitsov_wake_tests {
+	use super::*;
+
+	#[tokio::test(start_paused = true)]
+	async fn a_wake_starts_the_first_syncs_waits_over() {
+		let started = tokio::time::Instant::now();
+		let slept_secs = std::sync::Mutex::new(0);
+		let mut clock = crate::awake::AwakeClock::with_wall(|| {
+			let secs = 1_800_000_000 + *slept_secs.lock().unwrap();
+			UNIX_EPOCH + Duration::from_secs(secs) + started.elapsed()
+		});
+		let mut backoff = CHAIN_POLLING_INTERVAL_SECS;
+		let mut waits = Vec::new();
+		for _ in 0..10 {
+			backoff = wait_to_retry(&mut clock, backoff).await;
+			waits.push(backoff);
+		}
+		assert_eq!(waits, [4, 8, 16, 32, 64, 128, 256, 300, 300, 300]);
+
+		// Two hours asleep in the longest wait, and the network is not back at once.
+		let before = started.elapsed();
+		tokio::join!(
+			async {
+				for expected in [2, 4, 8] {
+					backoff = wait_to_retry(&mut clock, backoff).await;
+					assert_eq!(backoff, expected);
+				}
+			},
+			async {
+				tokio::time::sleep(Duration::from_secs(12)).await;
+				*slept_secs.lock().unwrap() = 2 * 60 * 60;
+			},
+		);
+		// The wake ends the 300 s wait at 15 s; then waits of 2 and 4 seconds.
+		let took = (started.elapsed() - before).as_secs();
+		assert!((20..=22).contains(&took), "{took}");
 	}
 }
 
