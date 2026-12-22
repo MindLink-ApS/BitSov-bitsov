@@ -599,15 +599,23 @@ async fn accept_invite(
         .await
         .map_err(|e| ApiError::Internal(format!("failed to upsert inviter peer: {e}")))?;
     state.transport.add_to_whitelist(&inviter_node_id).await;
-    {
+    // Accepting is the owner's decision to connect, so the inviter is dialed
+    // from here once the accept is fully stored. Only an address the invite
+    // itself carried, and only one a contact may be dialed at.
+    let dial = {
         let mut registry = state.peer_registry.write().await;
-        registry.add(konsensus_message::PeerEntry {
+        let entry = konsensus_message::PeerEntry {
             node_id: inviter_node_id,
             addr: inviter_addr.unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0))),
             label: None,
             auto_connect: false,
-        });
-    }
+        };
+        registry.add(entry.clone());
+        let generation = registry.generation(&inviter_node_id).expect("just admitted");
+        crate::peer_validation::validate_peer_addr(&entry.addr)
+            .is_ok()
+            .then_some((entry, generation))
+    };
 
     let previous_onboarding = state.storage.get_onboarding_state().await.ok().flatten();
     let should_update_onboarding = !accepted_invite_already_committed
@@ -645,6 +653,24 @@ async fn accept_invite(
             .upsert_onboarding_state(&scoped_onboarding)
             .await
             .map_err(|e| ApiError::Internal(format!("failed to persist onboarding scope: {e}")))?;
+    }
+
+    if let Some((entry, generation)) = dial {
+        // The accept stands whatever the network does, so it neither waits for
+        // the dial nor fails with it. This is the path `peers/{id}/connect`
+        // takes: a dial that fails leaves the inviter supervised and retried,
+        // one that finds the link already up keeps it, and a contact removed
+        // or replaced meanwhile is not connected behind the owner's back.
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            if super::peers::dial_and_supervise(&state, &entry, generation, true)
+                .await
+                .is_err()
+            {
+                // The transport's error may name the address: fixed text only.
+                tracing::info!(peer = %entry.node_id, "inviter not reached on accept; retrying in the background");
+            }
+        });
     }
 
     Ok((
