@@ -642,11 +642,14 @@ impl KonsensusNode {
 
         info!(addr = %self.config.network.listen_addr, "P2P transport listening");
 
-        // Start supervised connections for local contacts
+        // Start supervised connections for local contacts, at the addresses
+        // the `peers/{id}/connect` route would dial: a stored address that
+        // names no single host is kept for inbound admission only.
         let registry = self.peer_registry.read().await;
         let supervised: Vec<_> = registry
             .all()
             .into_iter()
+            .filter(|e| konsensus_api::peer_validation::validate_peer_addr(&e.addr).is_ok())
             .map(|e| (e.node_id, e.addr))
             .collect();
         drop(registry);

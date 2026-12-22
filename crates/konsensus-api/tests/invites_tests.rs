@@ -941,3 +941,137 @@ async fn issued_invite_promotes_live_handshake_whitelist_without_restart() {
     assert!(privileged(&hub, &newcomer, state.identity.node_id()).await);
     newcomer.disconnect(state.identity.node_id()).await.unwrap();
 }
+
+/// A version 2 invite from `inviter`, reachable at `addr`, for `invitee`.
+fn invite_token_from(
+    inviter: &konsensus_core::identity::NodeIdentity,
+    addr: String,
+    invitee_pubkey: [u8; 32],
+    nonce: [u8; 16],
+) -> String {
+    let signed = BitSovInvite::sign(
+        UnsignedBitSovInvite {
+            version: 2,
+            inviter_pubkey: inviter.ed25519_verifying_key().to_bytes(),
+            invitee_pubkey,
+            expiry_unix: now_unix() + 3600,
+            channel_size_hint_sats: None,
+            addr,
+            max_fee_rate_sat_per_vb: Some(10),
+            channel_open_intent_expiry_unix: Some(now_unix() + 3600),
+            nonce,
+        },
+        inviter.ed25519_signing_key(),
+    )
+    .expect("sign invite");
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&signed).expect("serialize invite"))
+}
+
+async fn accept(state: &Arc<konsensus_api::AppState>, token: String) -> StatusCode {
+    // Its own caller: the accept limit is per caller and shared by this file.
+    let auth = format!(
+        "Bearer {}",
+        konsensus_api::auth::create_token(
+            &format!("accept-dial-user-{}", uuid::Uuid::new_v4()),
+            &state.jwt_secret,
+            konsensus_api::auth::Scope::all(),
+        )
+        .expect("token")
+    );
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/invites/accept")
+        .header("authorization", auth)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({ "token": token }).to_string()))
+        .unwrap();
+    build_router(state.clone()).oneshot(request).await.unwrap().status()
+}
+
+/// Accepting an invite is the owner's decision to connect: the invitee dials
+/// the inviter itself. Both ends are real transports in the default
+/// (whitelist) admission mode; nobody calls `peers/{id}/connect`.
+#[tokio::test]
+async fn accepting_an_invite_dials_the_inviter_at_once() {
+    use konsensus_core::{identity::NodeIdentity, traits::transport::MessageTransport};
+    use konsensus_message::{NoiseTransport, TransportConfig};
+    let config = TransportConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    };
+    let mut state = (*test_state()).clone();
+    let invitee_id = *state.identity.node_id();
+    let (_, inviter_identity) = NodeIdentity::generate().unwrap();
+    let inviter_identity = Arc::new(inviter_identity);
+    let inviter_id = *inviter_identity.node_id();
+    let inviter = Arc::new(NoiseTransport::new(inviter_identity.clone(), config.clone()));
+    inviter.start_listener().await.unwrap();
+    // What issuing the invite does on the inviter.
+    inviter.add_to_whitelist(&invitee_id).await;
+    let invitee = Arc::new(NoiseTransport::new(state.identity.clone(), config));
+    state.transport = invitee.clone();
+    let state = Arc::new(state);
+    let token = invite_token_from(
+        &inviter_identity,
+        inviter.listen_addr().unwrap().to_string(),
+        state.identity.ed25519_verifying_key().to_bytes(),
+        [0x51; 16],
+    );
+
+    assert_eq!(accept(&state, token.clone()).await, StatusCode::ACCEPTED);
+    let both_connected = || async {
+        invitee.is_connected(&inviter_id).await && inviter.is_connected(&invitee_id).await
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !both_connected().await {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the invitee dialed the inviter after the accept");
+
+    // A replayed accept converges on the one live connection.
+    assert_eq!(accept(&state, token).await, StatusCode::ACCEPTED);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(both_connected().await);
+    assert_eq!(invitee.connected_peers().await, vec![inviter_id]);
+    assert_eq!(inviter.connected_peers().await, vec![invitee_id]);
+    invitee.disconnect(&inviter_id).await.unwrap();
+}
+
+/// The accept is committed before the dial and does not wait for it: an
+/// inviter that is not reachable right now still has its invite accepted.
+#[tokio::test]
+async fn accepting_an_invite_does_not_wait_for_an_unreachable_inviter() {
+    use konsensus_core::identity::NodeIdentity;
+    use konsensus_message::{NoiseTransport, TransportConfig};
+    let mut state = (*test_state()).clone();
+    let (_, inviter_identity) = NodeIdentity::generate().unwrap();
+    let inviter_id = *inviter_identity.node_id();
+    // A port that was free a moment ago: nothing listens on it.
+    let closed = {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.local_addr().unwrap().to_string()
+    };
+    state.transport = Arc::new(NoiseTransport::new(
+        state.identity.clone(),
+        TransportConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        },
+    ));
+    let state = Arc::new(state);
+    let token = invite_token_from(
+        &inviter_identity,
+        closed.clone(),
+        state.identity.ed25519_verifying_key().to_bytes(),
+        [0x52; 16],
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(accept(&state, token).await, StatusCode::ACCEPTED);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let peer = state.storage.get_peer(&inviter_id).await.unwrap().expect("inviter kept");
+    assert_eq!(peer.address.as_deref(), Some(closed.as_str()));
+    assert!(state.peer_registry.read().await.get(&inviter_id).is_some());
+}
