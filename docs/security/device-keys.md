@@ -180,6 +180,7 @@ Console recovery and revocation remain available even for the last key.
 | `GET/DELETE /api/v1/pair/device-key/{op}` | paired, own | status (`pending/registered/expired/lost/absent`) / cancel |
 | `DELETE /api/v1/pair/device-keys/{key_id}` | paired, own | retire own key; its envelopes end |
 | `POST /api/v1/pair/relation-intent` | paired + device signature | opens or renews one peer's envelope |
+| `POST /api/v1/pair/approval/{op}/approve` | local mode, own paired token + signature of the box's only owner device | approves this pairing's own `self_approval` operation (weekly budget or first contact). A pairing with a tunnel key uses it over its tunnel. See [owner approvals](../v2/OWNER-APPROVALS.md#an-app-on-the-boxs-own-machine) |
 | `DELETE /api/v1/pair/elevation/{op}` | paired, own | cancel a pending console grant request |
 | `GET /api/v1/owner/claim-code` | loopback only: local console session, or paired token with an enrolled owner device key | `{state}` plus `code`, `expires_at`, `device_name` while a claim-bound (SAS v1) enrollment is pending; `claimed`, `closed` or `unavailable` otherwise. Not on the tunnel router. 5 reads/minute per actor, `no-store`, never logged. See [owner claim-code display](pairing.md#owner-claim-code-display) |
 | control socket `ApproveDeviceKey` | owner | registers the key (short code or full line) |
@@ -213,7 +214,9 @@ for delegation. Enrollment requires an existing owner device signature.
 It never enables console grants, front-door or replacement. First-contact
 and ordinary spend windows can be approved by a **different enrolled owner
 device** through [owner-approval-v1](../v2/OWNER-APPROVALS.md), over that device's
-own token and authenticated Noise session. Local spend scopes, staging and
+own token and authenticated Noise session. The box's only owner device approves
+its own weekly budget and first contacts, on the local API when it is the app on
+the box's own machine. Local spend scopes, staging and
 dispatch require an owner verifier and either a live `device:` relation grant
 with a `recipients_only` budget or a verified owner-approval-v1 spend receipt. Startup
 refuses local mode before writing files if the owner verifier cannot be derived.

@@ -5,6 +5,21 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- Starter channels now work in the shipped node on signet and regtest. The
+  starter capability and the peer and channel calls it needs reach embedded
+  Lightning through the startup wrapper; before, a newcomer's request answered
+  `400 network_not_allowed` and a hub refused every request. Any other network
+  still reads as "no starter". A hub whose Lightning backend is not up yet or
+  still synchronizing answers a new request with `hub_busy` and a retry time
+  (instead of `network_mismatch`, or no reply) and stores nothing for it, so
+  the request does not count against the newcomer's ten-minute window. A
+  request the hub has already accepted gets its stored status back whatever
+  the hub's readiness, and a newcomer that already has terms from the hub no
+  longer gives up its request on a `hub_busy` or `rate_limited` reply.
+- `[starter_hub] enabled = true` now refuses to start unless `[lightning]` has
+  `hub_only_channels = false` and `forward_to_private_channels = true`
+  (`starter_hub_requires_lightning_settings`, naming what is missing). Without
+  them a hub granted channels it then refused to open or to route through.
 - `POST /api/v1/invites/accept` now dials the inviter at once, at the address
   the signed invite carries, on the same path as `POST /peers/{id}/connect`
   (first dial, then supervised retries). Before, both sides were whitelisted
@@ -182,6 +197,16 @@ also live on the corresponding GitHub pre-release pages.
   without it, hangups are paid as before. Unpaid and duration-cap notices
   keep their existing path. No migration: the invoice is bound in the
   existing call invoice bindings (#623).
+- An app that runs its own box on the same machine can approve its own weekly
+  budget and first contacts (`owner_device_approval_local_self_v1`), so it can
+  write to a new contact without a second device or a terminal. On a
+  `--local-owner-device` start, `POST /pair/approval/{op_id}/approve` is also
+  on the local API, for operations the node marked `self_approval` only. The
+  enrolled owner key's signature over the exact operation authorizes, with the
+  checks and limits of the tunnel route; reaching the local API or holding a
+  paired token does not. Any other operation, a pairing that has a tunnel key,
+  and a start without the flag are refused (HTTP 403 with a `reason`). The
+  tunnel route is unchanged.
 - A message, file, room message, calendar invite, update or RSVP sent right
   after adding a contact no longer fails with `E2EE encryption failed (session
   may not be established)`. When the contact's node started the session, this
