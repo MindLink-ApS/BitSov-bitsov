@@ -919,6 +919,16 @@ impl PairingService {
         }
         Ok(())
     }
+    /// No payment for three days after an owner key was added or removed,
+    /// whichever device approves: a device somebody just enrolled must not be
+    /// able to pay at once. Told when asking, before anybody signs.
+    fn payment_pause(&self, inner: &Inner, now: i64) -> Result<(), PairingError> {
+        self.owner_root_ready(inner, now)?;
+        match super::owner_keys::cooldown_until(&inner.file, now) {
+            Some(until) => Err(PairingError::OwnerKeyCooldown { until }),
+            None => Ok(()),
+        }
+    }
     /// Ask to pay one invoice. `terms` is what the node read from it, and what
     /// is signed. Refused here if it would be refused at the signature.
     pub fn request_payment_approval(
@@ -968,7 +978,7 @@ impl PairingService {
         }
         let now = chrono::Utc::now().timestamp();
         if let Some(terms) = &payment {
-            self.owner_root_ready(&inner, now)?;
+            self.payment_pause(&inner, now)?;
             self.check_payment(&inner.file, terms, now)?;
         }
         // Neither a payment, which has its own record, nor an invite, which
@@ -1238,6 +1248,7 @@ impl PairingService {
             | ApprovalRequest::InviteCancel { .. } => {}
             ApprovalRequest::PayInvoice { .. } => {
                 let terms = op.payment.as_ref().ok_or(PairingError::BadProof)?;
+                self.payment_pause(&inner, now)?;
                 self.check_payment(&inner.file, terms, now)?;
                 let before = inner.file.clone();
                 Self::record_payment(

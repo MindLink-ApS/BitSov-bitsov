@@ -292,9 +292,18 @@ pub(crate) async fn result(state: &Arc<AppState>, payment: &ApprovedPayment) -> 
         body["status"] = "unknown".into();
         return (StatusCode::OK, body);
     }
+    let hash = op.payment_hash.clone().unwrap_or_default();
     match direct::recorded(state, ROUTE, &caller(&view), payment.op_id(), op).await {
         Ok(Some(direct::Outcome::Settled(body))) => (StatusCode::OK, json!(body)),
         Ok(Some(direct::Outcome::Unknown(body))) => (StatusCode::ACCEPTED, json!(body)),
+        // The ledger lost its entry; the record knows that it settled.
+        _ if matches!(payment.outcome, PaymentState::Settled { .. }) => {
+            body["status"] = direct::STATUS_SETTLED.into();
+            if let Some(details) = direct::terminal_outgoing(state, &hash).await {
+                body["preimage"] = details.preimage.unwrap_or_default().into();
+            }
+            (StatusCode::OK, body)
+        }
         _ => (StatusCode::ACCEPTED, body),
     }
 }

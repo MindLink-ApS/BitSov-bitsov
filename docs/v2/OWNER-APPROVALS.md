@@ -678,6 +678,8 @@ self_approval:true
 approves with `POST /pair/approval/{op_id}/approve` on the local API; on a box
 with more owner devices, another one approves over its tunnel. A signature is
 needed every time, and nothing stands afterwards.
+For three days after an owner key was added or removed no payment can be asked for
+or approved, by any device (HTTP 409 `approval_key_cooldown`).
 
 The approval answers with the operation and `result`, the body
 `POST /payments/pay` gives: HTTP 200 with `status: settled`, or HTTP 202 with

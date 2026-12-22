@@ -212,6 +212,8 @@ impl Home {
     fn connect(&mut self, storage: Option<Arc<dyn konsensus_storage::Storage>>) {
         let mut state = (*self.mac.state).clone();
         state.lightning = self.wallet.clone();
+        // The backend whose fees are believed.
+        state.lightning_backend = "ldk".into();
         if let Some(storage) = storage {
             state.storage = storage;
         }
@@ -810,7 +812,8 @@ async fn a_box_without_a_payment_is_as_it_was() {
     assert!(!std::fs::read_to_string(home.store()).unwrap().contains("approved_payments"));
 }
 
-/// A new owner key pauses this like every other device approval.
+/// After a new owner key nobody pays for three days: not the first device, and
+/// not the new one. It is said when asking, before anything is signed.
 #[tokio::test]
 async fn a_key_change_pauses_payments_too() {
     let home = Home::new().await;
