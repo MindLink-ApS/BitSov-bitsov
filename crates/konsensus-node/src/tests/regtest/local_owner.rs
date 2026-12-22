@@ -493,9 +493,9 @@ async fn invite_accept_message_each_way_and_call() {
 }
 
 /// Write to somebody by their card, with no invite: the first message is a paid
-/// first contact this device approves itself, once, and so is the first answer.
-/// A call before it is refused unpaid; after it, a call goes through with no
-/// further approval.
+/// first contact this device approves itself, once. A call before it is refused
+/// unpaid. The writer then lists the other node, by signing an invite for it:
+/// from there an answer and a call go through with no further approval.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real Bitcoin Core + electrs; scripts/regress/two_node_local_owner_e2e.sh"]
 async fn first_contact_by_card_then_reply_and_call() {
@@ -537,12 +537,29 @@ async fn first_contact_by_card_then_reply_and_call() {
     hears(&mut boxes.b.app, &boxes.a.id(), "hello from a stranger").await;
     println!("LOCAL OWNER PASS first_contact spent_msat={spent}");
 
-    // Admission is one-way: A paid B's door, and B never listed A's node nor
-    // paid A's. So B's box asks B once too, before it pays A's door to answer.
-    // With an invite both sides are listed and neither step exists.
-    let spent = boxes.b.first_paid_message(&boxes.a.id(), "nice to meet you").await;
-    hears(&mut boxes.a.app, &bid, "nice to meet you").await;
-    println!("LOCAL OWNER PASS reply_to_first_contact spent_msat={spent}");
+    // Admission is one-way: A paid B's door, and A's own door still charges B,
+    // which A never listed. B's answer is refused, with nothing paid.
+    let aid = boxes.a.id();
+    let paid = outgoing_hashes(&boxes.b.wallet).await.len();
+    let answer = json!({"recipient": aid.to_hex(), "kind": 0, "plaintext": "nice to meet you"});
+    let (status, body) = boxes.b.app.post("/api/v1/messages/compose", answer, false).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reason"], "first_contact", "{body}");
+    assert_eq!(outgoing_hashes(&boxes.b.wallet).await.len(), paid);
+    assert_eq!(boxes.b.app.used(), 0);
+
+    // A lets B in: creating B's invite lists B at once, also on the connection
+    // they already have. B need not accept it to answer.
+    let address = boxes.a.app.transport.listen_addr().unwrap().to_string();
+    let expiry = u64::try_from(chrono::Utc::now().timestamp()).unwrap() + 3_600;
+    boxes
+        .a
+        .signed(json!({"kind":"invite_create","terms":{
+            "invitee_pubkey": bid.to_hex(), "addr": address, "expiry_unix": expiry}}))
+        .await;
+    let Boxes { a, b, .. } = &mut boxes;
+    b.app.compose(&mut a.app, "nice to meet you").await;
+    println!("LOCAL OWNER PASS reply_to_first_contact approvals_by_replier=0 spent_msat={}", b.app.used());
     boxes.call("112233445566778899aabbccddeeff03").await;
     println!("LOCAL OWNER PASS call_after_first_contact paid_blocks=1");
     boxes.stop().await;

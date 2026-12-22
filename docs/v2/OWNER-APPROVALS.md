@@ -560,12 +560,16 @@ cover the contact's call price plus the routing-fee ceiling, for the offer and
 for each block, and what is left of the grant must hold the offer, every block
 the call may last, and the closing signal.
 
-Answering a stranger's first message can need the same steps. Admission is
-one-way and per connection: the writer paid for our door, and a `price_open`
-node still charges for its own unless it listed us. The send then answers HTTP
-409 `first_contact` although there is a session; quote, approve and send again
-as above. Two nodes that added each other by invite list each other, so neither
-pays admission nor needs this approval.
+A first contact opens one door, not two. The writer paid for the other node's
+admission; a `price_open` writer still charges that node for its own, and
+refuses its answer and its call signals until it paid or was listed. The answer
+is then refused unpaid with HTTP 409 `first_contact`, although there is a
+session. An approval alone does not carry it: admission and message together
+must also fit the 6-sat messaging limit, which the default routing-fee ceilings
+already use up (`per_call`). So let the other person in when writing to them:
+have the owner device sign an `invite_create` for that node (next section). It
+lists the node at once, on the live connection too, and its answers then cost
+the message price only.
 
 ### Invites from an app on the box's own machine
 
