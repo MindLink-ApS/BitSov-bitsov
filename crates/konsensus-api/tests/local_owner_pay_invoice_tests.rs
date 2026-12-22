@@ -451,6 +451,48 @@ async fn what_cannot_be_paid_is_refused_before_anything_is_signed() {
     assert_eq!(home.wallet.sent(), 0);
 }
 
+/// The same checks run again when the signature arrives, on the box's own
+/// record, whatever the wallet remembers.
+#[tokio::test]
+async fn what_changed_since_asking_is_checked_at_the_signature() {
+    use konsensus_api::pairing::{approval::ApprovalRequest, approved_payment::PaymentTerms, PairingError};
+    let home = Home::new().await;
+    // The invoice runs out while the person thinks about it.
+    let short = home.payee.create_invoice(PRICE, "quick", 2).await.unwrap().bolt11;
+    let (status, op) = home.ask(&short, None).await;
+    assert_eq!(status, StatusCode::OK, "{op}");
+    tokio::time::sleep(std::time::Duration::from_millis(3_100)).await;
+    let answer = home.mac.approve(&op).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_invoice_expired"), "{}", answer.1);
+    assert_eq!(home.wallet.sent(), 0);
+
+    // Asked for twice, paid once, and the wallet has forgotten it.
+    let invoice = home.invoice(1_000).await;
+    let (_, first) = home.ask(&invoice, Some(0)).await;
+    let (_, second) = home.ask(&invoice, Some(0)).await;
+    assert_eq!(home.mac.approve(&first).await.0, StatusCode::OK);
+    home.wallet.known.lock().unwrap().clear();
+    let answer = home.mac.approve(&second).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_already_made"), "{}", answer.1);
+    let answer = home.ask(&invoice, Some(0)).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_already_made"), "{}", answer.1);
+    assert_eq!(home.wallet.sent(), 1);
+
+    // The limit for one payment holds in the box's own rules too.
+    let epoch = home.mac.svc.device_keys_for(&home.mac.client)[0].epoch;
+    let terms = PaymentTerms {
+        payment_hash: "ab".repeat(32),
+        payee: format!("02{}", "ab".repeat(32)),
+        amount_msat: 2_500_001,
+        max_fee_msat: 0,
+        max_total_msat: 2_500_001,
+        invoice_expires_at: chrono::Utc::now().timestamp() + 600,
+    };
+    let request = ApprovalRequest::PayInvoice { invoice, max_fee_msat: Some(0) };
+    let refused = home.mac.svc.request_payment_approval(&home.mac.client, epoch, request, terms).unwrap_err();
+    assert!(matches!(refused, PairingError::PaymentRefused("payment_limit_per_payment")), "{refused:?}");
+}
+
 /// Only the app on the box's own machine, on a start with its owner device.
 #[tokio::test]
 async fn nobody_else_can_ask() {
@@ -633,6 +675,7 @@ async fn a_stop_at_any_step_neither_loses_nor_repeats_a_payment() {
         ("entry lost, paid", 0, true, false, Some(Settled), "settled"),
         // A mark that is wrong is overruled by a wallet that knows.
         ("not marked, on its way", 1, false, false, Some(InFlight), "in_flight"),
+        ("not marked, no entry, on its way", 0, false, false, Some(InFlight), "in_flight"),
         ("not marked, paid", 0, false, false, Some(Settled), "settled"),
     ];
     for (step, entry, started, recorded, wallet, expected) in steps {
