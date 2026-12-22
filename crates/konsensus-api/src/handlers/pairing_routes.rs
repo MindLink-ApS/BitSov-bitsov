@@ -563,6 +563,9 @@ async fn own_grant(
     if let Some(allowance) = service.allowance_view(&binding.client_id) {
         body["allowance"] = serde_json::json!(allowance);
     }
+    // The bounds in effect on this box: the same for every client, so the
+    // app knows the limits before it asks (`spend_bounds_v1`).
+    body["spend_bounds"] = serde_json::json!(service.spend_bounds().view());
     Ok(Json(body))
 }
 
