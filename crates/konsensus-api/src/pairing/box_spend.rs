@@ -201,36 +201,38 @@ mod tests {
 
     #[test]
     fn every_msat_counts_once_while_a_budget_lives_and_after() {
+        // Ending a budget reads the real clock.
+        let now = chrono::Utc::now().timestamp();
         let mut file = PairingFile { grants: vec![grant("one")], ..Default::default() };
         spend(&mut file, 0, "a", 1_000, Some(700));
         spend(&mut file, 0, "b", 2_000, None);
         for _ in 0..3 {
-            assert_eq!(day(&file, NOW), 2_700, "noted or not, written or not");
-            file.note_box_spend(NOW);
+            assert_eq!(day(&file, now), 2_700, "noted or not, written or not");
+            file.note_box_spend(now);
         }
         // Read back, as after a restart.
         let mut file: PairingFile = serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
         file.seed_box_spend();
-        assert_eq!(day(&file, NOW), 2_700);
+        assert_eq!(day(&file, now), 2_700);
         // The open payment turns out cheaper.
         let budget = file.grants[0].budget.as_mut().unwrap();
         budget.pending.clear();
         budget.resolve("peer", 2_000, 300);
-        file.note_box_spend(NOW);
-        assert_eq!(day(&file, NOW), 1_000);
+        file.note_box_spend(now);
+        assert_eq!(day(&file, now), 1_000);
         // Dropped with something still open: that counts as spent.
         spend(&mut file, 0, "c", 500, None);
         file.revoke_grants(None);
-        assert_eq!(day(&file, NOW), 1_500);
+        assert_eq!(day(&file, now), 1_500);
         file.grants.clear();
-        file.note_box_spend(NOW);
-        assert_eq!(day(&file, NOW), 1_500);
+        file.note_box_spend(now);
+        assert_eq!(day(&file, now), 1_500);
         // It ages out of the day, and stays for the week.
-        assert_eq!(day(&file, NOW + 86_400 + STEP_SECS), 0);
-        assert_eq!(file.messages_since(NOW + 86_400 + STEP_SECS - 7 * 86_400), 1_500);
+        assert_eq!(day(&file, now + 86_400 + STEP_SECS), 0);
+        assert_eq!(file.messages_since(now + 86_400 + STEP_SECS - 7 * 86_400), 1_500);
         // A clock that jumps ahead and comes back finds it again.
-        file.note_box_spend(NOW + 20 * 86_400);
-        assert_eq!(day(&file, NOW), 1_500);
+        file.note_box_spend(now + 20 * 86_400);
+        assert_eq!(day(&file, now), 1_500);
     }
 
     /// A held amount that moves to the next budget is not counted again.

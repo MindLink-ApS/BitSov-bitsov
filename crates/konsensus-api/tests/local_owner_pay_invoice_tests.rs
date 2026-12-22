@@ -7,7 +7,7 @@ mod local_owner;
 use axum::http::StatusCode;
 use konsensus_api::pairing::approved_payment::PaymentState;
 use konsensus_api::spend_budget::{Charge, Reservation};
-use konsensus_api::{pairing, state::AppState};
+use konsensus_api::pairing;
 use konsensus_core::traits::lightning::{
     Invoice, LightningError, LightningProvider, PaymentDetails, PaymentDirection, PaymentStatus,
 };
