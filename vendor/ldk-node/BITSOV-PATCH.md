@@ -1100,3 +1100,36 @@ Files: `awake.rs` (new), `chain/{sync_retry,bitcoind}.rs`, `lib.rs`.
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_retry_tests
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_wake_tests
+
+## Two Esplora sources in one running node
+
+A transport given to `set_chain_source_esplora_with_transport` may have several
+sources (`HttpTransport::sources`, see `../esplora-client/BITSOV-PATCH.md`). One
+with a single source, and a node without such a transport, sync as before.
+
+- `chain/esplora.rs`, `on_one_source`: an on-chain, Lightning or fee sync makes
+  all its requests to one source. If it fails there, for any reason, the whole
+  sync runs again on the next source, each at most once per attempt. The overall
+  deadline is one attempt's per source.
+- `shows_our_network`: on another source than last time, and after a start with
+  more than one, the sync first reads block 0 there and checks its header against
+  the configured network, within five seconds. A source on another network is
+  reported with `HttpTransport::wrong_network` and not used again in this process.
+  The start checks the network too, but a source can change later.
+- `knows_our_tip`: on another source than last time, and after a start with more
+  than one, the sync then asks whether the wallet's best block is in the best
+  chain there. A source without it is refused unless its chain is longer. LDK
+  would take a shorter chain for a reorganisation, and a funding transaction that
+  loses its confirmations closes the channel.
+- The first on-chain sync on another source ignores missing unconfirmed
+  transactions (`evicted_ats`), which may not have reached it yet.
+- The source of the last *completed* sync stays the last one. A first source that
+  is tried again and fails does not make the other one new each time. If a failed
+  attempt moved the wallet's best block, the next source has to know that block,
+  also the last one.
+- `funding_present`: false only if every configured source answers 404. One that
+  does not answer, or may not be asked, leaves the result unknown, and so does
+  having none to ask. Its callers free reserved inputs, drop the balance of a
+  closed channel or hold back a claim only on false.
+
+    cargo test --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_two_source_tests

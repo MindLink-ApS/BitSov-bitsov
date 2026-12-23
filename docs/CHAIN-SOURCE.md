@@ -89,7 +89,8 @@ is not an answer.
 - **No answer yet:** the node starts, not ready. The embedded LDK node is not
   built and syncs nothing; it retries, and starts once the source answers on
   the configured network. With an Esplora fallback, LDK starts on the endpoints
-  that have answered. With `credentials_file`, a primary that has not answered
+  that have answered; without credentials it also uses the other one once that
+  has answered. With `credentials_file`, a primary that has not answered
   (for example because its token request failed) is skipped for that start:
   LDK uses the verified fallback, which never receives credentials, and no
   token is requested. Each Esplora endpoint is checked on its own, within ten
@@ -128,6 +129,51 @@ heights or a stalled primary. External Esplora sources remain `third_party` in
 owner status. If no nonzero height is available, pricing returns `not_ready`
 and the node does not publish a height-zero price table. A sender keeps a
 cached peer offer only while its block and time validity still hold.
+
+### While the node runs
+
+With `esplora_url_fallback` set in `[lightning]`, the embedded LDK node uses both
+sources for as long as it runs, not only at start:
+
+- **Switch:** when the source in use answers 429, 401, 403 or 5xx, takes no
+  connection, times out or sends data LDK cannot use, the same sync starts over
+  on the other source. A 429 holds back requests to that source for as long as
+  before (`Retry-After`, 10 to 300 seconds). After any failure a source is tried
+  last for 10 seconds, doubling to 300 while it keeps failing. After its pause
+  the primary is used again. A pause never leaves the node without a source to
+  ask: if both have failed, they are still asked, so a computer that was offline
+  is ready soon after its network returns.
+- **One source per sync:** a wallet sync never mixes answers from two sources.
+- **Right network, each time:** before a source serves a sync when the other one
+  completed the last, it shows its network again, within five seconds. Attempts
+  that failed in between do not count. One without an
+  answer is not used that time. One on another network is not used again until
+  the node restarts.
+- **No step back:** before a source serves a sync that the other one served
+  last, it must know the last synced block, or have a longer chain without it. A
+  source that is a block behind waits until it has caught up. The node's
+  readiness never rests on older chain data than before.
+- **Payments just sent:** a transaction that the first sync on another source
+  does not find is kept; a second sync there decides. A transaction counts as
+  absent only when both configured sources say so. While one of them is down, not
+  yet verified or on another network, nothing counts as absent: reserved coins
+  stay reserved and a closed channel's balance is not dropped.
+- **Broadcasts:** a transaction one source does not accept goes to the other at
+  once. An answer that it is already known counts as accepted.
+- **Both limited:** the node reports not ready and asks each source once per
+  cooldown.
+
+Only the two configured URLs are used, each only after it has shown the
+configured network. One that did not answer at start is not used until the
+60-second check sees it answer. That check now asks both. A source it finds on
+another network still stops the node's money for the rest of the run, and is read
+no more; the wallet goes on following the other source. With no source left, the
+wallet reads nothing. The log
+line about a switch names the source by its role; the existing 429 line names
+its host.
+
+This needs two different URLs without a login, query or fragment in them. With
+one that has, LDK keeps the source it chose at start until a restart.
 
 ## Low-traffic Esplora profile
 

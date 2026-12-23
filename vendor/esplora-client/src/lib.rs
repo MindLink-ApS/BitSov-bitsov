@@ -271,3 +271,5 @@ impl_error!(bitcoin::hex::HexToBytesError, HexToBytes, Error);
 /// Shared bounded HTTP 429 cooldown for Esplora consumers.
 #[cfg(all(feature = "async", feature = "tokio"))]
 pub mod rate_limit;
+#[cfg(all(feature = "async", feature = "tokio"))]
+pub mod source;

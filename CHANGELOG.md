@@ -5,6 +5,10 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- A node with a fallback Esplora source now switches to it while it runs, not
+  only at start. Before, a first source that began to limit requests or stopped
+  answering left the wallet not ready until a restart, although the fallback
+  worked. See "While the node runs" in `docs/CHAIN-SOURCE.md`.
 - A starter hub on signet or regtest can serve boxes it holds no invite for:
   `[starter_hub] admit_without_invite = true`, off by default, refused on every
   other network and without `admission_mode = "price_open"`. A new box has no
