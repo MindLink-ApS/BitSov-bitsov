@@ -1498,6 +1498,9 @@ async fn cmd_start(
     .with_context(|| format!("failed to prepare startup from {}", config_path.display()))?;
 
     config.validate_starter_hub(home || password_source == PasswordSource::RemoteUnlock)?;
+    if admission_mode.is_none() {
+        config.validate_starter_door()?;
+    }
     anyhow::ensure!(
         !(owner_control && local_owner_device) || config.pairing.second_device_enrollment,
         "combining --owner-control and --local-owner-device requires [pairing] second_device_enrollment = true"
@@ -1639,6 +1642,7 @@ async fn cmd_start(
         config
             .validate()
             .context("config invalid after --admission-mode override")?;
+        config.validate_starter_door()?;
     }
 
     // If the mnemonic file is encrypted and no password was provided via CLI,
@@ -2364,7 +2368,17 @@ async fn start_node_services<'a>(
             config:config.starter_hub.clone(),storage:Arc::clone(node.storage()),lightning:Arc::clone(node.lightning()),
             hub_id:*node.node_id(),network:config.lightning.bitcoin_network().expect("validated starter network"),
         };
-        (Some(tx),Some(tokio::spawn(onboarding::starter_hub::run(hub,Arc::clone(node.transport()),rx,node.shutdown_rx()))))
+        // One line an operator can check. The first two are what startup insists on:
+        // without them the boxes get channels but cannot pay each other.
+        let c=&config.starter_hub;
+        info!(
+            hub_only_channels=false, forward_to_private_channels=true,
+            admit_without_invite=c.admit_without_invite, max_uninvited_opens_per_hour=c.max_uninvited_opens_per_hour,
+            max_concurrent_opens=c.max_concurrent_opens, max_opens_per_day=c.max_opens_per_day,
+            lifetime_budget_sats=c.lifetime_budget_sats, "starter hub on"
+        );
+        let door=onboarding::starter_hub::StarterDoor {tx,uninvited:config.starter_hub.admit_without_invite};
+        (Some(door),Some(tokio::spawn(onboarding::starter_hub::run(hub,Arc::clone(node.transport()),rx,node.shutdown_rx()))))
     } else {(None,None)};
 
     let (auto_channel_tx, auto_channel_rx) =
@@ -4304,6 +4318,13 @@ mod init_network_tests {
                 panic!("full tier writes an LDK backend");
             };
             *hub_only_channels = Some(false);
+            config.validate_starter_hub(false).unwrap();
+            // Boxes without an invite can only reach a hub that lets strangers connect.
+            config.starter_hub.admit_without_invite = true;
+            let error = config.validate_starter_door().unwrap_err().to_string();
+            assert!(error.starts_with("starter_uninvited_requires_price_open: "), "{error}");
+            config.admission_mode = konsensus_message::ReachabilityMode::PriceOpen;
+            config.validate_starter_door().unwrap();
             config.validate_starter_hub(false).unwrap();
             // A lockable start stays refused whatever the settings say.
             assert!(config.validate_starter_hub(true).is_err());

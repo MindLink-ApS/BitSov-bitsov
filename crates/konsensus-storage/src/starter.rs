@@ -25,7 +25,21 @@ pub struct StarterGrant {
     pub created_at: i64,
     pub updated_at: i64,
 }
+/// The `invite_id` of a grant given without an invite. No invite can have the nil
+/// UUID, so a node that does not know this value reads such a grant as "not invited".
+pub const UNINVITED: &str = "00000000-0000-0000-0000-000000000000";
+/// The window of [`StarterLimits::max_uninvited_opens_per_hour`].
+pub const UNINVITED_WINDOW_SECS: i64 = 3600;
+/// When the next place in the hour opens, if it is full. `admitted` holds the
+/// admission times in the window, oldest first.
+pub fn uninvited_retry(admitted: &[i64], max_per_hour: i64) -> Option<i64> {
+    let over = admitted.len().checked_sub(usize::try_from(max_per_hour).ok()?)?;
+    Some(admitted.get(over).copied()? + UNINVITED_WINDOW_SECS)
+}
 impl StarterGrant {
+    pub fn uninvited(&self) -> bool {
+        self.invite_id == UNINVITED
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         request_id: String,
@@ -78,6 +92,11 @@ pub enum StarterQuery {
     Work {
         after: String,
     },
+    /// Admissions without an invite after `since`, oldest first, those that ended
+    /// refused included.
+    Uninvited {
+        since: i64,
+    },
     Recent {
         since: i64,
         after: (i64, String),
@@ -90,12 +109,16 @@ pub struct StarterLimits {
     pub max_opens_per_day: i64,
     pub max_concurrent_opens: i64,
     pub lifetime_budget_sats: i64,
+    /// For grants without an invite, on top of the limits above. 0 admits none.
+    pub max_uninvited_opens_per_hour: i64,
 }
 #[derive(Debug, Default)]
 pub struct StarterOutcome {
     pub grant: Option<StarterGrant>,
     pub reason: Option<String>,
     pub original_request_id: Option<String>,
+    /// With a refusal that was not stored.
+    pub retry_after_unix: Option<i64>,
     pub claimed: bool,
 }
 #[derive(Debug)]
@@ -119,6 +142,15 @@ pub enum StarterUpdate {
     /// Release an invalid invite only while no dispatch operation exists.
     CancelInvalidInvite {
         id: String,
+    },
+    /// Time limit of every grant without an invite, so that a box that asks and goes
+    /// away cannot hold a concurrency slot. One that never reached dispatch is refused
+    /// and refunded (at once when `allowed` is false). One that was dispatched only
+    /// gives back its slot: its money and identity stay charged, and a channel that
+    /// becomes ready later is still recorded. Not while a dispatch is running.
+    ExpireUninvited {
+        max_age_secs: i64,
+        allowed: bool,
     },
     /// Only the live dispatcher may supply proven PaymentNotDispatched evidence.
     NonDispatch {
@@ -217,6 +249,8 @@ macro_rules! backend {
                         sqlx::query_as(&sql(&format!("SELECT * FROM starter_grants WHERE state IN ('admitted','opening','resolved') AND request_id>? UNION ALL SELECT g.* FROM invites_issued i CROSS JOIN starter_grants g WHERE g.invite_id={id} AND i.state IN ('pending','opening') AND g.state='ready' AND g.request_id>? ORDER BY request_id LIMIT {STARTER_PAGE_SIZE}")))
                             .bind(&after).bind(&after).fetch_all(pool).await?
                     },
+                    StarterQuery::Uninvited { since } => sqlx::query_as(&sql(&format!("SELECT * FROM starter_grants WHERE invite_id=? AND created_at>? AND (state<>'refused' OR attempts>0) ORDER BY created_at,request_id LIMIT {STARTER_PAGE_SIZE}")))
+                        .bind(UNINVITED).bind(since).fetch_all(pool).await?,
                     StarterQuery::Recent { since, after } => sqlx::query_as(&sql(&format!("SELECT * FROM starter_grants WHERE updated_at>=? AND (updated_at,request_id)>(?,?) ORDER BY updated_at,request_id LIMIT {STARTER_PAGE_SIZE}")))
                         .bind(since).bind(after.0).bind(after.1).fetch_all(pool).await?,
                 })
@@ -238,6 +272,14 @@ macro_rules! backend {
                 sqlx::query(&sql("UPDATE starter_hub_counters SET utc_day=?, day_count=(SELECT COUNT(*) FROM starter_grants WHERE state<>'refused' AND utc_day=?), inflight_count=(SELECT COUNT(*) FROM starter_grants WHERE state IN ('admitted','opening')), committed_sats=(SELECT COALESCE(SUM(capacity_sats),0) FROM starter_grants WHERE state<>'refused') WHERE id=1"))
                     .bind(day).bind(day).execute(&mut **tx).await?;
                 Ok(())
+            }
+            /// An invite that already settles whether this box gets a channel: one spent
+            /// on it, or one the owner took back.
+            async fn settled_invite(tx: &mut sqlx::Transaction<'_, $db>, requester: &str) -> Result<Option<&'static str>,StorageError> {
+                let peer=hex::decode(requester).map_err(|_|StorageError::Conversion("invalid starter requester".into()))?;
+                let state:Option<String>=sqlx::query_scalar(&sql("SELECT state FROM invites_issued WHERE invitee_pubkey=? AND state IN ('opening','accepted','revoked') ORDER BY CASE WHEN state='revoked' THEN 1 ELSE 0 END LIMIT 1"))
+                    .bind(peer).fetch_optional(&mut **tx).await?;
+                Ok(state.map(|state|if state=="revoked" {"not_invited"} else {"already_served"}))
             }
             pub async fn update(pool: &sqlx::Pool<$db>, update: StarterUpdate, now: Option<i64>) -> Result<StarterOutcome,StorageError> {
                 let mut tx=pool.begin().await?;
@@ -266,12 +308,30 @@ macro_rules! backend {
                             else if c.inflight_count>=limits.max_concurrent_opens {Some("hub_busy")}
                             else if grant.capacity_sats<=0 || c.committed_sats.checked_add(grant.capacity_sats).is_none_or(|v|v>limits.lifetime_budget_sats) {Some("budget_exhausted")}
                             else {None};
-                            if let Some(reason)=reason {grant.state="refused".into();grant.reason=Some(reason.into());grant.retry_after_unix=match reason {"daily_cap_reached"=>Some((now/86400+1)*86400),"hub_busy"=>Some(now+600),_=>None};}
+                            let mut hour=None;
+                            let reason=match reason {
+                                None if grant.uninvited() => if limits.max_uninvited_opens_per_hour<=0 {Some("not_invited")}
+                                    else if let Some(settled)=settled_invite(&mut tx,&grant.requester_node_id).await? {Some(settled)}
+                                    else {
+                                        let admitted:Vec<i64>=sqlx::query_scalar(&sql("SELECT created_at FROM starter_grants WHERE invite_id=? AND created_at>? AND (state<>'refused' OR attempts>0) ORDER BY created_at"))
+                                            .bind(UNINVITED).bind(now-UNINVITED_WINDOW_SECS).fetch_all(&mut *tx).await?;
+                                        hour=uninvited_retry(&admitted,limits.max_uninvited_opens_per_hour);
+                                        hour.map(|_|"rate_limited")
+                                    },
+                                reason=>reason,
+                            };
+                            if let Some(reason)=reason {grant.state="refused".into();grant.reason=Some(reason.into());grant.retry_after_unix=match reason {"daily_cap_reached"=>Some((now/86400+1)*86400),"hub_busy"=>Some(now+600),"rate_limited"=>hour,_=>None};}
+                        }
+                        // Ids cost nothing to make, so a refusal without an invite leaves no row.
+                        if grant.uninvited() && grant.state=="refused" {
+                            out.reason=grant.reason;out.retry_after_unix=grant.retry_after_unix;
+                            tx.commit().await?;return Ok(out);
                         }
                         // Only the newest refusal is useful for the requester throttle.
-                        // Never prune a reservation or dispatch evidence from a live grant.
-                        sqlx::query(&sql("DELETE FROM starter_grants WHERE requester_node_id=? AND state='refused'"))
-                            .bind(&grant.requester_node_id).execute(&mut *tx).await?;
+                        // Never prune a reservation or dispatch evidence from a live grant, nor an
+                        // admission without an invite while it still counts in the hour.
+                        sqlx::query(&sql("DELETE FROM starter_grants WHERE requester_node_id=? AND state='refused' AND NOT (invite_id=? AND attempts>0 AND created_at>?)"))
+                            .bind(&grant.requester_node_id).bind(UNINVITED).bind(now-UNINVITED_WINDOW_SECS).execute(&mut *tx).await?;
                         grant.utc_day=day.clone();
                         // ON CONFLICT covers partial-index races as well as PKs;
                         // it does not abort a Postgres transaction with a 500.
@@ -283,12 +343,28 @@ macro_rules! backend {
                     StarterUpdate::Claim {id,operation} => {
                         if id!=operation.operation_id {return Err(StorageError::Conversion("starter operation id mismatch".into()));}
                         let admitted:Option<StarterGrant>=sqlx::query_as(&sql("SELECT * FROM starter_grants WHERE request_id=? AND state='admitted'")).bind(&id).fetch_optional(&mut *tx).await?;
-                        if let Some(grant)=admitted {
+                        if let Some(mut grant)=admitted {
+                            if grant.uninvited() {
+                                if let Some(reason)=settled_invite(&mut tx,&grant.requester_node_id).await? {
+                                    sqlx::query(&sql("UPDATE starter_grants SET state='refused',reason=?,updated_at=? WHERE request_id=?")).bind(reason).bind(now).bind(&id).execute(&mut *tx).await?;
+                                    recount(&mut tx,&day).await?;
+                                    tx.commit().await?;
+                                    return Ok(StarterOutcome{reason:Some(reason.into()),..Default::default()});
+                                }
+                                // Invited after it asked: this open spends that invite.
+                                let peer=hex::decode(&grant.requester_node_id).map_err(|_|StorageError::Conversion("invalid starter requester".into()))?;
+                                let invite:Option<Vec<u8>>=sqlx::query_scalar(&sql("SELECT id FROM invites_issued WHERE invitee_pubkey=? AND state='pending' AND expiry_unix>? ORDER BY created_at DESC LIMIT 1"))
+                                    .bind(peer).bind(now).fetch_optional(&mut *tx).await?;
+                                if let Some(invite)=invite {
+                                    grant.invite_id=uuid::Uuid::from_slice(&invite).map_err(|_|StorageError::Conversion("invalid invite id".into()))?.to_string();
+                                    sqlx::query(&sql("UPDATE starter_grants SET invite_id=? WHERE request_id=?")).bind(&grant.invite_id).bind(&id).execute(&mut *tx).await?;
+                                }
+                            }
                             let invite=uuid::Uuid::parse_str(&grant.invite_id).map_err(|_|StorageError::Conversion("invalid starter invite id".into()))?;
                             // Compete with ONB5's pending->opening CAS in this
                             // transaction. A grant alone never permits two openers.
-                            let reserved=sqlx::query(&sql("UPDATE invites_issued SET state='opening',accepted_at=? WHERE id=? AND expiry_unix>? AND (state='pending' OR (state='opening' AND ?>0))"))
-                                .bind(now).bind(invite.as_bytes().as_slice()).bind(now).bind(grant.attempts).execute(&mut *tx).await?.rows_affected();
+                            let reserved=if grant.uninvited() {1} else {sqlx::query(&sql("UPDATE invites_issued SET state='opening',accepted_at=? WHERE id=? AND expiry_unix>? AND (state='pending' OR (state='opening' AND ?>0))"))
+                                .bind(now).bind(invite.as_bytes().as_slice()).bind(now).bind(grant.attempts).execute(&mut *tx).await?.rows_affected()};
                             if reserved==0 {
                                 sqlx::query(&sql("UPDATE starter_grants SET state='refused',reason='already_served',updated_at=? WHERE request_id=?")).bind(now).bind(&id).execute(&mut *tx).await?;
                                 recount(&mut tx,&day).await?;
@@ -302,7 +378,7 @@ macro_rules! backend {
                     }
                     StarterUpdate::CancelInvalidInvite {id} => {
                         let admitted:Option<StarterGrant>=sqlx::query_as(&sql("SELECT * FROM starter_grants WHERE request_id=? AND state='admitted' AND NOT EXISTS (SELECT 1 FROM channel_open_operations WHERE operation_id=starter_grants.open_operation_id)")).bind(&id).fetch_optional(&mut *tx).await?;
-                        if let Some(grant)=admitted {
+                        if let Some(grant)=admitted.filter(|grant|!grant.uninvited()) {
                             let invite=uuid::Uuid::parse_str(&grant.invite_id).map_err(|_|StorageError::Conversion("invalid starter invite id".into()))?;
                             let valid:Option<i32>=sqlx::query_scalar(&sql("SELECT 1 FROM invites_issued WHERE id=? AND expiry_unix>? AND (state='pending' OR (state='opening' AND ?>0))"))
                                 .bind(invite.as_bytes().as_slice()).bind(now).bind(grant.attempts).fetch_optional(&mut *tx).await?;
@@ -311,6 +387,20 @@ macro_rules! backend {
                             }
                         }
                         Some(id)
+                    }
+                    StarterUpdate::ExpireUninvited {max_age_secs,allowed} => {
+                        // `attempts` marks a refusal that was admitted first, so it stays counted
+                        // in the hour: asking and leaving is not a free way to try again.
+                        let (reason,retry,before)=if allowed {("ln_peer_not_connected",Some(now+600),now-max_age_secs)} else {("not_invited",None,now)};
+                        sqlx::query(&sql("UPDATE starter_grants SET state='refused',reason=?,retry_after_unix=?,attempts=CASE WHEN attempts>0 THEN attempts ELSE 1 END,updated_at=? WHERE invite_id=? AND state='admitted' AND created_at<=? AND NOT EXISTS (SELECT 1 FROM channel_open_operations WHERE operation_id=starter_grants.open_operation_id)"))
+                            .bind(reason).bind(retry).bind(now).bind(UNINVITED).bind(before).execute(&mut *tx).await?;
+                        let stuck="request_id IN (SELECT operation_id FROM channel_open_operations WHERE created_at<=?)";
+                        let before=(now-max_age_secs).saturating_mul(1000);
+                        sqlx::query(&sql(&format!("UPDATE channel_open_operations SET state='uncertain',last_error='slot_time_limit',updated_at=? WHERE state='pending' AND created_at<=? AND operation_id IN (SELECT request_id FROM starter_grants WHERE invite_id=? AND state='opening' AND {stuck})")))
+                            .bind(now*1000).bind(before).bind(UNINVITED).bind(before).execute(&mut *tx).await?;
+                        sqlx::query(&sql(&format!("UPDATE starter_grants SET state='resolved',reason='slot_time_limit',updated_at=? WHERE invite_id=? AND state='opening' AND {stuck}")))
+                            .bind(now).bind(UNINVITED).bind(before).execute(&mut *tx).await?;
+                        None
                     }
                     StarterUpdate::NonDispatch {id,reason,terminal} => {
                         // Only pending operations can carry live-dispatch proof.

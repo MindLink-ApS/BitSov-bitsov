@@ -11,6 +11,7 @@
 //! 4. Bidirectional encrypted message exchange
 //! 5. Graceful disconnect or TCP drop
 
+mod awake;
 mod connection;
 mod control_reply;
 use control_reply::Connection;

@@ -18,6 +18,7 @@ fn limits() -> StarterLimits {
         max_opens_per_day: 20,
         max_concurrent_opens: 100,
         lifetime_budget_sats: 10_000_000,
+        max_uninvited_opens_per_hour: 0,
     }
 }
 async fn admit(db: &dyn Storage, n: u32, now: i64) -> StarterOutcome {
@@ -458,6 +459,7 @@ async fn postgres_starter_migration_caps_and_identity_races() {
             .count(),
         1
     );
+    uninvited_grants(&a, &b).await;
     drop(a);
     drop(b);
     sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
@@ -545,6 +547,7 @@ async fn indexed_starter_pages_skip_terminal_history_without_losing_work() {
                     max_opens_per_day: 500,
                     max_concurrent_opens: 500,
                     lifetime_budget_sats: 50_000_000,
+                    max_uninvited_opens_per_hour: 0,
                 },
             },
             Some(10),
@@ -665,4 +668,130 @@ async fn indexed_starter_pages_skip_terminal_history_without_losing_work() {
         assert!(plan.iter().any(|r|r.3.contains(index)), "{plan:?}");
         assert!(!plan.iter().any(|r|r.3.contains("USE TEMP B-TREE")), "{plan:?}");
     }
+}
+
+/// The rules for grants without an invite, the same in both databases.
+async fn uninvited_grants(a: &dyn Storage, b: &dyn Storage) {
+    const T: i64 = 1_900_000_000;
+    let limits = StarterLimits {
+        max_opens_per_day: 100,
+        max_concurrent_opens: 1000,
+        lifetime_budget_sats: 1_000_000_000,
+        max_uninvited_opens_per_hour: 2,
+    };
+    let ask = |n: u8, now: i64, limits: StarterLimits| {
+        let grant = StarterGrant::new(
+            format!("open-{n}-{now}"),
+            hex::encode([n; 32]),
+            format!("open-key-{n}"),
+            "regtest".into(),
+            UNINVITED.into(),
+            50_000,
+            5_000,
+            now,
+        );
+        (StarterUpdate::Admit { grant, limits }, Some(now))
+    };
+    let (update, now) = ask(
+        200,
+        T,
+        StarterLimits {
+            max_uninvited_opens_per_hour: 0,
+            ..limits.clone()
+        },
+    );
+    let shut = a.starter_update(update, now).await.unwrap();
+    assert_eq!(shut.reason.as_deref(), Some("not_invited"));
+    assert!(shut.grant.is_none());
+    // Two connections race for the last place of the hour: one gets it.
+    let (update, now) = ask(201, T, limits.clone());
+    assert!(a
+        .starter_update(update, now)
+        .await
+        .unwrap()
+        .reason
+        .is_none());
+    let ((x, at), (y, _)) = (
+        ask(202, T + 1, limits.clone()),
+        ask(203, T + 1, limits.clone()),
+    );
+    let (x, y) = tokio::join!(a.starter_update(x, at), b.starter_update(y, at));
+    let results = [x.unwrap(), y.unwrap()];
+    assert_eq!(results.iter().filter(|r| r.reason.is_none()).count(), 1);
+    let refused = results.iter().find(|r| r.reason.is_some()).unwrap();
+    assert_eq!(refused.reason.as_deref(), Some("rate_limited"));
+    assert_eq!(refused.retry_after_unix, Some(T + 3600));
+    let of = |grants: Vec<StarterGrant>| {
+        grants
+            .into_iter()
+            .filter(StarterGrant::uninvited)
+            .collect::<Vec<_>>()
+    };
+    let grants = of(a.starter_grants().await.unwrap());
+    assert_eq!(grants.len(), 2, "a refusal leaves no row");
+    // One is dispatched and stays without an answer, the other never gets that far.
+    let id = format!("open-201-{T}");
+    let operation =
+        konsensus_storage::ChannelOpenOperation::pending(id.clone(), "hash".into(), b"{}".to_vec());
+    let claim = StarterUpdate::Claim {
+        id: id.clone(),
+        operation,
+    };
+    assert!(a.starter_update(claim, Some(T + 2)).await.unwrap().claimed);
+    let expire = |now| {
+        (
+            StarterUpdate::ExpireUninvited {
+                max_age_secs: 600,
+                allowed: true,
+            },
+            Some(now),
+        )
+    };
+    let (update, now) = expire(T + 600);
+    a.starter_update(update, now).await.unwrap();
+    assert!(of(a.starter_grants().await.unwrap())
+        .iter()
+        .all(|g| g.state != "refused" && g.state != "resolved"));
+    let before = a.starter_counters().await.unwrap();
+    let (update, now) = expire(T + 602);
+    a.starter_update(update, now).await.unwrap();
+    let after = a.starter_counters().await.unwrap();
+    assert_eq!(before.inflight_count - after.inflight_count, 2);
+    assert_eq!(
+        before.committed_sats - after.committed_sats,
+        50_000,
+        "only the one never dispatched is refunded"
+    );
+    let grants = of(a.starter_grants().await.unwrap());
+    assert_eq!(
+        grants.iter().find(|g| g.request_id == id).unwrap().state,
+        "resolved"
+    );
+    assert!(grants
+        .iter()
+        .any(|g| g.state == "refused" && g.attempts == 1));
+    let operation = a.get_channel_open_operation(&id).await.unwrap().unwrap();
+    assert_eq!(operation.state, "uncertain");
+    // Both still count in the hour, and no longer after it.
+    let (update, now) = ask(204, T + 700, limits.clone());
+    assert_eq!(
+        b.starter_update(update, now)
+            .await
+            .unwrap()
+            .reason
+            .as_deref(),
+        Some("rate_limited")
+    );
+    let (update, now) = ask(204, T + 3602, limits.clone());
+    assert!(b
+        .starter_update(update, now)
+        .await
+        .unwrap()
+        .reason
+        .is_none());
+}
+#[tokio::test]
+async fn uninvited_grants_are_capped_by_the_hour_and_expire() {
+    let db = SqliteStorage::in_memory().await.unwrap();
+    uninvited_grants(&db, &db).await;
 }

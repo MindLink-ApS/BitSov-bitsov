@@ -87,7 +87,7 @@ pub(crate) struct SessionHandlerDeps {
     pub ws_delivery_tx: broadcast::Sender<Arc<WsDeliveryStatus>>,
     pub pending_tx: tokio::sync::mpsc::Sender<NodeId>,
     pub starter_newcomer_tx: Option<mpsc::Sender<(NodeId, Frame)>>,
-    pub starter_hub_tx: Option<mpsc::Sender<(NodeId, Frame)>>,
+    pub starter_hub_tx: Option<crate::onboarding::starter_hub::StarterDoor>,
     pub auto_channel_tx: mpsc::Sender<AutoChannelEvent>,
     pub shutdown_rx: watch::Receiver<bool>,
 }
@@ -465,7 +465,11 @@ async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Durat
                 let event = admit_session_peer_prices(event, &session_manager).await;
                 // Unprivileged frames refused here never reach the per-arm
                 // `!privileged` guards below; those stay as defense in depth.
-                if refuse_unpaid_control(&event, audit_log.membrane()) {
+                // The one exception: a starter request, when this hub's operator serves
+                // boxes without an invite. The hub worker holds their limits.
+                let uninvited_starter = matches!(&event, ControlEvent::StarterRequestReceived { privileged: false, .. })
+                    && starter_hub_tx.as_ref().is_some_and(|door| door.uninvited);
+                if !uninvited_starter && refuse_unpaid_control(&event, audit_log.membrane()) {
                     if let ControlEvent::StarterRequestReceived { peer_id, .. } = &event {
                         let _ = transport.disconnect(peer_id).await;
                     }
@@ -748,13 +752,9 @@ async fn run_inner(deps: SessionHandlerDeps, route_hop_reshare: std::time::Durat
                     }
 
                     ControlEvent::StarterRequestReceived {peer_id,frame,privileged} => {
-                        if privileged {
-                            if let Some(tx) = &starter_hub_tx {
-                                if let Err(error) = tx.try_send((peer_id, frame)) {
-                                    let reason = match error {
-                                        mpsc::error::TrySendError::Full(_) => "queue_full",
-                                        mpsc::error::TrySendError::Closed(_) => "worker_unavailable",
-                                    };
+                        if privileged || uninvited_starter {
+                            if let Some(door) = &starter_hub_tx {
+                                if let Err(reason) = door.offer(peer_id, frame, privileged) {
                                     metrics::counter!("konsensus_starter_requests_total", "result"=>"refused").increment(1);
                                     metrics::counter!("konsensus_starter_refusals_total", "reason"=>reason).increment(1);
                                     // Do not silently drop or await space behind a
