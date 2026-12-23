@@ -27,6 +27,12 @@ also live on the corresponding GitHub pre-release pages.
   (`parent_mismatch`) before any data is touched. A node in first-run setup or
   waiting for its password, on the terminal or from a device, ends too. Unix
   only. Without the flag nothing changes.
+- The status screens no longer cancel a slow block height read. `/health` and
+  `/status` still answer within a second, but the read now runs to its end and
+  the next poll finds the height. Before, a source that needed longer than a
+  second never got the height shown, and after an HTTP 429 the cancelled reads
+  could hold wallet and Lightning sync back until the node was no longer ready.
+  Payments read the chain tip as before.
 - A node whose console pipe has no reader any more (its launcher crashed) still
   shuts down in order. Before, its next log line could panic, also in the middle
   of a shutdown, before Lightning state was saved the ordinary way.
