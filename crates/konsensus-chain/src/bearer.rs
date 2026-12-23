@@ -588,6 +588,7 @@ impl HttpTransport for BearerFailover {
         // Zero-delay endpoints just failed for another reason (e.g. OAuth).
         self.endpoints
             .iter()
+            .filter(|endpoint| endpoint.usable())
             .map(|endpoint| endpoint.limiter.retry_delay())
             .filter(|delay| !delay.is_zero())
             .min()
@@ -604,8 +605,8 @@ impl HttpTransport for BearerFailover {
         });
         sources
     }
-    fn several(&self) -> bool {
-        self.endpoints.len() > 1
+    fn configured(&self) -> usize {
+        self.endpoints.len()
     }
     fn wrong_network(&self, source: usize) {
         let Some(endpoint) = self.endpoints.get(source) else {

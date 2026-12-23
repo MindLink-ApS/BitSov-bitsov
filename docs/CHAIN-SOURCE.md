@@ -144,8 +144,9 @@ sources for as long as it runs, not only at start:
   ask: if both have failed, they are still asked, so a computer that was offline
   is ready soon after its network returns.
 - **One source per sync:** a wallet sync never mixes answers from two sources.
-- **Right network, each time:** before a source serves a sync that the other one
-  served last, it shows its network again, within five seconds. One without an
+- **Right network, each time:** before a source serves a sync when the other one
+  completed the last, it shows its network again, within five seconds. Attempts
+  that failed in between do not count. One without an
   answer is not used that time. One on another network is not used again until
   the node restarts.
 - **No step back:** before a source serves a sync that the other one served
@@ -154,7 +155,9 @@ sources for as long as it runs, not only at start:
   readiness never rests on older chain data than before.
 - **Payments just sent:** a transaction that the first sync on another source
   does not find is kept; a second sync there decides. A transaction counts as
-  absent only when every source in use says so.
+  absent only when both configured sources say so. While one of them is down, not
+  yet verified or on another network, nothing counts as absent: reserved coins
+  stay reserved and a closed channel's balance is not dropped.
 - **Broadcasts:** a transaction one source does not accept goes to the other at
   once. An answer that it is already known counts as accepted.
 - **Both limited:** the node reports not ready and asks each source once per

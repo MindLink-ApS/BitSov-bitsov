@@ -432,6 +432,12 @@ mod tests {
         assert_eq!(visibility_polls, 2);
     }
     fn restarted_reservations() -> (tempfile::TempDir, Arc<ldk_node::Node>) {
+        restarted_reservations_with(|_| {})
+    }
+
+    fn restarted_reservations_with(
+        chain_source: impl FnOnce(&mut ldk_node::Builder),
+    ) -> (tempfile::TempDir, Arc<ldk_node::Node>) {
         use bitcoin::{
             absolute::LockTime, transaction::Version, Amount, ScriptBuf, Transaction, TxIn, TxOut,
         };
@@ -460,6 +466,7 @@ mod tests {
             std::fs::write(rows.join(tx.compute_txid().to_string()), row).unwrap();
         }
         std::fs::write(rows.join("malformed"), [9]).unwrap();
+        chain_source(&mut builder);
         (dir, Arc::new(builder.build_with_fs_store().unwrap()))
     }
 
@@ -544,6 +551,83 @@ mod tests {
         reconcile_local_spends(&node, &chain, &mut cursor).await;
         assert_eq!(node.local_spend_reservations().len(), 3);
         assert!(node.local_spend_reservations().iter().all(|row| row.last_seen_at.is_none()));
+    }
+
+    /// Two real sources that both answer "not found". That frees coins and drops
+    /// a balance only while both may be asked: with one or both out of use, or
+    /// one that has not shown its network yet, nothing is proven.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn absence_needs_every_configured_source() {
+        use konsensus_chain::bearer::BearerFailover;
+        use konsensus_core::traits::lightning::LightningProvider;
+        let mut urls = Vec::new();
+        for _ in 0..2 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            urls.push(format!("http://{}", listener.local_addr().unwrap()));
+            let app = axum::Router::new()
+                .fallback(|| async { (axum::http::StatusCode::NOT_FOUND, "not found") });
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        }
+        for (verified, banned, proven) in [
+            ([true, true], vec![], true),
+            ([true, false], vec![], false),
+            ([false, true], vec![], false),
+            ([true, true], vec![0], false),
+            ([true, true], vec![1], false),
+            ([true, true], vec![0, 1], false),
+        ] {
+            let case = format!("verified {verified:?}, on another network {banned:?}");
+            let node = || {
+                let transport =
+                    BearerFailover::without_credentials(&urls[0], &urls[1], verified).unwrap();
+                for source in &banned {
+                    transport.mismatched(&urls[*source]);
+                }
+                restarted_reservations_with(|builder| {
+                    builder.set_chain_source_esplora_with_transport(
+                        urls[0].clone(),
+                        None,
+                        transport,
+                    );
+                })
+            };
+
+            // The owner asks to release one reservation.
+            let (_dir, released) = node();
+            let provider = crate::ldk::LdkProvider::from_node(released.clone());
+            let txid = released.local_spend_reservations()[0].txid;
+            let result = provider.release_local_spend(&txid.to_string()).await;
+            assert_eq!(result.is_ok(), proven, "{case}");
+            let left = released.local_spend_reservations().len();
+            assert_eq!(left, if proven { 2 } else { 3 }, "{case}");
+
+            // The regular pass, for reservations older than 24 hours.
+            let (_dir, reconciled) = node();
+            let chain = ChainVisibility {
+                node: reconciled.clone(),
+                bitcoind: None,
+                electrum: None,
+            };
+            reconcile_local_spends(&reconciled, &chain, &mut ReconcileCursor::default()).await;
+            let left = reconciled.local_spend_reservations().len();
+            assert_eq!(left, if proven { 0 } else { 3 }, "{case}");
+
+            // A closed channel's balance.
+            let mut balances = crate::balance::tests::balances();
+            balances.lightning_balances = vec![crate::balance::tests::on_close()];
+            let result = crate::balance::verify_closed_funding(
+                &mut balances,
+                &Default::default(),
+                |_| async {
+                    let present = reconciled.funding_present(txid).await;
+                    present.map_err(|error| LightningError::Backend(error.to_string()))
+                },
+            )
+            .await;
+            assert_eq!(result.is_ok(), proven, "{case}");
+            let left = balances.lightning_balances.len();
+            assert_eq!(left, if proven { 0 } else { 1 }, "{case}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -49,7 +49,7 @@ that rejects its RPC credentials. No request, retry or error behavior changes.
 ## Several sources (2026-12-22)
 
 `HttpTransport` gains `sources` (the usable sources, best first; default one),
-`several` (more than one is configured; default false), `finished` (work on a
+`configured` (how many there are, usable or not; default one), `finished` (work on a
 source ended; default no-op) and `wrong_network` (never use a source again;
 default no-op). `src/source.rs` (new) binds
 every request made on a task to one source with a Tokio task-local, because the

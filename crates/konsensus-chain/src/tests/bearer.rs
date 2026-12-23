@@ -1186,7 +1186,30 @@ async fn plain_source_on_another_network_is_never_asked_again() {
         assert!(ask(&transport, one).await.is_err());
         assert!(post(&transport, one).await.is_err());
         assert!(wire.asked().is_empty());
+        // The count that "absent everywhere" needs does not shrink with them.
+        assert_eq!(transport.configured(), 2);
     }
+}
+
+/// A broadcast waits for the cooldown of a source it may use, not of another.
+#[tokio::test(start_paused = true)]
+async fn plain_broadcast_does_not_wait_for_a_source_on_another_network() {
+    let (one, two) = ("cool-1.invalid", "cool-2.invalid");
+    let (transport, wire) = plain(one, two, [true, true]);
+    wire.set(one, 429);
+    wire.set(two, 429);
+    assert!(ask(&transport, one).await.is_err());
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert_eq!(transport.retry_delay(), Duration::from_secs(6));
+    transport.wrong_network(0);
+    assert_eq!(transport.retry_delay(), Duration::from_secs(6));
+    transport.wrong_network(1);
+    assert_eq!(transport.retry_delay(), Duration::ZERO);
+    // And it ends at once with an error that is not tried again.
+    assert!(matches!(
+        post(&transport, one).await,
+        Err(esplora_client::Error::HttpResponse { status: 503, .. })
+    ));
 }
 
 /// A source banned while it is answering.

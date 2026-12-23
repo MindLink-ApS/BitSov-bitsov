@@ -1123,7 +1123,13 @@ with a single source, and a node without such a transport, sync as before.
   loses its confirmations closes the channel.
 - The first on-chain sync on another source ignores missing unconfirmed
   transactions (`evicted_ats`), which may not have reached it yet.
-- `funding_present`: false only if every source answers 404. One that does not
-  answer leaves the result unknown.
+- The source of the last *completed* sync stays the last one. A first source that
+  is tried again and fails does not make the other one new each time. If a failed
+  attempt moved the wallet's best block, the next source has to know that block,
+  also the last one.
+- `funding_present`: false only if every configured source answers 404. One that
+  does not answer, or may not be asked, leaves the result unknown, and so does
+  having none to ask. Its callers free reserved inputs, drop the balance of a
+  closed channel or hold back a claim only on false.
 
     cargo test --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_two_source_tests

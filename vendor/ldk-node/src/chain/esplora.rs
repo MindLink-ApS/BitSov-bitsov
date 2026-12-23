@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bdk_esplora::EsploraAsyncExt;
 use bitcoin::{FeeRate, Network, Script, Transaction, Txid};
 use esplora_client::AsyncClient as EsploraAsyncClient;
-use lightning::chain::{Confirm, Filter, WatchedOutput};
+use lightning::chain::{BestBlock, Confirm, Filter, WatchedOutput};
 use lightning::util::ser::Writeable;
 use lightning_transaction_sync::EsploraSyncClient;
 
@@ -35,6 +35,14 @@ use crate::{BuildError, Error, NodeMetrics};
 /// network it serves, and whether it knows the last synced block.
 const SOURCE_CHECK_TIMEOUT_SECS: u64 = 5;
 
+/// Which source, by transport index, completed a sync, and the wallet's best
+/// block after it. Fees have none.
+#[derive(Clone, Copy)]
+struct CompletedSync {
+	source: usize,
+	best: Option<BestBlock>,
+}
+
 pub(super) struct EsploraChainSource {
     live_transport: Option<Arc<dyn esplora_client::r#async::HttpTransport>>,
 	pub(super) sync_config: EsploraSyncConfig,
@@ -48,10 +56,10 @@ pub(super) struct EsploraChainSource {
 	config: Arc<Config>,
 	logger: Arc<Logger>,
 	node_metrics: Arc<RwLock<NodeMetrics>>,
-	/// The source of the last completed sync of each kind, by transport index.
-	onchain_source: Mutex<Option<usize>>,
-	lightning_source: Mutex<Option<usize>>,
-	fee_source: Mutex<Option<usize>>,
+	/// The last completed sync of each kind.
+	onchain_source: Mutex<Option<CompletedSync>>,
+	lightning_source: Mutex<Option<CompletedSync>>,
+	fee_source: Mutex<Option<CompletedSync>>,
 	/// Set for a running node. Absent in direct client tests, which are not local spends.
 	submission: Option<Arc<dyn crate::tx_broadcaster::SpendSubmission>>,
 }
@@ -146,37 +154,44 @@ impl EsploraChainSource {
     }
 
 	/// Run one whole sync on one source, and on the next one if it fails there.
-	/// `sync` is told when the source is not the one that served `last`. Such a
-	/// source first has to show its network, each time.
-	async fn on_one_source<F, Fut>(
-		&self, last: &Mutex<Option<usize>>, sync: F,
+	/// A source other than the one that completed the last sync first has to show
+	/// its network, and `sync` is told. The last one stays the last one, whatever
+	/// was tried in between, until another one completes a sync.
+	///
+	/// `best` is the wallet's best block. An attempt that failed may have moved
+	/// it, so then the next source has to know it too, also the last one.
+	async fn on_one_source<B, F, Fut>(
+		&self, last: &Mutex<Option<CompletedSync>>, best: B, sync: F,
 	) -> Result<(), Error>
 	where
+		B: Fn() -> Option<BestBlock>,
 		F: Fn(bool) -> Fut,
 		Fut: std::future::Future<Output = Result<(), Error>>,
 	{
 		let Some(transport) = self.live_transport.as_ref() else { return sync(false).await };
+		let several = transport.configured() > 1;
 		let mut tried = Vec::new();
+		// Also the answer when no source may be used.
 		let mut result = Err(Error::TxSyncFailed);
 		// Ask again after each attempt: a failure changes the order.
 		while let Some(source) = transport.sources().into_iter().find(|s| !tried.contains(s)) {
 			tried.push(source);
-			let changed = last.lock().unwrap().map_or(transport.several(), |last| last != source);
-			if changed {
-				// Even if this attempt fails it may move the wallet to a newer
-				// block, so whichever source comes next is checked again.
-				*last.lock().unwrap() = None;
-			}
+			let completed = *last.lock().unwrap();
+			let changed = completed.map_or(several, |last| last.source != source);
+			let moved = several && completed.is_some_and(|last| last.best != best());
 			result = esplora_client::source::within(source, async {
 				if changed {
 					self.shows_our_network(transport.as_ref(), source).await?;
+				}
+				if let Some(best) = best().filter(|_| changed || moved) {
+					self.knows_our_tip(best).await?;
 				}
 				sync(changed).await
 			})
 			.await;
 			transport.finished(source, result.is_ok());
 			if result.is_ok() {
-				*last.lock().unwrap() = Some(source);
+				*last.lock().unwrap() = Some(CompletedSync { source, best: best() });
 				break;
 			}
 		}
@@ -186,7 +201,7 @@ impl EsploraChainSource {
 	/// Time for one sync, with its two questions, on each source in turn.
 	fn sync_deadline(&self, attempt_secs: u64) -> Duration {
 		match self.live_transport.as_ref() {
-			Some(transport) if transport.several() => {
+			Some(transport) if transport.configured() > 1 => {
 				let sources = transport.sources().len().max(1) as u32;
 				Duration::from_secs(attempt_secs + 2 * SOURCE_CHECK_TIMEOUT_SECS) * sources
 			},
@@ -223,7 +238,7 @@ impl EsploraChainSource {
 	/// wallet already synced to would make it look like a reorganisation, which
 	/// can close a channel, so it may not serve a sync. One that is ahead and
 	/// still lacks that block shows a real reorganisation.
-	async fn knows_our_tip(&self, best: lightning::chain::BestBlock) -> Result<(), Error> {
+	async fn knows_our_tip(&self, best: BestBlock) -> Result<(), Error> {
 		if best.height == 0 {
 			return Ok(());
 		}
@@ -251,7 +266,7 @@ impl EsploraChainSource {
 		let result = WalletSyncStatus::run(
 			&self.onchain_wallet_sync_status, self.sync_deadline(BDK_WALLET_SYNC_TIMEOUT_SECS),
 			Error::WalletOperationTimeout,
-			self.on_one_source(&self.onchain_source, |changed| {
+			self.on_one_source(&self.onchain_source, || Some(onchain_wallet.current_best_block()), |changed| {
 				self.sync_onchain_wallet_inner(Arc::clone(&onchain_wallet), changed)
 			}),
         ).await;
@@ -261,9 +276,6 @@ impl EsploraChainSource {
 	async fn sync_onchain_wallet_inner(
 		&self, onchain_wallet: Arc<Wallet>, source_changed: bool,
 	) -> Result<(), Error> {
-		if source_changed {
-			self.knows_our_tip(onchain_wallet.current_best_block()).await?;
-		}
 		// If this is our first sync, do a full scan with the configured gap limit.
 		// Otherwise just do an incremental sync.
 		let incremental_sync =
@@ -380,10 +392,10 @@ impl EsploraChainSource {
 		let result = WalletSyncStatus::run(
 			&self.lightning_wallet_sync_status, self.sync_deadline(LDK_WALLET_SYNC_TIMEOUT_SECS),
 			Error::TxSyncTimeout,
-			self.on_one_source(&self.lightning_source, |changed| {
+			self.on_one_source(&self.lightning_source, || Some(channel_manager.current_best_block()), |_| {
 				self.sync_lightning_wallet_inner(
 					Arc::clone(&channel_manager), Arc::clone(&chain_monitor),
-					Arc::clone(&output_sweeper), changed,
+					Arc::clone(&output_sweeper),
 				)
 			}),
         ).await;
@@ -392,11 +404,8 @@ impl EsploraChainSource {
 
 	async fn sync_lightning_wallet_inner(
 		&self, channel_manager: Arc<ChannelManager>, chain_monitor: Arc<ChainMonitor>,
-		output_sweeper: Arc<Sweeper>, source_changed: bool,
+		output_sweeper: Arc<Sweeper>,
 	) -> Result<(), Error> {
-		if source_changed {
-			self.knows_our_tip(channel_manager.current_best_block()).await?;
-		}
 		let sync_cman = Arc::clone(&channel_manager);
 		let sync_cmon = Arc::clone(&chain_monitor);
 		let sync_sweeper = Arc::clone(&output_sweeper);
@@ -457,7 +466,7 @@ impl EsploraChainSource {
 
 	pub(crate) async fn update_fee_rate_estimates(&self) -> Result<(), Error> {
 		// A start is tried again only after a fee error, so report one.
-		self.on_one_source(&self.fee_source, |_| self.update_fee_rate_estimates_inner())
+		self.on_one_source(&self.fee_source, || None, |_| self.update_fee_rate_estimates_inner())
 			.await
 			.map_err(|error| match error {
 				Error::TxSyncFailed => Error::FeerateEstimationUpdateFailed,
@@ -552,9 +561,11 @@ impl EsploraChainSource {
             };
         };
         // The source that took the transaction may be the one not answering
-        // now. It is absent only when every source in use says so.
-        let mut unknown = false;
-        for source in transport.sources() {
+        // now, or one this node may no longer ask. It is absent only when every
+        // configured source says so. With none to ask, nothing is known.
+        let sources = transport.sources();
+        let mut unknown = sources.is_empty() || sources.len() < transport.configured();
+        for source in sources {
             match esplora_client::source::within(source, self.esplora_client.get_tx_info(&txid)).await {
                 Ok(Some(_)) => return Ok(true),
                 Ok(None) => {},
@@ -1156,7 +1167,7 @@ mod bitsov_two_source_tests {
 			sources.retain(|source| !self.banned[*source].load(std::sync::atomic::Ordering::SeqCst));
 			sources
 		}
-		fn several(&self) -> bool { true }
+		fn configured(&self) -> usize { 2 }
 		fn wrong_network(&self, source: usize) {
 			self.banned[source].store(true, std::sync::atomic::Ordering::SeqCst);
 		}
@@ -1237,6 +1248,16 @@ mod bitsov_two_source_tests {
 			});
 		}
 		headers
+	}
+	/// An unconfirmed payment to this wallet.
+	fn incoming(f: &Fixture) -> Transaction {
+		let address = f.node.wallet.get_new_address().unwrap();
+		Transaction {
+			version: bitcoin::transaction::Version::TWO, lock_time: bitcoin::absolute::LockTime::ZERO,
+			input: vec![bitcoin::TxIn { previous_output: bitcoin::OutPoint::new(Txid::from_byte_array([7; 32]), 0),
+				sequence: bitcoin::Sequence::ZERO, ..Default::default() }],
+			output: vec![bitcoin::TxOut { value: bitcoin::Amount::from_sat(50_000), script_pubkey: address.script_pubkey() }],
+		}
 	}
 	/// What a source new to a sync is asked first, and then `next`.
 	fn proof_and(next: &str) -> [String; 3] {
@@ -1438,6 +1459,88 @@ mod bitsov_two_source_tests {
 	}
 
 	#[tokio::test]
+	async fn a_first_source_that_keeps_failing_does_not_make_the_other_one_new() {
+		let f = Fixture::new(headers(8, 0), headers(8, 0));
+		let tx = incoming(&f);
+		f.two.servers[0].lock().unwrap().tx = Some(tx.clone());
+		f.onchain().await.unwrap();
+		f.lightning().await.unwrap();
+		f.source().update_fee_rate_estimates().await.unwrap();
+		f.two.asked(0);
+		f.two.limit(0, Some(0));
+		let known = || f.node.wallet.get_unconfirmed_txids().contains(&tx.compute_txid());
+		let proof = |asked: &[String]| asked.iter().filter(|path| *path == "block-height/0").count();
+		for sync in 0..6 {
+			// Its pause is over each time: tried first, and fails.
+			f.two.prefer(0);
+			f.onchain().await.unwrap();
+			// Once as the last source, then as one that has to show its network.
+			assert_eq!(f.two.asked(0), [if sync == 0 { "blocks" } else { "block-height/0" }]);
+			let asked = f.two.asked(1);
+			assert_eq!(proof(&asked), usize::from(sync == 0), "{asked:?}");
+			assert_eq!(asked.iter().any(|path| path.ends_with("/status")), sync == 0, "{asked:?}");
+			// Kept by the first sync there, dropped by the second.
+			assert_eq!(known(), sync == 0);
+			f.two.prefer(0);
+			f.lightning().await.unwrap();
+			f.two.prefer(0);
+			f.source().update_fee_rate_estimates().await.unwrap();
+			assert_eq!(proof(&f.two.asked(1)), if sync == 0 { 2 } else { 0 });
+			f.two.asked(0);
+		}
+		// Back again, the first source is a new one: it has to show its network.
+		f.two.limit(0, None);
+		f.two.prefer(0);
+		f.onchain().await.unwrap();
+		assert_eq!(proof(&f.two.asked(0)), 1);
+		assert_eq!(f.two.asked(1), [""; 0]);
+	}
+
+	#[tokio::test]
+	async fn with_no_usable_source_every_sync_fails_and_asks_nothing() {
+		let f = Fixture::new(headers(8, 0), headers(8, 0));
+		f.lightning().await.unwrap();
+		f.onchain().await.unwrap();
+		f.source().update_fee_rate_estimates().await.unwrap();
+		let times = || {
+			let metrics = f.source().node_metrics.read().unwrap();
+			(metrics.latest_lightning_wallet_sync_timestamp, metrics.latest_onchain_wallet_sync_timestamp,
+				metrics.latest_fee_rate_cache_update_timestamp)
+		};
+		let before = times();
+		f.two.asked(0);
+		f.two.wrong_network(0);
+		f.two.wrong_network(1);
+		tokio::time::sleep(Duration::from_millis(1100)).await;
+		assert!(f.lightning().await.is_err());
+		assert!(f.onchain().await.is_err());
+		assert_eq!(f.source().update_fee_rate_estimates().await, Err(Error::FeerateEstimationUpdateFailed));
+		assert_eq!(times(), before, "nothing counts as synced");
+		assert_eq!((f.two.asked(0), f.two.asked(1)), (vec![], vec![]));
+	}
+
+	/// The claim of a closed channel whose funding is absent is not broadcast.
+	/// Only a full answer may stop one.
+	#[tokio::test]
+	async fn a_claim_is_held_back_only_when_every_source_was_asked() {
+		let funding = bitcoin::OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+		let claim = Transaction {
+			version: bitcoin::transaction::Version::TWO, lock_time: bitcoin::absolute::LockTime::ZERO,
+			input: vec![bitcoin::TxIn { previous_output: funding, ..Default::default() }], output: vec![],
+		};
+		for (banned, held_back) in [(vec![], true), (vec![0], false), (vec![1], false), (vec![0, 1], false)] {
+			let f = Fixture::new(headers(8, 0), headers(8, 0));
+			for source in &banned { f.two.wrong_network(*source); }
+			let kept = super::super::broadcast::eligible_package(
+				vec![claim.clone()], &std::collections::HashSet::from([funding]),
+				|id| f.node.chain_source.funding_present(id),
+			).await;
+			assert_eq!(kept.is_empty(), held_back, "on another network: {banned:?}");
+			for source in banned { assert_eq!(f.two.asked(source), [""; 0]); }
+		}
+	}
+
+	#[tokio::test]
 	async fn a_change_of_source_waits_for_the_proof_of_its_network() {
 		for answered in [0, 1] {
 			let f = Fixture::new(headers(8, 0), headers(9, 0));
@@ -1458,13 +1561,7 @@ mod bitsov_two_source_tests {
 	#[tokio::test]
 	async fn a_payment_one_source_has_not_seen_yet_is_not_forgotten() {
 		let f = Fixture::new(headers(8, 0), headers(8, 0));
-		let address = f.node.wallet.get_new_address().unwrap();
-		let tx = Transaction {
-			version: bitcoin::transaction::Version::TWO, lock_time: bitcoin::absolute::LockTime::ZERO,
-			input: vec![bitcoin::TxIn { previous_output: bitcoin::OutPoint::new(Txid::from_byte_array([7; 32]), 0),
-				sequence: bitcoin::Sequence::ZERO, ..Default::default() }],
-			output: vec![bitcoin::TxOut { value: bitcoin::Amount::from_sat(50_000), script_pubkey: address.script_pubkey() }],
-		};
+		let tx = incoming(&f);
 		f.two.servers[0].lock().unwrap().tx = Some(tx.clone());
 		let known = || f.node.wallet.get_unconfirmed_txids().contains(&tx.compute_txid());
 		f.onchain().await.unwrap();
@@ -1494,5 +1591,11 @@ mod bitsov_two_source_tests {
 		// The one that took it is down: unknown, never absent.
 		f.two.limit(0, Some(0));
 		assert!(f.source().funding_present(txid).await.is_err());
+		// The same for one that is no longer asked at all, and for both.
+		for banned in [vec![0], vec![1], vec![0, 1]] {
+			let f = Fixture::new(headers(8, 0), headers(8, 0));
+			for source in &banned { f.two.wrong_network(*source); }
+			assert_eq!(f.node.funding_present(txid).await, Err(Error::TxSyncFailed), "{banned:?}");
+		}
 	}
 }

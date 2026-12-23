@@ -46,8 +46,8 @@ pub trait HttpTransport: std::fmt::Debug + Send + Sync {
     /// The sources that may be used now, best first. Requests made inside
     /// [`crate::source::within`] go to the named one only.
     fn sources(&self) -> Vec<usize> { vec![0] }
-    /// Whether more than one source is configured, usable now or not.
-    fn several(&self) -> bool { false }
+    /// How many sources are configured, usable now or not.
+    fn configured(&self) -> usize { 1 }
     /// Work bound to `source` ended. One that failed is tried last for a while.
     fn finished(&self, _source: usize, _ok: bool) {}
     /// `source` serves another network: never use it again in this process.

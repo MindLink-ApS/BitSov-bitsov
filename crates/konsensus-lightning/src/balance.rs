@@ -129,7 +129,7 @@ pub(crate) fn breakdown(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bitcoin::hashes::Hash;
     use bitcoin::secp256k1::PublicKey;
@@ -138,7 +138,7 @@ mod tests {
     use ldk_node::{LightningBalance, PendingSweepBalance};
     use std::str::FromStr;
 
-    fn balances() -> BalanceDetails {
+    pub(crate) fn balances() -> BalanceDetails {
         BalanceDetails {
             total_onchain_balance_sats: 100_000,
             spendable_onchain_balance_sats: 70_000,
@@ -154,7 +154,7 @@ mod tests {
             .unwrap()
     }
 
-    fn on_close() -> LightningBalance {
+    pub(crate) fn on_close() -> LightningBalance {
         LightningBalance::ClaimableOnChannelClose {
             channel_id: ChannelId([1; 32]),
             counterparty_node_id: counterparty(),
