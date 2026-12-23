@@ -63,7 +63,7 @@ pub struct WsDeliveryStatus {
     pub reason: Option<String>,
 }
 
-/// Volatile message state owned by one node. AppState clones share this state;
+/// Volatile message and status state owned by one node. AppState clones share this state;
 /// independently constructed nodes and restarted nodes start with empty caches.
 #[derive(Default)]
 pub struct MessageRuntime {
@@ -76,6 +76,8 @@ pub struct MessageRuntime {
     pub(crate) held_admission: tokio::sync::Mutex<()>,
     /// Sends waiting now for a session that cannot send yet, per contact.
     pub(crate) session_waits: Mutex<HashMap<NodeId, usize>>,
+    /// The one block height read the status polls share.
+    pub(crate) shown_height: crate::shown_height::ShownHeight,
 }
 
 /// Shared state for the API server.
