@@ -53,6 +53,10 @@ there.
 `starter_hub_requires_lightning_settings` unless `[lightning]` has
 `hub_only_channels = false` and `forward_to_private_channels = true` (#816). Set
 both before the upgrade.
+The new `admit_without_invite` (#833) is off by default; a hub that sets it, or
+`max_uninvited_opens_per_hour` or `uninvited_slot_minutes`, must remove them
+before an older binary reads the config. The default `max_concurrent_opens` is
+now 8 (was 4): set 4 to keep the earlier limit.
 
 **Three days' pause after a change of owner key.** Adding or removing an owner
 device key after setup now also stops every approved invoice payment for three
