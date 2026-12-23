@@ -2883,9 +2883,10 @@ async fn start_esplora_with_retry(
 ) -> Result<(LdkNode, String, ldk_node::NodeStatus), LightningError> {
     let sync_config = config.esplora_sync_intervals.to_sync_config()?;
     const BUDGET: Duration = Duration::from_secs(60);
-    // LDK gives each source it may ask five seconds for its fees.
+    // LDK gives each source it may ask five seconds for its fees, and with two
+    // of them five more to show its network.
     let both = auth_transport.as_ref().is_some_and(|t| t.can_switch());
-    let fee_window = Duration::from_secs(if both { 10 } else { 5 });
+    let fee_window = Duration::from_secs(if both { 20 } else { 5 });
     const DELAYS: [u64; 4] = [2, 4, 8, 8];
     let mut node = None;
     let mut attempts = 0;
@@ -3024,8 +3025,9 @@ pub(crate) enum SourceProbe {
     Esplora {
         urls: Vec<String>,
         primary: Option<Arc<konsensus_chain::bearer::BearerFailover>>,
-        /// Failover over `urls` without credentials. A URL that shows the
-        /// configured network only now is admitted to it.
+        /// What LDK reads through. A URL that shows another network is taken
+        /// out of it for good. Without credentials, one that shows the
+        /// configured network only now is admitted.
         failover: Option<Arc<konsensus_chain::bearer::BearerFailover>>,
     },
 }
@@ -3065,18 +3067,21 @@ impl SourceProbe {
                     primary.as_deref(),
                 )
                 .await;
+                if let Some(failover) = failover {
+                    // Before anything else: LDK's workers go on while money is
+                    // not ready, and must not read the other chain.
+                    for (url, _) in urls.iter().zip(&result.mismatched).filter(|u| *u.1) {
+                        failover.mismatched(url);
+                    }
+                    for (url, _) in urls.iter().zip(&result.verified).filter(|u| *u.1) {
+                        failover.verified(url);
+                    }
+                }
                 match result.check {
                     konsensus_chain::NetworkCheck::Mismatch(mismatch) => {
                         konsensus_chain::NetworkCheck::Mismatch(mismatch)
                     }
-                    _ if result.verified.contains(&true) => {
-                        if let Some(failover) = failover {
-                            for (index, _) in result.verified.iter().enumerate().filter(|v| *v.1) {
-                                failover.verified(index);
-                            }
-                        }
-                        konsensus_chain::NetworkCheck::Verified
-                    }
+                    _ if result.verified.contains(&true) => konsensus_chain::NetworkCheck::Verified,
                     _ => konsensus_chain::NetworkCheck::Unavailable,
                 }
             }
@@ -3285,7 +3290,7 @@ pub(crate) fn esplora_watch_source(
                 .transpose()
                 .map_err(|e| LightningError::InvalidStartupConfig(e.to_string()))?,
             urls: install.urls,
-            failover: None,
+            failover: install.transport,
         },
         (None, true) => SourceProbe::Esplora {
             urls: install.urls,

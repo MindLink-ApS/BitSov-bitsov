@@ -324,6 +324,8 @@ pub struct EsploraUrlsCheck {
     pub check: NetworkCheck,
     /// Per URL, in order: answered on the configured network.
     pub verified: Vec<bool>,
+    /// Per URL, in order: answered on another network.
+    pub mismatched: Vec<bool>,
 }
 
 /// Bound on one identity request to an Esplora endpoint. Set on each
@@ -374,6 +376,7 @@ where
         return EsploraUrlsCheck {
             check: NetworkCheck::Unavailable,
             verified: vec![false; urls.len()],
+            mismatched: vec![false; urls.len()],
         };
     };
     let checks = urls.iter().enumerate().map(|(index, url)| {
@@ -399,12 +402,16 @@ where
             // leaves every other endpoint's answer in place.
             if let Ok(Ok(hash)) = tokio::time::timeout(per_endpoint, genesis).await {
                 // A wrong network latches in the gate; the result reports it.
-                let _ = gate.record(index, ReportedNetwork::from_genesis_hash(hash));
+                let reported = ReportedNetwork::from_genesis_hash(hash);
+                let _ = gate.record(index, reported);
+                return reported != ReportedNetwork::Known(expected);
             }
+            false
         }
     });
-    futures::future::join_all(checks).await;
+    let mismatched = futures::future::join_all(checks).await;
     EsploraUrlsCheck {
+        mismatched,
         check: gate.check(),
         verified: (0..urls.len())
             .map(|index| gate.is_verified(index))

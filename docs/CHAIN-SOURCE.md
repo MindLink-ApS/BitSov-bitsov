@@ -144,6 +144,10 @@ sources for as long as it runs, not only at start:
   ask: if both have failed, they are still asked, so a computer that was offline
   is ready soon after its network returns.
 - **One source per sync:** a wallet sync never mixes answers from two sources.
+- **Right network, each time:** before a source serves a sync that the other one
+  served last, it shows its network again, within five seconds. One without an
+  answer is not used that time. One on another network is not used again until
+  the node restarts.
 - **No step back:** before a source serves a sync that the other one served
   last, it must know the last synced block, or have a longer chain without it. A
   source that is a block behind waits until it has caught up. The node's
@@ -152,14 +156,16 @@ sources for as long as it runs, not only at start:
   does not find is kept; a second sync there decides. A transaction counts as
   absent only when every source in use says so.
 - **Broadcasts:** a transaction one source does not accept goes to the other at
-  once.
+  once. An answer that it is already known counts as accepted.
 - **Both limited:** the node reports not ready and asks each source once per
   cooldown.
 
 Only the two configured URLs are used, each only after it has shown the
 configured network. One that did not answer at start is not used until the
-60-second check sees it answer. That check now asks both; a source found on
-another network still stops the node's money for the rest of the run. The log
+60-second check sees it answer. That check now asks both. A source it finds on
+another network still stops the node's money for the rest of the run, and is read
+no more; the wallet goes on following the other source. With no source left, the
+wallet reads nothing. The log
 line about a switch names the source by its role; the existing 429 line names
 its host.
 

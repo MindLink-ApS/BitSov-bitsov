@@ -319,6 +319,21 @@ impl HttpTransport for BearerTransport {
 #[path = "tests/bearer.rs"]
 pub(crate) mod tests;
 
+/// Whether a source refused a broadcast only because it, or the chain, already
+/// has the transaction. The text is read here and never kept or logged.
+async fn already_known(response: Response) -> bool {
+    match crate::network::read_limited_text(response, 1024).await {
+        Ok(text) => [
+            "txn-already-known",
+            "txn-already-in-mempool",
+            "\"code\":-27",
+        ]
+        .iter()
+        .any(|reason| text.contains(reason)),
+        Err(_) => false,
+    }
+}
+
 /// How long a source that failed is tried last: doubled on each failure, from
 /// the first value up to the second.
 const FIRST_PAUSE: Duration = Duration::from_secs(10);
@@ -338,10 +353,17 @@ struct Endpoint {
     limiter: Arc<esplora_client::rate_limit::RateLimitedTransport>,
     /// Shown to be on the configured network. Never used before that.
     verified: std::sync::atomic::AtomicBool,
+    /// Seen on another network. Never used again in this process.
+    banned: std::sync::atomic::AtomicBool,
     pause: std::sync::Mutex<Pause>,
 }
 
 impl Endpoint {
+    fn usable(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        self.verified.load(Acquire) && !self.banned.load(Acquire)
+    }
+
     fn failed(&self) {
         let mut pause = self.pause.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
@@ -463,6 +485,7 @@ impl BearerFailover {
                 endpoints.push(Endpoint {
                     limiter: esplora_client::rate_limit::RateLimitedTransport::shared(&url),
                     verified: verified(endpoints.len()).into(),
+                    banned: false.into(),
                     pause: Default::default(),
                     url,
                 });
@@ -479,12 +502,26 @@ impl BearerFailover {
         }))
     }
 
-    /// The source at `index` has shown the configured network.
-    pub fn verified(&self, index: usize) {
-        if let Some(endpoint) = self.endpoints.get(index) {
-            endpoint
+    fn index_of(&self, url: &str) -> Option<usize> {
+        let url = reqwest::Url::parse(url).ok()?;
+        let url = url.as_str().trim_end_matches('/');
+        self.endpoints.iter().position(|e| e.url == url)
+    }
+
+    /// The source at `url` has shown the configured network. With credentials
+    /// the sources of a start stay as they are.
+    pub fn verified(&self, url: &str) {
+        if let (None, Some(index)) = (&self.primary, self.index_of(url)) {
+            self.endpoints[index]
                 .verified
                 .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// The source at `url` has shown another network.
+    pub fn mismatched(&self, url: &str) {
+        if let Some(index) = self.index_of(url) {
+            self.wrong_network(index);
         }
     }
 
@@ -558,11 +595,7 @@ impl HttpTransport for BearerFailover {
     }
     fn sources(&self) -> Vec<usize> {
         let mut sources: Vec<usize> = (0..self.endpoints.len())
-            .filter(|index| {
-                self.endpoints[*index]
-                    .verified
-                    .load(std::sync::atomic::Ordering::Acquire)
-            })
+            .filter(|index| self.endpoints[*index].usable())
             .collect();
         // Stable: the primary comes first among equals.
         sources.sort_by_key(|index| {
@@ -570,6 +603,23 @@ impl HttpTransport for BearerFailover {
             (endpoint.limiter.retry_delay(), endpoint.paused_for())
         });
         sources
+    }
+    fn several(&self) -> bool {
+        self.endpoints.len() > 1
+    }
+    fn wrong_network(&self, source: usize) {
+        let Some(endpoint) = self.endpoints.get(source) else {
+            return;
+        };
+        if !endpoint
+            .banned
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            tracing::error!(
+                source = if source == 0 { "primary" } else { "fallback" },
+                "an esplora source is on another network; not using it again"
+            );
+        }
     }
     fn finished(&self, source: usize, ok: bool) {
         match self.endpoints.get(source) {
@@ -602,7 +652,8 @@ impl HttpTransport for BearerFailover {
             let mut upstream_status = None;
             let sources = bound.map_or_else(|| self.sources(), |source| vec![source]);
             for &index in &sources {
-                let Some(endpoint) = self.endpoints.get(index) else {
+                // Work bound to a source ends with it: no answer after a ban.
+                let Some(endpoint) = self.endpoints.get(index).filter(|e| e.usable()) else {
                     continue;
                 };
                 if broadcast
@@ -622,6 +673,10 @@ impl HttpTransport for BearerFailover {
                     .limiter
                     .run(broadcast, || self.send(index, client.clone(), attempt))
                     .await;
+                // Banned while it answered: the answer is not used either.
+                if !endpoint.usable() {
+                    continue;
+                }
                 // Bound work reports its own end through `finished`.
                 let failed = || {
                     if bound.is_none() {
@@ -662,11 +717,16 @@ impl HttpTransport for BearerFailover {
                         rate_limited = true
                     }
                     Ok(response) => {
+                        let status = response.status();
                         // "Bad request" is an answer about the request.
-                        if response.status() != reqwest::StatusCode::BAD_REQUEST {
+                        if status != reqwest::StatusCode::BAD_REQUEST {
                             failed();
+                        } else if broadcast && already_known(response).await {
+                            self.failed
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(http::Response::new(String::new()).into());
                         }
-                        upstream_status.get_or_insert(response.status().as_u16());
+                        upstream_status.get_or_insert(status.as_u16());
                     }
                     _ => failed(),
                 }

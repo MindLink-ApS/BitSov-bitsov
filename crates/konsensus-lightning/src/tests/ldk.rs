@@ -2418,6 +2418,52 @@ async fn running_node_watches_only_the_selected_esplora_url() {
     unused_server.abort();
 }
 
+/// The watch finds a source on another network while the other one is fine.
+/// Money stops for good, and LDK's workers, which go on, must not read from the
+/// wrong one again. The same for either source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_node_takes_a_source_on_another_network_out_of_use() {
+    for wrong in [0, 1] {
+        let networks =
+            [0, 1].map(|_| Arc::new(std::sync::Mutex::new(Some(bitcoin::Network::Signet))));
+        let (first, server_1) = switchable_explorer(Arc::clone(&networks[0])).await;
+        let (second, server_2) = switchable_explorer(Arc::clone(&networks[1])).await;
+        let failover = konsensus_chain::bearer::BearerFailover::without_credentials(
+            &first,
+            &second,
+            [true, true],
+        )
+        .unwrap();
+        let install = EsploraInstall {
+            transport: Some(Arc::clone(&failover)),
+            urls: vec![first.clone(), second],
+            primary_in_use: false,
+        };
+        let interval = Duration::from_millis(50);
+        let watch = Arc::new(NetworkWatch::new(
+            bitcoin::Network::Signet,
+            esplora_watch_source(install, None, &first, first.clone()).unwrap(),
+            interval,
+        ));
+        let recheck = || async {
+            tokio::time::sleep(interval + Duration::from_millis(20)).await;
+            watch.poll();
+            settle(&watch).await;
+        };
+        recheck().await;
+        assert!(watch.poll() && failover.can_switch());
+        *networks[wrong].lock().unwrap() = Some(bitcoin::Network::Bitcoin);
+        recheck().await;
+        assert!(!watch.poll());
+        assert!(!failover.can_switch(), "the wrong one is out");
+        *networks[wrong].lock().unwrap() = Some(bitcoin::Network::Signet);
+        recheck().await;
+        assert!(!watch.poll() && !failover.can_switch(), "for good");
+        server_1.abort();
+        server_2.abort();
+    }
+}
+
 /// One Esplora endpoint answers slowly (within each request's bound) and the
 /// other accepts connections and never replies. Together they take longer
 /// than one check's bound, but the answer that came in is kept: the start

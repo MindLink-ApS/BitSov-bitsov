@@ -23,6 +23,7 @@ enum Mode {
 struct Source {
     url: String,
     mode: Arc<Mutex<Mode>>,
+    headers: Arc<Mutex<Vec<Header>>>,
     requests: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -33,14 +34,17 @@ impl Drop for Source {
     }
 }
 
-/// The signet genesis block and `tip` made-up blocks on it, ending now.
-fn chain(tip: u32) -> Vec<Header> {
-    let mut headers =
-        vec![bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Signet).header];
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as u32;
+/// The genesis block of `network` and `tip` made-up blocks on it, ending when
+/// this test program started: two sources must have the very same blocks.
+fn chain(network: bitcoin::Network, tip: u32) -> Vec<Header> {
+    static NOW: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let mut headers = vec![bitcoin::blockdata::constants::genesis_block(network).header];
+    let now = *NOW.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32
+    });
     for height in 1..=tip {
         let previous = headers[height as usize - 1];
         headers.push(Header {
@@ -102,7 +106,8 @@ fn answer(headers: &[Header], path: &str) -> Option<String> {
 }
 
 async fn source(mode: Mode) -> Source {
-    let headers = Arc::new(chain(20));
+    let headers = Arc::new(Mutex::new(chain(bitcoin::Network::Signet, 20)));
+    let served = Arc::clone(&headers);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let mode = Arc::new(Mutex::new(mode));
@@ -111,7 +116,7 @@ async fn source(mode: Mode) -> Source {
     let task = tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             let (headers, mode, requests) = (
-                Arc::clone(&headers),
+                Arc::clone(&served),
                 Arc::clone(&shared),
                 Arc::clone(&counted),
             );
@@ -142,7 +147,7 @@ async fn source(mode: Mode) -> Source {
                 let (status, body) = if limited {
                     ("429 Too Many Requests", "slow down".to_owned())
                 } else {
-                    match answer(&headers, path) {
+                    match answer(&headers.lock().unwrap(), path) {
                         Some(body) => ("200 OK", body),
                         None => ("404 Not Found", "not found".to_owned()),
                     }
@@ -162,6 +167,7 @@ async fn source(mode: Mode) -> Source {
     Source {
         url,
         mode,
+        headers,
         requests,
         task,
     }
@@ -344,4 +350,43 @@ async fn both_limited_at_start_stays_up_and_becomes_ready_by_itself() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     node.shutdown().await.unwrap();
+}
+
+/// Both sources show the right network at start. Later the second one serves
+/// another network with a longer chain, and then the first one goes away. The
+/// wallet must keep its chain: a reorganisation to the other one would take the
+/// confirmations from every channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fallback_that_changed_its_network_is_never_read() {
+    let (primary, fallback) = (source(Mode::Serve).await, source(Mode::Serve).await);
+    let dir = tempfile::tempdir().unwrap();
+    let provider = LdkProvider::new(config(&dir, &primary, &fallback))
+        .await
+        .unwrap();
+    assert!(ready_within(&provider, Duration::from_secs(15)).await);
+    let ours = provider.node().status().current_best_block;
+    assert_eq!(ours.height, 20);
+    *fallback.headers.lock().unwrap() = chain(bitcoin::Network::Bitcoin, 30);
+    *primary.mode.lock().unwrap() = Mode::Drop;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(45) {
+        let best = provider.node().status().current_best_block;
+        assert_eq!(best.block_hash, ours.block_hash, "read the other chain");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!provider.money_ready().await);
+    // The first source is back: LDK syncs again, still on our chain. Whether
+    // money is ready again is the network watch's decision, not tested here.
+    primary
+        .headers
+        .lock()
+        .unwrap()
+        .clone_from(&chain(bitcoin::Network::Signet, 21));
+    *primary.mode.lock().unwrap() = Mode::Serve;
+    let started = Instant::now();
+    while provider.node().status().current_best_block.height != 21 {
+        assert!(started.elapsed() < Duration::from_secs(90));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    provider.shutdown().await.unwrap();
 }

@@ -1109,7 +1109,7 @@ async fn plain_source_serves_nothing_before_its_network_is_verified() {
     assert!(ask(&transport, one).await.is_err());
     assert!(post(&transport, one).await.is_err());
     assert_eq!(wire.asked(), [one, one]);
-    transport.verified(1);
+    transport.verified(&format!("https://{two}/api/"));
     assert!(ask(&transport, one).await.is_ok());
     assert_eq!(wire.asked(), [two]);
     let (transport, wire) = plain(one, two, [false, true]);
@@ -1154,5 +1154,125 @@ fn plain_sources_refuse_urls_with_a_login_and_two_equal_ones() {
     ] {
         let error = BearerFailover::without_credentials(one, two, [true, true]).unwrap_err();
         assert!(!format!("{error:?} {error}").contains("pw"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plain_source_on_another_network_is_never_asked_again() {
+    let (one, two) = ("banned-1.invalid", "banned-2.invalid");
+    for (banned, left) in [(0, two), (1, one)] {
+        let (transport, wire) = plain(one, two, [true, true]);
+        transport.wrong_network(banned);
+        assert_eq!(transport.sources(), [1 - banned]);
+        // Neither a later good answer nor time brings it back.
+        for host in [one, two] {
+            transport.verified(&format!("https://{host}/api"));
+        }
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        ask(&transport, one).await.unwrap();
+        post(&transport, one).await.unwrap();
+        assert_eq!(wire.asked(), [left, left]);
+        // Work that was already bound to it gets no further answer.
+        let bound = esplora_client::source::within(banned, ask(&transport, one)).await;
+        assert!(bound.is_err());
+        assert!(wire.asked().is_empty());
+        // With the other one down too, nothing else is tried.
+        wire.set(left, 0);
+        assert!(ask(&transport, one).await.is_err());
+        assert_eq!(wire.asked(), [left]);
+        // Both on another network: nothing is read at all.
+        transport.mismatched(&format!("https://{left}/api"));
+        assert!(transport.sources().is_empty());
+        assert!(ask(&transport, one).await.is_err());
+        assert!(post(&transport, one).await.is_err());
+        assert!(wire.asked().is_empty());
+    }
+}
+
+/// A source banned while it is answering.
+#[tokio::test(start_paused = true)]
+async fn plain_answer_that_arrives_after_the_ban_is_not_used() {
+    #[derive(Debug)]
+    struct Slow;
+    impl HttpTransport for Slow {
+        fn execute(
+            &self,
+            _: RequestBuilder,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Response, esplora_client::Error>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok(http::Response::builder().body("900000").unwrap().into())
+            })
+        }
+    }
+    let (mut transport, _) = plain("late-1.invalid", "late-2.invalid", [true, true]);
+    Arc::get_mut(&mut transport).unwrap().wire = Some(Arc::new(Slow));
+    let (answer, ()) = tokio::join!(
+        esplora_client::source::within(0, ask(&transport, "late-1.invalid")),
+        async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            transport.wrong_network(0);
+        }
+    );
+    assert!(answer.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn plain_broadcast_a_source_already_has_counts_as_taken() {
+    #[derive(Debug)]
+    struct Refuses(&'static str, std::sync::atomic::AtomicUsize);
+    impl HttpTransport for Refuses {
+        fn execute(
+            &self,
+            _: RequestBuilder,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Response, esplora_client::Error>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                Ok(http::Response::builder()
+                    .status(400)
+                    .body(self.0)
+                    .unwrap()
+                    .into())
+            })
+        }
+    }
+    let (one, two) = ("known-1.invalid", "known-2.invalid");
+    for (text, taken) in [
+        (
+            r#"RPC error: {"code":-27,"message":"already in block chain"}"#,
+            true,
+        ),
+        ("txn-already-in-mempool", true),
+        ("txn-already-known", true),
+        (
+            r#"RPC error: {"code":-26,"message":"min relay fee not met"}"#,
+            false,
+        ),
+        (
+            r#"RPC error: {"code":-25,"message":"missing inputs"}"#,
+            false,
+        ),
+    ] {
+        let (mut transport, _) = plain(one, two, [true, true]);
+        let wire = Arc::new(Refuses(text, 0.into()));
+        Arc::get_mut(&mut transport).unwrap().wire = Some(wire.clone());
+        let result = post(&transport, one).await;
+        assert_eq!(result.is_ok(), taken, "{text}");
+        let asked = wire.1.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(asked, if taken { 1 } else { 2 }, "{text}");
+        // Only for a broadcast: a refused read says nothing of the kind.
+        assert!(ask(&transport, one).await.is_err());
     }
 }

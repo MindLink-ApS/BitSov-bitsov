@@ -1111,8 +1111,13 @@ with a single source, and a node without such a transport, sync as before.
   all its requests to one source. If it fails there, for any reason, the whole
   sync runs again on the next source, each at most once per attempt. The overall
   deadline is one attempt's per source.
+- `shows_our_network`: on another source than last time, and after a start with
+  more than one, the sync first reads block 0 there and checks its header against
+  the configured network, within five seconds. A source on another network is
+  reported with `HttpTransport::wrong_network` and not used again in this process.
+  The start checks the network too, but a source can change later.
 - `knows_our_tip`: on another source than last time, and after a start with more
-  than one, the sync first asks whether the wallet's best block is in the best
+  than one, the sync then asks whether the wallet's best block is in the best
   chain there. A source without it is refused unless its chain is longer. LDK
   would take a shorter chain for a reorganisation, and a funding transaction that
   loses its confirmations closes the channel.
