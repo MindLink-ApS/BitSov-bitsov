@@ -22,6 +22,67 @@ A running node does not print its release on start. Builds that include #540
 version, `2`. On rc22 and earlier, check the
 binary with `--version`.
 
+## rc27 → rc28
+
+rc28 adds no SQL migration. From rc27 the upgrade is a binary swap, but two
+things make it **one-way**: the first approved invoice payment, and a `[spend]`
+section in the config. End calls and reconcile pending payments using their
+existing operation IDs before stopping BitSov. Take a consistent backup of the
+complete data directory, including `pairing/clients.json`, and, when used, the
+PostgreSQL database. Verify the future signed artifact, stage it beside the
+retained binary, and check that `--version` reports `konsensus 0.3.0-rc28`.
+Switch the binary and restart with the same config, data and normal owner
+controls. Do not re-run `init`. Upgrade a signet node first.
+
+**Pairing storage v10.** The store stays v9 until an owner device approves the
+first invoice payment (#823) and is then written as v10, with the record of open
+and paid invoices. rc27 and older binaries refuse a v10 store ("written by a
+newer node") instead of forgetting them. Do not restore an older
+`pairing/clients.json` over it; roll forward. See
+[paying one invoice](v2/OWNER-APPROVALS.md#paying-one-invoice).
+
+**New setting: `[spend]`** (#819). Optional; it raises, within hard maximums,
+what an owner device may approve. Without it a box keeps 2,500 sats per payment,
+1,000 in ten minutes, 2,500 a day and 17,500 a week. See
+[spend bounds](SPEND_BUDGET_GRANTS.md#spend-bounds-spend). An rc27 binary refuses
+a config that has the section, so remove it before any rc27 binary reads the
+config; a weekly budget approved above the defaults then authorizes nothing
+there.
+
+**Starter hubs.** `[starter_hub] enabled = true` now refuses to start with
+`starter_hub_requires_lightning_settings` unless `[lightning]` has
+`hub_only_channels = false` and `forward_to_private_channels = true` (#816). Set
+both before the upgrade.
+The new `admit_without_invite` (#833) is off by default; a hub that sets it, or
+`max_uninvited_opens_per_hour` or `uninvited_slot_minutes`, must remove them
+before an older binary reads the config. The default `max_concurrent_opens` is
+now 8 (was 4): set 4 to keep the earlier limit.
+
+**Three days' pause after a change of owner key.** Adding or removing an owner
+device key after setup now also stops every approved invoice payment for three
+days of running time, whichever device approves (HTTP 409
+`approval_key_cooldown`). A single owner device cannot approve its own budget,
+first contact or invites either, and a budget it approved itself stops paying. The
+key from setup does not count. A box set up before rc27 begins this pause once,
+at its first start with rc27 or later. `konsensus device confirm-owners` ends
+that one where there is an owner console; a box run from an app alone waits it
+out.
+
+**Owner-visible behaviour.** Cancelling a pending invite now also withdraws the
+admission it gave, and accepting one dials the inviter at once (#817, #821,
+#824). A send right after two contacts connect waits up to 5 seconds for the
+session instead of failing (#822). `GET /api/v1/peers` gains the optional
+`proven_ln_pubkey` (#828). `start --exit-with-parent <pid>` is for an app that
+runs the node as its child; leave it out of services (#829).
+
+**From rc26 or older.** Follow [rc26 → rc27](#rc26--rc27) as well: the first
+start writes the pairing store as v9, which rc26 refuses, and that section's new
+settings, mainnet start refusals and payee binding all apply. From rc25,
+migration 043 runs once; from rc24 or older, 040, 041 and 042 run first.
+
+Prefer rolling forward. No rc28 → rc27 retained-node rollback rehearsal is
+recorded. Existing [rollback constraints](#rollback-constraints) remain.
+
 ## rc26 → rc27
 
 rc27 adds no SQL migration, but its first start writes the pairing store as
