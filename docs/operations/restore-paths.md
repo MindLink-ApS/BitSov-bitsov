@@ -1,5 +1,8 @@
 # Restore paths
 
+> **Warning:** `konsensus move-home` cannot close an open channel in v0.3.0-rc10 up to now, and the node then
+> refuses to start. Read the [warning](move-home.md) before you use it.
+
 Three owner-console commands move or recover a node. They are not substitutes.
 Static channel backup import (`konsensus scb restore`) always refuses, including
 preview. A refusal names `konsensus recover` on the owner console for a lost

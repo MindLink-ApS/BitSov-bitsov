@@ -133,7 +133,15 @@ impl PairingService {
             // require a budget.
             let Some(budget) = grant.budget.as_ref() else { continue };
             seen = true;
-            let part_remaining = if live { budget.remaining_msat() } else { 0 };
+            // A weekly budget's window counts what the bounds in effect let it spend.
+            let bounded = self
+                .bounded_window_remaining(&inner.file, grant, now)
+                .map(|(room, _)| room);
+            let part_remaining = if live {
+                bounded.unwrap_or_else(|| budget.remaining_msat())
+            } else {
+                0
+            };
             let part_held = held_msat(budget);
             if live {
                 expires = expires.max(Some(grant.expires_at));
@@ -185,8 +193,9 @@ impl PairingService {
         // windows committed before now roll off within the first of them, so
         // each started day left can open a full day's cap.
         let days = u64::try_from((allowance.terms.until - now + DAY_SECS - 1) / DAY_SECS).unwrap_or(0);
-        let rolling = allowance.terms.daily_msat.saturating_mul(days);
-        let room_msat = match allowance.weekly_room(&Default::default()) {
+        let limit = allowance.limit(&self.spend_bounds());
+        let rolling = limit.daily_msat.saturating_mul(days);
+        let room_msat = match allowance.weekly_room_within(&Default::default(), limit.weekly_msat) {
             Some(weekly) => weekly.min(rolling),
             None => rolling,
         };

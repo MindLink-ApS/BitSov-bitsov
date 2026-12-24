@@ -1,5 +1,20 @@
 # Move to a new node: close and send home
 
+> **Do not run `konsensus move-home` with an open channel (v0.3.0-rc10 up to now).**
+> It cannot close a channel: every pass ends with `Close pending/error: ... invalid digit found in string`.
+> After you type the confirmation, the node also refuses to start (`move-home migration journal exists`).
+> No money is sent by this fault, but the box can neither leave nor start.
+>
+> - **To leave now:** keep both boxes online and close each channel through the owner API
+>   (`POST /api/v1/payments/close-channel`), wait until the close has confirmed, then send with
+>   `POST /api/v1/payments/send-onchain`. `move-home` itself works once no channel and no unfinished close is left.
+> - **Already stuck?** Do not delete the journal and do not restore an old copy of the folder. Run the same
+>   `move-home` command again and leave it running, so that your side is online (its own close still fails).
+>   Then ask the other side of each channel to close it from their node. If your side is offline when they
+>   close, it can become a one-sided close, and money can be locked for up to about two weeks.
+>
+> A fix is being prepared.
+
 `konsensus move-home` migrates funds from a healthy embedded LDK node using its
 **current, original live state**. It does not import SCBs or repair a lost disk.
 Static channel backup restore is disabled, including preview: the pinned LDK
