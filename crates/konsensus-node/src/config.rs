@@ -1460,7 +1460,7 @@ pub struct RelayConfig {
 
     /// Experimental, off unless set: the node id of the ONE relay this node may
     /// register with (to receive) and pay to carry messages (to send). Refused
-    /// on mainnet. See `docs/v2/RELAY-ONE-HOP.md`.
+    /// unless the Lightning backend says it is on a test network. See `docs/v2/RELAY-ONE-HOP.md`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_relay: Option<String>,
 
@@ -2081,7 +2081,7 @@ impl NodeConfig {
     pub(crate) fn validate_bitcoin_network(&self) -> anyhow::Result<()> {
         self.refuse_unapproved_mainnet()?;
         self.refuse_starter_liquidity_on_mainnet()?;
-        self.refuse_relay_client_on_mainnet()?;
+        self.refuse_relay_client_off_test_networks()?;
         self.refuse_known_chain_url_on_another_network()
     }
 
@@ -2128,13 +2128,16 @@ impl NodeConfig {
     }
 
     /// The relay client pays the contact before anyone confirms delivery, so it
-    /// stays on the test networks, `allow_mainnet` or not.
-    fn refuse_relay_client_on_mainnet(&self) -> anyhow::Result<()> {
+    /// stays on the test networks, `allow_mainnet` or not. A backend that does
+    /// not say its network (LND, LNbits) may be on mainnet, so it is refused too.
+    fn refuse_relay_client_off_test_networks(&self) -> anyhow::Result<()> {
+        let network = self.lightning.bitcoin_network();
         anyhow::ensure!(
             self.relay.client_relay.is_none()
-                || self.lightning.chain_source_network() != Some(bitcoin::Network::Bitcoin),
-            "[relay] client_relay is experimental and signet and regtest only. Remove it before \
-             starting on mainnet"
+                || matches!(network.as_deref(), Some("signet" | "regtest" | "testnet")),
+            "[relay] client_relay is experimental and works on test networks only; the Lightning \
+             backend is on {}. Remove client_relay to start",
+            network.as_deref().unwrap_or("a network it does not state")
         );
         Ok(())
     }

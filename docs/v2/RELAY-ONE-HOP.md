@@ -1,7 +1,8 @@
 # A message through one relay
 
-**Status: experimental, off by default, signet and regtest only.** A node with
-`client_relay` set refuses to start on mainnet.
+**Status: experimental, off by default, test networks only.** A node with
+`client_relay` set refuses to start unless its Lightning backend says it is on
+signet, regtest or testnet. LND and LNbits do not say, so they are refused too.
 
 Use it when two contacts who already know each other cannot connect directly,
 but both can reach a third node. All three nodes must be online. The third node
@@ -102,7 +103,8 @@ in [M2-OFFLINE-DELIVERY.md](../design/M2-OFFLINE-DELIVERY.md) (Q1).
   sender's node restarted without one: the contact's price or key is then
   unknown, and the send is refused unpaid.
 - Send files, calls or room messages, or text above 16 KiB.
-- Work from a paired app: it needs the owner's key.
+- Carry a paired app's message. Only the owner's key uses the relay; for an app
+  the setting changes nothing, and an unreachable contact is reported as offline.
 - Use more than one relay, or delete a message at the relay before its time.
 
 ## Test it

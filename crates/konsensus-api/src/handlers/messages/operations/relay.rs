@@ -64,14 +64,21 @@ fn deposit_id(message_operation: &str) -> String {
     format!("relay-deposit:{message_operation}")
 }
 
+/// The owner's relay settings, on a node known to be on a test network. Every
+/// use of the relay, to send or to register, starts here.
+fn client(state: &AppState) -> Option<&RelayClient> {
+    state.message_runtime.relay_client.get().filter(|_| held::network_allows(state))
+}
+
 /// The relay for a chat to `peer`, or `None` for the ordinary direct path. A
 /// contact that is connected, or that answers one direct attempt now, never
-/// goes through a relay.
-pub(super) async fn route(state: &AppState, peer: &NodeId, kind: u16, plaintext: &str) -> Option<NodeId> {
-    let client = state.message_runtime.relay_client.get()?;
-    if kind != KIND_CHAT
+/// goes through a relay. Nor does a paired app's message: only the owner's key
+/// pays a relay, and for an app the setting changes nothing.
+pub(super) async fn route(state: &AppState, auth: &MeteredSpend, peer: &NodeId, kind: u16, plaintext: &str) -> Option<NodeId> {
+    let client = client(state)?;
+    if auth.is_metered()
+        || kind != KIND_CHAT
         || !client.contacts.contains(peer)
-        || !held::network_allows(state)
         || state.transport.is_connected(peer).await
         || state.transport.refuses_to_dial(peer).await
         || !matches!(crate::room_binding::outgoing(state.identity.node_id(), kind, plaintext), Ok(None))
@@ -366,7 +373,7 @@ pub(in crate::handlers::messages) async fn register(
     Json(req): Json<RegisterRequest>,
 ) -> Result<Json<ComposeResponse>, ApiError> {
     owner_only(&auth)?;
-    let relay = state.message_runtime.relay_client.get().filter(|_| held::network_allows(&state))
+    let relay = client(&state)
         .map(|client| client.relay)
         .ok_or_else(|| refuse("relay_not_configured", "no relay is set in [relay] client_relay"))?;
     let id = operation_id(Some(&req.operation_id))?;

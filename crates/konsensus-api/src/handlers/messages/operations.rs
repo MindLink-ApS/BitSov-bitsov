@@ -1108,7 +1108,7 @@ async fn compose_locked(
                 // Paid already and still not reachable directly: give the same
                 // envelope to the relay, at most one deposit per message.
                 if !handover_deferred(&op) {
-                    if let Some(relay) = relay::route(&state, &peer, req.kind, &req.plaintext).await {
+                    if let Some(relay) = relay::route(&state, &auth, &peer, req.kind, &req.plaintext).await {
                         return relay::carry_paid(&state, &auth, op, relay, req.wait_ack_ms).await;
                     }
                 }
@@ -1167,7 +1167,7 @@ async fn compose_locked(
     let kind = req.kind;
     let after_cap = req.readmit_after_cap;
     let readmit_auth = auth.clone();
-    let relay = relay::route(&state, &peer, kind, &req.plaintext).await;
+    let relay = relay::route(&state, &auth, &peer, kind, &req.plaintext).await;
     let relayed = relay.is_some();
     let result = match relay {
         Some(relay) => relay::compose(auth, req, references, operation.clone(), peer, relay).await,
