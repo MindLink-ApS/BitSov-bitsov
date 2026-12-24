@@ -1,7 +1,7 @@
 //! One relay hop: a sender whose direct path to a contact is closed reaches it
 //! through one relay both of them know.
 //!
-//! Three real nodes in one process (the parent's harness): session handler,
+//! Three real nodes in one process (the parent's test set-up): session handler,
 //! message handler with the payment gate, app routes, Noise on loopback, the
 //! shared mock ledger. The sender only ever dials the contact through a gate
 //! the test shuts, which is what a closed direct path is.
