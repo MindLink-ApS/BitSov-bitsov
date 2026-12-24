@@ -1,5 +1,8 @@
 # Home node: unlock after a restart
 
+> **Warning:** `konsensus move-home` cannot close an open channel in v0.3.0-rc10 up to now, and the node then
+> refuses to start. Read the [warning](move-home.md) before you use it.
+
 For a first developer node on signet without remote unlock, start with the
 [signet quickstart](../QUICKSTART-SIGNET.md) instead.
 
