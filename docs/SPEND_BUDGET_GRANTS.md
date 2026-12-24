@@ -591,7 +591,8 @@ or a relation grant, and invoices an owner device approved one by one.
   be spent is given back at once; what was spent counts from when that is known,
   for its period and up to ten minutes longer.
 - For the ten minutes, what is started counts when it is started, as in the
-  circuit breaker: a failure or a lower price is not given back.
+  circuit breaker: a failure or a lower price is not given back. A payment that
+  cost more than was reserved adds the difference when that is known.
 - The check and the reservation are one step under the pairing lock. Two apps at
   the same instant cannot both have the last of it.
 - The record belongs to the box, not to an app or a grant. A new budget, a revoked
@@ -686,7 +687,8 @@ effect where that is lower, also when it was stored above what is allowed
 now; a grant approved under an earlier, lower raise keeps its lower breaker
 after a further raise. A stored breaker never lifts a limit.
 The budget and per-payment amount of a device-approved spend grant are lowered at
-start in the same way.
+start in the same way, and a call hold above the new per-payment amount is closed
+there: what it had not drawn is free again, a minute on its way stays held.
 
 When a `[spend]` section leaves the ten-minute breaker below the per-payment
 maximum, the node logs one warning line at start: a payment between the two

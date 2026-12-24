@@ -497,3 +497,39 @@ fn a_repriced_message_and_its_admission_draw_on_the_total() {
         }
     }
 }
+
+/// A payment that cost more than was reserved: the difference counts in every
+/// period, once, also when writing it down fails at first. Nothing is ever
+/// taken off the ten minutes.
+#[test]
+fn a_payment_dearer_than_reserved_counts_in_every_period() {
+    let b = Pair::new();
+    let left = |b: &Pair| {
+        let room = b.svc.box_room();
+        (TEN - room.ten_minutes_remaining_msat, DAILY - room.daily_remaining_msat, WEEKLY - room.weekly_remaining_msat)
+    };
+    let payment = b.hold(&b.mac, 50_000).unwrap();
+    PERSIST_FAULT.with(|fault| fault.set(Some(PersistFault::BeforeWrite)));
+    b.svc.try_resolve_spend(&payment, &peer(), 80_000).unwrap_err();
+    assert_eq!(left(&b), (50_000, 50_000, 50_000), "not written, not counted");
+    for _ in 0..2 {
+        b.svc.try_resolve_spend(&payment, &peer(), 80_000).unwrap();
+        assert_eq!(left(&b), (80_000, 80_000, 80_000));
+    }
+    // A cheaper one gives back to the day and the week only.
+    let payment = b.hold(&b.phone, 20_000).unwrap();
+    b.svc.try_resolve_spend(&payment, &peer(), 5_000).unwrap();
+    assert_eq!(left(&b), (100_000, 85_000, 85_000));
+    // A call's minute dearer than its share of the hold.
+    let terms = CallSpendTerms::new(&peer(), "call", 10_000, 0, 5).unwrap();
+    let hold = b.svc.reserve_call_spend(&b.mac.client_id, b.mac.epoch, terms, 1_000_000).unwrap();
+    let block = b
+        .svc
+        .draw_call_spend(&b.mac.client_id, b.mac.epoch, &peer(), "call", 0, 10_000, 0, link("0"))
+        .unwrap();
+    b.svc.try_resolve_spend(&block, &peer(), 25_000).unwrap();
+    assert_eq!(left(&b), (165_000, 150_000, 150_000));
+    b.svc.close_call_spend(&hold).unwrap();
+    let b = b.restart(bounds());
+    assert_eq!(left(&b), (165_000, 110_000, 110_000));
+}

@@ -862,7 +862,8 @@ impl PairingService {
     /// that device is no longer the box's only owner device, or while an
     /// owner key change cools down: the budget stops opening windows then
     /// (see [`ApprovalReceipt::verifies_weekly`]), and the window it already
-    /// opened stops paying with the same store write.
+    /// opened stops paying with the same store write. A payment already on its
+    /// way still settles there, once, for what it cost.
     pub(super) fn end_unbacked_self_approved_windows(&self, file: &mut super::PairingFile, now: i64) {
         // A start that cannot check owner devices leaves them as they are.
         if self.owner_approval_key.is_none() || self.device_authority_off.is_some() {
@@ -883,9 +884,12 @@ impl PairingService {
             })
             .collect();
         for grant in file.grants.iter_mut().filter(|g| ended.contains(&g.op_id)) {
-            if let Some(budget) = grant.budget.take() {
-                file.box_spend.close(&grant.op_id, &budget, now);
+            // The budget keeps counting this window in full.
+            if let Some(allowance) = file.allowances.get_mut(&grant.client_id) {
+                allowance.end_window(&grant.op_id, now, None);
             }
+            grant.end_keeping_in_flight(now, &mut file.box_spend);
+            grant.ended = Some(super::GrantEnd::Revoked);
         }
     }
     /// Whether `client` at `epoch` holds the box's only owner device key.

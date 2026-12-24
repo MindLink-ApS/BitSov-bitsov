@@ -1550,6 +1550,10 @@ impl PairingService {
                 if let Some(budget) = grant.budget.as_mut() {
                     if !weekly {
                         budget.lower_to(bounds.daily_msat(), bounds.per_payment_msat(bounds.daily_msat()));
+                        // A call hold above the new amount never pays again:
+                        // end it now, so that the box does not count what it
+                        // can no longer spend. A minute on its way stays held.
+                        budget.close_holds_over_limit(None);
                     }
                     if let Some(tight) = bounds.tightened(&budget.breakers) {
                         budget.breakers = tight;
@@ -5042,6 +5046,10 @@ impl PairingService {
             budget.resolve(recipient, reserved, actual_msat);
             budget.record_resolution(reserved, actual_msat, chrono::Utc::now().timestamp(), refused_unpaid);
         }
+        // What it cost above its reservation left the box now: the ten minutes
+        // count it as well. A lower cost is never given back to them.
+        let dearer_id = format!("{}+dearer:{recipient}", reservation.id);
+        inner.file.box_spend.reserved(&dearer_id, actual_msat.saturating_sub(reserved), chrono::Utc::now().timestamp());
         if let Err(e) = self.persist(&mut inner.file) {
             // May have been saved: the settled store is on disk and installed
             // here, pruned, so `index` may now name another grant. The payment
@@ -5049,6 +5057,7 @@ impl PairingService {
             // the grant's id, never by its old place in the list.
             if !matches!(e, PairingError::MaybeSaved(_)) {
                 restore_budget(&mut inner.file, &reservation.client_id, &grant_op_id, Some(before));
+                inner.file.box_spend.unreserved(&dearer_id);
             }
             return Err(e);
         }
