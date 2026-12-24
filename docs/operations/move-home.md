@@ -27,7 +27,7 @@ No new mnemonic is created or copied. Never point it at an old directory copy.
 
 ## A box that an earlier version locked
 
-In every release from v0.3.0-rc10 to v0.3.0-rc28 this command could not close a
+In every release from v0.3.0-rc10 to v0.3.0-rc27 this command could not close a
 channel. Each pass printed `Close pending/error: UserChannelId(…): invalid digit
 found in string`, with the partner online or offline and with `--force-close`.
 Nothing was closed and nothing was sent, but the box had written

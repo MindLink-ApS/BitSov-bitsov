@@ -12,7 +12,11 @@ between move-home, recover, and rebind-instance in
    words. The directory must be empty. Restore writes an open `ldk/recover.json`
    before writing the identity/config; normal startup is fenced.
 2. Set the original Bitcoin network, chain source, and hub(s) in the new config.
-   Enable `lightning.liquidity` and select the hub for the final LSPS2 test.
+   A hub here is every box this one had a channel with, a friend's box too:
+   recovery needs its Lightning key and address. To put this box back into use,
+   also enable `lightning.liquidity` and select a hub for the final LSPS2 test.
+   Without a selected hub the channel money still comes home; then
+   [send everything out](#leave-without-a-hub).
 3. Preview with `konsensus recover --config NEW_DIRECTORY/konsensus.toml`.
    Optionally add `--backup /path/to/scb-latest.aes`. This reads an encrypted SCB
    as a metadata index only; a copied live directory is never a recovery store.
@@ -35,8 +39,8 @@ between move-home, recover, and rebind-instance in
    available on-chain anchor reserve, or you must opt in to the selected hub's
    reserve waiver. The default is `trust_no_reserve = false`; an external sweep
    destination or a recovered balance below 25,000 sats may leave no reserve.
-   A fresh bitcoind-backed verification wallet starts at the current tip, so
-   earlier same-seed sweep funds are not automatically visible either.
+   Coins that these words owned before are looked up first and count here; see
+   [old on-chain money](#old-on-chain-money).
 
    For the config route, set `trust_no_reserve = true` in the existing
    `[[lightning.liquidity.providers]]` entry whose `node_id` matches
@@ -90,6 +94,80 @@ keys are not recovered. No-backup scanning cannot prove how many old channels
 exist; retain the seed for late closes. The host-binding fence detects restored
 copies on another host or volume; it does not prove freshness of a same-host disk
 image rollback. Never start a historical copied directory.
+
+## Old on-chain money
+
+A new wallet starts at the block of the day it is made. With Bitcoin Core as
+source a restored box therefore used to show 0 while its coins were there. Now
+`recover` asks Core for its list of all unspent coins (`scantxoutset`) and puts
+the ones of these words into the new wallet, with their transactions. The list
+has no age limit, so there is no wallet birthday to know or to guess. On a real
+network Core probably needs some minutes for it, on a small computer up to half
+an hour; that is an estimate, not measured. `recover` says what it found and how
+long it took. Past payments that are already spent do not come back into the
+history.
+
+Blocks that arrive while Core reads do not disturb this. The list is taken for
+the block it names, and the blocks after it are read one by one: new coins are
+added, spent ones taken away. A reorganisation below that block starts the
+reading again. The search for channel money works the same way.
+
+It looks at the first 1,000 receive and 1,000 change addresses, and at more
+while the upper half of them is in use.
+
+The list does not show an address that was used and is empty again. So the new
+receive addresses of the box begin 200 after the last one with a coin. Only a
+box that gave out more than 200 addresses after that one can still repeat an old
+address. Change can go to an emptied old change address; nobody is ever given
+one of those.
+
+A **pruned** Core keeps the list whole, but not the old blocks that the wallet
+needs to use a coin. If such a block is gone, `recover` stops, names the amount
+and says that the money is not gone. It never goes on with a smaller sum. Then
+either send the money out as described below, which needs no old blocks, or
+connect a Core with all blocks, or an Electrum server, and run it again.
+
+With Electrum or Esplora the wallet reads its history by address, as before.
+
+## Leave without a hub
+
+The last test needs a hub that opens a new channel. Where there is none, and on
+mainnet there is none today, the box stays closed, but no on-chain money has to
+stay in it:
+
+```sh
+konsensus recover --config NEW_DIRECTORY/konsensus.toml \
+  --confirm --send-everything-to ADDRESS_OF_YOUR_OWN_WALLET --fee-rate 5
+```
+
+1. Let the partners close the channels first (steps 3 to 6). It is not required:
+   this works at any time, and can be repeated for money that comes later.
+2. Type `OLD NODE IS GONE`. The command looks for all on-chain coins of the
+   words: the old ones, the ones that recovery swept to this box, and money of
+   closed channels that nobody has swept yet.
+3. Read the amount, the address and the fee, and type the line it shows. Money
+   of closed channels goes in a transaction of its own, with a line of its own.
+   Exactly what you approved is written to disk before it is sent.
+4. Leave it running until it has 6 confirmations and says how much is left.
+
+A channel that a partner has not closed yet is not on-chain and is not in these
+sums. Its money still comes home with steps 3 to 6.
+
+The command opens no old channel state: the coins are found and signed without
+Lightning. If the last test had begun, it looks whether that opened a channel in
+the *new* store, and refuses if one is there. An address of another network and
+an address of this box are refused.
+
+Interrupted at any point, the same command sends the same transactions again,
+never new ones for the same coins, also if another address or fee rate is given
+the second time: the approved ones go first. The fee rate is fixed once
+approved. If fees rise and a transaction waits, nothing is lost; run the command
+again later, or raise the fee from the receiving wallet (child pays for parent).
+`--fee-rate` is the rate of these sends only. Coins worth less than their own
+fee stay, and are named.
+
+Afterwards this box cannot be put back into use. To use the words again, restore
+them into a new directory.
 
 ## Local regression drill
 

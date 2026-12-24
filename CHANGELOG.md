@@ -5,6 +5,22 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- A box restored from its words shows its old on-chain money. With Bitcoin Core
+  as source, `konsensus recover` ended with "Recovered" and a wallet at 0,
+  because a new wallet starts at today's block. It now asks Core for its list of
+  unspent coins, whatever their age, and says what it finds. A pruned Core that
+  no longer has the blocks is an error that names the amount, never a 0. New
+  wallets start as before.
+- `konsensus recover` with Bitcoin Core finishes on a chain that goes on while it
+  reads. Listing the coins was cut off after 30 seconds and refused if a block
+  had arrived meanwhile, both of which a real network makes likely. The blocks
+  since are now read as well, for channel money too.
+- `konsensus recover --send-everything-to ADDRESS` sends all on-chain money of a
+  restored box out without a hub: old, recovered, and money of closed channels
+  that was not swept yet. Before, it stayed locked until a hub opened a new
+  channel, and mainnet has no such hub. Channel money can now be brought home
+  without a selected hub too. See "Leave without a hub" in
+  `docs/operations/recover.md`.
 - `konsensus move-home` can close channels again. In every release from
   v0.3.0-rc10 it wrote a channel's id in a form that it could not read back, so
   it closed nothing, with `--force-close` neither, and still left the journal

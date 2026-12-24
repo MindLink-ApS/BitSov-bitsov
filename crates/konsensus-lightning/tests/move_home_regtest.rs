@@ -99,6 +99,26 @@ fn drain_events(node: &ldk_node::Node) {
         node.event_handled().unwrap();
     }
 }
+/// Payments that a commitment of this side still carries.
+fn in_channel_msat(node: &ldk_node::Node) -> u64 {
+    let balances = node.list_balances().lightning_balances;
+    balances
+        .iter()
+        .map(|balance| match balance {
+            ldk_node::LightningBalance::ClaimableOnChannelClose {
+                outbound_payment_htlc_rounded_msat,
+                inbound_claiming_htlc_rounded_msat,
+                inbound_htlc_rounded_msat,
+                ..
+            } => {
+                outbound_payment_htlc_rounded_msat
+                    + inbound_claiming_htlc_rounded_msat
+                    + inbound_htlc_rounded_msat
+            }
+            _ => 1,
+        })
+        .sum()
+}
 fn node(core: &Core, path: &Path, seed: [u8; 64], listen: u16) -> ldk_node::Node {
     let mut builder = ldk_node::Builder::from_config(ldk_node::config::Config {
         cooperative_close_only: true,
@@ -224,6 +244,19 @@ async fn close_current_channel_restart_and_send_only_home() {
         .list_payments()
         .iter()
         .any(|p| p.status == ldk_node::payment::PaymentStatus::Succeeded));
+    // "Succeeded" comes before the payment has left the channel. If B stops in
+    // between, it has claimed a payment that A never confirmed, and later closes
+    // one-sided to secure it. This test is about move-home closing the channel.
+    for _ in 0..100 {
+        drain_events(&a);
+        drain_events(&b);
+        if in_channel_msat(&a) + in_channel_msat(&b) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(in_channel_msat(&a) + in_channel_msat(&b), 0);
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let restore_dir = a_dir.path().join("forbidden-restore");
     let before = core.rpc("getrawmempool", json!([])).await;
     let blocked = konsensus_lightning::decrypt_and_load_scb_backup(
@@ -369,7 +402,7 @@ async fn close_current_channel_restart_and_send_only_home() {
     b.stop().unwrap();
 }
 
-/// A box that v0.3.0-rc10 to rc28 locked: their journal, a force consent in
+/// A box that v0.3.0-rc10 to rc27 locked: their journal, a force consent in
 /// their wrapped id form that never did anything, and a partner that is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a local bitcoind binary; force-closes a real regtest channel"]

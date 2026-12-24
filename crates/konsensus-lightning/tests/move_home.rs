@@ -8,7 +8,7 @@ fn id(n: u128) -> String {
     channel_id(ldk_node::UserChannelId(FIRST_ID + n))
 }
 const FIRST_ID: u128 = 88_160_000_000_000_000_000_000_000_000_000_000_000;
-/// How releases up to v0.3.0-rc28 wrote the same id into the journal.
+/// How releases up to v0.3.0-rc27 wrote the same id into the journal.
 fn old_id(n: u128) -> String {
     ldk_node::UserChannelId(FIRST_ID + n).to_string()
 }
@@ -373,7 +373,7 @@ fn an_id_has_one_written_form_and_the_old_one_is_still_read() {
     assert!(parse_channel_id("nonsense").is_err());
 }
 
-/// The journal of a box that v0.3.0-rc10 to rc28 locked, byte for byte in
+/// The journal of a box that v0.3.0-rc10 to rc27 locked, byte for byte in
 /// their layout: begun, perhaps with a force consent, and nothing closed.
 fn old_journal(path: &std::path::Path, force: &[String]) {
     let text = serde_json::to_vec_pretty(&serde_json::json!({

@@ -143,7 +143,7 @@ struct State {
     close_requested: BTreeSet<String>,
 }
 impl State {
-    /// Releases up to v0.3.0-rc28 wrote channel ids as `UserChannelId(n)`.
+    /// Releases up to v0.3.0-rc27 wrote channel ids as `UserChannelId(n)`.
     fn plain_ids(&mut self) {
         for ids in [
             &mut self.cooperative_attempted,
@@ -263,7 +263,7 @@ impl Job {
     /// start again. Any request to close, any approved send and any channel
     /// that is already closing refuses: from there the only way is forward.
     ///
-    /// Up to v0.3.0-rc28 no close ever reached LDK (the id could not be read
+    /// Up to v0.3.0-rc27 no close ever reached LDK (the id could not be read
     /// back), so their journals hold at most a force consent that did nothing.
     /// The caller has shown this to the owner and has their typed consent.
     /// The journal is renamed, never deleted.

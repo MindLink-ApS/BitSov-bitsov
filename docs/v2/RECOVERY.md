@@ -197,9 +197,9 @@ With the default `trust_no_reserve = false`, the **new verification store** must
 see at least 25,000 sats of available on-chain reserve for the fresh channel.
 The selected hub and an external paying wallet alone are not sufficient.
 Sweeping with `--destination` to another wallet or recovering less than 25,000
-sats may leave no reserve. Even a larger same-seed sweep is not enough with a
-fresh bitcoind-backed verification store: its BDK wallet starts at the current
-tip and does not automatically discover those earlier funds.
+sats may leave no reserve. On-chain money that these words owned before counts:
+with a bitcoind-backed store it is looked up first
+([old on-chain money](../operations/recover.md#old-on-chain-money)).
 
 The supported config route for an empty verification wallet is to opt in to
 trusting the selected hub. In the restored `konsensus.toml`, edit the existing

@@ -473,6 +473,23 @@ but returns `MoveHomeSweepUnavailable` with operator guidance for missing inputs
 or inputs spent by a conflict/replacement. Queueing is not confirmation. Real BDK
 tests cover this boundary in wallet/money_tests.rs.
 
+## Coins of a restored wallet
+
+Upstream starts a new bitcoind-backed wallet at the current tip (builder.rs, its
+TODO about a wallet birthday). That is right for a new seed and hides every coin
+of a restored one. `Node::import_restored_coins` (`wallet/restored_coins.rs`)
+adds confirmed transactions with their blocks to the BDK wallet: those that made
+a coin, and those that spent one imported before. It counts receive and change
+addresses up to a given index as given out, so the wallet watches them and hands
+out later receive addresses only. It does not move the wallet's tip, so block
+sync goes on unchanged; what is above the tip is left to it. It refuses a block
+that contradicts one the wallet knows. Repeating it changes nothing, so a crash
+is repaired by running it again. The builder is unchanged, and only `konsensus
+recover` calls this: new wallets behave as before. The caller finds the coins
+and checks the transactions (`recover/wallet.rs` in konsensus-lightning).
+
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib restored_coins
+
 ## Configurable `our_to_self_delay` (watchtower W0)
 
 Upstream `default_user_config` leaves `ChannelHandshakeConfig::our_to_self_delay`
