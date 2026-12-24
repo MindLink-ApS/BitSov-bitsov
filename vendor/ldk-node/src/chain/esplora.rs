@@ -1393,6 +1393,27 @@ mod bitsov_two_source_tests {
 		assert_eq!(f.shown(), 50_000);
 	}
 
+	#[tokio::test]
+	async fn the_first_address_is_the_same_whether_the_scan_or_the_question_comes_first() {
+		let coin = coin_at(0);
+		let first = |f: &Fixture| f.node.first_onchain_address().unwrap().script_pubkey();
+		for gap in [None, Some(1000)] {
+			// The first sync runs in the background and has seen that address 0 was used.
+			let f = Fixture::open(tempfile::tempdir().unwrap(), gap, headers(8, 0), headers(8, 0));
+			for server in &f.two.servers { server.lock().unwrap().tx = Some(coin.clone()); }
+			f.onchain().await.unwrap();
+			assert_eq!(first(&f), coin.output[0].script_pubkey);
+			assert_eq!(first(&f), coin.output[0].script_pubkey, "asked again");
+			// Or it has not: then money that comes there later must be seen.
+			let f = Fixture::open(tempfile::tempdir().unwrap(), gap, headers(8, 0), headers(8, 0));
+			f.onchain().await.unwrap();
+			assert_eq!(first(&f), coin.output[0].script_pubkey);
+			for server in &f.two.servers { server.lock().unwrap().tx = Some(coin.clone()); }
+			f.onchain().await.unwrap();
+			assert_eq!(f.shown(), 50_000);
+		}
+	}
+
 	#[test]
 	fn a_wider_look_has_more_time() {
 		let secs = |gap| Config { restored_wallet_gap: gap, ..Default::default() }.first_scan().1;

@@ -563,7 +563,7 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
     let result = async {
         if args.destination.is_none() {
             anyhow::ensure!(
-                provider.node().onchain_payment().new_address()?.to_string() == job.plan().destination,
+                provider.node().first_onchain_address()?.to_string() == job.plan().destination,
                 "wallet derivation mismatch"
             );
         }

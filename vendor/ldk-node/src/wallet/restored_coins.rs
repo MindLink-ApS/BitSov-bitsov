@@ -35,6 +35,17 @@ impl Wallet {
 		self.first_scan.clone()
 	}
 
+	/// Receive address 0, watched from now on, whether or not it was used before.
+	pub(crate) fn first_address(&self) -> Result<Address, Error> {
+		let mut wallet = self.inner.lock().unwrap();
+		let _ = wallet.reveal_addresses_to(KeychainKind::External, 0);
+		wallet.persist(&mut self.persister.lock().unwrap()).map_err(|e| {
+			log_error!(self.logger, "Failed to persist wallet: {}", e);
+			Error::PersistenceFailed
+		})?;
+		Ok(wallet.peek_address(KeychainKind::External, 0).address)
+	}
+
 	/// Block sync of a fresh wallet starts at the tip of that day, so it never
 	/// meets older coins. This adds them with their blocks. The wallet's tip does
 	/// not move: block sync goes on where it was, and brings every block above it.

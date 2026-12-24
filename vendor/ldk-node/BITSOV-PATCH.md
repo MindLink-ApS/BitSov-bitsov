@@ -499,7 +499,9 @@ with the gap of 20. `NodeMetrics::restored_wallet_scan_gap` therefore keeps the 
 of the scan that was finished, in the same write; while it is missing or smaller
 than the wanted one, the next sync is the wide scan.
 `Node::scan_restored_wallet_again` forgets it, for a coin that came to an unwatched
-address after the scan. `Node::first_scan_position`
+address after the scan. `Node::first_onchain_address` names receive address 0 and watches
+it, for a check of the words: `new_address` gives number 1 once a scan has seen
+number 0 used. `Node::first_scan_position`
 says how far that is.
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib restored_coins

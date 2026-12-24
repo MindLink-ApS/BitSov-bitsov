@@ -472,6 +472,43 @@ async fn run(with_backup: bool) {
     proxy.abort();
 }
 
+/// Another partner closes after this box counts as recovered. Its `to_remote` is
+/// one more output on the scripts of the words, here paid by the test's Core.
+/// Then 300 blocks pass, more than a Core without an index searches.
+async fn late_close_on_a_done_box(
+    core: &Core,
+    storage: &Path,
+    chain: &BitcoindProvider,
+    keys: &RecoveryKeys,
+) -> u64 {
+    use konsensus_lightning::recover::Late;
+    let mut job = Job::resume(storage).unwrap().unwrap();
+    assert!(job.done() && !job.knows_all_channels());
+    let nothing = job.late_closes(chain, keys, keys.scripts()).await.unwrap();
+    assert!(matches!(nothing, Late::Nothing), "{nothing:?}");
+    let script = &keys.scripts()[1001].script_pubkey;
+    let address = bitcoin::Address::from_script(script, Network::Regtest).unwrap();
+    core.rpc("sendtoaddress", json!([address.to_string(), 0.0006]))
+        .await;
+    core.mine(300, &[]).await;
+    let Late::Sweep { sweep, inputs } = job.late_closes(chain, keys, keys.scripts()).await.unwrap()
+    else {
+        panic!("the late close")
+    };
+    let amount = sweep.validate(job.plan()).unwrap();
+    assert_eq!(amount + sweep.fee_sats, 60_000);
+    job.approve(chain, sweep, inputs).await.unwrap();
+    drop(job); // Power cut before it is sent.
+    let mut job = Job::resume(storage).unwrap().unwrap();
+    assert!(job.resume_sweeps(chain).await.unwrap().is_some());
+    core.mine(6, &[]).await;
+    assert!(job.resume_sweeps(chain).await.unwrap().is_none());
+    assert!(job.settle_approved(chain).await.unwrap().len() > 1);
+    recover::ensure_normal_start(storage).unwrap();
+    println!("LATE CLOSE COLLECTED sats={amount}");
+    amount
+}
+
 /// Force-close with an in-flight HTLC: seed-only recovery sweeps only the static
 /// `to_remote` output, completes the hub self-test, and never re-signs the input.
 /// The preimage is withheld, so the HTLC cannot settle before the commitment that
@@ -893,8 +930,9 @@ async fn recover_force_closed_channel_from_seed_after_data_loss() {
     assert!(job.done());
     recover::ensure_normal_start(&restored).unwrap();
     h.stop().unwrap();
+    let late = late_close_on_a_done_box(&core, &restored, &chain, &keys).await;
     // The hub test above added a reserve of 50,000 sats at these words.
-    leave_without_a_hub(&core, &no_hub, &chain, &seed, swept + 100_000).await;
+    leave_without_a_hub(&core, &no_hub, &chain, &seed, swept + 100_000 + late).await;
     proxy.abort();
 }
 

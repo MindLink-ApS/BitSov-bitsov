@@ -249,6 +249,12 @@ impl Node {
 		self.wallet.import_restored_coins(coins, known)
 	}
 
+	/// The first receive address of the wallet, also when it was used before. The next
+	/// new address is another one as soon as a scan has seen that, at any moment.
+	pub fn first_onchain_address(&self) -> Result<bitcoin::Address, NodeError> {
+		self.wallet.first_address()
+	}
+
 	/// The next sync of a restored wallet on Electrum or Esplora is the wide scan once
 	/// more. For a coin that came, after that scan, to an address that the wallet does
 	/// not watch: it is only found so. No effect without `Config::restored_wallet_gap`.

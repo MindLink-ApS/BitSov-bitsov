@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Seed-only channel recovery on local regtest (bitcoind only). No downloads.
-# move_home_regtest.sh runs its own test target through this same supervisor.
+# move_home_regtest.sh and restored_wallet_e2e.sh run their own test targets
+# through this same supervisor.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/bitsov-target-recover-regtest}"
@@ -71,13 +72,15 @@ try:
         "cargo", "test", "--offline", "--locked", "-p", "konsensus-lightning",
         "--test", env["REGTEST_TARGET"],
     ]
+    if env.get("REGTEST_FEATURES"):
+        command += ["--features", env["REGTEST_FEATURES"]]
     build_only = env.get("REGTEST_BUILD_ONLY") == "1"
     if build_only:
         command += ["--no-run"]
     else:
         name = env.get("REGTEST_NAME")
         command += [name, "--", "--exact"] if name else ["--"]
-        command += ["--ignored", "--nocapture", "--test-threads=1"]
+        command += ["--include-ignored", "--nocapture", "--test-threads=1"]
     child = subprocess.Popen(command, env=env, start_new_session=True)
     if pending_signal is not None:
         raise SystemExit(128 + pending_signal)
