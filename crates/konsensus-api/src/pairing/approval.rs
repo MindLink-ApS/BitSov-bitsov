@@ -690,7 +690,10 @@ impl ApprovalReceipt {
         now: i64,
     ) -> bool {
         let op = &self.operation;
-        let Ok(terms) = op.request.weekly_terms(&service.spend_bounds()) else {
+        // What the approval says is checked against the highest bounds any
+        // start can set; lower bounds in effect limit what it may spend at
+        // each payment (`StandingAllowance::limit`) and never void it.
+        let Ok(terms) = op.request.weekly_terms(&SpendBounds::hard_maximums()) else {
             return false;
         };
         // A budget its own device approved holds only while that device is
@@ -725,7 +728,10 @@ impl ApprovalReceipt {
     /// have opened: same pairing, inside its numbers and its life.
     pub(super) fn verifies_weekly_window(&self, service: &PairingService, grant: &SpendGrant) -> bool {
         let op = &self.operation;
-        let Ok(terms) = op.request.weekly_terms(&service.spend_bounds()) else {
+        // What the approval says is checked against the highest bounds any
+        // start can set; lower bounds in effect limit what it may spend at
+        // each payment (`StandingAllowance::limit`) and never void it.
+        let Ok(terms) = op.request.weekly_terms(&SpendBounds::hard_maximums()) else {
             return false;
         };
         let Some(budget) = &grant.budget else {
