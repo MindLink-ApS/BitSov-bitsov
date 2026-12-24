@@ -32,6 +32,7 @@ use crate::error::Error;
 use crate::ffi::{maybe_deref, maybe_try_convert_enum, maybe_wrap};
 use crate::liquidity::LiquiditySource;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
+use crate::payment::outbound::{record_then_send, NotSent};
 use crate::payment::store::{
 	LSPFeeLimits, PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentKind,
 	PaymentStatus,
@@ -106,78 +107,47 @@ impl Bolt11Payment {
 		let invoice = maybe_deref(invoice);
 		let payment_hash = PaymentHash(invoice.payment_hash().to_byte_array());
 		let payment_id = PaymentId(invoice.payment_hash().to_byte_array());
-		if let Some(payment) = self.payment_store.get(&payment_id) {
-			if payment.status == PaymentStatus::Pending
-				|| payment.status == PaymentStatus::Succeeded
-			{
-				log_error!(self.logger, "Payment error: an invoice must not be paid twice.");
-				return Err(Error::DuplicatePayment);
-			}
-		}
-
 		let route_parameters =
 			route_parameters.or(self.config.route_parameters).unwrap_or_default();
 		let retry_strategy = Retry::Timeout(LDK_PAYMENT_RETRY_TIMEOUT);
 		let payment_secret = Some(*invoice.payment_secret());
-
-		match self.channel_manager.pay_for_bolt11_invoice(
-			invoice,
+		let kind =
+			PaymentKind::Bolt11 { hash: payment_hash, preimage: None, secret: payment_secret };
+		let payment = PaymentDetails::new(
 			payment_id,
+			kind,
+			invoice.amount_milli_satoshis(),
 			None,
-			route_parameters,
-			retry_strategy,
-		) {
-			Ok(()) => {
-				let payee_pubkey = invoice.recover_payee_pub_key();
-				let amt_msat = invoice.amount_milli_satoshis().unwrap();
-				log_info!(self.logger, "Initiated sending {}msat to {}", amt_msat, payee_pubkey);
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
 
-				let kind = PaymentKind::Bolt11 {
-					hash: payment_hash,
-					preimage: None,
-					secret: payment_secret,
-				};
-				let payment = PaymentDetails::new(
-					payment_id,
-					kind,
-					invoice.amount_milli_satoshis(),
-					None,
-					PaymentDirection::Outbound,
-					PaymentStatus::Pending,
-				);
+		record_then_send(&self.payment_store, &self.logger, payment, || {
+			self.channel_manager
+				.pay_for_bolt11_invoice(invoice, payment_id, None, route_parameters, retry_strategy)
+				.map_err(|e| self.not_sent(e, "zero-amount invoice; use send_using_amount instead"))
+		})?;
+		log_info!(
+			self.logger,
+			"Initiated sending {}msat to {}",
+			invoice.amount_milli_satoshis().unwrap_or(0),
+			invoice.recover_payee_pub_key()
+		);
+		Ok(payment_id)
+	}
 
-				self.payment_store.insert(payment)?;
-
-				Ok(payment_id)
+	/// What a refused BOLT11 send means for its record.
+	fn not_sent(&self, error: Bolt11PaymentError, invalid_amount: &str) -> NotSent {
+		match error {
+			Bolt11PaymentError::InvalidAmount => {
+				log_error!(self.logger, "Failed to send payment: {}.", invalid_amount);
+				NotSent::Invalid(Error::InvalidInvoice)
 			},
-			Err(Bolt11PaymentError::InvalidAmount) => {
-				log_error!(self.logger,
-					"Failed to send payment due to the given invoice being \"zero-amount\". Please use send_using_amount instead."
-				);
-				return Err(Error::InvalidInvoice);
-			},
-			Err(Bolt11PaymentError::SendingFailed(e)) => {
+			Bolt11PaymentError::SendingFailed(e) => {
 				log_error!(self.logger, "Failed to send payment: {:?}", e);
 				match e {
-					RetryableSendFailure::DuplicatePayment => Err(Error::DuplicatePayment),
-					_ => {
-						let kind = PaymentKind::Bolt11 {
-							hash: payment_hash,
-							preimage: None,
-							secret: payment_secret,
-						};
-						let payment = PaymentDetails::new(
-							payment_id,
-							kind,
-							invoice.amount_milli_satoshis(),
-							None,
-							PaymentDirection::Outbound,
-							PaymentStatus::Failed,
-						);
-
-						self.payment_store.insert(payment)?;
-						Err(Error::PaymentSendingFailed)
-					},
+					RetryableSendFailure::DuplicatePayment => NotSent::Duplicate,
+					_ => NotSent::Failed,
 				}
 			},
 		}
@@ -204,14 +174,6 @@ impl Bolt11Payment {
 		let invoice = maybe_deref(invoice);
 		let payment_hash = PaymentHash(invoice.payment_hash().to_byte_array());
 		let payment_id = PaymentId(invoice.payment_hash().to_byte_array());
-		if let Some(payment) = self.payment_store.get(&payment_id) {
-			if payment.status == PaymentStatus::Pending
-				|| payment.status == PaymentStatus::Succeeded
-			{
-				log_error!(self.logger, "Payment error: an invoice must not be paid twice.");
-				return Err(Error::DuplicatePayment);
-			}
-		}
 		let config = route_parameters.or(self.config.route_parameters).unwrap_or_default();
 		let route_params = Self::route_params_with_extra_hints(invoice, config, extra_hints)
 			.map_err(|e| {
@@ -224,46 +186,29 @@ impl Bolt11Payment {
 		recipient_onion.payment_metadata = invoice.payment_metadata().cloned();
 		let kind = PaymentKind::Bolt11 { hash: payment_hash, preimage: None, secret: payment_secret };
 
-		match self.channel_manager.send_payment(
-			payment_hash,
-			recipient_onion,
+		let payment = PaymentDetails::new(
 			payment_id,
-			route_params,
-			Retry::Timeout(LDK_PAYMENT_RETRY_TIMEOUT),
-		) {
-			Ok(()) => {
-				let payee_pubkey = invoice.recover_payee_pub_key();
-				log_info!(self.logger, "Initiated sending {}msat to {}", amount_msat, payee_pubkey);
-				let payment = PaymentDetails::new(
+			kind,
+			Some(amount_msat),
+			None,
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
+
+		record_then_send(&self.payment_store, &self.logger, payment, || {
+			self.channel_manager
+				.send_payment(
+					payment_hash,
+					recipient_onion,
 					payment_id,
-					kind,
-					Some(amount_msat),
-					None,
-					PaymentDirection::Outbound,
-					PaymentStatus::Pending,
-				);
-				self.payment_store.insert(payment)?;
-				Ok(payment_id)
-			},
-			Err(e) => {
-				log_error!(self.logger, "Failed to send payment: {:?}", e);
-				match e {
-					RetryableSendFailure::DuplicatePayment => Err(Error::DuplicatePayment),
-					_ => {
-						let payment = PaymentDetails::new(
-							payment_id,
-							kind,
-							Some(amount_msat),
-							None,
-							PaymentDirection::Outbound,
-							PaymentStatus::Failed,
-						);
-						self.payment_store.insert(payment)?;
-						Err(Error::PaymentSendingFailed)
-					},
-				}
-			},
-		}
+					route_params,
+					Retry::Timeout(LDK_PAYMENT_RETRY_TIMEOUT),
+				)
+				.map_err(|e| self.not_sent(Bolt11PaymentError::SendingFailed(e), ""))
+		})?;
+		let payee_pubkey = invoice.recover_payee_pub_key();
+		log_info!(self.logger, "Initiated sending {}msat to {}", amount_msat, payee_pubkey);
+		Ok(payment_id)
 	}
 
 	/// The route parameters [`Self::send_with_extra_route_hints`] pays with: those
@@ -321,86 +266,35 @@ impl Bolt11Payment {
 
 		let payment_hash = PaymentHash(invoice.payment_hash().to_byte_array());
 		let payment_id = PaymentId(invoice.payment_hash().to_byte_array());
-		if let Some(payment) = self.payment_store.get(&payment_id) {
-			if payment.status == PaymentStatus::Pending
-				|| payment.status == PaymentStatus::Succeeded
-			{
-				log_error!(self.logger, "Payment error: an invoice must not be paid twice.");
-				return Err(Error::DuplicatePayment);
-			}
-		}
-
 		let route_parameters =
 			route_parameters.or(self.config.route_parameters).unwrap_or_default();
 		let retry_strategy = Retry::Timeout(LDK_PAYMENT_RETRY_TIMEOUT);
 		let payment_secret = Some(*invoice.payment_secret());
-
-		match self.channel_manager.pay_for_bolt11_invoice(
-			invoice,
+		let kind =
+			PaymentKind::Bolt11 { hash: payment_hash, preimage: None, secret: payment_secret };
+		let payment = PaymentDetails::new(
 			payment_id,
+			kind,
 			Some(amount_msat),
-			route_parameters,
-			retry_strategy,
-		) {
-			Ok(()) => {
-				let payee_pubkey = invoice.recover_payee_pub_key();
-				log_info!(
-					self.logger,
-					"Initiated sending {} msat to {}",
-					amount_msat,
-					payee_pubkey
-				);
+			None,
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
 
-				let kind = PaymentKind::Bolt11 {
-					hash: payment_hash,
-					preimage: None,
-					secret: payment_secret,
-				};
-
-				let payment = PaymentDetails::new(
+		record_then_send(&self.payment_store, &self.logger, payment, || {
+			self.channel_manager
+				.pay_for_bolt11_invoice(
+					invoice,
 					payment_id,
-					kind,
 					Some(amount_msat),
-					None,
-					PaymentDirection::Outbound,
-					PaymentStatus::Pending,
-				);
-				self.payment_store.insert(payment)?;
-
-				Ok(payment_id)
-			},
-			Err(Bolt11PaymentError::InvalidAmount) => {
-				log_error!(
-					self.logger,
-					"Failed to send payment due to amount given being insufficient."
-				);
-				return Err(Error::InvalidInvoice);
-			},
-			Err(Bolt11PaymentError::SendingFailed(e)) => {
-				log_error!(self.logger, "Failed to send payment: {:?}", e);
-				match e {
-					RetryableSendFailure::DuplicatePayment => Err(Error::DuplicatePayment),
-					_ => {
-						let kind = PaymentKind::Bolt11 {
-							hash: payment_hash,
-							preimage: None,
-							secret: payment_secret,
-						};
-						let payment = PaymentDetails::new(
-							payment_id,
-							kind,
-							Some(amount_msat),
-							None,
-							PaymentDirection::Outbound,
-							PaymentStatus::Failed,
-						);
-
-						self.payment_store.insert(payment)?;
-						Err(Error::PaymentSendingFailed)
-					},
-				}
-			},
-		}
+					route_parameters,
+					retry_strategy,
+				)
+				.map_err(|e| self.not_sent(e, "the amount given is insufficient"))
+		})?;
+		let payee_pubkey = invoice.recover_payee_pub_key();
+		log_info!(self.logger, "Initiated sending {} msat to {}", amount_msat, payee_pubkey);
+		Ok(payment_id)
 	}
 
 	/// Allows to attempt manually claiming payments with the given preimage that have previously

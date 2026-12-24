@@ -1133,3 +1133,47 @@ with a single source, and a node without such a transport, sync as before.
   closed channel or hold back a claim only on false.
 
     cargo test --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_two_source_tests
+
+## Outbound record before send
+
+Upstream (0.7.0, 0.7.1 and 0.8.0-rc.1) hands an outbound payment to LDK first and
+writes its own record afterwards. A stop between the two loses the record of a
+payment that is on its way, and a payment that ends before the record is written
+stays `Pending` for good, because LDK's end events only update a record that
+exists.
+
+`payment::outbound::record_then_send` turns the order round. It refuses an id
+that is pending or succeeded and writes the `Pending` record under one store lock
+(`DataStore::claim`), and only then sends. If the record cannot be written,
+nothing is sent. After a refusal the record changes only if it is still the one
+written (`DataStore::replace_if_unchanged`), so an end event is never overwritten:
+no route gives `Failed`, an invalid amount puts the earlier record back, and
+`DuplicatePayment` stays `Pending` for LDK's own events to settle.
+
+`DataStore::update` and `DataStore::insert_or_update` write the changed object
+before they change it in memory. Upstream changes memory first: when the write of
+a paid payment failed once, the replayed `PaymentSent` found nothing to do and was
+dropped. The record then stayed `Pending` on disk only, and the start rule below
+would have set a paid payment to `Failed`.
+
+Such records carry `PaymentDetails::recorded_before_send` (TLV 9, odd, written
+only when set; older readers skip it, older records do not have it). At start,
+`Node::settle_payments_not_in_flight` sets a marked `Pending` payment to `Failed`
+if LDK does not list it. It was then never sent, or it failed off chain just
+before the stop. This rests on the vendored `lightning` crate: a payment in a
+closed channel, or newer than the saved channel manager, is put back into
+`list_recent_payments` from the channel monitor until its end event was handled,
+and the monitor update that would drop a fulfilled payment waits for that event.
+Payments stay `Pending` when the channel manager was not read from disk, or when
+an event waiting from before the stop could not be handled. A start without such
+a payment does nothing new.
+
+Covered: `Bolt11Payment::{send, send_with_extra_route_hints, send_using_amount}`
+and all `SpontaneousPayment` sends. Not covered: `Bolt12Payment` and the unified QR
+calls that use it; BitSov does not call them.
+
+Files: `payment/outbound.rs` (new), `payment/{bolt11,spontaneous,store,mod}.rs`,
+`data_store.rs`, `builder.rs`, `lib.rs`, `tests/bitsov_record_first.rs`.
+
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_record_first
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib data_store

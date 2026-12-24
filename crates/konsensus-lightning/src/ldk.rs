@@ -4122,8 +4122,9 @@ fn classify_onchain_send_error(error: ldk_node::NodeError) -> LightningError {
 
 /// Pinned ldk-node bolt11/spontaneous send paths return PaymentSendingFailed
 /// only for RetryableSendFailure BEFORE any HTLC dispatch (including RouteNotFound).
-/// PersistenceFailed can occur after dispatch; DuplicatePayment can refer to an
-/// earlier live attempt. Neither proves that the liability is absent.
+/// They write their record first, so PersistenceFailed means this call sent
+/// nothing, but it can hide a DuplicatePayment. That one can refer to an earlier
+/// live attempt. Neither proves that the liability is absent.
 fn classify_dispatch_error(
     error: ldk_node::NodeError,
     payment_capable: &AtomicBool,
