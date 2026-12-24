@@ -714,7 +714,7 @@ Asking is refused, before anything is signed, with:
 |---|---|
 | 400 | `payment_invoice_invalid`, `payment_no_amount`, `payment_invoice_expired`, `payment_own_invoice`, `payment_wrong_network` |
 | 409 | `payment_unresolved`: an earlier payment has no final outcome yet; `open_op_id` names it if it is yours, `unknown_from` (Unix seconds) is about when it can end as unknown, at ten minutes a block, or `null` while the block height is not known within a second |
-| 409 | `payment_invoice_used`: the wallet tried this invoice before; ask for a new one |
+| 409 | `payment_invoice_used`: this invoice was tried before; ask for a new one. Also said of an invoice whose payment ended as `unknown`: it may have been paid, so ask the recipient first |
 | 409 | `payment_already_made`: this invoice was paid |
 | 409 | `payment_limit_per_payment`, `payment_limit_10_minutes`, `payment_limit_daily`, `payment_limit_weekly` |
 
@@ -742,7 +742,9 @@ blocks have passed since the wallet was asked. A payment can be held for at most
 clock; without a block height the node waits. Nothing is sent again, and new
 payments work from then on. If the wallet learns of it after all, the outcome is
 corrected and counts for the limits. `unknown` is not `failed`: the recipient can tell whether the money
-arrived.
+arrived. An invoice can live longer than these blocks take, so it is not approved
+a second time: the record is kept for as long as the invoice can be paid, and at
+least 30 days.
 
 **One total for the box.** Per ten minutes, day and week, everything the paired
 apps spend counts together against the box's spend bounds: these payments,

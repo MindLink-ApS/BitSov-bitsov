@@ -22,6 +22,8 @@ also live on the corresponding GitHub pre-release pages.
 - A spend grant approved on an owner device is held to the `[spend]` amounts, as
   a weekly budget is: at most the daily bound in all and the per-payment bound a
   payment. Before, only its breakers were.
+- An invoice whose approved payment ended as unknown is not paid again
+  (`payment_invoice_used`): it may have been paid.
 - A node with a fallback Esplora source now switches to it while it runs, not
   only at start. Before, a first source that began to limit requests or stopped
   answering left the wallet not ready until a restart, although the fallback

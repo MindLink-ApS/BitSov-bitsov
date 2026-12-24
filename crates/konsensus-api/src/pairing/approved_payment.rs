@@ -31,8 +31,9 @@
 //! that nothing was sent, and it is never called failed. Once the wallet is ready, still does
 //! not know the payment, and the money could not leave any more and would be out
 //! of every limit if it had ([`HELD_AT_MOST_BLOCKS`]), the payment ends as
-//! unknown and stops holding back others. The invoice has long expired, so it
-//! cannot be paid again.
+//! unknown and stops holding back others. Its invoice may still be payable, as
+//! an invoice can live longer than that, and it may have been paid: it is not
+//! approved again ([`INVOICE_USED`]).
 use super::approval::{ApprovalReceipt, ApprovalView};
 use super::{PairingError, PairingFile, PairingService};
 use crate::spend_budget::{BoxPeriod, BoxRoom, BudgetRefusal};
@@ -47,7 +48,8 @@ pub const INVOICE_EXPIRED: &str = "payment_invoice_expired";
 pub const UNRESOLVED: &str = "payment_unresolved";
 /// This invoice was paid already.
 pub const ALREADY_MADE: &str = "payment_already_made";
-/// The wallet tried this invoice before; it takes each payment hash once.
+/// This invoice was tried before: the wallet takes each payment hash once, or
+/// nobody can tell whether it was paid.
 pub const INVOICE_USED: &str = "payment_invoice_used";
 /// The most one payment may cost, routing fee included.
 pub const LIMIT_PER_PAYMENT: &str = "payment_limit_per_payment";
@@ -76,6 +78,9 @@ pub(super) fn refusal_message(reason: &str) -> &'static str {
         INVOICE_EXPIRED => "this invoice has expired; ask for a new one",
         UNRESOLVED => "an earlier payment has no final outcome yet; wait for it",
         ALREADY_MADE => "this invoice was paid already",
+        INVOICE_USED => {
+            "this invoice was tried before and nobody can tell whether it was paid; ask the recipient before you pay again"
+        }
         LIMIT_PER_PAYMENT => "this is more than one payment may cost on this box",
         LIMIT_TEN_MINUTES => "this is more than may leave this box within ten minutes",
         LIMIT_DAILY => "this is more than may leave this box within a day",
@@ -308,6 +313,13 @@ impl PairingService {
             p.hash() == terms.payment_hash && matches!(p.outcome, PaymentState::Settled { .. })
         }) {
             return refuse(ALREADY_MADE);
+        }
+        // It may have been paid, and the wallet may not know: it lost the record
+        // once. The record here is kept for as long as the invoice is payable.
+        if file.approved_payments.iter().any(|p| {
+            p.hash() == terms.payment_hash && matches!(p.outcome, PaymentState::Unknown { .. })
+        }) {
+            return refuse(INVOICE_USED);
         }
         let bounds = self.payment_bounds();
         if terms.max_total_msat > bounds.per_payment_msat {
