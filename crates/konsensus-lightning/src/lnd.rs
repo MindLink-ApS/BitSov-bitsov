@@ -766,7 +766,7 @@ impl LightningProvider for LndProvider {
     async fn pay_invoice(&self, bolt11: &str) -> Result<PaymentDetails, LightningError> {
         let invoice: lightning_invoice::Bolt11Invoice = bolt11
             .parse()
-            .map_err(|e| LightningError::InvalidBolt11(format!("{e}")))?;
+            .map_err(|e| LightningError::PaymentNotDispatched(format!("invalid bolt11: {e}")))?;
         let amount = invoice
             .amount_milli_satoshis()
             .ok_or_else(|| LightningError::PaymentNotDispatched("amountless invoice".into()))?;
@@ -786,7 +786,7 @@ impl LightningProvider for LndProvider {
         use bitcoin::hashes::Hash;
         let invoice: lightning_invoice::Bolt11Invoice = bolt11
             .parse()
-            .map_err(|e| LightningError::InvalidBolt11(format!("{e}")))?;
+            .map_err(|e| LightningError::PaymentNotDispatched(format!("invalid bolt11: {e}")))?;
         if invoice.amount_milli_satoshis().is_none() {
             return Err(LightningError::PaymentNotDispatched(
                 "amountless invoice".into(),

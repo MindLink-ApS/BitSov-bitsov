@@ -41,13 +41,17 @@ also live on the corresponding GitHub pre-release pages.
   an admission or a sponsor gift. HTTP 409 with `payment_already_made`,
   `payment_unresolved` or `payment_invoice_used` (a message: 400 `not_dispatched`
   with the same `reason`). Ask the recipient; they can make a new invoice. The box
-  writes down each invoice before it pays it and looks for it by its hash, so this
-  costs the same however many payments there are. No migration. If a record of
-  earlier payments cannot be read, no invoice is paid until it can be
-  (`payment_records_unreadable`, naming the record); no restart is needed. A box
-  restored from its 24 words does not have these records. After a failed payment an
-  invoice can be tried again, by one payer at a time; when that answer is lost, the
-  earlier failure is not taken for it.
+  writes down each invoice before it pays it and looks for it by its hash, so an
+  invoice it never saw costs the same however many payments there are. No migration.
+  If a record of earlier payments cannot be read, no invoice is paid until it can be
+  (`payment_records_unreadable`, naming the record and the way out); no restart is
+  needed. The files of admissions and gifts have to be readable once; one that goes
+  bad later stops nothing. A box restored from its 24 words does not have these
+  records. The wallet refuses an invoice it knows, also after a failure: ask for a
+  new one.
+- `POST /payments/pay` gives the wallet the invoice it has read. With a space or a
+  line break around it the wallet could not read it, and the invoice was kept as one
+  that may have been paid.
 - A node with a fallback Esplora source now switches to it while it runs, not
   only at start. Before, a first source that began to limit requests or stopped
   answering left the wallet not ready until a restart, although the fallback

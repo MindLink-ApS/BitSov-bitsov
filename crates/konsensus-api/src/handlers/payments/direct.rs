@@ -393,7 +393,10 @@ where
         }
         Ok(Err(error @ (LightningError::PaymentNotDispatched(_) | LightningError::NotReady))) => {
             guard.released(&op.recipient);
-            release(state, &ident.key, claim.as_mut()).await;
+            if let Some(claim) = &mut claim {
+                claim.refused(state).await;
+            }
+            release(state, &ident.key, None).await;
             Err(ApiError::from(error).with_routing_fee(cap))
         }
         Ok(Err(error)) => {

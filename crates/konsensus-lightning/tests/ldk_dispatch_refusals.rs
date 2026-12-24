@@ -29,6 +29,9 @@ async fn real_ldk_route_refusals_are_not_dispatched_and_preserve_capability() {
         assert!(provider.is_payment_capable().await);
     }
     assert!(node.list_payments().iter().all(|p| p.status == ldk_node::payment::PaymentStatus::Failed));
+    // Text it cannot read was not sent either.
+    assert!(matches!(provider.pay_invoice_with_fee_limit(&format!("{}\n", invoice.bolt11), 0).await,
+        Err(LightningError::PaymentNotDispatched(reason)) if reason.contains("invalid bolt11")));
     // Existing failed hash is still single-use. Callers request a fresh invoice.
     assert!(matches!(provider.pay_invoice_with_fee_limit(&invoice.bolt11, 5000).await,
         Err(LightningError::PaymentNotDispatched(reason)) if reason.contains("fresh invoice hash")));

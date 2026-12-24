@@ -768,6 +768,13 @@ either: it may be the one that says so. The answer is `payment_records_unreadabl
 and names the record. The box reads it again at the next payment, so nothing has to
 be restarted once it can be read.
 
+Admissions and gifts are kept in files: `admission-attempts/<contact>` and
+`sponsor/kits.json` in the data folder. They have to be readable once, at the first
+payment with this version. From then on the box knows the invoices they name from its
+database, and a file that goes bad later stops nothing. If one is damaged before that
+and cannot be repaired, move it out of its folder: the box then goes on, and no longer
+knows the invoices that file named.
+
 If the box stops after it wrote the hash down and before it is sure that the wallet
 was asked, that invoice stays refused with `payment_invoice_used`, although nothing
 may have been sent: ask the recipient for a new one. The hash is given back only when
