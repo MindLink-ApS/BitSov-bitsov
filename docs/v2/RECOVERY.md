@@ -1,5 +1,8 @@
 # BitSov Recovery
 
+> **Warning:** `konsensus move-home` cannot close an open channel in v0.3.0-rc10 up to now, and the node then
+> refuses to start. Read the [warning](../operations/move-home.md) before you use it.
+
 This runbook covers lost-disk recovery with embedded LDK and `konsensus recover`
 (#271). A healthy node moving home uses [move-home](../operations/move-home.md)
 on its original live store instead.
