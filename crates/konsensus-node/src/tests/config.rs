@@ -491,6 +491,37 @@ enabled = true
     );
 }
 
+/// The relay client is off unless a relay is named, and only for the contacts
+/// the owner lists.
+#[test]
+fn relay_client_is_off_by_default_and_refuses_unclear_settings() {
+    let id = |byte: &str| byte.repeat(32);
+    let parse = |relay: Option<String>, contacts: Vec<String>| {
+        RelayConfig { client_relay: relay, client_contacts: contacts, ..Default::default() }.client()
+    };
+    assert!(RelayConfig::default().client().unwrap().is_none());
+    let client = parse(Some(id("aa")), vec![id("bb")]).unwrap().unwrap();
+    assert_eq!(client.contacts().len(), 1);
+    assert!(parse(None, vec![id("bb")]).is_err(), "contacts without a relay");
+    assert!(parse(Some("relay".into()), vec![]).is_err(), "not a node id");
+    assert!(parse(Some(id("aa")), vec![id("aa")]).is_err(), "the relay as its own contact");
+    assert!(parse(Some(id("aa")), vec![id("bb"); 65]).is_err(), "too many");
+}
+
+#[test]
+fn relay_client_is_refused_on_mainnet() {
+    let mut config = NodeConfig::default_for_tier(NodeTier::Full, PathBuf::from("/dev/null"), Path::new("/tmp"));
+    if let LightningConfig::Ldk { network, .. } = &mut config.lightning {
+        *network = "bitcoin".into();
+    }
+    config.node.allow_mainnet = true;
+    let before = config.validate_bitcoin_network().err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(!before.contains("client_relay"), "{before}");
+    config.relay.client_relay = Some("aa".repeat(32));
+    let err = config.validate_bitcoin_network().unwrap_err().to_string();
+    assert!(err.contains("client_relay"), "{err}");
+}
+
 #[test]
 fn relay_config_unknown_field_errors_not_silent_enable_or_default() {
     // The relay advertisement gate is fail-closed: a typo in [relay] must reject

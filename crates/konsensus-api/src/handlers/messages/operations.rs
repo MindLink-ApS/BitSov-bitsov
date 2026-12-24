@@ -27,6 +27,7 @@ use std::{
 };
 
 pub(crate) mod held;
+pub(crate) mod relay;
 
 /// The caller's caps at the first send of an operation, kept for every later
 /// spend on it (a retry's request may carry other caps: they are ignored).
@@ -751,6 +752,7 @@ fn response(backend: &str, op: &OutboxOperation, delivered: bool) -> Result<Comp
             .or_else(|| handover_deferral_expired(op, chrono::Utc::now().timestamp_millis()).then(|| format!(
                 "deferral_expired; {} msat paid for this message; a retry delivers it with the same payment",
                 op.settled_msat.max(0)))),
+        relay: None,
     })
 }
 
@@ -1103,6 +1105,13 @@ async fn compose_locked(
                 if admission_refused(&op) {
                     return readmit_and_resend(&state, &auth, &id, &peer, req.kind, req.wait_ack_ms, req.readmit_after_cap).await;
                 }
+                // Paid already and still not reachable directly: give the same
+                // envelope to the relay, at most one deposit per message.
+                if !handover_deferred(&op) {
+                    if let Some(relay) = relay::route(&state, &peer, req.kind, &req.plaintext).await {
+                        return relay::carry_paid(&state, &auth, op, relay, req.wait_ack_ms).await;
+                    }
+                }
                 let delivered = resend(&state, &op, Some(req.plaintext.as_bytes())).await?;
                 let response = wait_response(&state, &id, req.wait_ack_ms, delivered).await?;
                 return after_admission_refusal(&state, &auth, &id, &peer, req.kind, req.wait_ack_ms, req.readmit_after_cap, response).await;
@@ -1158,38 +1167,51 @@ async fn compose_locked(
     let kind = req.kind;
     let after_cap = req.readmit_after_cap;
     let readmit_auth = auth.clone();
-    let result =
-        super::compose::compose_peer(auth, state.clone(), req, references, operation.clone(), policy).await;
+    let relay = relay::route(&state, &peer, kind, &req.plaintext).await;
+    let relayed = relay.is_some();
+    let result = match relay {
+        Some(relay) => relay::compose(auth, req, references, operation.clone(), peer, relay).await,
+        None => super::compose::compose_peer(auth, state.clone(), req, references, operation.clone(), policy).await,
+    };
     match result {
+        Ok(result) if relayed => Ok(result),
         Ok(result) => {
             let response = wait_response(&state, &id, wait, result.0.delivered).await?;
             after_admission_refusal(&state, &readmit_auth, &id, &peer, kind, wait, after_cap, response).await
         }
         Err(error) => {
-            op = operation.load().await?;
-            if op.state == "paying" || call_price_changed(&error) {
-                let mut data = recovery(&op)?;
-                if op.state == "paying" {
-                    op.state = if proven_unpaid(&state, &op, &data).await {
-                        "released"
-                    } else if !data.dispatched && !data.admission_pending && !(data.free_reply && data.envelope_ready) {
-                        // A sealed free call reply is recorded evidence:
-                        // recovery sends it, never a reset to unsent.
-                        "prepared"
-                    } else {
-                        "payment_unknown"
-                    }
-                    .into();
-                }
-                data.call_price_changed |= call_price_changed(&error);
-                encode(&mut op, &data)?;
-                op.last_error = Some(error.to_string());
-                save(&state, &mut op).await?;
-            }
+            op = attempt_failed(&operation, &error).await?;
             let error = keep_paid_outcome(error, &op);
             Err(contextual(error, &op))
         }
     }
+}
+
+/// Record a send attempt that ended in an error: unpaid if that is proven,
+/// unresolved if a payment may have left.
+async fn attempt_failed(operation: &Operation, error: &ApiError) -> Result<OutboxOperation, ApiError> {
+    let state = &operation.state;
+    let mut op = operation.load().await?;
+    if op.state == "paying" || call_price_changed(error) {
+        let mut data = recovery(&op)?;
+        if op.state == "paying" {
+            op.state = if proven_unpaid(state, &op, &data).await {
+                "released"
+            } else if !data.dispatched && !data.admission_pending && !(data.free_reply && data.envelope_ready) {
+                // A sealed free call reply is recorded evidence:
+                // recovery sends it, never a reset to unsent.
+                "prepared"
+            } else {
+                "payment_unknown"
+            }
+            .into();
+        }
+        data.call_price_changed |= call_price_changed(error);
+        encode(&mut op, &data)?;
+        op.last_error = Some(error.to_string());
+        save(state, &mut op).await?;
+    }
+    Ok(op)
 }
 
 /// A session that cannot send yet refuses this attempt before it pays, as
@@ -1873,11 +1895,13 @@ pub(super) async fn get_operation(
         .await
         .map_err(storage)?
         .ok_or_else(|| ApiError::NotFound("operation not found".into()))?;
-    Ok(Json(response(
+    let mut view = response(
         &state.lightning_backend,
         &op,
         op.last_sent_at.is_some() || op.state == "acked",
-    )?.view_for(&auth.scopes)))
+    )?;
+    view.relay = relay::carriage(&state, &op.operation_id).await?;
+    Ok(Json(view.view_for(&auth.scopes)))
 }
 
 /// Checkpoint the original operation before another compose clears its peer

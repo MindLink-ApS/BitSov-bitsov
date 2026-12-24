@@ -223,6 +223,17 @@ jobs:
           grep -Eq '^FIRST CONTACT INVOICE hops_added=\[.*[1-9]' three-hop.log
           grep -Eq '^STRANGER FIRST CONTACT INVOICE hops_added=\[.*[1-9]' three-hop.log
           grep -q '^test result: ok\. 6 passed; 0 failed;' three-hop.log
+      - name: One relay hop with the direct path closed (skip is a CI failure)
+        shell: bash
+        env:
+          REGTEST_TEST: 'regtest_e2e::real_ldk_regtest_relay_one_hop'
+          REGTEST_EXACT: '1'
+        run: |
+          set -euo pipefail
+          # Exit 77 (compiled only) fails here: a skipped run is not proof.
+          scripts/regress/regtest_e2e.sh 2>&1 | tee relay-one-hop.log
+          grep -q '^RELAY ONE HOP PASS delivered=1 relays=1 ' relay-one-hop.log
+          grep -q '^test result: ok\. 1 passed; 0 failed;' relay-one-hop.log
       - name: Three-node paid E2E (skip is a CI failure)
         shell: bash
         run: |
@@ -267,6 +278,7 @@ jobs:
             regtest.log
             private-forwarding.log
             three-hop.log
+            relay-one-hop.log
             ai-peer-service.log
             catalogue.log
             paid-call.log

@@ -149,6 +149,11 @@ pub struct ComposeResponse {
     /// is final: e.g. `price_changed`. Its message is never paid again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paid_not_delivered: Option<String>,
+    /// Set when this message was given to a relay because the contact could not
+    /// be reached directly. It never means the contact has the message: only
+    /// `accepted` does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay: Option<super::operations::relay::RelayCarriage>,
     /// Whether money left this node for this send, proven from its settled
     /// amounts, never from a state name (a final refusal is stored as
     /// `failed_paid` even for a free or privileged send). `true`: some was
@@ -232,6 +237,7 @@ mod compose_view_tests {
             readmission_msat: Some(50),
             held_until: Some(7),
             paid_not_delivered: Some("price_changed".into()),
+            relay: None,
             paid: Some(true),
         }
     }
@@ -759,6 +765,10 @@ pub(crate) struct Readmission {
     /// The message is already paid and only needs admission on this
     /// connection: re-admission never quotes, reserves or pays the message.
     message_paid: bool,
+    /// The contact is reached through a relay, not directly: the message is
+    /// paid by keysend to the Lightning key the contact last proved, or not at
+    /// all (it cannot be asked for an invoice, and nothing is re-admitted).
+    via_relay: bool,
     /// Who authorizes the spend: a send now, or the recovery of a stored
     /// operation, which never uses or consumes a first-contact approval.
     basis: crate::pairing::ReadmissionBasis,
@@ -773,6 +783,9 @@ pub(crate) struct Readmission {
 impl Readmission {
     pub(crate) fn fee_paid_msat(&self) -> Option<u64> {
         if self.paid_msat().is_none() { Some(0) } else { *self.fee_paid_msat.lock().unwrap_or_else(|e| e.into_inner()) }
+    }
+    pub(crate) fn via_relay() -> Self {
+        Self { via_relay: true, ..Self::default() }
     }
     pub(crate) fn fee_ceiling_msat(&self) -> u64 {
         self.fee_ceiling_msat.load(std::sync::atomic::Ordering::Relaxed)
@@ -844,6 +857,20 @@ pub(crate) async fn create_metered_payment_proof(
     let _reconnect = state.transport.retain_peer(peer_id).await;
     tracing::debug!(peer = %peer_id, tip = tip.height(), "paying a peer against the chain tip");
 
+    if readmission.via_relay {
+        let key = match state.peer_ln_pubkeys.lock().await.get(peer_id) {
+            Some(PeerLightningKey::Verified(key)) => key.clone(),
+            _ => return Err(ApiError::PeerNotReady { reason: REASON_NO_BINDING }),
+        };
+        let amount = price_msat.max(MIN_INVOICE_AMOUNT_MSAT);
+        return match try_keysend(state, &key, amount, peer_id, debit, tip, false).await? {
+            KeysendOutcome::Settled(proof) => Ok(proof),
+            KeysendOutcome::NotDispatched => Err(ApiError::NotDispatched(
+                "the contact could not be paid over Lightning; nothing was paid or sent".into(),
+            )),
+        };
+    }
+
     // Peer must be connected to receive the invoice request.
     if !state.transport.is_connected(peer_id).await {
         return Err(ApiError::BadRequest(
@@ -896,7 +923,7 @@ pub(crate) async fn create_metered_payment_proof(
     // issues after checking the call is still live there: never by keysend.
     if !debit.is_call_block() && !debit.is_call_hangup() && !readmission.forbidden {
         if let Some(ln_pubkey) = peer_ln_pubkey {
-            match try_keysend(state, &ln_pubkey, payment_amount_msat, peer_id, debit, tip).await {
+            match try_keysend(state, &ln_pubkey, payment_amount_msat, peer_id, debit, tip, true).await {
                 Ok(KeysendOutcome::Settled(proof)) => return Ok(proof),
                 Ok(KeysendOutcome::NotDispatched) => {
                     tracing::warn!(
@@ -1342,6 +1369,10 @@ pub(crate) async fn readmit_for_paid_envelope(
 ///   HTLC went out; the caller may safely fall back to the invoice flow.
 /// * `Err(_)` — dispatch or settlement is uncertain, or a dispatched payment
 ///   failed/expired. The caller must NOT fall back to another payment path.
+///
+/// `live_link`: the key must have been delivered by the connection that is
+/// live now. Only a relayed message, whose contact has no direct connection,
+/// passes `false`; the verified binding is required either way.
 async fn try_keysend(
     state: &AppState,
     ln_pubkey: &str,
@@ -1349,6 +1380,7 @@ async fn try_keysend(
     peer_id: &NodeId,
     debit: &Debit,
     tip: &ObservedTip,
+    live_link: bool,
 ) -> Result<KeysendOutcome, ApiError> {
     // Pay a contact only at the Lightning key their identity signed. Refuse
     // early, before any journal or budget bookkeeping, when the caller's
@@ -1358,7 +1390,7 @@ async fn try_keysend(
     // only to a connection it privileges. A key kept from an earlier link is
     // positively not dispatched, before any bookkeeping, so the caller asks
     // for an invoice and the contact checks admission.
-    if !state.transport.peer_lightning_key_live(peer_id, ln_pubkey) {
+    if live_link && !state.transport.peer_lightning_key_live(peer_id, ln_pubkey) {
         tracing::debug!(peer = %peer_id, "keysend not dispatched: the live link did not deliver this key");
         return Ok(KeysendOutcome::NotDispatched);
     }
@@ -1381,7 +1413,7 @@ async fn try_keysend(
         // payment to the wallet: a reconnect or a key rotation during the
         // bookkeeping awaits leaves this key not live, and the positive
         // not-dispatched sends the caller to the invoice path.
-        if !state.transport.peer_lightning_key_live(peer_id, &destination) {
+        if live_link && !state.transport.peer_lightning_key_live(peer_id, &destination) {
             return Err(LightningError::PaymentNotDispatched(REASON_KEY_NOT_LIVE.to_owned()));
         }
         state
@@ -4531,7 +4563,7 @@ pub(super) async fn compose_message_with_policy(
                 operation_id: None, state: "untracked".into(), accepted: false, payment_hash: None, retry_allowed: false,
                 fee_paid_msat: None,
                 max_routing_fee_msat: 0, member_outcomes: Some(skipped), message_id: String::new(),
-                delivered: false, amount_msat: 0, readmission_msat: None, held_until: None, paid_not_delivered: None, paid: Some(false),
+                delivered: false, amount_msat: 0, readmission_msat: None, held_until: None, paid_not_delivered: None, relay: None, paid: Some(false),
             }));
         }
         // A member certain to be refused stays in the lists (membership and
@@ -4682,6 +4714,7 @@ pub(super) async fn compose_message_with_policy(
             readmission_msat: readmission.paid_msat(),
             held_until: None,
             paid_not_delivered: None,
+            relay: None,
         }));
     }
     // A room-bound chat to one member: checked before any quote or payment.
@@ -5367,6 +5400,7 @@ pub(super) async fn compose_peer(
             readmission_msat: readmission.paid_msat(),
             held_until: None,
             paid_not_delivered: None,
+            relay: None,
         }))
         }.await;
         // Told apart here: `admission.error` turns this into the settled class below,

@@ -2732,6 +2732,8 @@ struct LineOptions {
     /// D never admits A as a contact. The helper checks A's paid first contact
     /// to D and returns right after it, with no other contact settled.
     stranger: bool,
+    /// B also serves as a one-hop relay.
+    b_relays: bool,
 }
 
 /// A loopback TCP gate in front of one node's messaging listener. Open, it
@@ -2799,6 +2801,7 @@ async fn three_hop_contacts(options: LineOptions) -> Line {
         gate_d_lightning,
         d_pricing,
         stranger,
+        b_relays,
     } = options;
     use axum::http::StatusCode;
     use konsensus_core::traits::transport::MessageTransport;
@@ -2882,6 +2885,10 @@ async fn three_hop_contacts(options: LineOptions) -> Line {
                 )
                 .await,
             );
+            continue;
+        }
+        if b_relays && i == 1 {
+            apps.push(app::App::start_relay(dirs[i].path(), &chain, wallets[i].clone()).await);
             continue;
         }
         apps.push(match reshare {
@@ -3897,4 +3904,117 @@ async fn three_hop_held(case: HeldCase) {
         wallet.shutdown().await.unwrap();
     }
     println!("{outcome}");
+}
+
+/// One relay hop on real Lightning: A and D cannot reach each other's
+/// messaging endpoint, both reach B. A's message goes to D through B, is paid
+/// to D once over the three private channels and shows once; B is paid once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local Bitcoin Core and electrs; scripts/regress/regtest_e2e.sh"]
+async fn real_ldk_regtest_relay_one_hop() {
+    use axum::http::StatusCode;
+    use konsensus_api::handlers::messages::RelayClient;
+    use konsensus_core::traits::transport::MessageTransport;
+    let Line { _chain, _dirs, wallets, mut apps, ad_gates, d_lightning_gate: _ } =
+        three_hop_contacts(LineOptions { gate_ad: true, b_relays: true, ..Default::default() }).await;
+    let gates = ad_gates.expect("A and D reach each other through gates");
+    let [a_id, b_id, _, d_id] = [0, 1, 2, 3].map(|i: usize| *apps[i].state.identity.node_id());
+    let _ = apps[0].state.message_runtime.relay_client.set(RelayClient::new(b_id, [d_id].into()));
+    let _ = apps[3].state.message_runtime.relay_client.set(RelayClient::new(b_id, Default::default()));
+    async fn received(wallet: &LdkProvider) -> Vec<(String, u64)> {
+        wallet.list_payments(500).await.unwrap().into_iter()
+            .filter(|p| p.direction == PaymentDirection::Incoming && p.status == PaymentStatus::Settled)
+            .map(|p| (p.payment_hash, p.amount_msat))
+            .collect()
+    }
+    let compose = |text: &str, op: &str| json!({
+        "operation_id": op, "recipient": d_id.to_hex(), "kind": 0, "plaintext": text,
+        "max_total_msat": 50_000, "wait_ack_ms": 20_000,
+    });
+
+    // Direct path open: no relay, one payment.
+    let open = uuid::Uuid::new_v4().to_string();
+    let paid = settled_outgoing(&wallets[0]).await.len();
+    let (status, direct) = apps[0].post("/api/v1/messages/compose", compose("direct", &open), true).await;
+    assert_eq!(status, StatusCode::OK, "{direct}");
+    assert_eq!(direct["accepted"], true, "{direct}");
+    assert!(direct.get("relay").is_none(), "{direct}");
+    assert_eq!(settled_outgoing(&wallets[0]).await.len(), paid + 1);
+
+    // D's owner registers with B, once.
+    let (status, registered) = apps[3].post("/api/v1/relay/register", json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(), "max_total_msat": 50_000,
+    }), true).await;
+    assert_eq!(status, StatusCode::OK, "{registered}");
+    assert_eq!(registered["state"], "acked", "{registered}");
+
+    // The direct path closes, both ways.
+    gates.iter().for_each(Gate::close);
+    wait("A and D lost each other", || async {
+        !apps[0].transport.is_connected(&d_id).await && !apps[3].transport.is_connected(&a_id).await
+    })
+    .await;
+    let paid_before: std::collections::HashSet<_> =
+        settled_outgoing(&wallets[0]).await.into_iter().map(|p| p.payment_hash).collect();
+    let (d_before, b_before) = (received(&wallets[3]).await, received(&wallets[1]).await);
+    apps[3].received = apps[3].state.ws_broadcast.subscribe();
+    let text = "through one relay";
+    let op = uuid::Uuid::new_v4().to_string();
+    let (status, relayed) = apps[0].post("/api/v1/messages/compose", compose(text, &op), true).await;
+    assert_eq!(status, StatusCode::OK, "{relayed}");
+    println!("RELAYED {relayed}");
+    assert_eq!(relayed["state"], "paid", "{relayed}");
+    assert_eq!(relayed["accepted"], false, "the relay's word is not D's receipt: {relayed}");
+    assert_eq!(relayed["relay"]["state"], "held", "{relayed}");
+    assert!(!apps[0].transport.is_connected(&d_id).await, "the direct path stayed shut");
+
+    let shown = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let message = apps[3].received.recv().await.unwrap();
+            if message.envelope.id.to_hex() == relayed["message_id"].as_str().unwrap() {
+                break message;
+            }
+        }
+    })
+    .await
+    .expect("D shows the relayed message");
+    assert_eq!(shown.plaintext.as_deref(), Some(text));
+
+    // One payment to D, one to B, nothing else.
+    let new: Vec<_> = settled_outgoing(&wallets[0]).await.into_iter()
+        .filter(|p| !paid_before.contains(&p.payment_hash)).collect();
+    assert_eq!(new.len(), 2, "{new:?}");
+    let at = |now: Vec<(String, u64)>, before: &[(String, u64)]| {
+        now.into_iter().filter(|p| !before.contains(p)).collect::<Vec<_>>()
+    };
+    let at_d = at(received(&wallets[3]).await, &d_before);
+    let at_b = at(received(&wallets[1]).await, &b_before);
+    assert_eq!((at_d.len(), at_b.len()), (1, 1), "D: {at_d:?}, B: {at_b:?}");
+    assert_eq!(at_d[0].0, hex::encode(shown.envelope.payment_proof.payment_hash));
+    assert_eq!(relayed["relay"]["paid_msat"], at_b[0].1);
+
+    // Direct again: D's own receipt ends it, unpaid, and it shows once.
+    gates.iter().for_each(Gate::reopen);
+    let _ = apps[0].transport.connect(&d_id, &gates[0].addr).await;
+    wait("A and D are linked and admitted again", || async {
+        apps[0].transport.connected_privileged_peers().await.contains(&d_id)
+            && apps[3].transport.connected_privileged_peers().await.contains(&a_id)
+    })
+    .await;
+    let (status, done) = apps[0].post("/api/v1/messages/compose", compose(text, &op), true).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!((&done["state"], &done["accepted"]), (&json!("acked"), &json!(true)), "{done}");
+    let after: Vec<_> = settled_outgoing(&wallets[0]).await.into_iter()
+        .filter(|p| !paid_before.contains(&p.payment_hash)).collect();
+    assert_eq!(after.len(), 2, "nothing more paid: {after:?}");
+    while let Ok(message) = apps[3].received.try_recv() {
+        assert_ne!(message.envelope.id, shown.envelope.id, "shown twice");
+    }
+    for app in apps {
+        app.stop().await;
+    }
+    for wallet in &wallets {
+        wallet.shutdown().await.unwrap();
+    }
+    println!("RELAY ONE HOP PASS delivered=1 relays=1 friend_msat={} relay_msat={}", at_d[0].1, at_b[0].1);
 }

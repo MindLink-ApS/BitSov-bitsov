@@ -1457,6 +1457,52 @@ pub struct RelayConfig {
     /// silent fallback to the in-memory store.
     #[serde(default)]
     pub durable_db_path: Option<PathBuf>,
+
+    /// Experimental, off unless set: the node id of the ONE relay this node may
+    /// register with (to receive) and pay to carry messages (to send). Refused
+    /// on mainnet. See `docs/v2/RELAY-ONE-HOP.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_relay: Option<String>,
+
+    /// The contacts a message may be sent to through `client_relay` when the
+    /// direct connection is down. Empty (default): none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_contacts: Vec<String>,
+}
+
+/// More relay contacts than this is a mistake, not a list of friends.
+const MAX_RELAY_CONTACTS: usize = 64;
+
+impl RelayConfig {
+    /// The relay client settings, or `None` when no relay is named.
+    pub(crate) fn client(&self) -> anyhow::Result<Option<konsensus_api::handlers::messages::RelayClient>> {
+        let Some(relay) = self.client_relay.as_deref() else {
+            anyhow::ensure!(
+                self.client_contacts.is_empty(),
+                "[relay] client_contacts needs client_relay: name the relay, or remove the contacts"
+            );
+            return Ok(None);
+        };
+        let parse = |field: &str, id: &str| {
+            konsensus_core::NodeId::from_hex(id)
+                .map_err(|_| anyhow::anyhow!("[relay] {field} is not a node id"))
+        };
+        anyhow::ensure!(
+            self.client_contacts.len() <= MAX_RELAY_CONTACTS,
+            "[relay] client_contacts names more than {MAX_RELAY_CONTACTS} contacts"
+        );
+        let relay = parse("client_relay", relay)?;
+        let contacts = self
+            .client_contacts
+            .iter()
+            .map(|id| parse("client_contacts", id))
+            .collect::<anyhow::Result<std::collections::HashSet<_>>>()?;
+        anyhow::ensure!(
+            !contacts.contains(&relay),
+            "[relay] client_contacts names the relay itself; it is reached directly"
+        );
+        Ok(Some(konsensus_api::handlers::messages::RelayClient::new(relay, contacts)))
+    }
 }
 
 /// Calls configuration (`[calls]`).
@@ -2035,6 +2081,7 @@ impl NodeConfig {
     pub(crate) fn validate_bitcoin_network(&self) -> anyhow::Result<()> {
         self.refuse_unapproved_mainnet()?;
         self.refuse_starter_liquidity_on_mainnet()?;
+        self.refuse_relay_client_on_mainnet()?;
         self.refuse_known_chain_url_on_another_network()
     }
 
@@ -2077,6 +2124,18 @@ impl NodeConfig {
                  is signet and regtest only. Disable it before starting on mainnet"
             );
         }
+        Ok(())
+    }
+
+    /// The relay client pays the contact before anyone confirms delivery, so it
+    /// stays on the test networks, `allow_mainnet` or not.
+    fn refuse_relay_client_on_mainnet(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.relay.client_relay.is_none()
+                || self.lightning.chain_source_network() != Some(bitcoin::Network::Bitcoin),
+            "[relay] client_relay is experimental and signet and regtest only. Remove it before \
+             starting on mainnet"
+        );
         Ok(())
     }
 
@@ -2478,6 +2537,8 @@ impl NodeConfig {
                 self.lightning.backend_name()
             );
         }
+
+        self.relay.client()?;
 
         // Live-tier relay must be DURABLE. With `[relay].enabled` but no
         // `durable_db_path`, the node falls back to the in-memory relay store,
