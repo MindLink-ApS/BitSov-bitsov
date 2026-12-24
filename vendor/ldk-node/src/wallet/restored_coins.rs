@@ -15,7 +15,26 @@ pub struct RestoredCoin {
 	pub block_time: u64,
 }
 
+/// The address that the first scan of a wallet has come to. A handle: it can be
+/// read while the scan runs. Receive addresses come first, then change addresses.
+#[derive(Clone, Default)]
+pub struct FirstScanPosition(Arc<Mutex<Option<(KeychainKind, u32)>>>);
+
+impl FirstScanPosition {
+	pub(super) fn set(&self, keychain: KeychainKind, index: u32) {
+		*self.0.lock().unwrap() = Some((keychain, index));
+	}
+	/// Whether it is at change addresses, and the number. `None` before it began.
+	pub fn get(&self) -> Option<(bool, u32)> {
+		self.0.lock().unwrap().map(|(keychain, index)| (keychain == KeychainKind::Internal, index))
+	}
+}
+
 impl Wallet {
+	pub(crate) fn first_scan_position(&self) -> FirstScanPosition {
+		self.first_scan.clone()
+	}
+
 	/// Block sync of a fresh wallet starts at the tip of that day, so it never
 	/// meets older coins. This adds them with their blocks. The wallet's tip does
 	/// not move: block sync goes on where it was, and brings every block above it.

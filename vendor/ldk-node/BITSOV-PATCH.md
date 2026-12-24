@@ -492,7 +492,12 @@ With Electrum and Esplora the wallet scans by itself, upstream with a gap of 20
 unused addresses. `Config::restored_wallet_gap` widens that first scan only, and
 its time limit from 20 seconds to 30 minutes. It defaults to `None`, which keeps
 upstream's behaviour; BitSov sets 1,000 for a store that `recover` made. Later
-syncs are unchanged.
+syncs are unchanged. Upstream takes the time stamp of any earlier sync for a
+finished first scan. A sync from bitcoind sets it as well, and so did releases
+with the gap of 20. `NodeMetrics::restored_wallet_scan_gap` therefore keeps the gap
+of the scan that was finished, in the same write; while it is missing or smaller
+than the wanted one, the next sync is the wide scan. `Node::first_scan_position`
+says how far that is.
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib restored_coins
 

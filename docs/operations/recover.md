@@ -137,6 +137,11 @@ With Electrum or Esplora the wallet reads the history of its addresses. A box
 gives out a new address at every request, so many in a row can be unused. The
 first reading of a recovered wallet goes on past 1,000 unused addresses, not 20
 as in a new one. On Esplora that is one request for each address.
+It comes also if the box was first connected to another source, or was recovered
+by a release that looked past 20 only: then once, at the first sync after the
+update. While it runs, `recover` says every minute how far it is. An amount
+smaller than the one said at the start is never shown as the truth; `recover`
+stops there and says so.
 
 Whatever the source, `recover --confirm` begins by saying how much on-chain
 money the words own, before anything about channels.

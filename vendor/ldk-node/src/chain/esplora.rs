@@ -263,7 +263,7 @@ impl EsploraChainSource {
 	pub(super) async fn sync_onchain_wallet(
 		&self, onchain_wallet: Arc<Wallet>,
 	) -> Result<(), Error> {
-		let first = self.node_metrics.read().unwrap().latest_onchain_wallet_sync_timestamp.is_none();
+		let first = !self.node_metrics.read().unwrap().wallet_scanned(&self.config);
 		let secs = if first { self.config.first_scan().1 } else { BDK_WALLET_SYNC_TIMEOUT_SECS };
 		let result = WalletSyncStatus::run(
 			&self.onchain_wallet_sync_status, self.sync_deadline(secs),
@@ -280,8 +280,7 @@ impl EsploraChainSource {
 	) -> Result<(), Error> {
 		// If this is our first sync, do a full scan with the configured gap limit.
 		// Otherwise just do an incremental sync.
-		let incremental_sync =
-			self.node_metrics.read().unwrap().latest_onchain_wallet_sync_timestamp.is_some();
+		let incremental_sync = self.node_metrics.read().unwrap().wallet_scanned(&self.config);
 
 		macro_rules! get_and_apply_wallet_update {
 			($sync_future: expr) => {{
@@ -302,7 +301,7 @@ impl EsploraChainSource {
 									.map(|d| d.as_secs());
 									{
 										let mut locked_node_metrics = self.node_metrics.write().unwrap();
-										locked_node_metrics.latest_onchain_wallet_sync_timestamp = unix_time_secs_opt;
+										locked_node_metrics.record_wallet_sync(&self.config, unix_time_secs_opt, !incremental_sync);
 										write_node_metrics(
 											&*locked_node_metrics,
 											Arc::clone(&self.kv_store),
@@ -1270,17 +1269,23 @@ mod bitsov_two_source_tests {
 	struct Fixture { _dir: tempfile::TempDir, node: crate::Node, two: Arc<Two> }
 	impl Fixture {
 		fn new(first: Vec<Header>, second: Vec<Header>) -> Self {
-			let dir = tempfile::tempdir().unwrap();
+			Self::open(tempfile::tempdir().unwrap(), None, first, second)
+		}
+		/// The same words every time; `gap` as `recover` sets it.
+		fn open(dir: tempfile::TempDir, gap: Option<usize>, first: Vec<Header>, second: Vec<Header>) -> Self {
 			let two = Arc::new(Two {
 				servers: [first, second].map(|headers| Mutex::new(Server { headers, ..Default::default() })),
 				first_failed: false.into(),
 				banned: Default::default(),
 				unbound: 0.into(),
 			});
-			let mut builder = crate::Builder::new();
+			let config = Config { restored_wallet_gap: gap, ..Default::default() };
+			let mut builder = crate::Builder::from_config(config);
+			builder.set_entropy_seed_bytes([73; 64]);
 			builder.set_storage_dir_path(dir.path().to_str().unwrap().to_owned());
 			builder.set_chain_source_esplora_with_transport("https://two.invalid/api".into(), None, two.clone());
-			Self { node: builder.build().unwrap(), two, _dir: dir }
+			// The other store deletes itself in tests; this one outlives its node.
+			Self { node: builder.build_with_fs_store().unwrap(), two, _dir: dir }
 		}
 		fn source(&self) -> &EsploraChainSource {
 			let super::super::ChainSourceKind::Esplora(source) = &self.node.chain_source.kind else { panic!("wrong source") };
@@ -1291,6 +1296,88 @@ mod bitsov_two_source_tests {
 		}
 		async fn onchain(&self) -> Result<(), Error> { self.source().sync_onchain_wallet(self.node.wallet.clone()).await }
 		fn height(&self) -> u32 { self.node.channel_manager.current_best_block().height }
+	}
+
+	/// A box whose words own one coin, at receive address 400, and its data folder.
+	fn coin_at_400() -> Transaction {
+		let f = Fixture::new(headers(0, 0), headers(0, 0));
+		for _ in 0..400 {
+			f.node.wallet.get_new_address().unwrap();
+		}
+		incoming(&f)
+	}
+	impl Fixture {
+		fn restored(dir: tempfile::TempDir, coin: &Transaction) -> Self {
+			let f = Self::open(dir, Some(1000), headers(8, 0), headers(8, 0));
+			for server in &f.two.servers { server.lock().unwrap().tx = Some(coin.clone()); }
+			f
+		}
+		fn shown(&self) -> u64 { self.node.wallet.get_balances(0).unwrap().0 }
+		fn scripts_asked(&self) -> usize {
+			let asked = [self.two.asked(0), self.two.asked(1)].concat();
+			asked.iter().filter(|path| path.starts_with("scripthash")).count()
+		}
+		fn stamp(&self) {
+			self.node.node_metrics.write().unwrap().latest_onchain_wallet_sync_timestamp = Some(1);
+		}
+	}
+
+	#[tokio::test]
+	async fn a_restored_wallet_that_met_core_first_still_looks_wide_and_only_once() {
+		let coin = coin_at_400();
+		let f = Fixture::restored(tempfile::tempdir().unwrap(), &coin);
+		// Core has synced this store, and that sets the same time stamp.
+		f.stamp();
+		f.onchain().await.unwrap();
+		assert_eq!(f.shown(), 50_000);
+		assert!(f.scripts_asked() >= 2_000, "wide on both kinds of address");
+		f.onchain().await.unwrap();
+		assert!(f.scripts_asked() < 500, "from then on only addresses in use");
+		// Nor again after a restart.
+		let Fixture { _dir: dir, node, .. } = f;
+		drop(node);
+		let f = Fixture::restored(dir, &coin);
+		f.onchain().await.unwrap();
+		assert!(f.scripts_asked() < 500);
+		assert_eq!(f.shown(), 50_000);
+	}
+
+	#[tokio::test]
+	async fn a_restored_wallet_begun_by_an_older_release_looks_wide_after_the_update() {
+		let coin = coin_at_400();
+		let f = Fixture::open(tempfile::tempdir().unwrap(), None, headers(8, 0), headers(8, 0));
+		for server in &f.two.servers { server.lock().unwrap().tx = Some(coin.clone()); }
+		f.onchain().await.unwrap();
+		assert_eq!((f.shown(), f.scripts_asked()), (0, 40), "the old gap misses it");
+		let Fixture { _dir: dir, node, .. } = f;
+		drop(node);
+		let f = Fixture::restored(dir, &coin);
+		f.onchain().await.unwrap();
+		assert_eq!(f.shown(), 50_000);
+	}
+
+	#[tokio::test]
+	async fn a_wide_look_that_ends_early_does_not_count() {
+		let coin = coin_at_400();
+		let f = Fixture::restored(tempfile::tempdir().unwrap(), &coin);
+		f.stamp();
+		for source in [0, 1] { f.two.limit(source, Some(300)); }
+		assert!(f.onchain().await.is_err());
+		assert_eq!(f.shown(), 0);
+		let Fixture { _dir: dir, node, .. } = f;
+		drop(node);
+		let f = Fixture::restored(dir, &coin);
+		f.onchain().await.unwrap();
+		assert_eq!(f.shown(), 50_000);
+	}
+
+	#[tokio::test]
+	async fn a_wallet_of_its_own_words_never_looks_wide() {
+		let f = Fixture::new(headers(8, 0), headers(8, 0));
+		f.onchain().await.unwrap();
+		assert_eq!(f.scripts_asked(), 40);
+		f.onchain().await.unwrap();
+		assert_eq!(f.scripts_asked(), 0);
 	}
 
 	/// The binding belongs to one task. A request from a task that a library

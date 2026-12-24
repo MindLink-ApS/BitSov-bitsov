@@ -222,7 +222,7 @@ pub struct Node {
 	async_payments_role: Option<AsyncPaymentsRole>,
 }
 
-pub use wallet::{LocalSpendReservation, RestoredCoin};
+pub use wallet::{FirstScanPosition, LocalSpendReservation, RestoredCoin};
 
 impl Node {
 	/// Current LDK cooperative-close fee estimates (minimum, normal), in sat/vB.
@@ -247,6 +247,11 @@ impl Node {
 		known: [Option<u32>; 2],
 	) -> Result<u32, NodeError> {
 		self.wallet.import_restored_coins(coins, known)
+	}
+
+	/// How far the first scan of the wallet is, for the owner to read.
+	pub fn first_scan_position(&self) -> FirstScanPosition {
+		self.wallet.first_scan_position()
 	}
 
 	/// Prepare a signed migration drain without reserving or broadcasting it.
@@ -2302,9 +2307,29 @@ pub(crate) struct NodeMetrics {
 	latest_pathfinding_scores_sync_timestamp: Option<u64>,
 	latest_node_announcement_broadcast_timestamp: Option<u64>,
 	latest_channel_monitor_archival_height: Option<u32>,
+	// BitSov: the gap that the finished first scan of a restored wallet had.
+	restored_wallet_scan_gap: Option<u64>,
 }
 
 impl NodeMetrics {
+	/// Whether the wallet has been scanned as `config` wants it, so that a sync may
+	/// ask only for addresses in use. The time stamp alone does not say so for a
+	/// restored wallet: a sync from bitcoind sets it too, and so did releases that
+	/// scanned with the ordinary gap.
+	fn wallet_scanned(&self, config: &Config) -> bool {
+		self.latest_onchain_wallet_sync_timestamp.is_some()
+			&& config.restored_wallet_gap.is_none_or(|wanted| {
+				self.restored_wallet_scan_gap.is_some_and(|done| done >= wanted as u64)
+			})
+	}
+	/// A sync has been applied and persisted. Saved together, so a scan that ended
+	/// early is not taken for one that was finished.
+	fn record_wallet_sync(&mut self, config: &Config, timestamp: Option<u64>, scan: bool) {
+		self.latest_onchain_wallet_sync_timestamp = timestamp;
+		if scan {
+			self.restored_wallet_scan_gap = config.restored_wallet_gap.map(|gap| gap as u64);
+		}
+	}
 	fn record_lightning_sync(&mut self, height: u32, timestamp: Option<u64>) {
 		self.latest_lightning_wallet_sync_timestamp = timestamp;
 		self.latest_lightning_wallet_sync = timestamp.map(|time| (height, time));
@@ -2322,6 +2347,7 @@ impl Default for NodeMetrics {
 			latest_pathfinding_scores_sync_timestamp: None,
 			latest_node_announcement_broadcast_timestamp: None,
 			latest_channel_monitor_archival_height: None,
+			restored_wallet_scan_gap: None,
 		}
 	}
 }
@@ -2331,6 +2357,7 @@ impl_writeable_tlv_based!(NodeMetrics, {
 	(0, latest_lightning_wallet_sync_timestamp, option),
 	(1, latest_pathfinding_scores_sync_timestamp, option),
 	(2, latest_onchain_wallet_sync_timestamp, option),
+	(3, restored_wallet_scan_gap, option),
 	(4, latest_fee_rate_cache_update_timestamp, option),
 	(6, latest_rgs_snapshot_timestamp, option),
 	(8, latest_node_announcement_broadcast_timestamp, option),

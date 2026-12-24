@@ -135,8 +135,7 @@ impl ElectrumChainSource {
 			};
 		// If this is our first sync, do a full scan with the configured gap limit.
 		// Otherwise just do an incremental sync.
-		let incremental_sync =
-			self.node_metrics.read().unwrap().latest_onchain_wallet_sync_timestamp.is_some();
+		let incremental_sync = self.node_metrics.read().unwrap().wallet_scanned(&self.config);
 
 		let apply_wallet_update =
 			|update_res: Result<BdkUpdate, Error>, now: Instant| match update_res {
@@ -152,8 +151,11 @@ impl ElectrumChainSource {
 							SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
 						{
 							let mut locked_node_metrics = self.node_metrics.write().unwrap();
-							locked_node_metrics.latest_onchain_wallet_sync_timestamp =
-								unix_time_secs_opt;
+							locked_node_metrics.record_wallet_sync(
+								&self.config,
+								unix_time_secs_opt,
+								!incremental_sync,
+							);
 							write_node_metrics(
 								&*locked_node_metrics,
 								Arc::clone(&self.kv_store),

@@ -110,6 +110,7 @@ async fn show_coins(
     seed: &[u8; 64],
 ) -> Result<()> {
     let network = provider.node().config().network;
+    let _reading = StillReading::chain();
     konsensus_lightning::recover::show_restored_coins(provider, core, seed, network)
         .await
         .map_err(|e| anyhow::anyhow!("{e}. Recovery stays open. To send the money out as it is, without this box's wallet, run recover with --send-everything-to ADDRESS. To use it here, connect a Bitcoin Core that has all blocks, or an Electrum server, and run recover again"))?;
@@ -128,6 +129,59 @@ fn esplora_request_warning(scripts: usize, backup: bool) -> String {
         format!("at least {scripts} HTTP requests per 30-second pass until a hub close output is found; unconfirmed-close polls use a few requests per discovered output, but a full scan of all {scripts} scripts runs if the focus disappears, before a sweep preview (including uneconomic focused sweeps), and after a sweep confirms; the rate limit must cover these full-scan bursts")
     };
     format!("Esplora recovery can cost {bound} and reveals these scripts to the configured service; rate limits apply.")
+}
+
+/// What the verification needs of the words.
+#[derive(Clone, Copy)]
+struct Words<'a> {
+    keys: &'a RecoveryKeys,
+    scripts: &'a [konsensus_recovery::RecoveryScript],
+    /// On-chain sats that the look at the start found. `None`: it could not be read.
+    owned: Option<u64>,
+}
+
+/// Says once a minute that a long read goes on, until it is dropped.
+struct StillReading(tokio::task::JoinHandle<()>);
+impl Drop for StillReading {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+impl StillReading {
+    fn start(how_far: impl Fn() -> String + Send + 'static) -> Self {
+        Self(tokio::spawn(async move {
+            let mut minutes = 0;
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                minutes += 1;
+                println!("{}", still_reading(minutes, &how_far()));
+            }
+        }))
+    }
+    fn chain() -> Self {
+        Self::start(|| "it reads the chain source for money of these words".into())
+    }
+}
+fn still_reading(minutes: u64, how_far: &str) -> String {
+    format!("Still reading after {minutes} min: {how_far}. This only reads. Nothing is sent, and no money is lost meanwhile. If it is cut off, the next run begins this reading again.")
+}
+fn scan_position(position: Option<(bool, u32)>) -> String {
+    match position {
+        None => "the reading of the wallet's addresses has not begun yet".into(),
+        Some((change, number)) => format!(
+            "it is at {} address number {number}, and looks at 1000 or more of the receive addresses, then at as many change addresses",
+            if change { "change" } else { "receive" }
+        ),
+    }
+}
+/// The wallet's own amount is only the truth if it is not less than what the look
+/// at the start found: the same words, a wide look, and nothing was sent since.
+fn wallet_amount(shown: u64, owned: Option<u64>) -> Result<String> {
+    match owned {
+        Some(owned) if shown < owned => anyhow::bail!("the wallet of this box has found {shown} sats so far, but these words own {owned} sats on-chain. No money is lost: the wallet has not found all of it yet. Recovery stays open and does not go on with an amount that is too low. Run the same command again, or send everything out with --send-everything-to ADDRESS"),
+        Some(_) => Ok(format!("This box shows {shown} sats on-chain now.")),
+        None => Ok(format!("This box shows {shown} sats on-chain now. The look at the start did not succeed, so this amount is not checked against it.")),
+    }
 }
 
 /// How long a recovery from words alone looks for the close of a partner that it
@@ -398,12 +452,15 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
     let chain = chain(&config.chain, Network::from_str(network)?).await?;
     // Said first, whatever the channels do: this money needs no partner.
     println!("Looking for on-chain money of these words. On a real network this usually takes some minutes, on a small computer up to half an hour. Leave this running.");
+    let reading = StillReading::chain();
     let found = konsensus_lightning::recover::onchain_money(
         chain.as_ref(),
         &seed,
         Network::from_str(network)?,
     )
     .await;
+    drop(reading);
+    let owned = found.as_ref().ok().map(|(_, sats)| *sats);
     match &found {
         Ok((0, _)) => println!("No on-chain money of these words besides channels."),
         Ok((coins, sats)) => println!("These words own {sats} sats on-chain in {coins} coin(s), whatever happens with the channels. To send them out at any time: --send-everything-to ADDRESS."),
@@ -461,7 +518,11 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
             chain.as_ref(),
             verification_config,
             &seed,
-            (&keys, &scripts),
+            Words {
+                keys: &keys,
+                scripts: &scripts,
+                owned,
+            },
         )
         .await;
     }
@@ -555,7 +616,11 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
             chain.as_ref(),
             verification_config,
             &seed,
-            (&keys, &scripts),
+            Words {
+                keys: &keys,
+                scripts: &scripts,
+                owned,
+            },
         )
         .await?;
     }
@@ -682,6 +747,42 @@ mod tests {
             assert!(warning
                 .contains("reveals these scripts to the configured service; rate limits apply."));
         }
+    }
+    #[test]
+    fn a_wallet_that_shows_less_than_the_words_own_is_not_said_as_the_truth() {
+        for shown in [0, 84_057] {
+            let error = super::wallet_amount(shown, Some(139_695)).unwrap_err();
+            let error = error.to_string();
+            for part in [
+                &format!("found {shown} sats so far"),
+                "own 139695 sats",
+                "No money is lost",
+                "--send-everything-to",
+            ] {
+                assert!(error.contains(part), "{error}");
+            }
+        }
+        // Swept channel money comes on top.
+        for shown in [139_695, 223_752] {
+            let text = super::wallet_amount(shown, Some(139_695)).unwrap();
+            assert_eq!(text, format!("This box shows {shown} sats on-chain now."));
+        }
+        assert!(super::wallet_amount(0, None)
+            .unwrap()
+            .contains("not checked"));
+    }
+    #[test]
+    fn a_long_read_says_what_it_does_how_far_and_that_nothing_is_lost() {
+        let text = super::still_reading(3, &super::scan_position(Some((false, 640))));
+        for part in [
+            "after 3 min",
+            "receive address number 640",
+            "no money is lost",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert!(super::scan_position(Some((true, 7))).contains("change address number 7"));
+        assert!(super::scan_position(None).contains("not begun"));
     }
     #[test]
     fn a_backup_of_archived_channels_does_not_hold_the_onchain_money() {

@@ -89,11 +89,12 @@ pub(crate) mod bump;
 mod local_spends;
 mod move_home;
 mod restored_coins;
-pub use restored_coins::RestoredCoin;
+pub use restored_coins::{FirstScanPosition, RestoredCoin};
 pub(crate) mod persist;
 pub(crate) mod ser;
 
 pub(crate) struct Wallet {
+	first_scan: FirstScanPosition,
 	local_spends: Mutex<local_spends::LocalSpends>,
 	pub(crate) operation_lock: Arc<tokio::sync::Mutex<()>>,
 	// A BDK on-chain wallet.
@@ -128,6 +129,7 @@ impl Wallet {
 		let inner = Mutex::new(wallet);
 		let persister = Mutex::new(wallet_persister);
 		let wallet = Self {
+			first_scan: Default::default(),
 			inner,
 			persister,
 			broadcaster,
@@ -151,7 +153,9 @@ impl Wallet {
 	}
 
 	pub(crate) fn get_full_scan_request(&self) -> FullScanRequest<KeychainKind> {
-		self.inner.lock().unwrap().start_full_scan().build()
+		let position = self.first_scan.clone();
+		let request = self.inner.lock().unwrap().start_full_scan();
+		request.inspect(move |keychain, index, _| position.set(keychain, index)).build()
 	}
 
 	pub(crate) fn get_incremental_sync_request(&self) -> SyncRequest<(KeychainKind, u32)> {

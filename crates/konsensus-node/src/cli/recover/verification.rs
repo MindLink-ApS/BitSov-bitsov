@@ -11,7 +11,7 @@ pub(super) async fn run(
     chain: &dyn RecoveryChain,
     config: LdkConfig,
     seed: &[u8; 64],
-    channels: (&RecoveryKeys, &[konsensus_recovery::RecoveryScript]),
+    words: Words<'_>,
 ) -> Result<()> {
     let hub = config
         .liquidity
@@ -28,13 +28,17 @@ pub(super) async fn run(
     let partners = config.liquidity.providers.len();
     let core = core(&config)?;
     let provider = LdkProvider::new_for_recovery_verification(config, &store_id).await?;
-    let result = verify(args, job, chain, core, &provider, seed, &hub).await;
+    let result = async {
+        show_wallet(&provider, core.as_ref(), seed, words.owned).await?;
+        verify(args, job, chain, &provider, seed, &hub).await
+    }
+    .await;
     let shutdown = provider.shutdown().await;
     let completed = result?;
     shutdown?;
     if let Some(checks) = completed {
         // The last look before this box counts as recovered.
-        if !collect_late(job, chain, channels.0, channels.1).await? {
+        if !collect_late(job, chain, words.keys, words.scripts).await? {
             return Ok(());
         }
         let report = job
@@ -51,11 +55,33 @@ pub(super) async fn run(
     Ok(())
 }
 
+/// The wallet with all its money, or an error: nothing after this may go on with
+/// an amount that is too low.
+async fn show_wallet(
+    provider: &LdkProvider,
+    core: Option<&konsensus_chain::BitcoindProvider>,
+    seed: &[u8; 64],
+    owned: Option<u64>,
+) -> Result<()> {
+    let node = provider.node();
+    if let Some(core) = core {
+        show_coins(provider, core, seed).await?;
+    } else {
+        println!("Reading the wallet of these words from the chain source: at least 1000 receive and 1000 change addresses, one request each on Esplora. This can take many minutes. It only reads, and no money is lost meanwhile. Leave this running.");
+    }
+    let position = node.first_scan_position();
+    let _reading = StillReading::start(move || scan_position(position.get()));
+    tokio::task::block_in_place(|| node.sync_wallets())
+        .context("the wallet of this box could not be read to the end, so no amount is shown. No money is lost. Run the same command again: it begins this reading again")?;
+    let shown = node.move_home_balances()?.0.total_onchain_balance_sats;
+    println!("{}", wallet_amount(shown, owned)?);
+    Ok(())
+}
+
 async fn verify(
     args: &RecoverArgs,
     job: &mut Job,
     chain: &dyn RecoveryChain,
-    core: Option<konsensus_chain::BitcoindProvider>,
     provider: &LdkProvider,
     seed: &[u8; 64],
     hub: &konsensus_lightning::liquidity::LspConfig,
@@ -69,16 +95,6 @@ async fn verify(
         node.node_id().to_string() == job.plan().node_id,
         "verification identity mismatch"
     );
-    if let Some(core) = &core {
-        show_coins(provider, core, seed).await?;
-    } else {
-        println!("Reading the wallet of these words: at least 1000 receive and 1000 change addresses, one request each on Esplora. This can take many minutes. Leave this running.");
-        tokio::task::block_in_place(|| node.sync_wallets())?;
-        println!(
-            "This box shows {} sats on-chain now.",
-            node.move_home_balances()?.0.total_onchain_balance_sats
-        );
-    }
     let mut displayed_invoice = None;
     loop {
         tokio::task::block_in_place(|| node.sync_wallets())?;
