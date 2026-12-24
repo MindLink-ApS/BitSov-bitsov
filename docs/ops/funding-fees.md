@@ -68,8 +68,8 @@ final sat/vB: transaction rounding and dust change can affect the final fee.
 
 `max_funding_fee_sats` is optional and must be 1–2,100,000,000,000,000 satoshis.
 **Without it an open whose fee is above one tenth of `amount_sats` is refused**
-before the peer is dialed. The refusal names the exact fee and the
-`max_funding_fee_sats` that accepts it.
+before the peer is dialed, and so is one whose fee is above the limit you name.
+The refusal names the exact fee and the `max_funding_fee_sats` that accepts it.
 It limits the **whole funding transaction fee**, including change folded into
 fees. The unsigned PSBT's absolute fee is checked before signing, reservation,
 or broadcast. A cap refusal terminates the unfunded opening and returns

@@ -3136,13 +3136,19 @@ fn a_channel_open_never_pays_more_than_a_tenth_unasked() {
             limit_sats: 5_000
         })
     );
-    // The owner's own limit is what counts when there is one.
-    let accepted = node.funding_fee_quote(normal, Some(fee)).unwrap();
-    let accepted = running(&|| {
-        let policy = accepted.clone();
-        node.open_channel_with_funding_policy(peer, nobody.clone(), 50_000, false, policy, None)
-    });
-    assert_eq!(accepted, Err(Error::ConnectionFailed));
+    // The owner's own limit is what counts when there is one, also before the dial.
+    let open_within = |limit_sats| {
+        let policy = node.funding_fee_quote(normal, Some(limit_sats)).unwrap();
+        running(&|| {
+            let policy = policy.clone();
+            node.open_channel_with_funding_policy(peer, nobody.clone(), 50_000, false, policy, None)
+        })
+    };
+    assert_eq!(
+        open_within(fee - 1),
+        Err(Error::OnchainFeeAboveLimit { fee_sats: fee, sat_per_vb: 299, limit_sats: fee - 1 })
+    );
+    assert_eq!(open_within(fee), Err(Error::ConnectionFailed));
     estimates(&node, 10);
     assert_eq!(open(50_000), Err(Error::ConnectionFailed));
     // More than the wallet has, fee included.

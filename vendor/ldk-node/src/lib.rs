@@ -1365,18 +1365,18 @@ impl Node {
 			)?,
 		};
 		let fee_sats = self.funding_fee_sats(channel_amount_sats, &funding_policy)?;
-		if funding_policy.max_fee_sats.is_none() {
-			// Without the owner's own limit, the same share as for a send.
-			let limit_sats = channel_amount_sats / MAX_FEE_SHARE_OF_AMOUNT;
-			if fee_sats > limit_sats {
-				return Err(Error::OnchainFeeAboveLimit {
-					fee_sats,
-					sat_per_vb: funding_policy.estimated_fee_rate_sat_per_kwu().div_ceil(250),
-					limit_sats,
-				});
-			}
-			funding_policy.max_fee_sats = Some(limit_sats);
+		// The owner's own limit or, without it, the same share as for a send. It is pinned, and
+		// checked again when the funding transaction is built: the wallet may change until then.
+		let limit_sats =
+			funding_policy.max_fee_sats.unwrap_or(channel_amount_sats / MAX_FEE_SHARE_OF_AMOUNT);
+		if fee_sats > limit_sats {
+			return Err(Error::OnchainFeeAboveLimit {
+				fee_sats,
+				sat_per_vb: funding_policy.estimated_fee_rate_sat_per_kwu().div_ceil(250),
+				limit_sats,
+			});
 		}
+		funding_policy.max_fee_sats = Some(limit_sats);
 
 		let peer_info = PeerInfo { node_id, address };
 
