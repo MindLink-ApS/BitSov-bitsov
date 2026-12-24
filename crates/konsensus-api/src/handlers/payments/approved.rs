@@ -317,7 +317,7 @@ enum WalletSays {
 
 async fn ask_wallet(state: &AppState, payment_hash: &str) -> WalletSays {
     use konsensus_core::traits::lightning::LightningError;
-    let answer = tokio::time::timeout(WALLET_ANSWER, state.lightning.get_payment_status(payment_hash));
+    let answer = tokio::time::timeout(WALLET_ANSWER, super::once::status(state, payment_hash));
     match answer.await {
         Ok(Ok(details)) if details.direction != PaymentDirection::Outgoing => WalletSays::NotKnown,
         Ok(Ok(details)) => match details.status {

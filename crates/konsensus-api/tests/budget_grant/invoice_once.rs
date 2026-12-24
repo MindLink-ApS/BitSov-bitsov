@@ -301,6 +301,36 @@ async fn at_the_same_instant_exactly_one_goes_on() {
     }
 }
 
+/// The same request several times at the same instant, on the store a box has, as
+/// a client sends it whose answer got lost: every one is told of the one payment,
+/// none that somebody else may have paid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_request_at_the_same_instant_is_told_of_the_one_payment() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = konsensus_storage::SqliteStorage::open(dir.path().join("box.db").to_str().unwrap()).await.unwrap();
+    let names = Arc::new(Names::on(Arc::new(db)).await);
+    for round in 1..=20 {
+        names.next_invoice();
+        let (start, request) = (Arc::new(tokio::sync::Barrier::new(6)), id());
+        let callers: Vec<_> = (0..6)
+            .map(|_| {
+                let (names, start, request) = (names.clone(), start.clone(), request.clone());
+                tokio::spawn(async move {
+                    start.wait().await;
+                    names.pay(&request).await
+                })
+            })
+            .collect();
+        for caller in callers {
+            let (status, body) = caller.await.unwrap();
+            assert!([StatusCode::OK, StatusCode::ACCEPTED].contains(&status), "round {round}: {status} {body}");
+            assert_eq!(body["request_id"], json!(request), "{body}");
+        }
+        assert_eq!(names.pay(&request).await.1["status"], "settled");
+        assert_eq!(names.fx.wallet.money(), round);
+    }
+}
+
 /// The box stops at each point of a payment and starts again.
 #[tokio::test]
 async fn a_stop_at_any_point_pays_nothing_twice() {

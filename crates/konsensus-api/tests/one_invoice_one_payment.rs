@@ -22,6 +22,10 @@ use std::sync::{Arc, Mutex};
 
 const PRICE: u64 = 1_000;
 
+/// The gift ledger has one lock for the whole process, and each test here has a
+/// clock of its own that jumps ahead whenever the test waits. So they take turns.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Every way the box pays an invoice.
 macro_rules! payers {
     ($($name:ident),+ $(,)?) => {
@@ -38,8 +42,9 @@ enum End {
     Settled,
     /// On its way; the payee holds it.
     Open,
-    /// The wallet's answer is lost.
+    /// The wallet's answer is lost, and it knows nothing newer.
     Unknown,
+    Failed,
 }
 const ENDS: [End; 3] = [End::Settled, End::Open, End::Unknown];
 
@@ -56,7 +61,11 @@ impl Wallet {
             payment_hash: hash.into(),
             preimage: (end == End::Settled).then(|| preimage_of(hash)).flatten(),
             amount_msat,
-            status: if end == End::Settled { PaymentStatus::Settled } else { PaymentStatus::InFlight },
+            status: match end {
+                End::Settled => PaymentStatus::Settled,
+                End::Failed => PaymentStatus::Failed,
+                End::Open | End::Unknown => PaymentStatus::InFlight,
+            },
             direction: PaymentDirection::Outgoing,
             timestamp: 1,
             memo: None,
@@ -80,7 +89,12 @@ impl LightningProvider for Wallet {
         // Everybody who is let through is here before the first is over.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let end = *self.end.lock().unwrap();
-        self.known.lock().unwrap().insert(hash.clone(), (amount, end));
+        // Until here it still speaks of the payment before this one.
+        let mut known = self.known.lock().unwrap();
+        if end != End::Unknown || !known.contains_key(&hash) {
+            known.insert(hash.clone(), (amount, end));
+        }
+        drop(known);
         match end {
             End::Unknown => Err(LightningError::Connection("answer lost".into())),
             end => Ok(Self::details(&hash, amount, end)),
@@ -165,10 +179,16 @@ impl Ready {
                         }
                     }
                 };
-                let (status, mut said) = tokio::select! {
-                    said = local_owner::send(test_router(state), &token, "POST", &path, body) => said,
-                    () = answers => unreachable!(),
+                let sent = async {
+                    tokio::select! {
+                        said = local_owner::send(test_router(state), &token, "POST", &path, body) => said,
+                        () = answers => unreachable!(),
+                    }
                 };
+                // The clock runs on when everybody waits: a day of that is a
+                // payment that waits for itself.
+                let day = std::time::Duration::from_secs(86_400);
+                let (status, mut said) = tokio::time::timeout(day, sent).await.expect("stuck");
                 said["http"] = json!(status.as_u16());
                 said
             }
@@ -330,6 +350,7 @@ impl Pay {
 /// Every way to pay, then every way again for the same payment hash.
 #[tokio::test(start_paused = true)]
 async fn what_one_way_has_paid_no_way_pays_again() {
+    let _turn = TURN.lock().await;
     let mut wrong = Vec::new();
     for &first in PAYERS {
         for &then in PAYERS {
@@ -352,9 +373,119 @@ async fn what_one_way_has_paid_no_way_pays_again() {
     assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), PAYERS.len().pow(2) * ENDS.len(), wrong.join("\n"));
 }
 
+/// Whether this way pays an invoice the wallet knows a failure of: an approval
+/// and a gift ask for a new one.
+fn tries_again(payer: Payer) -> bool {
+    !matches!(payer, Payer::Approved | Payer::Sponsor)
+}
+
+/// The first payment failed, and the wallet goes on saying so: about the second,
+/// whose answer was lost, nobody knows. So there is no third, also after a start.
+#[tokio::test(start_paused = true)]
+async fn after_a_failure_an_invoice_is_tried_once_more_and_not_twice() {
+    let _turn = TURN.lock().await;
+    let mut wrong = Vec::new();
+    for &first in PAYERS {
+        for &then in PAYERS {
+            let mut box_ = Pay::new(End::Failed).await;
+            box_.ready(first).await.go().await;
+            *box_.wallet.end.lock().unwrap() = End::Unknown;
+            let two = box_.ready(then).await.go().await;
+            if box_.sent() != 1 + usize::from(tries_again(then)) {
+                wrong.push(format!("{first:?} failed, then {then:?}: sent {}: {two}", box_.sent()));
+                continue;
+            }
+            if !tries_again(then) {
+                box_.ready(Payer::Direct).await.go().await;
+            }
+            for started_again in [false, true] {
+                if started_again {
+                    let state = AppState { message_runtime: Default::default(), ..(*box_.mac.state).clone() };
+                    box_.mac.state = Arc::new(state);
+                }
+                let three = box_.ready(then).await.go().await;
+                let four = box_.ready(Payer::Message).await.go().await;
+                if box_.sent() != 2 {
+                    wrong.push(format!(
+                        "{first:?} failed, {then:?} unknown, a third (started again: {started_again}): sent {}: {three} {four}",
+                        box_.sent()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), PAYERS.len().pow(2), wrong.join("\n"));
+}
+
+/// Two at the same instant after a failure, while the wallet still says "failed".
+#[tokio::test(start_paused = true)]
+async fn two_ways_at_the_same_instant_after_a_failure_pay_once() {
+    let _turn = TURN.lock().await;
+    let mut wrong = Vec::new();
+    for &one in PAYERS {
+        for &other in PAYERS {
+            let box_ = Pay::new(End::Failed).await;
+            box_.ready(Payer::Direct).await.go().await;
+            assert_eq!(box_.sent(), 1);
+            *box_.wallet.end.lock().unwrap() = End::Settled;
+            let (a, b) = (box_.ready(one).await, box_.ready(other).await);
+            let said = tokio::join!(a.go(), b.go());
+            if box_.sent() != 1 + usize::from(tries_again(one) || tries_again(other)) {
+                wrong.push(format!("{one:?} and {other:?}: sent {}: {said:?}", box_.sent()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), PAYERS.len().pow(2), wrong.join("\n"));
+}
+
+/// The same request twice at the same moment, as a client does whose answer got
+/// lost: both are told what becomes of the one payment, also when the invoice
+/// failed before and the wallet still says so.
+#[tokio::test(start_paused = true)]
+async fn the_same_request_twice_at_once_is_told_of_one_payment() {
+    let _turn = TURN.lock().await;
+    for failed_before in [false, true] {
+        let box_ = Pay::new(End::Failed).await;
+        if failed_before {
+            box_.ready(Payer::Direct).await.go().await;
+        }
+        *box_.wallet.end.lock().unwrap() = End::Settled;
+        let Ready::Go(state, token, path, body, _) = box_.ready(Payer::Direct).await else { unreachable!() };
+        let again = || Ready::Go(state.clone(), token.clone(), path.clone(), body.clone(), None).go();
+        let (a, b, c) = tokio::join!(again(), again(), again());
+        assert_eq!(box_.sent(), 1 + usize::from(failed_before));
+        for said in [a, b, c, again().await] {
+            assert!(said["reason"].is_null() && [json!(200), json!(202)].contains(&said["http"]), "failed before: {failed_before}: {said}");
+        }
+        assert_eq!(again().await["status"], "settled");
+        assert_eq!(box_.sent(), 1 + usize::from(failed_before));
+    }
+}
+
+/// The box stopped after a second payment had claimed the invoice and before it
+/// was handed over: nothing was sent, and the invoice is not lost.
+#[tokio::test(start_paused = true)]
+async fn a_second_payment_that_was_never_handed_over_blocks_nobody_after_a_start() {
+    let _turn = TURN.lock().await;
+    for (phase, sent) in [("again", 2), ("again_sent", 1), ("over", 2), ("answered", 2)] {
+        let mut box_ = Pay::new(End::Failed).await;
+        box_.ready(Payer::Direct).await.go().await;
+        let hash = box_.wallet.known.lock().unwrap().keys().next().unwrap().clone();
+        let storage = box_.mac.state.storage.clone();
+        let claim = storage.get_channel_open_operation(&format!("invoice:{hash}")).await.unwrap().unwrap();
+        let holder = json!({"attempt": "stopped", "by": "message", "phase": phase}).to_string();
+        assert!(storage.record_channel_open_outcome(&claim, "pending", Some(holder.as_bytes()), None).await.unwrap());
+        box_.mac.state = Arc::new(AppState { message_runtime: Default::default(), ..(*box_.mac.state).clone() });
+        *box_.wallet.end.lock().unwrap() = End::Settled;
+        let said = box_.ready(Payer::Message).await.go().await;
+        assert_eq!(box_.sent(), sent, "{phase}: {said}");
+    }
+}
+
 /// Both at the same instant: exactly one goes on.
 #[tokio::test(start_paused = true)]
 async fn two_ways_at_the_same_instant_pay_once() {
+    let _turn = TURN.lock().await;
     let mut wrong = Vec::new();
     for &one in PAYERS {
         for &other in PAYERS {

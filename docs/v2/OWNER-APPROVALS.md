@@ -750,8 +750,10 @@ settled, is on its way or ended without an answer is not paid again, whoever ask
 the owner's own key included: HTTP 409 `payment_already_made`,
 `payment_unresolved` or `payment_invoice_used`. The recipient can make a new
 invoice. A payment that is proven to have failed may be tried again, as far as the
-wallet takes the same invoice twice. A repeat under the same `request_id` answers
-from its record, as before.
+wallet takes the same invoice twice. If the answer to that second try is lost, the
+wallet can go on naming the first failure, so the invoice is not tried a third time:
+ask for a new one. A repeat under the same `request_id`, also at the same moment, is
+told what became of that one payment.
 
 If one of these records cannot be read, no invoice is paid, not by a message
 either: it may be the one that says so. The answer is `payment_records_unreadable`

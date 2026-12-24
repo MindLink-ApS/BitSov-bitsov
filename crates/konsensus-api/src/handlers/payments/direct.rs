@@ -310,11 +310,16 @@ where
     let pending = ChannelOpenOperation::pending(ident.key.clone(), hash.clone(), request);
     // One invoice is paid once, whoever asks: looked for in every record the box
     // has, and claimed, before another payment can look.
-    let mut turn = None;
+    let (mut claim, mut turn) = (None, None);
     if let Some(invoice) = op.payment_hash.as_deref() {
         match super::once::take(state, invoice, super::once::Payer::Direct(&ident.key)).await {
-            Ok(claimed) => turn = Some(claimed),
+            Ok((claimed, held)) => (claim, turn) = (Some(claimed), Some(held)),
             Err(refused) => {
+                // The same request, at the same moment, was first: this one is
+                // told what becomes of that one, not that there is another.
+                if let Some(row) = state.storage.get_channel_open_operation(&ident.key).await.map_err(storage)? {
+                    return replay(state, row, &ident, &op, &hash).await;
+                }
                 return Err(caller.same_grant_paid(state, invoice).unwrap_or(refused).with_routing_fee(op.max_routing_fee_msat));
             }
         }
@@ -332,6 +337,9 @@ where
             .map_err(storage)?
             .ok_or_else(|| storage("missing operation after duplicate insert"))?;
         drop(turn);
+        if let Some(claim) = &mut claim {
+            claim.release(state).await;
+        }
         return replay(state, row, &ident, &op, &hash).await;
     }
     drop(turn);
@@ -341,19 +349,30 @@ where
     let debit = match debit(&op) {
         Ok(debit) => debit,
         Err(error) => {
-            release(state, &ident.key, op.payment_hash.as_deref()).await;
+            release(state, &ident.key, claim.as_mut()).await;
             return Err(error.with_routing_fee(cap));
         }
     };
+    if let Some(claim) = &mut claim {
+        if let Err(error) = claim.hand_over(state).await {
+            debit.as_ref().unwrap_or(&Debit::unmetered()).released(&op.recipient);
+            release(state, &ident.key, Some(claim)).await;
+            return Err(error.with_routing_fee(cap));
+        }
+    }
     let unmetered = Debit::unmetered();
     let guard = debit.as_ref().unwrap_or(&unmetered);
     // Subscribed before dispatch so a hint emitted during the call is kept.
     let updates = SettlementUpdates::subscribe(state.lightning.as_ref());
-    match guard.dispatch(send(&op)).await {
+    let sent = guard.dispatch(send(&op)).await;
+    if let (Some(claim), Ok(answer @ Ok(_))) = (&mut claim, &sent) {
+        claim.answered(state, answer).await;
+    }
+    match sent {
         Err(error @ ApiError::BudgetExceeded(_)) => {
             // Authority was lost before the backend was polled: nothing moved.
             guard.released(&op.recipient);
-            release(state, &ident.key, op.payment_hash.as_deref()).await;
+            release(state, &ident.key, claim.as_mut()).await;
             Err(error.with_routing_fee(cap))
         }
         Err(error) => {
@@ -370,7 +389,7 @@ where
         }
         Ok(Err(error @ (LightningError::PaymentNotDispatched(_) | LightningError::NotReady))) => {
             guard.released(&op.recipient);
-            release(state, &ident.key, op.payment_hash.as_deref()).await;
+            release(state, &ident.key, claim.as_mut()).await;
             Err(ApiError::from(error).with_routing_fee(cap))
         }
         Ok(Err(error)) => {
@@ -665,7 +684,7 @@ async fn settle_briefly(
 pub(super) async fn terminal_outgoing(state: &AppState, payment_hash: &str) -> Option<PaymentDetails> {
     let details = tokio::time::timeout(
         STATUS_READ_TIMEOUT,
-        state.lightning.get_payment_status(payment_hash),
+        super::once::status(state, payment_hash),
     )
     .await
     .ok()?
@@ -675,10 +694,10 @@ pub(super) async fn terminal_outgoing(state: &AppState, payment_hash: &str) -> O
 
 /// Free an id after a proven non-dispatch. Not retried: after an ambiguous
 /// acknowledgement another request may already own a new pending row.
-async fn release(state: &AppState, key: &str, invoice: Option<&str>) {
+async fn release(state: &AppState, key: &str, claim: Option<&mut super::once::Claim>) {
     // First: while the row stands nobody else can have claimed the invoice.
-    if let Some(hash) = invoice {
-        super::once::release(state, hash).await;
+    if let Some(claim) = claim {
+        claim.release(state).await;
     }
     if let Err(error) = state
         .storage
