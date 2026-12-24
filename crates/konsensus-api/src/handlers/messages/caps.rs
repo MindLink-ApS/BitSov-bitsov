@@ -4,6 +4,10 @@ use crate::error::ApiError;
 
 pub const CAPABILITY: &str = "paid_send_caps_v1";
 
+/// The most one recipient is paid, all-in, when the owner's key gives no
+/// `max_total_msat`: what a first contact may cost at most.
+pub const UNCAPPED_RECIPIENT_MAX_MSAT: u64 = crate::spend_budget::FIRST_CONTACT_MAX_MSAT;
+
 /// A capped single-recipient chat pays a reconnect's re-admission when the
 /// contact's fresh signed quote (admission + message + both routing ceilings)
 /// fits the cap and any grant. A cap that does not fit is refused before any
@@ -89,6 +93,23 @@ pub fn check_payment(state: &crate::state::AppState, principal: u64, caller: Opt
     let fee = total - principal;
     if cap.is_some_and(|cap| total > cap) {
         return Err(ApiError::PriceCapExceeded(format!("required {total} msat including max_routing_fee_msat={fee} exceeds the confirmed cap")).with_routing_fee(fee));
+    }
+    Ok(total)
+}
+
+/// [`check_payment`] where the owner's key may leave the cap out: the price is the
+/// other node's own word, so without a cap [`UNCAPPED_RECIPIENT_MAX_MSAT`] holds.
+pub fn check_owner_payment(
+    state: &crate::state::AppState,
+    principal: u64,
+    caller: Option<u64>,
+    cap: Option<u64>,
+) -> Result<u64, ApiError> {
+    let total = check_payment(state, principal, caller, cap)?;
+    if cap.is_none() && total > UNCAPPED_RECIPIENT_MAX_MSAT {
+        return Err(ApiError::PriceCapExceeded(format!(
+            "their node asks {total} msat including the routing fee, more than the {UNCAPPED_RECIPIENT_MAX_MSAT} msat paid without max_total_msat; nothing was paid. Send max_total_msat to accept a higher price"
+        )).with_reason("total_cap_required"));
     }
     Ok(total)
 }

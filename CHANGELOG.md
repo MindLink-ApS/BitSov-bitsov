@@ -24,6 +24,11 @@ also live on the corresponding GitHub pre-release pages.
   `fee_rate_sat_per_vb`, and a plain channel open now reports `funding_fee` too,
   with the exact `fee_sats`. A payment row for an on-chain transaction names its
   txid in `memo`.
+- **Change for scripts:** calendar invites, updates and RSVPs no longer pay
+  whatever the other node asks. They take `max_total_msat` like messages do;
+  without it at most 100,000 msat per person is paid. The same bound now holds for
+  messages, room messages and files sent with the owner's key and no cap. See
+  `docs/PAID_SEND_CAPS.md`.
 - `local_spends` in `GET /api/v1/status` and `POST
   /api/v1/payments/release-local-spend` work in the running node. Before, the
   list was always empty and the release always failed.

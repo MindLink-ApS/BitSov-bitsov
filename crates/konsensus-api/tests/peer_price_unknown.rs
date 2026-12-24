@@ -880,3 +880,167 @@ async fn an_attendee_without_a_session_is_never_priced() {
     assert_eq!(wallet.inner.money(), 0);
     assert!(stub.sent_envelopes.lock().unwrap().is_empty());
 }
+
+/// 40,000 sats: what the other node asks for one RSVP, invite, update, message or file.
+const ABSURD_MSAT: u64 = 40_000_000;
+
+async fn asks(state: &Arc<AppState>, peer: NodeId, kinds: &[u16], price_msat: u64) {
+    for kind in kinds {
+        state
+            .peer_prices
+            .update_kind_price(peer, *kind, price_msat, TIP)
+            .await;
+    }
+}
+
+/// The organizer's node names the price of an RSVP. Without a cap the owner's
+/// click paid whatever it said; with one, a price above it is refused unpaid.
+#[tokio::test]
+async fn an_rsvp_never_pays_40000_sats_unless_the_owner_says_so() {
+    use konsensus_core::kind::KIND_RSVP;
+    let (state, stub, wallet, organizer) = contact().await;
+    asks(&state, organizer, &[KIND_RSVP], ABSURD_MSAT).await;
+    let rsvp = |cap: Option<u64>| {
+        let mut body = serde_json::json!({"response": "accepted", "organizer": organizer.to_hex()});
+        if let Some(cap) = cap {
+            body["max_total_msat"] = cap.into();
+        }
+        body
+    };
+    for cap in [None, Some(ABSURD_MSAT - 1), Some(0)] {
+        let (status, body) = call(
+            &state,
+            "POST",
+            "/api/v1/calendar/events/evt-1/rsvp",
+            rsvp(cap),
+        )
+        .await;
+        assert_eq!(
+            wallet.keysent_msat.load(Ordering::SeqCst),
+            0,
+            "cap {cap:?}: {body}"
+        );
+        assert_eq!(status, 409, "cap {cap:?}: {body}");
+        assert_eq!(body["code"], "price_cap_exceeded", "cap {cap:?}: {body}");
+    }
+    assert!(stub.sent_envelopes.lock().unwrap().is_empty());
+    let (status, body) = call(
+        &state,
+        "POST",
+        "/api/v1/calendar/events/evt-1/rsvp",
+        rsvp(Some(2 * ABSURD_MSAT)),
+    )
+    .await;
+    assert_eq!(status, 200, "the owner named a cap above it: {body}");
+    assert_eq!(wallet.keysent_msat.load(Ordering::SeqCst), ABSURD_MSAT);
+}
+
+/// Without a cap an attendee who asks too much fails alone, unpaid. With a cap
+/// for the whole action nothing is stored or paid when the prices do not fit.
+#[tokio::test]
+async fn an_invite_and_an_update_hold_the_attendees_prices() {
+    use konsensus_core::kind::{KIND_CALENDAR_EVENT, KIND_CALENDAR_UPDATE};
+    let (state, _stub, wallet, [first, greedy, last]) = paid_trio().await;
+    let kinds = [KIND_CALENDAR_EVENT, KIND_CALENDAR_UPDATE];
+    asks(&state, greedy, &kinds, ABSURD_MSAT).await;
+    let hex = [first.to_hex(), greedy.to_hex(), last.to_hex()];
+    let event = |cap: Option<u64>| {
+        let mut body = serde_json::json!({
+            "title": "Standup", "start": 1_700_000_000_000u64, "end": 1_700_003_600_000u64,
+            "tz": "UTC", "attendees": hex,
+        });
+        if let Some(cap) = cap {
+            body["max_total_msat"] = cap.into();
+        }
+        body
+    };
+    let paid = || wallet.keysent_msat.load(Ordering::SeqCst);
+
+    let (status, invite) = call(&state, "POST", "/api/v1/calendar/events", event(None)).await;
+    assert_eq!(status, 200, "{invite}");
+    assert_eq!(paid(), 2 * PEER_PRICE_MSAT, "{invite}");
+    assert_eq!(
+        invite["failed_for"],
+        serde_json::json!([greedy.to_hex()]),
+        "{invite}"
+    );
+    assert_eq!(invite["failures"][0]["payment"], "refused", "{invite}");
+    assert!(
+        invite["failures"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("max_total_msat"),
+        "{invite}"
+    );
+
+    let (status, body) = call(
+        &state,
+        "POST",
+        "/api/v1/calendar/events",
+        event(Some(ABSURD_MSAT)),
+    )
+    .await;
+    assert_eq!((status, paid()), (409, 2 * PEER_PRICE_MSAT), "{body}");
+    let stored = || {
+        state
+            .storage
+            .list_calendar_events_in_range(1, 2_000_000_000_000, 10)
+    };
+    assert_eq!(
+        stored().await.unwrap().len(),
+        1,
+        "a refused invite is not stored"
+    );
+
+    let id = invite["event_id"].as_str().unwrap();
+    let uri = format!("/api/v1/calendar/events/{id}");
+    let (status, body) = call(
+        &state,
+        "PUT",
+        &uri,
+        serde_json::json!({"title": "Moved", "max_total_msat": ABSURD_MSAT}),
+    )
+    .await;
+    assert_eq!((status, paid()), (409, 2 * PEER_PRICE_MSAT), "{body}");
+    assert_eq!(
+        stored().await.unwrap()[0].title,
+        "Standup",
+        "a refused update is not stored"
+    );
+    let (status, update) = call(&state, "PUT", &uri, serde_json::json!({"title": "Moved"})).await;
+    assert_eq!(status, 200, "{update}");
+    assert_eq!(
+        update["failed_for"],
+        serde_json::json!([greedy.to_hex()]),
+        "{update}"
+    );
+    assert_eq!(paid(), 4 * PEER_PRICE_MSAT, "{update}");
+}
+
+/// The same bound for a message and a file sent with the owner's key and no cap.
+#[tokio::test]
+async fn a_message_and_a_file_without_a_cap_never_pay_40000_sats() {
+    use konsensus_core::kind::{KIND_CHAT, KIND_FILE_REF};
+    let (state, stub, wallet, peer) = contact().await;
+    let id = stored_file(&state).await;
+    asks(&state, peer, &[KIND_CHAT], ABSURD_MSAT).await;
+    let message = compose_kind(&state, &peer, KIND_CHAT).await;
+    asks(&state, peer, &[KIND_FILE_REF], ABSURD_MSAT).await;
+    let file = call(
+        &state,
+        "POST",
+        &format!("/api/v1/files/{id}/send"),
+        serde_json::json!({"recipient": peer.to_hex()}),
+    )
+    .await;
+    assert_eq!(
+        wallet.keysent_msat.load(Ordering::SeqCst),
+        0,
+        "{message:?} {file:?}"
+    );
+    for (what, (status, body)) in [("message", message), ("file", file)] {
+        assert_eq!(status, 409, "{what}: {body}");
+        assert_eq!(body["reason"], "total_cap_required", "{what}: {body}");
+    }
+    assert!(stub.sent_envelopes.lock().unwrap().is_empty());
+}

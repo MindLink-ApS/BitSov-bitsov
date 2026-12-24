@@ -23,7 +23,17 @@ amounts. Concurrent pricing updates cannot increase the dispatched amount.
 An invoice response must still match the exact amount requested. Cap refusal
 returns HTTP 409 with `{"code":"price_cap_exceeded","error":"…"}` and no
 invoice or payment dispatch. Existing errors retain their numeric HTTP code.
-Omitting total/recipient caps leaves principal uncapped; the routing policy still applies.
+
+Without a cap, the owner's key pays one recipient at most 100,000 msat all-in,
+the most a first contact may cost. A higher price is refused unpaid with
+`reason: total_cap_required`; send `max_total_msat` to accept it. In a room the
+bound holds for each member. Budget grants and calls keep their own limits.
+
+Calendar invites, updates and RSVPs take the same optional `max_total_msat`. It
+covers the whole action: every attendee's price, routing fees and any admission.
+When the prices do not fit, the action is refused before the event is stored or
+anyone is paid. Without it the 100,000 msat bound holds for each attendee, and an
+attendee who asks more is listed in `failed_for`, unpaid.
 
 A paid send to a contact is priced by that contact, never by this node's own
 tariff: a payment below the contact's price is refused by its gate, and a

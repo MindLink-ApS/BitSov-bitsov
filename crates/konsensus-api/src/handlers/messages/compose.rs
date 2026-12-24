@@ -656,15 +656,22 @@ pub async fn create_payment_proof(
     price_msat: u64,
     peer_id: &NodeId,
 ) -> Result<([u8; 32], [u8; 32], u64), ApiError> {
-    create_payment_proof_with_fee_report(state, price_msat, peer_id).await.map(|(proof, _, _)| proof)
+    create_payment_proof_with_fee_report(state, price_msat, peer_id, None)
+        .await
+        .map(|(proof, _, _)| proof)
 }
 
 /// Return message proof, combined routing-fee ceiling, and all principal settled
 /// by this call (including re-admission). Admission never inflates the proof.
 pub(crate) async fn create_payment_proof_with_fee_report(
-    state: &AppState, price_msat: u64, peer_id: &NodeId,
+    state: &AppState,
+    price_msat: u64,
+    peer_id: &NodeId,
+    cap: Option<u64>,
 ) -> Result<(([u8; 32], [u8; 32], u64), u64, u64), ApiError> {
-    create_payment_proof_reporting_settled(state, price_msat, peer_id).await.map_err(|(error, _)| error)
+    create_payment_proof_reporting_settled(state, price_msat, peer_id, cap)
+        .await
+        .map_err(|(error, _)| error)
 }
 
 /// What a failed payment call moved, for a caller that totals it per
@@ -699,15 +706,19 @@ fn failed_payment_moved(charge: &FirstContactCharge) -> FailedPaymentMoved {
 }
 
 /// [`create_payment_proof_with_fee_report`], and on error what the call
-/// moved ([`FailedPaymentMoved`]).
+/// moved ([`FailedPaymentMoved`]). `cap` holds everything this call may pay,
+/// all-in: the message, and any admission the recipient asks for first.
 // The error carries what moved beside the `ApiError`; one call per attendee,
 // never a hot path, so its size is not worth a box.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn create_payment_proof_reporting_settled(
-    state: &AppState, price_msat: u64, peer_id: &NodeId,
+    state: &AppState,
+    price_msat: u64,
+    peer_id: &NodeId,
+    cap: Option<u64>,
 ) -> Result<(([u8; 32], [u8; 32], u64), u64, u64), (ApiError, FailedPaymentMoved)> {
     let mut charge = FirstContactCharge::default();
-    let readmission = Readmission::for_cap(None);
+    let readmission = Readmission::for_cap(cap).allow_non_chat_within_cap();
     let result = create_metered_payment_proof(state, price_msat, peer_id, &Debit::unmetered(), &readmission, None, &mut charge, None).await;
     let message_msat = charge.message_authorized.unwrap_or(super::caps::payable(price_msat));
     let fee = state.lightning.routing_fee_policy().ceiling(message_msat, None);
@@ -4551,6 +4562,12 @@ pub(super) async fn compose_message_with_policy(
             .try_fold(0u64, |sum, ((_, total), (_, principal))| sum.checked_add(total - principal))
             .ok_or_else(|| ApiError::PriceCapExceeded("room routing fee total overflow".into()))?;
         super::caps::check_room(&debit_prices, req.max_total_msat, req.max_recipient_msat.as_ref()).map_err(|e| e.with_routing_fee(max_routing_fee_msat))?;
+        if !auth.is_metered() && req.max_total_msat.is_none() && req.max_recipient_msat.is_none() {
+            for (_, principal) in &payable_prices {
+                super::caps::check_owner_payment(&state, *principal, req.max_routing_fee_msat, None)
+                    .map_err(|e| e.with_routing_fee(max_routing_fee_msat))?;
+            }
+        }
         // G1: the whole fan-out is one call against a budget grant, debited
         // before any member's invoice is requested.
         let debit = auth.debit(
@@ -4996,7 +5013,13 @@ pub(super) async fn compose_peer(
             // An unknown price is checked against the caps once the quote
             // states it, before anything is paid (`readmit_connection`).
             if !price_unknown {
-                super::caps::check_payment(&state, price_msat, req.max_routing_fee_msat, cap)?;
+                // A grant has its own limits, and a call its own consent fields.
+                let check = if auth.is_metered() || crate::calls::is_call_kind(req.kind) {
+                    super::caps::check_payment
+                } else {
+                    super::caps::check_owner_payment
+                };
+                check(&state, price_msat, req.max_routing_fee_msat, cap)?;
             }
         } else if cap.is_none() {
             auth.refuse_unpriced("first contact requires an aggregate cap")?;

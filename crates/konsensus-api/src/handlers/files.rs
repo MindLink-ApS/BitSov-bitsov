@@ -504,7 +504,8 @@ async fn send_file_inner(
     // settles and is then refused. Unknown → 409 peer_price_unknown, unpaid.
     let price_msat = super::messages::session_peer_price(&state, &peer_id, KIND_FILE_REF).await?;
 
-    let all_in = super::messages::caps::check_payment(&state, super::messages::caps::payable(price_msat), req.max_routing_fee_msat, req.max_total_msat)?;
+    let check = if auth.is_metered() { super::messages::caps::check_payment } else { super::messages::caps::check_owner_payment };
+    let all_in = check(&state, super::messages::caps::payable(price_msat), req.max_routing_fee_msat, req.max_total_msat)?;
     *ceiling.lock().unwrap_or_else(|e| e.into_inner()) = Some(all_in - super::messages::caps::payable(price_msat));
 
     // Do not retain bytes across pricing awaits: deletion or expiry could
