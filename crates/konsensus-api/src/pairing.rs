@@ -1533,8 +1533,8 @@ impl PairingService {
         self
     }
 
-    /// Startup-only `[spend]` bounds: what an owner device may approve in a
-    /// weekly budget, and the breaker amount of what it approves.
+    /// Startup-only `[spend]` bounds: what an owner device may approve, the
+    /// breaker amount of what it approves, and what the whole box may spend.
     pub fn with_spend_bounds(mut self, bounds: crate::spend_budget::SpendBounds) -> Self {
         self.spend_bounds = bounds;
         // Where the config is now stricter than what an owner device approved
@@ -3950,7 +3950,8 @@ impl PairingService {
         )?;
         let call_binding = authority.call.as_ref().map(|terms| format!("{}:{}", terms.peer, terms.call_id));
         let total_msat = charges.iter().fold(0u64, |sum, c| sum.saturating_add(c.amount_msat));
-        let beside_payments = self.check_beside_payments(&inner.file, total_msat, now);
+        // Read before the reservation below counts in it.
+        let box_total = self.check_box_total(&inner.file, total_msat, now);
         let before = inner.file.grants[idx].budget.clone();
         let op_id = inner.file.grants[idx].op_id.clone();
         let id = uuid::Uuid::new_v4().to_string();
@@ -4039,7 +4040,7 @@ impl PairingService {
                 })
                 .map(|_| ())
         };
-        let reserved = purpose_limit.and(beside_payments).and_then(|()| match (hold_ceiling, offer_limit) {
+        let reserved = purpose_limit.and_then(|()| match (hold_ceiling, offer_limit) {
             (Some(ceiling), _) => budget.reserve_call_at(&charges, ceiling, now),
             (None, Some(_)) => budget.reserve_call_at(&charges, offer_msat, now),
             (None, None) if authority.first_contact_total_msat.is_some() => {
@@ -4068,7 +4069,10 @@ impl PairingService {
             b.used_msat
                 .saturating_sub(before.as_ref().map_or(0, |b| b.used_msat))
         });
-        if let Err(refusal) = self.check_window_bounds(&inner.file, &inner.file.grants[idx], added, added, now) {
+        // The box's own total comes last: it is named only where nothing of the
+        // app's own is in the way.
+        let within = self.check_window_bounds(&inner.file, &inner.file.grants[idx], added, added, now).and(box_total);
+        if let Err(refusal) = within {
             restore_budget(&mut inner.file, client_id, &op_id, before);
             tracing::warn!(client_id, grant_op_id = %op_id, reason = refusal.reason(), "grant reservation refused");
             return Err(refusal);
@@ -4616,6 +4620,10 @@ impl PairingService {
         // message), checked against every grant limit together with the
         // admission below; on any refusal the whole budget is restored.
         let before = inner.file.grants[grant_idx].budget.clone();
+        // The box counts it as well. The admission below is then checked with
+        // it; alone it has to fit too, for an admission that costs nothing.
+        let top_up_id = format!("{}+{}", parent.id, uuid::Uuid::new_v4());
+        let box_total = self.check_box_total(&inner.file, message_top_up, chrono::Utc::now().timestamp());
         if message_top_up > 0 {
             let budget = inner.file.grants[grant_idx]
                 .budget
@@ -4645,16 +4653,18 @@ impl PairingService {
         }
         // The message and its admission are one payment under the bounds in
         // effect, repriced or not.
-        if let Err(e) = self.check_window_bounds(
+        let within = self.check_window_bounds(
             &inner.file,
             &inner.file.grants[grant_idx],
             total,
             message_top_up,
             chrono::Utc::now().timestamp(),
-        ) {
+        );
+        if let Err(e) = within.and(box_total) {
             inner.file.grants[grant_idx].budget = before;
             return Err(e);
         }
+        inner.file.box_spend.reserved(&top_up_id, message_top_up, chrono::Utc::now().timestamp());
         // Eligibility and reservation share the replacement/revocation mutex.
         let admission = self.reserve_spend_locked(
             &mut inner,
@@ -4694,6 +4704,7 @@ impl PairingService {
                 {
                     g.budget = before;
                 }
+                inner.file.box_spend.unreserved(&top_up_id);
                 Err(e)
             }
         }
@@ -5816,6 +5827,9 @@ mod continuity_tests;
 #[cfg(test)]
 #[path = "pairing/spend_view_tests.rs"]
 mod spend_view_tests;
+#[cfg(test)]
+#[path = "pairing/box_total_tests.rs"]
+mod box_total_tests;
 
 #[cfg(all(test, unix))]
 #[path = "pairing/headless_tests.rs"]

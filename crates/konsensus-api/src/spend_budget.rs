@@ -1048,9 +1048,9 @@ pub enum BudgetRefusal {
     RateLimitHour,
     #[error("grant spend velocity exceeds the rolling 10 minute limit")]
     VelocityLimit,
-    /// Payments that settled and what messages and calls cost, together, have
-    /// reached the most that may leave the box. The owner's limit, not a fault.
-    #[error("Payments and messages together have reached this box's limit for {}. Nothing was sent or paid. There is room again as earlier spending gets older than that.", .period.text())]
+    /// What every paired app spent or still holds, together, has reached the
+    /// most that may leave the box. The owner's limit, not a fault.
+    #[error("This box has reached its own limit for {}, for all its apps together. Nothing was sent or paid. There is room again as earlier spending gets older than that.", .period.text())]
     BoxLimit {
         /// Which limit.
         period: BoxPeriod,

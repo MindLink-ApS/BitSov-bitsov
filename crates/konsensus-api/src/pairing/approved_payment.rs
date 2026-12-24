@@ -11,12 +11,13 @@
 //! limits count. It has no part in any spend grant: a payment neither opens,
 //! draws on, replaces nor pauses the messaging window, whatever becomes of it.
 //!
-//! The box has one total per ten minutes, day and week for everything. A
-//! payment has to fit beside what messages and calls cost, and they have to fit
-//! beside the payments that settled. A payment that is not settled yet holds
-//! back further payments but no message: whoever holds it could otherwise
-//! silence the box. So the total can be passed by that one payment, and is
-//! right again once it settles, which is when it starts to count for messages.
+//! The box has one total per ten minutes, day and week for everything its
+//! paired apps spend: messages, calls, console budgets and these payments,
+//! whichever app starts them ([`PairingService::check_box_total`]). A payment
+//! that is not settled yet can still leave, so its whole amount counts for the
+//! day and the week for as long as that is so. For the ten minutes it counts
+//! from its approval and again from when it settles, never longer: whoever
+//! holds it could otherwise stop every message for as long as they like.
 //!
 //! At most one approved payment is unresolved at a time. A payment whose
 //! outcome is unknown keeps its hash and its whole amount, however long that
@@ -241,7 +242,28 @@ impl PairingFile {
         })
     }
 
-    /// What messages and calls count for `period`, which began at `from`.
+    /// What approved payments count for `period`, which began at `from`: those
+    /// that settled in it, and the one that can still leave. The day and the
+    /// week count that one however old it is, the ten minutes only if it was
+    /// approved in them.
+    fn payments_in(&self, period: BoxPeriod, from: i64) -> u64 {
+        self.approved_payments
+            .iter()
+            .filter(|p| p.outcome == PaymentState::Unresolved)
+            .filter(|p| period != BoxPeriod::TenMinutes || p.approved_at > from)
+            // A record without terms (an edited file) pays nothing.
+            .filter_map(|p| p.terms())
+            .fold(self.settled_since(from), |sum, terms| sum.saturating_add(terms.max_total_msat))
+    }
+
+    /// What the box has spent or may still spend in `period`, which began at
+    /// `from`: everything, each msat once.
+    fn spent_in(&self, period: BoxPeriod, from: i64) -> u64 {
+        self.messages_in(period, from).saturating_add(self.payments_in(period, from))
+    }
+
+    /// What messages, calls and console budgets count for `period`, which began
+    /// at `from`.
     fn messages_in(&self, period: BoxPeriod, from: i64) -> u64 {
         match period {
             BoxPeriod::TenMinutes => self.box_spend.reserved_since(from),
@@ -252,8 +274,8 @@ impl PairingFile {
 
 impl PairingService {
     /// The limits in effect on this box: its `[spend]` bounds, or the defaults
-    /// without them. The one place that reads them here, for payments and for
-    /// messages and calls beside them alike.
+    /// without them. The one place that reads them here, for approved payments
+    /// and for everything else alike.
     fn payment_bounds(&self) -> Bounds {
         let bounds = self.spend_bounds().view();
         Bounds {
@@ -291,20 +313,21 @@ impl PairingService {
         if terms.max_total_msat > bounds.per_payment_msat {
             return refuse(LIMIT_PER_PAYMENT);
         }
-        for (period, from, limit) in bounds.periods(now) {
-            let total = file
-                .messages_in(period, from)
-                .saturating_add(file.settled_since(from))
-                .saturating_add(terms.max_total_msat);
-            if total > limit {
-                return refuse(match period {
-                    BoxPeriod::TenMinutes => LIMIT_TEN_MINUTES,
-                    BoxPeriod::Day => LIMIT_DAILY,
-                    BoxPeriod::Week => LIMIT_WEEKLY,
-                });
-            }
+        match self.box_period_over(file, terms.max_total_msat, now) {
+            None => Ok(()),
+            Some(BoxPeriod::TenMinutes) => refuse(LIMIT_TEN_MINUTES),
+            Some(BoxPeriod::Day) => refuse(LIMIT_DAILY),
+            Some(BoxPeriod::Week) => refuse(LIMIT_WEEKLY),
         }
-        Ok(())
+    }
+
+    /// The first period whose total `msat` more would pass, if any.
+    fn box_period_over(&self, file: &PairingFile, msat: u64, now: i64) -> Option<BoxPeriod> {
+        self.payment_bounds()
+            .periods(now)
+            .into_iter()
+            .find(|(period, from, limit)| file.spent_in(*period, *from).saturating_add(msat) > *limit)
+            .map(|(period, ..)| period)
     }
 
     /// The most one payment may cost on this box, amount and fee together.
@@ -312,26 +335,20 @@ impl PairingService {
         self.payment_bounds().per_payment_msat
     }
 
-    /// Whether `msat` more for messages and calls still fits beside the
-    /// payments that settled. Without a settled payment in a period nothing is
-    /// checked here: budgets have their own limits. A payment without a final
-    /// outcome is left out, so that nobody can stop messages by holding one.
-    pub(super) fn check_beside_payments(
+    /// Whether `msat` more, for whatever and from whichever app, still fits in
+    /// what the box may spend. Called under the pairing lock, in the write that
+    /// reserves it: two apps at the same instant cannot both have the last of
+    /// it. What costs nothing always fits. The owner's own key never comes here.
+    pub(super) fn check_box_total(
         &self,
         file: &PairingFile,
         msat: u64,
         now: i64,
     ) -> Result<(), BudgetRefusal> {
-        for (period, from, limit) in self.payment_bounds().periods(now) {
-            let settled = file.settled_since(from);
-            let total = settled
-                .saturating_add(file.messages_in(period, from))
-                .saturating_add(msat);
-            if settled > 0 && msat > 0 && total > limit {
-                return Err(BudgetRefusal::BoxLimit { period });
-            }
+        match self.box_period_over(file, msat, now) {
+            Some(period) if msat > 0 => Err(BudgetRefusal::BoxLimit { period }),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Record a payment its owner device just signed, in the write that uses

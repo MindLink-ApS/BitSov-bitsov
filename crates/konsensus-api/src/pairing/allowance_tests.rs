@@ -72,6 +72,11 @@ fn reopen(f: Fixture, owner_control: bool, switch: bool) -> Fixture {
     Fixture { _dir, svc, client }
 }
 
+/// 2,000 sats in ten minutes for the box: twice the default.
+fn more_in_ten_minutes() -> crate::spend_budget::SpendBounds {
+    crate::spend_budget::SpendBounds::from_sats(None, None, None, Some(2_000)).unwrap()
+}
+
 fn proposal(budget_msat: u64, per_call_msat: u64) -> GrantTerms {
     GrantTerms::new(budget_msat).per_call(per_call_msat).for_secs(MAX_SPEND_GRANT_TTL_SECS)
 }
@@ -1466,7 +1471,8 @@ fn an_unmoved_call_is_not_credited() {
 /// and the new window counts what it carries.
 #[test]
 fn the_new_window_counts_what_it_carries_when_that_exceeds_its_budget() {
-    let f = day_fixture(true, 2_500_000);
+    let mut f = day_fixture(true, 2_500_000);
+    f.svc = f.svc.with_spend_bounds(more_in_ten_minutes());
     let (w1, _) = ask(&f, proposal(1_200_000, 700_000)).unwrap();
     let peer = "aa".repeat(32);
     let terms = crate::spend_budget::CallSpendTerms::new(&peer, "call", 2_000, 500, 240).unwrap();
@@ -1689,7 +1695,8 @@ fn expired_donor_chain_reopens_without_recrediting_the_hold() {
 /// An over-budget carry, repeated, then partly settled, counts once.
 #[test]
 fn over_budget_carry_repeated_then_partially_settled_counts_once() {
-    let f = day_fixture(true, 2_500_000);
+    let mut f = day_fixture(true, 2_500_000);
+    f.svc = f.svc.with_spend_bounds(more_in_ten_minutes());
     ask(&f, proposal(1_200_000, 700_000)).unwrap();
     let peer = "aa".repeat(32);
     let terms = crate::spend_budget::CallSpendTerms::new(&peer, "call", 2_000, 500, 240).unwrap();

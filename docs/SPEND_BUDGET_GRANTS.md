@@ -427,7 +427,8 @@ backs that one answer with a short, single-use **first-contact grant**.
 
 Without a matching grant, a paired first contact is refused with
 `budget_exceeded` / `first_contact` before anything is asked of the stranger. The
-owner's own key is not metered; the #80 caps still bound it.
+owner's own key is not metered; the #80 caps still bound it. It is also outside
+[the box's total](#one-total-for-the-box).
 
 ## Re-admission after a reconnect: paid from the budget for a budgeted contact
 
@@ -568,7 +569,57 @@ does not change: an older node ignores the allowance (and drops it on its
 next write); a window it finds is treated like a console window, so it is
 honoured on an owner-run node until it expires, never longer than 24 hours.
 
+## One total for the box
+
+Every limit above belongs to one grant or one paired app. Over all of them stands
+one total: what may leave the box in any ten minutes, day and week is at most
+`breaker_sats_per_10_minutes`, `max_daily_sats` and `max_weekly_sats` of
+[`[spend]`](#spend-bounds-spend), or their defaults of 1,000, 2,500 and 17,500
+sats. A Mac and a phone paired with one box, each with its own budget, share that
+total. An app's own limits stay and can only be tighter.
+
+**What counts.** Everything a paired app spends, once: messages, room members,
+files and porch pages, first contact and re-admission, call holds, their offers
+and renewals, invoices and keysends, channel fees and sponsor gifts, under a
+console grant, a `pair-ticket --allow` window, a weekly budget, a device-approved
+or a relation grant, and invoices an owner device approved one by one.
+
+**How it counts.**
+
+- For the day and the week, what is reserved or held counts in full for as long
+  as it is, also past midnight. An unknown outcome is held. What turns out not to
+  be spent is given back at once; what was spent counts from when that is known,
+  for its period and up to ten minutes longer.
+- For the ten minutes, what is started counts when it is started, as in the
+  circuit breaker: a failure or a lower price is not given back.
+- The check and the reservation are one step under the pairing lock. Two apps at
+  the same instant cannot both have the last of it.
+- The record belongs to the box, not to an app or a grant. A new budget, a revoked
+  one, a removed or repeated pairing, a new key, a breaker reset or a restart
+  gives no fresh total. Records are kept for 30 days, so that a clock that jumped
+  ahead and came back finds them.
+- The bounds are those in effect now, for what was spent before a restart too.
+
+An app's own limit is named first. Where only the total is in the way, the
+refusal is `box_limit_10_minutes`, `box_limit_daily` or `box_limit_weekly`.
+Nothing was reserved or sent. A call that is running is not cut off: its minutes
+come out of the hold it already has. Renewing it needs room in the total.
+
+**The owner's own key is outside of it.** It is not a paired app and was never
+metered: only the [all-in caps](v2/ALL-IN-FEE-CAPS.md) of a single payment bound
+it. The total does not hold it back, so an owner at the terminal can always close
+a channel, send on-chain and pay, and what it spends takes no room from the apps.
+
+**Upgrading.** The store keeps its version. A store that already has the box's
+record goes on from it. In an older one, what live grants have used and hold,
+weekly budgets' ended windows and the last ten minutes are taken over at the first
+start; what a console grant spent before it ended was not kept and does not
+count.
+
 ## Spend bounds (`[spend]`)
+
+The bounds hold for what an owner device may approve, and the last three also for
+[the whole box](#one-total-for-the-box).
 
 Every key is optional. Unset, the node uses the numbers above and in
 [owner approvals](v2/OWNER-APPROVALS.md#weekly-budget-v1-sub-flag): nothing
@@ -626,7 +677,8 @@ maximum, the node logs one warning line at start: a payment between the two
 is approved and then always stopped by the breaker. A node with no amounts in
 the section runs on this version's own numbers and does not warn about them.
 Console grants (`konsensus grant`) and `pair-ticket --allow` keep their own
-flags and defaults.
+flags and defaults, and what they spend stays within the box's total. A console
+grant above the bounds is written as asked, but the box stops at its total.
 
 A paired app with `wallet_read` reads the bounds in effect in
 `GET /api/v1/pair/grant`, next to its grant, as `spend_bounds` (msat, the

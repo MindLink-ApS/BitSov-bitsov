@@ -5,6 +5,17 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- **One spending limit for the whole box.** What may leave a box in ten minutes,
+  a day and a week (`[spend]`, by default 1,000, 2,500 and 17,500 sats) now holds
+  for all paired apps together and for every kind of spending: messages, calls,
+  invoices, console and device-approved budgets, holds included. Before, each
+  paired app had limits of its own, so two apps could together spend twice as
+  much. A refusal says `box_limit_10_minutes`, `box_limit_daily` or
+  `box_limit_weekly`. A console grant or a `pair-ticket --allow` window above
+  these amounts now stops at them; raise `[spend]` if that is too little. An
+  approved invoice payment that is still on its way counts too. The owner's own
+  key at the terminal is not limited by this, as before. No migration. See "One
+  total for the box" in `docs/SPEND_BUDGET_GRANTS.md`.
 - A node with a fallback Esplora source now switches to it while it runs, not
   only at start. Before, a first source that began to limit requests or stopped
   answering left the wallet not ready until a restart, although the fallback
