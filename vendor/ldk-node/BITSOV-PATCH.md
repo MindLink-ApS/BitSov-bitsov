@@ -1068,3 +1068,68 @@ stale or false share can make the route fail, so the caller retries once with
 the invoice's own hints when the hinted send fails before dispatch.
 
     cargo test --offline --locked -p konsensus-lightning --lib bolt11_chains_contact_hops
+
+## Waits end when the machine wakes up
+
+Timers run on the monotonic clock, which stands still while a computer sleeps.
+The age of the last wallet and fee sync is judged by the wall clock. After a
+night asleep the last sync is hours old, while the wait for the next one has up
+to its whole period still to run (ten minutes for fees), and the node is not
+ready for payments in the meantime.
+
+`awake::AwakeClock::pause` waits by either clock. It looks every five seconds and
+ends early when the wall clock got 30 seconds or more further than the monotonic
+one since the last look. A wall clock set back only loses that one look: the wait
+is then as long as before. One set ahead ends one wait early. No wait takes longer
+than its delay in time awake.
+
+- `chain/sync_retry.rs`: after a sleep the wallet or fee sync runs at once, and
+  its retry delays start again from ten seconds. This is the loop of the Esplora
+  and Electrum sources. The schedule of a machine that does not sleep is the same.
+- `chain/bitcoind.rs`: the same for the two waits between failed attempts of the
+  first sync. After a sleep the next try runs at once, and the waits after
+  connection errors start again from two seconds. Other errors still wait 300
+  seconds. Its poller runs every two seconds and is unchanged.
+- `lib.rs`: the reconnect to saved Lightning peers runs at once after a sleep and
+  every ten seconds for the next minute, then every 60 seconds again.
+
+Readiness rules are unchanged. Not covered: the timers for gossip snapshots,
+scores and node announcements, and LDK's own.
+
+Files: `awake.rs` (new), `chain/{sync_retry,bitcoind}.rs`, `lib.rs`.
+
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_retry_tests
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_wake_tests
+
+## Two Esplora sources in one running node
+
+A transport given to `set_chain_source_esplora_with_transport` may have several
+sources (`HttpTransport::sources`, see `../esplora-client/BITSOV-PATCH.md`). One
+with a single source, and a node without such a transport, sync as before.
+
+- `chain/esplora.rs`, `on_one_source`: an on-chain, Lightning or fee sync makes
+  all its requests to one source. If it fails there, for any reason, the whole
+  sync runs again on the next source, each at most once per attempt. The overall
+  deadline is one attempt's per source.
+- `shows_our_network`: on another source than last time, and after a start with
+  more than one, the sync first reads block 0 there and checks its header against
+  the configured network, within five seconds. A source on another network is
+  reported with `HttpTransport::wrong_network` and not used again in this process.
+  The start checks the network too, but a source can change later.
+- `knows_our_tip`: on another source than last time, and after a start with more
+  than one, the sync then asks whether the wallet's best block is in the best
+  chain there. A source without it is refused unless its chain is longer. LDK
+  would take a shorter chain for a reorganisation, and a funding transaction that
+  loses its confirmations closes the channel.
+- The first on-chain sync on another source ignores missing unconfirmed
+  transactions (`evicted_ats`), which may not have reached it yet.
+- The source of the last *completed* sync stays the last one. A first source that
+  is tried again and fails does not make the other one new each time. If a failed
+  attempt moved the wallet's best block, the next source has to know that block,
+  also the last one.
+- `funding_present`: false only if every configured source answers 404. One that
+  does not answer, or may not be asked, leaves the result unknown, and so does
+  having none to ask. Its callers free reserved inputs, drop the balance of a
+  closed channel or hold back a claim only on false.
+
+    cargo test --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_two_source_tests

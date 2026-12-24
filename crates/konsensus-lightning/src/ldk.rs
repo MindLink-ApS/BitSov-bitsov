@@ -82,10 +82,8 @@ pub struct LdkConfig {
     pub network: String,
     /// Esplora server URL for chain data.
     pub esplora_url: String,
-    /// Optional fallback Esplora server URL. If the primary `esplora_url` is
-    /// unreachable at startup (L4b — covers the 2026-04-23 alpha crash-loop
-    /// caused by mempool.space fee-fetch timeouts), `LdkProvider::new`
-    /// switches to this URL on preflight or actual startup fee-fetch failure.
+    /// Optional fallback Esplora server URL, used whenever the primary
+    /// `esplora_url` does not serve the node, at startup and while it runs.
     pub esplora_url_fallback: Option<String>,
     /// Optional background polling overrides, used only with Esplora.
     pub esplora_sync_intervals: EsploraSyncIntervals,
@@ -1153,7 +1151,20 @@ impl LdkProvider {
             (node, String::new(), baseline)
         } else {
             // Authenticated sources use LDK's real fee barrier as the probe, with live auth.
-            let chosen = if auth_transport.is_some() {
+            let chosen = if let Some(transport) = &auth_transport {
+                // Without credentials, still ask for usable fees first: a source
+                // that answers with something else is then tried last.
+                if auth.is_none()
+                    && transport.can_switch()
+                    && select_esplora_endpoint(
+                        &config.esplora_url,
+                        config.esplora_url_fallback.as_deref(),
+                    )
+                    .await
+                        != config.esplora_url
+                {
+                    transport.primary_unusable();
+                }
                 config.esplora_url.clone()
             } else {
                 select_esplora_endpoint(&config.esplora_url, config.esplora_url_fallback.as_deref())
@@ -2856,7 +2867,7 @@ fn startup_build_error(error: ldk_node::BuildError) -> LightningError {
 /// ChainSource::start is a no-op. Never extend this to arbitrary start errors
 /// or Electrum without re-auditing that ordering.
 ///
-/// Five fee requests (LDK bounds each at 5s) and 2/4/8/8s backoff with ±20%
+/// Five fee requests (LDK bounds each at 5s per source) and 2/4/8/8s backoff with ±20%
 /// jitter fit in ~60s including the two 4s preflight probes. A deadline check
 /// reserves a full fee-request window before each attempt. Local disk I/O is
 /// outside the network timeouts. No detached retry/spawn_blocking job is used:
@@ -2872,13 +2883,16 @@ async fn start_esplora_with_retry(
 ) -> Result<(LdkNode, String, ldk_node::NodeStatus), LightningError> {
     let sync_config = config.esplora_sync_intervals.to_sync_config()?;
     const BUDGET: Duration = Duration::from_secs(60);
-    const FEE_WINDOW: Duration = Duration::from_secs(5);
+    // LDK gives each source it may ask five seconds for its fees, and with two
+    // of them five more to show its network.
+    let both = auth_transport.as_ref().is_some_and(|t| t.can_switch());
+    let fee_window = Duration::from_secs(if both { 20 } else { 5 });
     const DELAYS: [u64; 4] = [2, 4, 8, 8];
     let mut node = None;
     let mut attempts = 0;
     let mut cause = "startup connectivity budget exhausted".to_string();
     loop {
-        if started.elapsed() + FEE_WINDOW > BUDGET {
+        if started.elapsed() + fee_window > BUDGET {
             break;
         }
         if node.is_none() {
@@ -2896,7 +2910,7 @@ async fn start_esplora_with_retry(
             }
             node = Some(builder.build().map_err(startup_build_error)?);
         }
-        if started.elapsed() + FEE_WINDOW > BUDGET {
+        if started.elapsed() + fee_window > BUDGET {
             break;
         }
         attempts += 1;
@@ -2940,7 +2954,7 @@ async fn start_esplora_with_retry(
         };
         let jitter = rand::rng().random_range(0.8..=1.2);
         let delay = Duration::from_secs_f64(*delay_secs as f64 * jitter);
-        if started.elapsed() + delay + FEE_WINDOW > BUDGET {
+        if started.elapsed() + delay + fee_window > BUDGET {
             break;
         }
         tokio::time::sleep(delay).await;
@@ -3011,6 +3025,10 @@ pub(crate) enum SourceProbe {
     Esplora {
         urls: Vec<String>,
         primary: Option<Arc<konsensus_chain::bearer::BearerFailover>>,
+        /// What LDK reads through. A URL that shows another network is taken
+        /// out of it for good. Without credentials, one that shows the
+        /// configured network only now is admitted.
+        failover: Option<Arc<konsensus_chain::bearer::BearerFailover>>,
     },
 }
 
@@ -3037,7 +3055,11 @@ impl SourceProbe {
             Self::Bitcoind(provider) => bounded(provider.verify_network()).await,
             Self::Electrum(provider) => bounded(provider.verify_network()).await,
             // Each endpoint is bounded on its own inside the check.
-            Self::Esplora { urls, primary } => {
+            Self::Esplora {
+                urls,
+                primary,
+                failover,
+            } => {
                 let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
                 let result = konsensus_chain::network::verify_esplora_api_urls(
                     network,
@@ -3045,6 +3067,16 @@ impl SourceProbe {
                     primary.as_deref(),
                 )
                 .await;
+                if let Some(failover) = failover {
+                    // Before anything else: LDK's workers go on while money is
+                    // not ready, and must not read the other chain.
+                    for (url, _) in urls.iter().zip(&result.mismatched).filter(|u| *u.1) {
+                        failover.mismatched(url);
+                    }
+                    for (url, _) in urls.iter().zip(&result.verified).filter(|u| *u.1) {
+                        failover.verified(url);
+                    }
+                }
                 match result.check {
                     konsensus_chain::NetworkCheck::Mismatch(mismatch) => {
                         konsensus_chain::NetworkCheck::Mismatch(mismatch)
@@ -3095,8 +3127,8 @@ async fn check_chain_source_network(
 /// LDK's Esplora endpoints for one start, each verified on the configured
 /// network.
 pub(crate) struct EsploraInstall {
-    /// Authenticated failover over verified endpoints only, when credentials
-    /// are configured.
+    /// Failover over verified endpoints only: with credentials always, without
+    /// them when a second URL is configured.
     transport: Option<Arc<konsensus_chain::bearer::BearerFailover>>,
     /// Verified URLs the transport may use, primary first when in use.
     urls: Vec<String>,
@@ -3139,6 +3171,31 @@ async fn select_verified_esplora_urls(
         return Err(LightningError::InvalidStartupConfig(mismatch.to_string()));
     }
     let primary = config.esplora_url.clone();
+    // Two sources without credentials: use both for as long as the node runs. One
+    // that has not answered yet is admitted when the running check sees it.
+    if let (None, Some(fallback), [first, second]) = (
+        auth,
+        config.esplora_url_fallback.as_deref(),
+        result.verified.as_slice(),
+    ) {
+        if let (true, Ok(transport)) = (
+            *first || *second,
+            BearerFailover::without_credentials(&primary, fallback, [*first, *second]),
+        ) {
+            if !(*first && *second) {
+                warn!(
+                    source = if *first { "fallback" } else { "primary" },
+                    "an esplora source has not answered on the configured network; not using it yet"
+                );
+            }
+            info!(network = %config.network, "chain source network verified");
+            return Ok(EsploraInstall {
+                transport: Some(transport),
+                urls: vec![primary, fallback.to_owned()],
+                primary_in_use: false,
+            });
+        }
+    }
     let install = match result.verified.as_slice() {
         [true] | [true, true] => EsploraInstall {
             transport: auth
@@ -3211,8 +3268,8 @@ async fn select_verified_esplora_urls(
 
 /// What the running watch asks: exactly the endpoints LDK's client uses.
 /// With credentials, that is the verified failover set, the primary asked
-/// only through a primary-only transport. Without, it is the one URL that
-/// startup selected (`selected`), not the other configured endpoint.
+/// only through a primary-only transport. Without, it is both URLs of a live
+/// failover, else the one URL that startup selected (`selected`).
 pub(crate) fn esplora_watch_source(
     install: EsploraInstall,
     auth: Option<&Arc<konsensus_chain::bearer::BearerAuth>>,
@@ -3233,10 +3290,17 @@ pub(crate) fn esplora_watch_source(
                 .transpose()
                 .map_err(|e| LightningError::InvalidStartupConfig(e.to_string()))?,
             urls: install.urls,
+            failover: install.transport,
+        },
+        (None, true) => SourceProbe::Esplora {
+            urls: install.urls,
+            primary: None,
+            failover: install.transport,
         },
         _ => SourceProbe::Esplora {
             urls: vec![selected],
             primary: None,
+            failover: None,
         },
     })
 }

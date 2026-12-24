@@ -447,6 +447,73 @@ fn an_upgraded_store_starts_in_a_cooldown() {
     assert!(raw["owner_keys"]["changed_at"].as_i64().is_some());
 }
 
+/// A one-Mac box set up before the key history existed cannot confirm its key
+/// at a console. Its first start with this build writes the history down, once:
+/// it waits three days in all, over any number of restarts, and then pays. A
+/// key changed after that waits again.
+#[test]
+fn a_box_from_before_the_history_waits_once_then_pays() {
+    fn start(f: Fixture) -> Fixture {
+        let Fixture { dir, svc, owner, requester, key, key_id } = f;
+        drop(svc);
+        let svc = open(dir.path(), false).with_local_owner_device();
+        Fixture { dir, svc, owner, requester, key, key_id }
+    }
+    /// The node ran for `secs`, as a checkpoint writes it down.
+    fn ran(f: &Fixture, secs: i64) {
+        let mut inner = f.svc.lock();
+        let history = inner.file.owner_keys.as_mut().unwrap();
+        *history.pause_left_secs.as_mut().unwrap() -= secs;
+        f.svc.persist(&mut inner.file).unwrap();
+    }
+    let ask = |f: &Fixture| {
+        f.svc.request_payment_approval(
+            &f.owner.client_id,
+            f.owner.epoch,
+            ApprovalRequest::PayInvoice { invoice: "an invoice".into(), max_fee_msat: None },
+            super::approved_payment::PaymentTerms {
+                payment_hash: "ab".repeat(32),
+                payee: "02".repeat(33),
+                amount_msat: 1_000,
+                max_fee_msat: 0,
+                max_total_msat: 1_000,
+                invoice_expires_at: now() + 600,
+            },
+        )
+    };
+    let waits = |f: &Fixture| match ask(f) {
+        Err(PairingError::OwnerKeyCooldown { until }) => Some(until - now()),
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => None,
+    };
+    let f = Fixture::new(false, "local_first_run");
+    for client in &mut f.svc.lock().file.clients {
+        client.remote_transport_pubkey = None;
+    }
+    let f = start(upgraded(f, false));
+    assert!(waits(&f).is_some_and(|left| left > COOLDOWN_SECS - 60));
+    ran(&f, 2 * 86_400);
+    let f = start(f);
+    assert!(waits(&f).is_some_and(|left| (86_400 - 60..=86_400).contains(&left)), "not counted anew");
+    ran(&f, 86_400 - 120);
+    let f = start(f);
+    assert!(waits(&f).is_some_and(|left| left <= 120), "two minutes left");
+    ran(&f, 180);
+    let f = start(f);
+    assert_eq!(waits(&f), None, "three days and one minute");
+    let f = start(f);
+    assert_eq!(waits(&f), None);
+
+    // Another key today.
+    {
+        let mut inner = f.svc.lock();
+        inner.file.device_keys[0].key_id = "another".into();
+        f.svc.persist(&mut inner.file).unwrap();
+    }
+    assert!(waits(&f).is_some_and(|left| left > COOLDOWN_SECS - 60));
+    assert!(waits(&start(f)).is_some_and(|left| left > COOLDOWN_SECS - 60));
+}
+
 /// Starts with the password typed, or with local owner authority, are
 /// unchanged: no cooldown.
 #[test]
@@ -2232,4 +2299,119 @@ fn a_6010_sat_call_and_its_renewal_meet_the_beta_breaker() {
             .map(|_| ()),
         Err(BudgetRefusal::VelocityLimit)
     );
+}
+
+/// An approved payment, a message and a call count against the same bounds:
+/// those of `[spend]` when it is set (here what the app writes for the beta),
+/// the defaults without it. A day that is used up stops all three while the
+/// week still has room, and they work again when that day is over.
+#[test]
+fn payments_messages_and_calls_share_the_box_bounds() {
+    use super::approved_payment::{
+        PaymentState, PaymentTerms, LIMIT_DAILY, LIMIT_PER_PAYMENT, LIMIT_TEN_MINUTES, LIMIT_WEEKLY,
+    };
+    use crate::spend_budget::{BoxPeriod, CallSpendTerms};
+    let peer = "aa".repeat(32);
+    let hour = 3_600;
+    // Per payment, then ten minutes, day, week.
+    for (bounds, per_payment, limits) in [
+        (
+            SpendBounds::from_sats(Some(6_010), Some(12_500), Some(25_000), Some(12_100)).unwrap(),
+            6_010_000,
+            [12_100_000, 12_500_000, 25_000_000],
+        ),
+        (SpendBounds::default(), 2_500_000, [1_000_000, 2_500_000, 17_500_000]),
+    ] {
+        for (period, limit, ago, refused) in [
+            (BoxPeriod::TenMinutes, limits[0], 60, LIMIT_TEN_MINUTES),
+            (BoxPeriod::Day, limits[1], 2 * hour, LIMIT_DAILY),
+            (BoxPeriod::Week, limits[2], 50 * hour, LIMIT_WEEKLY),
+        ] {
+            let mut f = Fixture::with_bounds(false, "local_first_run", bounds);
+            f.svc = f.svc.with_local_owner_device();
+            for client in &mut f.svc.lock().file.clients {
+                client.remote_transport_pubkey = None;
+            }
+            let ask = |amount_msat: u64| {
+                f.svc.request_payment_approval(
+                    &f.owner.client_id,
+                    f.owner.epoch,
+                    ApprovalRequest::PayInvoice { invoice: "an invoice".into(), max_fee_msat: None },
+                    PaymentTerms {
+                        payment_hash: format!("{amount_msat:064x}"),
+                        payee: "02".repeat(33),
+                        amount_msat,
+                        max_fee_msat: 0,
+                        max_total_msat: amount_msat,
+                        invoice_expires_at: now() + 600,
+                    },
+                )
+            };
+            let reason = |amount_msat| match ask(amount_msat) {
+                Err(PairingError::PaymentRefused(reason)) => Some(reason),
+                Err(other) => panic!("{other:?}"),
+                Ok(_) => None,
+            };
+            assert_eq!(reason(per_payment + 1), Some(LIMIT_PER_PAYMENT));
+            assert_eq!(reason(per_payment.min(limits[0])), None);
+
+            // A budget for messages and calls, inside the same bounds.
+            let op = f
+                .ask(ApprovalRequest::WeeklyBudget {
+                    weekly_msat: 2_000_000,
+                    daily_msat: Some(2_000_000),
+                    per_call_max_msat: Some(100_000),
+                    days: None,
+                })
+                .unwrap();
+            f.approve(&op).unwrap();
+            assert!(f.window(1_000_000));
+
+            // A payment that settled leaves room for one message and one call.
+            let call = |id: &str| CallSpendTerms::new(&peer, id, 1_000, 0, 3).unwrap();
+            let paid = limit - 6_000 - call("a").reserved_msat;
+            let op = ask(1_000).unwrap();
+            f.svc
+                .approve_own_request_locally(
+                    &f.owner.client_id,
+                    f.owner.epoch,
+                    &op.operation.op_id,
+                    &f.key_id,
+                    &f.sign(&op),
+                )
+                .unwrap();
+            f.svc
+                .resolve_payment_record(
+                    &op.operation.op_id,
+                    PaymentState::Settled { spent_msat: paid, at: now() - ago },
+                )
+                .unwrap();
+            let message = |amount_msat| {
+                f.svc.reserve_spend(
+                    &f.requester.client_id,
+                    f.requester.epoch,
+                    vec![Charge { recipient: peer.clone(), amount_msat }],
+                )
+            };
+            let hold = |id: &str| {
+                f.svc.reserve_call_spend(&f.requester.client_id, f.requester.epoch, call(id), 1_000_000)
+            };
+            message(6_000).unwrap();
+            hold("a").unwrap();
+            let full = BudgetRefusal::BoxLimit { period };
+            assert_eq!(message(1).unwrap_err(), full, "{bounds:?}");
+            assert_eq!(hold("b").unwrap_err(), full, "{bounds:?}");
+            assert_eq!(reason(1), Some(refused), "{bounds:?}");
+
+            if period == BoxPeriod::Day {
+                // The next day: the same spending is in the week, not the day.
+                for payment in &mut f.svc.lock().file.approved_payments {
+                    payment.outcome = PaymentState::Settled { spent_msat: paid, at: now() - 25 * hour };
+                }
+                message(1).unwrap();
+                hold("b").unwrap();
+                assert_eq!(reason(1), None, "{bounds:?}");
+            }
+        }
+    }
 }

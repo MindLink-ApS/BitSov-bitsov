@@ -281,7 +281,7 @@ pub struct PublicHealthResponse {
 /// pubkey. For full status (identity, peers, balance) use `GET /api/v1/status`.
 ///
 /// `BitSov-Data-As-Of` is the time `block_height` was read from the chain
-/// backend (a live query per request); omitted when `block_height` is null.
+/// backend (see `shown_height`); omitted when `block_height` is null.
 pub(crate) async fn health(
     State(state): State<Arc<AppState>>,
 ) -> (DataFreshness, Json<PublicHealthResponse>) {
@@ -297,19 +297,14 @@ pub(crate) async fn health(
             0
         }
     };
-    let chain_read = DataFreshness::now();
-    let (block_height, freshness) = if !readiness.money_ready {
-        (None, DataFreshness::unknown())
+    let shown = if readiness.money_ready {
+        state.message_runtime.shown_height.read(&state.chain).await
     } else {
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            state.chain.get_block_height(),
-        )
-        .await
-        {
-            Ok(Ok(h)) => (Some(h), chain_read),
-            _ => (None, DataFreshness::unknown()),
-        }
+        None
+    };
+    let (block_height, freshness) = match shown {
+        Some((height, read_at)) => (Some(height), read_at),
+        None => (None, DataFreshness::unknown()),
     };
 
     (
@@ -448,13 +443,8 @@ async fn build_status(
     let uptime = state.started_at.elapsed().as_secs();
 
     let block_height = if readiness.money_ready {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            state.chain.get_block_height(),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
+        let shown = state.message_runtime.shown_height.read(&state.chain).await;
+        shown.map(|(height, _)| height)
     } else {
         None
     };
@@ -514,6 +504,7 @@ async fn build_status(
                 crate::pairing::approval::WEEKLY_BUDGET_SELF_CAPABILITY,
                 crate::pairing::approval::FIRST_CONTACT_SELF_CAPABILITY,
                 crate::pairing::approval::LOCAL_SELF_CAPABILITY,
+                crate::pairing::approved_payment::PAY_INVOICE_CAPABILITY,
                 crate::pairing::approval::LOCAL_INVITES_CAPABILITY,
                 "storage_list_diagnostics_v1",
                 "offline_readiness_v1",

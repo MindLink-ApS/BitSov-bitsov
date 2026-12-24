@@ -1,5 +1,6 @@
 //! Separate-owner-device approvals. Pending requests and hourly attempt limits
 //! are process-local; spend receipts and per-grant reset quotas are durable.
+use super::approved_payment::{ApprovedPayment, PaymentState, PaymentTerms};
 use super::{device, DeviceKey, Inner, PairingError, PairingService, SpendGrant};
 use crate::auth::Scope;
 use crate::spend_budget::{
@@ -118,6 +119,14 @@ pub enum ApprovalRequest {
         #[serde(default)]
         days: Option<u32>,
     },
+    /// Pay one invoice, once. Approving it is what pays it.
+    PayInvoice {
+        /// The BOLT11 invoice. The node reads what it pays from here.
+        invoice: String,
+        /// A lower routing-fee ceiling than the node's own, never a higher one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_fee_msat: Option<u64>,
+    },
     /// Create one invite for one node. Approving it is what creates it.
     InviteCreate {
         /// The invited node's id.
@@ -181,10 +190,16 @@ impl ApprovalRequest {
             Self::SpendGrant { .. } => "spend_grant",
             Self::FirstContact { .. } => "first_contact",
             Self::WeeklyBudget { .. } => "weekly_budget",
+            Self::PayInvoice { .. } => "pay_invoice",
             Self::InviteCreate { .. } => "invite_create",
             Self::InviteAccept { .. } => "invite_accept",
             Self::InviteCancel { .. } => "invite_cancel",
         }
+    }
+    /// One invoice payment: carried out when it is approved, and bound to no
+    /// spend grant.
+    pub fn is_payment(&self) -> bool {
+        matches!(self, Self::PayInvoice { .. })
     }
     /// An act on this node's invites: only the app on the box's own machine
     /// asks for one, and only for itself. It moves no money and grants nothing
@@ -271,12 +286,17 @@ impl ApprovalRequest {
     /// invite. A new spend grant or a breaker reset always needs a different
     /// device.
     fn self_approvable(&self) -> bool {
-        self.is_invite() || matches!(self, Self::WeeklyBudget { .. } | Self::FirstContact { .. })
+        self.is_invite()
+            || matches!(
+                self,
+                Self::WeeklyBudget { .. } | Self::FirstContact { .. } | Self::PayInvoice { .. }
+            )
     }
     fn normalize(mut self, bounds: &SpendBounds) -> Result<Self, PairingError> {
         let recipient = match &mut self {
             Self::BreakerReset {}
             | Self::WeeklyBudget { .. }
+            | Self::PayInvoice { .. }
             | Self::InviteCreate { .. }
             | Self::InviteAccept { .. }
             | Self::InviteCancel { .. } => None,
@@ -418,6 +438,9 @@ pub struct ApprovalOperation {
     /// Present only for breaker_reset; supplied exclusively by the node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaker_reset: Option<BreakerResetTerms>,
+    /// Present only for pay_invoice: what the node read from the invoice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment: Option<PaymentTerms>,
     /// Present only for the invite kinds; supplied exclusively by the node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invite: Option<InviteTerms>,
@@ -484,6 +507,13 @@ impl ApprovalOperation {
                 per_call_max_msat.map_or_else(|| "-".into(), |n| n.to_string()),
                 days.map_or_else(|| "-".into(), |d| (i64::from(d) * 86_400).to_string()),
             ),
+            ApprovalRequest::PayInvoice { .. } => (
+                self.payment.as_ref().map_or("-", |p| p.payee.as_str()),
+                self.payment.as_ref().map_or(0, |p| p.max_total_msat),
+                "-".into(),
+                "-".into(),
+                "-".into(),
+            ),
             ApprovalRequest::InviteCreate { .. }
             | ApprovalRequest::InviteAccept { .. }
             | ApprovalRequest::InviteCancel { .. } => (
@@ -503,6 +533,7 @@ impl ApprovalOperation {
             _ => String::new(),
         };
         format!("bitsov-owner-approval-v1\nnode:{}\nkind:{}\nclient:{}\nclient_pubkey:{}\nepoch:{}\ngrant_op:{}\nrecipient:{}\nmax_total_msat:{}\nbudget_msat:{}\nper_call_max_msat:{}\nwindow_secs:{}\nop_id:{}\nnonce:{}\nexpires_at:{}", self.node, self.request.kind(), self.client_id, self.client_pubkey, self.epoch, self.grant_op.as_deref().unwrap_or("-"), recipient, max, budget, per_call, window, self.op_id, self.nonce, self.expires_at) + &self.breaker_reset.as_ref().map_or_else(String::new, BreakerResetTerms::message) + &weekly
+            + &self.payment.as_ref().map_or_else(String::new, PaymentTerms::message)
             + &self.invite.as_ref().map_or_else(String::new, InviteTerms::message)
             + if self.self_approval { "\nself_approval:true" } else { "" }
     }
@@ -525,21 +556,31 @@ struct Pending {
     operation: ApprovalOperation,
     created: Instant,
     consumed: bool,
+    /// Found expired once, and so for good: whoever was told that it expired
+    /// may rely on it, also when the clock is set back.
+    dead: bool,
+}
+impl ApprovalView {
+    /// An operation whose approval was used up.
+    pub(super) fn used(operation: ApprovalOperation) -> Self {
+        Pending { operation, created: Instant::now(), consumed: true, dead: false }.view()
+    }
 }
 impl Pending {
     fn live(&self, now: i64) -> bool {
-        self.operation.expires_at > now && self.created.elapsed().as_secs() < TTL as u64
+        !self.dead && self.operation.expires_at > now && self.created.elapsed().as_secs() < TTL as u64
     }
+    /// Read after [`OwnerApprovals::expire`], which settles what is expired.
     fn view(&self) -> ApprovalView {
         ApprovalView {
             operation: self.operation.clone(),
             approval_message: self.operation.message(),
             status: if self.consumed {
                 "consumed"
-            } else if self.live(chrono::Utc::now().timestamp()) {
-                "pending"
-            } else {
+            } else if self.dead {
                 "expired"
+            } else {
+                "pending"
             },
             owner_action: if self.operation.self_approval {
                 "Approve these exact terms on this device, the box's only owner device"
@@ -557,6 +598,14 @@ pub(super) struct OwnerApprovals {
     approvals: HashMap<String, VecDeque<Instant>>,
     /// Local attempts that carried no valid owner signature, per pairing.
     local_failures: HashMap<String, VecDeque<Instant>>,
+}
+impl OwnerApprovals {
+    /// Mark every operation whose time is over, once and for all.
+    fn expire(&mut self, now: i64) {
+        for pending in self.pending.values_mut() {
+            pending.dead = !pending.live(now);
+        }
+    }
 }
 fn rate(map: &mut HashMap<String, VecDeque<Instant>>, key: &str) -> Result<(), PairingError> {
     map.retain(|_, times| {
@@ -591,6 +640,10 @@ impl ApprovalReceipt {
     /// The enrolled owner device key that approved.
     pub(super) fn approver(&self) -> &DeviceKey {
         &self.approver
+    }
+    /// What was approved.
+    pub(super) fn operation(&self) -> &ApprovalOperation {
+        &self.operation
     }
 
     /// The owner key signed the approver's enrollment, the approver signed the
@@ -811,7 +864,9 @@ impl PairingService {
             })
             .collect();
         for grant in file.grants.iter_mut().filter(|g| ended.contains(&g.op_id)) {
-            grant.budget = None;
+            if let Some(budget) = grant.budget.take() {
+                file.box_spend.close(&grant.op_id, &budget, now);
+            }
         }
     }
     /// Whether `client` at `epoch` holds the box's only owner device key.
@@ -863,7 +918,41 @@ impl PairingService {
         epoch: u64,
         request: ApprovalRequest,
     ) -> Result<ApprovalView, PairingError> {
-        self.request_approval(client_id, epoch, request, None)
+        self.request_approval(client_id, epoch, request, None, None)
+    }
+    /// Whether this pairing is the app on the box's own machine: a
+    /// `--local-owner-device` start, and no tunnel key. Read before the node
+    /// does any work for an invoice.
+    pub fn may_ask_for_payment(&self, client_id: &str, epoch: u64) -> Result<(), PairingError> {
+        self.approval_mode()?;
+        let inner = self.lock();
+        let client = self.approval_client(&inner, client_id, epoch)?;
+        if !self.local_owner_device || client.remote_transport_pubkey.is_some() {
+            return Err(PairingError::LocalApprovalRefused(LOCAL_APP_ONLY));
+        }
+        Ok(())
+    }
+    /// No payment for three days after an owner key was added or removed,
+    /// whichever device approves: a device somebody just enrolled must not be
+    /// able to pay at once. Told when asking, before anybody signs.
+    fn payment_pause(&self, inner: &Inner, now: i64) -> Result<(), PairingError> {
+        self.owner_root_ready(inner, now)?;
+        match super::owner_keys::cooldown_until(&inner.file, now) {
+            Some(until) => Err(PairingError::OwnerKeyCooldown { until }),
+            None => Ok(()),
+        }
+    }
+    /// Ask to pay one invoice. `terms` is what the node read from it, and what
+    /// is signed. Refused here if it would be refused at the signature.
+    pub fn request_payment_approval(
+        &self,
+        client_id: &str,
+        epoch: u64,
+        request: ApprovalRequest,
+        terms: PaymentTerms,
+    ) -> Result<ApprovalView, PairingError> {
+        self.may_ask_for_payment(client_id, epoch)?;
+        self.request_approval(client_id, epoch, request, Some(terms), None)
     }
     /// Ask to create, accept or cancel one invite. `terms` is what the node
     /// read out of the checked request, and what is signed. Only on a
@@ -876,19 +965,20 @@ impl PairingService {
         request: ApprovalRequest,
         terms: InviteTerms,
     ) -> Result<ApprovalView, PairingError> {
-        self.request_approval(client_id, epoch, request, Some(terms.checked()?))
+        self.request_approval(client_id, epoch, request, None, Some(terms.checked()?))
     }
     fn request_approval(
         &self,
         client_id: &str,
         epoch: u64,
         request: ApprovalRequest,
+        payment: Option<PaymentTerms>,
         invite: Option<InviteTerms>,
     ) -> Result<ApprovalView, PairingError> {
         self.approval_mode()?;
         let request = request.normalize(&self.spend_bounds())?;
-        if request.is_invite() != invite.is_some() {
-            return Err(PairingError::Malformed("not an invite request".into()));
+        if request.is_payment() != payment.is_some() || request.is_invite() != invite.is_some() {
+            return Err(PairingError::Malformed("these terms do not belong to this request".into()));
         }
         let mut inner = self.lock();
         let client = self.approval_client(&inner, client_id, epoch)?.clone();
@@ -900,10 +990,15 @@ impl PairingService {
             return Err(PairingError::LocalApprovalRefused(LOCAL_APP_ONLY));
         }
         let now = chrono::Utc::now().timestamp();
-        // An invite spends nothing, so it is bound to no grant.
+        if let Some(terms) = &payment {
+            self.payment_pause(&inner, now)?;
+            self.check_payment(&inner.file, terms, now)?;
+        }
+        // Neither a payment, which has its own record, nor an invite, which
+        // spends nothing, is bound to a spend grant.
         let grant_op = self
             .approval_grant(&inner, client_id, epoch, now)
-            .filter(|_| !request.is_invite())
+            .filter(|_| !request.is_payment() && !request.is_invite())
             .map(|g| g.op_id.clone());
         if matches!(request, ApprovalRequest::FirstContact { .. }) && grant_op.is_none() {
             return Err(PairingError::NotGrantable(
@@ -946,6 +1041,7 @@ impl PairingService {
             epoch,
             grant_op,
             breaker_reset,
+            payment,
             invite,
             request,
             nonce: hex::encode(nonce),
@@ -955,6 +1051,7 @@ impl PairingService {
             operation: op,
             created: Instant::now(),
             consumed: false,
+            dead: false,
         };
         let view = pending.view();
         inner
@@ -970,8 +1067,9 @@ impl PairingService {
         epoch: u64,
         op_id: &str,
     ) -> Result<ApprovalView, PairingError> {
-        let inner = self.lock();
+        let mut inner = self.lock();
         self.approval_client(&inner, client_id, epoch)?;
+        inner.owner_approvals.expire(chrono::Utc::now().timestamp());
         inner
             .owner_approvals
             .pending
@@ -988,7 +1086,8 @@ impl PairingService {
         key_id: &str,
     ) -> Result<Vec<ApprovalView>, PairingError> {
         self.approval_mode()?;
-        let inner = self.lock();
+        let mut inner = self.lock();
+        inner.owner_approvals.expire(chrono::Utc::now().timestamp());
         self.intent_key(&inner, client_id, epoch, key_id)?;
         // Another pairing's requests, plus this pairing's own self-approval
         // requests (the box's only owner device approves those itself).
@@ -998,12 +1097,11 @@ impl PairingService {
             .collect())
     }
     fn pending_approval_views(inner: &Inner) -> Vec<ApprovalView> {
-        let now = chrono::Utc::now().timestamp();
         let mut views: Vec<_> = inner
             .owner_approvals
             .pending
             .values()
-            .filter(|p| !p.consumed && p.live(now))
+            .filter(|p| !p.consumed && !p.dead)
             .map(Pending::view)
             .collect();
         views.sort_by(|a, b| a.operation.op_id.cmp(&b.operation.op_id));
@@ -1019,7 +1117,9 @@ impl PairingService {
     }
     /// Console status is observational; it never approves a device operation.
     pub fn pending_owner_approvals(&self) -> Vec<ApprovalView> {
-        Self::pending_approval_views(&self.lock())
+        let mut inner = self.lock();
+        inner.owner_approvals.expire(chrono::Utc::now().timestamp());
+        Self::pending_approval_views(&inner)
     }
     /// Approve an operation from the approver's own authenticated tunnel.
     pub fn approve_owner_request(
@@ -1063,6 +1163,7 @@ impl PairingService {
         }
         self.approval_mode()?;
         let mut inner = self.lock();
+        inner.owner_approvals.expire(chrono::Utc::now().timestamp());
         if channel == ApprovalChannel::Local
             && self
                 .approval_client(&inner, client_id, epoch)?
@@ -1103,14 +1204,19 @@ impl PairingService {
             .cloned()
             .ok_or(PairingError::UnknownOperation)?;
         let now = chrono::Utc::now().timestamp();
+        inner.owner_approvals.expire(now);
         if !pending.live(now) {
             return Err(PairingError::Expired.into());
         }
         if channel == ApprovalChannel::Local && !pending.operation.self_approval {
             return Err(PairingError::LocalApprovalRefused(LOCAL_NEEDS_SELF_APPROVAL).into());
         }
-        // The local route is what carries an approved invite out.
-        if channel == ApprovalChannel::Tunnel && pending.operation.request.is_invite() {
+        // The local route is what carries an approved invite out, and what
+        // the app on this machine approves its own payment on.
+        if channel == ApprovalChannel::Tunnel
+            && (pending.operation.request.is_invite()
+                || (pending.operation.self_approval && pending.operation.request.is_payment()))
+        {
             return Err(PairingError::LocalApprovalRefused(LOCAL_APP_ONLY).into());
         }
         let by_requester = pending.operation.client_id == client_id;
@@ -1144,7 +1250,7 @@ impl PairingService {
         let live_op = self
             .approval_grant(&inner, &op.client_id, op.epoch, now)
             .map(|g| g.op_id.clone());
-        if !op.request.is_invite() && live_op != op.grant_op {
+        if !op.request.is_payment() && !op.request.is_invite() && live_op != op.grant_op {
             return Err(PairingError::BindingMismatch.into());
         }
         match &op.request {
@@ -1153,6 +1259,39 @@ impl PairingService {
             ApprovalRequest::InviteCreate { .. }
             | ApprovalRequest::InviteAccept { .. }
             | ApprovalRequest::InviteCancel { .. } => {}
+            ApprovalRequest::PayInvoice { .. } => {
+                let terms = op.payment.as_ref().ok_or(PairingError::BadProof)?;
+                self.payment_pause(&inner, now)?;
+                self.check_payment(&inner.file, terms, now)?;
+                let before = inner.file.clone();
+                Self::record_payment(
+                    &mut inner.file,
+                    ApprovedPayment {
+                        approval: ApprovalReceipt {
+                            operation: op.clone(),
+                            approver,
+                            signature: signature.into(),
+                        },
+                        approved_at: now,
+                        started: false,
+                        outcome: PaymentState::Unresolved,
+                    },
+                    now,
+                );
+                if let Err(e) = self.persist(&mut inner.file) {
+                    if matches!(e, PairingError::MaybeSaved(_)) {
+                        // The record may be on disk, so the approval is used
+                        // up. Nothing is sent; the record is looked up later.
+                        Self::consume_approval(&mut inner.owner_approvals, op_id);
+                    } else {
+                        inner.file = before;
+                    }
+                    return Err(e.into());
+                }
+                // Until the attempt is over, nobody takes the missing ledger
+                // entry for proof that nothing was sent.
+                inner.payments_running.insert(op.op_id.clone());
+            }
             ApprovalRequest::BreakerReset {} => {
                 let grant = self
                     .approval_grant(&inner, &op.client_id, op.epoch, now)
@@ -1466,6 +1605,42 @@ mod tests {
                 f.approve(&op),
                 Err(ApprovalError::Pairing(PairingError::Expired))
             ));
+            f.inert();
+        }
+    }
+    /// Whoever read "expired" may rely on it: a clock that jumped ahead and is
+    /// set back does not bring the operation back.
+    #[test]
+    fn expired_is_final_when_the_clock_goes_back() {
+        for read in ["status", "discovery", "approve"] {
+            let f = Fixture::new();
+            let op = f.request();
+            let end = op.operation.expires_at;
+            let set_end = |at: i64| {
+                let mut inner = f.svc.lock();
+                let pending = inner.owner_approvals.pending.get_mut(&op.operation.op_id).unwrap();
+                pending.operation.expires_at = at;
+            };
+            let status = || {
+                f.svc
+                    .owner_approval_status(&f.requester.client_id, f.requester.epoch, &op.operation.op_id)
+                    .unwrap()
+                    .status
+            };
+            // The clock is past the end, and somebody looks; then it is not.
+            set_end(chrono::Utc::now().timestamp() - 1);
+            match read {
+                "status" => assert_eq!(status(), "expired"),
+                "discovery" => assert!(f.svc.pending_owner_approvals().is_empty()),
+                _ => assert!(f.approve(&op).is_err()),
+            }
+            set_end(end);
+            assert_eq!(status(), "expired", "{read}");
+            assert!(f.svc.pending_owner_approvals().is_empty());
+            assert!(
+                matches!(f.approve(&op), Err(ApprovalError::Pairing(PairingError::Expired))),
+                "{read}"
+            );
             f.inert();
         }
     }

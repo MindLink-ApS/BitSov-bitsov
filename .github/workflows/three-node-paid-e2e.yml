@@ -129,6 +129,8 @@ jobs:
           grep -q '^LOCAL OWNER PASS invite_accept ' local-owner.log
           grep -q '^LOCAL OWNER PASS messages_each_way ' local-owner.log
           grep -q '^LOCAL OWNER PASS invited_call ' local-owner.log
+          grep -q '^LOCAL OWNER PASS pays_an_invoice ' local-owner.log
+          grep -q '^LOCAL OWNER PASS stop_while_paying ' local-owner.log
           grep -q '^LOCAL OWNER PASS first_contact ' local-owner.log
           grep -q '^LOCAL OWNER KNOWN LIMIT approved_answer_refused ' local-owner.log
           grep -q '^LOCAL OWNER PASS reply_to_first_contact ' local-owner.log

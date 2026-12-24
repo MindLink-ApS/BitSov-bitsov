@@ -318,8 +318,9 @@ async fn pending_invite(state: &AppState, id: &str) -> Result<InviteIssuedRecord
 /// Issuing an invite admits the invited node, so cancelling it has to take that
 /// back: the token stays valid to its holder, who could otherwise still accept
 /// it and connect. Only an admission this invite alone made is withdrawn. A
-/// contact added another way (it has an address), or one that already connected
-/// (the invite did its work), stays: ending a relationship is `DELETE /peers`.
+/// contact added another way (it has an address), or one that is connected now
+/// or ever completed a handshake (the invite did its work), stays: ending a
+/// relationship is `DELETE /peers`.
 async fn withdraw_admission(state: &AppState, invite: &InviteIssuedRecord) -> Result<bool, ApiError> {
     let node = NodeId::from_bytes(invite.invitee_pubkey);
     // Ordered with every other change to the contacts, as when removing one.
@@ -331,6 +332,9 @@ async fn withdraw_admission(state: &AppState, invite: &InviteIssuedRecord) -> Re
         .map_err(|e| ApiError::Storage(e.to_string()))?;
     let only_this_invite = stored.is_some_and(|peer| {
         peer.address.is_none()
+            // Set at its first completed handshake: a node that has connected
+            // once keeps its place while it is offline.
+            && peer.last_seen.is_none()
             && peer.metadata["whitelist_source"] == "invite"
             && peer.metadata["invite_ref"] == invite.id.to_string()
     });
@@ -469,6 +473,29 @@ async fn refuse_second_pending(state: &AppState, invitee_pubkey: &[u8; 32], now:
     Ok(())
 }
 
+/// Admitting a node that is already connected (a stranger's live link, which
+/// admission promotes without a new handshake) means it has completed one:
+/// record it on the stored contact, once, as its first handshake would, so a
+/// later cancel keeps it while it is offline. Call under the contacts lock.
+pub(crate) async fn mark_connected_contact(state: &AppState, node: &NodeId) {
+    if !state.transport.is_connected(node).await {
+        return;
+    }
+    let mut contact = match state.storage.get_peer(node).await {
+        Ok(Some(contact)) if contact.last_seen.is_none() => contact,
+        Ok(_) => return,
+        Err(e) => {
+            tracing::warn!(peer = %node, error = %e, "could not read a connected contact");
+            return;
+        }
+    };
+    contact.last_seen =
+        Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+    if let Err(e) = state.storage.upsert_peer(&contact).await {
+        tracing::warn!(peer = %node, error = %e, "could not record a connected contact");
+    }
+}
+
 /// Issue one invite. The caller has the owner's authority for it: the owner's
 /// own credential, or the owner device's signature over exactly this invite.
 async fn create_invite(
@@ -548,32 +575,54 @@ async fn create_invite(
         accepted_at: None,
         revoked_at: None,
     };
-    state
-        .storage
-        .add_invite_and_whitelist(&issued, invitee_pubkey)
-        .await
-        .map_err(|e| {
-            ApiError::Internal(format!(
-                "failed to persist issued invite + invite-derived whitelist atomically: {e}"
-            ))
-        })?;
-
+    // The invite, the contact and the live admission are one change under the
+    // contacts lock, so a cancel can't come between them: it would withdraw an
+    // admission that this then puts back, leaving a revoked invite admitted.
     // The payment gate reads its members from the registry: admitted only by
     // the transport, the invited node would connect and pay for messages this
     // node then refuses until its next start reloads the stored contact.
     let invitee = NodeId::from_bytes(invitee_pubkey);
-    {
-        let mut registry = state.peer_registry.write().await;
-        if registry.get(&invitee).is_none() {
-            registry.add(konsensus_message::PeerEntry {
-                node_id: invitee,
-                addr: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-                label: None,
-                auto_connect: false,
-            });
-        }
-        state.transport.add_to_whitelist(&invitee).await;
+    let mut registry = state.peer_registry.write().await;
+    // Checked again under the lock: two issues for one node at once both pass
+    // the early check above, and only one of them may store its invite.
+    refuse_second_pending(state, &invitee_pubkey, now).await?;
+    let stored = state
+        .storage
+        .get_peer(&invitee)
+        .await
+        .map_err(|e| ApiError::Storage(e.to_string()))?;
+    // Only an admission an invite made is this invite's to take over, and so to
+    // withdraw on cancel. A contact this node already has another way (an
+    // invite it accepted, one added by hand or from its config) stays as it is:
+    // the invite is stored alone and cancelling it never removes that contact.
+    let admits = match &stored {
+        Some(peer) => peer.metadata["whitelist_source"] == "invite",
+        None => registry.get(&invitee).is_none(),
+    };
+    let written = if admits {
+        state
+            .storage
+            .add_invite_and_whitelist(&issued, invitee_pubkey)
+            .await
+    } else {
+        state.storage.add_invite_issued(&issued).await
+    };
+    written.map_err(|e| {
+        ApiError::Internal(format!(
+            "failed to persist issued invite + invite-derived whitelist atomically: {e}"
+        ))
+    })?;
+    if registry.get(&invitee).is_none() {
+        registry.add(konsensus_message::PeerEntry {
+            node_id: invitee,
+            addr: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+            label: None,
+            auto_connect: false,
+        });
     }
+    state.transport.add_to_whitelist(&invitee).await;
+    mark_connected_contact(state, &invitee).await;
+    drop(registry);
 
     Ok(IssueInviteResponse {
         invite_id: invite_id.to_string(),
@@ -709,17 +758,20 @@ async fn accept_token(state: &Arc<AppState>, token: &str) -> Result<AcceptInvite
     let inviter_addr: Option<std::net::SocketAddr> = invite.addr.parse().ok();
     let mut inviter_peer = Peer::new(inviter_node_id);
     inviter_peer.address = inviter_addr.map(|a| a.to_string());
-    state
-        .storage
-        .upsert_peer(&inviter_peer)
-        .await
-        .map_err(|e| ApiError::Internal(format!("failed to upsert inviter peer: {e}")))?;
-    state.transport.add_to_whitelist(&inviter_node_id).await;
     // Accepting is the owner's decision to connect, so the inviter is dialed
     // from here once the accept is fully stored. Only an address the invite
-    // itself carried, and only one a contact may be dialed at.
+    // itself carried, and only one a contact may be dialed at. The contact is
+    // stored under the contacts lock, ordered with issuing an invite to the
+    // same node, which reads it to know the admission isn't its own.
     let dial = {
         let mut registry = state.peer_registry.write().await;
+        state
+            .storage
+            .upsert_peer(&inviter_peer)
+            .await
+            .map_err(|e| ApiError::Internal(format!("failed to upsert inviter peer: {e}")))?;
+        state.transport.add_to_whitelist(&inviter_node_id).await;
+        mark_connected_contact(state, &inviter_node_id).await;
         let entry = konsensus_message::PeerEntry {
             node_id: inviter_node_id,
             addr: inviter_addr.unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0))),

@@ -4,7 +4,8 @@ This default-off feature asks the configured signet hub to fund one private
 starter channel. It does not spend or open a channel on the newcomer. Regtest is
 supported for tests; mainnet, testnet, non-LDK backends and `allow_mainnet = true`
 are refused at startup. The hub operator must first issue an invite for this
-node's mesh identity, as described in [starter-hub.md](starter-hub.md).
+node's mesh identity, or run a hub that serves boxes without one on a test
+network. Both are described in [starter-hub.md](starter-hub.md).
 
 Configure embedded LDK, the hub in `[[peers]]`, and the same hub's LN identity and
 address as the selected `[lightning.liquidity]` provider with
@@ -62,7 +63,16 @@ most three successors per owner request. The minimum delays are 10, 20 and 40
 minutes, also respecting a later hub `retry_after_unix`. The limit and lineage
 survive restart. Exhaustion is surfaced as `auto_retry_exhausted`; the owner may
 explicitly start a fresh request after a proven refusal. Non-retryable refusals
-never automatically create successors. `already_served` adopts the identified
+never automatically create successors.
+
+| Hub's answer | The box |
+|---|---|
+| `hub_busy`, `rate_limited`, `ln_peer_not_connected`, `daily_cap_reached`, `hub_insufficient_funds`, `fee_too_high`, `open_failed` | Asks again by itself, at most three times, after the hub's time and at least 10, 20 and 40 minutes |
+| `not_invited`, `hub_capacity`, `budget_exhausted`, `starter_disabled`, `network_mismatch`, `ln_signature_invalid`, and any code it does not know | Final. Only the owner can ask again |
+| `already_served` | Takes up the grant it already has |
+| No answer (the hub is off, or does not accept a connection from this box) | Keeps the request and sends it again, eight times per connection |
+
+`already_served` adopts the identified
 original grant instead, including when its old local record was refused. A new
 adopted UUID consumes one of the same three successor slots; revisiting a known
 UUID preserves its lineage and cannot replenish the budget. A target belonging
@@ -75,9 +85,9 @@ with the configured counterparty, matching capacity and any stated channel or
 funding identifiers. Capacity is capped at 200,000 sats. LDK's negotiated initial
 push is persisted with the channel before it can be used, and must cover the
 hub's promised push. Spending later does not erase this evidence. A hub `ready`
-frame alone is insufficient. `trust_no_reserve` relaxes the anchor-reserve
-policy only; it does not configure zero-confirmation trust. Inbound funding
-must reach LDK's required confirmation depth and channel-ready checks.
+frame alone is insufficient. The channel is accepted at zero confirmations,
+because the hub is the selected `[lightning.liquidity]` provider and LDK trusts
+that provider for it; `trust_no_reserve` relaxes the anchor-reserve policy only.
 Advertised balance alone is not spendable liquidity.
 
 Channels written by older versions have unknown initial-push evidence and fail
