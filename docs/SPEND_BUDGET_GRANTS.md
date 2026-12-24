@@ -589,7 +589,9 @@ or a relation grant, and invoices an owner device approved one by one.
 - For the day and the week, what is reserved or held counts in full for as long
   as it is, also past midnight. An unknown outcome is held. What turns out not to
   be spent is given back at once; what was spent counts from when that is known,
-  for its period and up to ten minutes longer.
+  for its period and up to ten minutes longer. A slow `/payments/pay` or
+  `/payments/keysend` tells the budget and the box how it ended as soon as the box
+  learns it, also after a restart and without being asked again.
 - For the ten minutes, what is started counts when it is started, as in the
   circuit breaker: a failure or a lower price is not given back. A payment that
   cost more than was reserved adds the difference when that is known.

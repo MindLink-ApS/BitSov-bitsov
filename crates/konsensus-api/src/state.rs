@@ -86,6 +86,9 @@ pub struct MessageRuntime {
     /// Held while a direct payment is checked against the box's records and
     /// written among them, so two for one invoice cannot both pass.
     pub(crate) invoice_payments: tokio::sync::Mutex<()>,
+    /// Direct payments this run is making now, by ledger key: only the task that
+    /// makes one says how it ended.
+    pub(crate) direct_running: Mutex<std::collections::HashSet<String>>,
     /// Where each invoice's direct payments are recorded (`payments::once`).
     pub(crate) direct_payment_keys: tokio::sync::Mutex<Option<crate::handlers::payments::once::DirectKeys>>,
 }

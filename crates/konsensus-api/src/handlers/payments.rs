@@ -330,7 +330,7 @@ async fn run_pay_invoice(
                 recipient: payee,
             })
         },
-        |op| {
+        |op, row| {
             // G1: a metered caller's debit needs the amount and payee before paying.
             if !auth.is_metered() {
                 return Ok(None);
@@ -347,6 +347,7 @@ async fn run_pay_invoice(
                 }],
                 op.payment_hash.as_deref(),
                 Some(&metered_id),
+                row,
             )
             .map(Some)
         },
@@ -456,7 +457,7 @@ async fn run_keysend(
                 recipient: dest.clone(),
             })
         },
-        |op| {
+        |op, row| {
             // G1: debit a metered caller before the keysend is dispatched.
             if !auth.is_metered() {
                 return Ok(None);
@@ -478,6 +479,7 @@ async fn run_keysend(
                 }],
                 None,
                 Some(&metered_id),
+                row,
             )
             .map(Some)
         },

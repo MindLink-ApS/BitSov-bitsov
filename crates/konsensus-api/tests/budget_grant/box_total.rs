@@ -75,3 +75,123 @@ async fn an_unknown_payment_counts_and_a_failed_one_does_not() {
     // Ten minutes count what was started, whatever became of it.
     assert_eq!(box_room(&fx, &app).await, room(700_000, 2_300_000, 17_300_000));
 }
+
+const FEE: u64 = 1_000;
+
+fn slow_invoice(n: u8) -> Value {
+    json!({
+        "request_id": format!("slow-{n}"),
+        "bolt11": create_test_bolt11_with_hash(700_000, [n; 32]),
+        "max_routing_fee_msat": FEE,
+    })
+}
+
+/// A box that lets 2,500 out in ten minutes too, and an app that paid three
+/// invoices none of which was over when it was answered: 2,103 sats held.
+async fn three_slow_payments() -> (Fx, String, Vec<Value>) {
+    let mut fx = fixture().await;
+    let bounds = konsensus_api::spend_budget::SpendBounds::from_sats(None, None, None, Some(2_500)).unwrap();
+    super::spend_bounds::restart_with(&mut fx, bounds);
+    let mut terms = GrantTerms::new(10_000_000);
+    terms.breakers.max_msat_per_10_minutes = 10_000_000;
+    let app = fx.grant(None, terms).await;
+    fx.wallet.set(UNKNOWN);
+    let requests: Vec<Value> = (1..=3).map(slow_invoice).collect();
+    for request in &requests {
+        fx.call("POST", "/api/v1/payments/pay", Some(request.clone()), Some(&app)).await;
+    }
+    assert_eq!(fx.wallet.money(), 3);
+    assert_eq!(day_used(&fx), 3 * (700_000 + FEE));
+    assert_eq!(held(&fx), 3);
+    (fx, app, requests)
+}
+
+fn day_used(fx: &Fx) -> u64 {
+    2_500_000 - fx.service.box_room().daily_remaining_msat
+}
+
+/// Reservations nobody has resolved, in every budget on record.
+fn held(fx: &Fx) -> usize {
+    let file = fx.service.reload_from_disk().unwrap();
+    file.grants.iter().filter_map(|g| g.budget.as_ref()).map(|b| b.pending.len()).sum()
+}
+
+async fn sweep(fx: &Fx) {
+    konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+}
+
+/// What the box learns later of a slow payment reaches the budget and the box's
+/// total in the same step, by itself or when the app asks again, over a restart
+/// and after the budget was revoked; and once.
+#[tokio::test]
+async fn a_late_outcome_frees_the_budget_and_the_box() {
+    for (how, asks, restarts, revokes) in [
+        ("by itself", false, false, false),
+        ("asked again", true, false, false),
+        ("after a restart", false, true, false),
+        ("after the budget was revoked", false, true, true),
+    ] {
+        for (outcome, cost) in [(FAILED, 0), (SETTLE, 3 * 700_000)] {
+            let (mut fx, app, requests) = three_slow_payments().await;
+            if revokes {
+                fx.service.revoke_grants(None).unwrap();
+            }
+            if restarts {
+                let bounds =
+                    konsensus_api::spend_budget::SpendBounds::from_sats(None, None, None, Some(2_500)).unwrap();
+                super::spend_bounds::restart_with(&mut fx, bounds);
+            }
+            sweep(&fx).await;
+            assert_eq!((day_used(&fx), held(&fx)), (3 * (700_000 + FEE), 3), "{how}: not over yet");
+            fx.wallet.set(outcome);
+            if asks {
+                for request in &requests {
+                    fx.call("POST", "/api/v1/payments/pay", Some(request.clone()), Some(&app)).await;
+                }
+            } else {
+                sweep(&fx).await;
+            }
+            assert_eq!((day_used(&fx), held(&fx)), (cost, 0), "{how}, outcome {outcome}");
+            // Told twice, it counts once.
+            sweep(&fx).await;
+            assert_eq!((day_used(&fx), held(&fx)), (cost, 0), "{how}, outcome {outcome}, again");
+            assert_eq!(fx.wallet.money(), 3, "nothing is sent again");
+        }
+    }
+}
+
+/// The ledger learned the end, and the box stopped before the budget did.
+#[tokio::test]
+async fn a_final_ledger_row_reaches_the_budget_after_a_stop() {
+    let (mut fx, ..) = three_slow_payments().await;
+    let before = std::fs::read(fx.service.dir().join("clients.json")).unwrap();
+    fx.wallet.set(SETTLE);
+    sweep(&fx).await;
+    assert_eq!(held(&fx), 0);
+    std::fs::write(fx.service.dir().join("clients.json"), before).unwrap();
+    let bounds = konsensus_api::spend_budget::SpendBounds::from_sats(None, None, None, Some(2_500)).unwrap();
+    super::spend_bounds::restart_with(&mut fx, bounds);
+    assert_eq!(held(&fx), 3);
+    // Even if the wallet has forgotten them since.
+    fx.wallet.outgoing.lock().unwrap().clear();
+    sweep(&fx).await;
+    assert_eq!(held(&fx), 0);
+    assert!(day_used(&fx) >= 3 * 700_000 && day_used(&fx) <= 3 * (700_000 + FEE), "{}", day_used(&fx));
+}
+
+/// A payment nobody can tell the end of stays reserved, however often it is
+/// looked up: a keysend whose answer was lost names no hash to ask for.
+#[tokio::test]
+async fn a_payment_nobody_can_tell_the_end_of_stays_reserved() {
+    let fx = fixture().await;
+    let app = fx.grant(None, GrantTerms::new(10_000_000)).await;
+    fx.wallet.set(UNKNOWN);
+    fx.keysend(&app, OTHER_LN, 200_000).await;
+    fx.call("POST", "/api/v1/payments/pay", Some(slow_invoice(1)), Some(&app)).await;
+    fx.wallet.outgoing.lock().unwrap().clear();
+    fx.wallet.set(SETTLE);
+    for _ in 0..2 {
+        sweep(&fx).await;
+        assert_eq!((day_used(&fx), held(&fx)), (200_000 + 700_000 + FEE, 2));
+    }
+}

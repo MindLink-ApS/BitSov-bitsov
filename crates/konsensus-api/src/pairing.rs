@@ -3875,13 +3875,28 @@ impl PairingService {
         )
     }
 
-    /// Consume payment identities in the same durable transaction as the debit.
+    /// [`Self::reserve_direct_payment`] without a ledger row to name.
+    #[cfg(test)]
     pub(crate) fn reserve_payment(
         &self,
         client_id: &str,
         epoch: u64,
         charges: Vec<Charge>,
         payment_ids: Vec<String>,
+    ) -> Result<Reservation, BudgetRefusal> {
+        self.reserve_direct_payment(client_id, epoch, charges, payment_ids, None)
+    }
+
+    /// Consume payment identities in the same durable transaction as the debit.
+    /// `operation` names the payment's ledger row, so that how it ended reaches
+    /// this reservation also when it is learned later.
+    pub(crate) fn reserve_direct_payment(
+        &self,
+        client_id: &str,
+        epoch: u64,
+        charges: Vec<Charge>,
+        payment_ids: Vec<String>,
+        operation: Option<crate::spend_budget::OperationReservationLink>,
     ) -> Result<Reservation, BudgetRefusal> {
         let mut inner = self.lock();
         self.reserve_spend_locked(
@@ -3892,6 +3907,7 @@ impl PairingService {
             ReservationAuthority {
                 payment_ids,
                 payment: true,
+                operation,
                 ..Default::default()
             },
             || chrono::Utc::now().timestamp(),

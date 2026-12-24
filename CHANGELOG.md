@@ -16,6 +16,11 @@ also live on the corresponding GitHub pre-release pages.
   approved invoice payment that is still on its way counts too. The owner's own
   key at the terminal is not limited by this, as before. No migration. See "One
   total for the box" in `docs/SPEND_BUDGET_GRANTS.md`.
+- A payment through `/payments/pay` or `/payments/keysend` that took longer than
+  three seconds kept its money reserved for good, also after the box had learned
+  how it ended. The budget and the box's total now learn it in the same step, by
+  themselves, also after a restart. A payment nobody can tell the end of stays
+  reserved, as before.
 - `GET /api/v1/pair/grant` reports what the box may still spend over all its apps
   as `box_room` (ten minutes, day and week, msat), and `GET /api/v1/pair` beside
   what each app has left of its own. Advertised as `box_spend_total_v1`.
