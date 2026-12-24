@@ -78,6 +78,8 @@ pub struct MessageRuntime {
     pub(crate) session_waits: Mutex<HashMap<NodeId, usize>>,
     /// The one block height read the status polls share.
     pub(crate) shown_height: crate::shown_height::ShownHeight,
+    /// When the blocks an open approved payment waits for were made.
+    pub(crate) block_times: crate::block_times::BlockTimes,
 }
 
 /// Shared state for the API server.

@@ -32,6 +32,8 @@ const SECOND: [u8; 32] = [55; 32];
 #[derive(Clone, Default)]
 struct Tip {
     height: Arc<AtomicU64>,
+    /// How far apart the blocks are, the newest just now; 0 is no time for any.
+    block_secs: Arc<AtomicU64>,
     /// How long each read takes.
     slow_ms: Arc<AtomicU64>,
     /// Reads that began, and those that came to their end.
@@ -59,8 +61,13 @@ impl ChainProvider for Tip {
         self.ended.fetch_add(1, Ordering::SeqCst);
         Ok(self.height.load(Ordering::SeqCst))
     }
-    async fn get_block_header(&self, _: u64) -> Result<BlockHeader, ChainError> {
-        Err(ChainError::Connection("not here".into()))
+    async fn get_block_header(&self, height: u64) -> Result<BlockHeader, ChainError> {
+        let (secs, tip) = (self.block_secs.load(Ordering::SeqCst), self.height.load(Ordering::SeqCst));
+        if secs == 0 || height > tip {
+            return Err(ChainError::Connection("not here".into()));
+        }
+        let timestamp = u64::try_from(chrono::Utc::now().timestamp()).unwrap() - (tip - height) * secs;
+        Ok(BlockHeader { height, hash: format!("{height:064x}"), timestamp, bits: 0 })
     }
     async fn estimate_fee(&self, _: u32) -> Result<FeeEstimate, ChainError> {
         Err(ChainError::Connection("not here".into()))
@@ -283,6 +290,8 @@ impl Home {
         let payee = mock("payee");
         let mut this = Self { mac, wallet, payee, tip: Tip::default() };
         this.tip.store(TIP, Ordering::SeqCst);
+        // Slow enough that the number of blocks decides.
+        this.tip.block_secs.store(700, Ordering::SeqCst);
         this.connect(None);
         this
     }
@@ -631,10 +640,10 @@ async fn a_held_payment_blocks_payments_but_no_message() {
     let (status, body) = home.ask(&home.invoice(1_000).await, Some(0)).await;
     assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("payment_unresolved")), "{body}");
     assert_eq!(body["open_op_id"], op["op_id"], "{body}");
-    // An estimate: 2,016 blocks, ten minutes each.
+    // An estimate, ten minutes a block: 1,008 blocks, then eight days.
     for from in [&body["unknown_from"], &home.read(&op).await["unknown_from"]] {
         let left = from.as_i64().unwrap() - chrono::Utc::now().timestamp();
-        assert!((14 * 86_400 - 30..=14 * 86_400).contains(&left), "{left}");
+        assert!((15 * 86_400 - 30..=15 * 86_400).contains(&left), "{left}");
     }
     let answer = home.mac.approve(&later).await;
     assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_unresolved"));
@@ -898,6 +907,44 @@ async fn a_payment_nobody_knows_stops_blocking_only_when_it_cannot_matter() {
     home.wallet.known.lock().unwrap().insert(hash, (PRICE, PaymentStatus::Settled));
     assert_eq!(home.read(&op).await["status"], "settled");
     assert!(matches!(home.outcome(&op), PaymentState::Settled { .. }));
+}
+
+/// Blocks can come fast. A payment that settled in the last block of its route
+/// counts for a week after that, so it waits for that week too, however many
+/// blocks have passed; and without the times of the blocks it waits.
+#[tokio::test]
+async fn a_payment_nobody_knows_waits_a_full_week_after_it_could_settle() {
+    const ROUTE: u64 = 1_008;
+    const EIGHT_DAYS: u64 = 8 * 86_400;
+    let mut home = Home::new().await;
+    // Five minutes a block: 2,016 of them are one week in all.
+    home.tip.block_secs.store(300, Ordering::SeqCst);
+    home.wallet.set(Mode::Held);
+    let (op, ..) = home.pay(PRICE, 5_000).await;
+    home.wallet.known.lock().unwrap().clear();
+    home.wallet.set(Mode::Settles);
+    let last = TIP + ROUTE + EIGHT_DAYS / 300;
+    for height in [TIP + 2 * ROUTE, last - 1] {
+        home.tip.store(height, Ordering::SeqCst);
+        // Years by the clock change nothing.
+        home.edit_store(|store| store["approved_payments"][0]["approved_at"] = json!(1));
+        let result = home.read(&op).await;
+        assert_eq!(result["status"], "in_flight", "{} blocks: {result}", height - TIP);
+        home.refused(1_000, 0, "payment_unresolved").await;
+        // It is told until when: eight days after block 1,008.
+        let until = i64::try_from(EIGHT_DAYS - (height - TIP - ROUTE) * 300).unwrap();
+        let left = result["unknown_from"].as_i64().unwrap() - chrono::Utc::now().timestamp();
+        assert!((until - 5..=until).contains(&left), "{left} of {until}");
+    }
+    home.tip.store(last, Ordering::SeqCst);
+    home.tip.block_secs.store(0, Ordering::SeqCst);
+    home.restart();
+    let result = home.read(&op).await;
+    assert_eq!((&result["status"], &result["unknown_from"]), (&json!("in_flight"), &json!(null)), "{result}");
+    home.tip.block_secs.store(300, Ordering::SeqCst);
+    assert_eq!(home.read(&op).await["status"], "unknown");
+    let (_, status, body) = home.pay(1_000, 0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 /// A record from before the height was kept counts from the first height the
