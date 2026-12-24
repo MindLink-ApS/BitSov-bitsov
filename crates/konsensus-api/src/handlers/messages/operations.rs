@@ -390,6 +390,17 @@ impl Operation {
         }
         Ok(op)
     }
+    /// What earlier tries of this operation paid for re-admission, all-in.
+    pub(crate) async fn readmission_spent(&self) -> Result<u64, ApiError> {
+        let op = self.load().await?;
+        let data = recovery(&op)?;
+        // Summed per payment, at the fee ceiling each was authorized under
+        // where its fee is unknown. Rows from before that sum are estimated.
+        if data.readmission_spent_msat > 0 && data.readmission_spent_msat >= op.readmission_msat.max(0) as u64 {
+            return Ok(data.readmission_spent_msat);
+        }
+        Ok(held::readmission_spent(&self.state, &op, &data))
+    }
     pub(crate) async fn resend(&self) -> Result<bool, ApiError> {
         let op = self.load().await?;
         if op.state == "acked" {

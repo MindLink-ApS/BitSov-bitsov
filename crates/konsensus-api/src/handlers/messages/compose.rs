@@ -650,13 +650,16 @@ async fn await_message_settlement(state: &AppState, debit: &Debit, updates: Sett
 /// signature (an older version) is paid by neither path. The call fails with
 /// the fixed reason [`REASON_CONTACT_MUST_UPDATE`] and nothing is dispatched.
 ///
+/// Pays at most [`super::caps::UNCAPPED_RECIPIENT_MAX_MSAT`] all-in, any
+/// admission included.
+///
 /// Returns (payment_hash, preimage, amount_msat). Never falls back to fake proofs.
 pub async fn create_payment_proof(
     state: &AppState,
     price_msat: u64,
     peer_id: &NodeId,
 ) -> Result<([u8; 32], [u8; 32], u64), ApiError> {
-    create_payment_proof_with_fee_report(state, price_msat, peer_id, None)
+    create_payment_proof_with_fee_report(state, price_msat, peer_id, super::caps::UNCAPPED_RECIPIENT_MAX_MSAT)
         .await
         .map(|(proof, _, _)| proof)
 }
@@ -667,7 +670,7 @@ pub(crate) async fn create_payment_proof_with_fee_report(
     state: &AppState,
     price_msat: u64,
     peer_id: &NodeId,
-    cap: Option<u64>,
+    cap: u64,
 ) -> Result<(([u8; 32], [u8; 32], u64), u64, u64), ApiError> {
     create_payment_proof_reporting_settled(state, price_msat, peer_id, cap)
         .await
@@ -715,10 +718,12 @@ pub(crate) async fn create_payment_proof_reporting_settled(
     state: &AppState,
     price_msat: u64,
     peer_id: &NodeId,
-    cap: Option<u64>,
+    cap: u64,
 ) -> Result<(([u8; 32], [u8; 32], u64), u64, u64), (ApiError, FailedPaymentMoved)> {
+    super::caps::check_payment(state, super::caps::payable(price_msat), None, Some(cap))
+        .map_err(|error| (error, FailedPaymentMoved::default()))?;
     let mut charge = FirstContactCharge::default();
-    let readmission = Readmission::for_cap(cap).allow_non_chat_within_cap();
+    let readmission = Readmission::for_cap(Some(cap)).allow_non_chat_within_cap();
     let result = create_metered_payment_proof(state, price_msat, peer_id, &Debit::unmetered(), &readmission, None, &mut charge, None).await;
     let message_msat = charge.message_authorized.unwrap_or(super::caps::payable(price_msat));
     let fee = state.lightning.routing_fee_policy().ceiling(message_msat, None);
@@ -739,9 +744,12 @@ pub(crate) async fn create_payment_proof_reporting_settled(
 pub(crate) struct Readmission {
     /// Confirmed all-in ceiling for admission + message + both fee ceilings.
     ///
-    /// - `None`: uncapped (protocol `ADMISSION_MAX_MSAT` still bounds the quote).
+    /// - `None`: a budget grant without a request cap. The grant bounds it, and
+    ///   `ADMISSION_MAX_MSAT` a fresh quote. Never the owner's key: see
+    ///   [`Readmission::without_cap`].
     /// - `Some(n)` with `n > 0`: quoted capped re-admission for **single-recipient
-    ///   chat only** — the payee's signed quote must fit this ceiling.
+    ///   chat**, or for any kind with `non_chat_within_cap` — the payee's signed
+    ///   quote must fit this ceiling.
     /// - `Some(0)`: capped call that must refuse before any quote (rooms, files,
     ///   and other non-chat kinds keep pre-#111 fail-closed behaviour until a
     ///   member-/kind-scoped budget exists).
@@ -759,9 +767,11 @@ pub(crate) struct Readmission {
     /// Ceiling on the message principal a re-admission quote may set (a held
     /// message's consented recipient cap). Checked before admission is paid.
     message_ceiling_msat: Option<u64>,
-    /// A capped non-chat send may pay re-admission within its cap (a held
-    /// file reference, whose own consent covers admission plus the file).
-    /// Off for every other capped non-chat send, which refuses before a quote.
+    /// A capped non-chat send may pay re-admission within its cap: a held
+    /// file reference, whose own consent covers admission plus the file, a
+    /// calendar action, and an owner's send without a cap, held to the default
+    /// bound. Off for a non-chat send whose caller named a cap, which refuses
+    /// before a quote.
     non_chat_within_cap: bool,
     /// The message is sent only with a payment (a held message): a
     /// re-admission quote that prices it at zero is refused before admission
@@ -790,6 +800,13 @@ impl Readmission {
     }
     pub(crate) fn for_cap(caller_cap: Option<u64>) -> Self {
         Self { caller_cap, ..Self::default() }
+    }
+    /// A send whose caller named no cap. The owner's key may spend the default
+    /// bound on one recipient, the message and this admission together; a
+    /// budget grant (`metered`) keeps its own limits.
+    pub(crate) fn without_cap(metered: bool) -> Self {
+        if metered { return Self::for_cap(None); }
+        Self::for_cap(Some(super::caps::UNCAPPED_RECIPIENT_MAX_MSAT)).allow_non_chat_within_cap()
     }
     /// Refuse a re-quoted message principal above `ceiling`, unpaid.
     pub(crate) fn with_message_ceiling(mut self, ceiling: Option<u64>) -> Self {
@@ -1041,6 +1058,9 @@ const READMIT_PROMOTION_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Stable `reason` on the 409 `price_cap_exceeded` that refuses a capped
 /// reconnect re-admission (clients match this, not the English message).
 pub(crate) const READMISSION_REQUIRED: &str = "readmission_required";
+/// The recipient asks more for admission than [`ADMISSION_MAX_MSAT`]. No cap
+/// accepts it.
+pub(crate) const ADMISSION_ABOVE_LIMIT: &str = "admission_above_limit";
 /// A keysend whose key the live connection did not deliver (or no longer
 /// does) is not dispatched; the send falls back to an invoice.
 const REASON_KEY_NOT_LIVE: &str = "key_not_live";
@@ -1280,9 +1300,8 @@ async fn readmit_then_pay(
         if message_all_in > left {
             return Err(ApiError::PriceCapExceeded(format!(
                 "{peer_id} prices this message at {amount_msat} msat, {message_all_in} msat all-in with \
-                 its routing fee, more than the {left} msat left under the confirmed cap after \
-                 admission; nothing more was paid. Ask for the admission quote and send again under \
-                 a cap that fits."
+                 its routing fee, more than the {left} msat this send may still cost after \
+                 admission; nothing more was paid. Send it again with a max_total_msat that fits."
             )).with_reason(READMISSION_REQUIRED));
         }
     }
@@ -3154,6 +3173,12 @@ async fn validate_admission_invoice(
     let admission_msat = invoice.amount_milli_satoshis().ok_or_else(|| {
         ApiError::Lightning("target returned an amountless admission invoice".into())
     })?;
+    if admission_msat > ADMISSION_MAX_MSAT {
+        return Err(ApiError::PriceCapExceeded(format!(
+            "{peer_id} asks {admission_msat} msat for admission, more than the {ADMISSION_MAX_MSAT} msat \
+             this node ever pays for one; no invoice was paid"
+        )).with_reason(ADMISSION_ABOVE_LIMIT));
+    }
     if !admission_price_acceptable(admission_msat) {
         return Err(ApiError::Lightning(format!(
             "target admission price {admission_msat} msat outside accepted range (1..={ADMISSION_MAX_MSAT})"
@@ -3906,9 +3931,9 @@ async fn first_contact_admission_at(
         cache_quote(state, *peer_id, request_id, response, expires_at_unix, quote_generation);
         return Err(ApiError::PriceCapExceeded(format!(
             "{peer_id} asks {admission_msat} msat for admission again plus {message_price} msat \
-             for this message, {} msat all-in with routing fees, more than the {} msat left \
-             under the confirmed cap; no invoice was paid. Ask for the admission quote and \
-             send again under a cap that fits.",
+             for this message, {} msat all-in with routing fees, more than the {} msat this \
+             send may still cost; no invoice was paid. Ask for the admission quote and send \
+             them one message with a max_total_msat that fits.",
             admission_all_in.saturating_add(message_all_in), cap.unwrap_or(ADMISSION_MAX_MSAT),
         )).with_reason(READMISSION_REQUIRED));
     }
@@ -4243,6 +4268,8 @@ async fn compose_room_member(
                     },
                     ApiError::PaymentUnresolved(_) => RoomMemberOutcome::stopped(member, "unknown", price_msat, "Payment outcome unresolved; do not retry".into()),
                     ApiError::PaymentProofUnavailable { amount_msat, reason } => RoomMemberOutcome::stopped(member, "settled", amount_msat.saturating_sub(admission.readmission_msat), reason.clone()),
+                    // Their price or entry fee does not fit: say which and how much.
+                    ApiError::PriceCapExceeded(reason) => RoomMemberOutcome::stopped(member, "refused", 0, reason.clone()),
                     _ => RoomMemberOutcome::stopped(member, "refused", 0, "Payment was not dispatched or was confirmed failed".into()),
                 };
             }
@@ -4589,13 +4616,12 @@ pub(super) async fn compose_message_with_policy(
         use futures::stream::StreamExt;
         // Rooms keep fail-closed capped re-admission (Some(0)) until a
         // member-scoped remaining budget exists — refuse before any quote.
-        let readmission = Readmission::for_cap(
-            if req.max_total_msat.is_some() || req.max_recipient_msat.is_some() {
-                Some(0)
-            } else {
-                None
-            },
-        );
+        // Without a cap the default bound holds for each member on its own.
+        let readmission = if req.max_total_msat.is_some() || req.max_recipient_msat.is_some() {
+            Readmission::for_cap(Some(0))
+        } else {
+            Readmission::without_cap(auth.is_metered())
+        };
         let ctx = RoomFanoutCtx {
             tip: tip.as_ref(),
             debit: &debit,
@@ -5007,6 +5033,13 @@ pub(super) async fn compose_peer(
         if let Some(confirmed) = &confirmation {
             cap = Some(cap.map_or(confirmed.max_total_msat, |asked| asked.min(confirmed.max_total_msat)));
         }
+        // The owner's key without a cap: what is left of the default bound for
+        // this recipient, after any re-admission an earlier try of this same
+        // operation already paid.
+        let default_bound = !auth.is_metered() && !first_contact && cap.is_none();
+        let readmission_spent = if default_bound { operation.readmission_spent().await? } else { 0 };
+        let default_left = default_bound
+            .then(|| super::caps::UNCAPPED_RECIPIENT_MAX_MSAT.saturating_sub(readmission_spent));
         // Saved on the operation: its recovery may re-admit within this total.
         let first_contact_cap = confirmation.as_ref().and(cap);
         if !first_contact {
@@ -5015,12 +5048,12 @@ pub(super) async fn compose_peer(
             if !price_unknown {
                 // A grant has its own limits. A call's consent fields bound its minutes,
                 // not this payment, so the owner's key is held here for calls as well.
-                let check = if auth.is_metered() {
-                    super::caps::check_payment
+                if auth.is_metered() {
+                    super::caps::check_payment(&state, price_msat, req.max_routing_fee_msat, cap)?;
                 } else {
-                    super::caps::check_owner_payment
-                };
-                check(&state, price_msat, req.max_routing_fee_msat, cap)?;
+                    super::caps::check_owner_payment_after(
+                        &state, price_msat, req.max_routing_fee_msat, cap, readmission_spent)?;
+                }
             }
         } else if cap.is_none() {
             auth.refuse_unpriced("first contact requires an aggregate cap")?;
@@ -5237,16 +5270,18 @@ pub(super) async fn compose_peer(
         admission.current_dispatch = true;
         // Quoted capped re-admission is priced only for single-recipient chat.
         // Other kinds keep Some(0) refuse-before-quote when a cap is present.
+        // Without one, every kind shares the owner's default bound with it.
         let readmission_cap = if !policy.allow_readmission || req.kind == konsensus_core::kind::KIND_CALL_BLOCK {
             Some(0)
         } else if req.kind == konsensus_core::kind::KIND_CHAT {
-            cap
+            cap.or(default_left)
         } else {
-            cap.map(|_| 0)
+            cap.map(|_| 0).or(default_left)
         };
         let readmission = Readmission {
             lock_held: true,
             forbidden: !policy.allow_readmission,
+            non_chat_within_cap: default_left.is_some(),
             price_unknown,
             ..Readmission::for_cap(readmission_cap)
         };

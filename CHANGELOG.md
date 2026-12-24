@@ -40,7 +40,10 @@ also live on the corresponding GitHub pre-release pages.
   whatever the other node asks. They take `max_total_msat` like messages do;
   without it at most 100,000 msat per person is paid. The same bound now holds for
   messages, room messages, files and call signals sent with the owner's key and no
-  cap. See `docs/PAID_SEND_CAPS.md`.
+  cap. It covers the admission a node may ask again after a reconnect too, also
+  over retries of one message. A node that asks more than 100,000 msat for admission
+  is refused with `409 price_cap_exceeded` (`admission_above_limit`), not `502`, and
+  a room's outcome row says what a member asked. See `docs/PAID_SEND_CAPS.md`.
 - A channel open whose fee is above the `max_funding_fee_sats` you named is refused
   before the peer is dialed. Before, the peer was dialed first.
 - Only the organizer's own node can send or change a calendar event. Before, any node

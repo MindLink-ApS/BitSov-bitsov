@@ -5,7 +5,8 @@ use crate::error::ApiError;
 pub const CAPABILITY: &str = "paid_send_caps_v1";
 
 /// The most one recipient is paid, all-in, when the owner's key gives no
-/// `max_total_msat`: what a first contact may cost at most.
+/// `max_total_msat`: what a first contact may cost at most. It covers the whole
+/// action: the message and any admission their node asks for again.
 pub const UNCAPPED_RECIPIENT_MAX_MSAT: u64 = crate::spend_budget::FIRST_CONTACT_MAX_MSAT;
 
 /// A capped single-recipient chat pays a reconnect's re-admission when the
@@ -105,7 +106,24 @@ pub fn check_owner_payment(
     caller: Option<u64>,
     cap: Option<u64>,
 ) -> Result<u64, ApiError> {
+    check_owner_payment_after(state, principal, caller, cap, 0)
+}
+
+/// [`check_owner_payment`] for a retry that already paid `spent` msat all-in for
+/// the same action: without a cap both together stay within the bound.
+pub fn check_owner_payment_after(
+    state: &crate::state::AppState,
+    principal: u64,
+    caller: Option<u64>,
+    cap: Option<u64>,
+    spent: u64,
+) -> Result<u64, ApiError> {
     let total = check_payment(state, principal, caller, cap)?;
+    if cap.is_none() && spent > 0 && total > 0 && spent.saturating_add(total) > UNCAPPED_RECIPIENT_MAX_MSAT {
+        return Err(ApiError::PriceCapExceeded(format!(
+            "their node asks {total} msat including the routing fee, and {spent} msat is already paid for admission; together that is more than the {UNCAPPED_RECIPIENT_MAX_MSAT} msat paid without max_total_msat; nothing more was paid. Send max_total_msat to accept it"
+        )).with_reason("total_cap_required"));
+    }
     if cap.is_none() && total > UNCAPPED_RECIPIENT_MAX_MSAT {
         return Err(ApiError::PriceCapExceeded(format!(
             "their node asks {total} msat including the routing fee, more than the {UNCAPPED_RECIPIENT_MAX_MSAT} msat paid without max_total_msat; nothing was paid. Send max_total_msat to accept a higher price"

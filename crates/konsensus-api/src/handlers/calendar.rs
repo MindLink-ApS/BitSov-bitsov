@@ -386,8 +386,8 @@ async fn attendee_price_within(
 }
 
 /// What one attendee may cost, with any admission their node asks for first.
-fn recipient_cap(cap_left: Option<u64>) -> Option<u64> {
-    Some(cap_left.unwrap_or(caps::UNCAPPED_RECIPIENT_MAX_MSAT))
+fn recipient_cap(cap_left: Option<u64>) -> u64 {
+    cap_left.unwrap_or(caps::UNCAPPED_RECIPIENT_MAX_MSAT)
 }
 
 /// Each attendee once, in order: a name given twice must not be paid twice.

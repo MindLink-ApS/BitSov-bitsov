@@ -26,8 +26,12 @@ invoice or payment dispatch. Existing errors retain their numeric HTTP code.
 
 Without a cap, the owner's key pays one recipient at most 100,000 msat all-in,
 the most a first contact may cost. A higher price is refused unpaid with
-`reason: total_cap_required`; send `max_total_msat` to accept it. In a room the
-bound holds for each member. It holds for call signals too: an owner-key offer or
+`reason: total_cap_required`; send `max_total_msat` to accept it. The bound covers
+the whole action, also the admission their node may ask again after a reconnect:
+when the listed price fits but price, admission and both routing ceilings together
+do not, nothing is paid and the refusal (`readmission_required`) names the amounts.
+A retry with the same `operation_id` gets no second bound: a re-admission an earlier
+try paid counts. In a room the bound holds for each member. It holds for call signals too: an owner-key offer or
 call block without `max_total_msat` is refused above it, also when the offer's
 consent fields (`max_block_msat` and the others) are given, because those bound the
 call's minutes and not the payment being made. Budget grants keep their own limits.
@@ -80,9 +84,14 @@ and both fee ceilings fit that same caller cap (and any grant); the all-in
 amount is reserved before dispatch. Rooms, files, and other non-chat kinds keep
 refusing a capped reconnect before any quote (`caller_cap = Some(0)`). A chat
 call with `Some(0)` or a cap below the message all-in also refuses before
-asking. No quote, or a quote that does not fit, is refused before payment. An
-uncapped authorized request may reserve and pay that additional all-in
-admission under existing G1 admission authority.
+asking. No quote, or a quote that does not fit, is refused before payment. Without
+a cap the owner's key pays re-admission for every kind within the 100,000 msat
+bound above, and a paired caller within its grant.
+
+One admission never costs more than 100,000 msat, whatever cap is named. A node
+that asks more is refused with 409 `price_cap_exceeded`,
+`reason: admission_above_limit`, and nothing is paid. In a room that member's row is
+`refused` and its `reason` names the amounts.
 
 The node advertises this as `quoted_readmission_v1`. The quote is bound to the
 connection generation that asked for it: captured before the request, required
