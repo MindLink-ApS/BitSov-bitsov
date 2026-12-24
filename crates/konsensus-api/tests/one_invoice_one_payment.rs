@@ -398,6 +398,13 @@ async fn after_a_failure_an_invoice_is_tried_once_more_and_not_twice() {
             if !tries_again(then) {
                 box_.ready(Payer::Direct).await.go().await;
             }
+            // Nobody is told that it failed, or they would pay once more.
+            let hash = box_.wallet.known.lock().unwrap().keys().next().unwrap().clone();
+            let path = format!("/api/v1/payments/{hash}");
+            let (_, shown) = local_owner::send(test_router(box_.mac.state.clone()), &box_.owner(), "GET", &path, json!(null)).await;
+            if shown["status"] != "InFlight" {
+                wrong.push(format!("{first:?} failed, {then:?} unknown: shown as {shown}"));
+            }
             for started_again in [false, true] {
                 if started_again {
                     let state = AppState { message_runtime: Default::default(), ..(*box_.mac.state).clone() };
