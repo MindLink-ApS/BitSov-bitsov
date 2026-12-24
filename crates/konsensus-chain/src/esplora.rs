@@ -309,7 +309,8 @@ impl EsploraProvider {
             .timeout(timeout)
             .body(raw.to_owned());
         let response = limiter
-            .run(false, || async {
+            // Held back by no pause: only the server may say no to this.
+            .run(true, || async {
                 match if index == 0 {
                     self.bearer.as_ref().or(self.transport.as_ref())
                 } else {
@@ -320,9 +321,14 @@ impl EsploraProvider {
                 }
             })
             .await
-            .map_err(|_| {
-                self.lost_connection(index);
-                ChainError::Connection("recovery broadcast unavailable".into())
+            .map_err(|error| match error {
+                esplora_client::Error::HttpResponse { status: 429, .. } => {
+                    ChainError::Backend("the server has had too many requests".into())
+                }
+                _ => {
+                    self.lost_connection(index);
+                    ChainError::Connection("recovery broadcast unavailable".into())
+                }
             })?;
         let status = response.status();
         if status.is_server_error() {
@@ -352,6 +358,13 @@ impl EsploraProvider {
         if let Some(gate) = &self.network {
             gate.invalidate(index);
         }
+    }
+
+    /// How long until the first server that has had too many requests may be asked
+    /// again. `None`: that is not why a request failed.
+    pub(crate) fn cooldown(&self) -> Option<std::time::Duration> {
+        let delays = self.endpoints.iter().map(|(_, limiter)| limiter.retry_delay());
+        delays.filter(|delay| !delay.is_zero()).min()
     }
 
     async fn get_parsed<T>(

@@ -1,4 +1,26 @@
 //! Recovery uses only public scripts and chain transactions, never channel state.
+
+/// A block arrived in the middle of a read that is about one tip.
+const MOVED: &str = "a new block arrived while the chain was read; try again";
+fn moved() -> ChainError {
+    ChainError::Backend(MOVED.into())
+}
+/// These reads take moments: do them again for the new tip.
+macro_rules! steady {
+    ($read:expr) => {{
+        let mut left = 10;
+        loop {
+            left -= 1;
+            match $read.await {
+                Err(ChainError::Backend(reason)) if reason == MOVED && left > 0 => {
+                    tokio::time::sleep(Duration::from_millis(200)).await
+                }
+                result => break result,
+            }
+        }
+    }};
+}
+
 mod bitcoind;
 mod coins;
 mod electrum;
@@ -10,6 +32,7 @@ use async_trait::async_trait;
 use bitcoin::{Transaction, Txid};
 use konsensus_core::traits::chain::ChainError;
 use konsensus_recovery::{FoundOutput, OutputKind, RecoveryScript, Scanner};
+use std::time::Duration;
 
 /// Active-chain transaction, authenticated by recomputing its txid.
 #[derive(Clone, Debug)]

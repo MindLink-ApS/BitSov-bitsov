@@ -7,6 +7,17 @@ use konsensus_recovery::RecoveryScript;
 fn failure(_: electrum_client::Error) -> ChainError {
     invalid()
 }
+/// Core's words for an unknown transaction, as the servers pass them on.
+fn says_missing(error: &serde_json::Value) -> bool {
+    let text = error["message"].as_str().or(error.as_str()).unwrap_or("");
+    error["code"] == -5
+        || [
+            "No such mempool or blockchain transaction",
+            "missing transaction",
+        ]
+        .iter()
+        .any(|words| text.contains(words))
+}
 fn scan(client: &Client, scripts: &[ScriptBuf]) -> Result<Vec<FoundOutput>, ChainError> {
     let tip = client.block_headers_subscribe().map_err(failure)?;
     let lists = client
@@ -41,7 +52,7 @@ fn scan(client: &Client, scripts: &[ScriptBuf]) -> Result<Vec<FoundOutput>, Chai
     }
     let after = client.block_headers_subscribe().map_err(failure)?;
     if after.height != tip.height || after.header.block_hash() != tip.header.block_hash() {
-        return Err(invalid());
+        return Err(moved());
     }
     outputs.sort_by_key(|o| o.outpoint);
     outputs.dedup_by_key(|o| o.outpoint);
@@ -52,7 +63,10 @@ impl Scanner for ElectrumProvider {
     type Error = ChainError;
     async fn scan(&self, scripts: &[RecoveryScript]) -> Result<Vec<FoundOutput>, ChainError> {
         let scripts: Vec<_> = scripts.iter().map(|s| s.script_pubkey.clone()).collect();
-        self.query(move |client| scan(&client, &scripts)).await
+        steady!(async {
+            let scripts = scripts.clone();
+            self.query(move |client| scan(&client, &scripts)).await
+        })
     }
 }
 #[async_trait]
@@ -61,99 +75,109 @@ impl RecoveryChain for ElectrumProvider {
         &self,
         outpoint: OutPoint,
     ) -> Result<Option<ChainTransaction>, ChainError> {
-        self.query(move |client| {
-            let tip = client.block_headers_subscribe().map_err(failure)?;
-            let funding = client.transaction_get(&outpoint.txid).map_err(failure)?;
-            if funding.compute_txid() != outpoint.txid {
-                return Err(invalid());
-            }
-            let output = funding
-                .output
-                .get(outpoint.vout as usize)
-                .ok_or_else(invalid)?;
-            for entry in client
-                .script_get_history(&output.script_pubkey)
-                .map_err(failure)?
-            {
-                if entry.height <= 0 {
-                    continue;
-                }
-                let tx = client.transaction_get(&entry.tx_hash).map_err(failure)?;
-                if tx.compute_txid() != entry.tx_hash {
+        steady!(async {
+            self.query(move |client| {
+                let tip = client.block_headers_subscribe().map_err(failure)?;
+                let funding = client.transaction_get(&outpoint.txid).map_err(failure)?;
+                if funding.compute_txid() != outpoint.txid {
                     return Err(invalid());
                 }
-                if tx.input.iter().any(|i| i.previous_output == outpoint) {
-                    if client
-                        .block_headers_subscribe()
-                        .map_err(failure)?
-                        .header
-                        .block_hash()
-                        != tip.header.block_hash()
-                    {
+                let output = funding
+                    .output
+                    .get(outpoint.vout as usize)
+                    .ok_or_else(invalid)?;
+                for entry in client
+                    .script_get_history(&output.script_pubkey)
+                    .map_err(failure)?
+                {
+                    if entry.height <= 0 {
+                        continue;
+                    }
+                    let tx = client.transaction_get(&entry.tx_hash).map_err(failure)?;
+                    if tx.compute_txid() != entry.tx_hash {
                         return Err(invalid());
                     }
-                    return Ok(Some(ChainTransaction {
-                        transaction: tx,
-                        confirmations: depth(
-                            tip.height.try_into().map_err(|_| invalid())?,
-                            entry.height as u32,
-                        )?,
-                    }));
+                    if tx.input.iter().any(|i| i.previous_output == outpoint) {
+                        if client
+                            .block_headers_subscribe()
+                            .map_err(failure)?
+                            .header
+                            .block_hash()
+                            != tip.header.block_hash()
+                        {
+                            return Err(moved());
+                        }
+                        return Ok(Some(ChainTransaction {
+                            transaction: tx,
+                            confirmations: depth(
+                                tip.height.try_into().map_err(|_| invalid())?,
+                                entry.height as u32,
+                            )?,
+                        }));
+                    }
                 }
-            }
-            Ok(None)
+                Ok(None)
+            })
+            .await
         })
-        .await
     }
     async fn transaction(&self, txid: Txid) -> Result<Option<ChainTransaction>, ChainError> {
-        self.query(move |client| {
-            let tip = client.block_headers_subscribe().map_err(failure)?;
-            let tx = match client.transaction_get(&txid) {
-                Ok(tx) => tx,
-                Err(electrum_client::Error::Protocol(v)) if v["code"] == -5 => return Ok(None),
-                Err(e) => return Err(failure(e)),
-            };
-            if tx.compute_txid() != txid {
-                return Err(invalid());
-            }
-            let output = tx.output.first().ok_or_else(invalid)?;
-            let history = client
-                .script_get_history(&output.script_pubkey)
-                .map_err(failure)?;
-            let height = history
-                .iter()
-                .find(|h| h.tx_hash == txid)
-                .ok_or_else(invalid)?
-                .height;
-            let confirmations = depth(
-                tip.height.try_into().map_err(|_| invalid())?,
-                height.max(0) as u32,
-            )?;
-            let after = client.block_headers_subscribe().map_err(failure)?;
-            if after.header.block_hash() != tip.header.block_hash() {
-                return Err(invalid());
-            }
-            Ok(Some(ChainTransaction {
-                transaction: tx,
-                confirmations,
-            }))
+        steady!(async {
+            self.query(move |client| {
+                let tip = client.block_headers_subscribe().map_err(failure)?;
+                let tx = match client.transaction_get(&txid) {
+                    Ok(tx) => tx,
+                    Err(electrum_client::Error::Protocol(error)) if says_missing(&error) => {
+                        return Ok(None)
+                    }
+                    Err(e) => return Err(failure(e)),
+                };
+                if tx.compute_txid() != txid {
+                    return Err(invalid());
+                }
+                let output = tx.output.first().ok_or_else(invalid)?;
+                let history = client
+                    .script_get_history(&output.script_pubkey)
+                    .map_err(failure)?;
+                let height = history
+                    .iter()
+                    .find(|h| h.tx_hash == txid)
+                    .ok_or_else(invalid)?
+                    .height;
+                let confirmations = depth(
+                    tip.height.try_into().map_err(|_| invalid())?,
+                    height.max(0) as u32,
+                )?;
+                let after = client.block_headers_subscribe().map_err(failure)?;
+                if after.header.block_hash() != tip.header.block_hash() {
+                    return Err(moved());
+                }
+                Ok(Some(ChainTransaction {
+                    transaction: tx,
+                    confirmations,
+                }))
+            })
+            .await
         })
-        .await
     }
     async fn recheck(&self, outputs: &[FoundOutput]) -> Result<bool, ChainError> {
         let outputs = outputs.to_vec();
-        self.query(move |client| {
-            let scripts: Vec<_> = outputs
-                .iter()
-                .map(|o| o.txout.script_pubkey.clone())
-                .collect();
-            let live = scan(&client, &scripts)?;
-            Ok(outputs.iter().all(|o| {
-                live.iter()
-                    .any(|v| v.outpoint == o.outpoint && v.txout == o.txout && v.confirmations > 0)
-            }))
+        steady!(async {
+            let outputs = outputs.clone();
+            self.query(move |client| {
+                let scripts: Vec<_> = outputs
+                    .iter()
+                    .map(|o| o.txout.script_pubkey.clone())
+                    .collect();
+                let live = scan(&client, &scripts)?;
+                Ok(outputs.iter().all(|o| {
+                    live.iter().any(|v| {
+                        v.outpoint == o.outpoint && v.txout == o.txout && v.confirmations > 0
+                    })
+                }))
+            })
+            .await
         })
-        .await
     }
     async fn broadcast(&self, tx: &Transaction) -> Result<(), ChainError> {
         let tx = tx.clone();

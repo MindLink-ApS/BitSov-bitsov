@@ -3,7 +3,7 @@ use crate::BitcoindProvider;
 use bitcoin::{Amount, Denomination, OutPoint, ScriptBuf, TxOut};
 use konsensus_recovery::{RecoveryScript, Scanner};
 use serde_json::{json, Value};
-use std::{collections::HashSet, time::Duration};
+use std::collections::HashSet;
 
 pub(super) fn parsed<T: std::str::FromStr>(v: &Value) -> Result<T, ChainError> {
     v.as_str()
@@ -32,26 +32,6 @@ pub(super) fn txout(v: &Value) -> Result<TxOut, ChainError> {
 }
 /// How far back the close of a channel that paid this box nothing is looked for.
 const CLOSE_SEARCH_BLOCKS: u32 = 4_320;
-/// A block arrived in the middle of a read that is about one tip.
-const MOVED: &str = "a new block arrived while Bitcoin Core was read; try again";
-pub(super) fn moved() -> ChainError {
-    ChainError::Backend(MOVED.into())
-}
-/// These reads take moments: do them again for the new tip.
-macro_rules! steady {
-    ($read:expr) => {{
-        let mut left = 10;
-        loop {
-            left -= 1;
-            match $read.await {
-                Err(ChainError::Backend(reason)) if reason == MOVED && left > 0 => {
-                    tokio::time::sleep(Duration::from_millis(200)).await
-                }
-                result => break result,
-            }
-        }
-    }};
-}
 impl BitcoindProvider {
     async fn recovery_tip(&self) -> Result<Value, ChainError> {
         let (_, hash) = coins::tip(&mut |method, params| self.rpc(method, params)).await?;

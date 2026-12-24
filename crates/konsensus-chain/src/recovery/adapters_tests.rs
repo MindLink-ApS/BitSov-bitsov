@@ -360,3 +360,201 @@ async fn an_esplora_server_that_already_has_the_transaction_has_taken_it() {
     ));
     server.abort();
 }
+
+/// An Esplora server whose tip goes one block on after each `every` questions
+/// about it, `moves` times. `limit`: that many answers, then one "too many requests".
+struct Moving {
+    asked: std::sync::Mutex<Vec<String>>,
+    every: usize,
+    moves: usize,
+    limit: std::sync::Mutex<Option<usize>>,
+}
+async fn moving(
+    tx: Transaction,
+    server: Arc<Moving>,
+) -> (EsploraProvider, tokio::task::JoinHandle<()>) {
+    use axum::{extract::Request, http::StatusCode};
+    let app = axum::Router::new().fallback(move |request: Request| {
+        let (server, tx) = (server.clone(), tx.clone());
+        async move {
+            let path = request.uri().path().trim_start_matches("/api").to_owned();
+            if let Some(left) = &mut *server.limit.lock().unwrap() {
+                if *left == 0 {
+                    *left = usize::MAX;
+                    return (StatusCode::TOO_MANY_REQUESTS, String::new());
+                }
+                *left -= 1;
+            }
+            let mut asked = server.asked.lock().unwrap();
+            let before = asked.iter().filter(|p| *p == "/blocks/tip/hash").count();
+            asked.push(path.clone());
+            let moved = (before / server.every).min(server.moves);
+            let txid = tx.compute_txid().to_string();
+            let made = json!({"confirmed":true,"block_height":19,"block_hash":"cd".repeat(32)});
+            let body = match path.trim_start_matches('/') {
+                "blocks/tip/hash" => format!("{moved:064x}"),
+                "block-height/19" => "cd".repeat(32),
+                "tx" if request.method() == "POST" => txid,
+                p if p.starts_with("block/") => {
+                    json!({"height":20 + usize::from_str_radix(&p[6..], 16).unwrap()}).to_string()
+                }
+                p if p.ends_with("/utxo") => {
+                    use bitcoin::hashes::{sha256, Hash};
+                    let script = tx.output[0].script_pubkey.as_bytes();
+                    if p.contains(&sha256::Hash::hash(script).to_string()) {
+                        json!([{"txid":txid,"vout":0,"value":55_000,"status":made}]).to_string()
+                    } else {
+                        "[]".into()
+                    }
+                }
+                p if p.contains("/outspend/") => json!({"spent":false}).to_string(),
+                p if p == format!("tx/{txid}/hex") => {
+                    bitcoin::consensus::encode::serialize_hex(&tx)
+                }
+                p if p == format!("tx/{txid}/status") => made.to_string(),
+                _ => return (StatusCode::NOT_FOUND, "Transaction not found".into()),
+            };
+            (StatusCode::OK, body)
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let chain = EsploraProvider::new(EsploraConfig::custom(url, TrustLevel::ServerTrust)).unwrap();
+    (chain, server)
+}
+fn server(every: usize, moves: usize) -> Arc<Moving> {
+    Arc::new(Moving {
+        asked: Default::default(),
+        every,
+        moves,
+        limit: Default::default(),
+    })
+}
+
+#[tokio::test]
+async fn esplora_reads_again_when_a_block_arrives_in_the_middle() {
+    let (keys, tx) = fixture();
+    let (chain, task) = moving(tx.clone(), server(1, 3)).await;
+    let found = chain.scan(&keys.scripts()[..1]).await.unwrap();
+    assert_eq!(found[0].confirmations, 5, "the newest tip counts");
+    task.abort();
+    let (chain, task) = moving(tx.clone(), server(1, 3)).await;
+    let found = chain.transaction(tx.compute_txid()).await.unwrap();
+    assert_eq!(found.unwrap().confirmations, 5);
+    task.abort();
+    // The addresses are not read again for that.
+    let moving_server = server(1, 3);
+    let (chain, task) = moving(tx, moving_server.clone()).await;
+    chain.scan(&keys.scripts()[..1]).await.unwrap();
+    let asked = moving_server.asked.lock().unwrap();
+    assert_eq!(asked.iter().filter(|p| p.ends_with("/utxo")).count(), 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_transaction_that_esplora_does_not_have_is_not_a_broken_source() {
+    let (_, tx) = fixture();
+    let (chain, task) = moving(tx, server(1, 0)).await;
+    let missing = bitcoin::hashes::Hash::from_byte_array([9; 32]);
+    assert!(matches!(
+        chain.transaction(missing).await,
+        Err(ChainError::TxNotFound(_))
+    ));
+    task.abort();
+}
+
+#[tokio::test]
+async fn esplora_waits_when_it_is_asked_too_much_and_goes_on_where_it_was() {
+    let (keys, tx) = fixture();
+    let limited = server(1, 0);
+    let (chain, task) = moving(tx.clone(), limited.clone()).await;
+    *limited.limit.lock().unwrap() = Some(5);
+    let began = std::time::Instant::now();
+    let found = chain.scan(&keys.scripts()[..4]).await.unwrap();
+    assert!(!found.is_empty());
+    assert!(began.elapsed().as_secs() >= 9, "the pause was kept");
+    let asked = limited.asked.lock().unwrap().clone();
+    let first = asked.iter().filter(|p| p.ends_with("/utxo")).count();
+    assert_eq!(first, 4, "nothing is read twice: {asked:?}");
+    // A transaction is not held back by such a pause.
+    *limited.limit.lock().unwrap() = Some(0);
+    assert!(chain.get_text("/blocks/tip/hash").await.is_err());
+    chain.broadcast(&tx).await.unwrap();
+    task.abort();
+}
+
+#[tokio::test]
+async fn electrum_reads_again_when_a_block_arrives_and_knows_what_is_missing() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (keys, tx) = fixture();
+    let txid = tx.compute_txid();
+    let raw = bitcoin::consensus::encode::serialize_hex(&tx);
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest).header;
+    let tips = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let missing = Arc::new(std::sync::Mutex::new(Value::Null));
+    let (counted, answer) = (tips.clone(), missing.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (raw, tips, missing) = (raw.clone(), counted.clone(), answer.clone());
+            tokio::spawn(async move {
+                let (read, mut write) = socket.into_split();
+                let mut lines = tokio::io::BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let missing = missing.lock().unwrap().clone();
+                    let mut reply = json!({"jsonrpc":"2.0","id":request["id"]});
+                    match request["method"].as_str().unwrap() {
+                        "blockchain.headers.subscribe" => {
+                            // A block after each of the first three questions.
+                            let n = tips.fetch_add(1, Ordering::SeqCst).min(3);
+                            let header = bitcoin::block::Header {
+                                nonce: n,
+                                ..genesis
+                            };
+                            reply["result"] = json!({"height":20 + n,"hex":bitcoin::consensus::encode::serialize_hex(&header)});
+                        }
+                        "blockchain.scripthash.listunspent" => {
+                            reply["result"] =
+                                json!([{"tx_hash":txid,"tx_pos":0,"height":19,"value":55_000}]);
+                        }
+                        "blockchain.scripthash.get_history" => {
+                            reply["result"] = json!([{"tx_hash":txid,"height":19}]);
+                        }
+                        "blockchain.transaction.get" if !missing.is_null() => {
+                            reply["error"] = missing
+                        }
+                        "blockchain.transaction.get" => reply["result"] = json!(raw),
+                        method => panic!("unexpected {method}"),
+                    }
+                    let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+                }
+            });
+        }
+    });
+    let chain = ElectrumProvider::new(ElectrumConfig {
+        server_url: format!("tcp://{address}"),
+        operator: ElectrumOperator::Own,
+    })
+    .unwrap();
+    let found = chain.scan(&keys.scripts()[..1]).await.unwrap();
+    assert_eq!(found[0].confirmations, 5);
+    tips.store(0, Ordering::SeqCst);
+    let found = chain.transaction(txid).await.unwrap().unwrap();
+    assert_eq!(found.confirmations, 5);
+    // Each server says it in its own way.
+    for error in [
+        json!({"code":-5,"message":"not found"}),
+        json!({"code":2,"message":"daemon error: DaemonError({'code': -5, 'message': 'No such mempool or blockchain transaction. Use gettransaction for wallet transactions.'})"}),
+        json!("missing transaction"),
+    ] {
+        *missing.lock().unwrap() = error.clone();
+        assert!(chain.transaction(txid).await.unwrap().is_none(), "{error}");
+    }
+    *missing.lock().unwrap() = json!({"code":1,"message":"excessive resource usage"});
+    assert!(chain.transaction(txid).await.is_err());
+    server.abort();
+}
