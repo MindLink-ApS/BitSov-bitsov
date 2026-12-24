@@ -1,7 +1,7 @@
 # Owner-console recovery after disk loss
 
-> **Warning:** `konsensus move-home` cannot close an open channel in v0.3.0-rc10 up to now, and the node then
-> refuses to start. Read the [warning](move-home.md) before you use it.
+> **Note:** `konsensus move-home` cannot close an open channel in v0.3.0-rc10 up to and including v0.3.0-rc27.
+> Use a later release; see [move-home](move-home.md).
 
 `konsensus recover` is for a lost or wiped node. If its current live disk still
 works, use `move-home`. Keep the old node disabled throughout recovery. Choose
