@@ -35,7 +35,7 @@ not turn stale data into an error; that is the client's decision.
 |---|---|---|
 | `GET /api/v1/payments/balance` | Wallet sync time (below) | wallet sync ≥ 10 min old, or never synced |
 | `GET /api/v1/payments/channels` | Wallet sync time (below) | wallet sync ≥ 10 min old, or never synced |
-| `GET /api/v1/health` | Time the chain backend was queried for `block_height` (a live query per request). **Absent** when `block_height` is null (query failed) | never |
+| `GET /api/v1/health` | Time the chain backend was queried for `block_height` (polls that arrive while a query runs share it). **Absent** when `block_height` is null (query failed, or no answer within a second) | never |
 | `GET /api/v1/messages` | Time the local message store was read for this response. The store is the node's own and authoritative, so this is "read just now", present for uniformity | never |
 | `GET /api/v1/pricing` | Chain-aware engine: the oldest real chain fetch among the values being served (each per-target fee rate and the block height); a value reused after a failed fetch keeps its old time. Static engine: time of the read (static prices do not depend on chain data) | chain-aware only: that oldest fetch is at or past the engine's `cache_ttl` (default 60 s), or there is no cached state |
 | `GET /api/v1/peers` | Time the node's peer registry and live connection set were read for this response. Both are the node's own, so this is "read just now"; a client answer that lists peers (for example the app's spend answer) can then state its age | never |

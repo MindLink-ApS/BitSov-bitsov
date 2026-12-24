@@ -239,3 +239,65 @@ fn blank_terminal_password_restores_echo_and_writes_nothing() {
         assert!(!dir.exists());
     }
 }
+
+/// Nobody answers the prompt and the process that started the node is gone, while the terminal
+/// lives on. The outer shell owns the terminal; the inner one is the parent that is lost.
+#[test]
+fn a_prompt_does_not_outlive_the_parent_it_was_told_to_follow() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut init = Command::new(env!("CARGO_BIN_EXE_konsensus"))
+        .args(["init", "--non-interactive", "--tier", "light", "--dir"])
+        .arg(dir.path())
+        .args(["--password-fd", "0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    writeln!(init.stdin.take().unwrap(), "parent-watch-terminal").unwrap();
+    assert!(init.wait().unwrap().success());
+    let config = dir.path().join("konsensus.toml");
+    let mut cfg: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
+    cfg["lightning"]["backend"] = "mock".into();
+    cfg["chain"]["backend"] = "mock".into();
+    std::fs::write(&config, toml::to_string(&cfg).unwrap()).unwrap();
+
+    const INNER: &str =
+        r#""$1" start --exit-with-parent $$ --config "$2" & echo "PIDS $$ $! END"; wait"#;
+    let mut outer = Command::new("/bin/sh");
+    outer
+        .args([
+            "-c",
+            r#"/bin/sh -c "$1" inner "$2" "$3" & wait; sleep 60"#,
+            "outer",
+            INNER,
+        ])
+        .arg(env!("CARGO_BIN_EXE_konsensus"))
+        .arg(&config);
+    let mut terminal = Terminal::spawn_command(outer);
+    terminal.read_until("END");
+    terminal.read_until("Encrypted mnemonic file detected. Enter password:");
+    let pids: Vec<i32> = terminal
+        .output
+        .split_once("PIDS ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .take(2)
+        .map(|pid| pid.parse().unwrap())
+        .collect();
+    let [parent, node] = pids[..] else {
+        panic!("two pids: {pids:?}")
+    };
+    // SAFETY: signal 0 only asks whether the process exists.
+    let alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(alive(node), "it waits while its parent lives");
+    // SAFETY: the inner shell this test started, still waiting for the node.
+    assert_eq!(unsafe { libc::kill(parent, libc::SIGKILL) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while alive(node) {
+        assert!(Instant::now() < deadline, "still at the prompt");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

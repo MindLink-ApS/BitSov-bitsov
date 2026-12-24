@@ -77,6 +77,7 @@
 #![allow(ellipsis_inclusive_range_patterns)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod awake;
 mod balance;
 mod builder;
 mod chain;
@@ -554,8 +555,9 @@ impl Node {
 		let connect_peer_store = Arc::clone(&self.peer_store);
 		let mut stop_connect = self.stop_sender.subscribe();
 		self.runtime.spawn_cancellable_background_task(async move {
-			let mut interval = tokio::time::interval(PEER_RECONNECTION_INTERVAL);
-			interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+			let mut clock = awake::AwakeClock::new();
+			let mut delay = Duration::ZERO;
+			let mut soon_again = 0u8;
 			loop {
 				tokio::select! {
 						_ = stop_connect.changed() => {
@@ -565,7 +567,18 @@ impl Node {
 							);
 							return;
 						}
-						_ = interval.tick() => {
+						slept = clock.pause(delay) => {
+							// A connection that died while the machine slept is only noticed some
+							// time after it woke up, so look more often for the first minute.
+							if slept {
+								soon_again = 6;
+							}
+							delay = if soon_again > 0 {
+								Duration::from_secs(10)
+							} else {
+								PEER_RECONNECTION_INTERVAL
+							};
+							soon_again = soon_again.saturating_sub(1);
 							let pm_peers = connect_pm
 								.list_peers()
 								.iter()

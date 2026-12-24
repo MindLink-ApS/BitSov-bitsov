@@ -43,6 +43,15 @@ pub trait HttpTransport: std::fmt::Debug + Send + Sync {
     fn rate_limit_failure(&self) -> Option<crate::rate_limit::ChainSyncFailure> { None }
     /// Time before a bounded broadcast retry can reach a usable endpoint.
     fn retry_delay(&self) -> Duration { Duration::ZERO }
+    /// The sources that may be used now, best first. Requests made inside
+    /// [`crate::source::within`] go to the named one only.
+    fn sources(&self) -> Vec<usize> { vec![0] }
+    /// How many sources are configured, usable now or not.
+    fn configured(&self) -> usize { 1 }
+    /// Work bound to `source` ended. One that failed is tried last for a while.
+    fn finished(&self, _source: usize, _ok: bool) {}
+    /// `source` serves another network: never use it again in this process.
+    fn wrong_network(&self, _source: usize) {}
     /// Execute one request, including any shared admission/cooldown policy.
     fn execute(&self, request: reqwest::RequestBuilder) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Response, Error>> + Send + '_>>;
 }

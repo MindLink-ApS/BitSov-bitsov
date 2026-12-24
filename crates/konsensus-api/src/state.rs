@@ -63,7 +63,7 @@ pub struct WsDeliveryStatus {
     pub reason: Option<String>,
 }
 
-/// Volatile message state owned by one node. AppState clones share this state;
+/// Volatile message and status state owned by one node. AppState clones share this state;
 /// independently constructed nodes and restarted nodes start with empty caches.
 #[derive(Default)]
 pub struct MessageRuntime {
@@ -76,6 +76,8 @@ pub struct MessageRuntime {
     pub(crate) held_admission: tokio::sync::Mutex<()>,
     /// Sends waiting now for a session that cannot send yet, per contact.
     pub(crate) session_waits: Mutex<HashMap<NodeId, usize>>,
+    /// The one block height read the status polls share.
+    pub(crate) shown_height: crate::shown_height::ShownHeight,
 }
 
 /// Shared state for the API server.
@@ -372,6 +374,20 @@ impl AppState {
     /// that sent no proof, a proof that did not verify, or no verified key.
     pub async fn proven_ln_key(&self, peer: &NodeId) -> Option<String> {
         proven_ln_key(peer, &self.peer_ln_pubkeys, &self.peer_ln_key_proofs).await
+    }
+
+    /// [`Self::proven_ln_key`] for every peer at once, read under one hold of
+    /// both locks (verified keys, then proofs).
+    pub async fn proven_ln_keys(&self) -> HashMap<NodeId, String> {
+        let keys = self.peer_ln_pubkeys.lock().await;
+        let proofs = self.peer_ln_key_proofs.lock().await;
+        proofs
+            .iter()
+            .filter(|(peer, proven)| {
+                keys.get(*peer).and_then(PeerLightningKey::verified) == Some(proven.as_str())
+            })
+            .map(|(peer, proven)| (*peer, proven.clone()))
+            .collect()
     }
 
     /// Build the whitelist as a HashSet for the payment gate.

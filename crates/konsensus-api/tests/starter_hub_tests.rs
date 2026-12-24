@@ -46,6 +46,7 @@ async fn operator_resolution_requires_admin_and_never_refunds_money() {
                 max_opens_per_day: 20,
                 max_concurrent_opens: 4,
                 lifetime_budget_sats: 2_000_000,
+                max_uninvited_opens_per_hour: 0,
             },
         },
         Some(100),

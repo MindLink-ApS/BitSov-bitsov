@@ -5,6 +5,44 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- A node with a fallback Esplora source now switches to it while it runs, not
+  only at start. Before, a first source that began to limit requests or stopped
+  answering left the wallet not ready until a restart, although the fallback
+  worked. See "While the node runs" in `docs/CHAIN-SOURCE.md`.
+- A starter hub on signet or regtest can serve boxes it holds no invite for:
+  `[starter_hub] admit_without_invite = true`, off by default, refused on every
+  other network and without `admission_mode = "price_open"`. A new box has no
+  identity to invite until it is set up, and by then it has already asked. Such
+  boxes are limited to `max_uninvited_opens_per_hour` (10) on top of the hub's
+  existing limits, get one grant per identity and per Lightning key, and give
+  back their slot after `uninvited_slot_minutes` (10) if their channel does not
+  complete. The hub's default `max_concurrent_opens` is now 8 (was 4), so that
+  five boxes set up together do not wait for each other. A hub logs its settings
+  in one line at start. All other nodes behave as before. No migration.
+- `konsensus start --exit-with-parent <pid>` ends the node in order, exactly as
+  SIGTERM does, once the process that started it is gone. It is for an app that
+  runs the node as its own child: when the app crashes, no node is left behind
+  holding the data directory. The node asks who its parent is, so a reused pid
+  cannot stand in for it, and a pid that is not the parent refuses the start
+  (`parent_mismatch`) before any data is touched. A node in first-run setup or
+  waiting for its password, on the terminal or from a device, ends too. Unix
+  only. Without the flag nothing changes.
+- The status screens no longer cancel a slow block height read. `/health` and
+  `/status` still answer within a second, but the read now runs to its end and
+  the next poll finds the height. Before, a source that needed longer than a
+  second never got the height shown, and after an HTTP 429 the cancelled reads
+  could hold wallet and Lightning sync back until the node was no longer ready.
+  Payments read the chain tip as before.
+- A node whose console pipe has no reader any more (its launcher crashed) still
+  shuts down in order. Before, its next log line could panic, also in the middle
+  of a shutdown, before Lightning state was saved the ordinary way.
+- `GET /api/v1/peers` and `GET /api/v1/peers/{id}` (and the add and update
+  answers) gain an optional `proven_ln_pubkey`: the contact's Lightning node
+  key, present only while both the contact's identity-signed binding and the
+  key's own proof naming that contact were received in its latest
+  announcement and are for the same key. It is absent in every other case,
+  so an app can name the person a bill pays only when its payee key equals
+  it. See `docs/v2/API_PAYMENTS.md`.
 - Starter channels now work in the shipped node on signet and regtest. The
   starter capability and the peer and channel calls it needs reach embedded
   Lightning through the startup wrapper; before, a newcomer's request answered
@@ -141,6 +179,11 @@ also live on the corresponding GitHub pre-release pages.
   entry and the weekly total at every use of a window, not only when it opens;
   a ledger or window grants edited on disk fail their seal and the budget is
   removed.
+- A node on a computer that slept is ready for payments again soon after it
+  wakes. Its wallet and fee syncs waited on a clock that stands still during
+  sleep, so it could refuse paid messages, calls and payments for up to ten
+  minutes. They now run within seconds of waking, and so do the reconnects to
+  Lightning peers and to contacts. What counts as ready is unchanged.
 - On a box with exactly one owner device, that device may approve its own
   weekly budget (`owner_device_approval_weekly_budget_self_v1`, operation field
   `self_approval`, signed `self_approval:true` line), with the same limits and a
