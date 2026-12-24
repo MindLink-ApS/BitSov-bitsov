@@ -5,6 +5,9 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- Looking up what became of approved payments no longer holds up message recovery
+  or a new payment when there are many of them and the wallet answers slowly: at
+  most 20 seconds at a time, one after the other, and each gets its turn.
 - An approved payment the wallet does not know now also waits until eight days
   have passed, by the timestamps of the blocks, after the last block in which it
   could settle. The 2,016 blocks alone could be over sooner when blocks come fast,

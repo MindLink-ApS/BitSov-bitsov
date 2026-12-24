@@ -43,7 +43,7 @@ pub(crate) async fn request(
         service.may_ask_for_payment(&binding.client_id, binding.epoch).map_err(map_err)?;
         crate::error::require_money_ready(&state).await?;
         // An earlier payment may be over by now.
-        approved::settle_all(&state).await;
+        approved::settle_before_asking(&state).await;
         let (body, terms) = approved::read_invoice(&state, service, body).await?;
         let asked = service.request_payment_approval(&binding.client_id, binding.epoch, body, terms);
         if matches!(asked, Err(PairingError::PaymentRefused(UNRESOLVED))) {

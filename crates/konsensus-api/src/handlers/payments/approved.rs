@@ -321,12 +321,48 @@ async fn ask_wallet(state: &AppState, payment_hash: &str) -> WalletSays {
     }
 }
 
-/// Every approved payment without a proven outcome, looked up once. Run with the
-/// message recovery sweep, so a late settlement counts without anybody asking.
+/// The longest one pass over the payments may take. More than the wallet has for
+/// one answer, so whoever is first in a pass gets its full time.
+const PASS: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Look up approved payments without a proven outcome, for at most [`PASS`]. Run
+/// with the message recovery sweep, so a late settlement counts without anybody
+/// asking. Unknown ones stay on record for a month or longer, and a wallet can
+/// take its time for each. So they take turns: one after the other, never two
+/// passes at once, and a pass goes on where the last one stopped.
 pub(crate) async fn settle_all(state: &Arc<AppState>) {
+    let _ = tokio::time::timeout(PASS, settle_in_turn(state, None)).await;
+}
+
+/// Before a new payment is asked for: the one that holds it back first, then the
+/// others as in [`settle_all`], and for no longer than that in all.
+pub(crate) async fn settle_before_asking(state: &Arc<AppState>) {
+    let _ = tokio::time::timeout(PASS, async {
+        let open = state.pairing.as_ref().and_then(|service| service.open_payment());
+        let open = open.as_ref().map(ApprovedPayment::op_id);
+        if let Some(op_id) = open {
+            settle(state, op_id).await;
+        }
+        settle_in_turn(state, open).await;
+    })
+    .await;
+}
+
+async fn settle_in_turn(state: &Arc<AppState>, already: Option<&str>) {
     let Some(service) = state.pairing.as_ref() else { return };
-    for op_id in service.payments_to_look_up() {
+    let mut last = state.message_runtime.payment_look_ups.lock().await;
+    let mut op_ids = service.payments_to_look_up();
+    if let Some(turn) = last.as_ref().and_then(|last| op_ids.iter().position(|id| id == last)) {
+        op_ids.rotate_left(turn + 1);
+    }
+    for (n, op_id) in op_ids.into_iter().filter(|id| Some(id.as_str()) != already).enumerate() {
+        // The first has the whole pass: its turn is over even if that was not
+        // enough. A later one that is cut off is first the next time.
+        if n == 0 {
+            *last = Some(op_id.clone());
+        }
         settle(state, &op_id).await;
+        *last = Some(op_id);
     }
 }
 

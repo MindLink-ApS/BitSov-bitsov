@@ -131,6 +131,12 @@ struct Wallet {
     mute: AtomicBool,
     /// How long the next answer about a payment takes.
     slow_ms: AtomicU64,
+    /// Every payment asked about while each answer takes this long, how many
+    /// were asked about at the same time, and at most.
+    every_ms: AtomicU64,
+    asked: Mutex<Vec<String>>,
+    asking: AtomicU64,
+    asking_at_most: AtomicU64,
     held: tokio::sync::Notify,
     go_on: tokio::sync::Notify,
 }
@@ -226,6 +232,20 @@ impl LightningProvider for Wallet {
     async fn get_payment_status(&self, hash: &str) -> Result<PaymentDetails, LightningError> {
         let slow = self.slow_ms.swap(0, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(slow)).await;
+        let every = self.every_ms.load(Ordering::SeqCst);
+        if every > 0 {
+            struct Asking<'a>(&'a AtomicU64);
+            impl Drop for Asking<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            self.asked.lock().unwrap().push(hash.into());
+            let now = self.asking.fetch_add(1, Ordering::SeqCst) + 1;
+            let _asking = Asking(&self.asking);
+            self.asking_at_most.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(every)).await;
+        }
         if self.mute.load(Ordering::SeqCst) {
             return Err(LightningError::Connection("no answer".into()));
         }
@@ -284,6 +304,10 @@ impl Home {
             down: Default::default(),
             mute: Default::default(),
             slow_ms: Default::default(),
+            every_ms: Default::default(),
+            asked: Default::default(),
+            asking: Default::default(),
+            asking_at_most: Default::default(),
             held: Default::default(),
             go_on: Default::default(),
         });
@@ -622,6 +646,54 @@ async fn another_program_on_the_machine_gains_nothing() {
         assert_ne!(home.mac.approve(&theirs).await.0, StatusCode::OK);
     }
     assert_eq!(home.wallet.sent(), 0);
+}
+
+/// Many payments with an unknown end and a wallet that takes its time for each:
+/// a pass over them ends soon, two at once do not ask twice as much, and every
+/// payment gets its turn, so that a late settlement is found.
+#[tokio::test]
+async fn slow_look_ups_take_turns_and_hold_nothing_up() {
+    let mut home = Home::new().await;
+    let mut ops = Vec::new();
+    for n in 0..4 {
+        home.wallet.set(Mode::Held);
+        let (op, ..) = home.pay(1_000 + n, 0).await;
+        ops.push(op);
+        let at = chrono::Utc::now().timestamp() - 60;
+        home.edit_store(|store| {
+            store["approved_payments"][n as usize]["outcome"] = json!({"state":"unknown","at":at});
+        });
+    }
+    let hash = |n: usize| ops[n]["payment"]["payment_hash"].as_str().unwrap().to_owned();
+    // The last one settled after all. Each answer takes a second less than the
+    // box waits for one.
+    home.wallet.known.lock().unwrap().insert(hash(3), (1_003, PaymentStatus::Settled));
+    home.wallet.every_ms.store(14_000, Ordering::SeqCst);
+    let state = home.mac.state.clone();
+    let sweep = || async {
+        let begun = tokio::time::Instant::now();
+        konsensus_api::handlers::messages::reconcile_operations(&state).await.unwrap();
+        begun.elapsed()
+    };
+    tokio::time::pause();
+    let (one, two) = tokio::join!(sweep(), sweep());
+    for took in [one, two, sweep().await, sweep().await] {
+        assert!(took <= std::time::Duration::from_secs(21), "{took:?}");
+    }
+    assert_eq!(home.wallet.asking_at_most.load(Ordering::SeqCst), 1, "one question at a time");
+    let asked = home.wallet.asked.lock().unwrap().clone();
+    for n in 0..4 {
+        assert!(asked.contains(&hash(n)), "payment {n} was never looked up");
+    }
+    let outcome = |n: usize| home.outcome(&ops[n]);
+    assert!(matches!(outcome(3), PaymentState::Settled { spent_msat: 1_003, .. }), "{:?}", outcome(3));
+    // Whoever asks for a payment does not wait longer either.
+    home.wallet.asked.lock().unwrap().clear();
+    let begun = tokio::time::Instant::now();
+    let invoice = home.invoice(1_000).await;
+    home.ask(&invoice, Some(0)).await;
+    // The look-ups, and the wallet's word on the new invoice.
+    assert!(begun.elapsed() <= std::time::Duration::from_secs(35), "{:?}", begun.elapsed());
 }
 
 /// The payee holds the payment. It blocks other payments and nothing else,

@@ -80,6 +80,9 @@ pub struct MessageRuntime {
     pub(crate) shown_height: crate::shown_height::ShownHeight,
     /// When the blocks an open approved payment waits for were made.
     pub(crate) block_times: crate::block_times::BlockTimes,
+    /// Held while approved payments are looked up one after the other: the
+    /// operation whose turn was last.
+    pub(crate) payment_look_ups: tokio::sync::Mutex<Option<String>>,
 }
 
 /// Shared state for the API server.
