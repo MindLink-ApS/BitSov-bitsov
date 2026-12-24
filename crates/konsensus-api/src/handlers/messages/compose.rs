@@ -584,6 +584,8 @@ async fn await_settlement(
     loop {
         poll.wait().await;
 
+        // Asked directly: the wallet has answered about this payment, so what it
+        // says is of it (`once::status` is for all others).
         let details = lightning
             .get_payment_status(&initial.payment_hash)
             .await
@@ -626,6 +628,7 @@ async fn await_message_settlement(state: &AppState, debit: &Debit, updates: Sett
             return Err(ApiError::PaymentUnresolved(format!("{method} outcome unknown; reconcile operation")));
         }
         poll.wait().await;
+        // Asked directly, as above: it has answered about this payment.
         details = state.lightning.get_payment_status(&details.payment_hash).await
             .map_err(|e| ApiError::PaymentUnresolved(format!("{method} status: {e}")))?;
     }
@@ -2624,6 +2627,8 @@ async fn await_admission_settlement(
     loop {
         poll.wait().await;
 
+        // Asked directly: the wallet has answered about this admission, so what
+        // it says is of it (`once::status` is for all others).
         let details = state
             .lightning
             .get_payment_status(&initial.payment_hash)

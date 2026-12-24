@@ -333,7 +333,8 @@ async fn look(state: &AppState, hash: &str, payer: Payer<'_>, approvals_asked: b
     }
     let claim = state.storage.get_channel_open_operation(&claim_key(hash)).await.map_err(|e| unreadable(LEDGER)(&e))?;
     let holder = claim.as_ref().map(Holder::of).transpose()?;
-    let again = claim.is_some() || is_old(state, hash).await?;
+    // An approval on record is an earlier payment too.
+    let again = claim.is_some() || !found.is_empty() || is_old(state, hash).await?;
     if again {
         found.extend(records(state, hash, payer, holder.as_ref()).await?);
     }
