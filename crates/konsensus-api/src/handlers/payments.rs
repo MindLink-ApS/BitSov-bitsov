@@ -765,6 +765,7 @@ pub struct OpenChannelRequest {
     #[serde(default)]
     pub dry_run: bool,
     /// Hard absolute funding fee cap, checked before signing; unsupported backends refuse.
+    /// Without it a fee above one tenth of `amount_sats` is refused.
     #[serde(default)]
     pub max_funding_fee_sats: Option<u64>,
 
@@ -1085,6 +1086,7 @@ async fn run_channel_open(
     let options = konsensus_core::traits::lightning::FundingOptions {
         priority: req.funding_priority.unwrap_or_default(),
         max_funding_fee_sats: req.max_funding_fee_sats,
+        preview_amount_sats: req.dry_run.then_some(req.amount_sats),
     };
     if req.dry_run {
         let quote = state

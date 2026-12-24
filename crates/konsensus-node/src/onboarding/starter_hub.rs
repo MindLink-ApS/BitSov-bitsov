@@ -608,6 +608,7 @@ impl StarterHub {
                 FundingOptions {
                     priority: self.config.funding_priority,
                     max_funding_fee_sats: Some(self.config.max_funding_fee_sats),
+                    ..Default::default()
                 },
                 Some(claimed.push_sats as u64 * 1000),
             ),

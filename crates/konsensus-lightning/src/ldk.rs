@@ -2745,9 +2745,16 @@ impl LightningProvider for LdkProvider {
         &self,
         options: konsensus_core::traits::lightning::FundingOptions,
     ) -> Result<konsensus_core::traits::lightning::FundingFeeEstimate, LightningError> {
-        Ok(funding_estimate(&select_funding_policy(
-            &self.node, options,
-        )?))
+        let amount_sats = options.preview_amount_sats;
+        let policy = select_funding_policy(&self.node, options)?;
+        let mut quote = funding_estimate(&policy);
+        if let Some(amount_sats) = amount_sats {
+            quote.fee_sats = self.node.funding_fee_sats(amount_sats, &policy).ok();
+            quote
+                .max_funding_fee_sats
+                .get_or_insert(amount_sats / ldk_node::MAX_FEE_SHARE_OF_AMOUNT);
+        }
+        Ok(quote)
     }
 
     async fn open_channel_with_funding(
@@ -2814,6 +2821,7 @@ impl LightningProvider for LdkProvider {
                     last_seen_at: r.last_seen_at,
                 })
                 .collect(),
+            closed_channel_sweep: self.node.closed_channel_sweep_note(),
         }
     }
 
@@ -4464,7 +4472,12 @@ fn open_ldk_channel_with_policy(
         // vendor/ldk-node/src/lib.rs: open_channel_inner chooses and checks the
         // funding rate before it dials the peer.
         ldk_node::NodeError::FeerateEstimationUpdateFailed
-        | ldk_node::NodeError::FeeRateAboveCeiling { .. } => funding_rate_refusal(e),
+        | ldk_node::NodeError::FeeRateAboveCeiling { .. }
+        | ldk_node::NodeError::OnchainFeeAboveLimit { .. } => funding_rate_refusal(e),
+        // Building that transaction to know its fee, also before the dial.
+        ldk_node::NodeError::OnchainTxCreationFailed => {
+            LightningError::PaymentNotDispatched(format!("open_channel failed: {e}"))
+        }
         // vendor/ldk-node/src/lib.rs: open_channel_inner calls
         // check_sufficient_funds_for_channel (both balance/anchor-reserve
         // refusals) before ChannelManager::create_channel.
@@ -4518,10 +4531,13 @@ fn select_funding_policy(
 
 const NO_FRESH_FEE_ESTIMATE: &str = "The chain source has given no fresh fee estimate, so nothing was signed. Try again when it answers.";
 
-/// The box chose the funding rate and may not pay it. Nothing was dialed or signed.
+/// The box chose the funding rate and may not pay it, or not that much. Nothing was dialed or signed.
 fn funding_rate_refusal(error: ldk_node::NodeError) -> LightningError {
     LightningError::PaymentNotDispatched(match error {
         ldk_node::NodeError::FeerateEstimationUpdateFailed => NO_FRESH_FEE_ESTIMATE.into(),
+        ldk_node::NodeError::OnchainFeeAboveLimit { fee_sats, .. } => format!(
+            "{error} Open the channel later, make it larger, or accept this fee with max_funding_fee_sats = {fee_sats}."
+        ),
         _ => format!(
             "{error} Open the channel later, or raise lightning.max_onchain_fee_rate_sat_per_vb."
         ),

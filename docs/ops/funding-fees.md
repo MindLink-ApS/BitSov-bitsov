@@ -37,12 +37,16 @@ The read-only response has `status: "preview"` and, for example:
     "confirmation_target_blocks": 6,
     "expected_confirmation_minutes": 60,
     "estimated_fee_rate_sat_per_vb": 5.016,
-    "max_funding_fee_sats": 2000
+    "max_funding_fee_sats": 2000,
+    "fee_sats": 768
   }
 }
 ```
 
-The rate above is illustrative, not a live quote. Preview requires the usual
+`fee_sats` is what this wallet's coins would pay for a channel of `amount_sats` now;
+it is absent when they cannot fund one. Without `max_funding_fee_sats` in the
+request, the answer names the limit an open would hold: one tenth of the amount.
+The numbers above are illustrative, not a live quote. Preview requires the usual
 money readiness and owner spend authorization; it does not connect the peer,
 reserve coins, sign, or broadcast. Set `dry_run: false` (or omit it) to open.
 Opening selects the **current cached estimate**, so compare the cap with the amount you are
@@ -63,6 +67,9 @@ The displayed rate is an estimate used by the builder, not a promise of exact
 final sat/vB: transaction rounding and dust change can affect the final fee.
 
 `max_funding_fee_sats` is optional and must be 1–2,100,000,000,000,000 satoshis.
+**Without it an open whose fee is above one tenth of `amount_sats` is refused**
+before the peer is dialed. The refusal names the exact fee and the
+`max_funding_fee_sats` that accepts it.
 It limits the **whole funding transaction fee**, including change folded into
 fees. The unsigned PSBT's absolute fee is checked before signing, reservation,
 or broadcast. A cap refusal terminates the unfunded opening and returns

@@ -223,6 +223,11 @@ fn ldk_config_construction() {
         config.our_to_self_delay_blocks = Some(delay);
         assert_eq!(config.node_config(None).our_to_self_delay, Some(delay));
     }
+    // The owner's fee ceiling reaches the wallet; without one the default does.
+    config.max_onchain_fee_rate_sat_per_vb = None;
+    assert_eq!(config.node_config(None).max_fee_rate_sat_per_vb, 300);
+    config.max_onchain_fee_rate_sat_per_vb = Some(50);
+    assert_eq!(config.node_config(None).max_fee_rate_sat_per_vb, 50);
 }
 
 #[test]
@@ -593,6 +598,29 @@ fn convert_bolt11_payment_details() {
     assert_eq!(result.status, PaymentStatus::Settled);
     assert_eq!(result.timestamp, 1_700_000_000);
     assert!(result.memo.is_none());
+}
+
+/// After a crash the owner finds a send by its transaction: an on-chain row has no
+/// payment hash.
+#[test]
+fn convert_onchain_payment_details_names_the_transaction() {
+    let txid: bitcoin::Txid = "cd".repeat(32).parse().unwrap();
+    let result = convert_payment_details(&ldk_node::payment::PaymentDetails {
+        id: ldk_node::lightning::ln::channelmanager::PaymentId([22u8; 32]),
+        kind: LdkPaymentKind::Onchain {
+            txid,
+            status: ldk_node::payment::ConfirmationStatus::Unconfirmed,
+        },
+        amount_msat: Some(50_000_000),
+        fee_paid_msat: Some(705_000),
+        direction: ldk_node::payment::PaymentDirection::Outbound,
+        status: LdkPaymentStatus::Pending,
+        latest_update_timestamp: 1_700_000_000,
+        recorded_before_send: false,
+    });
+    let memo = format!("on-chain transaction {txid}");
+    assert_eq!(result.memo.as_deref(), Some(memo.as_str()));
+    assert_eq!(result.fee_msat, Some(705_000));
 }
 
 #[test]
@@ -1938,6 +1966,12 @@ fn channel_open_pre_dispatch_refusals_release_the_operation() {
         E::ChannelCreationFailed,
         E::ChannelCapacityExceeded,
         E::TotalChannelCapacityExceeded,
+        E::OnchainTxCreationFailed,
+        E::OnchainFeeAboveLimit {
+            fee_sats: 45_800,
+            sat_per_vb: 299,
+            limit_sats: 5_000,
+        },
     ] {
         for announce in [false, true] {
             let mut node = MockChannelOpener::new();
@@ -1965,6 +1999,23 @@ fn channel_open_pre_dispatch_refusals_release_the_operation() {
                 "{error:?}: {result:?}"
             );
         }
+    }
+}
+
+#[test]
+fn a_channel_fee_above_a_tenth_is_refused_with_the_way_to_accept_it() {
+    let error = ldk_node::NodeError::OnchainFeeAboveLimit {
+        fee_sats: 45_800,
+        sat_per_vb: 299,
+        limit_sats: 5_000,
+    };
+    let words = super::funding_rate_refusal(error).to_string();
+    for part in [
+        "45800 sats (299 sat/vB)",
+        "5000 sats allowed",
+        "max_funding_fee_sats = 45800",
+    ] {
+        assert!(words.contains(part), "{words}");
     }
 }
 

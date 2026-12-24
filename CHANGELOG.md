@@ -15,20 +15,36 @@ also live on the corresponding GitHub pre-release pages.
   `[lightning] max_onchain_fee_rate_sat_per_vb` says otherwise. Before, a chain
   server that reported 5,000 sat/vB was believed. Sends and channel opens above it
   are refused with the rate, the fee in sats and what to do, and so is an estimate
-  that is too old. Sweeps of closed channels go out at the ceiling. Penalties and
-  other claims that race a deadline are not limited. An older binary refuses a
-  config that has the new key. See `docs/ops/onchain-fees.md`.
-- An on-chain send whose fee is above one tenth of the amount is refused unless
-  the owner accepts it with the new `max_fee_sats`. `dry_run: true` shows the exact
-  fee without sending. The answer to a send holds `fee_sats` and
+  that is too old. Sweeps of closed channels are offered at the ceiling. Penalties
+  and other claims on the peer's commitment race a deadline and are not limited. An
+  older binary refuses a config that has the new key. See `docs/ops/onchain-fees.md`.
+- One absurd fee estimate no longer keeps our side of a one-sided close from the
+  chain. Before, the box went on asking for that rate for as long as the close was
+  open, the wallet's reserve could not pay it, and nothing was sent. Now the wallet
+  pays what its coins can, follows today's estimate again, and spends at most half
+  of what a claim is worth when the rate is above the ceiling.
+- The coins of a closed channel wait for a lower fee when moving them would cost
+  more than one tenth of them at more than 5 sat/vB. `local_spends.closed_channel_sweep`
+  in `GET /api/v1/status` says so.
+- A box on its own Bitcoin Core reads the fees again also when no block comes for ten
+  minutes, so they do not grow too old to send or open a channel with.
+- **Change for scripts:** an on-chain send whose fee is above one tenth of the amount
+  is refused unless the owner accepts it with the new `max_fee_sats`. A named rate
+  above the ceiling needs `max_fee_sats` too. A channel open is held to the same
+  tenth, with `max_funding_fee_sats`. `dry_run: true` shows the exact fee of a send
+  or an open without doing it. The answer to a send holds `fee_sats` and
   `fee_rate_sat_per_vb`, and a plain channel open now reports `funding_fee` too,
   with the exact `fee_sats`. A payment row for an on-chain transaction names its
   txid in `memo`.
 - **Change for scripts:** calendar invites, updates and RSVPs no longer pay
   whatever the other node asks. They take `max_total_msat` like messages do;
   without it at most 100,000 msat per person is paid. The same bound now holds for
-  messages, room messages and files sent with the owner's key and no cap. See
-  `docs/PAID_SEND_CAPS.md`.
+  messages, room messages, files and call signals sent with the owner's key and no
+  cap. See `docs/PAID_SEND_CAPS.md`.
+- Only the organizer's own node can send or change a calendar event. Before, any node
+  that knew an event's id could replace its attendee list, and the organizer's next
+  update paid the new names. Such a message is refused with `calendar_not_organizer`.
+- An attendee named twice in an invite is sent and paid one copy, not two.
 - `local_spends` in `GET /api/v1/status` and `POST
   /api/v1/payments/release-local-spend` work in the running node. Before, the
   list was always empty and the release always failed.

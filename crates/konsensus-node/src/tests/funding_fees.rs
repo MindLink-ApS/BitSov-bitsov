@@ -408,6 +408,7 @@ impl LightningProvider for SpendBackend {
                 created_at: 123,
                 last_seen_at: None,
             }],
+            closed_channel_sweep: Some("waits for a lower fee".into()),
         }
     }
     async fn release_local_spend(&self, txid: &str) -> Result<(), LightningError> {
@@ -448,6 +449,10 @@ async fn sends_and_their_reservations_reach_the_wallet_through_both_wrappers() {
     let spends = provider.local_spend_diagnostics();
     assert_eq!(spends.reservations.len(), 1, "the unfinished send is shown");
     assert_eq!(spends.reservations[0].txid, "ab".repeat(32));
+    assert_eq!(
+        spends.closed_channel_sweep.as_deref(),
+        Some("waits for a lower fee")
+    );
     provider.release_local_spend("cd").await.unwrap();
     let options = OnchainSendOptions {
         max_fee_sats: Some(800),

@@ -145,6 +145,17 @@ async fn an_absurd_estimate_from_the_server_is_refused_in_words_the_owner_can_us
             .await
             .map(|_| ());
         assert_eq!(quote.is_err(), refused, "{quote:?}");
+        if !refused {
+            // A preview for an amount names the limit an open would hold. This wallet is
+            // empty, so there is no fee to name.
+            let options = konsensus_core::traits::lightning::FundingOptions {
+                preview_amount_sats: Some(100_000),
+                ..Default::default()
+            };
+            let quote = provider.funding_fee_quote(options).await.unwrap();
+            assert_eq!(quote.max_funding_fee_sats, Some(10_000));
+            assert_eq!(quote.fee_sats, None);
+        }
         let refusals = [Some(send), Some(open), quote.err()];
         for (what, error) in ["send", "open", "quote"].iter().zip(refusals) {
             let Some(error) = error else { continue };

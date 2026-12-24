@@ -1422,6 +1422,14 @@ async fn owned_tip_fails_closed(
         .post("/api/v1/payments/open-channel", request, true)
         .await;
     assert_eq!(status, StatusCode::OK, "{OWNED_TIP}: owner channel open: {body}");
+    // A plain open says what it paid, and was held to a tenth of the amount.
+    let paid_fee = &body["funding_fee"];
+    assert_eq!(paid_fee["priority"], "normal", "{OWNED_TIP}: {body}");
+    assert_eq!(paid_fee["max_funding_fee_sats"], 100_000, "{OWNED_TIP}: {body}");
+    assert!(
+        paid_fee["fee_sats"].as_u64().is_some_and(|fee| (1..=100_000).contains(&fee)),
+        "{OWNED_TIP}: {body}"
+    );
     chain.confirm_channel(c.node(), d.node(), &[]).await;
     connect(carol, &dave, OWNED_TIP).await;
     elevate(carol, &[]).await;

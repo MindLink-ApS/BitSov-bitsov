@@ -181,6 +181,10 @@ pub enum FundingPriority {
 pub struct FundingOptions {
     pub priority: FundingPriority,
     pub max_funding_fee_sats: Option<u64>,
+    /// The size of the channel, so a preview can name the fee in sats. An open takes
+    /// its own amount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_amount_sats: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,7 +195,8 @@ pub struct FundingFeeEstimate {
     pub expected_confirmation_minutes: u32,
     pub estimated_fee_rate_sat_per_vb: f64,
     pub max_funding_fee_sats: Option<u64>,
-    /// The exact miner fee, once the funding transaction exists. Absent in a preview.
+    /// The exact miner fee. In a preview: what the wallet's coins would pay now, absent
+    /// when they cannot fund the channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fee_sats: Option<u64>,
 }
@@ -241,6 +246,9 @@ pub struct ChannelOpenResult {
 pub struct LocalSpendDiagnostics {
     pub unreadable_rows: u64,
     pub reservations: Vec<LocalSpendReservation>,
+    /// Why the coins of a closed channel are not in the wallet yet, when a fee holds them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_channel_sweep: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
