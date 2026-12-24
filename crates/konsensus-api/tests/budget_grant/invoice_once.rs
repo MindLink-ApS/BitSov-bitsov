@@ -1,0 +1,420 @@
+//! One invoice, one payment, for messages and admissions too: a contact names
+//! the invoice, so it can name one the box has paid before, for whatever.
+use super::*;
+use std::sync::Mutex;
+
+/// What the wallet still knows of the first payment when the second is asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wallets {
+    Knows,
+    Forgot,
+}
+const EITHER: [Wallets; 2] = [Wallets::Knows, Wallets::Forgot];
+
+struct Names {
+    fx: Fx,
+    /// The invoice every contact asks for from now on, once there is one.
+    invoice: Arc<Mutex<Option<String>>>,
+    stranger: NodeId,
+}
+
+fn answer(peer: NodeId, bolt11: String) -> Option<konsensus_api::state::InvoiceResponseData> {
+    let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
+    let payment_hash = invoice.payment_hash().to_string();
+    Some(konsensus_api::state::InvoiceResponseData { payee_binding: None, recipient: peer, bolt11, payment_hash })
+}
+
+impl Names {
+    async fn new() -> Self {
+        Self::on(Arc::new(MemStorage::new())).await
+    }
+
+    async fn on(storage: Arc<dyn konsensus_storage::Storage>) -> Self {
+        let mut fx = fixture().await;
+        fx.state.peer_ln_pubkeys.lock().await.clear();
+        let stranger = *konsensus_core::identity::NodeIdentity::generate().unwrap().1.node_id();
+        let invoice = Arc::new(Mutex::new(None));
+        fx.state = Arc::new(AppState { storage, ..(*fx.state).clone() });
+        let mut this = Self { fx, invoice, stranger };
+        this.connect(this.fx.peer);
+        this
+    }
+
+    /// `peer` is connected, and names the invoice that is set, or a new one.
+    fn connect(&mut self, peer: NodeId) {
+        let named = self.invoice.clone();
+        let transport = ConnectedStubTransport::answering(vec![peer], &self.fx.state).with_invoice_responder(move |id, amount| {
+            let mut named = named.lock().unwrap();
+            let described = format!("konsensus:{id}:message=1000");
+            let bolt11 = named.get_or_insert_with(|| create_test_bolt11_for(amount, rand::random(), &described, 55));
+            answer(peer, bolt11.clone())
+        });
+        self.fx.state = Arc::new(AppState { transport: Arc::new(transport), ..(*self.fx.state).clone() });
+    }
+
+    fn owner(&self) -> String {
+        konsensus_api::auth::create_token(&self.fx.state.identity.node_id().to_hex(), &self.fx.state.jwt_secret, Scope::all()).unwrap()
+    }
+
+    async fn send(&self, to: &NodeId, id: &str) -> (StatusCode, Value) {
+        let body = json!({"recipient": to.to_hex(), "kind": 0, "plaintext": "hello", "operation_id": id, "max_total_msat": 9_000, "wait_ack_ms": 0});
+        self.fx.call("POST", "/api/v1/messages/compose", Some(body), Some(&self.owner())).await
+    }
+
+    async fn message(&self, id: &str) -> (StatusCode, Value) {
+        self.send(&self.fx.peer, id).await
+    }
+
+    async fn pay(&self, request_id: &str) -> (StatusCode, Value) {
+        let body = json!({"request_id": request_id, "bolt11": self.invoice.lock().unwrap().clone().unwrap()});
+        self.fx.call("POST", "/api/v1/payments/pay", Some(body), Some(&self.owner())).await
+    }
+
+    /// Name a new invoice from now on.
+    fn next_invoice(&self) {
+        *self.invoice.lock().unwrap() = Some(create_test_bolt11(1_000));
+    }
+
+    fn hash(&self) -> String {
+        let named = self.invoice.lock().unwrap().clone().unwrap();
+        named.parse::<lightning_invoice::Bolt11Invoice>().unwrap().payment_hash().to_string()
+    }
+
+    /// As after a start; `claimed`: whether the first payment was made by a box
+    /// that already claimed its invoices.
+    async fn start_again(&mut self, claimed: bool) {
+        if !claimed {
+            let key = format!("invoice:{}", self.hash());
+            self.fx.state.storage.delete_pending_channel_open_operation(&key).await.unwrap();
+        }
+        self.fx.state = Arc::new(AppState { message_runtime: Default::default(), ..(*self.fx.state).clone() });
+    }
+
+    async fn refused(&self, to: &NodeId, reason: &str, said: &str) {
+        let before = self.fx.wallet.money();
+        let (status, body) = self.send(to, &id()).await;
+        assert_eq!(self.fx.wallet.money(), before, "{said}: paid again: {body}");
+        assert_eq!((status, &body["code"], &body["reason"]), (StatusCode::BAD_REQUEST, &json!("not_dispatched"), &json!(reason)), "{said}: {body}");
+    }
+}
+
+fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// A paid message, then the same invoice for the next one. A retry of the first
+/// is still told what became of it.
+#[tokio::test]
+async fn a_settled_messages_invoice_pays_for_no_other_message() {
+    for wallet in EITHER {
+        let mut names = Names::new().await;
+        let first = id();
+        let (status, sent) = names.message(&first).await;
+        assert_eq!(status, StatusCode::OK, "{sent}");
+        assert_eq!(names.fx.wallet.money(), 1);
+        if wallet == Wallets::Forgot {
+            names.fx.wallet.outgoing.lock().unwrap().clear();
+        }
+        names.refused(&names.fx.peer, "payment_already_made", &format!("{wallet:?}")).await;
+        for claimed in [true, false] {
+            names.start_again(claimed).await;
+            names.refused(&names.fx.peer, "payment_already_made", &format!("{wallet:?}, claimed: {claimed}, started again")).await;
+            let (status, again) = names.message(&first).await;
+            assert_eq!((status, &again["message_id"]), (StatusCode::OK, &sent["message_id"]), "the retry: {again}");
+        }
+        assert_eq!(names.fx.wallet.money(), 1);
+        // A new invoice is paid.
+        *names.invoice.lock().unwrap() = None;
+        let (status, body) = names.message(&id()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+}
+
+/// A message whose payment has no answer: the same.
+#[tokio::test]
+async fn an_unanswered_messages_invoice_pays_for_no_other_message() {
+    for wallet in EITHER {
+        let mut names = Names::new().await;
+        names.fx.wallet.set(UNKNOWN);
+        let first = id();
+        names.message(&first).await;
+        assert_eq!(names.fx.wallet.money(), 1);
+        let reason = if wallet == Wallets::Knows { "payment_unresolved" } else { "payment_invoice_used" };
+        if wallet == Wallets::Forgot {
+            names.fx.wallet.outgoing.lock().unwrap().clear();
+        }
+        names.refused(&names.fx.peer, reason, &format!("{wallet:?}")).await;
+        for claimed in [true, false] {
+            names.start_again(claimed).await;
+            names.refused(&names.fx.peer, reason, &format!("{wallet:?}, claimed: {claimed}, started again")).await;
+            names.message(&first).await;
+        }
+        assert_eq!(names.fx.wallet.money(), 1);
+    }
+}
+
+/// An admission without an answer, then the same invoice for a message, by
+/// another contact: seen in the journal, whatever the wallet says.
+#[tokio::test]
+async fn an_unanswered_admissions_invoice_pays_for_no_message() {
+    for wallet in EITHER {
+        let mut names = Names::new().await;
+        names.connect(names.stranger);
+        names.fx.wallet.set(UNKNOWN);
+        let (_, body) = names.send(&names.stranger, &id()).await;
+        assert_eq!(names.fx.wallet.money(), 1, "{body}");
+        let reason = if wallet == Wallets::Knows { "payment_unresolved" } else { "payment_invoice_used" };
+        if wallet == Wallets::Forgot {
+            names.fx.wallet.outgoing.lock().unwrap().clear();
+        }
+        names.connect(names.fx.peer);
+        names.refused(&names.fx.peer, reason, &format!("{wallet:?}")).await;
+        for claimed in [true, false] {
+            names.start_again(claimed).await;
+            names.refused(&names.fx.peer, reason, &format!("{wallet:?}, claimed: {claimed}, started again")).await;
+        }
+    }
+}
+
+/// A settled admission, then the same invoice for the message it was paid for,
+/// in the same send, and for one to another contact.
+#[tokio::test]
+async fn a_settled_admissions_invoice_pays_for_no_message() {
+    for wallet in EITHER {
+        let mut names = Names::new().await;
+        let identity = konsensus_core::identity::NodeIdentity::generate().unwrap().1;
+        let peer = *identity.node_id();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (named, count, paying) = (names.invoice.clone(), asked.clone(), names.fx.wallet.clone());
+        let (sessions, handshake) = (names.fx.state.session_manager.clone(), Mutex::new(Some(identity)));
+        let transport = ConnectedStubTransport::answering(vec![peer], &names.fx.state).with_invoice_responder(move |id, amount| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                *named.lock().unwrap() =
+                    Some(create_test_bolt11_for(amount, rand::random(), &format!("konsensus:{id}:message=1000"), 55));
+                let (identity, sessions, paying) = (handshake.lock().unwrap().take().unwrap(), sessions.clone(), paying.clone());
+                tokio::spawn(async move {
+                    while paying.money() == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    let theirs = konsensus_crypto::SessionManager::new(Arc::new(identity));
+                    sessions.initiate_session(&peer, &theirs.prekey_bundle().await).await.unwrap();
+                });
+            } else if wallet == Wallets::Forgot {
+                paying.outgoing.lock().unwrap().clear();
+            }
+            answer(peer, named.lock().unwrap().clone().unwrap())
+        });
+        names.fx.state = Arc::new(AppState { transport: Arc::new(transport), ..(*names.fx.state).clone() });
+        let (status, body) = names.send(&peer, &id()).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "{wallet:?}: the message was asked for too: {body}");
+        assert_eq!(names.fx.wallet.money(), 1, "{wallet:?}: the admission alone: {body}");
+        assert!(!status.is_success(), "{wallet:?}: {body}");
+        assert_eq!(body["amount_msat"], 1_000, "{wallet:?}: the admission was paid: {body}");
+        names.connect(names.fx.peer);
+        for claimed in [true, false] {
+            names.start_again(claimed).await;
+            let (_, body) = names.message(&id()).await;
+            assert!(["payment_already_made", "payment_invoice_used"].contains(&body["reason"].as_str().unwrap_or("")), "{wallet:?}, claimed: {claimed}: {body}");
+            assert_eq!(names.fx.wallet.money(), 1, "{wallet:?}, claimed: {claimed}: {body}");
+        }
+    }
+}
+
+/// The other way round: a paid message's invoice admits nobody.
+#[tokio::test]
+async fn a_messages_invoice_pays_for_no_admission() {
+    for wallet in EITHER {
+        let mut names = Names::new().await;
+        let preimage: [u8; 32] = rand::random();
+        *names.invoice.lock().unwrap() = Some(create_test_bolt11_for(1_000, preimage, "hello", 55));
+        let (status, body) = names.message(&id()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if wallet == Wallets::Forgot {
+            names.fx.wallet.outgoing.lock().unwrap().clear();
+        }
+        let stranger = names.stranger;
+        let transport = ConnectedStubTransport::answering(vec![stranger], &names.fx.state).with_invoice_responder(move |id, amount| {
+            answer(stranger, create_test_bolt11_for(amount, preimage, &format!("konsensus:{id}:message=1000"), 55))
+        });
+        names.fx.state = Arc::new(AppState { transport: Arc::new(transport), ..(*names.fx.state).clone() });
+        for claimed in [true, false] {
+            names.start_again(claimed).await;
+            names.refused(&stranger, "payment_already_made", &format!("{wallet:?}, claimed: {claimed}")).await;
+        }
+        // Nothing of the refused admission stands in the way of a real one.
+        names.connect(stranger);
+        *names.invoice.lock().unwrap() = None;
+        let (_, body) = names.send(&stranger, &id()).await;
+        assert_eq!(names.fx.wallet.money(), 2, "{body}");
+    }
+}
+
+/// What was proven not to be sent claims nothing: the same invoice is paid when
+/// the wallet can.
+#[tokio::test]
+async fn an_invoice_that_was_not_sent_can_be_paid_later() {
+    let names = Names::new().await;
+    names.fx.wallet.set(NOT_DISPATCHED);
+    let (status, body) = names.message(&id()).await;
+    assert_eq!((status, &body["code"]), (StatusCode::BAD_REQUEST, &json!("not_dispatched")), "{body}");
+    names.fx.wallet.outgoing.lock().unwrap().clear();
+    names.fx.wallet.set(SETTLE);
+    let (status, body) = names.message(&id()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Two contacts name one invoice at the same moment: one payment.
+#[tokio::test]
+async fn one_invoice_for_two_messages_at_once_is_sent_once() {
+    let names = Names::new().await;
+    let (a, b, c) = (id(), id(), id());
+    let answers = tokio::join!(names.message(&a), names.message(&b), names.message(&c));
+    assert_eq!(names.fx.wallet.money(), 1, "{answers:?}");
+}
+
+/// Messages and payments by hand for one invoice at the same instant, on the
+/// store a box has: exactly one goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn at_the_same_instant_exactly_one_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = konsensus_storage::SqliteStorage::open(dir.path().join("box.db").to_str().unwrap()).await.unwrap();
+    let names = Arc::new(Names::on(Arc::new(db)).await);
+    for round in 1..=10 {
+        names.next_invoice();
+        let start = Arc::new(tokio::sync::Barrier::new(6));
+        let payers: Vec<_> = (0..6)
+            .map(|n| {
+                let (names, start) = (names.clone(), start.clone());
+                tokio::spawn(async move {
+                    start.wait().await;
+                    if n % 2 == 0 { names.message(&id()).await } else { names.pay(&id()).await }
+                })
+            })
+            .collect();
+        let mut paid = 0;
+        for payer in payers {
+            let (status, body) = payer.await.unwrap();
+            paid += usize::from(status == StatusCode::OK);
+            assert!(status == StatusCode::OK || body["reason"].as_str().is_some_and(|r| r.starts_with("payment_")), "{body}");
+        }
+        assert_eq!((paid, names.fx.wallet.money()), (1, round));
+    }
+}
+
+/// The box stops at each point of a payment and starts again.
+#[tokio::test]
+async fn a_stop_at_any_point_pays_nothing_twice() {
+    let claim = |names: &Names, by: &str| {
+        konsensus_storage::ChannelOpenOperation::pending(format!("invoice:{}", names.hash()), String::new(), by.into())
+    };
+    // Claimed, and stopped before the wallet was asked. A message or an
+    // admission cannot prove that: another invoice is asked for.
+    for by in ["message", "admission", "sponsor"] {
+        let mut names = Names::new().await;
+        names.next_invoice();
+        assert!(names.fx.state.storage.insert_channel_open_operation(&claim(&names, by)).await.unwrap());
+        names.start_again(true).await;
+        names.refused(&names.fx.peer, "payment_invoice_used", by).await;
+        let (status, body) = names.pay("by-hand").await;
+        assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("payment_invoice_used")), "{by}: {body}");
+        assert!(body["error"].as_str().unwrap().contains("can make a new invoice"), "{by}: {body}");
+        names.next_invoice();
+        assert_eq!(names.message(&id()).await.0, StatusCode::OK, "{by}: the next one");
+        assert_eq!(names.fx.wallet.money(), 1, "{by}");
+    }
+    // A payment by hand writes its row before the wallet is asked: without one
+    // nothing was sent, and the invoice is paid now, once.
+    let mut names = Names::new().await;
+    names.next_invoice();
+    assert!(names.fx.state.storage.insert_channel_open_operation(&claim(&names, "pay:owner:first")).await.unwrap());
+    names.start_again(true).await;
+    let (status, body) = names.pay("first").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(names.pay("second").await.1["reason"], "payment_already_made");
+    assert_eq!(names.fx.wallet.money(), 1);
+    // Handed to the wallet, and stopped before the answer: the wallet says.
+    for (says, reason) in [(SETTLE, Some("payment_already_made")), (UNKNOWN, Some("payment_unresolved")), (FAILED, None)] {
+        let mut names = Names::new().await;
+        names.next_invoice();
+        assert!(names.fx.state.storage.insert_channel_open_operation(&claim(&names, "message")).await.unwrap());
+        names.fx.wallet.outgoing.lock().unwrap().insert(names.hash(), 1_000);
+        names.start_again(true).await;
+        names.fx.wallet.set(says);
+        if let Some(reason) = reason {
+            names.refused(&names.fx.peer, reason, "handed over").await;
+            continue;
+        }
+        // Proven to have failed: the wallet is asked again, by one payer.
+        names.message(&id()).await;
+        assert_eq!(names.fx.wallet.money(), 1, "a failed payment may be tried again");
+    }
+}
+
+/// A record that cannot be read may be the one: nothing is paid, by anybody, and
+/// the owner is told which it is. It heals by itself, without a restart.
+#[tokio::test]
+async fn an_unreadable_record_stops_payments_until_it_can_be_read() {
+    let names = Names::new().await;
+    let peer = "ab".repeat(32);
+    for (dir, file, said) in [("admission-attempts", peer.as_str(), peer.as_str()), ("sponsor", "kits.json", "sponsor/kits.json")] {
+        let names = if dir == "sponsor" { &Names::new().await } else { &names };
+        names.next_invoice();
+        let dir = names.fx.tmp.path().join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(file), b"half").unwrap();
+        let (_, body) = names.pay("by-hand").await;
+        let retried = id();
+        let (_, sent) = names.message(&retried).await;
+        for body in [body, sent] {
+            assert_eq!(body["reason"], "payment_records_unreadable", "{body}");
+            let error = body["error"].as_str().unwrap();
+            for words in ["cannot read", said, "Nothing was sent", "a restart is not needed"] {
+                assert!(error.contains(words), "{words}: {error}");
+            }
+        }
+        assert_eq!(names.fx.wallet.money(), 0);
+        std::fs::remove_file(dir.join(file)).unwrap();
+        let (status, body) = names.message(&retried).await;
+        assert_eq!(status, StatusCode::OK, "the same message, tried again: {body}");
+        names.next_invoice();
+        assert_eq!(names.pay("by-hand").await.0, StatusCode::OK);
+        assert_eq!(names.fx.wallet.money(), 2);
+    }
+}
+
+/// A file, a room message and an event keep no record of their own that names
+/// the invoice before it is paid. What any of them paid pays for no other, also
+/// when the wallet has lost it.
+#[tokio::test]
+async fn an_invoice_paid_by_a_file_a_room_or_an_event_is_not_paid_again() {
+    let mut names = Names::new().await;
+    let (owner, peer) = (names.owner(), names.fx.peer.to_hex());
+    let file = json!({"filename": "a.txt", "mime_type": "text/plain", "data_b64": "aGk="});
+    let (status, file) = names.fx.call("POST", "/api/v1/files", Some(file), Some(&owner)).await;
+    assert_eq!(status, StatusCode::OK, "{file}");
+    let file = format!("/api/v1/files/{}/send", file["file_id"].as_str().unwrap());
+    let (_, room) = names.fx.call("POST", "/api/v1/rooms", Some(json!({"name": "review"})), Some(&owner)).await;
+    let room = room["id"].as_str().unwrap().to_owned();
+    let member = format!("/api/v1/rooms/{room}/members");
+    let (status, body) = names.fx.call("POST", &member, Some(json!({"node_id": peer})), Some(&owner)).await;
+    assert!(status.is_success(), "{body}");
+    let sends = [
+        ("file", file, json!({"recipient": peer})),
+        ("room", "/api/v1/messages/compose".into(), json!({"recipient": room, "is_room": true, "kind": 100, "plaintext": "all"})),
+        ("event", "/api/v1/calendar/events".into(), json!({
+            "title": "Standup", "start": 1_700_000_000_000u64, "end": 1_700_003_600_000u64, "tz": "UTC", "attendees": [peer],
+        })),
+    ];
+    for (n, (first, path, body)) in sends.iter().enumerate() {
+        *names.invoice.lock().unwrap() = None;
+        let (_, said) = names.fx.call("POST", path, Some(body.clone()), Some(&owner)).await;
+        assert_eq!(names.fx.wallet.money(), n + 1, "{first}: {said}");
+        names.fx.wallet.outgoing.lock().unwrap().clear();
+        names.start_again(true).await;
+        for (then, path, body) in &sends {
+            let (_, said) = names.fx.call("POST", path, Some(body.clone()), Some(&owner)).await;
+            assert_eq!(names.fx.wallet.money(), n + 1, "{first}, then {then}: {said}");
+        }
+        names.refused(&names.fx.peer, "payment_already_made", first).await;
+    }
+}

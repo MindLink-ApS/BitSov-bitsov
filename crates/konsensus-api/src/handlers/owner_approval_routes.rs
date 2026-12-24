@@ -216,7 +216,7 @@ async fn ready_to_pay(state: &Arc<AppState>, op: &str) -> Result<(), ApiError> {
     if service(state)?.approval_kind_for_audit(op) == Some("pay_invoice") {
         crate::error::require_money_ready(state).await?;
         if let Some(hash) = service(state)?.approval_payment_hash(op) {
-            once::check(state, &hash, once::Payer::Approved(None)).await?;
+            once::check(state, &hash).await?;
         }
     }
     Ok(())

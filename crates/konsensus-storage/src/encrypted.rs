@@ -571,8 +571,14 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         }
         Ok(rows)
     }
-    async fn list_outbox_operations_by_payment(&self, payment_hash: &str, open_only: bool) -> Result<Vec<crate::OutboxOperation>, StorageError> {
-        let mut rows = self.inner.list_outbox_operations_by_payment(payment_hash, open_only).await?;
+    async fn list_sent_payment_hashes(&self, sender: &str) -> Result<Vec<String>, StorageError> {
+        self.inner.list_sent_payment_hashes(sender).await
+    }
+    async fn sent_message_paid_with(&self, sender: &str, payment_hash: &str) -> Result<bool, StorageError> {
+        self.inner.sent_message_paid_with(sender, payment_hash).await
+    }
+    async fn list_outbox_operations_by_payment(&self, payment_hash: &str) -> Result<Vec<crate::OutboxOperation>, StorageError> {
+        let mut rows = self.inner.list_outbox_operations_by_payment(payment_hash).await?;
         for op in &mut rows {
             if !op.recovery.is_empty() {
                 op.recovery =

@@ -2726,7 +2726,7 @@ async fn compose_happy_path_invoice_flow() {
                 Some(konsensus_api::state::InvoiceResponseData {
                     payee_binding: None,
                     recipient: peer_id,
-                    bolt11: create_test_bolt11(invoice_amount),
+                    bolt11: create_test_bolt11_with_hash(invoice_amount, [0xcc; 32]),
                     payment_hash:
                         "c2f480d4dda9f4522b9f6d590011636d904accfe59f12f9d66a0221c2558e3a2".into(),
                 })
@@ -2862,7 +2862,7 @@ async fn compose_rejects_invoice_amount_mismatch() {
                 Some(konsensus_api::state::InvoiceResponseData {
                     payee_binding: None,
                     recipient: peer_id,
-                    bolt11: create_test_bolt11(amount_msat * 10), // 10x overcharge!
+                    bolt11: create_test_bolt11_with_hash(amount_msat * 10, [0xcc; 32]), // 10x overcharge!
                     payment_hash:
                         "c2f480d4dda9f4522b9f6d590011636d904accfe59f12f9d66a0221c2558e3a2".into(),
                 })
@@ -2990,7 +2990,7 @@ async fn compose_keysend_fallback_to_invoice() {
                 Some(konsensus_api::state::InvoiceResponseData {
                     payee_binding: None,
                     recipient: peer_id,
-                    bolt11: create_test_bolt11(invoice_amount),
+                    bolt11: create_test_bolt11_with_hash(invoice_amount, [0xcc; 32]),
                     payment_hash:
                         "c2f480d4dda9f4522b9f6d590011636d904accfe59f12f9d66a0221c2558e3a2".into(),
                 })

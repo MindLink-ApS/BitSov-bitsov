@@ -427,22 +427,23 @@ impl Storage for MemStorage {
     async fn list_outbox_operations_by_payment(
         &self,
         payment_hash: &str,
-        open_only: bool,
     ) -> Result<Vec<konsensus_storage::OutboxOperation>, StorageError> {
         let named = |hash: &Option<String>| hash.as_deref() == Some(payment_hash);
-        let open = |state: &str| matches!(state, "paying" | "payment_unknown");
         let rows = self.outbox.lock().unwrap();
-        Ok(rows
+        Ok(rows.values().filter(|op| named(&op.payment_hash) || named(&op.admission_payment_hash)).cloned().collect())
+    }
+    async fn list_sent_payment_hashes(&self, sender: &str) -> Result<Vec<String>, StorageError> {
+        let operations = self.outbox.lock().unwrap();
+        let named = operations.values().flat_map(|op| [op.payment_hash.clone(), op.admission_payment_hash.clone()]);
+        let messages = self.messages.lock().unwrap();
+        let sent = messages.values().filter(|m| m.sender.to_hex() == sender);
+        Ok(named.flatten().chain(sent.map(|m| hex::encode(m.payment_proof.payment_hash))).collect())
+    }
+    async fn sent_message_paid_with(&self, sender: &str, payment_hash: &str) -> Result<bool, StorageError> {
+        let messages = self.messages.lock().unwrap();
+        Ok(messages
             .values()
-            .filter(|op| {
-                if open_only {
-                    named(&op.payment_hash) && open(&op.state)
-                } else {
-                    named(&op.payment_hash) || named(&op.admission_payment_hash)
-                }
-            })
-            .cloned()
-            .collect())
+            .any(|m| m.sender.to_hex() == sender && hex::encode(m.payment_proof.payment_hash) == payment_hash))
     }
     async fn delete_pending_channel_open_operation(&self, id: &str) -> Result<bool, StorageError> {
         let mut rows = self.operations.lock().unwrap();
@@ -1241,7 +1242,10 @@ impl LightningProvider for StubLightning {
             payment_hash: invoice
                 .as_ref()
                 .map_or("bb".repeat(32), |i| i.payment_hash().to_string()),
-            preimage: Some("cc".repeat(32)),
+            preimage: invoice
+                .as_ref()
+                .and_then(|i| preimage_of(&i.payment_hash().to_string()))
+                .or_else(|| Some("cc".repeat(32))),
             amount_msat: invoice
                 .and_then(|i| i.amount_milli_satoshis())
                 .unwrap_or(1000),
@@ -2279,23 +2283,41 @@ impl MessageTransport for ConnectedStubTransport {
 /// Create a valid BOLT11 invoice string for test purposes.
 ///
 /// Uses the lightning-invoice InvoiceBuilder with a deterministic key.
+/// An invoice of its own each time, as every wallet makes them.
 pub fn create_test_bolt11(amount_msat: u64) -> String {
-    create_test_bolt11_with_hash(amount_msat, [0xcc; 32])
+    create_test_bolt11_with_hash(amount_msat, rand::random())
+}
+
+/// The preimages of the invoices made here, by payment hash.
+static PREIMAGES: std::sync::Mutex<std::collections::BTreeMap<String, [u8; 32]>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The preimage of an invoice made here, hex, as a wallet learns it by paying.
+pub fn preimage_of(payment_hash: &str) -> Option<String> {
+    PREIMAGES.lock().unwrap().get(payment_hash).map(hex::encode)
 }
 
 pub fn create_test_bolt11_with_hash(amount_msat: u64, hash_seed: [u8; 32]) -> String {
+    create_test_bolt11_for(amount_msat, hash_seed, "konsensus test", 3_600)
+}
+
+/// `description` and lifetime as the payee chooses them: an admission binds its
+/// request id and lives less than a minute.
+pub fn create_test_bolt11_for(amount_msat: u64, hash_seed: [u8; 32], description: &str, expiry_secs: u64) -> String {
     use bitcoin::hashes::{sha256, Hash};
     use lightning_invoice::{Currency, InvoiceBuilder};
 
     let payment_hash = sha256::Hash::hash(&hash_seed);
+    PREIMAGES.lock().unwrap().insert(payment_hash.to_string(), hash_seed);
     let payment_secret = lightning_invoice::PaymentSecret([42u8; 32]);
 
     let invoice = InvoiceBuilder::new(Currency::BitcoinTestnet)
-        .description("konsensus test".into())
+        .description(description.into())
         .payment_hash(payment_hash)
         .payment_secret(payment_secret)
         .current_timestamp()
         .min_final_cltv_expiry_delta(18)
+        .expiry_time(std::time::Duration::from_secs(expiry_secs))
         .amount_milli_satoshis(amount_msat)
         .build_signed(|hash| {
             let secp = secp256k1::Secp256k1::new();

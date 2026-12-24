@@ -231,12 +231,8 @@ impl LightningProvider for Wallet {
         let mut paid = self.pay_invoice(bolt11).await?;
         paid.payment_hash = invoice.payment_hash().to_string();
         if paid.preimage.is_some() {
-            // Invoice fixtures use these preimages; keysend has its own proof.
-            paid.preimage = [0xcc, 0xdd].into_iter().find_map(|byte| {
-                let preimage = [byte; 32];
-                (hex::encode(<sha2::Sha256 as sha2::Digest>::digest(preimage))
-                    == paid.payment_hash).then(|| hex::encode(preimage))
-            });
+            // Keysend has its own proof.
+            paid.preimage = preimage_of(&paid.payment_hash);
         }
         Ok(paid)
     }
@@ -260,7 +256,7 @@ impl LightningProvider for Wallet {
         if let Some(amount_msat) = amount {
             return Ok(PaymentDetails {
                 payment_hash: hash.into(),
-                preimage: self.recover_preimage.load(Ordering::SeqCst).then(|| "cc".repeat(32)),
+                preimage: self.recover_preimage.load(Ordering::SeqCst).then(|| preimage_of(hash)).flatten(),
                 amount_msat,
                 status: match self.mode.load(Ordering::SeqCst) {
                     FAILED => PaymentStatus::Failed,
@@ -1409,6 +1405,8 @@ fn concurrent_reservations_on_the_ledger_are_atomic() {
     assert_eq!(fx.used(), 10_000);
 }
 
+#[path = "budget_grant/invoice_once.rs"]
+mod invoice_once;
 #[path = "budget_grant/lifecycle.rs"]
 mod lifecycle;
 
@@ -1719,7 +1717,7 @@ async fn an_invoice_without_an_answer_is_paid_by_no_later_grant_and_no_message()
     let requests = fx.state.invoice_requests.clone();
     Arc::get_mut(&mut fx.state).unwrap().transport = Arc::new(
         ConnectedStubTransport::new(vec![peer], requests).with_invoice_responder(move |_, amount| {
-            let bolt11 = create_test_bolt11(amount);
+            let bolt11 = create_test_bolt11_with_hash(amount, [0xcc; 32]);
             let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
             Some(konsensus_api::state::InvoiceResponseData {
                 payee_binding: None,
@@ -1730,7 +1728,7 @@ async fn an_invoice_without_an_answer_is_paid_by_no_later_grant_and_no_message()
         }),
     );
     fx.state.peer_ln_pubkeys.lock().await.clear();
-    let pay = |id: &str| json!({"request_id": id, "bolt11": create_test_bolt11(1_000), "max_routing_fee_msat": 0});
+    let pay = |id: &str| json!({"request_id": id, "bolt11": create_test_bolt11_with_hash(1_000, [0xcc; 32]), "max_routing_fee_msat": 0});
     let token = fx.grant(None, GrantTerms::new(20_000)).await;
     fx.wallet.set(UNKNOWN);
     fx.call("POST", "/api/v1/payments/pay", Some(pay("first")), Some(&token)).await;

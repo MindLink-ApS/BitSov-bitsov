@@ -28,6 +28,7 @@ use konsensus_message::wire::{Frame, InvoicePayeeBinding};
 
 use crate::audit::events;
 use crate::error::{ApiError, ObservedTip};
+use crate::handlers::payments::once;
 use crate::handlers::utils::generate_valid_proof;
 use crate::invoice_refusal;
 use crate::membrane::InvoicePayeeRefusal;
@@ -950,18 +951,6 @@ fn pay_admission_invoice<'a>(
         }
         pay_contact_invoice(state, peer_id, bolt11, fee_ceiling_msat).await
     }
-}
-
-/// A contact names the invoice, so it can name one the box has paid by another
-/// way, or may have: that one is not paid with a message either.
-async fn refuse_invoice_paid_before(
-    state: &AppState,
-    invoice: &lightning_invoice::Bolt11Invoice,
-    debit: &Debit,
-) -> Result<(), ApiError> {
-    use crate::handlers::payments::once;
-    let hash = invoice.payment_hash().to_string();
-    once::check_message(state, &hash, debit.operation_id()).await
 }
 
 /// Pay an invoice the contact being paid issued. When the contact's verified
@@ -2007,7 +1996,6 @@ async fn create_payment_proof_via_invoice(
         "invoice payee does not match recipient",
     )
     .await?;
-    refuse_invoice_paid_before(state, &invoice, debit).await?;
 
     if promotion_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
         return Err(admission_refusal(peer_id));
@@ -2028,8 +2016,19 @@ async fn create_payment_proof_via_invoice(
         }
         pay_contact_invoice(state, peer_id, &response.bolt11, fee_limit).await
     };
-    let details = debit.dispatch_message(state, Some(invoice.payment_hash().to_string()), invoice_amount_msat, tip, dispatch)
-        .await?
+    // A contact names the invoice, so it can name one the box has paid before, or
+    // may have, for whatever: that one is not paid again.
+    let message_hash = invoice.payment_hash().to_string();
+    once::take_for_message(state, &message_hash, once::Payer::Message).await?;
+    let dispatched = debit.dispatch_message(state, Some(message_hash.clone()), invoice_amount_msat, tip, dispatch).await;
+    if matches!(
+        dispatched,
+        Ok(Err(LightningError::NotReady | LightningError::PaymentNotDispatched(_)))
+            | Err(ApiError::BudgetExceeded(_) | ApiError::ChainNotReady)
+    ) {
+        once::release(state, &message_hash).await;
+    }
+    let details = dispatched?
         .map_err(|e| match e {
             LightningError::NotReady => ApiError::NotReady,
             LightningError::PaymentNotDispatched(reason) => {
@@ -3969,12 +3968,12 @@ async fn first_contact_admission_at(
         }
         return Err(quote_generation_changed(peer_id));
     }
-    // The quote can be minutes old: what the box paid since counts too.
-    if let Err(refused) = refuse_invoice_paid_before(state, &invoice, debit).await {
+    // What the box paid before is read before this admission is written there too.
+    if let Err(error) = once::read_for_admission(state).await {
         if let Some(r) = readmit.as_ref().and_then(|r| r.reserved.as_ref()) {
             r.released(&peer_id.to_hex());
         }
-        return Err(refused);
+        return Err(error);
     }
     // 4. Record a DispatchUnknown guard from the BOLT11 payment hash BEFORE
     //    dispatching, then pay. This closes the ambiguous-dispatch window (review
@@ -4016,10 +4015,16 @@ async fn first_contact_admission_at(
             return Err(error);
         }
     }
+    // The invoice is claimed, unless the box has paid it before, for whatever.
+    let payer = once::Payer::Admission(charge.operation.as_ref().map(|op| op.id.as_str()));
+    let paid_before = once::take_for_message(state, &bolt11_payment_hash, payer).await.err();
     // Last generation check, before the durable dispatch marker: a reconnect
     // while the journal was written backs out exactly like a wallet refusal.
     let tip_ready = tip.recheck(state).await;
-    if state.transport.connected_since(peer_id).await != quote_generation || tip_ready.is_err() {
+    if state.transport.connected_since(peer_id).await != quote_generation || tip_ready.is_err() || paid_before.is_some() {
+        if paid_before.is_none() {
+            once::release(state, &bolt11_payment_hash).await;
+        }
         super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
         if let Some(operation) = &charge.operation { operation.admission_not_dispatched().await?; }
         super::admission_journal::clear_failed(state, peer_id)?;
@@ -4027,7 +4032,7 @@ async fn first_contact_admission_at(
         if let Some(r) = readmit.as_ref().and_then(|r| r.reserved.as_ref()) {
             r.released(&peer_id.to_hex());
         }
-        return Err(tip_ready.err().unwrap_or_else(|| quote_generation_changed(peer_id)));
+        return Err(paid_before.or(tip_ready.err()).unwrap_or_else(|| quote_generation_changed(peer_id)));
     }
     // No await separates this durable dispatch marker from the guarded wallet
     // call below. Cancellation while admission_started awaited leaves false.
@@ -4055,6 +4060,7 @@ async fn first_contact_admission_at(
         Ok(result) => result,
         Err(error @ ApiError::BudgetExceeded(_)) => {
             super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
+            once::release(state, &bolt11_payment_hash).await;
             if let Some(operation) = &charge.operation { operation.admission_not_dispatched().await?; }
             super::admission_journal::clear_failed(state, peer_id)?;
             lock_admission_ledger(state).clear_tracked(peer_id, &bolt11_payment_hash);
@@ -4067,6 +4073,7 @@ async fn first_contact_admission_at(
         Ok(details) => details,
         Err(LightningError::NotReady) => {
             super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
+            once::release(state, &bolt11_payment_hash).await;
             if let Some(operation) = &charge.operation { operation.admission_not_dispatched().await?; }
             super::admission_journal::clear_failed(state, peer_id)?;
             lock_admission_ledger(state).clear_tracked(peer_id, &bolt11_payment_hash);
@@ -4075,6 +4082,7 @@ async fn first_contact_admission_at(
         }
         Err(LightningError::PaymentNotDispatched(reason)) => {
             super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
+            once::release(state, &bolt11_payment_hash).await;
             if let Some(operation) = &charge.operation { operation.admission_not_dispatched().await?; }
             super::admission_journal::clear_failed(state, peer_id)?;
             lock_admission_ledger(state).clear_tracked(peer_id, &bolt11_payment_hash);

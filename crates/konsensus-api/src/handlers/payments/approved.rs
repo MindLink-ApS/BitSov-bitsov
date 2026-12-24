@@ -90,7 +90,7 @@ pub(crate) async fn read_invoice(
         }
     }
     // Or another record of the box, though the wallet does not.
-    super::once::check(state, &payment_hash, super::once::Payer::Approved(None)).await?;
+    super::once::check(state, &payment_hash).await?;
     // The caller may lower the fee ceiling. The box lowers its own to what the
     // limit for one payment leaves, but not below what an ordinary route may
     // take: such a payment would be signed only to fail.

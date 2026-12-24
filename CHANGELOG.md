@@ -37,9 +37,15 @@ also live on the corresponding GitHub pre-release pages.
   moment.
 - An invoice the box has paid, is paying, or may have paid (an earlier payment
   ended without an answer) is not paid again by any route: an approval on an owner
-  device, `POST /payments/pay` with a paired app or the owner's own key, a message
-  or a sponsor gift. HTTP 409 with `payment_already_made`, `payment_unresolved` or
-  `payment_invoice_used`. Ask the recipient; they can make a new invoice.
+  device, `POST /payments/pay` with a paired app or the owner's own key, a message,
+  an admission or a sponsor gift. HTTP 409 with `payment_already_made`,
+  `payment_unresolved` or `payment_invoice_used` (a message: 400 `not_dispatched`
+  with the same `reason`). Ask the recipient; they can make a new invoice. The box
+  writes down each invoice before it pays it and looks for it by its hash, so this
+  costs the same however many payments there are. No migration. If a record of
+  earlier payments cannot be read, no invoice is paid until it can be
+  (`payment_records_unreadable`, naming the record); no restart is needed. A box
+  restored from its 24 words does not have these records.
 - A node with a fallback Esplora source now switches to it while it runs, not
   only at start. Before, a first source that began to limit requests or stopped
   answering left the wallet not ready until a restart, although the fallback

@@ -155,7 +155,10 @@ impl LightningProvider for Wallet {
         let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
         let hash = invoice.payment_hash().to_string();
         let amount = invoice.amount_milli_satoshis().unwrap();
-        self.dispatch(hash, amount, "cc".repeat(32)).await
+        {
+            let preimage = preimage_of(&hash).unwrap();
+            self.dispatch(hash, amount, preimage).await
+        }
     }
     async fn keysend(
         &self,
@@ -296,7 +299,7 @@ async fn missing_request_id_is_400_and_dispatches_nothing() {
 async fn in_flight_pay_is_202_until_the_backend_settles_it() {
     let wallet = Wallet::new(Mode::InFlight);
     let state = test_state_with_lightning(wallet.clone());
-    let bolt11 = create_test_bolt11(1000);
+    let bolt11 = create_test_bolt11_with_hash(1000, [0xcc; 32]);
     let (status, body) = post(&state, "pay", pay_body("inflight-pay", &bolt11)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_in_flight(&body, "pay", "inflight-pay");
