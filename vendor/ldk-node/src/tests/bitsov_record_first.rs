@@ -150,7 +150,10 @@ async fn stop_after_the_send_with_an_older_channel_manager_stays_pending_until_i
 		1,
 		"a list from before the monitors were applied would call it unsent"
 	);
-	assert!(not_in_flight(&wallet.payment_store, &nodes[0].node.list_recent_payments()).is_empty());
+	// The settle step of the start, on what LDK lists after it was read.
+	let candidates = not_in_flight(&wallet.payment_store, &nodes[0].node.list_recent_payments());
+	assert!(candidates.is_empty());
+	settle_not_in_flight(&wallet.payment_store, &wallet.logger, candidates);
 	assert_eq!(status(&wallet, hash), Some(PaymentStatus::Pending));
 
 	// LDK closes the channel of an outdated channel manager; the payee claims on chain.
@@ -171,14 +174,51 @@ async fn stop_after_the_send_with_an_older_channel_manager_stays_pending_until_i
 	mine_transaction(&nodes[0], &commitment);
 	mine_transaction(&nodes[0], &claim);
 
-	assert!(not_in_flight(&wallet.payment_store, &nodes[0].node.list_recent_payments()).is_empty());
+	// The same step at a start while the end still waits in an event.
+	let candidates = not_in_flight(&wallet.payment_store, &nodes[0].node.list_recent_payments());
+	assert!(candidates.is_empty());
 	let receive = handler(&wallet);
 	for event in nodes[0].node.get_and_clear_pending_events() {
 		receive.handle_event(event).await.unwrap();
 	}
+	settle_not_in_flight(&wallet.payment_store, &wallet.logger, candidates);
 	assert_eq!(status(&wallet, hash), Some(PaymentStatus::Succeeded));
 	nodes[0].node.get_and_clear_pending_msg_events();
 	nodes[0].chain_monitor.added_monitors.lock().unwrap().clear();
+}
+
+/// The record of a payment that was made cannot be written once. LDK hands over the event again and
+/// the record is written then, so after a stop the start finds the payment paid. LDK does not list
+/// it any more: a record left pending on disk would be set to failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paid_record_that_could_not_be_written_once_is_never_failed() {
+	let (dir, builder, _log) = setup();
+	let node = builder.build_with_fs_store().unwrap();
+	let preimage = PaymentPreimage([15; 32]);
+	let hash = PaymentHash(sha256::Hash::hash(&preimage.0).to_byte_array());
+	record_then_send(&node.payment_store, &node.logger, payment(hash), || Ok(())).unwrap();
+
+	// A directory where the record's file belongs: the write fails.
+	let file = dir
+		.path()
+		.join("fs_store")
+		.join(crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE)
+		.join(crate::hex_utils::to_string(&hash.0));
+	let aside = dir.path().join("aside");
+	std::fs::rename(&file, &aside).unwrap();
+	std::fs::create_dir_all(file.join("in the way")).unwrap();
+	let events = handler(&node);
+	assert!(events.handle_event(sent(preimage, hash)).await.is_err(), "LDK keeps the event");
+	std::fs::remove_dir_all(&file).unwrap();
+	std::fs::rename(&aside, &file).unwrap();
+	events.handle_event(sent(preimage, hash)).await.unwrap();
+	save_channel_manager(&node);
+	drop((events, node));
+
+	let node = builder.build_with_fs_store().unwrap();
+	assert!(node.channel_manager.list_recent_payments().is_empty());
+	node.settle_payments_not_in_flight(&handler(&node));
+	assert_eq!(status(&node, hash), Some(PaymentStatus::Succeeded));
 }
 
 /// An end waits in an event that cannot be handled at start. Another payment that LDK does not

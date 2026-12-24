@@ -1150,6 +1150,12 @@ written (`DataStore::replace_if_unchanged`), so an end event is never overwritte
 no route gives `Failed`, an invalid amount puts the earlier record back, and
 `DuplicatePayment` stays `Pending` for LDK's own events to settle.
 
+`DataStore::update` and `DataStore::insert_or_update` write the changed object
+before they change it in memory. Upstream changes memory first: when the write of
+a paid payment failed once, the replayed `PaymentSent` found nothing to do and was
+dropped. The record then stayed `Pending` on disk only, and the start rule below
+would have set a paid payment to `Failed`.
+
 Such records carry `PaymentDetails::recorded_before_send` (TLV 9, odd, written
 only when set; older readers skip it, older records do not have it). At start,
 `Node::settle_payments_not_in_flight` sets a marked `Pending` payment to `Failed`
@@ -1170,3 +1176,4 @@ Files: `payment/outbound.rs` (new), `payment/{bolt11,spontaneous,store,mod}.rs`,
 `data_store.rs`, `builder.rs`, `lib.rs`, `tests/bitsov_record_first.rs`.
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_record_first
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib data_store
