@@ -19,6 +19,9 @@ also live on the corresponding GitHub pre-release pages.
 - `GET /api/v1/pair/grant` reports what the box may still spend over all its apps
   as `box_room` (ten minutes, day and week, msat), and `GET /api/v1/pair` beside
   what each app has left of its own. Advertised as `box_spend_total_v1`.
+- A spend grant approved on an owner device is held to the `[spend]` amounts, as
+  a weekly budget is: at most the daily bound in all and the per-payment bound a
+  payment. Before, only its breakers were.
 - A node with a fallback Esplora source now switches to it while it runs, not
   only at start. Before, a first source that began to limit requests or stopped
   answering left the wallet not ready until a restart, although the fallback

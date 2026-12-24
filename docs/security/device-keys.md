@@ -238,9 +238,9 @@ candidates and hangups, including a call's closing signal, stay within the
 non-call cap.
 
 Owner-device `spend_grant` approvals show and sign the per-payment value in
-the request. Omitting it signs the budget. The node does not narrow that
-value to 6,000 msat before the signature, and it still refuses a value above
-the budget. Messages then apply the 6 sat cap at reservation. A grant already
+the request. Omitting it signs the budget, or the box's per-payment bound
+(`[spend]`) where that is lower. The node does not narrow that value to 6,000
+msat before the signature, and it refuses a value above either. Messages then apply the 6 sat cap at reservation. A grant already
 stored at 6,000 msat keeps that as its call limit until it is issued again.
 `GET /api/v1/pair/grant` reports the signed value as `per_call_max_msat`, the
 non-call cap as `message_per_payment_max_msat`, and the call cap as

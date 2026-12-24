@@ -187,9 +187,15 @@ POST /pair/approval-request
 {"kind":"spend_grant","terms":{"budget_msat":100000,"per_call_max_msat":10000,"window_secs":600}}
 ```
 
-Spend terms use the console's normalized budget/per-call/window limits and
-conservative default circuit breakers (the 10-minute amount follows
-`[spend] breaker_sats_per_10_minutes` when set). An optional `recipient` is a 64-hex
+Spend terms use the console's normalized window limits and conservative default
+circuit breakers (the 10-minute amount follows
+`[spend] breaker_sats_per_10_minutes` when set). The amounts are held to
+`[spend]` as well: `budget_msat` is at most the box's daily bound and
+`per_call_max_msat` at most its per-payment bound (2,500 sats each by default),
+or the request is refused with HTTP 400 before anybody signs. Without
+`per_call_max_msat` the highest allowed value is filled in and signed. A grant
+approved under higher bounds is lowered to the ones in effect at the next start.
+An optional `recipient` is a 64-hex
 node id; when present, that recipient is the exclusive payee and its cap is
 the total budget. A request cannot customize breakers, authorize liquidity
 fees, grant other scopes, or specify multiple recipients.

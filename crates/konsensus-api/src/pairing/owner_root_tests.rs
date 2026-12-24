@@ -2025,7 +2025,7 @@ fn spend_grant_under(bounds: SpendBounds) -> Fixture {
     let f = Fixture::with_bounds(false, "console", bounds);
     let op = f
         .ask(ApprovalRequest::SpendGrant {
-            budget_msat: 25_000_000,
+            budget_msat: 2_500_000,
             per_call_max_msat: Some(2_500_000),
             window_secs: 3_600,
             recipient: None,
@@ -2520,5 +2520,68 @@ fn payments_messages_and_calls_share_the_box_bounds() {
                 assert_eq!(reason(1), None, "{bounds:?}");
             }
         }
+    }
+}
+
+/// A spend grant is asked for inside the `[spend]` amounts, as a weekly budget
+/// is, and what is signed names the number the box will hold it to.
+#[test]
+fn a_spend_grant_outside_the_spend_amounts_is_refused() {
+    for (bounds, daily, per_payment) in
+        [(SpendBounds::default(), 2_500_000, 2_500_000), (beta(), 25_000_000, 6_010_000)]
+    {
+        let f = Fixture::with_bounds(false, "console", bounds);
+        let grant = |budget_msat, per_call_max_msat| {
+            f.ask(ApprovalRequest::SpendGrant { budget_msat, per_call_max_msat, window_secs: 3_600, recipient: None })
+        };
+        for (budget, per_call) in [(daily + 1, Some(1_000)), (100_000_000_000, None), (daily, Some(per_payment + 1))] {
+            assert!(
+                matches!(grant(budget, per_call), Err(PairingError::Malformed(_))),
+                "{budget} {per_call:?} under {bounds:?}"
+            );
+        }
+        let op = grant(daily, None).unwrap();
+        assert!(op.approval_message.contains(&format!("\nper_call_max_msat:{per_payment}\n")), "{}", op.approval_message);
+        f.approve(&op).unwrap();
+        let view = f.svc.grant_view_for(&f.requester.client_id).unwrap();
+        assert_eq!((view.budget_msat, view.per_call_max_msat), (daily, per_payment));
+        assert!(grant(daily, Some(per_payment)).is_ok());
+    }
+}
+
+/// A grant approved under higher bounds, or before there were any for it, is
+/// held to the ones in effect from the next start on. It is not voided, and
+/// once it was used under them a later raise does not give it more back.
+#[test]
+fn a_spend_grant_is_held_to_the_amounts_in_effect() {
+    let f = Fixture::with_bounds(false, "console", beta());
+    let op = f
+        .ask(ApprovalRequest::SpendGrant {
+            budget_msat: 25_000_000,
+            per_call_max_msat: Some(6_010_000),
+            window_secs: 3_600,
+            recipient: Some("aa".repeat(32)),
+        })
+        .unwrap();
+    f.approve(&op).unwrap();
+    f.persist();
+    let (client, epoch) = (f.requester.client_id.clone(), f.requester.epoch);
+    let lowered = SpendBounds::from_sats(Some(100), Some(500), Some(800), Some(300)).unwrap();
+    for (id, bounds) in [("lowered", lowered), ("raised", beta())] {
+        let svc = open_with(f.dir.path(), false, bounds);
+        let view = svc.grant_view_for(&client).expect("the approval still counts");
+        assert_eq!((view.budget_msat, view.per_call_max_msat), (500_000, 100_000), "{bounds:?}");
+        let pay = |msat| {
+            svc.reserve_payment(&client, epoch, vec![Charge { recipient: "aa".repeat(32), amount_msat: msat }], vec![])
+        };
+        let call = |msat| {
+            let terms = crate::spend_budget::CallSpendTerms::new(&"aa".repeat(32), id, msat, 0, 1).unwrap();
+            svc.reserve_call_spend(&client, epoch, terms, 100_000_000)
+        };
+        // It pays messages and calls only, as before.
+        assert_eq!(pay(1).unwrap_err(), BudgetRefusal::MessagingGrant);
+        assert_eq!(call(100_001).unwrap_err(), BudgetRefusal::PerCall { max_msat: 100_000 });
+        let hold = call(100_000).unwrap();
+        svc.close_call_spend(&hold).unwrap();
     }
 }

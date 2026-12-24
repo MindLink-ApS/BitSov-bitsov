@@ -642,8 +642,8 @@ value of zero or above it refuses to load, as does an unknown key.
 
 | Key | Default | Hard maximum | Bounds |
 |---|---|---|---|
-| `max_per_payment_sats` | 2,500 | 6,010 | `per_call_max_msat` of a weekly budget |
-| `max_daily_sats` | 2,500 | 25,000 | `daily_msat` of a weekly budget |
+| `max_per_payment_sats` | 2,500 | 6,010 | `per_call_max_msat` of a weekly budget and of a spend grant an owner device approves |
+| `max_daily_sats` | 2,500 | 25,000 | `daily_msat` of a weekly budget and `budget_msat` of a spend grant an owner device approves |
 | `max_weekly_sats` | 17,500 | 25,000 | `weekly_msat` of a weekly budget |
 | `breaker_sats_per_10_minutes` | 1,000 | 12,100 | the 10-minute breaker of spend grants and weekly budgets an owner device approves |
 | `allow_on_mainnet` | `false` | – | must be `true` for raised bounds (any bound above its default) on a node that is not on signet, testnet or regtest; bounds set below their defaults need nothing |
@@ -685,6 +685,8 @@ weekly budget or a device-approved grant is tightened at start to the one in
 effect where that is lower, also when it was stored above what is allowed
 now; a grant approved under an earlier, lower raise keeps its lower breaker
 after a further raise. A stored breaker never lifts a limit.
+The budget and per-payment amount of a device-approved spend grant are lowered at
+start in the same way.
 
 When a `[spend]` section leaves the ten-minute breaker below the per-payment
 maximum, the node logs one warning line at start: a payment between the two

@@ -1541,10 +1541,16 @@ impl PairingService {
         // earlier, the stricter breaker applies from this start on, also to
         // one stored above what the config allows now. A stored breaker never
         // lifts anything and is never the reason an approval stops counting.
+        // The amounts of a spend grant are lowered the same way; a weekly
+        // budget keeps its signed ones and is held to the bounds at each payment.
         {
             let mut inner = self.lock_without_cleanup();
             for grant in inner.file.grants.iter_mut().filter(|g| g.owner_approval.is_some()) {
+                let weekly = grant.granted_by == allowance::ALLOWANCE_GRANTED_BY;
                 if let Some(budget) = grant.budget.as_mut() {
+                    if !weekly {
+                        budget.lower_to(bounds.daily_msat(), bounds.per_payment_msat(bounds.daily_msat()));
+                    }
                     if let Some(tight) = bounds.tightened(&budget.breakers) {
                         budget.breakers = tight;
                     }

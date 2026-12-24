@@ -454,6 +454,13 @@ impl GrantBudget {
         }
     }
 
+    /// Lower the budget and the per-payment maximum to these, where they are
+    /// higher. What was used stays used.
+    pub(crate) fn lower_to(&mut self, budget_msat: u64, per_payment_msat: u64) {
+        self.budget_msat = self.budget_msat.min(budget_msat);
+        self.per_call_max_msat = self.per_call_max_msat.min(per_payment_msat);
+    }
+
     /// An empty relation grant; envelopes are added by [`Self::open_envelope`].
     pub fn relations() -> Self {
         Self {
