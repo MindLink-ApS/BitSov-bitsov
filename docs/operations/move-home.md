@@ -7,9 +7,11 @@
 >
 > - **To leave now:** keep both boxes online and close each channel through the owner API
 >   (`POST /api/v1/payments/close-channel`), wait until the close has confirmed, then send with
->   `POST /api/v1/payments/send-onchain`. After six blocks with no channel left, `move-home` itself works.
-> - **Already stuck?** Do not delete the journal and do not restore an old copy of the folder. Ask the other
->   side of each channel to close it from their node; then run the same `move-home` command again.
+>   `POST /api/v1/payments/send-onchain`. `move-home` itself works once no channel and no unfinished close is left.
+> - **Already stuck?** Do not delete the journal and do not restore an old copy of the folder. Run the same
+>   `move-home` command again and leave it running, so that your side is online (its own close still fails).
+>   Then ask the other side of each channel to close it from their node. If your side is offline when they
+>   close, it can become a one-sided close, and money can be locked for up to about two weeks.
 >
 > A fix is being prepared.
 
