@@ -1177,3 +1177,31 @@ Files: `payment/outbound.rs` (new), `payment/{bolt11,spontaneous,store,mod}.rs`,
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_record_first
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib data_store
+
+## Fee ceiling
+
+Upstream uses any fee estimate the chain source returns. Here every estimate is
+held to `Config::max_fee_rate_sat_per_vb` (default 300), in one place:
+`fee_estimator.rs`.
+
+- `funding_rate` (quotes, priced and JIT opens) and the new `wallet_rate` (sends,
+  policy-less funding, splices) refuse a rate above the ceiling with
+  `Error::FeeRateAboveCeiling`, and an old estimate. On mainnet they also refuse a
+  missing one; a test network without estimates keeps the upstream fallback.
+- `estimate_fee_rate`, which LDK calls, lowers the rate instead, because LDK
+  cannot be refused. `OutputSpendingFee` (the sweeper) uses the ceiling. Fees
+  agreed with a peer use the ceiling but never less than 300.
+  `UrgentOnChainSweep` and `MaximumFeeEstimate` are untouched: they pay for
+  penalties, HTLC claims and commitment bumps.
+- `Node::open_channel` pins a checked policy before it dials the peer, as
+  `open_channel_with_funding_policy` already did.
+- `Wallet::send_with_fee_limit` refuses a fee above the caller's limit, or above a
+  tenth of the amount, before signing (`Error::OnchainFeeAboveLimit`). It can
+  preview: the PSBT is built and dropped, its change address freed.
+- `Node::{channel_funding_policy, onchain_transaction_fee_sats}` report what an
+  open or send paid.
+
+Files: `fee_estimator.rs`, `wallet/mod.rs`, `wallet/money_tests.rs`, `error.rs`,
+`config.rs`, `builder.rs`, `lib.rs`, `payment/onchain.rs`.
+
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib -- fee_estimator bitsov_money_tests

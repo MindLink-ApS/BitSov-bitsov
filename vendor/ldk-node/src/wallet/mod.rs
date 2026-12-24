@@ -50,7 +50,7 @@ pub use local_spends::LocalSpendReservation;
 use persist::KVStoreWalletPersister;
 
 use crate::config::Config;
-use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
+use crate::fee_estimator::{ConfirmationTarget, OnchainFeeEstimator};
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
 use crate::payment::store::ConfirmationStatus;
 use crate::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
@@ -77,6 +77,22 @@ enum Abandoner {
 	/// The rollback of a reservation whose durable writes failed. That
 	/// attempt never reached the broadcaster, so its retries never resume.
 	Rollback,
+}
+
+/// Without the owner's own limit, a send pays at most one tenth of its amount in fees.
+const MAX_FEE_SHARE_OF_AMOUNT: u64 = 10;
+
+/// What an on-chain send cost, or would cost.
+#[derive(Clone, Copy, Debug)]
+pub struct OnchainSend {
+    /// The transaction handed to the broadcaster; `None` for a preview.
+    pub txid: Option<Txid>,
+    /// The exact miner fee.
+    pub fee_sats: u64,
+    /// The rate the transaction was built at.
+    pub fee_rate: FeeRate,
+    /// The most this send may pay: the owner's limit, or the share of the amount.
+    pub allowed_fee_sats: u64,
 }
 
 pub(crate) enum OnchainSendAmount {
@@ -314,7 +330,7 @@ impl Wallet {
 		confirmation_target: ConfirmationTarget,
 		locktime: LockTime,
 	) -> Result<Transaction, Error> {
-		let fee_rate = self.fee_estimator.estimate_fee_rate(confirmation_target);
+		let fee_rate = self.fee_estimator.wallet_rate(confirmation_target)?;
 		self.create_funding_with_policy(output_script, amount, fee_rate, None, locktime)
 	}
 
@@ -884,21 +900,45 @@ impl Wallet {
 			.map_err(|_| Error::InvalidAddress)
 	}
 
-	#[allow(deprecated)]
 	pub(crate) fn send_to_address(
 		&self,
 		address: &bitcoin::Address,
 		send_amount: OnchainSendAmount,
 		fee_rate: Option<FeeRate>,
 	) -> Result<Txid, Error> {
+		self.send_with_fee_limit(address, send_amount, fee_rate, None, false)?
+			.txid
+			.ok_or(Error::WalletOperationFailed)
+	}
+
+	/// The miner fee of a transaction this wallet knows with all its inputs.
+	pub(crate) fn transaction_fee_sats(&self, txid: Txid) -> Option<u64> {
+		let wallet = self.inner.lock().unwrap();
+		let tx = wallet.get_tx(txid)?.tx_node.tx;
+		wallet.calculate_fee(&tx).ok().map(|fee| fee.to_sat())
+	}
+
+	/// Send with the fee held to `max_fee_sats` or, without it, to one tenth of the
+	/// amount. `preview` builds the same transaction, reports its fee and signs,
+	/// reserves and broadcasts nothing.
+	#[allow(deprecated)]
+	pub(crate) fn send_with_fee_limit(
+		&self,
+		address: &bitcoin::Address,
+		send_amount: OnchainSendAmount,
+		fee_rate: Option<FeeRate>,
+		max_fee_sats: Option<u64>,
+		preview: bool,
+	) -> Result<OnchainSend, Error> {
 		self.parse_and_validate_address(&address)?;
 
 		// Use the set fee_rate or default to fee estimation.
-		let confirmation_target = ConfirmationTarget::OnchainPayment;
-		let fee_rate =
-			fee_rate.unwrap_or_else(|| self.fee_estimator.estimate_fee_rate(confirmation_target));
+		let fee_rate = match fee_rate {
+			Some(rate) => rate,
+			None => self.fee_estimator.wallet_rate(ConfirmationTarget::OnchainPayment)?,
+		};
 
-		let tx = {
+		let (tx, fee_sats, allowed_fee_sats) = {
 			let mut locked_wallet = self.inner.lock().unwrap();
 
 			// Prepare the tx_builder. We properly check the reserve requirements (again) further down.
@@ -1052,6 +1092,30 @@ impl Wallet {
 				_ => {}
 			}
 
+			let fee_sats = psbt.fee().map_err(|_| Error::OnchainTxCreationFailed)?.to_sat();
+			let script = address.script_pubkey();
+			let sent_sats: u64 = psbt
+				.unsigned_tx
+				.output
+				.iter()
+				.filter(|out| out.script_pubkey == script)
+				.map(|out| out.value.to_sat())
+				.sum();
+			let allowed_fee_sats = max_fee_sats.unwrap_or(sent_sats / MAX_FEE_SHARE_OF_AMOUNT);
+			// A preview shows a fee that a send would refuse only for its share.
+			if fee_sats > allowed_fee_sats && !(preview && max_fee_sats.is_none()) {
+				locked_wallet.cancel_tx(&psbt.unsigned_tx);
+				return Err(Error::OnchainFeeAboveLimit {
+					fee_sats,
+					sat_per_vb: fee_rate.to_sat_per_kwu().div_ceil(250),
+					limit_sats: allowed_fee_sats,
+				});
+			}
+			if preview {
+				locked_wallet.cancel_tx(&psbt.unsigned_tx);
+				return Ok(OnchainSend { txid: None, fee_sats, fee_rate, allowed_fee_sats });
+			}
+
 			match locked_wallet.sign(&mut psbt, SignOptions::default()) {
 				Ok(finalized) => {
 					if !finalized {
@@ -1073,7 +1137,7 @@ impl Wallet {
 				&tx,
 				local_spends::SpendKind::Onchain,
 			)?;
-			tx
+			(tx, fee_sats, allowed_fee_sats)
 		};
 
 		let txid = tx.compute_txid();
@@ -1109,7 +1173,7 @@ impl Wallet {
 			}
 		}
 
-		Ok(txid)
+		Ok(OnchainSend { txid: Some(txid), fee_sats, fee_rate, allowed_fee_sats })
 	}
 
 	pub(crate) fn select_confirmed_utxos(

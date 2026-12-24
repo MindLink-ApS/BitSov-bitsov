@@ -6,13 +6,29 @@
 // accordance with one or both of these licenses.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
-use bitcoin::FeeRate;
+use bitcoin::{FeeRate, Network};
 use lightning::chain::chaininterface::{
 	ConfirmationTarget as LdkConfirmationTarget, FeeEstimator as LdkFeeEstimator,
 	FEERATE_FLOOR_SATS_PER_KW,
 };
+
+use crate::logger::{log_warn, LdkLogger, Logger};
+use crate::Error;
+
+/// BITSOV-PATCH: the most this node pays per vbyte when it chooses the fee itself,
+/// unless the owner sets another ceiling. Six-block estimates on busy mainnet days
+/// have been around 50 to 200 sat/vB; only a few extreme days went above 300, and
+/// a wrong estimate is typically in the thousands.
+pub const DEFAULT_MAX_FEE_RATE_SAT_PER_VB: u64 = 300;
+
+const DEFAULT_MAX_RATE: FeeRate = FeeRate::from_sat_per_kwu(DEFAULT_MAX_FEE_RATE_SAT_PER_VB * 250);
+
+// Rounded up. `FeeRate`'s own conversion overflows on the largest estimate a source can send.
+fn sat_per_vb(rate: FeeRate) -> u64 {
+    rate.to_sat_per_kwu().div_ceil(250)
+}
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(crate) enum ConfirmationTarget {
@@ -36,6 +52,9 @@ impl From<LdkConfirmationTarget> for ConfirmationTarget {
 
 pub(crate) struct OnchainFeeEstimator {
 	funding_max_age_secs: u64,
+	max_rate: FeeRate,
+	mainnet: bool,
+	logger: Option<Arc<Logger>>,
 	fee_rate_cache: RwLock<HashMap<ConfirmationTarget, FeeRate>>,
 	updated_at: RwLock<Option<std::time::Instant>>,
 	funding_targets: RwLock<HashSet<ConfirmationTarget>>,
@@ -60,13 +79,61 @@ impl OnchainFeeEstimator {
 		let fee_rate_cache = RwLock::new(HashMap::new());
 		Self {
 			funding_max_age_secs: fee_refresh_interval_secs.saturating_mul(2).max(900),
+			max_rate: DEFAULT_MAX_RATE,
+			mainnet: false,
+			logger: None,
 			fee_rate_cache,
 			updated_at: RwLock::new(None),
 			funding_targets: RwLock::new(HashSet::new()),
 		}
 	}
 
-	pub(crate) fn funding_rate(&self, target: ConfirmationTarget) -> Result<FeeRate, crate::Error> {
+	pub(crate) fn with_ceiling(
+		mut self, max_sat_per_vb: u64, network: Network, logger: Arc<Logger>,
+	) -> Self {
+		self.max_rate = FeeRate::from_sat_per_vb(max_sat_per_vb).unwrap_or(FeeRate::MAX);
+		self.mainnet = network == Network::Bitcoin;
+		self.logger = Some(logger);
+		self
+	}
+
+	/// The rate for a transaction this wallet builds when the owner named none: a
+	/// fresh estimate, never above the ceiling. Only a test network whose source has
+	/// no estimate for `target` falls back to the built-in rate.
+	pub(crate) fn wallet_rate(&self, target: ConfirmationTarget) -> Result<FeeRate, Error> {
+		match self.funding_rate(target) {
+			Err(Error::FeerateEstimationUpdateFailed)
+				if !self.mainnet && !self.funding_targets.read().unwrap().contains(&target) =>
+			{
+				Ok(self.estimate_fee_rate(target))
+			},
+			result => result,
+		}
+	}
+
+	/// The ceiling for a fee LDK asks for on its own, where refusing is not possible.
+	/// The rate is lowered to it and the transaction still goes out.
+	fn automatic_ceiling(&self, target: ConfirmationTarget) -> FeeRate {
+		use LdkConfirmationTarget as Ldk;
+		match target {
+			// Penalties, HTLC claims and the bump that gets a one-sided close mined race a
+			// deadline: a low fee loses the money. MaximumFeeEstimate is also LDK's own
+			// limit on exposure. Neither is held back.
+			ConfirmationTarget::Lightning(Ldk::UrgentOnChainSweep | Ldk::MaximumFeeEstimate) => {
+				FeeRate::MAX
+			},
+			// Coins only this node can spend, with no deadline, offered again at every block.
+			ConfirmationTarget::OnchainPayment
+			| ConfirmationTarget::ChannelFunding
+			| ConfirmationTarget::Lightning(Ldk::OutputSpendingFee) => self.max_rate,
+			// Agreed with the channel peer (commitment and cooperative-close fees). An owner's
+			// low ceiling must not make the peer refuse them and close the channel by force.
+			ConfirmationTarget::Lightning(_) => self.max_rate.max(DEFAULT_MAX_RATE),
+		}
+	}
+
+	/// A fresh estimate from the chain source, never above the ceiling.
+	pub(crate) fn funding_rate(&self, target: ConfirmationTarget) -> Result<FeeRate, Error> {
 		let cache = self.fee_rate_cache.read().unwrap();
 		if self
 			.updated_at
@@ -74,17 +141,28 @@ impl OnchainFeeEstimator {
 			.unwrap()
 			.is_none_or(|time| time.elapsed().as_secs() > self.funding_max_age_secs)
 		{
-			return Err(crate::Error::FeerateEstimationUpdateFailed);
+			return Err(Error::FeerateEstimationUpdateFailed);
 		}
 		if !self.funding_targets.read().unwrap().contains(&target) {
-			return Err(crate::Error::FeerateEstimationUpdateFailed);
+			return Err(Error::FeerateEstimationUpdateFailed);
 		}
 		let rate = cache
 			.get(&target)
-			.ok_or(crate::Error::FeerateEstimationUpdateFailed)?;
-		Ok(FeeRate::from_sat_per_kwu(
-			rate.to_sat_per_kwu().max(FEERATE_FLOOR_SATS_PER_KW as u64),
-		))
+			.ok_or(Error::FeerateEstimationUpdateFailed)?;
+		let rate =
+			FeeRate::from_sat_per_kwu(rate.to_sat_per_kwu().max(FEERATE_FLOOR_SATS_PER_KW as u64));
+		if rate > self.max_rate {
+			return Err(Error::FeeRateAboveCeiling {
+				sat_per_vb: sat_per_vb(rate),
+				ceiling_sat_per_vb: sat_per_vb(self.max_rate),
+			});
+		}
+		Ok(rate)
+	}
+
+	#[cfg(test)]
+	pub(crate) fn age_estimates(&self, age: std::time::Duration) {
+		*self.updated_at.write().unwrap() = Some(std::time::Instant::now() - age);
 	}
 
 	#[cfg(test)]
@@ -102,6 +180,21 @@ impl OnchainFeeEstimator {
 		fee_rate_cache_update: HashMap<ConfirmationTarget, FeeRate>,
 		funding_targets: HashSet<ConfirmationTarget>,
 	) -> bool {
+		if let Some(logger) = &self.logger {
+			let highest = funding_targets
+				.iter()
+				.filter(|target| self.automatic_ceiling(**target) < FeeRate::MAX)
+				.filter_map(|target| fee_rate_cache_update.get(target))
+				.max();
+			if let Some(rate) = highest.filter(|rate| **rate > self.max_rate) {
+				log_warn!(
+					logger,
+					"The chain source estimates {} sat/vB, above this node's fee ceiling of {} sat/vB: sends and channel opens without a named rate are refused; sweeps of closed channels go out at the ceiling",
+					sat_per_vb(*rate),
+					sat_per_vb(self.max_rate)
+				);
+			}
+		}
 		let mut locked_fee_rate_cache = self.fee_rate_cache.write().unwrap();
 		*self.updated_at.write().unwrap() = Some(std::time::Instant::now());
 		*self.funding_targets.write().unwrap() = funding_targets;
@@ -134,6 +227,7 @@ impl FeeEstimator for OnchainFeeEstimator {
 				.to_sat_per_kwu()
 				.max(FEERATE_FLOOR_SATS_PER_KW as u64),
 		)
+		.min(self.automatic_ceiling(confirmation_target))
 	}
 }
 
@@ -367,5 +461,70 @@ mod funding_tests {
 				rate
 			);
 		}
+	}
+
+	fn all_targets_at(sat_per_vb: u64) -> HashMap<ConfirmationTarget, FeeRate> {
+		get_all_conf_targets()
+			.map(|target| (target, FeeRate::from_sat_per_kwu(sat_per_vb.saturating_mul(250))))
+			.into_iter()
+			.collect()
+	}
+
+	/// Where nobody can be asked: a sweep of our own coins and the fees agreed with a
+	/// peer go out at the ceiling, and a claim that races a deadline is not held back.
+	#[test]
+	fn automatic_fees_are_lowered_to_the_ceiling_except_urgent_claims() {
+		use LdkConfirmationTarget as Ldk;
+		let dir = tempfile::tempdir().unwrap();
+		for (ceiling, sweep, with_peer) in [(300, 300, 300), (20, 20, 300), (1_000, 1_000, 1_000)] {
+			let mut config = crate::config::default_config();
+			config.network = Network::Regtest;
+			config.max_fee_rate_sat_per_vb = ceiling;
+			let mut builder = crate::Builder::from_config(config);
+			builder.set_storage_dir_path(
+				dir.path().join(ceiling.to_string()).to_str().unwrap().into(),
+			);
+			let node = builder.build().unwrap();
+			let estimator = &node.fee_estimator;
+			estimator.set_test_fee_rate_cache(all_targets_at(5_000));
+			for (target, sat_per_vb) in [
+				(Ldk::OutputSpendingFee, sweep),
+				(Ldk::ChannelCloseMinimum, with_peer),
+				(Ldk::NonAnchorChannelFee, with_peer),
+				(Ldk::AnchorChannelFee, with_peer),
+				(Ldk::MinAllowedAnchorChannelRemoteFee, with_peer),
+				(Ldk::MinAllowedNonAnchorChannelRemoteFee, with_peer),
+				(Ldk::UrgentOnChainSweep, 5_000),
+				(Ldk::MaximumFeeEstimate, 5_000),
+			] {
+				assert_eq!(
+					estimator.get_est_sat_per_1000_weight(target),
+					sat_per_vb * 250,
+					"{target:?} with a ceiling of {ceiling} sat/vB"
+				);
+			}
+			// An ordinary day is untouched.
+			estimator.set_test_fee_rate_cache(all_targets_at(12));
+			assert_eq!(estimator.get_est_sat_per_1000_weight(Ldk::OutputSpendingFee), 12 * 250);
+			// The largest number a source can send is refused like any other.
+			estimator.set_test_fee_rate_cache(all_targets_at(u64::MAX));
+			assert!(matches!(
+				estimator.wallet_rate(ConfirmationTarget::OnchainPayment),
+				Err(Error::FeeRateAboveCeiling { .. })
+			));
+		}
+	}
+
+	/// Mainnet never pays a made-up rate. A test network without estimates still works.
+	#[test]
+	fn only_a_test_network_falls_back_to_a_built_in_rate() {
+		let mut estimator = OnchainFeeEstimator::new(600);
+		let target = ConfirmationTarget::OnchainPayment;
+		assert_eq!(estimator.wallet_rate(target).unwrap().to_sat_per_kwu(), 5000);
+		estimator.mainnet = true;
+		assert!(matches!(
+			estimator.wallet_rate(target),
+			Err(Error::FeerateEstimationUpdateFailed)
+		));
 	}
 }

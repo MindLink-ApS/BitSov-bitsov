@@ -1247,9 +1247,13 @@ fn build_with_store_internal(
 		},
 		_ => None,
 	}.unwrap_or_default();
-	let fee_estimator = Arc::new(OnchainFeeEstimator::new(
-		background_sync.fee_rate_cache_update_interval_secs,
-	));
+	let fee_estimator = Arc::new(
+		OnchainFeeEstimator::new(background_sync.fee_rate_cache_update_interval_secs).with_ceiling(
+			config.max_fee_rate_sat_per_vb,
+			config.network,
+			Arc::clone(&logger),
+		),
+	);
 
 	let payment_store = match io::utils::read_payments(Arc::clone(&kv_store), Arc::clone(&logger)) {
 		Ok(payments) => Arc::new(PaymentStore::new(

@@ -13,6 +13,7 @@ use lightning::chain::chaininterface::BroadcasterInterface;
 use lightning::io;
 use lightning::util::persist::{KVStore, KVStoreSync};
 
+use crate::fee_estimator::FeeEstimator;
 use crate::io::test_utils::InMemoryStore;
 use crate::types::DynStore;
 
@@ -191,6 +192,10 @@ fn node(dir: &std::path::Path) -> crate::Node {
 }
 
 fn fund(wallet: &Wallet) {
+    fund_with(wallet, 150_000);
+}
+
+fn fund_with(wallet: &Wallet, coin_sats: u64) {
 	let address = wallet.get_new_address().unwrap();
 	let tx = Transaction {
 		version: bitcoin::transaction::Version::TWO,
@@ -203,7 +208,7 @@ fn fund(wallet: &Wallet) {
 		}],
 		output: vec![
 			TxOut {
-				value: Amount::from_sat(150_000),
+				value: Amount::from_sat(coin_sats),
 				script_pubkey: address.script_pubkey()
 			};
 			2
@@ -2912,4 +2917,155 @@ fn move_home_replay_refuses_conflicted_or_replaced_inputs() {
 			);
 		}
 	}
+}
+
+/// The chain source says `sat_per_vb` for the two targets this wallet pays at.
+fn estimates(node: &crate::Node, sat_per_vb: u64) {
+    node.fee_estimator.set_test_fee_rate_cache(
+        [
+            ConfirmationTarget::OnchainPayment,
+            ConfirmationTarget::ChannelFunding,
+        ]
+        .map(|target| (target, FeeRate::from_sat_per_kwu(sat_per_vb * 250)))
+        .into_iter()
+        .collect(),
+    );
+}
+
+fn exact(amount_sats: u64) -> OnchainSendAmount {
+    OnchainSendAmount::ExactRetainingReserve {
+        amount_sats,
+        cur_anchor_reserve_sats: 0,
+    }
+}
+
+/// 5,000 sat/vB is a mistake or a lie. Nothing is signed at it, and the refusal
+/// names the rate, the fee and the ceiling.
+#[test]
+fn an_absurd_estimate_is_never_paid_by_a_send_or_a_channel_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path());
+    fund_with(&node.wallet, 5_000_000);
+    estimates(&node, 5_000);
+    let address = node.wallet.get_new_address().unwrap();
+    let send = node.wallet.send_to_address(&address, exact(50_000), None);
+    let open = small_funding(&node.wallet).map(|tx| tx.compute_txid());
+    for (what, result) in [("send", send), ("open", open)] {
+        let refusal = result.map_or_else(|error| error.to_string(), |_| "signed".into());
+        assert_eq!(
+			refusal,
+			"The chain source's fee estimate is 5000 sat/vB, about 705000 sats for a small transaction. That is above this node's ceiling of 300 sat/vB, so nothing was signed.",
+			"{what}"
+		);
+    }
+    assert!(
+        node.local_spend_reservations().is_empty(),
+        "no coins may be reserved"
+    );
+    // At the ceiling itself the wallet still opens.
+    estimates(&node, 300);
+    small_funding(&node.wallet).unwrap();
+}
+
+/// A source that stopped answering two hours ago says nothing about today's fee.
+#[test]
+fn an_old_estimate_is_never_paid_by_a_send_or_a_channel_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path());
+    fund(&node.wallet);
+    estimates(&node, 5);
+    node.fee_estimator
+        .age_estimates(std::time::Duration::from_secs(7200));
+    let address = node.wallet.get_new_address().unwrap();
+    let send = node.wallet.send_to_address(&address, exact(80_000), None);
+    assert_eq!(send, Err(Error::FeerateEstimationUpdateFailed));
+    assert_eq!(
+        small_funding(&node.wallet).map(|tx| tx.compute_txid()),
+        Err(Error::FeerateEstimationUpdateFailed)
+    );
+    assert!(node.local_spend_reservations().is_empty());
+    // The owner can still name a rate.
+    node.wallet
+        .send_to_address(
+            &address,
+            exact(80_000),
+            Some(FeeRate::from_sat_per_vb(2).unwrap()),
+        )
+        .unwrap();
+}
+
+/// 300 sat/vB is under the rate ceiling and still 42,300 sats on a 10,000-sat send.
+#[test]
+fn a_fee_above_a_tenth_of_the_amount_needs_the_owners_own_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path());
+    fund(&node.wallet);
+    estimates(&node, 300);
+    let address = node.wallet.get_new_address().unwrap();
+    for rate in [None, FeeRate::from_sat_per_vb(300)] {
+        let refusal = node
+            .wallet
+            .send_to_address(&address, exact(10_000), rate)
+            .map_or_else(|error| error.to_string(), |_| "signed".into());
+        assert!(
+            refusal.contains("sats (300 sat/vB), above the 1000 sats allowed for this send"),
+            "named rate {rate:?}: {refusal}"
+        );
+    }
+    let shown = node
+        .wallet
+        .send_with_fee_limit(&address, exact(10_000), None, None, true)
+        .expect("a preview shows the fee a send would refuse");
+    assert_eq!((shown.txid, shown.allowed_fee_sats), (None, 1_000));
+    assert!(shown.fee_sats > 42_000, "{shown:?}");
+    let one_less = Some(shown.fee_sats - 1);
+    assert!(matches!(
+        node.wallet.send_with_fee_limit(&address, exact(10_000), None, one_less, false),
+        Err(Error::OnchainFeeAboveLimit { fee_sats, .. }) if fee_sats == shown.fee_sats
+    ));
+    assert!(node.local_spend_reservations().is_empty());
+    let sent = node
+        .wallet
+        .send_with_fee_limit(&address, exact(10_000), None, Some(shown.fee_sats), false)
+        .unwrap();
+    assert_eq!(sent.fee_sats, shown.fee_sats);
+    assert_eq!(
+        node.onchain_transaction_fee_sats(sent.txid.unwrap()),
+        Some(shown.fee_sats)
+    );
+}
+
+/// The owner agreed to the previewed fee. A jump before the send is not paid.
+#[test]
+fn a_fee_jump_between_preview_and_send_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path());
+    fund(&node.wallet);
+    estimates(&node, 10);
+    let address = node.wallet.get_new_address().unwrap();
+    let send = |limit, preview| {
+        node.wallet
+            .send_with_fee_limit(&address, exact(80_000), None, limit, preview)
+    };
+    let shown = send(None, true).unwrap();
+    assert_eq!(shown.txid, None);
+    assert!(
+        node.local_spend_reservations().is_empty(),
+        "a preview reserves nothing"
+    );
+    assert_eq!(node.list_balances().spendable_onchain_balance_sats, 300_000);
+    // Still under a tenth of the amount: only the owner's limit stops it.
+    estimates(&node, 20);
+    assert!(matches!(
+        send(Some(shown.fee_sats), false),
+        Err(Error::OnchainFeeAboveLimit { sat_per_vb: 20, limit_sats, .. }) if limit_sats == shown.fee_sats
+    ));
+    assert!(node.local_spend_reservations().is_empty());
+    estimates(&node, 10);
+    let sent = send(Some(shown.fee_sats), false).unwrap();
+    assert_eq!(
+        sent.fee_sats, shown.fee_sats,
+        "the send pays what the preview said"
+    );
+    assert_eq!(node.local_spend_reservations().len(), 1);
 }

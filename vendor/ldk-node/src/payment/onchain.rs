@@ -15,7 +15,7 @@ use crate::config::Config;
 use crate::error::Error;
 use crate::logger::{log_info, LdkLogger, Logger};
 use crate::types::{ChannelManager, Wallet};
-use crate::wallet::OnchainSendAmount;
+use crate::wallet::{OnchainSend, OnchainSendAmount};
 
 #[cfg(not(feature = "uniffi"))]
 type FeeRate = bitcoin::FeeRate;
@@ -85,6 +85,23 @@ impl OnchainPayment {
 			OnchainSendAmount::ExactRetainingReserve { amount_sats, cur_anchor_reserve_sats };
 		let fee_rate_opt = maybe_map_fee_rate_opt!(fee_rate);
 		self.wallet.send_to_address(address, send_amount, fee_rate_opt)
+	}
+
+	/// Like [`Self::send_to_address`], with the exact fee in the answer and held to
+	/// `max_fee_sats` (one tenth of the amount without it). `preview` builds the same
+	/// transaction and signs, reserves and broadcasts nothing.
+	pub fn send_to_address_with_fee_limit(
+		&self, address: &bitcoin::Address, amount_sats: u64, fee_rate: Option<bitcoin::FeeRate>,
+		max_fee_sats: Option<u64>, preview: bool,
+	) -> Result<OnchainSend, Error> {
+		if !*self.is_running.read().unwrap() {
+			return Err(Error::NotRunning);
+		}
+		let cur_anchor_reserve_sats =
+			crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+		let send_amount =
+			OnchainSendAmount::ExactRetainingReserve { amount_sats, cur_anchor_reserve_sats };
+		self.wallet.send_with_fee_limit(address, send_amount, fee_rate, max_fee_sats, preview)
 	}
 
 	/// Send an on-chain payment to the given address, draining the available funds.
