@@ -3348,7 +3348,37 @@ fn pairing_from_config(
         .with_standing_allowance(config.pairing.standing_allowance_v1)
         .with_call_continuity(config.calls.call_continuity_v1)
         .with_max_renewed_call_minutes(config.calls.max_renewed_call_minutes)
-        .with_spend_bounds(config.spend.bounds()?))
+        .with_spend_bounds(spend_bounds_warned(&config.spend)?))
+}
+
+/// The `[spend]` bounds, with one warning line at start when the section sets
+/// amounts and its ten-minute breaker is below its per-payment maximum: a
+/// payment between the two is approved and then always stopped by the
+/// breaker. A node on this version's own numbers does not warn about them.
+fn spend_bounds_warned(
+    spend: &crate::config::SpendConfig,
+) -> anyhow::Result<konsensus_api::spend_budget::SpendBounds> {
+    let bounds = spend.bounds()?;
+    if let Some(line) = spend_breaker_warning(spend, &bounds) {
+        warn!("{line}");
+    }
+    Ok(bounds)
+}
+
+fn spend_breaker_warning(
+    spend: &crate::config::SpendConfig,
+    bounds: &konsensus_api::spend_budget::SpendBounds,
+) -> Option<String> {
+    let view = bounds.view();
+    (spend.sets_bounds() && bounds.breaker_below_per_payment()).then(|| {
+        format!(
+            "spend: the breaker lets {} sats out per 10 minutes, below the {}-sat per-payment maximum; \
+             a larger payment is approved and then stopped by the breaker (set spend.breaker_sats_per_10_minutes \
+             or spend.max_per_payment_sats)",
+            view.max_msat_per_10_minutes / 1_000,
+            view.per_payment_max_msat / 1_000,
+        )
+    })
 }
 
 #[cfg(test)]

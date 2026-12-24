@@ -55,7 +55,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::spend_budget::{
     BreakerLimits, BreakerState, DeviceBreakerReset, GrantBudget, GrantTerms, MAX_GRANT_BUDGET_MSAT,
-    MAX_SPEND_GRANT_TTL_SECS, MIN_SPEND_GRANT_TTL_SECS,
+    MAX_SPEND_GRANT_TTL_SECS, MIN_SPEND_GRANT_TTL_SECS, SpendBounds, SpendLimit,
 };
 
 /// Advertised on `/api/v1/status` while `[pairing] standing_allowance_v1` is on.
@@ -392,6 +392,77 @@ impl StandingAllowance {
         self.terms.daily_msat.saturating_sub(self.committed_msat(now))
     }
 
+    /// The numbers as approved, before any bound.
+    fn approved_limit(&self) -> SpendLimit {
+        SpendLimit {
+            daily_msat: self.terms.daily_msat,
+            per_payment_msat: self.terms.per_call_max_msat,
+            weekly_msat: self.weekly_msat,
+        }
+    }
+
+    /// What this allowance may spend under `bounds`. A weekly budget an owner
+    /// device approved is held to the lower of its own numbers and the bounds
+    /// in effect, so lowering the `[spend]` section reaches it at once; it is
+    /// never raised and never voided. A console allowance keeps its own terms.
+    pub fn limit(&self, bounds: &SpendBounds) -> SpendLimit {
+        if self.owner_approval.is_none() {
+            return self.approved_limit();
+        }
+        let days = u32::try_from((self.terms.until - self.set_at) / 86_400)
+            .unwrap_or(WEEKLY_MAX_DAYS)
+            .clamp(1, WEEKLY_MAX_DAYS);
+        bounds.limit(
+            self.terms.daily_msat,
+            self.terms.per_call_max_msat,
+            self.weekly_msat,
+            days,
+        )
+    }
+
+    /// What the windows counted in the rolling day have committed, with the
+    /// windows named in `counted` counting those amounts instead.
+    fn daily_committed(&self, counted: &std::collections::BTreeMap<String, u64>, now: i64) -> u64 {
+        self.windows
+            .iter()
+            .filter(|w| w.counts(now))
+            .fold(0u64, |sum, w| {
+                sum.saturating_add(counted.get(&w.op_id).copied().unwrap_or(w.committed_msat))
+            })
+    }
+
+    /// What the windows of the weekly budget have committed, with the windows
+    /// named in `counted` counting those amounts instead.
+    fn weekly_committed(&self, counted: &std::collections::BTreeMap<String, u64>) -> u64 {
+        self.windows
+            .iter()
+            .filter(|w| self.in_week(w))
+            .fold(0u64, |sum, w| {
+                sum.saturating_add(counted.get(&w.op_id).copied().unwrap_or(w.committed_msat))
+            })
+    }
+
+    /// Room an open window `op_id` that has used `used_msat` still has under
+    /// `limit`: the daily and weekly totals counted with what the window has
+    /// actually used, not the budget it opened with.
+    pub(super) fn window_room(
+        &self,
+        op_id: &str,
+        used_msat: u64,
+        limit: &SpendLimit,
+        now: i64,
+    ) -> u64 {
+        let counted: std::collections::BTreeMap<String, u64> =
+            [(op_id.to_string(), used_msat)].into_iter().collect();
+        let daily = limit
+            .daily_msat
+            .saturating_sub(self.daily_committed(&counted, now));
+        match limit.weekly_msat {
+            Some(weekly) => daily.min(weekly.saturating_sub(self.weekly_committed(&counted))),
+            None => daily,
+        }
+    }
+
     /// Whether `window` was opened under the current weekly approval, and so
     /// counts against its total. Recorded when it opened, so a clock moved
     /// backward or forward cannot take a window out of the week.
@@ -404,11 +475,18 @@ impl StandingAllowance {
     /// weekly budget. Every window opened since the budget was set counts,
     /// ended or not: it is a total, not a rolling cap.
     pub fn weekly_room(&self, counted: &std::collections::BTreeMap<String, u64>) -> Option<u64> {
-        let weekly = self.weekly_msat?;
-        let committed = self.windows.iter().filter(|w| self.in_week(w)).fold(0u64, |sum, w| {
-            sum.saturating_add(counted.get(&w.op_id).copied().unwrap_or(w.committed_msat))
-        });
-        Some(weekly.saturating_sub(committed))
+        self.weekly_room_within(counted, self.weekly_msat)
+    }
+
+    /// [`Self::weekly_room`] under a weekly total of `weekly`.
+    pub fn weekly_room_within(
+        &self,
+        counted: &std::collections::BTreeMap<String, u64>,
+        weekly: Option<u64>,
+    ) -> Option<u64> {
+        let weekly = weekly?;
+        self.weekly_msat?;
+        Some(weekly.saturating_sub(self.weekly_committed(counted)))
     }
 
     /// Whether the ledger stands behind `grant` as a window of this weekly
@@ -474,6 +552,18 @@ impl StandingAllowance {
     /// Every check of a proposal except room under the daily cap, at `now`
     /// (recorded as seen). Returns the window length to grant.
     pub fn admit_terms(&mut self, terms: &GrantTerms, now: i64) -> Result<i64, NoWindow> {
+        let limit = self.approved_limit();
+        self.admit_terms_within(terms, now, &limit)
+    }
+
+    /// [`Self::admit_terms`] against `limit`, what the bounds in effect let
+    /// the allowance spend.
+    pub fn admit_terms_within(
+        &mut self,
+        terms: &GrantTerms,
+        now: i64,
+        limit: &SpendLimit,
+    ) -> Result<i64, NoWindow> {
         self.observe(now);
         let effective = self.effective_now(now);
         if effective >= self.terms.until {
@@ -482,10 +572,10 @@ impl StandingAllowance {
         if terms.allow_liquidity_fees {
             return Err(NoWindow::OutsideTerms("liquidity fees need the owner"));
         }
-        if terms.per_call_max_msat > self.terms.per_call_max_msat {
+        if terms.per_call_max_msat > limit.per_payment_msat {
             return Err(NoWindow::OutsideTerms("per-call amount above the allowance"));
         }
-        if terms.budget_msat > self.terms.daily_msat {
+        if terms.budget_msat > limit.daily_msat {
             return Err(NoWindow::OutsideTerms("budget above the daily cap"));
         }
         let ttl = terms.ttl_secs.min(self.terms.until - effective);
@@ -507,10 +597,17 @@ impl StandingAllowance {
     /// Room left under the daily cap at `now` if the windows named in
     /// `counted` counted those amounts instead of what they record.
     pub fn room(&self, counted: &std::collections::BTreeMap<String, u64>, now: i64) -> u64 {
-        let committed = self.windows.iter().filter(|w| w.counts(now)).fold(0u64, |sum, w| {
-            sum.saturating_add(counted.get(&w.op_id).copied().unwrap_or(w.committed_msat))
-        });
-        self.terms.daily_msat.saturating_sub(committed)
+        self.room_within(counted, now, self.terms.daily_msat)
+    }
+
+    /// [`Self::room`] under a daily cap of `daily`.
+    pub fn room_within(
+        &self,
+        counted: &std::collections::BTreeMap<String, u64>,
+        now: i64,
+        daily: u64,
+    ) -> u64 {
+        daily.saturating_sub(self.daily_committed(counted, now))
     }
 
     /// Record a donor of a published renewal: its window ends (if still
@@ -596,16 +693,18 @@ pub struct AllowanceView {
 }
 
 impl AllowanceView {
-    pub(crate) fn of(allowance: &StandingAllowance, now: i64) -> Self {
+    /// The allowance as it applies under `limit` (see [`StandingAllowance::limit`]).
+    pub(crate) fn of(allowance: &StandingAllowance, now: i64, limit: &SpendLimit) -> Self {
         Self {
-            daily_msat: allowance.terms.daily_msat,
-            per_call_max_msat: allowance.terms.per_call_max_msat,
+            daily_msat: limit.daily_msat,
+            per_call_max_msat: limit.per_payment_msat,
             until: allowance.terms.until,
             set_by: allowance.set_by.clone(),
             set_at: allowance.set_at,
-            remaining_msat: allowance.remaining_msat(now),
-            weekly_msat: allowance.weekly_msat,
-            weekly_remaining_msat: allowance.weekly_room(&Default::default()),
+            remaining_msat: allowance.room_within(&Default::default(), now, limit.daily_msat),
+            weekly_msat: limit.weekly_msat,
+            weekly_remaining_msat: allowance
+                .weekly_room_within(&Default::default(), limit.weekly_msat),
         }
     }
 }
@@ -1055,7 +1154,8 @@ impl super::PairingService {
         let inner = self.lock();
         let client = inner.file.clients.iter().find(|c| c.client_id == client_id)?;
         let allowance = inner.file.allowances.get(client_id)?;
-        (allowance.epoch == client.epoch).then(|| AllowanceView::of(allowance, now))
+        let limit = allowance.limit(&self.spend_bounds());
+        (allowance.epoch == client.epoch).then(|| AllowanceView::of(allowance, now, &limit))
     }
 
     /// Open a spend window from the client's allowance, if the request fits
@@ -1112,7 +1212,8 @@ impl super::PairingService {
             .allowances
             .get_mut(&client.client_id)
             .expect("checked above under the same lock");
-        let ttl = match allowance.admit_terms(terms, now) {
+        let limit = allowance.limit(&self.spend_bounds());
+        let ttl = match allowance.admit_terms_within(terms, now, &limit) {
             Ok(ttl) => ttl,
             Err(why) => return self.refuse_window(inner, &client.client_id, observed_before, why),
         };
@@ -1153,11 +1254,13 @@ impl super::PairingService {
             .allowances
             .get_mut(&client.client_id)
             .expect("checked above under the same lock");
-        if renewal.counted > allowance.room(&renewal.donors_counted, now) {
-            let remaining = allowance.room(&renewal.donors_counted, now);
+        if renewal.counted > allowance.room_within(&renewal.donors_counted, now, limit.daily_msat) {
+            let remaining = allowance.room_within(&renewal.donors_counted, now, limit.daily_msat);
             return self.refuse_window(inner, &client.client_id, observed_before, NoWindow::OverDailyCap { remaining_msat: remaining });
         }
-        if let Some(remaining) = allowance.weekly_room(&renewal.donors_counted) {
+        if let Some(remaining) =
+            allowance.weekly_room_within(&renewal.donors_counted, limit.weekly_msat)
+        {
             if renewal.counted > remaining {
                 return self.refuse_window(inner, &client.client_id, observed_before, NoWindow::OverWeeklyCap { remaining_msat: remaining });
             }
@@ -1401,6 +1504,7 @@ impl super::PairingService {
     /// per-payment meaning; this check does not apply to it.
     pub(super) fn check_allowance_call(
         file: &super::PairingFile,
+        bounds: &SpendBounds,
         grant: &super::SpendGrant,
         hold: Option<&crate::spend_budget::CallSpendTerms>,
         offer: Option<&str>,
@@ -1411,7 +1515,7 @@ impl super::PairingService {
             return Ok(None);
         }
         let allowance = file.allowances.get(&grant.client_id).ok_or(BudgetRefusal::NoGrant)?;
-        let max_msat = allowance.terms.per_call_max_msat;
+        let max_msat = allowance.limit(bounds).per_payment_msat;
         let offered = |key: &str| allowance.call_offers_msat.get(key).copied().unwrap_or(0);
         if let Some(terms) = hold {
             let key = format!("{}:{}", terms.peer, terms.call_id);
@@ -1435,6 +1539,65 @@ impl super::PairingService {
             return Err(BudgetRefusal::PerCall { max_msat });
         }
         Ok(Some(AllowanceOffer { client_id: grant.client_id.clone(), key, msat }))
+    }
+
+    /// The `[spend]` bounds in effect at every debit of a weekly budget's
+    /// window, whatever it was approved with: one payment (`payment_msat`;
+    /// zero when a call's whole hold was already checked) at most the
+    /// per-payment limit, and what the window has used, counted with every
+    /// other window, within the daily and weekly limits. Called after the
+    /// debit; the caller restores the budget on a refusal. Money already
+    /// spent counts as before. Every other grant is not affected.
+    pub(super) fn check_window_bounds(
+        &self,
+        file: &super::PairingFile,
+        grant: &super::SpendGrant,
+        payment_msat: u64,
+        added_msat: u64,
+        now: i64,
+    ) -> Result<(), crate::spend_budget::BudgetRefusal> {
+        use crate::spend_budget::BudgetRefusal;
+        if grant.granted_by != ALLOWANCE_GRANTED_BY || grant.owner_approval.is_none() {
+            return Ok(());
+        }
+        let (Some(allowance), Some(budget)) =
+            (file.allowances.get(&grant.client_id), grant.budget.as_ref())
+        else {
+            return Ok(());
+        };
+        let limit = allowance.limit(&self.spend_bounds());
+        if payment_msat > limit.per_payment_msat {
+            return Err(BudgetRefusal::PerCall {
+                max_msat: limit.per_payment_msat,
+            });
+        }
+        let used_before = budget.used_msat.saturating_sub(added_msat);
+        let room = allowance.window_room(&grant.op_id, used_before, &limit, now);
+        if added_msat > room {
+            return Err(BudgetRefusal::Total {
+                remaining_msat: room,
+            });
+        }
+        Ok(())
+    }
+
+    /// What a weekly budget's window may still spend under the bounds in
+    /// effect, if `grant` is one: the least of its own budget and the daily
+    /// and weekly room. `None` for every other grant.
+    pub(super) fn bounded_window_remaining(
+        &self,
+        file: &super::PairingFile,
+        grant: &super::SpendGrant,
+        now: i64,
+    ) -> Option<(u64, SpendLimit)> {
+        if grant.granted_by != ALLOWANCE_GRANTED_BY || grant.owner_approval.is_none() {
+            return None;
+        }
+        let allowance = file.allowances.get(&grant.client_id)?;
+        let budget = grant.budget.as_ref()?;
+        let limit = allowance.limit(&self.spend_bounds());
+        let room = allowance.window_room(&grant.op_id, budget.used_msat, &limit, now);
+        Some((budget.remaining_msat().min(room), limit))
     }
 
     /// Count a kept offer; returns what to restore if the write fails.

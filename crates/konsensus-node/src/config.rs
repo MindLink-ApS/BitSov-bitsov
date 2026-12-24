@@ -454,7 +454,7 @@ pub struct SpendConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaker_sats_per_10_minutes: Option<u64>,
     /// Let raised bounds apply on mainnet. Only the value `true` turns it on.
-    #[serde(default, deserialize_with = "deserialize_fail_closed_switch", skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, deserialize_with = "deserialize_spend_switch", skip_serializing_if = "std::ops::Not::not")]
     pub allow_on_mainnet: bool,
 }
 
@@ -469,6 +469,15 @@ impl SpendConfig {
         )
         .map_err(anyhow::Error::msg)
     }
+    /// Whether the section sets any amount; without one the node runs on
+    /// this version's own numbers.
+    pub fn sets_bounds(&self) -> bool {
+        self.max_per_payment_sats.is_some()
+            || self.max_daily_sats.is_some()
+            || self.max_weekly_sats.is_some()
+            || self.breaker_sats_per_10_minutes.is_some()
+    }
+
 }
 
 /// `[payments]`: how this node pays its contacts.
@@ -485,7 +494,7 @@ pub struct PaymentsConfig {
     /// before. A compatibility switch for contacts that have not updated yet:
     /// the owner decides when it is removed. Only the value `true` turns it
     /// on, and any other value leaves it off.
-    #[serde(default, deserialize_with = "deserialize_fail_closed_switch", skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, deserialize_with = "deserialize_payments_switch", skip_serializing_if = "std::ops::Not::not")]
     pub allow_unbound_invoice_payee: bool,
 }
 
@@ -1529,6 +1538,21 @@ pub struct CallsConfig {
 /// A switch that fails closed: a literal `true` turns it on; `false` or any
 /// other value (a string, a number, a table) leaves it off.
 fn deserialize_fail_closed_switch<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    fail_closed_switch(deserializer, "a [calls] switch")
+}
+
+/// [`deserialize_fail_closed_switch`] for `[spend] allow_on_mainnet`, so the
+/// warning names the section the value is in.
+fn deserialize_spend_switch<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    fail_closed_switch(deserializer, "[spend] allow_on_mainnet")
+}
+
+/// The same for `[payments] allow_unbound_invoice_payee`.
+fn deserialize_payments_switch<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    fail_closed_switch(deserializer, "[payments] allow_unbound_invoice_payee")
+}
+
+fn fail_closed_switch<'de, D: serde::Deserializer<'de>>(deserializer: D, name: &str) -> Result<bool, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Switch {
@@ -1538,7 +1562,7 @@ fn deserialize_fail_closed_switch<'de, D: serde::Deserializer<'de>>(deserializer
     Ok(match Switch::deserialize(deserializer)? {
         Switch::Set(on) => on,
         Switch::Invalid(_) => {
-            tracing::warn!("a [calls] switch is neither true nor false; it stays off");
+            tracing::warn!("{name} is neither true nor false; it stays off");
             false
         }
     })
@@ -2016,7 +2040,8 @@ impl NodeConfig {
     /// Start-time network policy: refuse an unapproved mainnet, then a known
     /// server URL on another network. Reads no file and contacts no source.
     /// `[spend]` within its hard maximums; raised bounds on a node that is
-    /// not on a test network need `allow_on_mainnet = true`.
+    /// not on a test network need `allow_on_mainnet = true`. Raised means a
+    /// bound above its default; one set below it only narrows and needs nothing.
     pub(crate) fn validate_spend(&self) -> anyhow::Result<()> {
         let bounds = self.spend.bounds()?;
         let test_network = matches!(
