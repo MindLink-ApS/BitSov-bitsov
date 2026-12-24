@@ -1805,3 +1805,46 @@ async fn coins_beyond_the_first_thousand_are_named_and_offered_next() {
     };
     assert_eq!((sends[0].inputs.len(), later), (7, (0, 0)));
 }
+
+#[tokio::test]
+async fn a_sweep_that_waits_does_not_hold_back_the_other_channels() {
+    let (_dir, chain, mut job, close) = one_approved().await;
+    let keys = channel_keys();
+    throw_out_the_close(&chain, &close);
+    assert!(matches!(
+        job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
+        Progress::WaitsFor { .. }
+    ));
+    // Two other partners have closed: one close is in a block, one is not yet.
+    for (vout, confirmations) in [(7, 1), (8, 0)] {
+        let mut other = chain.transactions.lock().unwrap()[0].clone();
+        other.transaction.input[0].previous_output.vout = vout;
+        other.confirmations = confirmations;
+        chain.outputs.lock().unwrap().push(FoundOutput {
+            outpoint: OutPoint::new(other.transaction.compute_txid(), 0),
+            txout: other.transaction.output[0].clone(),
+            confirmations,
+        });
+        chain.transactions.lock().unwrap().push(other);
+    }
+    let progress = job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+    let Progress::SweepPreview { sweep, inputs } = progress else {
+        panic!("{progress:?}")
+    };
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].confirmations, 1);
+    assert_ne!(inputs[0].outpoint, close.outpoint);
+    job.approve(&chain, sweep, inputs).await.unwrap();
+    assert!(matches!(
+        job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
+        Progress::Confirming { .. }
+    ));
+    confirm(&chain, 6);
+    // The second one has arrived. The first is still not forgotten.
+    assert!(matches!(
+        job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
+        Progress::WaitsFor { .. }
+    ));
+    assert!(job.finish(&chain, "tested".into()).await.is_err());
+    assert_eq!(chain.sent.lock().unwrap().len(), 1);
+}

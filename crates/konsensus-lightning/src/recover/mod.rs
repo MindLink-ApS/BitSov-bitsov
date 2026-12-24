@@ -208,6 +208,15 @@ impl Job {
             return Ok(Progress::Complete);
         }
         if let Some(progress) = self.resume_sweeps(chain).await? {
+            // It can wait for a long time, perhaps for ever. What other partners
+            // have closed is offered meanwhile, as soon as it is in a block.
+            if matches!(progress, Progress::WaitsFor { .. }) {
+                if let Late::Sweep { sweep, inputs } =
+                    self.late_closes(chain, keys, scripts).await?
+                {
+                    return Ok(Progress::SweepPreview { sweep, inputs });
+                }
+            }
             return Ok(progress);
         }
         let mut targets = self.scan_targets(scripts);
