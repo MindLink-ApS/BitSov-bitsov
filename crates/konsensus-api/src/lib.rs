@@ -91,6 +91,7 @@ pub mod rate_limit;
 pub mod remote_access;
 pub mod room_binding;
 mod session_setup;
+mod block_times;
 mod shown_height;
 pub mod spend_budget;
 pub mod state;

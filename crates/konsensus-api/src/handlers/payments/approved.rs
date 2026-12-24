@@ -10,7 +10,7 @@ use super::{direct, invoice_terms, MAX_BOLT11_LEN};
 use crate::error::ApiError;
 use crate::pairing::approval::{ApprovalRequest, ApprovalView};
 use crate::pairing::approved_payment::{
-    ApprovedPayment, PaymentState, PaymentTerms, ALREADY_MADE, INVOICE_USED, INVOICE_EXPIRED, LIMIT_PER_PAYMENT, UNRESOLVED,
+    ApprovedPayment, PaymentState, PaymentTerms, ALREADY_MADE, COUNTS_AT_MOST_SECS, INVOICE_USED, INVOICE_EXPIRED, LIMIT_PER_PAYMENT, UNRESOLVED,
 };
 use crate::pairing::PairingService;
 use crate::state::AppState;
@@ -195,8 +195,10 @@ async fn look_up(state: &Arc<AppState>, op_id: &str, just_tried: bool) {
     if payment.outcome.is_proven() || service.payment_running(op_id) {
         return;
     }
-    let mut outcome = proven_outcome(state, &payment, just_tried).await;
-    if outcome.is_none() && payment.outcome == PaymentState::Unresolved && given_up(state, service, &payment).await {
+    // Asked before the wallet is, so that its one answer serves for both.
+    let given_up = payment.outcome == PaymentState::Unresolved && given_up(state, service, &payment).await;
+    let (mut outcome, not_known) = proven_outcome(state, &payment, just_tried).await;
+    if outcome.is_none() && given_up && not_known {
         outcome = Some(PaymentState::Unknown { at: chrono::Utc::now().timestamp() });
     }
     if let Some(outcome) = outcome {
@@ -206,7 +208,8 @@ async fn look_up(state: &Arc<AppState>, op_id: &str, just_tried: bool) {
     }
 }
 
-/// What is proven. That the wallet has no record of a payment proves nothing
+/// What is proven, and whether the wallet answered that it does not know the
+/// payment. That the wallet has no record of a payment proves nothing
 /// by itself: earlier versions sent before they wrote the record, and a stop in
 /// between lost it for good. A payment tried now is recorded before it is sent,
 /// and one that was recorded but never sent is failed after the next start.
@@ -214,38 +217,42 @@ async fn proven_outcome(
     state: &Arc<AppState>,
     payment: &ApprovedPayment,
     just_tried: bool,
-) -> Option<PaymentState> {
+) -> (Option<PaymentState>, bool) {
     let view = payment.view();
-    let (_, op) = dispatch(&view)?;
-    let terms = payment.terms()?;
+    let (Some((_, op)), Some(terms)) = (dispatch(&view), payment.terms()) else {
+        return (None, false);
+    };
     let settled = |amount_msat: u64, fee_msat: Option<u64>| PaymentState::Settled {
         spent_msat: amount_msat.saturating_add(fee_msat.unwrap_or(terms.max_fee_msat)),
         at: chrono::Utc::now().timestamp(),
     };
-    let recorded = direct::recorded(state, ROUTE, &caller(&view), payment.op_id(), op).await.ok()?;
+    let Ok(recorded) = direct::recorded(state, ROUTE, &caller(&view), payment.op_id(), op).await else {
+        return (None, false);
+    };
     match &recorded {
-        Some(direct::Outcome::Settled(body)) => return Some(settled(body.amount_msat, body.fee_paid_msat)),
-        Some(direct::Outcome::Failed) => return Some(PaymentState::Failed),
+        Some(direct::Outcome::Settled(body)) => return (Some(settled(body.amount_msat, body.fee_paid_msat)), false),
+        Some(direct::Outcome::Failed) => return (Some(PaymentState::Failed), false),
         Some(direct::Outcome::Unknown(_)) | None => {}
     }
     // No final ledger entry: the wallet may know more.
     match ask_wallet(state, &terms.payment_hash).await {
-        WalletSays::Over(d) if d.status == PaymentStatus::Settled => Some(settled(d.amount_msat, d.fee_msat)),
-        WalletSays::Over(_) => Some(PaymentState::Failed),
-        WalletSays::Open | WalletSays::Nothing => None,
+        WalletSays::Over(d) if d.status == PaymentStatus::Settled => (Some(settled(d.amount_msat, d.fee_msat)), false),
+        WalletSays::Over(_) => (Some(PaymentState::Failed), false),
+        WalletSays::Open | WalletSays::Nothing => (None, false),
         // Never asked, or refused just now before anything was sent.
         WalletSays::NotKnown => {
-            (!payment.started || (just_tried && recorded.is_none())).then_some(PaymentState::Failed)
+            let never_sent = !payment.started || (just_tried && recorded.is_none());
+            (never_sent.then_some(PaymentState::Failed), true)
         }
     }
 }
 
-/// Whether to stop waiting for a payment nobody can tell the outcome of: the
-/// wallet is ready and does not know it, and so many blocks have passed that
-/// nothing of it can be held or counted any more. Never on time alone, never
-/// without a height, and never while the wallet cannot answer.
+/// Whether to stop waiting for a payment if the wallet, which is ready, does not
+/// know it: so many blocks have passed that nothing of it can be held any more,
+/// and so much time by their timestamps that it would count for no limit. Never
+/// on the box's clock, never without a height and the times of those blocks, and
+/// never while the wallet cannot answer.
 async fn given_up(state: &Arc<AppState>, service: &PairingService, payment: &ApprovedPayment) -> bool {
-    let Some(terms) = payment.terms() else { return false };
     let Some(height) = height(state).await else { return false };
     if payment.sent_height.is_none() {
         if let Err(error) = service.note_sent_height(payment.op_id(), height) {
@@ -253,9 +260,13 @@ async fn given_up(state: &Arc<AppState>, service: &PairingService, payment: &App
         }
         return false;
     }
-    payment.blocks_left(height) == 0
-        && state.lightning.money_ready().await
-        && matches!(ask_wallet(state, &terms.payment_hash).await, WalletSays::NotKnown)
+    if payment.blocks_left(height) > 0 {
+        return false;
+    }
+    let times = &state.message_runtime.block_times;
+    let Some(route_ended) = times.read(&state.chain, payment.route_ends_at(height)).await else { return false };
+    let Some(newest) = times.read(&state.chain, height).await else { return false };
+    newest.saturating_sub(route_ended) >= COUNTS_AT_MOST_SECS && state.lightning.money_ready().await
 }
 
 /// The block height, or none if it is not known within a second. Read the way
@@ -267,12 +278,19 @@ async fn height(state: &AppState) -> Option<u64> {
     shown.map(|(height, _)| height).filter(|height| *height > 0)
 }
 
-/// About when an open payment could end as unknown, at ten minutes a block.
-/// Unix seconds, for a person to read; nothing is decided by it.
+/// About when an open payment could end as unknown by the rule of [`given_up`],
+/// at ten minutes for each block to come. Unix seconds, for a person to read;
+/// nothing is decided by it.
 pub(crate) async fn unknown_from(state: &AppState, payment: &ApprovedPayment) -> Option<i64> {
     let height = height(state).await?;
-    let secs = i64::try_from(payment.blocks_left(height)).ok()?.saturating_mul(600);
-    Some(chrono::Utc::now().timestamp().saturating_add(secs))
+    let now = chrono::Utc::now().timestamp();
+    let in_blocks = |blocks: u64| Some(now.saturating_add(i64::try_from(blocks).ok()?.saturating_mul(600)));
+    let route_ends_at = payment.route_ends_at(height);
+    let route_ends = match route_ends_at.checked_sub(height) {
+        Some(blocks) if blocks > 0 => in_blocks(blocks)?,
+        _ => state.message_runtime.block_times.read(&state.chain, route_ends_at).await?,
+    };
+    Some(in_blocks(payment.blocks_left(height))?.max(route_ends.saturating_add(COUNTS_AT_MOST_SECS)))
 }
 
 /// How long the wallet may take to say what it knows of one payment.
@@ -303,12 +321,48 @@ async fn ask_wallet(state: &AppState, payment_hash: &str) -> WalletSays {
     }
 }
 
-/// Every approved payment without a proven outcome, looked up once. Run with the
-/// message recovery sweep, so a late settlement counts without anybody asking.
+/// The longest one pass over the payments may take. More than the wallet has for
+/// one answer, so whoever is first in a pass gets its full time.
+const PASS: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Look up approved payments without a proven outcome, for at most [`PASS`]. Run
+/// with the message recovery sweep, so a late settlement counts without anybody
+/// asking. Unknown ones stay on record for a month or longer, and a wallet can
+/// take its time for each. So they take turns: one after the other, never two
+/// passes at once, and a pass goes on where the last one stopped.
 pub(crate) async fn settle_all(state: &Arc<AppState>) {
+    let _ = tokio::time::timeout(PASS, settle_in_turn(state, None)).await;
+}
+
+/// Before a new payment is asked for: the one that holds it back first, then the
+/// others as in [`settle_all`], and for no longer than that in all.
+pub(crate) async fn settle_before_asking(state: &Arc<AppState>) {
+    let _ = tokio::time::timeout(PASS, async {
+        let open = state.pairing.as_ref().and_then(|service| service.open_payment());
+        let open = open.as_ref().map(ApprovedPayment::op_id);
+        if let Some(op_id) = open {
+            settle(state, op_id).await;
+        }
+        settle_in_turn(state, open).await;
+    })
+    .await;
+}
+
+async fn settle_in_turn(state: &Arc<AppState>, already: Option<&str>) {
     let Some(service) = state.pairing.as_ref() else { return };
-    for op_id in service.payments_to_look_up() {
+    let mut last = state.message_runtime.payment_look_ups.lock().await;
+    let mut op_ids = service.payments_to_look_up();
+    if let Some(turn) = last.as_ref().and_then(|last| op_ids.iter().position(|id| id == last)) {
+        op_ids.rotate_left(turn + 1);
+    }
+    for (n, op_id) in op_ids.into_iter().filter(|id| Some(id.as_str()) != already).enumerate() {
+        // The first has the whole pass: its turn is over even if that was not
+        // enough. A later one that is cut off is first the next time.
+        if n == 0 {
+            *last = Some(op_id.clone());
+        }
         settle(state, &op_id).await;
+        *last = Some(op_id);
     }
 }
 

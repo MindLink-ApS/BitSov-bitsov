@@ -32,6 +32,8 @@ const SECOND: [u8; 32] = [55; 32];
 #[derive(Clone, Default)]
 struct Tip {
     height: Arc<AtomicU64>,
+    /// How far apart the blocks are, the newest just now; 0 is no time for any.
+    block_secs: Arc<AtomicU64>,
     /// How long each read takes.
     slow_ms: Arc<AtomicU64>,
     /// Reads that began, and those that came to their end.
@@ -59,8 +61,13 @@ impl ChainProvider for Tip {
         self.ended.fetch_add(1, Ordering::SeqCst);
         Ok(self.height.load(Ordering::SeqCst))
     }
-    async fn get_block_header(&self, _: u64) -> Result<BlockHeader, ChainError> {
-        Err(ChainError::Connection("not here".into()))
+    async fn get_block_header(&self, height: u64) -> Result<BlockHeader, ChainError> {
+        let (secs, tip) = (self.block_secs.load(Ordering::SeqCst), self.height.load(Ordering::SeqCst));
+        if secs == 0 || height > tip {
+            return Err(ChainError::Connection("not here".into()));
+        }
+        let timestamp = u64::try_from(chrono::Utc::now().timestamp()).unwrap() - (tip - height) * secs;
+        Ok(BlockHeader { height, hash: format!("{height:064x}"), timestamp, bits: 0 })
     }
     async fn estimate_fee(&self, _: u32) -> Result<FeeEstimate, ChainError> {
         Err(ChainError::Connection("not here".into()))
@@ -124,6 +131,12 @@ struct Wallet {
     mute: AtomicBool,
     /// How long the next answer about a payment takes.
     slow_ms: AtomicU64,
+    /// Every payment asked about while each answer takes this long, how many
+    /// were asked about at the same time, and at most.
+    every_ms: AtomicU64,
+    asked: Mutex<Vec<String>>,
+    asking: AtomicU64,
+    asking_at_most: AtomicU64,
     held: tokio::sync::Notify,
     go_on: tokio::sync::Notify,
 }
@@ -219,6 +232,20 @@ impl LightningProvider for Wallet {
     async fn get_payment_status(&self, hash: &str) -> Result<PaymentDetails, LightningError> {
         let slow = self.slow_ms.swap(0, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(slow)).await;
+        let every = self.every_ms.load(Ordering::SeqCst);
+        if every > 0 {
+            struct Asking<'a>(&'a AtomicU64);
+            impl Drop for Asking<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            self.asked.lock().unwrap().push(hash.into());
+            let now = self.asking.fetch_add(1, Ordering::SeqCst) + 1;
+            let _asking = Asking(&self.asking);
+            self.asking_at_most.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(every)).await;
+        }
         if self.mute.load(Ordering::SeqCst) {
             return Err(LightningError::Connection("no answer".into()));
         }
@@ -277,12 +304,18 @@ impl Home {
             down: Default::default(),
             mute: Default::default(),
             slow_ms: Default::default(),
+            every_ms: Default::default(),
+            asked: Default::default(),
+            asking: Default::default(),
+            asking_at_most: Default::default(),
             held: Default::default(),
             go_on: Default::default(),
         });
         let payee = mock("payee");
         let mut this = Self { mac, wallet, payee, tip: Tip::default() };
         this.tip.store(TIP, Ordering::SeqCst);
+        // Slow enough that the number of blocks decides.
+        this.tip.block_secs.store(700, Ordering::SeqCst);
         this.connect(None);
         this
     }
@@ -615,6 +648,54 @@ async fn another_program_on_the_machine_gains_nothing() {
     assert_eq!(home.wallet.sent(), 0);
 }
 
+/// Many payments with an unknown end and a wallet that takes its time for each:
+/// a pass over them ends soon, two at once do not ask twice as much, and every
+/// payment gets its turn, so that a late settlement is found.
+#[tokio::test]
+async fn slow_look_ups_take_turns_and_hold_nothing_up() {
+    let mut home = Home::new().await;
+    let mut ops = Vec::new();
+    for n in 0..4 {
+        home.wallet.set(Mode::Held);
+        let (op, ..) = home.pay(1_000 + n, 0).await;
+        ops.push(op);
+        let at = chrono::Utc::now().timestamp() - 60;
+        home.edit_store(|store| {
+            store["approved_payments"][n as usize]["outcome"] = json!({"state":"unknown","at":at});
+        });
+    }
+    let hash = |n: usize| ops[n]["payment"]["payment_hash"].as_str().unwrap().to_owned();
+    // The last one settled after all. Each answer takes a second less than the
+    // box waits for one.
+    home.wallet.known.lock().unwrap().insert(hash(3), (1_003, PaymentStatus::Settled));
+    home.wallet.every_ms.store(14_000, Ordering::SeqCst);
+    let state = home.mac.state.clone();
+    let sweep = || async {
+        let begun = tokio::time::Instant::now();
+        konsensus_api::handlers::messages::reconcile_operations(&state).await.unwrap();
+        begun.elapsed()
+    };
+    tokio::time::pause();
+    let (one, two) = tokio::join!(sweep(), sweep());
+    for took in [one, two, sweep().await, sweep().await] {
+        assert!(took <= std::time::Duration::from_secs(21), "{took:?}");
+    }
+    assert_eq!(home.wallet.asking_at_most.load(Ordering::SeqCst), 1, "one question at a time");
+    let asked = home.wallet.asked.lock().unwrap().clone();
+    for n in 0..4 {
+        assert!(asked.contains(&hash(n)), "payment {n} was never looked up");
+    }
+    let outcome = |n: usize| home.outcome(&ops[n]);
+    assert!(matches!(outcome(3), PaymentState::Settled { spent_msat: 1_003, .. }), "{:?}", outcome(3));
+    // Whoever asks for a payment does not wait longer either.
+    home.wallet.asked.lock().unwrap().clear();
+    let begun = tokio::time::Instant::now();
+    let invoice = home.invoice(1_000).await;
+    home.ask(&invoice, Some(0)).await;
+    // The look-ups, and the wallet's word on the new invoice.
+    assert!(begun.elapsed() <= std::time::Duration::from_secs(35), "{:?}", begun.elapsed());
+}
+
 /// The payee holds the payment. It blocks other payments, and counts for
 /// messages with the amount it holds and no more, however long, across a
 /// restart. It is never sent again.
@@ -632,10 +713,10 @@ async fn a_held_payment_blocks_payments_and_counts_for_messages() {
     let (status, body) = home.ask(&home.invoice(1_000).await, Some(0)).await;
     assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("payment_unresolved")), "{body}");
     assert_eq!(body["open_op_id"], op["op_id"], "{body}");
-    // An estimate: 2,016 blocks, ten minutes each.
+    // An estimate, ten minutes a block: 1,008 blocks, then eight days.
     for from in [&body["unknown_from"], &home.read(&op).await["unknown_from"]] {
         let left = from.as_i64().unwrap() - chrono::Utc::now().timestamp();
-        assert!((14 * 86_400 - 30..=14 * 86_400).contains(&left), "{left}");
+        assert!((15 * 86_400 - 30..=15 * 86_400).contains(&left), "{left}");
     }
     let answer = home.mac.approve(&later).await;
     assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_unresolved"));
@@ -908,6 +989,44 @@ async fn a_payment_nobody_knows_stops_blocking_only_when_it_cannot_matter() {
     home.wallet.known.lock().unwrap().insert(hash, (PRICE, PaymentStatus::Settled));
     assert_eq!(home.read(&op).await["status"], "settled");
     assert!(matches!(home.outcome(&op), PaymentState::Settled { .. }));
+}
+
+/// Blocks can come fast. A payment that settled in the last block of its route
+/// counts for a week after that, so it waits for that week too, however many
+/// blocks have passed; and without the times of the blocks it waits.
+#[tokio::test]
+async fn a_payment_nobody_knows_waits_a_full_week_after_it_could_settle() {
+    const ROUTE: u64 = 1_008;
+    const EIGHT_DAYS: u64 = 8 * 86_400;
+    let mut home = Home::new().await;
+    // Five minutes a block: 2,016 of them are one week in all.
+    home.tip.block_secs.store(300, Ordering::SeqCst);
+    home.wallet.set(Mode::Held);
+    let (op, ..) = home.pay(PRICE, 5_000).await;
+    home.wallet.known.lock().unwrap().clear();
+    home.wallet.set(Mode::Settles);
+    let last = TIP + ROUTE + EIGHT_DAYS / 300;
+    for height in [TIP + 2 * ROUTE, last - 1] {
+        home.tip.store(height, Ordering::SeqCst);
+        // Years by the clock change nothing.
+        home.edit_store(|store| store["approved_payments"][0]["approved_at"] = json!(1));
+        let result = home.read(&op).await;
+        assert_eq!(result["status"], "in_flight", "{} blocks: {result}", height - TIP);
+        home.refused(1_000, 0, "payment_unresolved").await;
+        // It is told until when: eight days after block 1,008.
+        let until = i64::try_from(EIGHT_DAYS - (height - TIP - ROUTE) * 300).unwrap();
+        let left = result["unknown_from"].as_i64().unwrap() - chrono::Utc::now().timestamp();
+        assert!((until - 5..=until).contains(&left), "{left} of {until}");
+    }
+    home.tip.store(last, Ordering::SeqCst);
+    home.tip.block_secs.store(0, Ordering::SeqCst);
+    home.restart();
+    let result = home.read(&op).await;
+    assert_eq!((&result["status"], &result["unknown_from"]), (&json!("in_flight"), &json!(null)), "{result}");
+    home.tip.block_secs.store(300, Ordering::SeqCst);
+    assert_eq!(home.read(&op).await["status"], "unknown");
+    let (_, status, body) = home.pay(1_000, 0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 /// A record from before the height was kept counts from the first height the

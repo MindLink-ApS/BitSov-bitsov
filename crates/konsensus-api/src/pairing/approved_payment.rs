@@ -30,7 +30,8 @@
 //! an approval does not say which version it was tried with. So it is no proof
 //! that nothing was sent, and it is never called failed. Once the wallet is ready, still does
 //! not know the payment, and the money could not leave any more and would be out
-//! of every limit if it had ([`HELD_AT_MOST_BLOCKS`]), the payment ends as
+//! of every limit if it had ([`HELD_AT_MOST_BLOCKS`], [`COUNTS_AT_MOST_SECS`]),
+//! the payment ends as
 //! unknown and stops holding back others. Its invoice may still be payable, as
 //! an invoice can live longer than that, and it may have been paid: it is not
 //! approved again ([`INVOICE_USED`]).
@@ -63,12 +64,20 @@ pub const LIMIT_WEEKLY: &str = "payment_limit_weekly";
 const TEN_MINUTES: i64 = 600;
 const DAY: i64 = 86_400;
 const WEEK: i64 = 7 * DAY;
+/// The wallet allows at most this many blocks for a whole route: after them
+/// nothing of a payment can still be held, and it can no longer settle.
+const ROUTE_AT_MOST_BLOCKS: u64 = 1_008;
 /// How many blocks after it was handed to the wallet a payment that the wallet
-/// does not know may hold back others. The wallet allows at most 1,008 blocks
-/// for a whole route, so by then nothing of it can still be held. It would
-/// count for another week, about as many blocks again. Blocks, not time: a
-/// clock that jumps must not end a payment that is still on its way.
-pub(crate) const HELD_AT_MOST_BLOCKS: u64 = 2 * 1_008;
+/// does not know holds back others at least: its route, and as many again.
+/// Blocks, not the box's clock: a clock that jumps must not end a payment that
+/// is still on its way.
+pub(crate) const HELD_AT_MOST_BLOCKS: u64 = 2 * ROUTE_AT_MOST_BLOCKS;
+/// And how long after the last block of its route, by the timestamps of the
+/// blocks. Blocks can come fast, and a payment that settled in that last block
+/// counts for a full week. A week, and a day more than the few hours a block's
+/// timestamp may be off: then it is out of every limit, and no clock of this
+/// box had a part in it.
+pub(crate) const COUNTS_AT_MOST_SECS: i64 = WEEK + DAY;
 /// Final records are kept well past the week they count for, so that a clock
 /// that jumped ahead and came back finds them again.
 const KEEP: i64 = 30 * DAY;
@@ -181,6 +190,12 @@ impl ApprovedPayment {
             .unwrap_or(height)
             .saturating_add(HELD_AT_MOST_BLOCKS)
             .saturating_sub(height)
+    }
+
+    /// The last block in which this payment could still settle; `height` stands
+    /// in for the height it was sent at while that is not known.
+    pub(crate) fn route_ends_at(&self, height: u64) -> u64 {
+        self.sent_height.unwrap_or(height).saturating_add(ROUTE_AT_MOST_BLOCKS)
     }
     /// The approval operation; it pays nothing else.
     pub fn op_id(&self) -> &str {

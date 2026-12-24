@@ -22,6 +22,14 @@ also live on the corresponding GitHub pre-release pages.
 - A spend grant approved on an owner device is held to the `[spend]` amounts, as
   a weekly budget is: at most the daily bound in all and the per-payment bound a
   payment. Before, only its breakers were.
+- Looking up what became of approved payments no longer holds up message recovery
+  or a new payment when there are many of them and the wallet answers slowly: at
+  most 20 seconds at a time, one after the other, and each gets its turn.
+- An approved payment the wallet does not know now also waits until eight days
+  have passed, by the timestamps of the blocks, after the last block in which it
+  could settle. The 2,016 blocks alone could be over sooner when blocks come fast,
+  while such a payment still counted for the week. `unknown_from` says the later
+  moment.
 - An invoice whose approved payment ended as unknown is not paid again
   (`payment_invoice_used`): it may have been paid.
 - A node with a fallback Esplora source now switches to it while it runs, not
