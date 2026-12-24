@@ -718,12 +718,12 @@ The same checks run again, with the record, when the signature arrives.
 wallet reports that it settled or failed, its amount stays reserved and no other
 invoice can be approved, however long that takes. Messages and calls go on.
 
-A wallet that does not know a payment proves nothing. The wallet sends first and
-writes its own record second (`vendor/ldk-node/src/payment/bolt11.rs`: `send`
-calls `pay_for_bolt11_invoice`, then `payment_store.insert`). A stop in between
-loses the record for good, because a later settlement only updates one that
-exists (`event.rs`, `PaymentSent`). So "not known" must never be read as "not
-paid". `failed` needs positive proof: the wallet reported a failure or refused
+The embedded wallet writes its record of a payment before it sends it
+(`vendor/ldk-node/src/payment/outbound.rs`). So a payment on its way is always
+known to it, and one that was recorded but never sent is reported as failed after
+the next start. Earlier versions sent first and wrote second, and a stop in
+between lost the record for good. An approval does not say which version it was
+tried with, so "not known" must still never be read as "not paid". `failed` needs positive proof: the wallet reported a failure or refused
 before sending, or the node's own mark, saved before the wallet is asked, shows
 that it never was.
 

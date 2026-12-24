@@ -214,6 +214,8 @@ pub struct Node {
 	scorer: Arc<Mutex<Scorer>>,
 	peer_store: Arc<PeerStore<Arc<Logger>>>,
 	payment_store: Arc<PaymentStore>,
+	/// Whether the channel manager was read from disk, not made fresh (BitSov patch).
+	channel_manager_was_stored: bool,
 	is_running: Arc<RwLock<bool>>,
 	node_metrics: Arc<RwLock<NodeMetrics>>,
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
@@ -725,6 +727,8 @@ impl Node {
 			Arc::clone(&self.config),
 		));
 
+		self.settle_payments_not_in_flight(&event_handler);
+
 		// Setup background processing
 		let background_persister = Arc::clone(&self.kv_store);
 		let background_event_handler = Arc::clone(&event_handler);
@@ -815,6 +819,39 @@ impl Node {
 		log_info!(self.logger, "Startup complete.");
 		*is_running_lock = true;
 		Ok(())
+	}
+
+	/// Settle pending payments that were recorded but are not in flight (BitSov patch, see
+	/// `payment::outbound`). Runs before the background processor and before any new payment.
+	/// Without such a payment nothing is done here.
+	fn settle_payments_not_in_flight(&self, event_handler: &EventHandler<Arc<Logger>>) {
+		if !self.channel_manager_was_stored {
+			// A fresh channel manager lists nothing, which says nothing about earlier payments.
+			return;
+		}
+		let listed = self.channel_manager.list_recent_payments();
+		let payments = payment::outbound::not_in_flight(&self.payment_store, &listed);
+		if payments.is_empty() {
+			return;
+		}
+		// Their end may wait in an event that was not handled before the last stop.
+		let all_handled = std::sync::atomic::AtomicBool::new(true);
+		self.runtime.block_on(self.channel_manager.process_pending_events_async(|event| {
+			let handled = event_handler.handle_event(event);
+			let all_handled = &all_handled;
+			async move {
+				let result = handled.await;
+				if result.is_err() {
+					all_handled.store(false, std::sync::atomic::Ordering::Relaxed);
+				}
+				result
+			}
+		}));
+		if !all_handled.into_inner() {
+			log_error!(self.logger, "Pending payments stay pending: an event could not be handled.");
+			return;
+		}
+		payment::outbound::settle_not_in_flight(&self.payment_store, &self.logger, payments);
 	}
 
 	/// Undoes a `start()` that fails after spawning its background tasks.
