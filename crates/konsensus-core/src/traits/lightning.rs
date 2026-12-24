@@ -191,6 +191,34 @@ pub struct FundingFeeEstimate {
     pub expected_confirmation_minutes: u32,
     pub estimated_fee_rate_sat_per_vb: f64,
     pub max_funding_fee_sats: Option<u64>,
+    /// The exact miner fee, once the funding transaction exists. Absent in a preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_sats: Option<u64>,
+}
+
+/// How an on-chain send may pay for itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OnchainSendOptions {
+    /// A rate the owner names. `None`: the backend's own estimate, below its ceiling.
+    pub fee_rate_sat_per_vb: Option<f32>,
+    /// The most the send may pay in miner fees. `None`: the backend's share of the amount.
+    pub max_fee_sats: Option<u64>,
+    /// Report the fee; sign, reserve and broadcast nothing.
+    pub preview: bool,
+}
+
+/// An on-chain send that went out, or its preview.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnchainSend {
+    /// `None` only for a preview.
+    pub txid: Option<String>,
+    /// Whether the chain source has been seen to hold the transaction.
+    pub visible: bool,
+    /// `None` when the backend cannot tell.
+    pub fee_sats: Option<u64>,
+    pub fee_rate_sat_per_vb: Option<f64>,
+    /// What this send may pay at most.
+    pub allowed_fee_sats: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1114,6 +1142,36 @@ pub trait LightningProvider: Send + Sync {
         _fee_rate_sat_per_vb: Option<f32>,
     ) -> Result<String, LightningError> {
         Err(LightningError::Backend("send_onchain not supported".into()))
+    }
+
+    /// [`Self::send_onchain`] with a fee limit, a preview and the fee in the answer.
+    /// A backend that cannot hold the limit or preview must refuse before sending.
+    async fn send_onchain_with_options(
+        &self,
+        address: &str,
+        amount_sats: u64,
+        options: OnchainSendOptions,
+    ) -> Result<OnchainSend, LightningError> {
+        if options.preview || options.max_fee_sats.is_some() {
+            return Err(LightningError::PaymentNotDispatched(
+                "fee limit and preview are not supported by this provider".into(),
+            ));
+        }
+        let (txid, visible) = match self
+            .send_onchain(address, amount_sats, options.fee_rate_sat_per_vb)
+            .await
+        {
+            Ok(txid) => (txid, true),
+            Err(LightningError::BroadcastUnconfirmed { txid }) => (txid, false),
+            Err(error) => return Err(error),
+        };
+        Ok(OnchainSend {
+            txid: Some(txid),
+            visible,
+            fee_sats: None,
+            fee_rate_sat_per_vb: None,
+            allowed_fee_sats: None,
+        })
     }
 
     /// Open a Lightning channel to a peer.

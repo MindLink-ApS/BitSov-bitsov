@@ -230,7 +230,7 @@ impl Pair {
             .post(
                 "/api/v1/payments/open-channel",
                 json!({
-                    "peer_pubkey": b.node().node_id().to_string(),
+                    "operation_id": uuid::Uuid::new_v4().to_string(), "peer_pubkey": b.node().node_id().to_string(),
                     "peer_addr": configs[second].listening_address,
                     "amount_sats": 1_000_000, "announce": false,
                 }),
@@ -914,7 +914,7 @@ async fn paid_signals_count_briefly_while_callee_is_not_ready() {
         .post(
             "/api/v1/payments/open-channel",
             json!({
-                "peer_pubkey": b.node().node_id().to_string(),
+                "operation_id": uuid::Uuid::new_v4().to_string(), "peer_pubkey": b.node().node_id().to_string(),
                 "peer_addr": callee_config.listening_address,
                 "amount_sats": 1_000_000, "announce": false,
             }),

@@ -545,7 +545,7 @@ async fn three_node_paid_e2e() {
 
     // Owner-only channel opening: paired read+receive cannot open a channel.
     for (wallet, config, other) in [(&b, &configs[1], c.node()), (&c, &configs[2], b.node())] {
-        let request = json!({"peer_pubkey": wallet.node().node_id().to_string(),
+        let request = json!({"operation_id": uuid::Uuid::new_v4().to_string(), "peer_pubkey": wallet.node().node_id().to_string(),
             "peer_addr": config.listening_address, "amount_sats": 1_000_000, "announce": false});
         let channels_before = a.node().list_channels().len();
         let (status, body) = alice
@@ -1415,7 +1415,7 @@ async fn owned_tip_fails_closed(
     )
     .await;
     eventually(OWNED_TIP, || d.money_ready()).await;
-    let request = json!({"peer_pubkey": d.node().node_id().to_string(),
+    let request = json!({"operation_id": uuid::Uuid::new_v4().to_string(), "peer_pubkey": d.node().node_id().to_string(),
         "peer_addr": config.listening_address, "amount_sats": 1_000_000, "announce": false});
     // C pays D: A is at its total channel ceiling, C has room for one more.
     let (status, body) = carol

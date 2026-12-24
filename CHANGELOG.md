@@ -5,6 +5,16 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- An on-chain fee the box chooses itself now has a ceiling, 300 sat/vB unless
+  `[lightning] max_onchain_fee_rate_sat_per_vb` says otherwise. Before, a chain
+  server that reported 5,000 sat/vB was believed. Sends and channel opens above it
+  are refused with the rate, the fee in sats and what to do, and so is an estimate
+  that is too old. Sweeps of closed channels go out at the ceiling. Penalties and
+  other claims that race a deadline are not limited. An older binary refuses a
+  config that has the new key. See `docs/ops/onchain-fees.md`.
+- `local_spends` in `GET /api/v1/status` and `POST
+  /api/v1/payments/release-local-spend` work in the running node. Before, the
+  list was always empty and the release always failed.
 - A node with a fallback Esplora source now switches to it while it runs, not
   only at start. Before, a first source that began to limit requests or stopped
   answering left the wallet not ready until a restart, although the fallback

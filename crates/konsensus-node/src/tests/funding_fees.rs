@@ -84,6 +84,7 @@ fn estimate(options: FundingOptions) -> FundingFeeEstimate {
         expected_confirmation_minutes: blocks * 10,
         estimated_fee_rate_sat_per_vb: rate,
         max_funding_fee_sats: options.max_funding_fee_sats,
+        fee_sats: None,
     }
 }
 #[async_trait]
@@ -191,6 +192,9 @@ async fn call(
     body.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
+    if body["dry_run"] != true && body.get("operation_id").is_none() {
+        body["operation_id"] = uuid::Uuid::new_v4().to_string().into();
+    }
     let response = test_router(state)
         .oneshot(
             Request::builder()
@@ -358,4 +362,106 @@ async fn disk_admission_blocks_all_funding_entry_points_before_backend() {
     }
     assert_eq!(backend.opens.load(Ordering::SeqCst), 0);
     assert_eq!(backend.quotes.load(Ordering::SeqCst), 0);
+}
+
+/// Records what reaches the wallet behind both wrappers of the running node.
+#[derive(Default)]
+struct SpendBackend(std::sync::Mutex<Vec<String>>);
+
+#[async_trait]
+impl LightningProvider for SpendBackend {
+    async fn create_invoice(&self, a: u64, d: &str, e: u32) -> Result<Invoice, LightningError> {
+        StubLightning.create_invoice(a, d, e).await
+    }
+    async fn pay_invoice(&self, i: &str) -> Result<PaymentDetails, LightningError> {
+        StubLightning.pay_invoice(i).await
+    }
+    async fn get_payment_status(&self, h: &str) -> Result<PaymentDetails, LightningError> {
+        StubLightning.get_payment_status(h).await
+    }
+    async fn get_balance_msat(&self) -> Result<u64, LightningError> {
+        Ok(0)
+    }
+    async fn is_available(&self) -> bool {
+        true
+    }
+    async fn send_onchain_with_options(
+        &self,
+        _: &str,
+        _: u64,
+        options: OnchainSendOptions,
+    ) -> Result<OnchainSend, LightningError> {
+        self.0.lock().unwrap().push(format!("send {options:?}"));
+        Ok(OnchainSend {
+            txid: Some("ab".repeat(32)),
+            visible: true,
+            fee_sats: Some(705),
+            fee_rate_sat_per_vb: Some(5.0),
+            allowed_fee_sats: options.max_fee_sats,
+        })
+    }
+    fn local_spend_diagnostics(&self) -> LocalSpendDiagnostics {
+        LocalSpendDiagnostics {
+            unreadable_rows: 0,
+            reservations: vec![LocalSpendReservation {
+                txid: "ab".repeat(32),
+                created_at: 123,
+                last_seen_at: None,
+            }],
+        }
+    }
+    async fn release_local_spend(&self, txid: &str) -> Result<(), LightningError> {
+        self.0.lock().unwrap().push(format!("release {txid}"));
+        Ok(())
+    }
+}
+
+/// After a crash the owner is told to look for the send in `/status`, and a fee
+/// limit only helps when it reaches the wallet. Both go through the wrappers the
+/// running node uses.
+#[tokio::test]
+async fn sends_and_their_reservations_reach_the_wallet_through_both_wrappers() {
+    let backend = Arc::new(SpendBackend::default());
+    let inner = backend.clone();
+    let recovering = Arc::new(
+        RecoveringLightning::new(
+            move || {
+                let inner = inner.clone();
+                async move { Ok(inner as Arc<dyn LightningProvider>) }
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap(),
+    );
+    tokio::task::yield_now().await;
+    assert!(recovering.money_ready().await);
+    let dir = tempfile::tempdir().unwrap();
+    let provider = GuardedLightning {
+        inner: recovering.clone(),
+        disk: Arc::new(DiskGuard::new(dir.path().into(), 0)),
+        channel_peers: Default::default(),
+        _state_guard: Arc::new(
+            crate::safety::ensure_generation(dir.path(), crate::safety::STATE_GENERATION).unwrap(),
+        ),
+    };
+    let spends = provider.local_spend_diagnostics();
+    assert_eq!(spends.reservations.len(), 1, "the unfinished send is shown");
+    assert_eq!(spends.reservations[0].txid, "ab".repeat(32));
+    provider.release_local_spend("cd").await.unwrap();
+    let options = OnchainSendOptions {
+        max_fee_sats: Some(800),
+        ..Default::default()
+    };
+    let sent = provider
+        .send_onchain_with_options("address", 10_000, options)
+        .await
+        .unwrap();
+    assert_eq!(sent.fee_sats, Some(705));
+    let seen = backend.0.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec!["release cd".to_string(), format!("send {options:?}")]
+    );
+    recovering.shutdown().await.unwrap();
 }

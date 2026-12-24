@@ -887,6 +887,7 @@ fn config(dir: &Path, mnemonic: &str, rpc: BitcoindConfig) -> LdkConfig {
         tower: Default::default(),
         forward_to_private_channels: false,
         our_to_self_delay_blocks: None,
+        max_onchain_fee_rate_sat_per_vb: None,
         lsps2_service: Default::default(),
         channel_peers: None,
         channel_capacity_limits: Default::default(),

@@ -124,7 +124,8 @@ async fn open_over_api(channel_peers: ChannelPeers, peer: &str) -> (StatusCode, 
     let backend = Arc::new(OpenRecorder::default());
     let (_dir, recovering, provider) = guarded(backend.clone(), channel_peers).await;
     let state = test_state_with_lightning(provider);
-    let body = serde_json::json!({"peer_pubkey": peer, "peer_addr": "127.0.0.1:9735", "amount_sats": 50000});
+    let body = serde_json::json!({"peer_pubkey": peer, "peer_addr": "127.0.0.1:9735", "amount_sats": 50000,
+        "operation_id": "6f1c9a52-6c8e-4c1e-9f3b-2d6a0e7b5c41"});
     let response = test_router(state.clone())
         .oneshot(
             Request::builder()
