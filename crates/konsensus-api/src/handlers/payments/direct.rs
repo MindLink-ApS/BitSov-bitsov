@@ -28,7 +28,7 @@
 
 use super::fee_paid_msat;
 use crate::handlers::messages::{SettlementPoll, SettlementUpdates};
-use crate::{error::ApiError, metered::Debit, pairing::PairingService, state::AppState};
+use crate::{error::ApiError, metered::Debit, pairing::PairingService, state::{AppState, MessageRuntime}};
 use axum::{http::StatusCode, Json};
 use konsensus_core::traits::lightning::{
     LightningError, PaymentDetails, PaymentDirection, PaymentStatus,
@@ -309,14 +309,20 @@ where
         return replay(state, row, &ident, &op, &hash).await;
     }
     let pending = ChannelOpenOperation::pending(ident.key.clone(), hash.clone(), request);
-    let _running = Running::start(state, &ident.key);
+    let running = Running::start(&state.message_runtime, &ident.key);
     // One invoice is paid once, whoever asks: looked for in every record the box
     // has, and claimed, before another payment can look.
-    let mut turn = None;
+    let (mut claim, mut turn) = (None, None);
     if let Some(invoice) = op.payment_hash.as_deref() {
         match super::once::take(state, invoice, super::once::Payer::Direct(&ident.key)).await {
-            Ok(claimed) => turn = Some(claimed),
+            Ok((claimed, held)) => (claim, turn) = (Some(claimed), Some(held)),
             Err(refused) => {
+                // The same request, at the same moment, was first: this one is
+                // told what becomes of that one, not that there is another.
+                if let Some(row) = state.storage.get_channel_open_operation(&ident.key).await.map_err(storage)? {
+                    drop(running);
+                    return replay(state, row, &ident, &op, &hash).await;
+                }
                 return Err(caller.same_grant_paid(state, invoice).unwrap_or(refused).with_routing_fee(op.max_routing_fee_msat));
             }
         }
@@ -334,6 +340,10 @@ where
             .map_err(storage)?
             .ok_or_else(|| storage("missing operation after duplicate insert"))?;
         drop(turn);
+        if let Some(claim) = &mut claim {
+            claim.release(state).await;
+        }
+        drop(running);
         return replay(state, row, &ident, &op, &hash).await;
     }
     drop(turn);
@@ -343,19 +353,30 @@ where
     let debit = match debit(&op, link(&pending)) {
         Ok(debit) => debit,
         Err(error) => {
-            release(state, &ident.key, op.payment_hash.as_deref()).await;
+            release(state, &ident.key, claim.as_mut()).await;
             return Err(error.with_routing_fee(cap));
         }
     };
+    if let Some(claim) = &mut claim {
+        if let Err(error) = claim.hand_over(state).await {
+            debit.as_ref().unwrap_or(&Debit::unmetered()).released(&op.recipient);
+            release(state, &ident.key, Some(claim)).await;
+            return Err(error.with_routing_fee(cap));
+        }
+    }
     let unmetered = Debit::unmetered();
     let guard = debit.as_ref().unwrap_or(&unmetered);
     // Subscribed before dispatch so a hint emitted during the call is kept.
     let updates = SettlementUpdates::subscribe(state.lightning.as_ref());
-    match guard.dispatch(send(&op)).await {
+    let sent = guard.dispatch(send(&op)).await;
+    if let (Some(claim), Ok(answer @ Ok(_))) = (&mut claim, &sent) {
+        claim.answered(state, answer).await;
+    }
+    match sent {
         Err(error @ ApiError::BudgetExceeded(_)) => {
             // Authority was lost before the backend was polled: nothing moved.
             guard.released(&op.recipient);
-            release(state, &ident.key, op.payment_hash.as_deref()).await;
+            release(state, &ident.key, claim.as_mut()).await;
             Err(error.with_routing_fee(cap))
         }
         Err(error) => {
@@ -372,7 +393,7 @@ where
         }
         Ok(Err(error @ (LightningError::PaymentNotDispatched(_) | LightningError::NotReady))) => {
             guard.released(&op.recipient);
-            release(state, &ident.key, op.payment_hash.as_deref()).await;
+            release(state, &ident.key, claim.as_mut()).await;
             Err(ApiError::from(error).with_routing_fee(cap))
         }
         Ok(Err(error)) => {
@@ -408,20 +429,29 @@ fn link(row: &ChannelOpenOperation) -> OperationReservationLink {
 
 /// A payment this run is making. Until its task is done nobody else says how it
 /// ended: a wallet can still hold an earlier, failed try of the same invoice.
-struct Running(Arc<AppState>, String);
+///
+/// Counted: the same request can come twice at once, and the one that is only told
+/// of the payment leaves while the other still makes it.
+struct Running(Arc<MessageRuntime>, String);
 impl Running {
-    fn start(state: &Arc<AppState>, key: &str) -> Self {
-        running(state).insert(key.into());
-        Self(Arc::clone(state), key.into())
+    fn start(runtime: &Arc<MessageRuntime>, key: &str) -> Self {
+        *running(runtime).entry(key.into()).or_default() += 1;
+        Self(Arc::clone(runtime), key.into())
     }
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        running(&self.0).remove(&self.1);
+        let mut running = running(&self.0);
+        if let Some(requests) = running.get_mut(&self.1) {
+            *requests -= 1;
+            if *requests == 0 {
+                running.remove(&self.1);
+            }
+        }
     }
 }
-fn running(state: &AppState) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
-    state.message_runtime.direct_running.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+fn running(runtime: &MessageRuntime) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, usize>> {
+    runtime.direct_running.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Whether a reservation's link names a payment of this ledger.
@@ -439,8 +469,8 @@ pub(super) fn to_settle(state: &AppState, service: &PairingService) -> Vec<Strin
         .collect();
     keys.sort();
     keys.dedup();
-    let running = running(state);
-    keys.retain(|key| !running.contains(key));
+    let running = running(&state.message_runtime);
+    keys.retain(|key| !running.contains_key(key));
     keys
 }
 
@@ -450,7 +480,7 @@ pub(super) fn to_settle(state: &AppState, service: &PairingService) -> Vec<Strin
 /// that also tells the box's total.
 fn settle_budget(state: &AppState, key: &str, ours: impl Fn(&str) -> bool, spent: impl Fn(u64) -> Option<u64>) {
     let Some(service) = state.pairing.as_ref() else { return };
-    if running(state).contains(key) {
+    if running(&state.message_runtime).contains_key(key) {
         return;
     }
     for (link, reservation) in service.pending_operation_reservations() {
@@ -488,7 +518,7 @@ fn settle_budget_as(state: &AppState, row: &ChannelOpenOperation, settled: Optio
 /// Look up a direct payment a budget still holds money for, and tell the ledger
 /// and the budget how it ended, if that is known. Sends nothing.
 pub(super) async fn settle(state: &Arc<AppState>, key: &str) {
-    if running(state).contains(key) {
+    if running(&state.message_runtime).contains_key(key) {
         return;
     }
     let row = match state.storage.get_channel_open_operation(key).await {
@@ -842,7 +872,7 @@ async fn settle_briefly(
 pub(super) async fn terminal_outgoing(state: &AppState, payment_hash: &str) -> Option<PaymentDetails> {
     let details = tokio::time::timeout(
         STATUS_READ_TIMEOUT,
-        state.lightning.get_payment_status(payment_hash),
+        super::once::status(state, payment_hash),
     )
     .await
     .ok()?
@@ -852,10 +882,10 @@ pub(super) async fn terminal_outgoing(state: &AppState, payment_hash: &str) -> O
 
 /// Free an id after a proven non-dispatch. Not retried: after an ambiguous
 /// acknowledgement another request may already own a new pending row.
-async fn release(state: &AppState, key: &str, invoice: Option<&str>) {
+async fn release(state: &AppState, key: &str, claim: Option<&mut super::once::Claim>) {
     // First: while the row stands nobody else can have claimed the invoice.
-    if let Some(hash) = invoice {
-        super::once::release(state, hash).await;
+    if let Some(claim) = claim {
+        claim.release(state).await;
     }
     if let Err(error) = state
         .storage
@@ -947,5 +977,22 @@ async fn write(
             tracing::warn!(operation_id = %expected.operation_id, %error, "direct payment outcome not recorded; retrying persistence");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The same request twice at once: the one that leaves first does not take the
+    /// mark of the one that still pays.
+    #[test]
+    fn a_payment_is_marked_until_the_last_request_for_it_is_done() {
+        let runtime = Arc::new(MessageRuntime::default());
+        let paying = Running::start(&runtime, "pay:owner:a");
+        drop(Running::start(&runtime, "pay:owner:a"));
+        assert!(running(&runtime).contains_key("pay:owner:a"));
+        drop(paying);
+        assert!(running(&runtime).is_empty());
     }
 }

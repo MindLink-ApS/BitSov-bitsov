@@ -45,7 +45,9 @@ also live on the corresponding GitHub pre-release pages.
   costs the same however many payments there are. No migration. If a record of
   earlier payments cannot be read, no invoice is paid until it can be
   (`payment_records_unreadable`, naming the record); no restart is needed. A box
-  restored from its 24 words does not have these records.
+  restored from its 24 words does not have these records. After a failed payment an
+  invoice can be tried again, by one payer at a time; when that answer is lost, the
+  earlier failure is not taken for it.
 - A node with a fallback Esplora source now switches to it while it runs, not
   only at start. Before, a first source that began to limit requests or stopped
   answering left the wallet not ready until a restart, although the fallback
