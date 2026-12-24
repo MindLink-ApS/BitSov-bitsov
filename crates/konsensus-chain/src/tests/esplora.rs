@@ -605,3 +605,30 @@ async fn bearer_token_failure_uses_existing_fallback_and_reports_actual_host() {
     assert_eq!(view.host.as_deref(), Some("fallback.invalid"));
     assert_eq!(view.trust_level, "third_party");
 }
+
+/// A header takes two requests. A first server that hangs on each leaves time for
+/// the second one, within the 20 seconds its callers give a header.
+#[tokio::test(start_paused = true)]
+async fn a_hanging_first_server_does_not_use_up_a_headers_time() {
+    let mut provider = EsploraProvider::with_fallbacks(
+        EsploraConfig::custom("https://hangs-header.invalid".into(), TrustLevel::ServerTrust),
+        vec!["https://answers-header.invalid/api".into()],
+    )
+    .unwrap();
+    const HASH: &str = "00000000000000000001a7c6e6b5e6a7f0b5e6a7f0b5e6a7f0b5e6a7f0b5e6a7";
+    const BLOCK: &str = r#"{"id":"00000000000000000001a7c6e6b5e6a7f0b5e6a7f0b5e6a7f0b5e6a7f0b5e6a7","height":850000,"timestamp":1719500000,"bits":386089497,"nonce":1,"difficulty":1.0}"#;
+    provider.transport = Some(Arc::new(ScriptedHttp(std::sync::Mutex::new(
+        [
+            ("hangs-header.invalid", 0, ""),
+            ("answers-header.invalid", 200, HASH),
+            ("hangs-header.invalid", 0, ""),
+            ("answers-header.invalid", 200, BLOCK),
+        ]
+        .into(),
+    ))));
+    let header = tokio::time::timeout(std::time::Duration::from_secs(20), provider.get_block_header(850_000))
+        .await
+        .expect("within the caller's time")
+        .unwrap();
+    assert_eq!((header.height, header.timestamp), (850_000, 1_719_500_000));
+}

@@ -60,7 +60,7 @@ const SETTLE_WAIT: Duration = Duration::from_secs(3);
 
 /// Bound on one backend status read, so a stalled provider still yields a
 /// timely answer (`202 in_flight`) instead of hanging the request.
-const STATUS_READ_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const STATUS_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 const IN_FLIGHT_MESSAGE: &str = "Not settled yet. Repeat this request with the same request_id to learn the outcome, or poll GET /api/v1/payments/{payment_hash}. Nothing is dispatched again under this request_id.";
 
@@ -107,6 +107,30 @@ enum Receipt {
     },
 }
 
+/// The payment hash an invoice payment's row names, if it can be read.
+pub(super) fn invoice_hash(row: &ChannelOpenOperation) -> Option<String> {
+    let request: Value = serde_json::from_slice(&row.request).ok()?;
+    if let Some(hash) = request["payment_hash"].as_str() {
+        return Some(hash.to_owned());
+    }
+    let invoice: lightning_invoice::Bolt11Invoice = request["bolt11"].as_str()?.parse().ok()?;
+    Some(invoice.payment_hash().to_string())
+}
+
+/// What a row says of its payment, or `None` if it is final and failed. A row
+/// that cannot be read may have been paid.
+pub(super) fn sent(row: &ChannelOpenOperation) -> Option<super::once::Sent> {
+    use super::once::Sent;
+    if row.state != CHANNEL_OPEN_OPENED {
+        return Some(Sent::Open);
+    }
+    match row.result.as_deref().map(serde_json::from_slice::<Receipt>) {
+        Some(Ok(Receipt::Failed { .. })) => None,
+        Some(Ok(Receipt::Settled(_))) => Some(Sent::Settled),
+        _ => Some(Sent::Open),
+    }
+}
+
 /// Who a `request_id` belongs to. Part of the ledger key, so operations of
 /// different callers never collide, and part of the request binding.
 pub(super) enum Caller {
@@ -129,6 +153,12 @@ impl Caller {
             Self::Owner => "owner".into(),
             Self::Client(id) => format!("client:{id}"),
         }
+    }
+    /// The narrower answer for an invoice this client's own grant paid.
+    fn same_grant_paid(&self, state: &AppState, payment_hash: &str) -> Option<ApiError> {
+        let Self::Client(id) = self else { return None };
+        let paid = state.pairing.as_ref()?.grant_paid_invoice(id, payment_hash);
+        paid.then_some(ApiError::BudgetExceeded(crate::spend_budget::BudgetRefusal::DuplicatePayment))
     }
 }
 
@@ -273,6 +303,19 @@ where
         return replay(state, row, &ident, &op, &hash).await;
     }
     let pending = ChannelOpenOperation::pending(ident.key.clone(), hash.clone(), request);
+    // One invoice is paid once, whoever asks: looked up in every record the box
+    // has, and written among them, before another request can look.
+    let one_at_a_time = state.message_runtime.invoice_payments.lock().await;
+    if let Some(invoice) = op.payment_hash.as_deref() {
+        let payer = match route {
+            "pay_approved" => super::once::Payer::Approved(Some(&ident.key)),
+            _ => super::once::Payer::Direct(&ident.key),
+        };
+        if let Err(refused) = super::once::check(state, invoice, payer).await {
+            return Err(caller.same_grant_paid(state, invoice).unwrap_or(refused).with_routing_fee(op.max_routing_fee_msat));
+        }
+        super::once::note(state, invoice, &ident.key).await?;
+    }
     if !state
         .storage
         .insert_channel_open_operation(&pending)
@@ -287,6 +330,7 @@ where
             .ok_or_else(|| storage("missing operation after duplicate insert"))?;
         return replay(state, row, &ident, &op, &hash).await;
     }
+    drop(one_at_a_time);
     let cap = op.max_routing_fee_msat;
     // Only the durable insert winner reaches the budget and the backend. A
     // refusal before dispatch frees the id; anything after may have paid.

@@ -339,6 +339,26 @@ fn save(dir: &Path, ledger: &Ledger) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// What the kits say of a gift paid with `payment_hash` that has not failed,
+/// leaving out the kit `own`.
+pub(crate) fn sent(state: &AppState, payment_hash: &str, own: Option<&str>) -> Result<Option<super::payments::once::Sent>, ApiError> {
+    use super::payments::once::Sent;
+    let Some(dir) = state.data_dir.as_ref().map(|dir| dir.join("sponsor")) else { return Ok(None) };
+    let ledger = load(&dir)?;
+    let mut sent = ledger
+        .kits
+        .iter()
+        .filter(|kit| own != Some(kit.intro_id.as_str()))
+        .filter(|kit| kit.candidate.as_ref().is_some_and(|c| c.payment_hash == payment_hash))
+        .filter_map(|kit| match kit.state {
+            KitState::Funded => Some(Sent::Settled),
+            KitState::Paying | KitState::Unknown => Some(Sent::Open),
+            KitState::Offered | KitState::Candidate | KitState::Failed | KitState::Cancelled | KitState::Expired => None,
+        });
+    let first = sent.next();
+    Ok(if sent.any(|s| s == Sent::Settled) { Some(Sent::Settled) } else { first })
+}
+
 /// Advance time durably before a caller can observe expiry, even if its
 /// subsequent operation is refused. Caller must hold LEDGER_LOCK.
 fn load_observed(dir: &Path, wall_now: u64) -> Result<Ledger, ApiError> {
@@ -669,7 +689,13 @@ pub(crate) async fn approve_owner(
     // timestamps). Sponsor gifts only dispatch fresh invoices. Persist the
     // proof before calling the backend so failure reconciliation survives a
     // process restart. Lookup errors other than absence fail before dispatch.
+    let paid_before = super::payments::once::check(
+        &state, &candidate.payment_hash, super::payments::once::Payer::Sponsor(&body.intro_id),
+    ).await;
     let preflight = match state.lightning.get_payment_status(&candidate.payment_hash).await {
+        _ if paid_before.is_err() => Err(LightningError::PaymentNotDispatched(
+            paid_before.err().map(|e| e.to_string()).unwrap_or_default(),
+        )),
         Err(LightningError::PaymentNotFound(_)) => {
             with_ledger(&state, |ledger, _now| {
                 ledger.kit_mut(&body.intro_id)?.fresh_payment_hash = true;

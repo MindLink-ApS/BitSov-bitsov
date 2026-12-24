@@ -419,6 +419,31 @@ impl Storage for MemStorage {
         op.updated_at = chrono::Utc::now().timestamp_millis();
         Ok(true)
     }
+    async fn list_direct_payment_operations(&self) -> Result<Vec<konsensus_storage::ChannelOpenOperation>, StorageError> {
+        let rows = self.operations.lock().unwrap();
+        let direct = |id: &str| id.starts_with("pay:") || id.starts_with("pay_approved:");
+        Ok(rows.values().filter(|op| direct(&op.operation_id)).cloned().collect())
+    }
+    async fn list_outbox_operations_by_payment(
+        &self,
+        payment_hash: &str,
+        open_only: bool,
+    ) -> Result<Vec<konsensus_storage::OutboxOperation>, StorageError> {
+        let named = |hash: &Option<String>| hash.as_deref() == Some(payment_hash);
+        let open = |state: &str| matches!(state, "paying" | "payment_unknown");
+        let rows = self.outbox.lock().unwrap();
+        Ok(rows
+            .values()
+            .filter(|op| {
+                if open_only {
+                    named(&op.payment_hash) && open(&op.state)
+                } else {
+                    named(&op.payment_hash) || named(&op.admission_payment_hash)
+                }
+            })
+            .cloned()
+            .collect())
+    }
     async fn delete_pending_channel_open_operation(&self, id: &str) -> Result<bool, StorageError> {
         let mut rows = self.operations.lock().unwrap();
         if rows.get(id).is_some_and(|op| op.state == "pending") {

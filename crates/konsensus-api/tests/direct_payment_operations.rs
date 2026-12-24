@@ -587,9 +587,8 @@ async fn stale_replay_cannot_finalize_a_reused_id_with_another_requests_receipt(
     let state = test_state_with_lightning_and_storage(wallet.clone(), storage.clone());
     let first = create_test_bolt11(1000);
     let replacement = create_test_bolt11_with_hash(1000, [0xdd; 32]);
-    // The backend knows `first` as settled from an earlier, unrelated operation.
-    let (status, paid) = post(&state, "pay", pay_body("earlier", &first)).await;
-    assert_eq!(status, StatusCode::OK, "{paid}");
+    // The backend knows `first` as settled, and no record of the box does.
+    let paid = wallet.pay_invoice_with_fee_limit(&first, 0).await.unwrap();
 
     // A: pay `first` under "reuse"; parks inside the backend before it is refused.
     wallet.set(Mode::Refused);
@@ -671,7 +670,7 @@ async fn stale_replay_cannot_finalize_a_reused_id_with_another_requests_receipt(
     let (status, body) = post(&state, "pay", pay_body("reuse", &replacement)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_settled(&body, "pay", "reuse");
-    assert_ne!(body["payment_hash"], paid["payment_hash"], "{body}");
+    assert_ne!(body["payment_hash"], json!(paid.payment_hash), "{body}");
     assert!(body.get("replayed").is_none(), "{body}");
     let (status, again) = post(&state, "pay", pay_body("reuse", &replacement)).await;
     assert_eq!(status, StatusCode::OK, "{again}");

@@ -436,6 +436,30 @@ impl PairingService {
             .collect()
     }
 
+    /// What the approvals say of a payment of `payment_hash` that has not failed.
+    pub(crate) fn approved_sent(&self, payment_hash: &str) -> Option<crate::handlers::payments::once::Sent> {
+        use crate::handlers::payments::once::Sent;
+        let inner = self.lock();
+        let said = |p: &ApprovedPayment| match p.outcome {
+            PaymentState::Settled { .. } => Some(Sent::Settled),
+            PaymentState::Unresolved | PaymentState::Unknown { .. } => Some(Sent::Open),
+            PaymentState::Failed => None,
+        };
+        let mut said = inner.file.approved_payments.iter().filter(|p| p.hash() == payment_hash).filter_map(said);
+        let first = said.next()?;
+        Some(if said.any(|sent| sent == Sent::Settled) { Sent::Settled } else { first })
+    }
+
+    /// Whether the grant `client_id` holds now has already paid this invoice, or
+    /// tried.
+    pub(crate) fn grant_paid_invoice(&self, client_id: &str, payment_hash: &str) -> bool {
+        let id = format!("hash:{payment_hash}");
+        let inner = self.lock();
+        inner.file.grants.iter().any(|g| {
+            g.client_id == client_id && g.is_live(chrono::Utc::now().timestamp()) && g.budget.as_ref().is_some_and(|b| b.payment_ids.contains(&id))
+        }) || Self::allowance_payment_consumed(&inner.file, client_id, &[id])
+    }
+
     /// Whether this run is paying `op_id` now.
     pub(crate) fn payment_running(&self, op_id: &str) -> bool {
         self.lock().payments_running.contains(op_id)

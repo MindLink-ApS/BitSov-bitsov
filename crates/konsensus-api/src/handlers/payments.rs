@@ -21,6 +21,7 @@ use crate::state::AppState;
 
 pub(crate) mod approved;
 pub(crate) mod direct;
+pub(crate) mod once;
 mod onchain;
 
 pub use direct::DirectPaymentResponse;

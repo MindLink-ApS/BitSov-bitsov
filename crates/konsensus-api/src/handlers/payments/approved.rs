@@ -89,6 +89,8 @@ pub(crate) async fn read_invoice(
             }
         }
     }
+    // Or another record of the box, though the wallet does not.
+    super::once::check(state, &payment_hash, super::once::Payer::Approved(None)).await?;
     // The caller may lower the fee ceiling. The box lowers its own to what the
     // limit for one payment leaves, but not below what an ordinary route may
     // take: such a payment would be signed only to fail.
@@ -263,10 +265,16 @@ async fn given_up(state: &Arc<AppState>, service: &PairingService, payment: &App
     if payment.blocks_left(height) > 0 {
         return false;
     }
-    let times = &state.message_runtime.block_times;
-    let Some(route_ended) = times.read(&state.chain, payment.route_ends_at(height)).await else { return false };
-    let Some(newest) = times.read(&state.chain, height).await else { return false };
-    newest.saturating_sub(route_ended) >= COUNTS_AT_MOST_SECS && state.lightning.money_ready().await
+    let (times, chain, route_ends_at) = (&state.message_runtime.block_times, &state.chain, payment.route_ends_at(height));
+    let Some(newest) = times.read(chain, height).await else { return false };
+    let passed = |route_ended: i64| newest.saturating_sub(route_ended) >= COUNTS_AT_MOST_SECS;
+    if !times.read(chain, route_ends_at).await.is_some_and(passed) {
+        return false;
+    }
+    // Block 1,008 was read long ago, perhaps, and may have been replaced since,
+    // or a source may have said something odd once: the same block has to be
+    // there when it is asked for again.
+    times.read_again(chain, route_ends_at).await.is_some_and(passed) && state.lightning.money_ready().await
 }
 
 /// The block height, or none if it is not known within a second. Read the way
@@ -321,15 +329,16 @@ async fn ask_wallet(state: &AppState, payment_hash: &str) -> WalletSays {
     }
 }
 
-/// The longest one pass over the payments may take. More than the wallet has for
-/// one answer, so whoever is first in a pass gets its full time.
+/// How long anybody waits for a pass over the payments, and how long a pass
+/// starts new look-ups. More than the wallet has for one answer.
 const PASS: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Look up approved payments without a proven outcome, for at most [`PASS`]. Run
-/// with the message recovery sweep, so a late settlement counts without anybody
-/// asking. Unknown ones stay on record for a month or longer, and a wallet can
-/// take its time for each. So they take turns: one after the other, never two
-/// passes at once, and a pass goes on where the last one stopped.
+/// Look up approved payments without a proven outcome, and wait at most [`PASS`]
+/// for it. Run with the message recovery sweep, so a late settlement counts
+/// without anybody asking. Unknown ones stay on record for a month or longer,
+/// and a wallet can take its time for each. So they take turns: one after the
+/// other, never two passes at once, and a pass goes on where the last one
+/// stopped.
 pub(crate) async fn settle_all(state: &Arc<AppState>) {
     let _ = tokio::time::timeout(PASS, settle_in_turn(state, None)).await;
 }
@@ -339,31 +348,38 @@ pub(crate) async fn settle_all(state: &Arc<AppState>) {
 pub(crate) async fn settle_before_asking(state: &Arc<AppState>) {
     let _ = tokio::time::timeout(PASS, async {
         let open = state.pairing.as_ref().and_then(|service| service.open_payment());
-        let open = open.as_ref().map(ApprovedPayment::op_id);
-        if let Some(op_id) = open {
-            settle(state, op_id).await;
+        let open = open.map(|payment| payment.op_id().to_owned());
+        if let Some(op_id) = open.clone() {
+            let state = Arc::clone(state);
+            let _ = tokio::spawn(async move { settle(&state, &op_id).await }).await;
         }
         settle_in_turn(state, open).await;
     })
     .await;
 }
 
-async fn settle_in_turn(state: &Arc<AppState>, already: Option<&str>) {
-    let Some(service) = state.pairing.as_ref() else { return };
-    let mut last = state.message_runtime.payment_look_ups.lock().await;
-    let mut op_ids = service.payments_to_look_up();
-    if let Some(turn) = last.as_ref().and_then(|last| op_ids.iter().position(|id| id == last)) {
-        op_ids.rotate_left(turn + 1);
-    }
-    for (n, op_id) in op_ids.into_iter().filter(|id| Some(id.as_str()) != already).enumerate() {
-        // The first has the whole pass: its turn is over even if that was not
-        // enough. A later one that is cut off is first the next time.
-        if n == 0 {
-            *last = Some(op_id.clone());
+/// One pass. It is a task of its own: whoever waits for it may stop waiting, but
+/// a look-up that has begun is never cut off, so what the wallet answered is
+/// always written down.
+async fn settle_in_turn(state: &Arc<AppState>, already: Option<String>) {
+    let mut last = Arc::clone(&state.message_runtime.payment_look_ups).lock_owned().await;
+    let state = Arc::clone(state);
+    let pass = tokio::spawn(async move {
+        let Some(service) = state.pairing.as_ref() else { return };
+        let begun = tokio::time::Instant::now();
+        let mut op_ids = service.payments_to_look_up();
+        if let Some(turn) = last.as_ref().and_then(|last| op_ids.iter().position(|id| id == last)) {
+            op_ids.rotate_left(turn + 1);
         }
-        settle(state, &op_id).await;
-        *last = Some(op_id);
-    }
+        for op_id in op_ids.into_iter().filter(|id| already.as_ref() != Some(id)) {
+            if begun.elapsed() >= PASS {
+                return;
+            }
+            settle(&state, &op_id).await;
+            *last = Some(op_id);
+        }
+    });
+    let _ = pass.await;
 }
 
 /// What became of an approved payment: the body `POST /payments/pay` gives, or

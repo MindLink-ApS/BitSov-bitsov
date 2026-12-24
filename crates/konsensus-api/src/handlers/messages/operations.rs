@@ -2384,6 +2384,38 @@ async fn drain_resolutions(state: &AppState, op: &mut OutboxOperation) -> Result
 
 type LinkedReservation = (crate::spend_budget::OperationReservationLink, Reservation);
 
+/// What message operations and the admission journal say of payments of
+/// `payment_hash` that have not failed. `open_only` looks at payments without an
+/// outcome only, and never at `own`.
+pub(crate) async fn sent_invoice(
+    state: &AppState,
+    payment_hash: &str,
+    open_only: bool,
+    own: Option<&str>,
+) -> Result<Vec<crate::handlers::payments::once::Sent>, ApiError> {
+    use crate::handlers::payments::once::Sent;
+    let rows = state.storage.list_outbox_operations_by_payment(payment_hash, open_only).await.map_err(storage)?;
+    let mut sent = Vec::new();
+    for op in rows.iter().filter(|op| own != Some(op.operation_id.as_str())) {
+        if op.payment_hash.as_deref() == Some(payment_hash) {
+            // Cleared again when nothing was sent.
+            sent.push(if op.settled_msat > 0 { Sent::Settled } else { Sent::Open });
+        }
+        if op.admission_payment_hash.as_deref() == Some(payment_hash) {
+            // Named before the admission is sent, and kept when it is not.
+            if op.settled_msat > 0 || op.readmission_msat > 0 {
+                sent.push(Sent::Settled);
+            } else if recovery(op).map_or(true, |data| data.admission_pending) {
+                sent.push(Sent::Open);
+            }
+        }
+    }
+    if !open_only {
+        sent.extend(super::admission_journal::sent(state, payment_hash)?);
+    }
+    Ok(sent)
+}
+
 /// Run at startup and periodically. It only queries payment status and repairs
 /// delivery state; neither grants nor invoice/keysend dispatch are recreated.
 pub async fn reconcile_operations(state: &Arc<AppState>) -> Result<(), ApiError> {

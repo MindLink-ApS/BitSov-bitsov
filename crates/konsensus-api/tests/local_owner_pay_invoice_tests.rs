@@ -32,8 +32,12 @@ const SECOND: [u8; 32] = [55; 32];
 #[derive(Clone, Default)]
 struct Tip {
     height: Arc<AtomicU64>,
-    /// How far apart the blocks are, the newest just now; 0 is no time for any.
+    /// How far apart the blocks are, and when block [`TIP`] was made; 0 seconds
+    /// is no time for any.
     block_secs: Arc<AtomicU64>,
+    tip_made: Arc<AtomicU64>,
+    /// What is said of one block instead: height, time, and another hash.
+    odd: Arc<Mutex<Option<(u64, u64)>>>,
     /// How long each read takes.
     slow_ms: Arc<AtomicU64>,
     /// Reads that began, and those that came to their end.
@@ -66,7 +70,10 @@ impl ChainProvider for Tip {
         if secs == 0 || height > tip {
             return Err(ChainError::Connection("not here".into()));
         }
-        let timestamp = u64::try_from(chrono::Utc::now().timestamp()).unwrap() - (tip - height) * secs;
+        if let Some((_, timestamp)) = self.odd.lock().unwrap().filter(|(odd, _)| *odd == height) {
+            return Ok(BlockHeader { height, hash: "0dd".into(), timestamp, bits: 0 });
+        }
+        let timestamp = self.tip_made.load(Ordering::SeqCst) + (height - TIP) * secs;
         Ok(BlockHeader { height, hash: format!("{height:064x}"), timestamp, bits: 0 })
     }
     async fn estimate_fee(&self, _: u32) -> Result<FeeEstimate, ChainError> {
@@ -274,6 +281,10 @@ impl LightningProvider for Wallet {
     }
 }
 
+fn seconds_now() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp()).unwrap()
+}
+
 struct Home {
     mac: Mac,
     wallet: Arc<Wallet>,
@@ -316,6 +327,7 @@ impl Home {
         this.tip.store(TIP, Ordering::SeqCst);
         // Slow enough that the number of blocks decides.
         this.tip.block_secs.store(700, Ordering::SeqCst);
+        this.tip.tip_made.store(seconds_now() - 500 * 86_400, Ordering::SeqCst);
         this.connect(None);
         this
     }
@@ -333,11 +345,40 @@ impl Home {
         self.mac.state = Arc::new(state);
     }
 
+    /// Nothing remembered from before, as after a start.
+    fn fresh_runtime(&mut self) {
+        let mut state = (*self.mac.state).clone();
+        state.message_runtime = Default::default();
+        self.mac.state = Arc::new(state);
+    }
+
     /// Stop and start the node: same files, same wallet, same database.
     fn restart(&mut self) {
         let storage = self.mac.state.storage.clone();
         self.mac.start(true);
         self.connect(Some(storage));
+    }
+
+    async fn still_open(&self, op: &Value, said: &str) {
+        assert_eq!(self.read(op).await["status"], "in_flight", "{said}");
+    }
+
+    /// The box owner's own key, as at the terminal.
+    fn owner(&self) -> String {
+        let node = self.mac.state.identity.node_id().to_hex();
+        konsensus_api::auth::create_token(&node, &self.mac.state.jwt_secret, konsensus_api::auth::Scope::all()).unwrap()
+    }
+
+    async fn owner_pays(&self, invoice: &str, request_id: &str) -> (StatusCode, Value) {
+        let body = json!({"bolt11": invoice, "request_id": request_id});
+        self.mac.call(&self.owner(), "POST", "/api/v1/payments/pay", body).await
+    }
+
+    /// The owner is refused this invoice; what is said to them.
+    async fn owner_refused(&self, invoice: &str, request_id: &str, reason: &str) -> String {
+        let (status, body) = self.owner_pays(invoice, request_id).await;
+        assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some(reason)), "{request_id}: {body}");
+        body["error"].as_str().unwrap().to_owned()
     }
 
     fn store(&self) -> std::path::PathBuf {
@@ -677,7 +718,7 @@ async fn slow_look_ups_take_turns_and_hold_nothing_up() {
     };
     tokio::time::pause();
     let (one, two) = tokio::join!(sweep(), sweep());
-    for took in [one, two, sweep().await, sweep().await] {
+    for took in [one, two, sweep().await, sweep().await, sweep().await, sweep().await] {
         assert!(took <= std::time::Duration::from_secs(21), "{took:?}");
     }
     assert_eq!(home.wallet.asking_at_most.load(Ordering::SeqCst), 1, "one question at a time");
@@ -1006,6 +1047,8 @@ async fn a_payment_nobody_knows_waits_a_full_week_after_it_could_settle() {
     home.wallet.known.lock().unwrap().clear();
     home.wallet.set(Mode::Settles);
     let last = TIP + ROUTE + EIGHT_DAYS / 300;
+    let tip_made = seconds_now() - (last - TIP) * 300;
+    home.tip.tip_made.store(tip_made, Ordering::SeqCst);
     for height in [TIP + 2 * ROUTE, last - 1] {
         home.tip.store(height, Ordering::SeqCst);
         // Years by the clock change nothing.
@@ -1014,9 +1057,9 @@ async fn a_payment_nobody_knows_waits_a_full_week_after_it_could_settle() {
         assert_eq!(result["status"], "in_flight", "{} blocks: {result}", height - TIP);
         home.refused(1_000, 0, "payment_unresolved").await;
         // It is told until when: eight days after block 1,008.
-        let until = i64::try_from(EIGHT_DAYS - (height - TIP - ROUTE) * 300).unwrap();
-        let left = result["unknown_from"].as_i64().unwrap() - chrono::Utc::now().timestamp();
-        assert!((until - 5..=until).contains(&left), "{left} of {until}");
+        let until = tip_made + ROUTE * 300 + EIGHT_DAYS;
+        let said = result["unknown_from"].as_u64().unwrap();
+        assert!((until..=until.max(seconds_now())).contains(&said), "{result}");
     }
     home.tip.store(last, Ordering::SeqCst);
     home.tip.block_secs.store(0, Ordering::SeqCst);
@@ -1100,6 +1143,155 @@ async fn a_late_settlement_of_an_unknown_payment_counts() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// The eight days hang on one block. A time that cannot be true ends nothing, and
+/// neither does a block that was replaced after it was read.
+#[tokio::test]
+async fn an_odd_or_replaced_block_does_not_end_the_wait() {
+    const ROUTE: u64 = 1_008;
+    let mut home = Home::new().await;
+    home.tip.block_secs.store(300, Ordering::SeqCst);
+    home.wallet.set(Mode::Held);
+    let (op, ..) = home.pay(PRICE, 5_000).await;
+    home.wallet.known.lock().unwrap().clear();
+    let made = seconds_now() - 30 * 86_400;
+    home.tip.tip_made.store(made, Ordering::SeqCst);
+    // Three and a half days after block 1,008.
+    let height = TIP + 2 * ROUTE;
+    home.tip.store(height, Ordering::SeqCst);
+    *home.tip.odd.lock().unwrap() = Some((TIP + ROUTE, 0));
+    home.still_open(&op, "no time").await;
+    *home.tip.odd.lock().unwrap() = Some((TIP + ROUTE, 1_000));
+    home.still_open(&op, "before the first block").await;
+    // The newest one, from the future.
+    *home.tip.odd.lock().unwrap() = Some((height, seconds_now() + 90 * 86_400));
+    home.still_open(&op, "a block to come").await;
+    // Block 1,008 was read when it was new, and another one stands there since.
+    home.restart();
+    *home.tip.odd.lock().unwrap() = Some((TIP + ROUTE, made - 20 * 86_400));
+    home.tip.store(TIP + ROUTE, Ordering::SeqCst);
+    home.still_open(&op, "read once").await;
+    *home.tip.odd.lock().unwrap() = None;
+    home.tip.store(height + 1, Ordering::SeqCst);
+    home.still_open(&op, "replaced").await;
+    home.still_open(&op, "and read again").await;
+    // Eight days after the block that stands there.
+    home.tip.store(TIP + ROUTE + 8 * 86_400 / 300, Ordering::SeqCst);
+    assert_eq!(home.read(&op).await["status"], "unknown");
+}
+
+/// One invoice, one payment, by whatever route: what ended as unknown after an
+/// approval is not paid through `/payments/pay` either, also not by the owner's
+/// own key, and also when the record of the approval is gone. Told why.
+#[tokio::test]
+async fn an_approved_invoice_with_an_unknown_end_is_paid_by_no_other_route() {
+    let mut home = Home::new().await;
+    home.wallet.set(Mode::Held);
+    let invoice = home.invoice(PRICE).await;
+    let (_, op) = home.ask(&invoice, None).await;
+    home.mac.approve(&op).await;
+    home.wallet.set(Mode::Settles);
+    home.owner_refused(&invoice, "on-its-way", "payment_unresolved").await;
+    home.wallet.known.lock().unwrap().clear();
+    home.owner_refused(&invoice, "forgotten", "payment_invoice_used").await;
+    home.tip.store(TIP + 2_016, Ordering::SeqCst);
+    assert_eq!(home.read(&op).await["status"], "unknown");
+    let text = home.owner_refused(&invoice, "unknown", "payment_invoice_used").await;
+    assert!(text.contains("Ask the recipient") && text.contains("a new invoice"), "{text}");
+    // Either record is enough: a box whose payment ledger is new.
+    let ledger = home.mac.state.storage.clone();
+    home.connect(Some(Arc::new(common::MemStorage::new())));
+    home.fresh_runtime();
+    home.owner_refused(&invoice, "no-ledger", "payment_invoice_used").await;
+    home.connect(Some(ledger));
+    home.fresh_runtime();
+    // The clock jumped a month and the approval is off the store: the ledger of
+    // what was sent is never pruned.
+    home.edit_store(|store| store["approved_payments"] = json!([]));
+    home.owner_refused(&invoice, "no-approval", "payment_invoice_used").await;
+    let answer = home.ask(&invoice, None).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_invoice_used"), "{}", answer.1);
+    assert_eq!(home.wallet.sent(), 1);
+    // Another invoice is paid, once: and then this one is told to be paid.
+    let (status, body) = home.owner_pays(&home.invoice(1_000).await, "other").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(home.wallet.sent(), 2);
+}
+
+/// The other way round: paid through `/payments/pay` without an answer, then
+/// asked for on the owner device. The same request still answers from its record,
+/// and a proven failure may be tried again.
+#[tokio::test]
+async fn an_invoice_paid_without_an_answer_is_not_approved() {
+    let mut home = Home::new().await;
+    let invoice = home.invoice(PRICE).await;
+    // Asked for on the device before.
+    let (_, early) = home.ask(&invoice, None).await;
+    home.wallet.set(Mode::AnswerLost);
+    home.owner_pays(&invoice, "first").await;
+    let hash = early["payment"]["payment_hash"].as_str().unwrap().to_owned();
+    home.wallet.known.lock().unwrap().clear();
+    home.wallet.set(Mode::Settles);
+    for restarted in [false, true] {
+        if restarted {
+            home.restart();
+        } else {
+            let answer = home.mac.approve(&early).await;
+            assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_invoice_used"), "{}", answer.1);
+        }
+        let answer = home.ask(&invoice, None).await;
+        assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_invoice_used"), "{}", answer.1);
+        let (status, body) = home.owner_pays(&invoice, "first").await;
+        assert_eq!((status, &body["status"]), (StatusCode::ACCEPTED, &json!("in_flight")), "{body}");
+        let (status, body) = home.owner_pays(&invoice, "second").await;
+        assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("payment_invoice_used")), "{body}");
+    }
+    assert_eq!(home.wallet.sent(), 1);
+    home.wallet.known.lock().unwrap().insert(hash, (PRICE, PaymentStatus::Failed));
+    let (status, body) = home.owner_pays(&invoice, "third").await;
+    assert_eq!((status, &body["status"]), (StatusCode::OK, &json!("settled")), "{body}");
+    let (_, body) = home.owner_pays(&invoice, "fourth").await;
+    assert_eq!(body["reason"], "payment_already_made", "{body}");
+    assert_eq!(home.wallet.sent(), 2);
+}
+
+/// Two requests for one invoice at the same moment, by two routes: one payment.
+#[tokio::test]
+async fn one_invoice_asked_for_twice_at_once_is_sent_once() {
+    let home = Home::new().await;
+    let invoice = home.invoice(PRICE).await;
+    let (_, op) = home.ask(&invoice, None).await;
+    let answers = tokio::join!(home.owner_pays(&invoice, "a"), home.mac.approve(&op), home.owner_pays(&invoice, "b"));
+    assert_eq!(home.wallet.sent(), 1, "{answers:?}");
+}
+
+/// What the wallet answers is written down also when whoever started the look-up
+/// has stopped waiting.
+#[tokio::test]
+async fn an_answer_that_comes_after_the_wait_is_written_down() {
+    let mut home = Home::new().await;
+    let mut ops = Vec::new();
+    for n in 0..2 {
+        home.wallet.set(Mode::Held);
+        let (op, ..) = home.pay(1_000 + n, 0).await;
+        ops.push(op);
+        let at = chrono::Utc::now().timestamp() - 60;
+        home.edit_store(|store| {
+            store["approved_payments"][n as usize]["outcome"] = json!({"state":"unknown","at":at});
+        });
+    }
+    home.wallet.finish(PaymentStatus::Settled);
+    home.wallet.every_ms.store(14_000, Ordering::SeqCst);
+    tokio::time::pause();
+    let begun = tokio::time::Instant::now();
+    konsensus_api::handlers::messages::reconcile_operations(&home.mac.state).await.unwrap();
+    assert!(begun.elapsed() <= std::time::Duration::from_secs(21), "{:?}", begun.elapsed());
+    // The second one is answered well after the wait ended.
+    tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+    for (n, op) in ops.iter().enumerate() {
+        assert!(matches!(home.outcome(op), PaymentState::Settled { .. }), "payment {n}: {:?}", home.outcome(op));
+    }
+}
+
 /// An invoice whose payment ended as unknown may have been paid. It is not paid
 /// again while it can still be paid, also when the wallet knows nothing of it;
 /// another invoice is.
@@ -1124,7 +1316,7 @@ async fn an_invoice_with_an_unknown_end_is_not_paid_again() {
         home.edit_store(|store| store["approved_payments"][0]["outcome"] = json!({"state":"unknown","at":at}));
         let answer = home.ask(&invoice, None).await;
         assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_invoice_used"), "{}", answer.1);
-        assert!(answer.1["error"].as_str().unwrap().contains("ask the recipient"), "{}", answer.1);
+        assert!(answer.1["error"].as_str().unwrap().contains("Ask the recipient"), "{}", answer.1);
     }
     assert_eq!(home.wallet.sent(), 1);
     let (_, status, body) = home.pay(1_000, 0).await;
