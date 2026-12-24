@@ -1044,3 +1044,115 @@ async fn a_message_and_a_file_without_a_cap_never_pay_40000_sats() {
     }
     assert!(stub.sent_envelopes.lock().unwrap().is_empty());
 }
+
+/// A call offer and the first minute of a call are priced by the other node too. The
+/// owner's key without a cap pays neither at 40,000 sats, whatever consent it leaves out.
+#[tokio::test]
+async fn an_owner_call_without_a_cap_never_pays_40000_sats() {
+    use konsensus_core::kind::{KIND_CALL_BLOCK, KIND_CALL_INVITE};
+    let id = "0123456789abcdef0123456789abcdef";
+    let offer = serde_json::json!({"v": 1, "call_id": id, "media": "audio", "sdp": "v=0 offer"});
+    let block = serde_json::json!({"call_id": id, "seq": 0});
+    for (kind, signal) in [(KIND_CALL_INVITE, offer), (KIND_CALL_BLOCK, block)] {
+        let (state, stub, wallet, peer) = contact().await;
+        if kind == KIND_CALL_BLOCK {
+            use konsensus_core::payloads::call as rules;
+            let now = chrono::Utc::now().timestamp_millis() as u64;
+            let ringing = rules::reserve(None, 400, "offer", "hash", now).unwrap();
+            let offered = rules::commit(ringing, "offer", now).unwrap();
+            let live = rules::receive(Some(offered), 401, None, now).unwrap();
+            state.storage.call_put(&peer, id, &live).await.unwrap();
+        }
+        // Every query is answered, also a second one for the offer's minutes.
+        let (prices, answering) = (state.peer_prices.clone(), stub.clone());
+        let answers = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                for kind in [KIND_CALL_INVITE, KIND_CALL_BLOCK] {
+                    if queries_for(&answering, kind) > 0 {
+                        prices.update_kind_price(peer, kind, ABSURD_MSAT, TIP).await;
+                    }
+                }
+            }
+        });
+        let (status, body) = compose_signal(&state, &peer, kind, &signal.to_string()).await;
+        answers.abort();
+        assert_eq!(wallet.inner.money(), 0, "kind {kind}: {body}");
+        assert_eq!(status, 409, "kind {kind}: {body}");
+        assert_eq!(body["reason"], "total_cap_required", "kind {kind}: {body}");
+        assert!(stub.sent_envelopes.lock().unwrap().is_empty());
+    }
+}
+
+async fn compose_signal(
+    state: &Arc<AppState>,
+    peer: &NodeId,
+    kind: u16,
+    signal: &str,
+) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({
+        "recipient": peer.to_hex(), "kind": kind, "plaintext": signal, "wait_ack_ms": 0,
+    });
+    call(state, "POST", "/api/v1/messages/compose", body).await
+}
+
+/// One greedy member of a room must not set what the owner pays: without a cap the room
+/// message is refused as a whole, before anyone is paid.
+#[tokio::test]
+async fn a_room_message_without_a_cap_never_pays_one_member_40000_sats() {
+    use konsensus_core::kind::KIND_CHAT;
+    let (state, stub, wallet, [first, greedy, last]) = paid_trio().await;
+    let room = konsensus_storage::models::Room::new("team".into(), *state.identity.node_id());
+    state.storage.create_room(&room).await.unwrap();
+    for member in [first, greedy, last] {
+        state
+            .storage
+            .add_room_member(&room.id, &member)
+            .await
+            .unwrap();
+        asks(&state, member, &[KIND_CHAT], PEER_PRICE_MSAT).await;
+    }
+    let send = |cap: Option<u64>| {
+        let mut body = serde_json::json!({
+            "recipient": room.id.to_string(), "is_room": true, "kind": KIND_CHAT,
+            "plaintext": "hello", "wait_ack_ms": 0,
+        });
+        if let Some(cap) = cap {
+            body["max_total_msat"] = cap.into();
+        }
+        call(&state, "POST", "/api/v1/messages/compose", body)
+    };
+    asks(&state, greedy, &[KIND_CHAT], ABSURD_MSAT).await;
+    let (status, body) = send(None).await;
+    assert_eq!(wallet.inner.money(), 0, "{body}");
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["reason"], "total_cap_required", "{body}");
+    assert!(stub.sent_envelopes.lock().unwrap().is_empty());
+    // The owner who names a cap above it is asked nothing more.
+    let (status, body) = send(Some(2 * ABSURD_MSAT)).await;
+    assert_eq!(status, 200, "{body}");
+    let paid = wallet.keysent_msat.load(Ordering::SeqCst);
+    assert_eq!(paid, ABSURD_MSAT + 2 * PEER_PRICE_MSAT, "{body}");
+}
+
+/// Named twice, also in capital letters, one attendee is still paid once: in the invite,
+/// and in the update of an event that was stored with both.
+#[tokio::test]
+async fn an_attendee_named_twice_is_paid_once() {
+    use konsensus_core::kind::{KIND_CALENDAR_EVENT, KIND_CALENDAR_UPDATE};
+    let (state, stub, wallet, peer) = contact().await;
+    let kinds = [KIND_CALENDAR_EVENT, KIND_CALENDAR_UPDATE];
+    asks(&state, peer, &kinds, PEER_PRICE_MSAT).await;
+    let hex = peer.to_hex();
+    let event = serde_json::json!({
+        "title": "Standup", "start": 1_700_000_000_000u64, "end": 1_700_003_600_000u64,
+        "tz": "UTC", "attendees": [hex, hex.to_uppercase(), hex],
+    });
+    let (status, invite) = call(&state, "POST", "/api/v1/calendar/events", event).await;
+    let paid = || wallet.keysent_msat.load(Ordering::SeqCst);
+    assert_eq!((status, paid()), (200, PEER_PRICE_MSAT), "{invite}");
+    assert_eq!(stub.sent_envelopes.lock().unwrap().len(), 1);
+    let (status, update) = update_event(&state, &invite).await;
+    assert_eq!((status, paid()), (200, 2 * PEER_PRICE_MSAT), "{update}");
+    assert_eq!(stub.sent_envelopes.lock().unwrap().len(), 2);
+}

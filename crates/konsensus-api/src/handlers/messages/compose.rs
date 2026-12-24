@@ -5013,8 +5013,9 @@ pub(super) async fn compose_peer(
             // An unknown price is checked against the caps once the quote
             // states it, before anything is paid (`readmit_connection`).
             if !price_unknown {
-                // A grant has its own limits, and a call its own consent fields.
-                let check = if auth.is_metered() || crate::calls::is_call_kind(req.kind) {
+                // A grant has its own limits. A call's consent fields bound its minutes,
+                // not this payment, so the owner's key is held here for calls as well.
+                let check = if auth.is_metered() {
                     super::caps::check_payment
                 } else {
                     super::caps::check_owner_payment

@@ -390,6 +390,13 @@ fn recipient_cap(cap_left: Option<u64>) -> Option<u64> {
     Some(cap_left.unwrap_or(caps::UNCAPPED_RECIPIENT_MAX_MSAT))
 }
 
+/// Each attendee once, in order: a name given twice must not be paid twice.
+fn once_each(mut peers: Vec<NodeId>) -> Vec<NodeId> {
+    let mut seen = std::collections::HashSet::new();
+    peers.retain(|peer| seen.insert(*peer));
+    peers
+}
+
 /// Refuse the whole action before it is stored or anyone is paid when the
 /// attendees together ask more than its cap. An attendee without a price is not
 /// paid; the fan-out reports it.
@@ -683,6 +690,7 @@ async fn create_event(
                 .map_err(|e| ApiError::BadRequest(format!("invalid attendee node ID '{a}': {e}")))
         })
         .collect::<Result<_, _>>()?;
+    let peer_ids = once_each(peer_ids);
 
     // Build wire recurrence
     let wire_rrule = req.recurrence.as_ref().map(|r| WireRRule {
@@ -1018,6 +1026,7 @@ async fn update_event(
         .iter()
         .filter_map(|a| NodeId::from_hex(a).ok())
         .collect();
+    let peer_ids = once_each(peer_ids);
     check_fanout_total(&state, &peer_ids, KIND_CALENDAR_UPDATE, req.max_total_msat).await?;
 
     let updated = CalendarEventRecord {

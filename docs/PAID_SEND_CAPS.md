@@ -27,7 +27,10 @@ invoice or payment dispatch. Existing errors retain their numeric HTTP code.
 Without a cap, the owner's key pays one recipient at most 100,000 msat all-in,
 the most a first contact may cost. A higher price is refused unpaid with
 `reason: total_cap_required`; send `max_total_msat` to accept it. In a room the
-bound holds for each member. Budget grants and calls keep their own limits.
+bound holds for each member. It holds for call signals too: an owner-key offer or
+call block without `max_total_msat` is refused above it, also when the offer's
+consent fields (`max_block_msat` and the others) are given, because those bound the
+call's minutes and not the payment being made. Budget grants keep their own limits.
 
 Calendar invites, updates and RSVPs take the same optional `max_total_msat`. It
 covers the whole action: every attendee's price, routing fees and any admission.
