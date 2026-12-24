@@ -16,7 +16,14 @@ pub use wallet::{
 
 #[derive(Debug)]
 pub enum Progress {
+    /// None of the scripts holds anything, and nothing was swept before.
     WaitingForHub,
+    /// Closes are found that are in no block yet. Nothing else can be done now.
+    Unconfirmed {
+        sats: u64,
+    },
+    /// A channel of the backup is still open, or its close has no six confirmations.
+    WaitingForBackup,
     /// The only closed channel holds less than it costs to send. Others may come.
     TooSmall {
         sats: u64,
@@ -73,15 +80,16 @@ async fn settle(
         txout: tx.output[0].clone(),
         confirmations: 0,
     };
+    let at_depth = |depth| match depth {
+        FINAL_CONFIRMATIONS.. => Fate::Final,
+        depth => Fate::Confirming(depth),
+    };
     let seen = |current: ChainTransaction| -> Result<Fate> {
         match current {
             current if current.transaction != tx => {
                 Err("chain transaction differs from approved sweep".into())
             }
-            current if current.confirmations < FINAL_CONFIRMATIONS => {
-                Ok(Fate::Confirming(current.confirmations))
-            }
-            _ => Ok(Fate::Final),
+            current => Ok(at_depth(current.confirmations)),
         }
     };
     if chain.recheck(inputs).await? {
@@ -99,7 +107,17 @@ async fn settle(
     let current = match chain.transaction_of(&own).await {
         Ok(current) => current,
         Err(ChainError::TxNotFound(_)) => None,
-        Err(error) => return Err(error.into()),
+        // A pruned Core lists the output without the block that made it. And what
+        // had six confirmations once is not in doubt because nobody can look it up.
+        Err(error) => {
+            if let Ok(Some(depth)) = chain.unspent_depth(&own).await {
+                return Ok(at_depth(depth));
+            }
+            if was_final && !chain.unconfirmed(inputs).await? {
+                return Ok(Fate::Final);
+            }
+            return Err(error.into());
+        }
     };
     Ok(match current {
         Some(current) => return seen(current),
@@ -189,6 +207,10 @@ pub fn ensure_fresh_root(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// A close can stay in no block for a long time, and other partners close
+/// meanwhile: every so many looks at the found scripts alone, all are read.
+const NARROW_LOOKS: u32 = 19;
+
 fn costs_more(error: &(dyn std::error::Error + std::marker::Send + Sync + 'static)) -> bool {
     matches!(
         error.downcast_ref(),
@@ -220,19 +242,21 @@ impl Job {
             return Ok(progress);
         }
         let mut targets = self.scan_targets(scripts);
+        let mut unconfirmed = 0;
         loop {
-            let outputs = chain.scan(&targets).await?;
+            let mut outputs = chain.scan(&targets).await?;
+            outputs.retain(|output| !self.is_approved_input(output));
             if outputs.is_empty() && matches!(&targets, Cow::Owned(_)) {
                 // The focused outputs are gone (spent, replaced or reorged): decide
                 // on a full scan in this same pass, never on a stale focus.
                 targets = Cow::Borrowed(scripts);
                 continue;
             }
-            self.refocus(&outputs);
-            if outputs.iter().any(|o| o.confirmations == 0) {
-                return Ok(Progress::WaitingForHub);
-            }
-            if outputs.is_empty() {
+            self.refocus(&outputs, matches!(&targets, Cow::Owned(_)));
+            let (ready, later): (Vec<_>, Vec<_>) =
+                outputs.into_iter().partition(|o| o.confirmations > 0);
+            unconfirmed = later.iter().map(|o| o.txout.value.to_sat()).sum();
+            if ready.is_empty() {
                 break;
             }
             if matches!(&targets, Cow::Owned(_)) {
@@ -242,17 +266,19 @@ impl Job {
                 targets = Cow::Borrowed(scripts);
                 continue;
             }
-            self.authenticate_closes(chain, &outputs).await?;
-            match self.sweep_of(keys, &outputs) {
+            // What is in no block yet does not hold this back: that can last.
+            self.authenticate_closes(chain, &ready).await?;
+            match self.sweep_of(keys, &ready) {
                 Ok(sweep) => {
                     return Ok(Progress::SweepPreview {
                         sweep,
-                        inputs: outputs,
+                        inputs: ready,
                     })
                 }
                 Err(error) if costs_more(error.as_ref()) => {
-                    if self.sweeps().is_empty() && self.funding().is_empty() {
-                        let sats = outputs.iter().map(|o| o.txout.value.to_sat()).sum();
+                    let nothing_else = self.sweeps().is_empty() && self.funding().is_empty();
+                    if nothing_else && unconfirmed == 0 {
+                        let sats = ready.iter().map(|o| o.txout.value.to_sat()).sum();
                         return Ok(Progress::TooSmall { sats });
                     }
                     // It must not hold back a recovery that has the rest.
@@ -261,11 +287,14 @@ impl Job {
                 Err(error) => return Err(error),
             }
         }
+        if unconfirmed > 0 {
+            return Ok(Progress::Unconfirmed { sats: unconfirmed });
+        }
         if self.sweeps().is_empty() && self.funding().is_empty() {
             return Ok(Progress::WaitingForHub);
         }
         if self.confirmed_closes(chain).await?.is_none() {
-            return Ok(Progress::WaitingForHub);
+            return Ok(Progress::WaitingForBackup);
         }
         Ok(Progress::SelfTest)
     }
@@ -331,7 +360,7 @@ impl Job {
     /// scan to its active channels and is always scanned in full. An empty focus
     /// means a full scan.
     fn scan_targets<'a>(&self, scripts: &'a [RecoveryScript]) -> Cow<'a, [RecoveryScript]> {
-        if self.focus.is_empty() {
+        if self.focus.is_empty() || self.narrow_looks >= NARROW_LOOKS {
             return Cow::Borrowed(scripts);
         }
         let narrowed: Vec<_> = scripts
@@ -348,7 +377,8 @@ impl Job {
 
     /// Focus the next pass on the scripts just discovered; nothing found means
     /// the next pass is a full scan again.
-    fn refocus(&mut self, outputs: &[FoundOutput]) {
+    fn refocus(&mut self, outputs: &[FoundOutput], narrow: bool) {
+        self.narrow_looks = if narrow { self.narrow_looks + 1 } else { 0 };
         self.focus.clear();
         if !self.funding().is_empty() {
             return;
@@ -362,10 +392,12 @@ impl Job {
 
     /// Resume previously authorized sweeps without opening/replacing any LDK
     /// store. Also used during the canonical Lightning verification phase.
-    /// `None`: every one of them has six confirmations.
+    /// `None`: every one of them has six confirmations, or, once the recovery is
+    /// complete, the chain source does not show it: see [`Job::unseen`].
     pub async fn resume_sweeps(&mut self, chain: &dyn RecoveryChain) -> Result<Option<Progress>> {
         self.check()?;
         let mut waits = None;
+        self.unseen.clear();
         // Every saved transaction is rechecked on the current chain after restart.
         for (i, saved) in self.sweeps().to_vec().iter().enumerate() {
             let txid = saved.sweep.txid()?;
@@ -373,8 +405,10 @@ impl Job {
                 Fate::Final => self.mark_final(i)?,
                 // The others go on meanwhile.
                 Fate::WaitsFor(parent) => waits = Some(Progress::WaitsFor { txid, parent }),
+                // The rest is not held back by a look into the past.
+                Fate::Unseen if self.done() => self.unseen.push(txid),
                 Fate::Unseen => return Err(format!(
-                    "the inputs of the approved sweep {txid} are spent but the chain source does not show it; the journal remains open"
+                    "the inputs of the approved sweep {txid} are spent but the chain source does not show it. Recovery stays open. Use an Electrum server or a Bitcoin Core with a transaction index, or send everything out with --send-everything-to ADDRESS"
                 )
                 .into()),
                 Fate::Unknown(reason) => return Err(format!(
@@ -403,10 +437,17 @@ impl Job {
     ) -> Result<Vec<(OutPoint, bitcoin::Txid)>> {
         let mut closes = Vec::new();
         for output in outputs {
-            let close = chain
-                .transaction_of(output)
-                .await?
-                .ok_or("closing transaction unavailable")?;
+            let close = match chain.transaction_of(output).await {
+                // Its block is pruned. Core still lists the output as unspent, and
+                // without a backup there is nothing else to compare.
+                Err(_)
+                    if self.funding().is_empty()
+                        && matches!(chain.unspent_depth(output).await, Ok(Some(1..))) =>
+                {
+                    continue
+                }
+                close => close?.ok_or("closing transaction unavailable")?,
+            };
             if close.confirmations == 0
                 || close.transaction.output.get(output.outpoint.vout as usize)
                     != Some(&output.txout)

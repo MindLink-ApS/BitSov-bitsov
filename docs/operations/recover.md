@@ -160,9 +160,13 @@ partner in the config a chance to meet the box. A backup index (`--backup`)
 names the channels of its date and waits for all of them.
 
 The age of a close does not matter. An output that is still unspent says in
-which block it is, and `recover` reads that block. A pruned Core that no longer
-has it cannot check the close; then `recover` stops with the amount, and
-`--send-everything-to` sends the money without that check.
+which block it is, and `recover` reads that block. If a pruned Core no longer has
+it, Core's list of unspent coins is enough: the close, and a sweep sent before,
+are still counted. Only with a backup file the block is needed, to tell which
+channel closed; then `recover` stops with the amount and says what helps.
+
+A close that is found but in no block yet is said with its amount. It does not
+hold back what other partners have closed.
 
 ## What the words cannot bring back
 

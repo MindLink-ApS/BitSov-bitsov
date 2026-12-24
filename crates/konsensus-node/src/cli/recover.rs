@@ -191,6 +191,18 @@ fn owned_now(look: Option<OnchainMoney>, swept_since: u64) -> Option<OnchainMone
         ..look
     })
 }
+/// Why the recovery waits. Only one of these means that nothing was found.
+fn waiting(progress: &Progress) -> String {
+    match progress {
+        Progress::Unconfirmed { sats } => format!("{sats} sats of closed channels are FOUND. They belong to these words and are in no block yet. Waiting for that; nothing needs to be corrected. If it takes too long, --send-everything-to ADDRESS sends out what is in a block without waiting, and leaves this box for good."),
+        Progress::WaitingForBackup => "Waiting for the channels of the backup: each must be closed, and its close needs six confirmations.".into(),
+        _ => "Waiting for confirmed hub close outputs. No funds found does not mean recovery is complete.".into(),
+    }
+}
+/// A completed recovery whose old sweep cannot be looked up any more.
+fn sweep_unseen(txid: &str) -> String {
+    format!("Sweep {txid}: its coins are spent, but this chain source does not show it. Either it arrived long ago and was spent on from there, or another copy of these words spent the coins. It is never sent a second time, and does not hold back what comes now.")
+}
 /// A sweep that cannot go out now. The close it spends has left its block.
 fn sweep_waits(txid: &str, parent: &str) -> String {
     format!("Sweep {txid} is approved and saved, but NOT sent yet. It spends money of the closed channel {parent}, which is in no block now. It is sent as soon as that is in a block. Waiting for it.")
@@ -232,8 +244,14 @@ async fn collect_late(
     scripts: &[konsensus_recovery::RecoveryScript],
 ) -> Result<bool> {
     println!("Looking for channels that closed later.");
+    let mut told = std::collections::HashSet::new();
     loop {
         let progress = job.resume_sweeps(chain).await.map_err(anyhow::Error::msg)?;
+        for txid in job.unseen() {
+            if told.insert(txid.clone()) {
+                println!("{}", sweep_unseen(txid));
+            }
+        }
         let waits = match &progress {
             Some(Progress::WaitsFor { txid, parent }) => {
                 println!("{}", sweep_waits(txid, parent));
@@ -592,14 +610,23 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
             }
             tokio::task::block_in_place(|| provider.node().sync_wallets())?;
             match job.advance(chain.as_ref(), &keys, &scripts).await.map_err(anyhow::Error::msg)? {
-                Progress::WaitingForHub => {
-                    println!("Waiting for confirmed hub close outputs. No funds found does not mean recovery is complete.");
-                    if !waited && matches!(found, Ok(OnchainMoney { coins: 0, .. })) {
-                        println!("{}", nothing_found(&job.plan().node_id, &config));
-                    } else if !waited {
-                        println!("If the old box had no channel, nothing will come here. Its on-chain money goes out with --send-everything-to ADDRESS.");
+                progress @ (Progress::WaitingForHub | Progress::Unconfirmed { .. } | Progress::WaitingForBackup) => {
+                    println!("{}", waiting(&progress));
+                    // A partner that was just met closes now, and what was found once
+                    // in this run is not nothing.
+                    let height = provider.node().status().current_best_block.height;
+                    let just_met = met.is_some_and(|met| height < met + BLOCKS_FOR_A_CLOSE);
+                    waited |= matches!(progress, Progress::Unconfirmed { .. });
+                    if !waited && !just_met && matches!(progress, Progress::WaitingForHub) {
+                        let sent = job.sent().map_err(anyhow::Error::msg)?;
+                        let nothing = matches!(found, Ok(OnchainMoney { coins: 0, .. })) && sent.sends.is_empty() && !sent.channel_money;
+                        if nothing {
+                            println!("{}", nothing_found(&job.plan().node_id, &config));
+                        } else {
+                            println!("If the old box had no channel, nothing will come here. Its on-chain money goes out with --send-everything-to ADDRESS.");
+                        }
+                        waited = true;
                     }
-                    waited = true;
                 }
                 Progress::SweepPreview { sweep, inputs } => approve_sweep(&mut job, chain.as_ref(), sweep, inputs).await?,
                 Progress::TooSmall { sats } => println!("{sats} sats of a closed channel cost more to send than they are worth at this fee rate. Waiting for other channels to close. If there is none, send the on-chain money out with --send-everything-to ADDRESS."),
@@ -814,6 +841,18 @@ mod tests {
         assert!(super::wallet_amount(0, None)
             .unwrap()
             .contains("not checked"));
+    }
+    #[test]
+    fn nothing_found_is_not_said_of_a_close_on_its_way() {
+        let found = super::waiting(&super::Progress::Unconfirmed { sats: 60_000 });
+        for part in ["60000 sats", "FOUND", "belong to these words", "no block yet"] {
+            assert!(found.contains(part), "{found}");
+        }
+        for progress in [super::Progress::Unconfirmed { sats: 1 }, super::Progress::WaitingForBackup] {
+            let text = super::waiting(&progress);
+            assert!(!text.contains("No funds") && !text.contains("NOTHING"), "{text}");
+        }
+        assert!(super::waiting(&super::Progress::WaitingForHub).contains("does not mean"));
     }
     #[test]
     fn a_long_read_says_what_it_does_how_far_and_that_nothing_is_lost() {

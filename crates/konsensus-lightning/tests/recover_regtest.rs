@@ -418,6 +418,8 @@ async fn run(with_backup: bool) {
                 break;
             }
             Progress::WaitingForHub
+            | Progress::WaitingForBackup
+            | Progress::Unconfirmed { .. }
             | Progress::TooSmall { .. }
             | Progress::WaitsFor { .. }
             | Progress::Confirming { .. } => {}
@@ -848,7 +850,11 @@ async fn recover_force_closed_channel_from_seed_after_data_loss() {
                 ready = true;
                 break;
             }
-            Progress::WaitingForHub | Progress::TooSmall { .. } | Progress::WaitsFor { .. } => {}
+            Progress::WaitingForHub
+            | Progress::WaitingForBackup
+            | Progress::Unconfirmed { .. }
+            | Progress::TooSmall { .. }
+            | Progress::WaitsFor { .. } => {}
             Progress::Confirming { confirmations, .. } => {
                 max_confirmations = max_confirmations.max(confirmations);
             }

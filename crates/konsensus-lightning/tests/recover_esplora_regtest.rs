@@ -271,7 +271,10 @@ async fn seed_only_esplora_recovery_bounds_reads_after_the_first_pass() {
     let chain = EsploraProvider::new(EsploraConfig::custom(url, TrustLevel::ServerTrust)).unwrap();
 
     let (progress, first) = pass(&mut job, &chain, &keys, &scripts, &shim).await;
-    assert!(matches!(progress, Progress::WaitingForHub), "{progress:?}");
+    assert!(
+        matches!(progress, Progress::Unconfirmed { .. }),
+        "{progress:?}"
+    );
     assert!(
         first >= FULL_PASS_MINIMUM,
         "first pass read {first} requests"
@@ -279,7 +282,10 @@ async fn seed_only_esplora_recovery_bounds_reads_after_the_first_pass() {
     println!("first seed-only pass: {first} HTTP requests");
 
     let (progress, polled) = pass(&mut job, &chain, &keys, &scripts, &shim).await;
-    assert!(matches!(progress, Progress::WaitingForHub), "{progress:?}");
+    assert!(
+        matches!(progress, Progress::Unconfirmed { .. }),
+        "{progress:?}"
+    );
     assert!(
         polled <= NARROWED_PASS_MAXIMUM,
         "unconfirmed poll read {polled}"

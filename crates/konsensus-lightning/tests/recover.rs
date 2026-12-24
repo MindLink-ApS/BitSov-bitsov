@@ -19,6 +19,8 @@ struct Chain {
     loses_answer: std::sync::atomic::AtomicBool,
     /// Nor does it show the transaction afterwards.
     hides_sent: std::sync::atomic::AtomicBool,
+    /// A pruned Core: the blocks of all transactions that are in one are gone.
+    pruned: std::sync::atomic::AtomicBool,
     /// Core without an index: an old transaction is found only by its output.
     no_index: std::sync::atomic::AtomicBool,
     /// Takes no transaction that pays exactly this much.
@@ -90,10 +92,23 @@ impl RecoveryChain for Chain {
         if spent && self.no_index.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(ChainError::TxNotFound("old".into()));
         }
-        Ok(all
-            .iter()
-            .find(|t| t.transaction.compute_txid() == txid)
-            .cloned())
+        let found = all.iter().find(|t| t.transaction.compute_txid() == txid);
+        if self.pruned.load(std::sync::atomic::Ordering::Relaxed)
+            && found.is_some_and(|t| t.confirmations > 0)
+        {
+            return Err(ChainError::NotAvailable("pruned".into()));
+        }
+        Ok(found.cloned())
+    }
+    async fn unspent_depth(&self, output: &FoundOutput) -> Result<Option<u32>, ChainError> {
+        let all = self.transactions.lock().unwrap();
+        let mut inputs = all.iter().flat_map(|t| &t.transaction.input);
+        if inputs.any(|i| i.previous_output == output.outpoint) {
+            return Ok(None);
+        }
+        let mut made = all.iter().filter(|t| t.confirmations > 0);
+        let made = made.find(|t| t.transaction.compute_txid() == output.outpoint.txid);
+        Ok(made.map(|t| t.confirmations))
     }
     async fn transaction(
         &self,
@@ -178,6 +193,7 @@ fn fixture() -> (tempfile::TempDir, RecoveryKeys, Chain, Plan) {
         no_index: Default::default(),
         loses_answer: Default::default(),
         hides_sent: Default::default(),
+        pruned: Default::default(),
         scanned: Mutex::new(vec![]),
     };
     let plan = Plan::new(
@@ -320,7 +336,7 @@ async fn maturity_input_changes_and_unknown_spends_fail_closed() {
     chain.outputs.lock().unwrap()[0].confirmations = 0;
     assert!(matches!(
         job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
-        Progress::WaitingForHub
+        Progress::Unconfirmed { .. }
     ));
     chain.outputs.lock().unwrap()[0].confirmations = 1;
     let Progress::SweepPreview { sweep, inputs } =
@@ -462,13 +478,13 @@ async fn seed_only_passes_poll_discovered_scripts_until_the_sweep_confirms() {
     // First pass: every derived script, hub close still unconfirmed.
     assert!(matches!(
         job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
-        Progress::WaitingForHub
+        Progress::Unconfirmed { .. }
     ));
     assert_eq!(chain.scanned.lock().unwrap().as_slice(), &[2000]);
     // Later passes poll only the discovered output's script.
     assert!(matches!(
         job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
-        Progress::WaitingForHub
+        Progress::Unconfirmed { .. }
     ));
     chain.outputs.lock().unwrap()[0].confirmations = 1;
     let Progress::SweepPreview { sweep, inputs } =
@@ -517,7 +533,7 @@ async fn narrowed_pass_that_finds_nothing_falls_back_to_a_full_scan() {
     let unconfirmed = chain.outputs.lock().unwrap().clone();
     assert!(matches!(
         job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
-        Progress::WaitingForHub
+        Progress::Unconfirmed { .. }
     ));
     // The unconfirmed close is evicted before it confirms: the narrowed pass
     // finds nothing and rescans every script within the same pass, so no
@@ -547,7 +563,7 @@ async fn narrowed_pass_that_finds_nothing_falls_back_to_a_full_scan() {
     let mut job = Job::load_or_begin(dir.path(), plan, vec![]).unwrap();
     assert!(matches!(
         job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
-        Progress::WaitingForHub
+        Progress::Unconfirmed { .. }
     ));
     assert_eq!(chain.scanned.lock().unwrap().last(), Some(&2000));
 }
@@ -580,7 +596,7 @@ async fn vanished_multi_script_focus_can_refocus_and_preview_a_later_close() {
         .collect();
     assert!(matches!(
         job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
-        Progress::WaitingForHub
+        Progress::Unconfirmed { .. }
     ));
 
     // Both focused scripts disappear. The same pass must discover a new close
@@ -606,7 +622,7 @@ async fn vanished_multi_script_focus_can_refocus_and_preview_a_later_close() {
     for _ in 0..2 {
         assert!(matches!(
             job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
-            Progress::WaitingForHub
+            Progress::Unconfirmed { .. }
         ));
     }
     assert_eq!(
@@ -650,7 +666,7 @@ async fn viable_focused_sweep_includes_a_later_dust_close_before_preview() {
     chain.outputs.lock().unwrap()[0].confirmations = 0;
     assert!(matches!(
         job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
-        Progress::WaitingForHub
+        Progress::Unconfirmed { .. }
     ));
 
     // While the 90,000-sat focused close was unconfirmed, another script closed.
@@ -753,7 +769,7 @@ async fn focused_uneconomic_sweep_rescans(value: u64, expected: RecoveryError) {
     let mut job = Job::load_or_begin(dir.path(), plan.clone(), vec![]).unwrap();
     assert!(matches!(
         job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
-        Progress::WaitingForHub
+        Progress::Unconfirmed { .. }
     ));
     assert_eq!(chain.scanned.lock().unwrap().as_slice(), &[2000]);
 
@@ -813,7 +829,7 @@ async fn backup_index_keeps_scanning_every_active_channel_script() {
     for _ in 0..3 {
         assert!(matches!(
             job.advance(&chain, &keys, active).await.unwrap(),
-            Progress::WaitingForHub
+            Progress::Unconfirmed { .. }
         ));
     }
     assert_eq!(chain.scanned.lock().unwrap().as_slice(), &[3, 3, 3]);
@@ -1847,4 +1863,179 @@ async fn a_sweep_that_waits_does_not_hold_back_the_other_channels() {
     ));
     assert!(job.finish(&chain, "tested".into()).await.is_err());
     assert_eq!(chain.sent.lock().unwrap().len(), 1);
+}
+
+fn set(flag: &std::sync::atomic::AtomicBool) {
+    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+/// Another partner's close, paying `sats` to the script at `index`.
+fn another_close(chain: &Chain, index: usize, sats: u64, confirmations: u32) -> OutPoint {
+    let mut close = chain.transactions.lock().unwrap()[0].transaction.clone();
+    close.input[0].previous_output.vout = index as u32;
+    close.output[0].script_pubkey = channel_keys().scripts()[index].script_pubkey.clone();
+    close.output[0].value = Amount::from_sat(sats);
+    let outpoint = OutPoint::new(close.compute_txid(), 0);
+    chain.outputs.lock().unwrap().push(FoundOutput {
+        outpoint,
+        txout: close.output[0].clone(),
+        confirmations,
+    });
+    chain.transactions.lock().unwrap().push(ChainTransaction {
+        transaction: close,
+        confirmations,
+    });
+    outpoint
+}
+/// What the box spends its swept money on.
+fn spend_on(chain: &Chain, sweep: usize) {
+    let mut spent = chain.transactions.lock().unwrap()[0].clone();
+    spent.transaction.input[0].previous_output =
+        OutPoint::new(chain.sent.lock().unwrap()[sweep].compute_txid(), 0);
+    chain.transactions.lock().unwrap().push(spent);
+}
+
+#[tokio::test]
+async fn a_pruned_core_without_the_block_of_a_sweep_goes_on_everywhere() {
+    for seen_final in [false, true] {
+        let (dir, chain, mut job, _) = one_approved().await;
+        let keys = channel_keys();
+        job.resume_sweeps(&chain).await.unwrap();
+        confirm(&chain, 600);
+        if seen_final {
+            assert!(job.resume_sweeps(&chain).await.unwrap().is_none());
+        }
+        // Days later. Core still lists the swept coin as unspent.
+        set(&chain.pruned);
+        let mut job = Job::resume(dir.path()).unwrap().unwrap();
+        assert!(job.resume_sweeps(&chain).await.unwrap().is_none());
+        assert!(matches!(
+            job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
+            Progress::SelfTest
+        ));
+        // Without a hub: out with everything.
+        assert!(matches!(
+            step(&mut job, &chain, &to(HOME, 2)).await,
+            Leaving::Empty { .. }
+        ));
+        // With one: a close that comes after the end, its block gone as well.
+        job.finish(&chain, "tested".into()).await.unwrap();
+        another_close(&chain, 9, 60_000, 400);
+        let mut job = Job::resume(dir.path()).unwrap().unwrap();
+        assert!(job.resume_sweeps(&chain).await.unwrap().is_none());
+        let late = job.late_closes(&chain, &keys, keys.scripts()).await;
+        let Late::Sweep { sweep, inputs } = late.unwrap() else {
+            panic!("the late close")
+        };
+        job.approve(&chain, sweep, inputs).await.unwrap();
+        assert_eq!(chain.sent.lock().unwrap().len(), 1);
+        job.resume_sweeps(&chain).await.unwrap();
+        assert_eq!(chain.sent.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_sweep_seen_final_stays_final_when_the_source_cannot_look_it_up() {
+    let (_dir, chain, mut job, _) = one_approved().await;
+    job.resume_sweeps(&chain).await.unwrap();
+    confirm(&chain, 6);
+    assert!(job.resume_sweeps(&chain).await.unwrap().is_none());
+    set(&chain.pruned);
+    spend_on(&chain, 0);
+    assert!(job.resume_sweeps(&chain).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_close_in_no_block_yet_is_said_with_its_amount_and_holds_nothing_back() {
+    let (dir, keys, chain, plan) = fixture();
+    chain.outputs.lock().unwrap().clear();
+    let mut job = Job::load_or_begin(dir.path(), plan, vec![]).unwrap();
+    let say = |progress: Progress| format!("{progress:?}");
+    let nothing = job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+    assert_eq!(say(nothing), "WaitingForHub");
+    let waiting = another_close(&chain, 9, 60_000, 0);
+    for _ in 0..2 {
+        let seen = job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+        assert_eq!(say(seen), "Unconfirmed { sats: 60000 }");
+    }
+    // Another partner's close is in a block. It does not wait for the first.
+    let ready = another_close(&chain, 8, 70_000, 1);
+    // The polls read only what is on its way, and all scripts every ten minutes.
+    let mut progress = Progress::WaitingForHub;
+    for _ in 0..20 {
+        progress = job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+        if matches!(progress, Progress::SweepPreview { .. }) {
+            break;
+        }
+    }
+    let Progress::SweepPreview { sweep, inputs } = progress else {
+        panic!("{progress:?}")
+    };
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].outpoint, ready);
+    job.approve(&chain, sweep, inputs).await.unwrap();
+    job.resume_sweeps(&chain).await.unwrap();
+    confirm(&chain, 6);
+    let seen = job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+    assert_eq!(say(seen), "Unconfirmed { sats: 60000 }");
+    let mut outputs = chain.outputs.lock().unwrap();
+    let output = outputs.iter_mut().find(|o| o.outpoint == waiting).unwrap();
+    output.confirmations = 1;
+    drop(outputs);
+    for t in chain.transactions.lock().unwrap().iter_mut() {
+        t.confirmations = t.confirmations.max(1);
+    }
+    let progress = job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+    assert!(
+        matches!(progress, Progress::SweepPreview { .. }),
+        "{progress:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_late_sweep_that_nobody_watched_does_not_block_the_next_one() {
+    // Core without an index, and the box spent what came home.
+    let (dir, chain, mut job, _) = one_approved().await;
+    let keys = channel_keys();
+    job.resume_sweeps(&chain).await.unwrap();
+    confirm(&chain, 6);
+    job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+    job.finish(&chain, "tested".into()).await.unwrap();
+    another_close(&chain, 9, 60_000, 1);
+    let late = job.late_closes(&chain, &keys, keys.scripts()).await;
+    let Late::Sweep { sweep, inputs } = late.unwrap() else {
+        panic!("the late close")
+    };
+    job.approve(&chain, sweep, inputs).await.unwrap();
+    job.resume_sweeps(&chain).await.unwrap();
+    // The owner stopped here. It confirmed, weeks went by, and it was spent.
+    confirm(&chain, 5_000);
+    spend_on(&chain, 1);
+    set(&chain.no_index);
+    let mut job = Job::resume(dir.path()).unwrap().unwrap();
+    assert!(job.resume_sweeps(&chain).await.unwrap().is_none());
+    another_close(&chain, 7, 50_000, 1);
+    // Its own transaction is read by its unspent output.
+    let late = job.late_closes(&chain, &keys, keys.scripts()).await;
+    assert!(matches!(late.unwrap(), Late::Sweep { .. }));
+}
+
+#[tokio::test]
+async fn a_box_recovered_by_an_older_release_still_collects() {
+    let (dir, chain, mut job, _) = one_approved().await;
+    let keys = channel_keys();
+    job.resume_sweeps(&chain).await.unwrap();
+    confirm(&chain, 6);
+    job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+    job.finish(&chain, "tested".into()).await.unwrap();
+    // Its journal does not say which sweeps were seen final.
+    let path = dir.path().join("recover.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains(r#","was_final":true"#), "{text}");
+    std::fs::write(&path, text.replace(r#","was_final":true"#, "")).unwrap();
+    spend_on(&chain, 0);
+    set(&chain.no_index);
+    let mut job = Job::resume(dir.path()).unwrap().unwrap();
+    let approved = job.settle_approved(&chain).await.unwrap();
+    assert_eq!(approved[0].fate, Fate::Final);
+    assert!(job.resume_sweeps(&chain).await.unwrap().is_none());
 }

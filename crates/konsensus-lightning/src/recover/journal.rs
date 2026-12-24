@@ -219,13 +219,16 @@ pub struct Job {
     /// In-memory only: scripts the next seed-only pass polls instead of every
     /// derived script. Empty means a full scan; see `Job::advance`.
     pub(super) focus: Vec<bitcoin::ScriptBuf>,
+    /// How many looks in a row read only the focus.
+    pub(super) narrow_looks: u32,
+    pub(super) unseen: Vec<String>,
 }
 impl Job {
     pub fn load_or_begin(storage: &Path, plan: Plan, funding: Vec<OutPoint>) -> Result<Self> {
         ensure_recovery_root(storage)?;
         let path = storage.join(JOURNAL_FILE);
         let mut journal = read(&path)?.ok_or("restore the seed into a fresh directory first")?;
-        if let Some(r) = &journal.recovery {
+        if let Some(r) = &mut journal.recovery {
             if r.plan != plan || r.funding != funding {
                 return Err(format!(
                     "recovery plan changed; use the original node/network/destination/fee/backup. It was begun with --destination {} --fee-rate {}",
@@ -238,6 +241,13 @@ impl Job {
             }
             for s in &r.leaving {
                 s.sweep.validate(&s.to)?;
+            }
+            // The end of a recovery looked at each of these, also in a release that
+            // did not write it here.
+            if let Some(report) = &r.report {
+                for s in &mut r.sweeps {
+                    s.was_final |= report.sweep_txids.contains(&s.sweep.txid()?);
+                }
             }
         } else {
             if journal.state != "open" {
@@ -259,6 +269,8 @@ impl Job {
             journal,
             poisoned: false,
             focus: Vec::new(),
+            narrow_looks: 0,
+            unseen: Vec::new(),
         })
     }
     /// A recovery that was begun before, under the plan it was begun with.
@@ -333,6 +345,12 @@ impl Job {
         let r = next.recovery.as_mut().ok_or("missing recovery")?;
         r.sweeps[sweep].was_final = true;
         self.save(next)
+    }
+    /// After [`Job::resume_sweeps`] on a completed recovery: sweeps whose coins are
+    /// spent and that the chain source does not show. They arrived long ago and were
+    /// spent on, or another copy of the words spent the coins.
+    pub fn unseen(&self) -> &[String] {
+        &self.unseen
     }
     /// Without a backup index nobody can say how many channels there were.
     pub fn knows_all_channels(&self) -> bool {
@@ -593,7 +611,9 @@ impl Job {
         report.closing_txids.dedup();
         let mut next = self.journal.clone();
         next.state = "done".into();
-        next.recovery.as_mut().ok_or("missing recovery")?.report = Some(report.clone());
+        let r = next.recovery.as_mut().ok_or("missing recovery")?;
+        r.report = Some(report.clone());
+        r.sweeps.iter_mut().for_each(|s| s.was_final = true);
         self.save(next)?;
         Ok(report)
     }
