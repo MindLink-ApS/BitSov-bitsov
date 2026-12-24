@@ -16,6 +16,9 @@ also live on the corresponding GitHub pre-release pages.
   approved invoice payment that is still on its way counts too. The owner's own
   key at the terminal is not limited by this, as before. No migration. See "One
   total for the box" in `docs/SPEND_BUDGET_GRANTS.md`.
+- `GET /api/v1/pair/grant` reports what the box may still spend over all its apps
+  as `box_room` (ten minutes, day and week, msat), and `GET /api/v1/pair` beside
+  what each app has left of its own. Advertised as `box_spend_total_v1`.
 - A node with a fallback Esplora source now switches to it while it runs, not
   only at start. Before, a first source that began to limit requests or stopped
   answering left the wallet not ready until a restart, although the fallback

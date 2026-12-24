@@ -605,6 +605,20 @@ refusal is `box_limit_10_minutes`, `box_limit_daily` or `box_limit_weekly`.
 Nothing was reserved or sent. A call that is running is not cut off: its minutes
 come out of the hold it already has. Renewing it needs room in the total.
 
+**What the app can say.** With `box_spend_total_v1` in `GET /api/v1/status`, a
+paired app with `wallet_read` reads what is left of the total in
+`GET /api/v1/pair/grant`, whether it has a grant or not, and beside its own
+`remaining_msat` in its row of `GET /api/v1/pair` (`spend.box_room`):
+
+```json
+"box_room": {"ten_minutes_remaining_msat": 300000,
+             "daily_remaining_msat": 1800000,
+             "weekly_remaining_msat": 16800000}
+```
+
+It is the same for every app and never says which app spent. What an app can
+spend now is the lowest of these and its own numbers.
+
 **The owner's own key is outside of it.** It is not a paired app and was never
 metered: only the [all-in caps](v2/ALL-IN-FEE-CAPS.md) of a single payment bound
 it. The total does not hold it back, so an owner at the terminal can always close

@@ -3154,6 +3154,8 @@ mod call_reservations;
 mod standing_allowance;
 #[path = "budget_grant/spend_bounds.rs"]
 mod spend_bounds;
+#[path = "budget_grant/box_total.rs"]
+mod box_total;
 /// A `request_id` belongs to the caller that used it. Two paired apps, or an
 /// app and the owner, reusing the same string with identical parameters are
 /// two operations: each dispatches and is debited once, and neither can read

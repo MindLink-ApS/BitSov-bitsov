@@ -566,6 +566,9 @@ async fn own_grant(
     // The bounds in effect on this box: the same for every client, so the
     // app knows the limits before it asks (`spend_bounds_v1`).
     body["spend_bounds"] = serde_json::json!(service.spend_bounds().view());
+    // They hold for all apps together: what is left of them now, whoever
+    // spent the rest (`box_spend_total_v1`).
+    body["box_room"] = serde_json::json!(service.box_room());
     Ok(Json(body))
 }
 

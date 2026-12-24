@@ -35,7 +35,7 @@
 //! cannot be paid again.
 use super::approval::{ApprovalReceipt, ApprovalView};
 use super::{PairingError, PairingFile, PairingService};
-use crate::spend_budget::{BoxPeriod, BudgetRefusal};
+use crate::spend_budget::{BoxPeriod, BoxRoom, BudgetRefusal};
 use serde::{Deserialize, Serialize};
 
 /// Additive feature detection for `pay_invoice` requests.
@@ -348,6 +348,23 @@ impl PairingService {
         match self.box_period_over(file, msat, now) {
             Some(period) if msat > 0 => Err(BudgetRefusal::BoxLimit { period }),
             _ => Ok(()),
+        }
+    }
+
+    /// What the box may still spend, over all its paired apps.
+    pub fn box_room(&self) -> BoxRoom {
+        self.box_room_in(&self.lock().file, chrono::Utc::now().timestamp())
+    }
+
+    pub(super) fn box_room_in(&self, file: &PairingFile, now: i64) -> BoxRoom {
+        let [ten_minutes, day, week] = self
+            .payment_bounds()
+            .periods(now)
+            .map(|(period, from, limit)| limit.saturating_sub(file.spent_in(period, from)));
+        BoxRoom {
+            ten_minutes_remaining_msat: ten_minutes,
+            daily_remaining_msat: day,
+            weekly_remaining_msat: week,
         }
     }
 
