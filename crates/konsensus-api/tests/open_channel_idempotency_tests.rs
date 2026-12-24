@@ -305,43 +305,22 @@ async fn proven_non_dispatch_releases_the_operation_id() {
     assert_eq!(backend.channels.lock().unwrap().len(), 1);
 }
 
+/// A retry without an id opened a second channel. Now nothing opens without one.
 #[tokio::test]
-async fn without_operation_id_behaviour_is_unchanged() {
-    // MemStorage has no channel-open records: the default path never needs them.
-    let backend = Arc::new(OpenBackend::default());
-    for _ in 0..2 {
-        let (status, body) = open(
-            backend.clone(),
-            Arc::new(MemStorage::new()),
-            serde_json::json!({}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(body.get("operation_id").is_none());
-        assert!(body.get("replayed").is_none());
-        assert_eq!(body["status"], "opening");
+async fn an_open_without_an_operation_id_opens_nothing_and_says_why() {
+    let backend = Arc::new(OpenBackend::failing(timeout(), true));
+    for extra in [
+        serde_json::json!({}),
+        serde_json::json!({"operation_id": null}),
+        serde_json::json!({"funding_priority": "fast", "push_sats": 1000}),
+    ] {
+        let (status, body) = open(backend.clone(), sqlite().await, extra).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("operation_id is required"), "{error}");
+        assert!(error.contains("nothing was opened"), "{error}");
     }
-    assert_eq!(backend.opens(), 2, "each request without an id opens");
-    let failing = Arc::new(OpenBackend::failing(timeout(), true));
-    let (status, _) = open(
-        failing.clone(),
-        Arc::new(MemStorage::new()),
-        serde_json::json!({}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    let (status, _) = open(
-        failing.clone(),
-        Arc::new(MemStorage::new()),
-        serde_json::json!({}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        failing.opens(),
-        2,
-        "without an id a retry opens again, as before"
-    );
+    assert_eq!(backend.opens(), 0);
 }
 
 #[tokio::test]

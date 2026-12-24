@@ -414,7 +414,9 @@ api -X POST -H 'content-type: application/json' $API/payments/open-channel -d '{
 }' | jq .
 ```
 
-Change `"dry_run": true` to `"dry_run": false` to broadcast. `push_sats` gives
+To broadcast, replace the `"dry_run": true` line with
+`"operation_id": "<a new UUID, from uuidgen in lowercase>"`, and repeat that same
+id if you have to retry. `push_sats` gives
 the contact a balance so they can pay you back; it is their money once the
 channel is open. The channel is private (`announce` defaults to false). The
 default per-channel cap is 1,000,000 sats.

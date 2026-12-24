@@ -89,7 +89,7 @@ async fn pending_visibility_is_http_success_with_channel_and_txid() {
                 .header("authorization", auth)
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    r#"{"peer_pubkey":"peer","peer_addr":"unused","amount_sats":50000}"#,
+                    r#"{"peer_pubkey":"peer","peer_addr":"unused","amount_sats":50000,"operation_id":"6f1c9a52-6c8e-4c1e-9f3b-2d6a0e7b5c41"}"#,
                 ))
                 .unwrap(),
         )

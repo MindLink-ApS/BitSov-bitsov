@@ -5,6 +5,12 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- **Change for scripts:** `POST /api/v1/payments/send-onchain` now requires
+  `request_id`, and `POST /api/v1/payments/open-channel` requires `operation_id`
+  (both a UUIDv4 you repeat on every retry). Without it the answer is `400` and
+  nothing is sent or opened. Before, a retry after a lost answer sent the money,
+  or opened a channel, a second time. A send whose outcome is unknown answers `202`
+  `outcome_uncertain` under its id, not `502`. Previews (`dry_run`) take no id.
 - An on-chain fee the box chooses itself now has a ceiling, 300 sat/vB unless
   `[lightning] max_onchain_fee_rate_sat_per_vb` says otherwise. Before, a chain
   server that reported 5,000 sat/vB was believed. Sends and channel opens above it
@@ -12,6 +18,12 @@ also live on the corresponding GitHub pre-release pages.
   that is too old. Sweeps of closed channels go out at the ceiling. Penalties and
   other claims that race a deadline are not limited. An older binary refuses a
   config that has the new key. See `docs/ops/onchain-fees.md`.
+- An on-chain send whose fee is above one tenth of the amount is refused unless
+  the owner accepts it with the new `max_fee_sats`. `dry_run: true` shows the exact
+  fee without sending. The answer to a send holds `fee_sats` and
+  `fee_rate_sat_per_vb`, and a plain channel open now reports `funding_fee` too,
+  with the exact `fee_sats`. A payment row for an on-chain transaction names its
+  txid in `memo`.
 - `local_spends` in `GET /api/v1/status` and `POST
   /api/v1/payments/release-local-spend` work in the running node. Before, the
   list was always empty and the release always failed.

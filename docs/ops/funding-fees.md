@@ -49,8 +49,9 @@ Opening selects the **current cached estimate**, so compare the cap with the amo
 willing to pay. The preview is not a quote token or a reservation. The ordinary
 open response includes `user_channel_id`, `channel_id`, `funding_txo`,
 `funding_txid`, and visibility `status`, and
-adds `funding_fee` with the estimate actually selected for an explicit priority
-or cap. Legacy opens without these options leave `funding_fee` unset. An
+adds `funding_fee` with the estimate actually selected and, as `fee_sats`, the
+exact fee of the funding transaction. Opens without a priority or cap report it
+too (priority `normal`). An
 `opening` or `pending_visibility` response is not evidence of confirmation.
 
 The chosen rate and optional cap are saved before channel negotiation. LDK's
@@ -73,9 +74,14 @@ channel/events before retrying. There is no automatic retry at a larger cap.
 combined with a priority, cap, or preview. Arbitrary block targets, unknown
 priorities, and unknown fields are refused. Non-LDK providers that have not
 implemented these controls refuse explicit priorities/caps/previews with
-`not_dispatched`; they do not silently ignore them. Legacy requests without new
-options keep their existing provider path, including LDK's cached/fallback
-`ChannelFunding` rate with no new quote-freshness requirement.
+`not_dispatched`; they do not silently ignore them.
+
+Every open is held to the ceiling `[lightning] max_onchain_fee_rate_sat_per_vb`
+(300 sat/vB unless the owner sets another): an estimate above it refuses the open
+or preview before the peer is dialed. See [onchain-fees.md](onchain-fees.md). A
+plain open picks the `normal` target, checks it and pins it in the same way. It
+refuses an old estimate like the others, and differs only on a test network whose
+source has no estimates, where it keeps the built-in rate.
 
 Explicit priorities, caps, and previews require a real cached LDK estimate.
 Its maximum age is **twice the configured fee refresh interval, with a minimum
@@ -186,7 +192,7 @@ channels/events before retrying, unless the open carried an `operation_id`
 ## Idempotent opens with `operation_id` (#331)
 
 Nodes advertising `channel_open_operations_v1` in `/api/v1/status`
-`api_capabilities` accept an optional `operation_id` on
+`api_capabilities` take an `operation_id` on
 `POST /api/v1/payments/open-channel`: a client-generated UUIDv4, as for message
 compose. Generate it before the first request and keep it through timeouts,
 502s and restarts.
@@ -243,8 +249,8 @@ does not require `money_ready`. `operation_id` cannot be combined with
 `dry_run` (`400 not_dispatched`); an invalid id is HTTP 400. The first
 successful response also includes `operation_id`.
 
-Without `operation_id`, behaviour is unchanged: nothing is recorded and every
-request may open a channel.
+`operation_id` is required for an open: without it the answer is `400` and
+nothing is opened. Older releases opened a second channel on such a retry.
 
 Owner `GET /api/v1/status` reports `network` from the configured Lightning
 network, matching `/api/v1/payments/funding-address` (for example `"signet"`).

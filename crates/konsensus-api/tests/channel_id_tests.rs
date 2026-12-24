@@ -125,7 +125,8 @@ async fn successful_open_returns_200_with_all_ids_on_both_paths() {
         let state = test_state_with_lightning(Arc::new(ChannelBackend));
         let auth = auth_header(&state);
         let mut request =
-            serde_json::json!({"peer_pubkey":"peer", "peer_addr":"unused", "amount_sats":100000});
+            serde_json::json!({"peer_pubkey":"peer", "peer_addr":"unused", "amount_sats":100000,
+                "operation_id":uuid::Uuid::new_v4().to_string()});
         if explicit {
             request["funding_priority"] = "economy".into();
         }

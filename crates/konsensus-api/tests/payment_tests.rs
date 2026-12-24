@@ -2110,6 +2110,7 @@ async fn send_onchain_with_fee_rate_succeeds() {
         .header("content-type", "application/json")
         .body(Body::from(
             serde_json::json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
                 "address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
                 "amount_sats": 10_000_u64,
                 "fee_rate_sat_per_vb": 5.0
@@ -2142,6 +2143,7 @@ async fn send_onchain_without_fee_rate_is_backward_compatible() {
         .header("content-type", "application/json")
         .body(Body::from(
             serde_json::json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
                 "address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
                 "amount_sats": 5_000_u64
             })
@@ -2171,6 +2173,7 @@ async fn send_onchain_fee_rate_zero_rejected() {
         .header("content-type", "application/json")
         .body(Body::from(
             serde_json::json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
                 "address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
                 "amount_sats": 5_000_u64,
                 "fee_rate_sat_per_vb": 0.0
@@ -2197,6 +2200,7 @@ async fn send_onchain_fee_rate_negative_rejected() {
         .header("content-type", "application/json")
         .body(Body::from(
             serde_json::json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
                 "address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
                 "amount_sats": 5_000_u64,
                 "fee_rate_sat_per_vb": -1.0
@@ -2225,6 +2229,7 @@ async fn send_onchain_fee_rate_below_one_sat_per_vb_rejected() {
         .header("content-type", "application/json")
         .body(Body::from(
             serde_json::json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
                 "address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
                 "amount_sats": 5_000_u64,
                 "fee_rate_sat_per_vb": 0.5
@@ -2246,7 +2251,7 @@ async fn send_onchain_fee_rate_nan_rejected() {
     let app = build_router(state);
 
     // serde_json doesn't serialize f64::NAN, so build the body literally.
-    let raw_body = r#"{"address":"bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu","amount_sats":5000,"fee_rate_sat_per_vb":NaN}"#;
+    let raw_body = r#"{"request_id":"6f1c9a52-6c8e-4c1e-9f3b-2d6a0e7b5c41","address":"bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu","amount_sats":5000,"fee_rate_sat_per_vb":NaN}"#;
 
     let req = Request::builder()
         .method("POST")
@@ -2391,6 +2396,7 @@ async fn send_onchain_broadcast_unconfirmed_returns_202() {
         .header("content-type", "application/json")
         .body(Body::from(
             serde_json::json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
                 "address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
                 "amount_sats": 5_000_u64,
             })
@@ -2427,6 +2433,7 @@ async fn send_onchain_fee_rate_above_max_rejected() {
         .header("content-type", "application/json")
         .body(Body::from(
             serde_json::json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
                 "address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
                 "amount_sats": 5_000_u64,
                 "fee_rate_sat_per_vb": 50_000.0_f32
@@ -2548,6 +2555,7 @@ async fn channel_fee_unsupported_rate_returns_not_dispatched() {
         .body(Body::from(
             serde_json::json!({
                 "peer_pubkey": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+                "operation_id": uuid::Uuid::new_v4().to_string(),
                 "peer_addr": "127.0.0.1:9735", "amount_sats": 50_000,
                 "announce": true, "fee_rate_sat_per_vb": 5.0
             })
@@ -2575,6 +2583,7 @@ async fn channel_fee_api_preserves_announce_without_override() {
             .header("authorization", &auth).header("content-type", "application/json")
             .body(Body::from(serde_json::json!({
                 "peer_pubkey": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+                "operation_id": uuid::Uuid::new_v4().to_string(),
                 "peer_addr": "127.0.0.1:9735", "amount_sats": 50_000, "announce": announce
             }).to_string())).unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -2684,11 +2693,13 @@ async fn channel_open_without_a_chain_tip_is_the_chain_refusal() {
         for body in [
             serde_json::json!({
                 "peer_pubkey": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+                "operation_id": uuid::Uuid::new_v4().to_string(),
                 "peer_addr": "127.0.0.1:9735",
                 "amount_sats": 200_000
             }),
             serde_json::json!({
                 "peer_pubkey": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+                "operation_id": uuid::Uuid::new_v4().to_string(),
                 "peer_addr": "127.0.0.1:9735",
                 "amount_sats": 200_000,
                 "push_sats": 100_000
@@ -2710,6 +2721,7 @@ async fn send_onchain_without_a_chain_tip_is_the_chain_refusal() {
         let state = Arc::new(AppState { chain: Arc::new(chain), ..(*base).clone() });
         for body in [
             serde_json::json!({
+                "request_id": "6f1c9a52-6c8e-4c1e-9f3b-2d6a0e7b5c41",
                 "address": "bcrt1qstubfundingaddress0000000000000000000000",
                 "amount_sats": 10_000
             }),
