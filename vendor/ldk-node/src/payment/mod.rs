@@ -11,6 +11,7 @@ pub(crate) mod asynchronous;
 pub(crate) mod bolt11;
 mod bolt12;
 mod onchain;
+pub(crate) mod outbound;
 mod spontaneous;
 pub(crate) mod store;
 mod unified_qr;

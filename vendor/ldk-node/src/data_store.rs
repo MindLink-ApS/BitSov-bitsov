@@ -5,7 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-use std::collections::{hash_map, HashMap};
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
@@ -75,23 +75,20 @@ where
 	pub(crate) fn insert_or_update(&self, object: SO) -> Result<bool, Error> {
 		let mut locked_objects = self.objects.lock().unwrap();
 
-		let updated;
-		match locked_objects.entry(object.id()) {
-			hash_map::Entry::Occupied(mut e) => {
-				let update = object.to_update();
-				updated = e.get_mut().update(&update);
-				if updated {
-					self.persist(&e.get())?;
+		// Written before it is changed in memory, see `update` (BitSov patch).
+		let new = match locked_objects.get(&object.id()) {
+			Some(stored) => {
+				let mut changed = stored.clone();
+				if !changed.update(&object.to_update()) {
+					return Ok(false);
 				}
+				changed
 			},
-			hash_map::Entry::Vacant(e) => {
-				e.insert(object.clone());
-				self.persist(&object)?;
-				updated = true;
-			},
-		}
-
-		Ok(updated)
+			None => object,
+		};
+		self.persist(&new)?;
+		locked_objects.insert(new.id(), new);
+		Ok(true)
 	}
 
 	pub(crate) fn remove(&self, id: &SO::Id) -> Result<(), Error> {
@@ -131,17 +128,64 @@ where
 		Ok(true)
 	}
 
+	/// Store `object` unless `refuse` objects to the one already stored under its id. The check,
+	/// the durable write and the change happen under one lock. Returns the replaced object.
+	pub(crate) fn claim<F: FnOnce(&SO) -> Result<(), Error>>(
+		&self, object: SO, refuse: F,
+	) -> Result<Option<SO>, Error> {
+		let mut objects = self.objects.lock().unwrap();
+		if let Some(existing) = objects.get(&object.id()) {
+			refuse(existing)?;
+		}
+		self.persist(&object)?;
+		Ok(objects.insert(object.id(), object))
+	}
+
+	/// Put `with` in the place of `ours` (`None` removes it), only if the stored object is still
+	/// exactly `ours`. Returns whether it was.
+	pub(crate) fn replace_if_unchanged(&self, ours: &SO, with: Option<SO>) -> Result<bool, Error>
+	where
+		SO: PartialEq,
+	{
+		let id = ours.id();
+		let mut objects = self.objects.lock().unwrap();
+		if objects.get(&id) != Some(ours) {
+			return Ok(false);
+		}
+		match with {
+			Some(object) => {
+				self.persist(&object)?;
+				objects.insert(id, object);
+			},
+			None => {
+				KVStoreSync::remove(
+					&*self.kv_store,
+					&self.primary_namespace,
+					&self.secondary_namespace,
+					&id.encode_to_hex_str(),
+					false,
+				)
+				.map_err(|_| Error::PersistenceFailed)?;
+				objects.remove(&id);
+			},
+		}
+		Ok(true)
+	}
+
 	pub(crate) fn get(&self, id: &SO::Id) -> Option<SO> {
 		self.objects.lock().unwrap().get(id).cloned()
 	}
 
+	/// The object is changed in memory only after it was written (BitSov patch). If the write fails,
+	/// the same update later, for example from a replayed event, is not `Unchanged` but writes.
 	pub(crate) fn update(&self, update: &SO::Update) -> Result<DataStoreUpdateResult, Error> {
 		let mut locked_objects = self.objects.lock().unwrap();
 
 		if let Some(object) = locked_objects.get_mut(&update.id()) {
-			let updated = object.update(update);
-			if updated {
-				self.persist(&object)?;
+			let mut changed = object.clone();
+			if changed.update(update) {
+				self.persist(&changed)?;
+				*object = changed;
 				Ok(DataStoreUpdateResult::Updated)
 			} else {
 				Ok(DataStoreUpdateResult::Unchanged)
@@ -243,6 +287,60 @@ mod tests {
 		(0, id, required),
 		(2, data, required),
 	});
+
+	/// A write that fails leaves the old object, or none, in memory as on disk. The same call again
+	/// then writes, instead of finding nothing to do.
+	#[test]
+	fn a_failed_write_changes_nothing_and_is_made_up_for() {
+		let dir = tempfile::tempdir().unwrap();
+		let open = || -> DataStore<TestObject, Arc<TestLogger>> {
+			let store: Arc<DynStore> =
+				Arc::new(lightning_persister::fs_store::FilesystemStore::new(dir.path().into()));
+			let stored = KVStoreSync::list(&*store, "objects", "").unwrap();
+			let objects = stored.iter().map(|key| {
+				let bytes = KVStoreSync::read(&*store, "objects", "", key).unwrap();
+				TestObject::read(&mut &bytes[..]).unwrap()
+			});
+			let objects = objects.collect();
+			DataStore::new(objects, "objects".into(), "".into(), store, Arc::new(TestLogger::new()))
+		};
+		let old = TestObject { id: TestObjectId { id: [1; 4] }, data: [1; 3] };
+		open().insert(old).unwrap();
+
+		type Write = fn(&DataStore<TestObject, Arc<TestLogger>>, TestObject) -> Result<(), Error>;
+		let update: Write = |store, object| {
+			assert_eq!(store.update(&object.to_update())?, DataStoreUpdateResult::Updated);
+			Ok(())
+		};
+		let insert_or_update: Write = |store, object| {
+			assert!(store.insert_or_update(object)?);
+			Ok(())
+		};
+		let new = TestObject { id: TestObjectId { id: [2; 4] }, data: [9; 3] };
+		for (write, before, after) in [
+			(update, Some(old), TestObject { data: [2; 3], ..old }),
+			(insert_or_update, Some(TestObject { data: [2; 3], ..old }), TestObject { data: [3; 3], ..old }),
+			(insert_or_update, None, new),
+		] {
+			let store = open();
+			// A directory where the object's file belongs: the write fails.
+			let file = dir.path().join("objects").join(after.id.encode_to_hex_str());
+			let aside = dir.path().join("aside");
+			if before.is_some() {
+				std::fs::rename(&file, &aside).unwrap();
+			}
+			std::fs::create_dir_all(file.join("in the way")).unwrap();
+			assert_eq!(write(&store, after), Err(Error::PersistenceFailed));
+			assert_eq!(store.get(&after.id), before);
+			std::fs::remove_dir_all(&file).unwrap();
+			if before.is_some() {
+				std::fs::rename(&aside, &file).unwrap();
+			}
+			write(&store, after).unwrap();
+			assert_eq!(store.get(&after.id), Some(after));
+			assert_eq!(open().get(&after.id), Some(after), "on disk");
+		}
+	}
 
 	#[test]
 	fn data_is_persisted() {

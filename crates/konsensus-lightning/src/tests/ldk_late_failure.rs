@@ -31,6 +31,7 @@ async fn settlement_reread_after_late_failure_hint_retains_success_and_proof() {
             direction: ldk_node::payment::PaymentDirection::Outbound,
             status: LdkPaymentStatus::Succeeded,
             latest_update_timestamp: 1_700_000_000,
+            recorded_before_send: false,
         };
         KVStoreSync::write(
             &*store,

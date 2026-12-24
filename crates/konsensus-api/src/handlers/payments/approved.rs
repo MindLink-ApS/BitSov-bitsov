@@ -204,8 +204,9 @@ async fn look_up(state: &Arc<AppState>, op_id: &str, just_tried: bool) {
 }
 
 /// What is proven. That the wallet has no record of a payment proves nothing
-/// by itself: it can send before it writes its record, and a stop in between
-/// loses the record for good.
+/// by itself: earlier versions sent before they wrote the record, and a stop in
+/// between lost it for good. A payment tried now is recorded before it is sent,
+/// and one that was recorded but never sent is failed after the next start.
 async fn proven_outcome(
     state: &Arc<AppState>,
     payment: &ApprovedPayment,
