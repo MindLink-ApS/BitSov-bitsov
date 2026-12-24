@@ -1274,6 +1274,7 @@ impl PairingService {
                         },
                         approved_at: now,
                         started: false,
+                        sent_height: None,
                         outcome: PaymentState::Unresolved,
                     },
                     now,

@@ -29,7 +29,7 @@
 //! an approval does not say which version it was tried with. So it is no proof
 //! that nothing was sent, and it is never called failed. Once the wallet is ready, still does
 //! not know the payment, and the money could not leave any more and would be out
-//! of every limit if it had ([`HELD_AT_MOST_SECS`]), the payment ends as
+//! of every limit if it had ([`HELD_AT_MOST_BLOCKS`]), the payment ends as
 //! unknown and stops holding back others. The invoice has long expired, so it
 //! cannot be paid again.
 use super::approval::{ApprovalReceipt, ApprovalView};
@@ -60,12 +60,12 @@ pub const LIMIT_WEEKLY: &str = "payment_limit_weekly";
 const TEN_MINUTES: i64 = 600;
 const DAY: i64 = 86_400;
 const WEEK: i64 = 7 * DAY;
-/// How long after its invoice expired a payment the wallet does not know may
-/// hold back others. A payee can take a payment until the invoice expires and
-/// hold it for at most 1,008 blocks, about a week, the most the wallet allows
-/// for a whole route. It would then count for another week. Twice 1,008 blocks
-/// covers both.
-pub(crate) const HELD_AT_MOST_SECS: i64 = super::STALE_IN_FLIGHT_SECS;
+/// How many blocks after it was handed to the wallet a payment that the wallet
+/// does not know may hold back others. The wallet allows at most 1,008 blocks
+/// for a whole route, so by then nothing of it can still be held. It would
+/// count for another week, about as many blocks again. Blocks, not time: a
+/// clock that jumps must not end a payment that is still on its way.
+pub(crate) const HELD_AT_MOST_BLOCKS: u64 = 2 * 1_008;
 /// Final records are kept well past the week they count for, so that a clock
 /// that jumped ahead and came back finds them again.
 const KEEP: i64 = 30 * DAY;
@@ -155,6 +155,10 @@ pub struct ApprovedPayment {
     /// say counts as asked.
     #[serde(default = "assume_asked")]
     pub started: bool,
+    /// The block height when the wallet was asked, or the first one seen
+    /// after that if there was none. Nothing of the payment can be older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_height: Option<u64>,
     /// Its outcome.
     pub outcome: PaymentState,
 }
@@ -164,10 +168,13 @@ fn assume_asked() -> bool {
 }
 
 impl ApprovedPayment {
-    /// The earliest this payment can end as unknown, if the wallet turns out
-    /// not to know it. Unix seconds.
-    pub(crate) fn unknown_from(&self) -> Option<i64> {
-        self.terms().map(|t| t.invoice_expires_at.saturating_add(HELD_AT_MOST_SECS))
+    /// How many more blocks must pass after `height` before this payment can
+    /// end as unknown, if the wallet turns out not to know it.
+    pub(crate) fn blocks_left(&self, height: u64) -> u64 {
+        self.sent_height
+            .unwrap_or(height)
+            .saturating_add(HELD_AT_MOST_BLOCKS)
+            .saturating_sub(height)
     }
     /// The approval operation; it pays nothing else.
     pub fn op_id(&self) -> &str {
@@ -354,15 +361,16 @@ impl PairingService {
             .cloned()
     }
 
-    /// Approved payments without a final outcome that this run is not paying
-    /// right now: their outcome can be looked up.
+    /// Approved payments without a proven outcome that this run is not paying
+    /// right now: their outcome can be looked up. Also those that ended as
+    /// unknown: one that settled after all has to count for the limits.
     pub(crate) fn payments_to_look_up(&self) -> Vec<String> {
         let inner = self.lock();
         inner
             .file
             .approved_payments
             .iter()
-            .filter(|p| p.outcome == PaymentState::Unresolved && !inner.payments_running.contains(p.op_id()))
+            .filter(|p| !p.outcome.is_proven() && !inner.payments_running.contains(p.op_id()))
             .map(|p| p.op_id().to_owned())
             .collect()
     }
@@ -379,7 +387,7 @@ impl PairingService {
 
     /// Save that the wallet is about to be asked. If that cannot be saved, it
     /// must not be asked.
-    pub(crate) fn mark_payment_started(&self, op_id: &str) -> Result<(), PairingError> {
+    pub(crate) fn mark_payment_started(&self, op_id: &str, height: Option<u64>) -> Result<(), PairingError> {
         let mut inner = self.lock();
         let payment = inner
             .file
@@ -388,6 +396,23 @@ impl PairingService {
             .find(|p| p.op_id() == op_id && p.outcome == PaymentState::Unresolved)
             .ok_or(PairingError::UnknownOperation)?;
         payment.started = true;
+        payment.sent_height = height;
+        self.persist(&mut inner.file)
+    }
+
+    /// The first height seen after a payment was handed to the wallet without
+    /// one. Never replaces an earlier one.
+    pub(crate) fn note_sent_height(&self, op_id: &str, height: u64) -> Result<(), PairingError> {
+        let mut inner = self.lock();
+        let Some(payment) = inner
+            .file
+            .approved_payments
+            .iter_mut()
+            .find(|p| p.op_id() == op_id && p.sent_height.is_none())
+        else {
+            return Ok(());
+        };
+        payment.sent_height = Some(height);
         self.persist(&mut inner.file)
     }
 

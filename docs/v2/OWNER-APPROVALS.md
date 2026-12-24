@@ -707,7 +707,7 @@ Asking is refused, before anything is signed, with:
 | HTTP | `reason` |
 |---|---|
 | 400 | `payment_invoice_invalid`, `payment_no_amount`, `payment_invoice_expired`, `payment_own_invoice`, `payment_wrong_network` |
-| 409 | `payment_unresolved`: an earlier payment has no final outcome yet; `open_op_id` names it if it is yours, `unknown_from` (Unix seconds) is the earliest it can end as unknown |
+| 409 | `payment_unresolved`: an earlier payment has no final outcome yet; `open_op_id` names it if it is yours, `unknown_from` (Unix seconds) is about when it can end as unknown, at ten minutes a block, or `null` while the block height is not known within a second |
 | 409 | `payment_invoice_used`: the wallet tried this invoice before; ask for a new one |
 | 409 | `payment_already_made`: this invoice was paid |
 | 409 | `payment_limit_per_payment`, `payment_limit_10_minutes`, `payment_limit_daily`, `payment_limit_weekly` |
@@ -729,10 +729,12 @@ that it never was.
 
 If the node stopped after that mark and the wallet does not know the payment, the
 node reports `in_flight` and does not guess. It ends such a payment as
-`status: unknown` once the wallet is ready, still does not know it, and the
-invoice expired more than 14 days ago: a payment can be held for about a week
-after that and count for another. Nothing is sent again, and new payments work
-from then on. `unknown` is not `failed`: the recipient can tell whether the money
+`status: unknown` once the wallet is ready, still does not know it, and 2,016
+blocks have passed since the wallet was asked. A payment can be held for at most
+1,008 blocks, about a week, and would count for another. Blocks decide, not the
+clock; without a block height the node waits. Nothing is sent again, and new
+payments work from then on. If the wallet learns of it after all, the outcome is
+corrected and counts for the limits. `unknown` is not `failed`: the recipient can tell whether the money
 arrived.
 
 **One total for the box.** Per ten minutes, day and week, settled payments,
