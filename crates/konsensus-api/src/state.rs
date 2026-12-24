@@ -78,6 +78,9 @@ pub struct MessageRuntime {
     pub(crate) session_waits: Mutex<HashMap<NodeId, usize>>,
     /// The one block height read the status polls share.
     pub(crate) shown_height: crate::shown_height::ShownHeight,
+    /// The owner's `[relay]` client settings; unset (the default) means no
+    /// message ever goes through a relay.
+    pub relay_client: std::sync::OnceLock<crate::handlers::messages::RelayClient>,
 }
 
 /// Shared state for the API server.

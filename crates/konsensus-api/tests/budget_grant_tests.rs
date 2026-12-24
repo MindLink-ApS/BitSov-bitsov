@@ -3322,3 +3322,6 @@ async fn cancelled_tip_refresh_releases_the_grant_on_recovery() {
     assert_eq!(fx.used(), 1_000);
     assert_eq!(fx.wallet.money(), 1);
 }
+
+#[path = "budget_grant/relay.rs"]
+mod relay;

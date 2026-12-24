@@ -473,6 +473,27 @@ pub(crate) async fn handle_relay_control(
     }
 }
 
+/// The envelope of a deposit that was just stored, addressed to its recipient,
+/// so the relay can hand it over at once when that recipient is connected. The
+/// bytes are the depositor's own: the recipient's payment gate judges them as
+/// on a drain. The stored copy stays until it is acknowledged or expires, and
+/// the recipient's receipt absorbs a second copy. `None` when `replies` did not
+/// confirm a deposit.
+pub(crate) fn hand_over(
+    envelope: &UkmEnvelope,
+    replies: &[(NodeId, Frame)],
+) -> Option<(NodeId, Frame)> {
+    if envelope.kind != kind::KIND_RELAY_DEPOSIT
+        || !matches!(replies, [(_, Frame::MessageAck { .. })])
+    {
+        return None;
+    }
+    let body: DepositBody = wire_json::from_slice(&envelope.ciphertext).ok()?;
+    let recipient = NodeId::from_bytes(to_32(&body.binding_recipient)?);
+    let inner = envelope_from_bytes(&body.inner_envelope_bytes).ok()?;
+    Some((recipient, Frame::Message(Box::new(inner))))
+}
+
 fn reply(peer: NodeId, frame: Frame) -> Vec<(NodeId, Frame)> {
     vec![(peer, frame)]
 }

@@ -1140,13 +1140,24 @@ pub(crate) async fn run(deps: MsgHandlerDeps) {
                             if konsensus_core::kind::KindCategory::from_kind(envelope.kind)
                                 == konsensus_core::kind::KindCategory::Storage
                             {
-                                for (peer, frame) in crate::relay::dispatch::handle_relay_control(
+                                let replies = crate::relay::dispatch::handle_relay_control(
                                     relay_engine.as_ref(),
                                     &envelope,
                                     identity_for_recv.node_id(),
                                 )
-                                .await
-                                {
+                                .await;
+                                // Hand a stored deposit to a connected recipient now.
+                                // Off this loop: a slow recipient must not hold up
+                                // the relay's other senders.
+                                if let Some((peer, frame)) = crate::relay::dispatch::hand_over(&envelope, &replies) {
+                                    let transport = Arc::clone(&transport_for_ack);
+                                    tokio::spawn(async move {
+                                        if let Err(e) = transport.send_frame(&peer, &frame).await {
+                                            debug!(peer = %peer, error = %e, "deposit kept: its recipient is not reachable now");
+                                        }
+                                    });
+                                }
+                                for (peer, frame) in replies {
                                     if let Err(e) =
                                         transport_for_ack.send_frame(&peer, &frame).await
                                     {

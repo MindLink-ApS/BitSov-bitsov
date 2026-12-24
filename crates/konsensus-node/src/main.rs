@@ -2517,6 +2517,10 @@ async fn start_node_services<'a>(
     let peer_ln_key_proofs_for_cleanup = Arc::clone(&api_state.peer_ln_key_proofs);
     let invoice_requests_for_cleanup = Arc::clone(&api_state.invoice_requests);
     let call_devices_for_cleanup = Arc::clone(&api_state.call_devices);
+    let relay_client = config.relay.client()?;
+    if let Some(client) = relay_client.clone() {
+        let _ = api_state.message_runtime.relay_client.set(client);
+    }
 
     let api_handle = tokio::spawn(async move {
         if let Err(e) = konsensus_api::serve(api_addr, api_state, shutdown_rx_api).await {
@@ -2576,6 +2580,7 @@ async fn start_node_services<'a>(
         peer_ln_pubkeys_for_cleanup,
         peer_ln_key_proofs_for_cleanup,
         Arc::clone(node.transport()),
+        relay_client.as_ref().map(|client| client.contacts().clone()).unwrap_or_default(),
         node.shutdown_rx(),
     ));
 

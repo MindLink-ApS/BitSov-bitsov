@@ -10,6 +10,10 @@ relay service for offline thin nodes.
 are normative requirements consumed by this spec),
 `docs/v2/OPERATOR_SOVEREIGNTY_CHARTER.md` (operator economic surface).
 
+An experimental client for one hop, with all three nodes online, exists on the
+test networks: [RELAY-ONE-HOP.md](RELAY-ONE-HOP.md). It uses the paid kinds 600
+and 601, not the frames below.
+
 ## Context
 
 A "thin node" is a BitSov peer with intermittent connectivity (a mobile

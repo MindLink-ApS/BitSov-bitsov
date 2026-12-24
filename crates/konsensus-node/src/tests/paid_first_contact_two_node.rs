@@ -153,6 +153,9 @@ enum Wallet {
     /// As `FlapAfter(flap)`, and each payment for which `lose` returns true
     /// settles but its answer never reaches the payer (outcome unknown).
     LoseOutcome { flap: fn(usize) -> bool, lose: fn(usize) -> bool },
+    /// Pays a keysend to the ledger account of this name, when `dest` is its
+    /// key (the shared mock itself has no keysend).
+    KeysendTo(&'static str),
 }
 
 struct Faulty {
@@ -162,6 +165,7 @@ struct Faulty {
     peer: Option<NodeId>,
     calls: std::sync::atomic::AtomicUsize,
     pause: Arc<PauseAfterMark>,
+    ledger: PathBuf,
 }
 
 /// Whether the payment with this index triggers a fault.
@@ -256,6 +260,13 @@ impl LightningProvider for Faulty {
         konsensus_core::traits::lightning::PaymentDetails,
         konsensus_core::traits::lightning::LightningError,
     > {
+        if let Wallet::KeysendTo(owner) = self.kind {
+            let payee = SharedMockProvider::new(&self.ledger, owner, 0)?;
+            if payee.get_node_pubkey().await.as_deref() == Some(dest) {
+                let invoice = payee.create_invoice(amount, "keysend", 60).await?;
+                return self.wallet.pay_invoice_with_fee_limit(&invoice.bolt11, max_fee_msat).await;
+            }
+        }
         let paid = self
             .wallet
             .keysend_with_fee_limit(dest, amount, memo, max_fee_msat)
@@ -606,12 +617,22 @@ struct Node {
     router: axum::Router,
     auth: String,
     front_door: konsensus_api::handlers::front_door::FrontDoorStore,
+    /// The app state's own registry and message runtime.
+    registry: Arc<tokio::sync::RwLock<PeerRegistry>>,
+    runtime: Arc<konsensus_api::state::MessageRuntime>,
     delivered: mpsc::UnboundedReceiver<String>,
     shutdown: watch::Sender<bool>,
     data_dir: PathBuf,
     _dir: Option<tempfile::TempDir>,
     /// Added to every price this node asks, msat (a price rise).
     price_rise: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// The app state states its network, as a real node does.
+fn test_network() -> konsensus_api::handlers::introduction::IntroductionSettings {
+    let mut settings = konsensus_api::handlers::introduction::IntroductionSettings::default();
+    settings.network = Some("regtest".into());
+    settings
 }
 
 /// A static price list whose every price can be raised while the node runs.
@@ -655,6 +676,8 @@ struct NodeSpec<'a> {
     session_store: Option<Arc<dyn konsensus_crypto::SessionStore>>,
     /// This node's tariff, if not the shared one.
     pricing: Option<Arc<dyn konsensus_core::traits::pricing::PricingEngine>>,
+    /// Serve as a relay with this engine.
+    relay: Option<Arc<crate::relay::RelayEngine>>,
 }
 
 async fn start_node(spec: NodeSpec<'_>) -> Node {
@@ -674,7 +697,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
             listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             admission_mode: ReachabilityMode::PriceOpen,
             whitelist: spec.whitelist,
-            capabilities: crate::node::default_advertised_capabilities(false),
+            capabilities: crate::node::default_advertised_capabilities(spec.relay.is_some()),
             ..Default::default()
         },
     ));
@@ -692,6 +715,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
             peer: spec.peer,
             calls: Default::default(),
             pause: Arc::clone(&pause),
+            ledger: spec.ledger.to_path_buf(),
         }),
     };
     let storage: Arc<dyn konsensus_storage::Storage> =
@@ -788,7 +812,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         peer_ln_key_proofs: Arc::clone(&peer_ln_key_proofs),
         lightning_backend: "shared_mock".into(),
         chain_backend: "mock".into(),
-        introduction: Default::default(),
+        introduction: test_network(),
         front_door: front_door.clone(),
         sponsor: Default::default(),
         stun_port: None,
@@ -828,7 +852,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         ws_tx: ws_broadcast.clone(),
         audit_log: Arc::clone(&audit),
         admission_mode: ReachabilityMode::PriceOpen,
-        relay_engine: None,
+        relay_engine: spec.relay.clone(),
         shutdown_rx: shutdown_rx.clone(),
     }));
     // Nothing drains these here: the pending flusher and auto-channel opener
@@ -893,6 +917,7 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         konsensus_api::auth::Scope::all(),
     )
     .unwrap();
+    let runtime = Arc::clone(&state.message_runtime);
     let router = konsensus_api::build_router(state)
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50_000))));
     Node {
@@ -910,6 +935,8 @@ async fn start_node(spec: NodeSpec<'_>) -> Node {
         router,
         auth: format!("Bearer {token}"),
         front_door,
+        registry,
+        runtime,
         delivered,
         shutdown,
         data_dir,
@@ -1153,12 +1180,12 @@ async fn pair_with_prices(
     let ledger_path = ledger.path().join("ledger.db");
     let payer = start_node(NodeSpec {
         identity: payer_id, whitelist: payer_list, ledger: &ledger_path, name: "payer",
-        balance_msat: 1_000_000, wallet: payer_wallet, peer: Some(payee_node), data_dir: None, session_store: payer_store, pricing: None,
+        balance_msat: 1_000_000, wallet: payer_wallet, peer: Some(payee_node), data_dir: None, session_store: payer_store, pricing: None, relay: None,
     })
     .await;
     let payee = start_node(NodeSpec {
         identity: payee_id, whitelist: payee_list, ledger: &ledger_path, name: "payee",
-        balance_msat: 0, wallet: payee_wallet, peer: None, data_dir: None, session_store: None, pricing: payee_pricing.clone(),
+        balance_msat: 0, wallet: payee_wallet, peer: None, data_dir: None, session_store: None, pricing: payee_pricing.clone(), relay: None,
     })
     .await;
     // The payee issues no admission quote in its first second (F1 quarantine).
@@ -1563,7 +1590,7 @@ async fn m11_payer_restart_inside_the_window_pays_once_per_connection() {
     let restarted = start_node(NodeSpec {
         identity: Arc::clone(&net.payer.identity), whitelist: vec![], ledger: &net.ledger(),
         name: "payer", balance_msat: 1_000_000, wallet: Wallet::Plain, peer: None,
-        data_dir: Some(net.payer.data_dir.clone()), session_store: None, pricing: None,
+        data_dir: Some(net.payer.data_dir.clone()), session_store: None, pricing: None, relay: None,
     })
     .await;
     let old = std::mem::replace(&mut net.payer, restarted);
@@ -2845,6 +2872,9 @@ async fn a_node_without_a_session_gets_no_price_answer() {
 
 #[path = "session_recovery_two_node.rs"]
 mod session_recovery;
+
+#[path = "relay_one_hop_three_node.rs"]
+mod relay_one_hop;
 
 // ── An older contact: categories only, long-form at its own tariff ──────
 

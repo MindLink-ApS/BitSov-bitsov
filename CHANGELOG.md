@@ -5,6 +5,18 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- Experimental, off by default, test networks only (a node whose Lightning
+  backend does not state one refuses the setting): a chat to a contact
+  whose direct connection is down can go through one relay. The owner names the
+  relay and the contacts (`[relay] client_relay`, `client_contacts`), and the
+  receiving owner registers with that relay once (`POST /api/v1/relay/register`).
+  The message is paid to the contact once, as always, and the relay is paid its
+  own price at most once. The relay never makes a message delivered: it stays
+  `paid` until the contact's own receipt. A relay that keeps a message back
+  leaves it paid and undelivered until the direct connection returns. For paired
+  apps nothing changes. A node
+  serving as a relay now hands a deposit to a connected recipient at once.
+  See `docs/v2/RELAY-ONE-HOP.md`. No migration.
 - A node with a fallback Esplora source now switches to it while it runs, not
   only at start. Before, a first source that began to limit requests or stopped
   answering left the wallet not ready until a restart, although the fallback

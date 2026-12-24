@@ -1884,6 +1884,9 @@ pub(crate) fn terminal_paid_rejection(reason: &str) -> bool {
         "file_corrupted:",
         "message withdrawn",
         "call signal withdrawn",
+        // A relay refused our register or deposit. It keeps the payment, and
+        // would answer a resend with a duplicate ACK as if it had taken it.
+        "relay register:", "relay_register_", "relay deposit:", "relay_deposit_", "relay control:",
     ]
     .iter()
     .any(|prefix| reason.starts_with(prefix))

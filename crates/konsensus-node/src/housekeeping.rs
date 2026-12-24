@@ -516,6 +516,9 @@ pub(crate) fn reannounce_due(changed: bool, last_sent: Option<SentPriceTable>, b
 /// Spawns the `peer_ln_pubkeys` cleanup task — removes entries for peers
 /// that are no longer connected. Without this, the map grows unbounded over
 /// the node's lifetime as unique peers connect and disconnect.
+///
+/// `keep`: the owner's `[relay] client_contacts`. Their last proven key stays,
+/// because a contact behind a relay is paid while it is not connected here.
 pub(crate) async fn run_peer_ln_pubkeys_cleanup(
     peer_ln_pubkeys: Arc<
         tokio::sync::Mutex<
@@ -529,6 +532,7 @@ pub(crate) async fn run_peer_ln_pubkeys_cleanup(
         tokio::sync::Mutex<std::collections::HashMap<konsensus_core::types::NodeId, String>>,
     >,
     transport: Arc<NoiseTransport>,
+    keep: std::collections::HashSet<konsensus_core::types::NodeId>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let cleanup_interval = std::time::Duration::from_secs(300); // every 5 minutes
@@ -540,7 +544,7 @@ pub(crate) async fn run_peer_ln_pubkeys_cleanup(
                 let mut map = peer_ln_pubkeys.lock().await;
                 let before = map.len();
                 if before > 0 {
-                    map.retain(|peer_id, _| connected.contains(peer_id));
+                    map.retain(|peer_id, _| connected.contains(peer_id) || keep.contains(peer_id));
                     let removed = before - map.len();
                     if removed > 0 {
                         debug!(removed, remaining = map.len(), "cleaned up stale peer_ln_pubkeys entries");

@@ -241,7 +241,7 @@ impl App {
         wallet: Arc<LdkProvider>,
         options: Option<Options>,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, options, None, None, None, None, None, None, None).await
+        Self::start_configured(dir, chain, wallet, options, None, None, None, None, None, None, None, false).await
     }
 
     /// A box run by the app on the same computer: that app's own pairing
@@ -255,7 +255,7 @@ impl App {
         own_box: OwnBox,
         starter: Option<StarterRole>,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, Some(options), None, None, None, None, None, starter, Some(own_box)).await
+        Self::start_configured(dir, chain, wallet, Some(options), None, None, None, None, None, starter, Some(own_box), false).await
     }
 
     /// A legacy-setup node playing a starter-channel role.
@@ -265,7 +265,7 @@ impl App {
         wallet: Arc<LdkProvider>,
         role: StarterRole,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, None, None, None, None, None, None, Some(role), None).await
+        Self::start_configured(dir, chain, wallet, None, None, None, None, None, None, Some(role), None, false).await
     }
 
     /// Opt in to the production Porch handlers without changing legacy fixtures.
@@ -289,8 +289,18 @@ impl App {
             None,
             None,
             None,
+            false,
         )
         .await
+    }
+
+    /// As [`App::start`], also serving as a one-hop relay (in-memory store).
+    pub async fn start_relay(
+        dir: &std::path::Path,
+        chain: &infra::Chain,
+        wallet: Arc<LdkProvider>,
+    ) -> Self {
+        Self::start_configured(dir, chain, wallet, None, None, None, None, None, None, None, None, true).await
     }
 
     /// As [`App::start`], re-sharing unchanged route hops every `every`
@@ -301,7 +311,7 @@ impl App {
         wallet: Arc<LdkProvider>,
         every: Duration,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, None, None, None, Some(every), None, None, None, None).await
+        Self::start_configured(dir, chain, wallet, None, None, None, Some(every), None, None, None, None, false).await
     }
 
     /// A legacy-setup node whose own chat, file and calendar tariffs are
@@ -312,7 +322,7 @@ impl App {
         wallet: Arc<LdkProvider>,
         chat_msat: u64,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, None, None, None, None, Some(chat_msat), None, None, None).await
+        Self::start_configured(dir, chain, wallet, None, None, None, None, Some(chat_msat), None, None, None, false).await
     }
 
     /// As [`App::start`] (or with `reshare`, as
@@ -325,7 +335,7 @@ impl App {
         reshare: Option<Duration>,
         pricing: Arc<dyn konsensus_core::traits::pricing::PricingEngine>,
     ) -> Self {
-        Self::start_configured(dir, chain, wallet, None, None, None, reshare, None, Some(pricing), None, None).await
+        Self::start_configured(dir, chain, wallet, None, None, None, reshare, None, Some(pricing), None, None, false).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -341,6 +351,7 @@ impl App {
         pricing: Option<Arc<dyn konsensus_core::traits::pricing::PricingEngine>>,
         starter: Option<StarterRole>,
         own_box: Option<OwnBox>,
+        relay: bool,
     ) -> Self {
         let content_server = content_dir.as_ref().map(|dir| {
             Arc::new(
@@ -363,7 +374,7 @@ impl App {
                 listen_addr: "127.0.0.1:0".parse().unwrap(),
                 admission_mode: ReachabilityMode::PriceOpen,
                 capabilities: {
-                    let mut caps = crate::node::default_advertised_capabilities(false);
+                    let mut caps = crate::node::default_advertised_capabilities(relay);
                     if matches!(starter, Some(StarterRole::Hub(_))) {
                         caps.push(konsensus_message::Capability::Custom("starter_hub_v1".into()));
                     }
@@ -679,7 +690,12 @@ impl App {
                 ws_tx: state.ws_broadcast.clone(),
                 audit_log: state.audit_log.clone(),
                 admission_mode: ReachabilityMode::PriceOpen,
-                relay_engine: None,
+                relay_engine: relay.then(|| {
+                    Arc::new(crate::relay::RelayEngine::new(
+                        Arc::new(crate::relay::InMemoryRelayStore::new()),
+                        crate::relay::RelayPolicy::inert_default(),
+                    ))
+                }),
                 shutdown_rx,
             },
         ));

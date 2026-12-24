@@ -491,6 +491,69 @@ enabled = true
     );
 }
 
+/// The relay client is off unless a relay is named, and only for the contacts
+/// the owner lists.
+#[test]
+fn relay_client_is_off_by_default_and_refuses_unclear_settings() {
+    let id = |byte: &str| byte.repeat(32);
+    let parse = |relay: Option<String>, contacts: Vec<String>| {
+        RelayConfig { client_relay: relay, client_contacts: contacts, ..Default::default() }.client()
+    };
+    assert!(RelayConfig::default().client().unwrap().is_none());
+    let client = parse(Some(id("aa")), vec![id("bb")]).unwrap().unwrap();
+    assert_eq!(client.contacts().len(), 1);
+    assert!(parse(None, vec![id("bb")]).is_err(), "contacts without a relay");
+    assert!(parse(Some("relay".into()), vec![]).is_err(), "not a node id");
+    assert!(parse(Some(id("aa")), vec![id("aa")]).is_err(), "the relay as its own contact");
+    assert!(parse(Some(id("aa")), vec![id("bb"); 65]).is_err(), "too many");
+}
+
+/// Only a backend that says it is on a test network may use the relay client.
+/// LND and LNbits do not say, so they are refused like mainnet.
+#[test]
+fn relay_client_starts_only_on_a_known_test_network() {
+    let on = |lightning: &str| {
+        let mut config = NodeConfig::default_for_tier(NodeTier::Full, PathBuf::from("/dev/null"), Path::new("/tmp"));
+        config.lightning = toml::from_str(lightning).unwrap();
+        config.chain = ChainConfig::Mock;
+        config.node.allow_mainnet = true;
+        config
+    };
+    let cln = |network: &str| {
+        format!("backend = \"cln\"\nrest_url = \"https://127.0.0.1:3010\"\nca_cert_path = \"/tmp/ca.pem\"\nrune_file = \"/tmp/rune\"\nnetwork = \"{network}\"\n")
+    };
+    let ldk = |network: &str| {
+        let mut config = NodeConfig::default_for_tier(NodeTier::Full, PathBuf::from("/dev/null"), Path::new("/tmp"));
+        if let LightningConfig::Ldk { network: configured, .. } = &mut config.lightning {
+            *configured = network.into();
+        }
+        config.chain = ChainConfig::Mock;
+        config.node.allow_mainnet = true;
+        config
+    };
+    let lnd = "backend = \"lnd\"\napi_url = \"https://127.0.0.1:8080\"\nmacaroon_hex = \"00\"\n";
+    let lnbits = "backend = \"lnbits\"\napi_url = \"http://127.0.0.1:5000\"\nadmin_key = \"k\"\n";
+    for (name, mut config, starts) in [
+        ("ldk signet", ldk("signet"), true),
+        ("ldk regtest", ldk("regtest"), true),
+        ("ldk mainnet", ldk("bitcoin"), false),
+        ("ldk mainnet alias", ldk("Mainnet"), false),
+        ("ldk unknown", ldk("mutinynet"), false),
+        ("cln signet", on(&cln("signet")), true),
+        ("cln mainnet", on(&cln("bitcoin")), false),
+        ("cln unknown", on(&cln("other")), false),
+        ("lnd", on(lnd), false),
+        ("lnbits", on(lnbits), false),
+        ("mock", on("backend = \"mock\"\n"), true),
+    ] {
+        let before = config.validate_bitcoin_network().err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!before.contains("client_relay"), "{name}: {before}");
+        config.relay.client_relay = Some("aa".repeat(32));
+        let refused = config.validate_bitcoin_network().err().map(|e| e.to_string()).unwrap_or_default();
+        assert_eq!(refused.contains("client_relay"), !starts, "{name}: {refused:?}");
+    }
+}
+
 #[test]
 fn relay_config_unknown_field_errors_not_silent_enable_or_default() {
     // The relay advertisement gate is fail-closed: a typo in [relay] must reject
