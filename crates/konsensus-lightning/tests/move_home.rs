@@ -310,13 +310,31 @@ fn destination_and_network_are_immutable_after_consent() {
             network: "testnet".into(),
             ..plan()
         },
-        Plan {
-            fee_rate_sat_vb: 3,
-            ..plan()
-        },
     ] {
         assert!(Job::load(&path, &changed).is_err());
     }
+}
+#[test]
+fn the_fee_rate_can_be_corrected_and_an_approved_sweep_stays_as_it_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(JOURNAL_FILE);
+    let mistake = Plan {
+        fee_rate_sat_vb: 500,
+        ..plan()
+    };
+    Job::begin(&path, mistake.clone()).unwrap();
+    let mut job = Job::load(&path, &plan()).unwrap().unwrap();
+    assert_eq!(job.plan().fee_rate_sat_vb, plan().fee_rate_sat_vb);
+    let backend = Fake::default();
+    let sweep = backend.prepare_sweep(job.plan()).unwrap();
+    job.approve_sweep(&sweep, &backend).unwrap();
+    let mut job = Job::load(&path, &mistake).unwrap().unwrap();
+    let mut backend = Fake::default();
+    let progress = job.advance(&mut backend).unwrap();
+    let Progress::Confirming { txid, .. } = progress else {
+        panic!("{progress:?}")
+    };
+    assert_eq!(txid, sweep.txid().unwrap());
 }
 #[test]
 fn changed_sweep_or_extra_output_cannot_be_approved() {
@@ -551,8 +569,5 @@ fn a_wrong_destination_names_the_one_the_journal_was_begun_with() {
         ..plan()
     };
     let error = Job::load(&path, &other).err().unwrap().to_string();
-    assert!(
-        error.contains(DEST) && error.contains("--fee-rate 2"),
-        "{error}"
-    );
+    assert!(error.contains(DEST), "{error}");
 }

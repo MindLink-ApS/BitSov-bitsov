@@ -198,14 +198,18 @@ impl Job {
         job.persist(job.state.clone())?;
         Ok(job)
     }
+    /// The fee rate may be another one than before: it counts for sweeps that are not
+    /// approved yet. Approved ones are sent as they are. Without this, a rate typed by
+    /// mistake could never be taken back once the channels are closed.
     pub fn load(path: &Path, plan: &Plan) -> Result<Option<Self>> {
-        let Some(job) = Self::open(path)? else {
+        let Some(mut job) = Self::open(path)? else {
             return Ok(None);
         };
+        job.state.plan.fee_rate_sat_vb = plan.fee_rate_sat_vb;
         if job.state.plan != *plan {
             return Err(format!(
-                "move-home journal does not match node, network, destination or fee rate; refusing to change the approved plan. It was begun with --destination {} --fee-rate {} on {}",
-                job.state.plan.destination, job.state.plan.fee_rate_sat_vb, job.state.plan.network
+                "move-home journal does not match node, network or destination; refusing to change the approved plan. It was begun with --destination {} on {}",
+                job.state.plan.destination, job.state.plan.network
             )
             .into());
         }

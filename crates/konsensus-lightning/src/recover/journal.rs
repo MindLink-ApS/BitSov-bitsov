@@ -221,6 +221,8 @@ pub struct Job {
     pub(super) focus: Vec<bitcoin::ScriptBuf>,
     /// How many looks in a row read only the focus.
     pub(super) narrow_looks: u32,
+    /// How many looks in a row found an approved sweep that is not final.
+    pub(super) waiting_looks: u32,
     pub(super) unseen: Vec<String>,
 }
 impl Job {
@@ -229,10 +231,12 @@ impl Job {
         let path = storage.join(JOURNAL_FILE);
         let mut journal = read(&path)?.ok_or("restore the seed into a fresh directory first")?;
         if let Some(r) = &mut journal.recovery {
+            // For sweeps that are not approved yet. Approved ones are sent as they are.
+            r.plan.fee_rate_sat_vb = plan.fee_rate_sat_vb;
             if r.plan != plan || r.funding != funding {
                 return Err(format!(
-                    "recovery plan changed; use the original node/network/destination/fee/backup. It was begun with --destination {} --fee-rate {}",
-                    r.plan.destination, r.plan.fee_rate_sat_vb
+                    "recovery plan changed; use the original node/network/destination/backup. It was begun with --destination {}",
+                    r.plan.destination
                 )
                 .into());
             }
@@ -270,6 +274,7 @@ impl Job {
             poisoned: false,
             focus: Vec::new(),
             narrow_looks: 0,
+            waiting_looks: 0,
             unseen: Vec::new(),
         })
     }

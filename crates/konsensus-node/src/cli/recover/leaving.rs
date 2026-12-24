@@ -46,6 +46,7 @@ pub(super) async fn run(
                     let total = amount + fee;
                     let txid = send.sweep.txid().map_err(anyhow::Error::msg)?;
                     println!("{} here: {total} sats in {} coin(s) on {}.\nYou receive {amount} sats at {}.\nFee {fee} sats, {:.1} % of it, at {} sat/vB.\nTransaction {txid}", if send.channel_money { "Money of closed channels" } else { "On-chain money" }, send.inputs.len(), to.network, to.destination, fee as f64 * 100.0 / total as f64, to.fee_rate_sat_vb);
+                    ensure_taken(&job, chain.as_ref(), &send.sweep).await?;
                     crate::move_home_cmd::owner_confirm(&format!("SEND {amount} FEE {fee} TO {}", to.destination))
                         .with_context(|| format!("transaction {txid} was not approved and is not sent. What you approved before stays approved; run the same command again to follow it"))?;
                     job.approve_leaving(chain.as_ref(), &to, send).await.map_err(|e| anyhow::anyhow!("transaction {txid} was not sent now: {e}. What you approved before stays approved. Run the same command again: it says where each one is"))?;
@@ -103,7 +104,7 @@ fn line(a: &Approved) -> String {
         Fate::Final => format!("{what}: arrived, 6 confirmations or more."),
         Fate::Confirming(n) => format!("{what}: sent, {n}/6 confirmations."),
         Fate::WaitsFor(id) => format!("{what}: approved and saved, NOT sent yet. It spends money of transaction {id}, which is in no block now. It is sent as soon as that is in a block."),
-        Fate::Refused(reason) => format!("{what}: approved and saved, NOT sent: the chain source did not take it ({reason}). It is tried again every 30 seconds while this runs, and when you run this again. If its fee is too low for now, that can last until fees fall. Its coins are untouched."),
+        Fate::Refused(reason) => format!("{what}: approved and saved, NOT sent: the chain source did not take it ({reason}). It is tried again every 30 seconds while this runs, and when you run this again. If its fee is too low for now, that can last until fees fall. Its coins are untouched. {PAY_MORE}."),
         Fate::Unseen => format!("{what}: its coins are spent, but this chain source does not show the transaction. Either it arrived long ago and was spent on from there, or another copy of these words spent the coins. Look in the wallet at that address. It is never sent a second time. If another copy spent only some of the coins, the others can be sent after restoring the words into a new directory."),
         Fate::Unknown(reason) => format!("{what}: approved and saved, but the chain source gave no answer about it ({reason}). It is NOT known whether it was sent. It is asked again."),
     }

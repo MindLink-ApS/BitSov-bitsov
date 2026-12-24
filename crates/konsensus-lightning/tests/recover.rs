@@ -373,7 +373,7 @@ async fn duplicate_sweep_consent_is_rejected() {
 fn changed_plan_corrupt_journal_and_live_stores_are_refused() {
     let (dir, _, _, mut plan) = fixture();
     Job::load_or_begin(dir.path(), plan.clone(), vec![]).unwrap();
-    plan.fee_rate_sat_vb += 1;
+    plan.destination = OTHER.into();
     assert!(Job::load_or_begin(dir.path(), plan.clone(), vec![]).is_err());
     std::fs::write(dir.path().join("recover.json"), b"{broken").unwrap();
     assert!(recover::ensure_normal_start(dir.path()).is_err());
@@ -1843,7 +1843,7 @@ async fn a_sweep_that_waits_does_not_hold_back_the_other_channels() {
         });
         chain.transactions.lock().unwrap().push(other);
     }
-    let progress = job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+    let progress = offered(&mut job, &chain).await;
     let Progress::SweepPreview { sweep, inputs } = progress else {
         panic!("{progress:?}")
     };
@@ -2038,4 +2038,69 @@ async fn a_box_recovered_by_an_older_release_still_collects() {
     let approved = job.settle_approved(&chain).await.unwrap();
     assert_eq!(approved[0].fate, Fate::Final);
     assert!(job.resume_sweeps(&chain).await.unwrap().is_none());
+}
+
+/// Looks until the job offers something; every so often it reads all scripts.
+async fn offered(job: &mut Job, chain: &Chain) -> Progress {
+    let keys = channel_keys();
+    let mut progress = Progress::SelfTest;
+    for _ in 0..21 {
+        progress = job.advance(chain, &keys, keys.scripts()).await.unwrap();
+        if matches!(progress, Progress::SweepPreview { .. }) {
+            break;
+        }
+    }
+    progress
+}
+
+#[tokio::test]
+async fn a_sweep_that_is_refused_or_never_mined_does_not_hold_back_the_others() {
+    for refused in [true, false] {
+        let (_dir, chain, mut job, _) = one_approved().await;
+        if refused {
+            set(&chain.refuses);
+        }
+        let keys = channel_keys();
+        let first = job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+        assert_eq!(format!("{first:?}").starts_with("Refused"), refused);
+        let other = another_close(&chain, 9, 60_000, 1);
+        let progress = offered(&mut job, &chain).await;
+        let Progress::SweepPreview { sweep, inputs } = progress else {
+            panic!("{progress:?}")
+        };
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].outpoint, other);
+        job.approve(&chain, sweep, inputs).await.unwrap();
+        // Neither is given up, and neither is final.
+        assert!(job.resume_sweeps(&chain).await.unwrap().is_some());
+        assert!(job.finish(&chain, "tested".into()).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn a_fee_rate_typed_by_mistake_can_be_corrected_until_it_is_approved() {
+    let (dir, keys, chain, plan) = fixture();
+    let mistake = Plan {
+        fee_rate_sat_vb: 50,
+        ..plan.clone()
+    };
+    let mut fees = vec![];
+    for plan in [&mistake, &plan] {
+        let mut job = Job::load_or_begin(dir.path(), plan.clone(), vec![]).unwrap();
+        let progress = job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+        let Progress::SweepPreview { sweep, inputs } = progress else {
+            panic!("{progress:?}")
+        };
+        fees.push(sweep.fee_sats);
+        if fees.len() == 2 {
+            job.approve(&chain, sweep, inputs).await.unwrap();
+        }
+    }
+    assert!(fees[0] > 20 * fees[1], "{fees:?}");
+    // From here another rate changes nothing about it.
+    let mut job = Job::load_or_begin(dir.path(), mistake, vec![]).unwrap();
+    job.settle_approved(&chain).await.unwrap();
+    let sent = chain.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].output[0].value.to_sat() + fees[1], 90_000);
 }

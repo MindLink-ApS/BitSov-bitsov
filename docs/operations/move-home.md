@@ -43,7 +43,7 @@ where it was. Never delete the journal and never go back to an older copy.
 
    Type `CANCEL MOVE HOME`. Then `konsensus start` works as before.
 3. To **leave**, run the same `move-home … --confirm` command as the first time,
-   with the same destination and fee rate. It now closes the channels. If you no
+   with the same destination. It now closes the channels. If you no
    longer know them, any other destination is refused with a message that names
    the first one. To choose a new address, cancel (step 2) and begin again.
 4. If a partner stays away, add `--force-close` as described below.
@@ -102,7 +102,7 @@ When funds are spendable, it previews the **exact** destination amount, mining
 fee, and transaction ID. Type the separate `SEND … FEE … TO …` line to approve
 that sweep. There is exactly one output, to the given address; no change output.
 A changed wallet requires another preview. An address belonging to the source
-wallet is rejected. The sweep rate is fixed in the plan (1–10000 sat/vB).
+wallet is rejected. The sweep rate is the `--fee-rate` of that run (1–10000 sat/vB).
 
 Fees for channel closes and LDK's intermediate claims are ordinary Bitcoin
 mining fees; those intermediate claim outputs go to the source wallet before
@@ -141,7 +141,8 @@ force-closes, not Lightning protocol obligations.
 ## Restart, status and completion
 
 Ctrl-C pauses the console job and stops LDK cleanly. Restart the same command
-with the same config, destination and fee rate. Without `--confirm` it only
+with the same config and destination. The fee rate may be another one until the
+sweep is approved. Without `--confirm` it only
 previews current state. With it, repeat the owner confirmation to continue;
 previously recorded force authorization and sweep consent survive a restart.
 Each new sweep still requires its own exact-amount confirmation.

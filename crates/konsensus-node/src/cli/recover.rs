@@ -203,6 +203,33 @@ fn waiting(progress: &Progress) -> String {
 fn sweep_unseen(txid: &str) -> String {
     format!("Sweep {txid}: its coins are spent, but this chain source does not show it. Either it arrived long ago and was spent on from there, or another copy of these words spent the coins. It is never sent a second time, and does not hold back what comes now.")
 }
+/// The way on when an approved transaction is in no mempool and does not get there.
+const PAY_MORE: &str = "To pay more for the same coins, restore the words into a new directory and use a higher --fee-rate there: that works while no node holds this transaction";
+
+/// Where an approved sweep is.
+fn sweep_line(progress: &Progress) -> String {
+    match progress {
+        Progress::Confirming { txid, confirmations } => format!("Sweep {txid}: {confirmations}/6 confirmations"),
+        Progress::WaitsFor { txid, parent } => sweep_waits(txid, parent),
+        Progress::Refused { txid, reason } => format!("Sweep {txid} is approved and saved, but NOT sent: the chain source did not take it ({reason}). It is tried again while this runs, and at every later run. If its fee is too low for now, that can last until fees fall. Its coins are untouched. {PAY_MORE}."),
+        other => format!("{other:?}"),
+    }
+}
+/// Nothing is approved that could not go out: the coins would belong to it.
+async fn ensure_taken(
+    job: &Job,
+    chain: &dyn RecoveryChain,
+    sweep: &konsensus_lightning::move_home::Sweep,
+) -> Result<()> {
+    if let Some(reason) = job
+        .refusal(chain, sweep)
+        .await
+        .map_err(anyhow::Error::msg)?
+    {
+        anyhow::bail!("the chain source would not take this transaction now: {reason}. Its fee is {} sats. Nothing was approved or sent. Run the same command again with a higher --fee-rate, or later", sweep.fee_sats);
+    }
+    Ok(())
+}
 /// A sweep that cannot go out now. The close it spends has left its block.
 fn sweep_waits(txid: &str, parent: &str) -> String {
     format!("Sweep {txid} is approved and saved, but NOT sent yet. It spends money of the closed channel {parent}, which is in no block now. It is sent as soon as that is in a block. Waiting for it.")
@@ -252,16 +279,12 @@ async fn collect_late(
                 println!("{}", sweep_unseen(txid));
             }
         }
-        let waits = match &progress {
-            Some(Progress::WaitsFor { txid, parent }) => {
-                println!("{}", sweep_waits(txid, parent));
-                true
-            }
-            _ => false,
-        };
-        if let (Some(progress), false) = (&progress, waits) {
-            println!("Approved sweep: {progress:?}");
-        } else {
+        let waits = progress.is_some();
+        let look = progress.as_ref().is_none_or(|progress| {
+            println!("{}", sweep_line(progress));
+            job.look_meanwhile(progress)
+        });
+        if look {
             // A sweep that waits does not hold back the money of other channels,
             // but this is not finished before it has arrived.
             match job
@@ -306,6 +329,7 @@ async fn approve_sweep(
         sweep.fee_sats,
         job.plan().destination
     );
+    ensure_taken(job, chain, &sweep).await?;
     crate::move_home_cmd::owner_confirm(&format!(
         "SEND {amount} FEE {} TO {}",
         sweep.fee_sats,
@@ -630,8 +654,7 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
                 }
                 Progress::SweepPreview { sweep, inputs } => approve_sweep(&mut job, chain.as_ref(), sweep, inputs).await?,
                 Progress::TooSmall { sats } => println!("{sats} sats of a closed channel cost more to send than they are worth at this fee rate. Waiting for other channels to close. If there is none, send the on-chain money out with --send-everything-to ADDRESS."),
-                Progress::Confirming { txid, confirmations } => println!("Sweep {txid}: {confirmations}/6 confirmations"),
-                Progress::WaitsFor { txid, parent } => println!("{}", sweep_waits(&txid, &parent)),
+                progress @ (Progress::Confirming { .. } | Progress::WaitsFor { .. } | Progress::Refused { .. }) => println!("{}", sweep_line(&progress)),
                 Progress::SelfTest
                     if !job.knows_all_channels()
                         && met.is_some_and(|height| provider.node().status().current_best_block.height < height + BLOCKS_FOR_A_CLOSE) =>
@@ -843,14 +866,42 @@ mod tests {
             .contains("not checked"));
     }
     #[test]
+    fn a_refused_sweep_is_said_as_not_sent_with_the_way_on() {
+        let refused = super::Progress::Refused {
+            txid: "ab12".into(),
+            reason: "RPC -26".into(),
+        };
+        let text = super::sweep_line(&refused);
+        for part in [
+            "ab12",
+            "NOT sent",
+            "RPC -26",
+            "new directory",
+            "higher --fee-rate",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+    }
+    #[test]
     fn nothing_found_is_not_said_of_a_close_on_its_way() {
         let found = super::waiting(&super::Progress::Unconfirmed { sats: 60_000 });
-        for part in ["60000 sats", "FOUND", "belong to these words", "no block yet"] {
+        for part in [
+            "60000 sats",
+            "FOUND",
+            "belong to these words",
+            "no block yet",
+        ] {
             assert!(found.contains(part), "{found}");
         }
-        for progress in [super::Progress::Unconfirmed { sats: 1 }, super::Progress::WaitingForBackup] {
+        for progress in [
+            super::Progress::Unconfirmed { sats: 1 },
+            super::Progress::WaitingForBackup,
+        ] {
             let text = super::waiting(&progress);
-            assert!(!text.contains("No funds") && !text.contains("NOTHING"), "{text}");
+            assert!(
+                !text.contains("No funds") && !text.contains("NOTHING"),
+                "{text}"
+            );
         }
         assert!(super::waiting(&super::Progress::WaitingForHub).contains("does not mean"));
     }

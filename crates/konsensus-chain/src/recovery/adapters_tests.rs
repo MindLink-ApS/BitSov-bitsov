@@ -558,3 +558,16 @@ async fn electrum_reads_again_when_a_block_arrives_and_knows_what_is_missing() {
     assert!(chain.transaction(txid).await.is_err());
     server.abort();
 }
+
+#[test]
+fn a_fee_that_is_too_low_now_is_known_before_the_consent() {
+    use super::{bitcoind::would_refuse, electrum::too_low};
+    let answer = |allowed: bool, reason: &str| json!([{"txid":"ab","allowed":allowed,"reject-reason":reason}]);
+    let reason = "mempool min fee not met, 220 < 550";
+    assert_eq!(would_refuse(&answer(false, reason)).unwrap(), reason);
+    assert_eq!(would_refuse(&answer(false, "txn-already-in-mempool")), None);
+    assert_eq!(would_refuse(&json!([{"txid":"ab","allowed":true}])), None);
+    // 0.00005 bitcoin for 1,000 vbytes is 5 sat/vB.
+    assert!(too_low(220, 110, 0.00005).unwrap().contains("5.0 sat/vB"));
+    assert_eq!(too_low(550, 110, 0.00005), None);
+}

@@ -75,7 +75,8 @@ between move-home, recover, and rebind-instance in
    Lightning channel. The journal records closing/sweep txids and the self-test.
 
 Interruption or any error retains the journal. Resume the same command with the
-same seed, network, destination, fee rate and backup. Once verification begins,
+same seed, network, destination and backup. The fee rate may be another one until a
+sweep is approved. Once verification begins,
 retain that **new live store**, including `RECOVERY_STORE`; do not replace it with
 a snapshot. Failed self-test payments require typed retry consent. No API token,
 paired device, piped input or `--yes` flag can authorize recovery.
@@ -221,7 +222,11 @@ Interrupted at any point, the same command sends the same transactions again,
 never new ones for the same coins, also if another address or fee rate is given
 the second time: the approved ones go first. The fee rate is fixed once
 approved. If fees rise and a transaction waits, nothing is lost; run the command
-again later, or raise the fee from the receiving wallet (child pays for parent).
+again later, or raise the fee from the receiving wallet (child pays for parent),
+which works once a node holds the transaction. While none does, the words in a new
+directory can send the same coins at a higher rate. Before you type anything,
+Bitcoin Core is asked whether it would take the transaction, and an Electrum server
+for its lowest rate; if not, nothing is approved. An Esplora server cannot be asked.
 More than 1,000 coins do not fit in one transaction. Then the largest go first,
 and the preview names the number and sum of the others. They are offered after the
 first have arrived, or at the next run.

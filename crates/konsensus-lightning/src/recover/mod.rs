@@ -42,6 +42,11 @@ pub enum Progress {
         txid: String,
         parent: String,
     },
+    /// Approved and saved, not sent: the chain source did not take it.
+    Refused {
+        txid: String,
+        reason: String,
+    },
     SelfTest,
     Complete,
 }
@@ -232,7 +237,7 @@ impl Job {
         if let Some(progress) = self.resume_sweeps(chain).await? {
             // It can wait for a long time, perhaps for ever. What other partners
             // have closed is offered meanwhile, as soon as it is in a block.
-            if matches!(progress, Progress::WaitsFor { .. }) {
+            if self.look_meanwhile(&progress) {
                 if let Late::Sweep { sweep, inputs } =
                     self.late_closes(chain, keys, scripts).await?
                 {
@@ -353,6 +358,25 @@ impl Job {
         }
     }
 
+    /// Whether to look for other closes while an approved sweep is not final: at
+    /// once if it cannot go out now, and then every so often. A look reads all
+    /// scripts, which is thousands of requests on Esplora.
+    pub fn look_meanwhile(&mut self, progress: &Progress) -> bool {
+        let sent = matches!(progress, Progress::Confirming { .. });
+        self.waiting_looks += 1;
+        (self.waiting_looks - u32::from(!sent)).is_multiple_of(NARROW_LOOKS + 1)
+    }
+
+    /// Whether the chain source would take this sweep now. Asked before the owner
+    /// types anything: once approved, its coins belong to exactly this transaction.
+    pub async fn refusal(
+        &self,
+        chain: &dyn RecoveryChain,
+        sweep: &Sweep,
+    ) -> Result<Option<String>> {
+        Ok(chain.refusal(&sweep.tx()?, sweep.fee_sats).await)
+    }
+
     /// Seed-only recovery scans every derived script until a pass discovers hub
     /// close outputs; later 30-second unconfirmed polls read only those outputs'
     /// scripts. Sweep previews, a vanished focus, and the post-sweep late-close
@@ -396,7 +420,7 @@ impl Job {
     /// complete, the chain source does not show it: see [`Job::unseen`].
     pub async fn resume_sweeps(&mut self, chain: &dyn RecoveryChain) -> Result<Option<Progress>> {
         self.check()?;
-        let mut waits = None;
+        let (mut waits, mut on_its_way) = (None, None);
         self.unseen.clear();
         // Every saved transaction is rechecked on the current chain after restart.
         for (i, saved) in self.sweeps().to_vec().iter().enumerate() {
@@ -415,17 +439,19 @@ impl Job {
                     "the approved sweep {txid} is saved, but the chain source gave no answer about it ({reason}). It is NOT known whether it was sent. Run the same command again: it looks, and never sends a second one"
                 )
                 .into()),
-                Fate::Refused(reason) => return Err(format!(
-                    "the approved sweep {txid} is saved but was not sent: the chain source did not take it ({reason}). Run the same command again later: it sends the same transaction"
-                )
-                .into()),
-                Fate::Confirming(confirmations) => {
-                    return Ok(Some(Progress::Confirming {
+                Fate::Refused(reason) => waits = Some(Progress::Refused { txid, reason }),
+                Fate::Confirming(confirmations) if on_its_way.is_none() => {
+                    on_its_way = Some(Progress::Confirming {
                         txid,
                         confirmations,
-                    }))
+                    })
                 }
+                Fate::Confirming(_) => {}
             }
+        }
+        let waits = on_its_way.or(waits);
+        if waits.is_none() {
+            self.waiting_looks = 0;
         }
         Ok(waits)
     }

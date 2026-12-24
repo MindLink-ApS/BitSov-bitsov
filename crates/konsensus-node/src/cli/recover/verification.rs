@@ -120,7 +120,7 @@ async fn verify(
     loop {
         tokio::task::block_in_place(|| node.sync_wallets())?;
         if let Some(progress) = job.resume_sweeps(chain).await.map_err(anyhow::Error::msg)? {
-            println!("Revalidating approved sweep before Lightning verification: {progress:?}");
+            println!("Before the Lightning test: {}", sweep_line(&progress));
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => return Ok(None),
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}

@@ -80,6 +80,11 @@ pub trait RecoveryChain: Scanner<Error = ChainError> + Send + Sync {
             f.confirmations == 0 && outputs.iter().any(|output| output.outpoint == f.outpoint)
         }))
     }
+    /// Why the source would not take this transaction now, asked before the owner's
+    /// consent. `None`: it would, or this source cannot say so beforehand.
+    async fn refusal(&self, _tx: &Transaction, _fee_sats: u64) -> Option<String> {
+        None
+    }
     async fn broadcast(&self, tx: &Transaction) -> Result<(), ChainError>;
 }
 

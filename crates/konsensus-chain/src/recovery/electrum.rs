@@ -7,6 +7,16 @@ use konsensus_recovery::RecoveryScript;
 fn failure(_: electrum_client::Error) -> ChainError {
     invalid()
 }
+/// `least`: what the server passes on, in bitcoin for 1,000 vbytes.
+pub(super) fn too_low(fee_sats: u64, vbytes: u64, least: f64) -> Option<String> {
+    let needed = (least * 100_000.0 * vbytes as f64).floor();
+    (least.is_finite() && (fee_sats as f64) < needed).then(|| {
+        format!(
+            "this server passes on nothing below {:.1} sat/vB",
+            least * 100_000.0
+        )
+    })
+}
 /// Core's words for an unknown transaction, as the servers pass them on.
 fn says_missing(error: &serde_json::Value) -> bool {
     let text = error["message"].as_str().or(error.as_str()).unwrap_or("");
@@ -178,6 +188,14 @@ impl RecoveryChain for ElectrumProvider {
             })
             .await
         })
+    }
+    async fn refusal(&self, tx: &Transaction, fee_sats: u64) -> Option<String> {
+        let vbytes = tx.vsize() as u64;
+        let least = self
+            .query(|client| client.relay_fee().map_err(failure))
+            .await
+            .ok()?;
+        too_low(fee_sats, vbytes, least)
     }
     async fn broadcast(&self, tx: &Transaction) -> Result<(), ChainError> {
         let tx = tx.clone();

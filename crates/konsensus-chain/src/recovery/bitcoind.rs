@@ -370,11 +370,23 @@ impl RecoveryChain for BitcoindProvider {
     async fn recheck(&self, outputs: &[FoundOutput]) -> Result<bool, ChainError> {
         steady!(self.recheck_once(outputs))
     }
+    async fn refusal(&self, tx: &Transaction, _fee_sats: u64) -> Option<String> {
+        let raw = bitcoin::consensus::encode::serialize_hex(tx);
+        let answer = self.rpc("testmempoolaccept", json!([[raw]])).await;
+        would_refuse(&answer.ok()?.ok()?)
+    }
     async fn broadcast(&self, tx: &Transaction) -> Result<(), ChainError> {
         let raw = bitcoin::consensus::encode::serialize_hex(tx);
         let answer = self.rpc("sendrawtransaction", json!([raw])).await?;
         taken(answer, tx.compute_txid())
     }
+}
+/// Core's answer to the question whether it would take a transaction.
+pub(super) fn would_refuse(answer: &Value) -> Option<String> {
+    let reason = answer[0]["reject-reason"].as_str()?;
+    // Sent before: that is no reason not to ask, the consent is refused elsewhere.
+    let known = crate::bearer::says_known(reason);
+    (answer[0]["allowed"] == false && !known).then(|| reason.to_owned())
 }
 /// Core's answer to a broadcast.
 pub(super) fn taken(answer: Result<Value, i64>, txid: Txid) -> Result<(), ChainError> {
