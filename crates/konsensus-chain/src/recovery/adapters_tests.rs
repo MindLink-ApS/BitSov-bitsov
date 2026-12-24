@@ -130,6 +130,7 @@ async fn core_scan_excludes_mempool_spends_and_rejects_changed_prevouts() {
         async move {
             let result = match body["method"].as_str().unwrap() {
                 "getblockchaininfo" if pruned.load(Ordering::SeqCst) => json!({"initialblockdownload":false,"blocks":20,"headers":20,"bestblockhash":"ab".repeat(32),"pruned":true,"pruneheight":20}),
+                "getrawmempool" => json!([]),
                 "getblockhash" => { assert_eq!(body["params"], json!([19])); json!("cd".repeat(32)) }
                 "getblockheader" => json!({"time":1_700_000_000}),
                 "getrawtransaction" => { assert_eq!(body["params"], json!([txid, false, "cd".repeat(32)])); json!(raw) }

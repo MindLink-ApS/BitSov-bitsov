@@ -15,6 +15,12 @@ also live on the corresponding GitHub pre-release pages.
   reads. Listing the coins was cut off after 30 seconds and refused if a block
   had arrived meanwhile, both of which a real network makes likely. The blocks
   since are now read as well, for channel money too.
+- A recovery from words alone no longer ends the search. `konsensus recover` can
+  be run again at any time, also on a box that is in use again, and collects
+  channels that closed later. A close of any age is found on a Core without a
+  transaction index. The on-chain money is said first, and on Electrum and
+  Esplora the wallet of a recovered box looks past 1,000 unused addresses instead
+  of 20. What the words cannot bring back is said too.
 - `konsensus recover --send-everything-to ADDRESS` sends all on-chain money of a
   restored box out without a hub: old, recovered, and money of closed channels
   that was not swept yet. Before, it stayed locked until a hub opened a new

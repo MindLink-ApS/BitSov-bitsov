@@ -19,6 +19,8 @@ use std::time::Duration;
 /// of them is in use.
 const FIRST_ADDRESSES: u32 = 1000;
 const MOST_ADDRESSES: u32 = 16_000;
+/// The same width for the wallet itself on Electrum and Esplora.
+pub const RESTORED_WALLET_GAP: usize = FIRST_ADDRESSES as usize;
 /// More than this in one transaction would not be relayed; the rest follows.
 const MOST_INPUTS: usize = 1000;
 /// An input with the longest signature: P2WPKH, and an anchor channel's output.
@@ -82,14 +84,30 @@ impl WalletKeys {
             .position(|s| s.script_pubkey == output.txout.script_pubkey)
             .map(|p| p as u32)
     }
-    /// Highest receive and change index with a coin.
-    fn last_used<'a>(&self, coins: impl Iterator<Item = &'a FoundOutput>) -> [Option<u32>; 2] {
+    /// Highest receive and change index among these scripts.
+    fn last_used<'a>(
+        &self,
+        used: impl Iterator<Item = &'a bitcoin::ScriptBuf>,
+    ) -> [Option<u32>; 2] {
+        let used: std::collections::HashSet<_> = used.collect();
         let mut last = [None, None];
-        for position in coins.filter_map(|coin| self.position(coin)) {
+        let positions = self.scripts.iter().enumerate();
+        for (position, _) in positions.filter(|(_, s)| used.contains(&s.script_pubkey)) {
+            let position = position as u32;
             let last = &mut last[(position / self.count) as usize];
             *last = (*last).max(Some(position % self.count));
         }
         last
+    }
+    /// What to count as given out: every address with a coin, also a coin that
+    /// was spent while Core was read, and a margin after the receive addresses.
+    fn given_out<'a>(
+        &self,
+        used: impl Iterator<Item = &'a bitcoin::ScriptBuf>,
+    ) -> [Option<u32>; 2] {
+        let [receive, change] = self.last_used(used);
+        let next = receive.map_or(0, |index| index + 1);
+        [Some(next + SKIPPED_ADDRESSES - 1), change]
     }
     /// Coins in the upper half: there may be more beyond the end.
     fn too_few(&self, last: [Option<u32>; 2]) -> bool {
@@ -178,7 +196,7 @@ macro_rules! patiently {
             left -= 1;
             match $read.await {
                 Err(ChainError::Backend(_)) if left > 0 => {
-                    println!("The chain moved while it was read. Reading again.");
+                    println!("The chain source gave no clear answer, perhaps because a block arrived meanwhile. Reading again.");
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
                 result => break result,
@@ -192,7 +210,8 @@ macro_rules! patiently {
 /// With Bitcoin Core as source a fresh wallet starts at the block of that day
 /// and would show 0. Core's list of unspent coins knows no age, so no wallet
 /// birthday is needed. Returns what was found; repeating it changes nothing.
-/// Electrum and Esplora wallets read their history by address and do not need it.
+/// Electrum and Esplora wallets read the history of their addresses themselves,
+/// for a restored one with a wide gap: see [`RESTORED_WALLET_GAP`].
 pub async fn show_restored_coins(
     provider: &crate::LdkProvider,
     core: &konsensus_chain::BitcoindProvider,
@@ -204,16 +223,13 @@ pub async fn show_restored_coins(
     let mut keys = WalletKeys::new(seed, network, FIRST_ADDRESSES)?;
     let mut found = loop {
         let found = core.wallet_coins(&keys.scripts, None).await?;
-        if !keys.too_few(keys.last_used(found.coins.iter().map(|coin| &coin.output))) {
+        if !keys.too_few(keys.last_used(found.used.iter())) {
             break found;
         }
         keys = WalletKeys::new(seed, network, keys.count * 2)?;
     };
-    let mut first_new = 0;
     for _ in 0..LOOKS {
-        let mut known = keys.last_used(found.coins.iter().map(|coin| &coin.output));
-        first_new = first_new.max(known[0].map_or(0, |index| index + 1) + SKIPPED_ADDRESSES);
-        known[0] = Some(first_new - 1);
+        let known = keys.given_out(found.used.iter());
         // A coin spent since the last look comes with the spending transaction,
         // or the wallet, which passed that block unaware, would keep the coin.
         let coins: Vec<_> = found
@@ -253,10 +269,29 @@ pub async fn show_restored_coins(
                 started.elapsed().as_secs()
             ),
         }
+        let first_new = known[0].map_or(0, |index| index + 1);
         println!("New receive addresses of this box begin at number {first_new}, so that one the old box used and emptied is not given out again. Only an old box that gave out more than {SKIPPED_ADDRESSES} addresses after its last coin can still repeat one.");
         return Ok(sats);
     }
     Err("the wallet did not keep up with the chain; run the same command again".into())
+}
+
+/// What these words own on-chain besides channels, from any chain source: coins
+/// and sats, for the owner to read. Nothing is imported or sent.
+pub async fn onchain_money(
+    chain: &dyn RecoveryChain,
+    seed: &[u8; 64],
+    network: Network,
+) -> Result<(usize, u64)> {
+    let mut keys = WalletKeys::new(seed, network, FIRST_ADDRESSES)?;
+    loop {
+        let coins = patiently!(chain.scan(&keys.scripts))?;
+        if !keys.too_few(keys.last_used(coins.iter().map(|c| &c.txout.script_pubkey))) {
+            let sats = coins.iter().map(|c| c.txout.value.to_sat()).sum();
+            return Ok((coins.len(), sats));
+        }
+        keys = WalletKeys::new(seed, network, keys.count * 2)?;
+    }
 }
 
 /// Coins that cost more to send than they are worth at the chosen fee rate.
@@ -273,12 +308,9 @@ pub struct Send {
 }
 #[derive(Debug)]
 pub enum Leaving {
-    /// An approved transaction is on its way and has no six confirmations yet:
-    /// a send out of the box, or channel money when nothing else is left.
-    Confirming {
-        txid: String,
-        confirmations: u32,
-    },
+    /// Something approved is not at six confirmations yet: a send out of the
+    /// box, or channel money when nothing else is left. The list says which.
+    Waiting,
     /// One transaction for the wallet's coins, one for channel money that a
     /// partner's close left on the scripts of these words. Each needs consent.
     Preview {
@@ -297,60 +329,38 @@ pub enum Leaving {
 impl Job {
     /// One step of sending every on-chain coin of these words to `to`, also
     /// closed channel money that no recovery has swept yet. Needs no hub, no
-    /// channel partner and no LDK store. Second value: approved
-    /// transactions that this chain source can no longer show. Their coins are
-    /// spent or unconfirmed and are never used again.
+    /// channel partner and no LDK store. Second value: every approved transaction
+    /// and where it is. Their coins are never chosen again.
     pub async fn advance_leaving(
-        &self,
+        &mut self,
         chain: &dyn RecoveryChain,
         seed: &[u8; 64],
         channel_keys: &RecoveryKeys,
         to: &Plan,
-    ) -> Result<(Leaving, Vec<String>)> {
+    ) -> Result<(Leaving, Vec<Approved>)> {
         self.check_leaving(to)?;
         let network: Network = to.network.parse()?;
-        let mut unseen = Vec::new();
-        // A sweep of channel money by the recovery spends none of these coins. It
-        // is sent again if need be, and does not hold them back when its fee is
-        // too low now. A send out of the box is finished first.
-        let mut channel_money = None;
-        let mut on_its_way = None;
-        let mut refused = None;
-        for (from_channel, sweep, inputs) in self.approved() {
-            let confirmations = match settle(chain, sweep, inputs).await? {
-                Settled::Final => continue,
-                Settled::Unseen(_) => {
-                    unseen.push(sweep.txid()?);
-                    continue;
-                }
-                Settled::Refused(_) if from_channel => 0,
-                Settled::Refused(reason) => {
-                    refused = Some(reason);
-                    continue;
-                }
-                Settled::Confirming(confirmations) => confirmations,
-            };
-            let step = Leaving::Confirming {
-                txid: sweep.txid()?,
-                confirmations,
-            };
-            if from_channel {
-                channel_money = Some(step);
-            } else {
-                on_its_way = on_its_way.or(Some(step));
-            }
+        let approved = self.settle_approved(chain).await?;
+        let reason = |a: &Approved| match &a.fate {
+            Fate::Unknown(reason) => Some(reason.clone()),
+            _ => None,
+        };
+        let silent: Vec<_> = approved.iter().filter_map(reason).collect();
+        if let (Some(first), true) = (silent.first(), silent.len() == approved.len()) {
+            return Err(format!("the chain source gave no answer about any approved transaction ({first}). It is not known whether they were sent. Run the same command again: it never sends a second one for the same coins").into());
         }
-        if let Some(reason) = refused {
-            return Err(reason.into());
-        }
-        if let Some(step) = on_its_way {
-            return Ok((step, unseen));
+        let open = |a: &&Approved| !matches!(a.fate, Fate::Final | Fate::Unseen);
+        // A sweep of the recovery spends none of these coins and does not hold
+        // them back. A send out of the box is followed to its end first.
+        let channel_money = approved.iter().filter(open).any(|a| !a.leaves_box);
+        if approved.iter().filter(open).any(|a| a.leaves_box) {
+            return Ok((Leaving::Waiting, approved));
         }
         let mut keys = WalletKeys::new(seed, network, FIRST_ADDRESSES)?;
         let coins = loop {
             let scripts = [&keys.scripts[..], channel_keys.scripts()].concat();
             let coins = patiently!(chain.scan(&scripts))?;
-            if !keys.too_few(keys.last_used(coins.iter())) {
+            if !keys.too_few(keys.last_used(coins.iter().map(|c| &c.txout.script_pubkey))) {
                 break coins;
             }
             keys = WalletKeys::new(seed, network, keys.count * 2)?;
@@ -415,18 +425,18 @@ impl Job {
             }
         }
         if !sends.is_empty() {
-            return Ok((Leaving::Preview { sends, too_small }, unseen));
+            return Ok((Leaving::Preview { sends, too_small }, approved));
         }
         let sats = waiting.iter().map(|coin| coin.txout.value.to_sat()).sum();
         Ok((
-            if let Some(step) = channel_money {
-                step
+            if channel_money {
+                Leaving::Waiting
             } else if sats > 0 {
                 Leaving::Unconfirmed { sats }
             } else {
                 Leaving::Empty { too_small }
             },
-            unseen,
+            approved,
         ))
     }
 
@@ -447,11 +457,26 @@ impl Job {
     fn check_leaving(&self, to: &Plan) -> Result<()> {
         self.check()?;
         if self.done() {
-            return Err("recovery is complete and this box starts normally; to leave it, use konsensus move-home".into());
+            return Err("recovery is complete and this box starts normally, perhaps with a new channel. To leave it: run konsensus recover --confirm once more for channels that closed late, then konsensus move-home".into());
         }
         if to.node_id != self.plan().node_id || to.network != self.plan().network {
             return Err("this recovery journal belongs to another node or network".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_address_whose_coin_went_during_the_scan_is_not_given_out_again() {
+        let keys = WalletKeys::new(&[6; 64], Network::Regtest, 1000).unwrap();
+        let receive = |i: usize| &keys.scripts[i].script_pubkey;
+        let change = |i: usize| &keys.scripts[1000 + i].script_pubkey;
+        // The scan's answer still has the coin at 40; the one at 310 was spent.
+        let used = [receive(40), receive(310), change(7)];
+        assert_eq!(keys.given_out(used.into_iter()), [Some(510), Some(7)]);
+        assert_eq!(keys.given_out([].into_iter()), [Some(199), None]);
     }
 }

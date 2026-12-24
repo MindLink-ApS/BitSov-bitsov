@@ -11,6 +11,7 @@ pub(super) async fn run(
     chain: &dyn RecoveryChain,
     config: LdkConfig,
     seed: &[u8; 64],
+    channels: (&RecoveryKeys, &[konsensus_recovery::RecoveryScript]),
 ) -> Result<()> {
     let hub = config
         .liquidity
@@ -24,6 +25,7 @@ pub(super) async fn run(
         .context("missing verification")?
         .store_id
         .clone();
+    let partners = config.liquidity.providers.len();
     let core = core(&config)?;
     let provider = LdkProvider::new_for_recovery_verification(config, &store_id).await?;
     let result = verify(args, job, chain, core, &provider, seed, &hub).await;
@@ -31,11 +33,20 @@ pub(super) async fn run(
     let completed = result?;
     shutdown?;
     if let Some(checks) = completed {
+        // The last look before this box counts as recovered.
+        if !collect_late(job, chain, channels.0, channels.1).await? {
+            return Ok(());
+        }
         let report = job
             .finish(chain, checks)
             .await
             .map_err(anyhow::Error::msg)?;
         println!("Recovered: {}", serde_json::to_string_pretty(&report)?);
+        println!("\"recovered_sats\" is the money of closed channels. The on-chain money of the words is in the wallet of this box besides it. Payments that were under way when the old box was lost are not included.");
+        println!("{OWN_CLOSE}");
+        if let Some(text) = maybe_more_channels(job, partners) {
+            println!("{text}");
+        }
     }
     Ok(())
 }
@@ -60,6 +71,13 @@ async fn verify(
     );
     if let Some(core) = &core {
         show_coins(provider, core, seed).await?;
+    } else {
+        println!("Reading the wallet of these words: at least 1000 receive and 1000 change addresses, one request each on Esplora. This can take many minutes. Leave this running.");
+        tokio::task::block_in_place(|| node.sync_wallets())?;
+        println!(
+            "This box shows {} sats on-chain now.",
+            node.move_home_balances()?.0.total_onchain_balance_sats
+        );
     }
     let mut displayed_invoice = None;
     loop {

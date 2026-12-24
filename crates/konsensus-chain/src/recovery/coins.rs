@@ -48,6 +48,8 @@ pub(super) struct Coins {
     pub found: BTreeMap<OutPoint, Coin>,
     /// Coins of an earlier answer that a later block spent, and how.
     pub spent: BTreeMap<OutPoint, (TxOut, u32, Mined)>,
+    /// Every script a coin was seen on, also one spent since.
+    pub used: HashSet<ScriptBuf>,
 }
 enum Followed {
     ToTheTip,
@@ -133,6 +135,7 @@ where
         return Err(invalid());
     }
     let mut found = BTreeMap::new();
+    let mut used = HashSet::new();
     for item in result["unspents"].as_array().ok_or_else(invalid)? {
         let outpoint = OutPoint {
             txid: parsed(&item["txid"])?,
@@ -143,6 +146,7 @@ where
             return Err(invalid());
         }
         let height = number(&item["height"])?;
+        used.insert(txout.script_pubkey.clone());
         found.insert(
             outpoint,
             Coin {
@@ -161,6 +165,7 @@ where
         hash: parsed(&result["bestblock"])?,
         found,
         spent: BTreeMap::new(),
+        used,
     })
 }
 
@@ -213,6 +218,7 @@ where
             }
             for (vout, txout) in tx.output.iter().enumerate() {
                 if scripts.contains(&txout.script_pubkey) {
+                    coins.used.insert(txout.script_pubkey.clone());
                     coins.found.insert(
                         OutPoint::new(tx.compute_txid(), vout as u32),
                         Coin {
@@ -227,6 +233,102 @@ where
         coins.height = height;
         coins.hash = block.block_hash();
     }
+}
+
+/// Unspent outputs of unconfirmed transactions. The list of coins has only what is
+/// in a block, and a close on its way must not be mistaken for no close.
+/// `strangers` are transactions already read that pay none of the scripts.
+pub(super) async fn unconfirmed<F, Fut>(
+    scripts: &HashSet<ScriptBuf>,
+    strangers: &mut HashSet<String>,
+    rpc: &mut F,
+) -> Result<Vec<FoundOutput>, ChainError>
+where
+    F: FnMut(&'static str, Value) -> Fut,
+    Fut: Future<Output = Reply>,
+{
+    let ids = answer(rpc("getrawmempool", json!([])).await, "getrawmempool")?;
+    let ids: Vec<String> = serde_json::from_value(ids).map_err(|_| invalid())?;
+    let now: HashSet<&String> = ids.iter().collect();
+    strangers.retain(|id| now.contains(id));
+    let mut found = Vec::new();
+    for id in &ids {
+        if strangers.contains(id) {
+            continue;
+        }
+        let raw = match rpc("getrawtransaction", json!([id, false])).await? {
+            Ok(raw) => raw,
+            // Mined or replaced since the list was made.
+            Err(-5) => continue,
+            reply => answer(Ok(reply), "getrawtransaction")?,
+        };
+        let txid = id.parse().map_err(|_| invalid())?;
+        let tx = decode(raw.as_str().ok_or_else(invalid)?, txid)?;
+        if !tx.output.iter().any(|o| scripts.contains(&o.script_pubkey)) {
+            strangers.insert(id.clone());
+            continue;
+        }
+        for (vout, txout) in tx.output.iter().enumerate() {
+            if !scripts.contains(&txout.script_pubkey) {
+                continue;
+            }
+            let live = answer(rpc("gettxout", json!([id, vout, true])).await, "gettxout")?;
+            if !live.is_null() {
+                found.push(FoundOutput {
+                    outpoint: OutPoint::new(txid, vout as u32),
+                    txout: txout.clone(),
+                    confirmations: 0,
+                });
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The transaction of an unspent output in a block, read from that block. `None`
+/// if the output is spent or in no block.
+pub(super) async fn maker<F, Fut>(
+    outpoint: OutPoint,
+    sats: u64,
+    rpc: &mut F,
+) -> Result<Option<ChainTransaction>, ChainError>
+where
+    F: FnMut(&'static str, Value) -> Fut,
+    Fut: Future<Output = Reply>,
+{
+    let (tip_height, tip_hash) = tip(rpc).await?;
+    let id = outpoint.txid.to_string();
+    let asked = json!([id, outpoint.vout, false]);
+    let live = answer(rpc("gettxout", asked).await, "gettxout")?;
+    if live.is_null() {
+        return Ok(None);
+    }
+    if parsed::<BlockHash>(&live["bestblock"])? != tip_hash {
+        return Err(moved());
+    }
+    let confirmations = number(&live["confirmations"])?;
+    let height = (tip_height + 1)
+        .checked_sub(confirmations)
+        .filter(|_| confirmations > 0)
+        .ok_or_else(invalid)?;
+    let hash = answer(rpc("getblockhash", json!([height])).await, "getblockhash")?;
+    let raw = match rpc("getrawtransaction", json!([id, false, hash])).await? {
+        Ok(raw) => raw,
+        Err(_) if tip(rpc).await?.1 != tip_hash => return Err(moved()),
+        Err(_) => {
+            return Err(ChainError::NotAvailable(format!(
+                "{sats} sats of these words are in transaction {id} in block {height}, and this Bitcoin Core no longer has that block (pruned), so the transaction cannot be checked here. The money is NOT gone. Send it out without that check with --send-everything-to ADDRESS, or use a Bitcoin Core that has all blocks"
+            )))
+        }
+    };
+    let transaction = decode(raw.as_str().ok_or_else(invalid)?, outpoint.txid)?;
+    if tip(rpc).await?.1 != tip_hash {
+        return Err(moved());
+    }
+    Ok(Some(ChainTransaction {
+        transaction,
+        confirmations,
+    }))
 }
 
 /// Height and hash of the active chain's tip. A header can be a moment ahead of

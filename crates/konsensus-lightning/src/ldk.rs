@@ -994,6 +994,12 @@ impl LdkProvider {
 
         let mut node_config = config.node_config(admission);
         node_config.cooperative_close_only = moving_home;
+        // The marker of a store that `recover` made. Its first wallet scan is wide.
+        node_config.restored_wallet_gap = config
+            .storage_dir
+            .join("RECOVERY_STORE")
+            .is_file()
+            .then_some(crate::recover::RESTORED_WALLET_GAP);
         node_config.channel_peer_allowlist = channel_peer_allowlist;
         let tower = crate::tower::client::ClientCore::open(
             &config.tower,

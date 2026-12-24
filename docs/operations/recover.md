@@ -24,6 +24,7 @@ between move-home, recover, and rebind-instance in
    to scan all 2,000 scripts when the channel inventory is uncertain.
 4. Add `--confirm` and type `OLD NODE IS GONE`, then `RECOVER FROM HUB CLOSE` on
    `/dev/tty`. Recovery starts an empty LDK session and connects to the hub(s).
+   One that is away does not hold back the others; it is tried again at every pass.
    The hub must publish its latest commitment. No backup manager, monitor,
    monitor update, or historical commitment is loaded into this session.
 5. Review each exact sweep txid, amount, fee and destination. Type the displayed
@@ -79,12 +80,17 @@ retain that **new live store**, including `RECOVERY_STORE`; do not replace it wi
 a snapshot. Failed self-test payments require typed retry consent. No API token,
 paired device, piped input or `--yes` flag can authorize recovery.
 
-Core uses `scantxoutset` plus mempool-aware `gettxout`; Electrum batches script
+Core uses `scantxoutset` plus mempool-aware `gettxout`, and reads its mempool
+for closes that are in no block yet; Electrum batches script
 queries; Esplora uses the configured endpoints and authentication. A seed-only
 scan uses all 2,000 v2 scripts and can be expensive on Esplora. A changing chain
 view or an unavailable/pruned historical transaction leaves the journal open.
-Core without txindex can inspect the last 288 retained blocks for a close/sweep;
-older transaction evidence requires an indexed/archive source. A zero-balance
+Core without txindex reads a close or sweep of any age from its block while its
+output is unspent. Once that is spent, or for a close that paid this box nothing,
+it can inspect only recent retained blocks: 288 for a transaction, 4,320 (about a
+month) for the close of a backup channel. Older evidence requires an
+indexed/archive source, and Core's transaction index does not list closes. Such a
+box is not put back into use; its money still leaves with `--send-everything-to`. A zero-balance
 indexed channel is resolved only from an authenticated, six-confirmation funding
 spend, never from the absence of a recoverable output. Authenticated closing
 transaction IDs are journaled and rechecked on resume, including long pauses.
@@ -127,7 +133,43 @@ and says that the money is not gone. It never goes on with a smaller sum. Then
 either send the money out as described below, which needs no old blocks, or
 connect a Core with all blocks, or an Electrum server, and run it again.
 
-With Electrum or Esplora the wallet reads its history by address, as before.
+With Electrum or Esplora the wallet reads the history of its addresses. A box
+gives out a new address at every request, so many in a row can be unused. The
+first reading of a recovered wallet goes on past 1,000 unused addresses, not 20
+as in a new one. On Esplora that is one request for each address.
+
+Whatever the source, `recover --confirm` begins by saying how much on-chain
+money the words own, before anything about channels.
+
+## Channels that close later
+
+The words do not say how many channels the old box had. A partner closes when it
+meets this box, and one may come back after weeks. So a recovery from words
+alone never says that it is complete, only that it has collected what has closed
+so far. Run the same `recover … --confirm` again later, with the box stopped. It
+looks for closes at every run, also after it has said `Recovered` and the box is
+in use, and sends that money to the same destination as before. Give each
+partner in the config a chance to meet the box. A backup index (`--backup`)
+names the channels of its date and waits for all of them.
+
+The age of a close does not matter. An output that is still unspent says in
+which block it is, and `recover` reads that block. A pruned Core that no longer
+has it cannot check the close; then `recover` stops with the amount, and
+`--send-everything-to` sends the money without that check.
+
+## What the words cannot bring back
+
+- **A close that the old box made by itself, one-sided,** if it stopped before
+  that money was back in its wallet. The keys are only in that box's own latest
+  data, not in the words and not in a backup file. The money comes back if that
+  box runs again with that data, and otherwise never.
+- Payments that were under way when the box was lost.
+- The 330-sat anchor output of each closed channel. Its key is also only in the
+  old data, and at most fee rates it costs more than it is worth.
+
+If nothing at all is found, compare the Lightning key that `recover` prints with
+the one of the old box. Other words, another network, or a missing passphrase
+(`[identity] passphrase`) look exactly like an empty wallet.
 
 ## Leave without a hub
 
@@ -157,6 +199,12 @@ The command opens no old channel state: the coins are found and signed without
 Lightning. If the last test had begun, it looks whether that opened a channel in
 the *new* store, and refuses if one is there. An address of another network and
 an address of this box are refused.
+
+Each approved transaction is sent as soon as it is approved, and has its own
+line: arrived, on its way, not sent and why, or not known. If the chain source
+refuses one, for example because its fee is too low for now, the other is still
+followed to its end, and the refused one is tried again. Coins that another copy
+of the words has spent are reported as such and never counted as arrived.
 
 Interrupted at any point, the same command sends the same transactions again,
 never new ones for the same coins, also if another address or fee rate is given

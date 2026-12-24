@@ -269,8 +269,8 @@ startup. During verification, retain the newly created live store.
 
 ## R2 — hub unreachable or unwilling to close
 
-The command may fail with `waiting for hub; recovery remains open`, or wait for
-confirmed close outputs. No outputs is not success. Keep the journal, seed and
+The command says which partner is not reachable, tries it again at every pass and
+goes on with the others, or waits for confirmed close outputs. No outputs is not success. Keep the journal, seed and
 backups, contact the hub operator with the original node identity, and arrange
 closure from the hub's side. Resume the same command when connectivity and the
 hub close are available. Completion also needs the selected LSPS2 hub, an

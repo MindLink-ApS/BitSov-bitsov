@@ -488,6 +488,12 @@ is repaired by running it again. The builder is unchanged, and only `konsensus
 recover` calls this: new wallets behave as before. The caller finds the coins
 and checks the transactions (`recover/wallet.rs` in konsensus-lightning).
 
+With Electrum and Esplora the wallet scans by itself, upstream with a gap of 20
+unused addresses. `Config::restored_wallet_gap` widens that first scan only, and
+its time limit from 20 seconds to 30 minutes. It defaults to `None`, which keeps
+upstream's behaviour; BitSov sets 1,000 for a store that `recover` made. Later
+syncs are unchanged.
+
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib restored_coins
 
 ## Configurable `our_to_self_delay` (watchtower W0)

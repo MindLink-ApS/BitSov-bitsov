@@ -417,7 +417,7 @@ async fn run(with_backup: bool) {
                 ready = true;
                 break;
             }
-            Progress::WaitingForHub | Progress::Confirming { .. } => {}
+            Progress::WaitingForHub | Progress::TooSmall { .. } | Progress::Confirming { .. } => {}
             Progress::Complete => panic!("unexpected early completion"),
         }
     }
@@ -808,7 +808,7 @@ async fn recover_force_closed_channel_from_seed_after_data_loss() {
                 ready = true;
                 break;
             }
-            Progress::WaitingForHub => {}
+            Progress::WaitingForHub | Progress::TooSmall { .. } => {}
             Progress::Confirming { confirmations, .. } => {
                 max_confirmations = max_confirmations.max(confirmations);
             }
@@ -922,28 +922,29 @@ async fn leave_without_a_hub(
     let amount = sweep.validate(&to).unwrap();
     assert_eq!(amount + sweep.fee_sats, expected, "old and swept money");
     let txid = sweep.txid().unwrap();
-    job.approve_leaving(chain, &to, send)
-        .await
-        .unwrap();
+    job.approve_leaving(chain, &to, send).await.unwrap();
     assert_eq!(core.rpc("getrawmempool", json!([])).await, json!([]));
     drop(job); // Power cut: approved, not broadcast.
     for (pass, depth) in [0, 0, 1, 2, 3, 4, 5].into_iter().enumerate() {
-        let job = Job::resume(storage).unwrap().unwrap();
-        let (Leaving::Confirming { confirmations, .. }, _) =
-            job.advance_leaving(chain, seed, &keys, &to).await.unwrap()
-        else {
-            panic!("confirming")
-        };
-        assert_eq!(confirmations, depth);
+        let mut job = Job::resume(storage).unwrap().unwrap();
+        let (step, approved) = job.advance_leaving(chain, seed, &keys, &to).await.unwrap();
+        assert!(matches!(step, Leaving::Waiting), "{step:?}");
+        assert_eq!(
+            approved.last().unwrap().fate,
+            recover::Fate::Confirming(depth)
+        );
         if pass == 0 {
             assert_eq!(core.rpc("getrawmempool", json!([])).await, json!([txid]));
         } else {
             core.mine(1, &[]).await;
         }
     }
-    let job = Job::resume(storage).unwrap().unwrap();
+    let mut job = Job::resume(storage).unwrap().unwrap();
     assert!(matches!(
-        job.advance_leaving(chain, seed, &keys, &to).await.unwrap().0,
+        job.advance_leaving(chain, seed, &keys, &to)
+            .await
+            .unwrap()
+            .0,
         Leaving::Empty { .. }
     ));
     assert!(recover::ensure_normal_start(storage).is_err());
@@ -1180,7 +1181,10 @@ async fn verify_lightning(
         tokio::time::sleep(Duration::from_millis(100)).await;
         drain_events(h);
     }
-    assert!(can_send(), "fresh LSPS2 channel has no outbound room for 1 sat");
+    assert!(
+        can_send(),
+        "fresh LSPS2 channel has no outbound room for 1 sat"
+    );
     println!("fresh LSPS2 channel funded; sending 1-sat test");
     recovered
         .send_recovery_self_test(&h.node_id().to_string(), [42; 32])

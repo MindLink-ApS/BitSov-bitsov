@@ -8,7 +8,7 @@ pub use bitcoind::{WalletCoin, WalletCoins};
 use async_trait::async_trait;
 use bitcoin::{Transaction, Txid};
 use konsensus_core::traits::chain::ChainError;
-use konsensus_recovery::{FoundOutput, Scanner};
+use konsensus_recovery::{FoundOutput, OutputKind, RecoveryScript, Scanner};
 
 /// Active-chain transaction, authenticated by recomputing its txid.
 #[derive(Clone, Debug)]
@@ -25,8 +25,31 @@ pub trait RecoveryChain: Scanner<Error = ChainError> + Send + Sync {
         outpoint: bitcoin::OutPoint,
     ) -> Result<Option<ChainTransaction>, ChainError>;
     async fn transaction(&self, txid: Txid) -> Result<Option<ChainTransaction>, ChainError>;
+    /// The transaction that made `output`. An output that is still unspent says
+    /// in which block it is, so a source without an index finds it at any age.
+    async fn transaction_of(
+        &self,
+        output: &FoundOutput,
+    ) -> Result<Option<ChainTransaction>, ChainError> {
+        self.transaction(output.outpoint.txid).await
+    }
     /// Includes mempool spends; fails closed on a changing tip or unknown prevout.
     async fn recheck(&self, outputs: &[FoundOutput]) -> Result<bool, ChainError>;
+    /// Is one of these there and unspent, but in no block (any more)?
+    async fn unconfirmed(&self, outputs: &[FoundOutput]) -> Result<bool, ChainError> {
+        let scripts: Vec<_> = outputs
+            .iter()
+            .map(|output| RecoveryScript {
+                key_index: 0,
+                kind: OutputKind::StaticRemoteKey,
+                script_pubkey: output.txout.script_pubkey.clone(),
+            })
+            .collect();
+        let found = self.scan(&scripts).await?;
+        Ok(found.iter().any(|f| {
+            f.confirmations == 0 && outputs.iter().any(|output| output.outpoint == f.outpoint)
+        }))
+    }
     async fn broadcast(&self, tx: &Transaction) -> Result<(), ChainError>;
 }
 

@@ -18,7 +18,7 @@ use lightning_transaction_sync::EsploraSyncClient;
 
 use super::{periodically_archive_fully_resolved_monitors, WalletSyncStatus};
 use crate::config::{
-	Config, EsploraSyncConfig, BDK_CLIENT_CONCURRENCY, BDK_CLIENT_STOP_GAP,
+	Config, EsploraSyncConfig, BDK_CLIENT_CONCURRENCY,
 	BDK_WALLET_SYNC_TIMEOUT_SECS, DEFAULT_ESPLORA_CLIENT_TIMEOUT_SECS,
 	FEE_RATE_CACHE_UPDATE_TIMEOUT_SECS, LDK_WALLET_SYNC_TIMEOUT_SECS, TX_BROADCAST_TIMEOUT_SECS,
 };
@@ -263,8 +263,10 @@ impl EsploraChainSource {
 	pub(super) async fn sync_onchain_wallet(
 		&self, onchain_wallet: Arc<Wallet>,
 	) -> Result<(), Error> {
+		let first = self.node_metrics.read().unwrap().latest_onchain_wallet_sync_timestamp.is_none();
+		let secs = if first { self.config.first_scan().1 } else { BDK_WALLET_SYNC_TIMEOUT_SECS };
 		let result = WalletSyncStatus::run(
-			&self.onchain_wallet_sync_status, self.sync_deadline(BDK_WALLET_SYNC_TIMEOUT_SECS),
+			&self.onchain_wallet_sync_status, self.sync_deadline(secs),
 			Error::WalletOperationTimeout,
 			self.on_one_source(&self.onchain_source, || Some(onchain_wallet.current_best_block()), |changed| {
 				self.sync_onchain_wallet_inner(Arc::clone(&onchain_wallet), changed)
@@ -372,12 +374,13 @@ impl EsploraChainSource {
 			);
 			get_and_apply_wallet_update!(wallet_sync_timeout_fut)
 		} else {
+			let (gap, timeout_secs) = self.config.first_scan();
 			let full_scan_request = onchain_wallet.get_full_scan_request();
 			let wallet_sync_timeout_fut = tokio::time::timeout(
-				Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS),
+				Duration::from_secs(timeout_secs),
 				self.esplora_client.full_scan(
 					full_scan_request,
-					BDK_CLIENT_STOP_GAP,
+					gap,
 					BDK_CLIENT_CONCURRENCY,
 				),
 			);

@@ -87,10 +87,21 @@ impl Backend for LdkBackend<'_> {
         Ok(())
     }
     fn prepare_sweep(&self, plan: &Plan) -> Result<Sweep> {
-        let (tx, fee_sats) = self.node.prepare_move_home(
-            &plan.address()?,
-            bitcoin::FeeRate::from_sat_per_vb(plan.fee_rate_sat_vb).ok_or("invalid fee rate")?,
-        )?;
+        let rate =
+            bitcoin::FeeRate::from_sat_per_vb(plan.fee_rate_sat_vb).ok_or("invalid fee rate")?;
+        let (tx, fee_sats) = self
+            .node
+            .prepare_move_home(&plan.address()?, rate)
+            .map_err(|error| match error {
+                // All channels are out by now; this is about what is left.
+                ldk_node::NodeError::OnchainTxCreationFailed => format!(
+                    "{} sats are left in this wallet and cannot be sent now. Either they are in no block yet: then run the same command again after the next block. Or they cost more to send than they are worth at {} sat/vB: then this move is as complete as it can be, and they stay",
+                    self.node.list_balances().total_onchain_balance_sats,
+                    plan.fee_rate_sat_vb
+                )
+                .into(),
+                error => Box::<dyn std::error::Error + Send + Sync>::from(error),
+            })?;
         let sweep = Sweep {
             transaction: bitcoin::consensus::encode::serialize_hex(&tx),
             fee_sats,

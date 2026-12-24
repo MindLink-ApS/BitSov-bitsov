@@ -1,4 +1,5 @@
 use super::*;
+use konsensus_core::traits::chain::ChainError;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -21,6 +22,10 @@ pub struct Report {
 pub(super) struct SavedSweep {
     pub sweep: Sweep,
     pub inputs: Vec<FoundOutput>,
+    /// It had six confirmations once. A source without an index stops showing it
+    /// when its output is spent on, and that is then no reason for doubt.
+    #[serde(default)]
+    pub was_final: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +50,9 @@ struct SavedLeaving {
     /// From a closed channel, not from the wallet.
     #[serde(default)]
     channel_money: bool,
+    /// As in `SavedSweep`.
+    #[serde(default)]
+    was_final: bool,
 }
 /// What the owner has approved so far.
 pub struct Sent {
@@ -260,21 +268,83 @@ impl Job {
         };
         Self::load_or_begin(storage, recovery.plan, recovery.funding).map(Some)
     }
-    /// Every transaction the owner has approved, channel money (`true`) first.
-    pub(super) fn approved(&self) -> impl Iterator<Item = (bool, &Sweep, &[FoundOutput])> {
+    /// Send every approved transaction that is not out yet, and say of each where
+    /// it is. One that fails does not keep the others.
+    pub async fn settle_approved(&mut self, chain: &dyn RecoveryChain) -> Result<Vec<Approved>> {
+        self.check()?;
+        let r = self.recovery().clone();
+        let sweeps = r
+            .sweeps
+            .iter()
+            .map(|s| (false, &r.plan, &s.sweep, &s.inputs, s.was_final));
+        let sends = r
+            .leaving
+            .iter()
+            .map(|s| (true, &s.to, &s.sweep, &s.inputs, s.was_final));
+        let mut approved: Vec<Approved> = Vec::new();
+        for (leaves_box, plan, sweep, inputs, was_final) in sweeps.chain(sends) {
+            // Channel money swept to this box can be the coin of a later send.
+            let parent = inputs
+                .iter()
+                .map(|i| i.outpoint.txid.to_string())
+                .find(|id| {
+                    approved.iter().any(|a| {
+                        a.txid == *id
+                            && !matches!(a.fate, Fate::Final | Fate::Unseen | Fate::Confirming(1..))
+                    })
+                });
+            let fate = match settle(chain, sweep, inputs, was_final).await {
+                Ok(Fate::Unseen) => parent.map_or(Fate::Unseen, Fate::WaitsFor),
+                Ok(fate) => fate,
+                Err(error) => Fate::Unknown(error.to_string()),
+            };
+            approved.push(Approved {
+                txid: sweep.txid()?,
+                sats: sweep.validate(plan)?,
+                destination: plan.destination.clone(),
+                leaves_box,
+                fate,
+            });
+        }
+        let last = |i: usize| approved[i].fate == Fate::Final;
+        let mut next = self.journal.clone();
+        let saved = next.recovery.as_mut().ok_or("missing recovery")?;
+        let flags = saved
+            .sweeps
+            .iter_mut()
+            .map(|s| &mut s.was_final)
+            .chain(saved.leaving.iter_mut().map(|s| &mut s.was_final));
+        let mut changed = false;
+        for (i, flag) in flags.enumerate() {
+            changed |= last(i) && !*flag;
+            *flag |= last(i);
+        }
+        if changed {
+            self.save(next)?;
+        }
+        Ok(approved)
+    }
+    /// `resume_sweeps` has just seen six confirmations of every sweep.
+    pub(super) fn mark_final(&mut self) -> Result<()> {
+        if self.sweeps().iter().all(|s| s.was_final) {
+            return Ok(());
+        }
+        let mut next = self.journal.clone();
+        let r = next.recovery.as_mut().ok_or("missing recovery")?;
+        r.sweeps.iter_mut().for_each(|s| s.was_final = true);
+        self.save(next)
+    }
+    /// Without a backup index nobody can say how many channels there were.
+    pub fn knows_all_channels(&self) -> bool {
+        !self.funding().is_empty()
+    }
+    pub(super) fn is_approved_input(&self, coin: &FoundOutput) -> bool {
         let r = self.recovery();
         r.sweeps
             .iter()
-            .map(|s| (true, &s.sweep, s.inputs.as_slice()))
-            .chain(
-                r.leaving
-                    .iter()
-                    .map(|s| (false, &s.sweep, s.inputs.as_slice())),
-            )
-    }
-    pub(super) fn is_approved_input(&self, coin: &FoundOutput) -> bool {
-        self.approved()
-            .any(|(_, _, inputs)| inputs.iter().any(|i| i.outpoint == coin.outpoint))
+            .flat_map(|s| &s.inputs)
+            .chain(r.leaving.iter().flat_map(|s| &s.inputs))
+            .any(|input| input.outpoint == coin.outpoint)
     }
     pub(super) fn save_leaving(&mut self, to: &Plan, send: Send) -> Result<()> {
         let mut next = self.journal.clone();
@@ -284,6 +354,7 @@ impl Job {
             sweep: send.sweep,
             inputs: send.inputs,
             channel_money: send.channel_money,
+            was_final: false,
         });
         self.save(next)
     }
@@ -392,10 +463,26 @@ impl Job {
         self.poisoned = false;
         Ok(())
     }
-    pub(super) fn save_sweep(&mut self, sweep: Sweep, inputs: Vec<FoundOutput>) -> Result<()> {
+    /// `closes`: which channel of the backup each close belongs to. Kept now,
+    /// because a source without an index cannot find it any more once swept.
+    pub(super) fn save_sweep(
+        &mut self,
+        sweep: Sweep,
+        inputs: Vec<FoundOutput>,
+        closes: Vec<(OutPoint, bitcoin::Txid)>,
+    ) -> Result<()> {
         let mut next = self.journal.clone();
         let r = next.recovery.as_mut().ok_or("missing recovery")?;
-        r.sweeps.push(SavedSweep { sweep, inputs });
+        for close in closes {
+            if !r.closes.iter().any(|(funding, _)| *funding == close.0) {
+                r.closes.push(close);
+            }
+        }
+        r.sweeps.push(SavedSweep {
+            sweep,
+            inputs,
+            was_final: false,
+        });
         self.save(next)
     }
     /// Keep authenticated close identifiers across long pauses, including zero-value
@@ -413,7 +500,16 @@ impl Job {
                 .find(|(o, _)| *o == funding)
                 .map(|(_, id)| *id);
             let close = match saved {
-                Some(id) => chain.transaction(id).await?,
+                // Not in the last blocks any more. It was seen in a block, and our
+                // sweep of it has six confirmations, or it had six itself when it
+                // was saved: then it is deeper now, not gone.
+                Some(id) => match chain.transaction(id).await {
+                    Err(ChainError::TxNotFound(_)) if self.is_buried(id) => {
+                        ids.push(id);
+                        continue;
+                    }
+                    close => close?,
+                },
                 None => chain.funding_spend(funding).await?,
             };
             let Some(close) = close else {
@@ -449,6 +545,12 @@ impl Job {
         }
         Ok(Some(ids))
     }
+    fn is_buried(&self, close: bitcoin::Txid) -> bool {
+        let mut sweeps = self.sweeps().iter();
+        sweeps
+            .find(|s| s.inputs.iter().any(|input| input.outpoint.txid == close))
+            .is_none_or(|sweep| sweep.was_final)
+    }
     /// Recheck all six-confirmation receipts after the self-test, before unlocking start.
     pub async fn finish(&mut self, chain: &dyn RecoveryChain, self_test: String) -> Result<Report> {
         self.check()?;
@@ -471,12 +573,10 @@ impl Job {
             .collect();
         for saved in self.sweeps() {
             let tx = saved.sweep.tx()?;
-            let current = chain
-                .transaction(tx.compute_txid())
-                .await?
-                .ok_or("sweep missing")?;
-            if current.transaction != tx || current.confirmations < FINAL_CONFIRMATIONS {
-                return Err("sweep reorged; recovery remains open".into());
+            match settle(chain, &saved.sweep, &saved.inputs, saved.was_final).await? {
+                Fate::Final => {}
+                Fate::Unseen => return Err("sweep missing".into()),
+                _ => return Err("sweep reorged; recovery remains open".into()),
             }
             report.sweep_txids.push(tx.compute_txid().to_string());
             report.recovered_sats += saved.sweep.validate(self.plan())?;

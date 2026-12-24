@@ -39,8 +39,12 @@ struct Core {
     /// One more empty block at every so many questions.
     every: Option<usize>,
     mempool: HashSet<OutPoint>,
+    /// Unconfirmed transactions.
+    pending: Vec<Transaction>,
     /// During the first scan the last block is replaced by two others.
     reorganise: Option<Vec<Transaction>>,
+    /// Pruned: blocks below this height are gone.
+    kept: usize,
     asked: HashMap<&'static str, usize>,
     questions: usize,
 }
@@ -100,11 +104,21 @@ impl Core {
                     params[1].as_u64().unwrap() as u32,
                 );
                 match self.unspent().get(&outpoint) {
-                    Some((txout, _)) if !self.mempool.contains(&outpoint) => json!({
-                        "bestblock": hash(tip),
-                        "value": txout.value.to_btc(),
-                        "scriptPubKey": {"hex": txout.script_pubkey.to_hex_string()},
-                    }),
+                    Some((txout, height))
+                        if params[2] == false || !self.mempool.contains(&outpoint) =>
+                    {
+                        json!({
+                            "confirmations": tip + 1 - height,
+                            "bestblock": hash(tip),
+                            "value": txout.value.to_btc(),
+                            "scriptPubKey": {"hex": txout.script_pubkey.to_hex_string()},
+                        })
+                    }
+                    _ if self.pending.iter().any(|tx| coin(tx) == outpoint)
+                        && !self.mempool.contains(&outpoint) =>
+                    {
+                        json!({"confirmations": 0})
+                    }
                     _ => Value::Null,
                 }
             }
@@ -134,6 +148,33 @@ impl Core {
                     self.mine(vec![]);
                 }
                 result
+            }
+            "getrawmempool" => json!(self
+                .pending
+                .iter()
+                .map(|tx| tx.compute_txid().to_string())
+                .collect::<Vec<_>>()),
+            "getrawtransaction" if params.as_array().unwrap().len() == 2 => {
+                let tx = self
+                    .pending
+                    .iter()
+                    .find(|tx| params[0] == tx.compute_txid().to_string());
+                json!(bitcoin::consensus::encode::serialize_hex(tx.ok_or(-5)?))
+            }
+            "getrawtransaction" => {
+                let (_, block) = self
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .find(|(height, b)| {
+                        *height >= self.kept && params[2] == b.block_hash().to_string()
+                    })
+                    .ok_or(-1)?;
+                let tx = block
+                    .txdata
+                    .iter()
+                    .find(|tx| params[0] == tx.compute_txid().to_string());
+                json!(bitcoin::consensus::encode::serialize_hex(tx.ok_or(-5)?))
             }
             other => panic!("unexpected {other}"),
         })
@@ -179,6 +220,8 @@ async fn blocks_that_arrive_during_every_scan_do_not_stop_it() {
     let (coins, _) = ask(&mut core, None).await;
     assert_eq!(found(&coins), vec![(100, 1), (300, 4)]);
     assert_eq!(coins.height, 5, "and the empty block after them");
+    // Addresses with a coin that came or went meanwhile count as used too.
+    assert_eq!(coins.used, (1..=4).map(script).collect());
     assert_eq!(core.asked["scantxoutset"], 1, "one scan is enough");
 }
 
@@ -231,8 +274,9 @@ async fn a_coin_that_an_unconfirmed_transaction_spends_is_marked() {
     core.mine(vec![]);
     core.mine(vec![stays, goes.clone()]);
     core.mempool.insert(coin(&goes));
-    let (_, leaving) = ask(&mut core, None).await;
+    let (coins, leaving) = ask(&mut core, None).await;
     assert_eq!(leaving, HashSet::from([coin(&goes)]));
+    assert!(coins.used.contains(&script(2)), "its address was used");
 }
 
 #[tokio::test(start_paused = true)]
@@ -253,4 +297,66 @@ async fn a_header_ahead_of_its_block_is_waited_for_and_a_syncing_core_is_not() {
     })
     .await;
     assert!(syncing.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_of_any_age_is_read_from_its_own_block_without_an_index() {
+    let close = pay(None, 1, 80_000);
+    let mut core = Core::default();
+    core.mine(vec![]);
+    core.mine(vec![close.clone()]);
+    for _ in 0..400 {
+        core.mine(vec![]);
+    }
+    let core = std::cell::RefCell::new(core);
+    let mut rpc = |method, params| {
+        let reply = core.borrow_mut().answer(method, params);
+        async move { Ok(reply) }
+    };
+    let found = maker(coin(&close), 80_000, &mut rpc)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.transaction, close);
+    assert_eq!(found.confirmations, 401);
+    // Pruned, and the block is gone: the amount, and the way that still works.
+    core.borrow_mut().kept = 100;
+    let error = maker(coin(&close), 80_000, &mut rpc)
+        .await
+        .unwrap_err()
+        .to_string();
+    for part in ["80000 sats", "block 1,", "NOT gone", "--send-everything-to"] {
+        assert!(error.contains(part), "{error}");
+    }
+    // Spent or unknown: not an error, the caller asks in another way.
+    let nothing = OutPoint::new(close.compute_txid(), 3);
+    assert!(maker(nothing, 1, &mut rpc).await.unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_in_no_block_yet_is_seen_and_strangers_are_read_once() {
+    let mut core = Core::default();
+    core.mine(vec![]);
+    let (close, gone) = (pay(None, 1, 80_000), pay(None, 2, 7_000));
+    core.pending = vec![close.clone(), gone.clone(), pay(None, 77, 5)];
+    // An unconfirmed output that is itself spent already is not there to wait for.
+    core.mempool.insert(coin(&gone));
+    let scripts = (1..=9).map(script).collect();
+    let mut strangers = HashSet::new();
+    let core = std::cell::RefCell::new(core);
+    let mut rpc = |method, params| {
+        let reply = core.borrow_mut().answer(method, params);
+        async move { Ok(reply) }
+    };
+    for pass in 1..=2 {
+        let found = unconfirmed(&scripts, &mut strangers, &mut rpc)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].outpoint, coin(&close));
+        assert_eq!(found[0].confirmations, 0);
+        assert_eq!(strangers.len(), 1);
+        // Three transactions at first, then only the two that matter.
+        assert_eq!(core.borrow().asked["getrawtransaction"], 1 + 2 * pass);
+    }
 }

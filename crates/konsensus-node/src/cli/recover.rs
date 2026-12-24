@@ -11,7 +11,7 @@ use konsensus_chain::recovery::RecoveryChain;
 use konsensus_core::traits::{chain::TrustLevel, lightning::LightningProvider};
 use konsensus_lightning::{
     move_home::Plan,
-    recover::{Job, Progress},
+    recover::{Job, Late, Progress},
     LdkConfig, LdkProvider,
 };
 use konsensus_recovery::{BackupIndex, RecoveryKeys, MAX_BACKUP_BYTES};
@@ -128,6 +128,95 @@ fn esplora_request_warning(scripts: usize, backup: bool) -> String {
         format!("at least {scripts} HTTP requests per 30-second pass until a hub close output is found; unconfirmed-close polls use a few requests per discovered output, but a full scan of all {scripts} scripts runs if the focus disappears, before a sweep preview (including uneconomic focused sweeps), and after a sweep confirms; the rate limit must cover these full-scan bursts")
     };
     format!("Esplora recovery can cost {bound} and reveals these scripts to the configured service; rate limits apply.")
+}
+
+/// How long a recovery from words alone looks for the close of a partner that it
+/// has just met, before it goes on with what it has.
+const BLOCKS_FOR_A_CLOSE: u32 = 6;
+
+/// A limit of the words, said wherever this program could sound complete.
+const OWN_CLOSE: &str = "One thing the words cannot find: if the OLD box itself closed a channel one-sided and stopped before that money was back in its wallet, its keys are only in the old box's own latest data, not in the words and not in a backup file. That money comes back only if that box runs again with that data; without it, never.";
+
+/// Wrong words, a forgotten passphrase and the wrong network all look like an
+/// empty wallet. The owner can tell; this program cannot.
+fn nothing_found(node_id: &str, config: &NodeConfig) -> String {
+    let network = match &config.lightning {
+        LightningConfig::Ldk { network, .. } => network.as_str(),
+        _ => "unknown",
+    };
+    let passphrase = if config.identity.passphrase.is_empty() {
+        "no passphrase"
+    } else {
+        "a passphrase"
+    };
+    format!("NOTHING was found for these words. That is not proof that nothing is there. This looked on the network {network}, with {passphrase}, for the Lightning key {node_id}. If the old box had another Lightning key, was on another network or had a passphrase ([identity] passphrase in the config), these are not its words or not its settings: correct them and run this again.")
+}
+
+/// Said whenever a recovery from words alone goes on or ends.
+fn maybe_more_channels(job: &Job, partners: usize) -> Option<String> {
+    (!job.knows_all_channels()).then(|| format!("These words do not say how many channels the old box had. {partners} partner(s) are in the config. A partner that has not met this box yet may still hold a channel open, and that money is not here. If one closes later, stop this box and run the same recover command again, also when it says recovered: it looks for such closes every time and collects them. A backup file (--backup) says for certain."))
+}
+
+/// Collects closes that came after the recovery had gone on, and follows what it
+/// sent to six confirmations. `false`: the owner paused.
+async fn collect_late(
+    job: &mut Job,
+    chain: &dyn RecoveryChain,
+    keys: &RecoveryKeys,
+    scripts: &[konsensus_recovery::RecoveryScript],
+) -> Result<bool> {
+    println!("Looking for channels that closed later.");
+    loop {
+        if let Some(progress) = job.resume_sweeps(chain).await.map_err(anyhow::Error::msg)? {
+            println!("Approved sweep: {progress:?}");
+        } else {
+            match job
+                .late_closes(chain, keys, scripts)
+                .await
+                .map_err(anyhow::Error::msg)?
+            {
+                Late::Nothing => return Ok(true),
+                Late::TooSmall { sats } => {
+                    println!("{sats} sats of a closed channel cost more to send than they are worth. They stay.");
+                    return Ok(true);
+                }
+                Late::Unconfirmed { sats } => println!(
+                    "{sats} sats of a closed channel are not in a block yet. Waiting for them."
+                ),
+                Late::Sweep { sweep, inputs } => {
+                    approve_sweep(job, chain, sweep, inputs).await?;
+                    continue;
+                }
+            }
+        }
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => { println!("Paused. Run the same command again to go on."); return Ok(false); }
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+        }
+    }
+}
+
+async fn approve_sweep(
+    job: &mut Job,
+    chain: &dyn RecoveryChain,
+    sweep: konsensus_lightning::move_home::Sweep,
+    inputs: Vec<konsensus_recovery::FoundOutput>,
+) -> Result<()> {
+    let amount = sweep.validate(job.plan()).map_err(anyhow::Error::msg)?;
+    println!(
+        "Sweep {}: {amount} sats, fee {} sats, one output to {}",
+        sweep.txid().map_err(anyhow::Error::msg)?,
+        sweep.fee_sats,
+        job.plan().destination
+    );
+    crate::move_home_cmd::owner_confirm(&format!(
+        "SEND {amount} FEE {} TO {}",
+        sweep.fee_sats,
+        job.plan().destination
+    ))?;
+    job.approve(chain, sweep, inputs)
+        .await
+        .map_err(anyhow::Error::msg)
 }
 
 /// A backup whose channels are all archived has no channel money to wait for.
@@ -306,9 +395,23 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
         println!("Offline preview only. Use --confirm on the owner console to connect to the configured hubs.");
         return Ok(());
     }
+    let chain = chain(&config.chain, Network::from_str(network)?).await?;
+    // Said first, whatever the channels do: this money needs no partner.
+    println!("Looking for on-chain money of these words. On a real network this usually takes some minutes, on a small computer up to half an hour. Leave this running.");
+    let found = konsensus_lightning::recover::onchain_money(
+        chain.as_ref(),
+        &seed,
+        Network::from_str(network)?,
+    )
+    .await;
+    match &found {
+        Ok((0, _)) => println!("No on-chain money of these words besides channels."),
+        Ok((coins, sats)) => println!("These words own {sats} sats on-chain in {coins} coin(s), whatever happens with the channels. To send them out at any time: --send-everything-to ADDRESS."),
+        Err(error) => println!("The on-chain money could not be read ({error}). It is not shown here; that does not mean there is none. The channels go on."),
+    }
     anyhow::ensure!(
         !liquidity.providers.is_empty(),
-        "configure the original hub(s) in lightning.liquidity.providers"
+        "configure the original hub(s) in lightning.liquidity.providers. If the old box had no channel, there is nothing to wait for here: send its on-chain money out with --send-everything-to ADDRESS"
     );
     for channel in index
         .as_ref()
@@ -331,11 +434,16 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
     crate::move_home_cmd::owner_confirm("OLD NODE IS GONE")?;
     crate::move_home_cmd::owner_confirm("RECOVER FROM HUB CLOSE")?;
     let mut job = Job::load_or_begin(&storage, plan, funding).map_err(anyhow::Error::msg)?;
+    let partners = liquidity.providers.len();
     if job.done() {
-        println!("Recovery already completed. Normal start is available.");
+        if collect_late(&mut job, chain.as_ref(), &keys, &scripts).await? {
+            println!("Nothing more to collect now. This box can start normally.\n{OWN_CLOSE}");
+            if let Some(text) = maybe_more_channels(&job, partners) {
+                println!("{text}");
+            }
+        }
         return Ok(());
     }
-    let chain = chain(&config.chain, Network::from_str(network)?).await?;
     let session = storage.join(format!("recover-session-{}", uuid::Uuid::new_v4()));
     let ldk_config = ldk_config(&config, session, &mnemonic)?;
     let mut verification_config = ldk_config.clone();
@@ -343,8 +451,19 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
     verification_config.liquidity = liquidity.clone();
     if job.verification().is_some() {
         anyhow::ensure!(hub_selected, "the last test began with a hub that is no longer selected; select it again, or leave this box with --send-everything-to ADDRESS");
-        return verification::run(&args, &mut job, chain.as_ref(), verification_config, &seed)
-            .await;
+        // A channel can have closed while the last test waited.
+        if !collect_late(&mut job, chain.as_ref(), &keys, &scripts).await? {
+            return Ok(());
+        }
+        return verification::run(
+            &args,
+            &mut job,
+            chain.as_ref(),
+            verification_config,
+            &seed,
+            (&keys, &scripts),
+        )
+        .await;
     }
     let provider = LdkProvider::new_for_recovery(ldk_config).await?;
     let result = async {
@@ -355,27 +474,60 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
             );
         }
         anyhow::ensure!(provider.node().node_id().to_string() == job.plan().node_id, "recovered identity differs");
-        for peer in &liquidity.providers {
-            // Failure retains the journal; operator can resume when hub is reachable.
-            provider.node().connect(peer.node_id.parse()?, peer.address.parse()?, true)
-                .context("waiting for hub; recovery remains open")?;
-        }
+        let mut waited = false;
+        let mut absent = std::collections::HashSet::new();
+        // Height at which a partner was last met. Its close needs a block or more.
+        let mut met: Option<u32> = None;
         loop {
+            // One partner that is away must not hold back what the others, or the
+            // chain, already give. It is tried again at every pass.
+            for peer in &liquidity.providers {
+                let (id, address) = (peer.node_id.parse()?, peer.address.parse()?);
+                if provider.node().list_peers().iter().any(|p| p.node_id == id && p.is_connected) {
+                    continue;
+                }
+                let reached = tokio::task::block_in_place(|| provider.node().connect(id, address, true));
+                match reached {
+                    Ok(()) => {
+                        println!("Partner {} is reached. If it still has a channel with the old box, it closes it now.", peer.node_id);
+                        met = Some(provider.node().status().current_best_block.height);
+                    }
+                    Err(error) if absent.insert(&peer.node_id) => println!("Partner {} at {} is not reachable ({error}). It is tried again while this runs. A channel it still holds open cannot come home before that.", peer.node_id, peer.address),
+                    Err(_) => {}
+                }
+            }
             tokio::task::block_in_place(|| provider.node().sync_wallets())?;
             match job.advance(chain.as_ref(), &keys, &scripts).await.map_err(anyhow::Error::msg)? {
-                Progress::WaitingForHub => println!("Waiting for confirmed hub close outputs. No funds found does not mean recovery is complete."),
-                Progress::SweepPreview { sweep, inputs } => {
-                    let amount = sweep.validate(job.plan()).map_err(anyhow::Error::msg)?;
-                    println!("Sweep {}: {amount} sats, fee {} sats, one output to {}", sweep.txid().map_err(anyhow::Error::msg)?, sweep.fee_sats, job.plan().destination);
-                    crate::move_home_cmd::owner_confirm(&format!("SEND {amount} FEE {} TO {}", sweep.fee_sats, job.plan().destination))?;
-                    job.approve(chain.as_ref(), sweep, inputs).await.map_err(anyhow::Error::msg)?;
+                Progress::WaitingForHub => {
+                    println!("Waiting for confirmed hub close outputs. No funds found does not mean recovery is complete.");
+                    if !waited && matches!(found, Ok((0, _))) {
+                        println!("{}", nothing_found(&job.plan().node_id, &config));
+                    } else if !waited {
+                        println!("If the old box had no channel, nothing will come here. Its on-chain money goes out with --send-everything-to ADDRESS.");
+                    }
+                    waited = true;
                 }
+                Progress::SweepPreview { sweep, inputs } => approve_sweep(&mut job, chain.as_ref(), sweep, inputs).await?,
+                Progress::TooSmall { sats } => println!("{sats} sats of a closed channel cost more to send than they are worth at this fee rate. Waiting for other channels to close. If there is none, send the on-chain money out with --send-everything-to ADDRESS."),
                 Progress::Confirming { txid, confirmations } => println!("Sweep {txid}: {confirmations}/6 confirmations"),
+                Progress::SelfTest
+                    if !job.knows_all_channels()
+                        && met.is_some_and(|height| provider.node().status().current_best_block.height < height + BLOCKS_FOR_A_CLOSE) =>
+                {
+                    println!("Nothing more is on-chain now. A partner was met less than {BLOCKS_FOR_A_CLOSE} blocks ago, and its close may still be on its way. Waiting for it.");
+                }
                 Progress::SelfTest if !hub_selected => {
-                    println!("The channel money is home at {}. No hub is selected, so this box stays closed. To send ALL on-chain money out, run:\nkonsensus recover --config {} --confirm --send-everything-to YOUR_ADDRESS --fee-rate N", job.plan().destination, args.config.display());
+                    if let Some(text) = maybe_more_channels(&job, partners) {
+                        println!("{text}");
+                    }
+                    println!("{OWN_CLOSE}");
+                    println!("The money of the channels that closed is home at {}. No hub is selected, so this box stays closed. To send ALL on-chain money out, run:\nkonsensus recover --config {} --confirm --send-everything-to YOUR_ADDRESS --fee-rate N", job.plan().destination, args.config.display());
                     return Ok(false);
                 }
                 Progress::SelfTest => {
+                    if let Some(text) = maybe_more_channels(&job, partners) {
+                        println!("{text}");
+                    }
                     if let (true, Some(core)) = (args.destination.is_none(), core(&verification_config)?) {
                         // This session began at today's block. A sweep that
                         // confirmed before that is only in the list of coins.
@@ -397,7 +549,15 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
     let verify = result?;
     shutdown?;
     if verify {
-        verification::run(&args, &mut job, chain.as_ref(), verification_config, &seed).await?;
+        verification::run(
+            &args,
+            &mut job,
+            chain.as_ref(),
+            verification_config,
+            &seed,
+            (&keys, &scripts),
+        )
+        .await?;
     }
     Ok(())
 }

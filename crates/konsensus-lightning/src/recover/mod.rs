@@ -8,13 +8,19 @@ pub use journal::{
     JournalState, Report, Status, Verification,
 };
 use konsensus_chain::recovery::RecoveryChain;
-use konsensus_recovery::{BackupIndex, FoundOutput, RecoveryKeys, RecoveryScript};
+use konsensus_recovery::{BackupIndex, FoundOutput, RecoveryError, RecoveryKeys, RecoveryScript};
 use std::borrow::Cow;
-pub use wallet::{show_restored_coins, Leaving, Send, TooSmall};
+pub use wallet::{
+    onchain_money, show_restored_coins, Leaving, Send, TooSmall, RESTORED_WALLET_GAP,
+};
 
 #[derive(Debug)]
 pub enum Progress {
     WaitingForHub,
+    /// The only closed channel holds less than it costs to send. Others may come.
+    TooSmall {
+        sats: u64,
+    },
     SweepPreview {
         sweep: Sweep,
         inputs: Vec<FoundOutput>,
@@ -28,52 +34,97 @@ pub enum Progress {
 }
 
 /// Where an approved transaction is now.
-enum Settled {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fate {
     /// Six confirmations.
     Final,
     Confirming(u32),
-    /// Its inputs are gone, and the chain source does not show it.
-    Unseen(String),
-    /// Not taken by the chain source, for example at a fee too low for now.
+    /// Not sent: a coin it spends, or this transaction that makes it, is in no
+    /// block yet, or was thrown out of one by a reorganisation.
+    WaitsFor(String),
+    /// Not sent: the chain source did not take it, for example at a fee too low
+    /// for now. Its coins are untouched.
     Refused(String),
+    /// Its coins are spent and the chain source does not show it: it arrived long
+    /// ago and was spent on, or another copy of the words spent the coins.
+    Unseen,
+    /// The chain source gave no answer.
+    Unknown(String),
 }
 
 /// Broadcasts exactly this transaction while its inputs are unspent; nothing
-/// else ever spends them.
+/// else here ever spends them. `was_final`: it had six confirmations before.
 async fn settle(
     chain: &dyn RecoveryChain,
     sweep: &Sweep,
     inputs: &[FoundOutput],
-) -> Result<Settled> {
+    was_final: bool,
+) -> Result<Fate> {
     use konsensus_core::traits::chain::ChainError;
     let tx = sweep.tx()?;
     if chain.recheck(inputs).await? {
-        if let Err(error) = chain.broadcast(&tx).await {
-            return Ok(Settled::Refused(format!(
-                "the approved transaction {} is saved, but the chain source did not take it ({error}). Nothing else was sent. Run the same command again later: it sends the same transaction",
-                tx.compute_txid()
-            )));
-        }
-        return Ok(Settled::Confirming(0));
+        return Ok(match chain.broadcast(&tx).await {
+            Ok(()) => Fate::Confirming(0),
+            Err(error) => Fate::Refused(error.to_string()),
+        });
     }
-    let current = match chain.transaction(tx.compute_txid()).await {
-        Ok(Some(current)) => current,
-        Ok(None) => {
-            return Ok(Settled::Unseen(
-                "approved inputs are spent but sweep is unknown; journal remains open".into(),
-            ))
-        }
-        Err(error @ ChainError::NotAvailable(_)) => return Ok(Settled::Unseen(error.to_string())),
+    let own = FoundOutput {
+        outpoint: OutPoint::new(tx.compute_txid(), 0),
+        txout: tx.output[0].clone(),
+        confirmations: 0,
+    };
+    let current = match chain.transaction_of(&own).await {
+        Ok(current) => current,
+        Err(ChainError::TxNotFound(_)) => None,
         Err(error) => return Err(error.into()),
     };
-    if current.transaction != tx {
-        return Err("chain transaction differs from approved sweep".into());
-    }
-    Ok(if current.confirmations < FINAL_CONFIRMATIONS {
-        Settled::Confirming(current.confirmations)
-    } else {
-        Settled::Final
+    Ok(match current {
+        Some(current) if current.transaction != tx => {
+            return Err("chain transaction differs from approved sweep".into())
+        }
+        Some(current) if current.confirmations < FINAL_CONFIRMATIONS => {
+            Fate::Confirming(current.confirmations)
+        }
+        Some(_) => Fate::Final,
+        None if was_final => Fate::Final,
+        // A coin of it was in a block when it was approved and is not now.
+        None if chain.unconfirmed(inputs).await? => Fate::WaitsFor(
+            inputs
+                .first()
+                .map(|input| input.outpoint.txid.to_string())
+                .unwrap_or_default(),
+        ),
+        None => Fate::Unseen,
     })
+}
+
+/// A transaction the owner has approved, and where it is now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Approved {
+    pub txid: String,
+    pub sats: u64,
+    pub destination: String,
+    /// A send out of the box, not a sweep of the recovery.
+    pub leaves_box: bool,
+    pub fate: Fate,
+}
+
+/// Channel money that came after the recovery had gone on.
+#[derive(Debug)]
+pub enum Late {
+    Nothing,
+    /// A close that is in no block yet.
+    Unconfirmed {
+        sats: u64,
+    },
+    /// Costs more to send than it is worth at the plan's fee rate.
+    TooSmall {
+        sats: u64,
+    },
+    Sweep {
+        sweep: Sweep,
+        inputs: Vec<FoundOutput>,
+    },
 }
 
 /// Metadata only. A stale snapshot cannot provide a transaction or a signer.
@@ -120,6 +171,13 @@ pub fn ensure_fresh_root(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+fn costs_more(error: &(dyn std::error::Error + std::marker::Send + Sync + 'static)) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(RecoveryError::InsufficientFunds | RecoveryError::DustOutput)
+    )
+}
+
 impl Job {
     pub async fn advance(
         &mut self,
@@ -134,6 +192,7 @@ impl Job {
         if let Some(progress) = self.resume_sweeps(chain).await? {
             return Ok(progress);
         }
+        self.mark_final()?;
         let mut targets = self.scan_targets(scripts);
         loop {
             let outputs = chain.scan(&targets).await?;
@@ -158,20 +217,23 @@ impl Job {
                 continue;
             }
             self.authenticate_closes(chain, &outputs).await?;
-            let signed = keys.build_sweep(
-                &outputs,
-                self.plan().address()?.script_pubkey(),
-                FeeRate::from_sat_per_vb(self.plan().fee_rate_sat_vb).ok_or("invalid fee rate")?,
-            )?;
-            let sweep = Sweep {
-                transaction: bitcoin::consensus::encode::serialize_hex(&signed.transaction),
-                fee_sats: signed.fee.to_sat(),
-            };
-            sweep.validate(self.plan())?;
-            return Ok(Progress::SweepPreview {
-                sweep,
-                inputs: outputs,
-            });
+            match self.sweep_of(keys, &outputs) {
+                Ok(sweep) => {
+                    return Ok(Progress::SweepPreview {
+                        sweep,
+                        inputs: outputs,
+                    })
+                }
+                Err(error) if costs_more(error.as_ref()) => {
+                    if self.sweeps().is_empty() && self.funding().is_empty() {
+                        let sats = outputs.iter().map(|o| o.txout.value.to_sat()).sum();
+                        return Ok(Progress::TooSmall { sats });
+                    }
+                    // It must not hold back a recovery that has the rest.
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
         }
         if self.sweeps().is_empty() && self.funding().is_empty() {
             return Ok(Progress::WaitingForHub);
@@ -180,6 +242,60 @@ impl Job {
             return Ok(Progress::WaitingForHub);
         }
         Ok(Progress::SelfTest)
+    }
+
+    fn sweep_of(&self, keys: &RecoveryKeys, outputs: &[FoundOutput]) -> Result<Sweep> {
+        let signed = keys.build_sweep(
+            outputs,
+            self.plan().address()?.script_pubkey(),
+            FeeRate::from_sat_per_vb(self.plan().fee_rate_sat_vb).ok_or("invalid fee rate")?,
+        )?;
+        let sweep = Sweep {
+            transaction: bitcoin::consensus::encode::serialize_hex(&signed.transaction),
+            fee_sats: signed.fee.to_sat(),
+        };
+        sweep.validate(self.plan())?;
+        Ok(sweep)
+    }
+
+    /// A partner can close long after the first sweep, also when this recovery is
+    /// complete: without a backup nothing says how many channels there were. Looks
+    /// once at every script. Needs no LDK store and no hub; `approve` takes the
+    /// sweep as before.
+    pub async fn late_closes(
+        &self,
+        chain: &dyn RecoveryChain,
+        keys: &RecoveryKeys,
+        scripts: &[RecoveryScript],
+    ) -> Result<Late> {
+        self.check()?;
+        let (outputs, waiting): (Vec<_>, Vec<_>) = chain
+            .scan(scripts)
+            .await?
+            .into_iter()
+            .filter(|output| !self.is_approved_input(output))
+            .partition(|output| output.confirmations > 0);
+        let sats = |outputs: &[FoundOutput]| outputs.iter().map(|o| o.txout.value.to_sat()).sum();
+        if outputs.is_empty() {
+            return Ok(if waiting.is_empty() {
+                Late::Nothing
+            } else {
+                Late::Unconfirmed {
+                    sats: sats(&waiting),
+                }
+            });
+        }
+        self.authenticate_closes(chain, &outputs).await?;
+        match self.sweep_of(keys, &outputs) {
+            Ok(sweep) => Ok(Late::Sweep {
+                sweep,
+                inputs: outputs,
+            }),
+            Err(error) if costs_more(error.as_ref()) => Ok(Late::TooSmall {
+                sats: sats(&outputs),
+            }),
+            Err(error) => Err(error),
+        }
     }
 
     /// Seed-only recovery scans every derived script until a pass discovers hub
@@ -224,12 +340,20 @@ impl Job {
         self.check()?;
         // Every saved transaction is rechecked on the current chain after restart.
         for saved in self.sweeps() {
-            match settle(chain, &saved.sweep, &saved.inputs).await? {
-                Settled::Final => {}
-                Settled::Unseen(reason) | Settled::Refused(reason) => return Err(reason.into()),
-                Settled::Confirming(confirmations) => {
+            let txid = saved.sweep.txid()?;
+            match settle(chain, &saved.sweep, &saved.inputs, saved.was_final).await? {
+                Fate::Final | Fate::WaitsFor(_) => {}
+                Fate::Unseen => return Err(format!(
+                    "the inputs of the approved sweep {txid} are spent but the chain source does not show it; the journal remains open"
+                )
+                .into()),
+                Fate::Refused(reason) | Fate::Unknown(reason) => return Err(format!(
+                    "the approved sweep {txid} is saved but was not sent: the chain source did not take it ({reason}). Run the same command again later: it sends the same transaction"
+                )
+                .into()),
+                Fate::Confirming(confirmations) => {
                     return Ok(Some(Progress::Confirming {
-                        txid: saved.sweep.txid()?,
+                        txid,
                         confirmations,
                     }))
                 }
@@ -242,10 +366,11 @@ impl Job {
         &self,
         chain: &dyn RecoveryChain,
         outputs: &[FoundOutput],
-    ) -> Result<()> {
+    ) -> Result<Vec<(OutPoint, bitcoin::Txid)>> {
+        let mut closes = Vec::new();
         for output in outputs {
             let close = chain
-                .transaction(output.outpoint.txid)
+                .transaction_of(output)
                 .await?
                 .ok_or("closing transaction unavailable")?;
             if close.confirmations == 0
@@ -254,17 +379,23 @@ impl Job {
             {
                 return Err("closing output is not confirmed/authenticated".into());
             }
-            if !self.funding().is_empty()
-                && !close
-                    .transaction
-                    .input
-                    .iter()
-                    .any(|i| self.funding().contains(&i.previous_output))
-            {
-                return Err("backup-index output does not spend a known funding outpoint".into());
+            let funding = close
+                .transaction
+                .input
+                .iter()
+                .map(|i| i.previous_output)
+                .find(|input| self.funding().contains(input));
+            match funding {
+                Some(funding) => closes.push((funding, output.outpoint.txid)),
+                None if !self.funding().is_empty() => {
+                    return Err(
+                        "backup-index output does not spend a known funding outpoint".into(),
+                    )
+                }
+                _ => {}
             }
         }
-        Ok(())
+        Ok(closes)
     }
 
     /// Caller must display/confirm this exact transaction through /dev/tty first.
@@ -277,9 +408,9 @@ impl Job {
         self.check()?;
         self.check_consent(chain, self.plan(), &sweep, &inputs)
             .await?;
-        self.authenticate_closes(chain, &inputs).await?;
+        let closes = self.authenticate_closes(chain, &inputs).await?;
         // Persist before the first possible broadcast, including an interrupted command.
-        self.save_sweep(sweep, inputs)?;
+        self.save_sweep(sweep, inputs, closes)?;
         // The approved inputs are about to be spent: once the sweep confirms, the
         // next pass scans every script again so late hub closes are not missed.
         self.focus.clear();
