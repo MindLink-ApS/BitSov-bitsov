@@ -181,6 +181,56 @@ async fn stop_after_the_send_with_an_older_channel_manager_stays_pending_until_i
 	nodes[0].chain_monitor.added_monitors.lock().unwrap().clear();
 }
 
+/// An end waits in an event that cannot be handled at start. Another payment that LDK does not
+/// know then stays pending too, until a start at which every event was handled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_that_cannot_be_handled_leaves_payments_pending() {
+	let (dir, builder, _log) = setup();
+	let node = builder.build_with_fs_store().unwrap();
+	let (waiting, unsent) = (PaymentHash([13; 32]), PaymentHash([14; 32]));
+	let payee = node.node_id();
+	let route = lightning::routing::router::Route {
+		paths: vec![lightning::routing::router::Path {
+			hops: vec![lightning::routing::router::RouteHop {
+				pubkey: payee,
+				node_features: lightning_types::features::NodeFeatures::empty(),
+				short_channel_id: 1,
+				channel_features: lightning_types::features::ChannelFeatures::empty(),
+				fee_msat: AMOUNT_MSAT,
+				cltv_expiry_delta: 40,
+				maybe_announced_channel: false,
+			}],
+			blinded_tail: None,
+		}],
+		route_params: None,
+	};
+	// Taken by LDK, which then finds no such channel: the end is an event.
+	record_then_send(&node.payment_store, &node.logger, payment(waiting), || {
+		let onion = RecipientOnionFields::secret_only(PaymentSecret([9; 32]));
+		node.channel_manager
+			.send_payment_with_route(route, waiting, onion, PaymentId(waiting.0))
+			.map_err(|_| NotSent::Failed)
+	})
+	.unwrap();
+	record_then_send(&node.payment_store, &node.logger, payment(unsent), || Ok(())).unwrap();
+	assert_eq!(status(&node, waiting), Some(PaymentStatus::Pending));
+	save_channel_manager(&node);
+	drop(node);
+
+	let node = builder.build_with_fs_store().unwrap();
+	// A directory where the event queue's file belongs: no event can be queued.
+	let queue = dir.path().join("fs_store").join(crate::io::EVENT_QUEUE_PERSISTENCE_KEY);
+	let _ = std::fs::remove_file(&queue);
+	std::fs::create_dir_all(queue.join("in the way")).unwrap();
+	node.settle_payments_not_in_flight(&handler(&node));
+	assert_eq!(status(&node, unsent), Some(PaymentStatus::Pending));
+
+	std::fs::remove_dir_all(&queue).unwrap();
+	node.settle_payments_not_in_flight(&handler(&node));
+	assert_eq!(status(&node, waiting), Some(PaymentStatus::Failed));
+	assert_eq!(status(&node, unsent), Some(PaymentStatus::Failed));
+}
+
 /// The payment ends before the send call returns: the end is kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_end_that_beats_the_send_call_is_kept() {
@@ -392,4 +442,19 @@ fn every_covered_send_is_inside_record_then_send() {
 	// The two left in bolt11.rs record incoming payments.
 	assert_eq!(bolt11.matches("payment_store.insert(").count(), 2);
 	assert_eq!(spontaneous.matches("payment_store.insert(").count(), 0);
+}
+
+/// At start the payments are settled after LDK's state was read and before anything can send or
+/// handle events: the background processor, and the node counting as running.
+#[test]
+fn start_settles_before_events_and_new_payments() {
+	let source = include_str!("../lib.rs");
+	let at = |code: &str| {
+		assert_eq!(source.matches(code).count(), 1, "{code}");
+		source.find(code).unwrap()
+	};
+	let settle = at("self.settle_payments_not_in_flight(&event_handler);");
+	assert!(at("let event_handler = Arc::new(EventHandler::new(") < settle);
+	assert!(settle < at("self.runtime.spawn_background_processor_task("));
+	assert!(settle < at("*is_running_lock = true;"));
 }

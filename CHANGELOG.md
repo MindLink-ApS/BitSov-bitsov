@@ -206,7 +206,7 @@ also live on the corresponding GitHub pre-release pages.
   payment is sent, not after. A node that stops in between no longer loses the
   record of a payment that is on its way, and a payment that ends very fast no
   longer stays pending for good. At start, a payment that was recorded but
-  never sent is set to failed, so its invoice can be paid. Payments recorded
+  never sent is set to failed instead of staying pending. Payments recorded
   by earlier versions are left as they are.
 - Add `POST /api/v1/calls/renew` (capability `call_hold_renew_v1`): a paired
   app renews its live outgoing call's hold by more minutes, at the hold's
