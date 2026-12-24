@@ -257,6 +257,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/regress/recover_regtest.sh 2>&1 | tee recover-regtest.log
+          grep -q '^OLD COINS SHOWN sats=' recover-regtest.log
           grep -q '^test result: ok\. 1 passed;' recover-regtest.log
       - name: Move home closes its channels and sends everything out
         shell: bash

@@ -88,6 +88,8 @@ pub(crate) enum OnchainSendAmount {
 pub(crate) mod bump;
 mod local_spends;
 mod move_home;
+mod restored_coins;
+pub use restored_coins::RestoredCoin;
 pub(crate) mod persist;
 pub(crate) mod ser;
 

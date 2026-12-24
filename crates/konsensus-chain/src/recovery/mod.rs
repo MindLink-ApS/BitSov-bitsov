@@ -2,6 +2,7 @@
 mod bitcoind;
 mod electrum;
 mod esplora;
+pub use bitcoind::{WalletCoin, WalletCoins};
 
 use async_trait::async_trait;
 use bitcoin::{Transaction, Txid};

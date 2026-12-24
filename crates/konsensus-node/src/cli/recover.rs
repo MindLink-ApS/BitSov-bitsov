@@ -86,6 +86,31 @@ async fn chain(config: &ChainConfig, network: Network) -> Result<Box<dyn Recover
     })
 }
 
+/// The box's own Bitcoin Core, when that is its chain source.
+fn core(config: &LdkConfig) -> Result<Option<konsensus_chain::BitcoindProvider>> {
+    let Some(rpc) = config.bitcoind.clone() else {
+        return Ok(None);
+    };
+    let network = Network::from_str(&config.network)?;
+    Ok(Some(
+        konsensus_chain::BitcoindProvider::new(rpc)?.with_network(network),
+    ))
+}
+
+/// Never go on with a wallet that hides money: a source that cannot show the
+/// coins ends the run with the reason and the way that still works.
+async fn show_coins(
+    provider: &LdkProvider,
+    core: &konsensus_chain::BitcoindProvider,
+    seed: &[u8; 64],
+) -> Result<()> {
+    let network = provider.node().config().network;
+    konsensus_lightning::recover::show_restored_coins(provider, core, seed, network)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}. Recovery stays open. Connect a Bitcoin Core that has all blocks, or an Electrum server, and run recover again"))?;
+    Ok(())
+}
+
 /// Esplora costs at least one HTTP request per scanned script. A seed-only
 /// pass scans every derived script until it finds hub close outputs. Only
 /// unconfirmed-close polls stay narrowed; full-scan bursts still occur before
@@ -303,6 +328,11 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
                 }
                 Progress::Confirming { txid, confirmations } => println!("Sweep {txid}: {confirmations}/6 confirmations"),
                 Progress::SelfTest => {
+                    if let (true, Some(core)) = (args.destination.is_none(), core(&verification_config)?) {
+                        // This session began at today's block. A sweep that
+                        // confirmed before that is only in the list of coins.
+                        show_coins(&provider, &core, &seed).await?;
+                    }
                     let report = konsensus_lightning::recover::self_test(&provider, &job, args.destination.is_none()).await.map_err(anyhow::Error::msg)?;
                     println!("On-chain self-test: {report}. Next: fresh LSPS2 channel and 1-sat hub payment; normal start remains fenced.");
                     return Ok(true);

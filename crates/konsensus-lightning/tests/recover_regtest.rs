@@ -861,6 +861,21 @@ async fn recover_force_closed_channel_from_seed_after_data_loss() {
         sent_count,
         "rerunning recovery must not sign a second transaction for the same input"
     );
+    // B had 50,000 sats on-chain before the loss. This wallet began at the
+    // block of today: it knows the sweep and not the old coin.
+    let swept = approved.output[0].value.to_sat();
+    let shown = |node: &ldk_node::Node| node.list_balances().total_onchain_balance_sats;
+    assert_eq!(shown(provider.node()), swept, "the old coin is hidden");
+    for _ in 0..2 {
+        let found = recover::show_restored_coins(&provider, &chain, &seed, Network::Regtest)
+            .await
+            .unwrap();
+        assert_eq!(found, swept + 50_000);
+        assert_eq!(shown(provider.node()), found);
+    }
+    core.mine(1, &[provider.node()]).await;
+    assert_eq!(shown(provider.node()), swept + 50_000);
+    println!("OLD COINS SHOWN sats={}", swept + 50_000);
     provider.shutdown().await.unwrap();
     // The HTLC is still on the force-close. The hub must time it out and sweep
     // the second-stage CSV output before LSPS2 will archive the monitor.

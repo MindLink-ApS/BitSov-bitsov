@@ -36,10 +36,26 @@ impl BitcoindProvider {
         Ok(info["bestblockhash"].clone())
     }
 }
-#[async_trait]
-impl Scanner for BitcoindProvider {
-    type Error = ChainError;
-    async fn scan(&self, scripts: &[RecoveryScript]) -> Result<Vec<FoundOutput>, ChainError> {
+/// Unspent coins of a restored wallet, as Core's list of all unspent coins has
+/// them. That list has no age limit and a pruned Core keeps it whole.
+pub struct WalletCoins {
+    /// Height the list was read at.
+    pub height: u32,
+    pub coins: Vec<WalletCoin>,
+}
+pub struct WalletCoin {
+    pub output: FoundOutput,
+    pub transaction: Transaction,
+    pub height: u32,
+    pub block_hash: bitcoin::BlockHash,
+    pub block_time: u64,
+}
+impl BitcoindProvider {
+    /// Outputs with the height of their block, and the height of the tip.
+    async fn scan_heights(
+        &self,
+        scripts: &[RecoveryScript],
+    ) -> Result<(u32, Vec<(FoundOutput, u32)>), ChainError> {
         let tip = self.recovery_tip().await?;
         let descriptors: Vec<_> = scripts
             .iter()
@@ -82,17 +98,74 @@ impl Scanner for BitcoindProvider {
             if live["bestblock"] != tip || txout(&live)? != output {
                 return Err(invalid());
             }
-            found.push(FoundOutput {
-                outpoint,
-                txout: output,
-                confirmations: depth(height, number(&item["height"])?)?,
-            });
+            let mined = number(&item["height"])?;
+            found.push((
+                FoundOutput {
+                    outpoint,
+                    txout: output,
+                    confirmations: depth(height, mined)?,
+                },
+                mined,
+            ));
         }
         if self.recovery_tip().await? != tip {
             return Err(invalid());
         }
-        found.sort_by_key(|o| o.outpoint);
-        Ok(found)
+        found.sort_by_key(|(o, _)| o.outpoint);
+        Ok((height, found))
+    }
+
+    /// The coins with the transactions that made them, which a wallet needs to
+    /// show and spend them. Reads only the blocks that hold a coin. A pruned
+    /// Core that has deleted one of those is an error that says so and names
+    /// the money: never a smaller sum.
+    pub async fn wallet_coins(
+        &self,
+        scripts: &[RecoveryScript],
+    ) -> Result<WalletCoins, ChainError> {
+        let (height, found) = self.scan_heights(scripts).await?;
+        let total: u64 = found.iter().map(|(o, _)| o.txout.value.to_sat()).sum();
+        let info = self.call("getblockchaininfo", json!([])).await?;
+        let kept = info["pruneheight"].as_u64().unwrap_or(0);
+        if let Some((_, oldest)) = found.iter().min_by_key(|(_, height)| *height) {
+            if u64::from(*oldest) < kept {
+                return Err(ChainError::NotAvailable(format!(
+                    "these words own {total} sats on-chain, but this Bitcoin Core is pruned: it keeps only the blocks from {kept} on, and a coin is in block {oldest}. This box cannot show or use the money with this Bitcoin Core. The money is NOT gone"
+                )));
+            }
+        }
+        let mut coins = Vec::with_capacity(found.len());
+        for (output, height) in found {
+            let hash = self.call("getblockhash", json!([height])).await?;
+            let header = self.call("getblockheader", json!([hash])).await?;
+            let txid = output.outpoint.txid;
+            let raw = self
+                .call("getrawtransaction", json!([txid.to_string(), false, hash]))
+                .await?;
+            let transaction = decode(raw.as_str().ok_or_else(invalid)?, txid)?;
+            if transaction.output.get(output.outpoint.vout as usize) != Some(&output.txout) {
+                return Err(invalid());
+            }
+            coins.push(WalletCoin {
+                output,
+                transaction,
+                height,
+                block_hash: hash
+                    .as_str()
+                    .and_then(|hash| hash.parse().ok())
+                    .ok_or_else(invalid)?,
+                block_time: header["time"].as_u64().ok_or_else(invalid)?,
+            });
+        }
+        Ok(WalletCoins { height, coins })
+    }
+}
+#[async_trait]
+impl Scanner for BitcoindProvider {
+    type Error = ChainError;
+    async fn scan(&self, scripts: &[RecoveryScript]) -> Result<Vec<FoundOutput>, ChainError> {
+        let (_, found) = self.scan_heights(scripts).await?;
+        Ok(found.into_iter().map(|(output, _)| output).collect())
     }
 }
 #[async_trait]

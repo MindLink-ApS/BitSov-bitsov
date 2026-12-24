@@ -24,8 +24,9 @@ pub(super) async fn run(
         .context("missing verification")?
         .store_id
         .clone();
+    let core = core(&config)?;
     let provider = LdkProvider::new_for_recovery_verification(config, &store_id).await?;
-    let result = verify(args, job, chain, &provider, seed, &hub).await;
+    let result = verify(args, job, chain, core, &provider, seed, &hub).await;
     let shutdown = provider.shutdown().await;
     let completed = result?;
     shutdown?;
@@ -43,6 +44,7 @@ async fn verify(
     args: &RecoverArgs,
     job: &mut Job,
     chain: &dyn RecoveryChain,
+    core: Option<konsensus_chain::BitcoindProvider>,
     provider: &LdkProvider,
     seed: &[u8; 64],
     hub: &konsensus_lightning::liquidity::LspConfig,
@@ -56,6 +58,9 @@ async fn verify(
         node.node_id().to_string() == job.plan().node_id,
         "verification identity mismatch"
     );
+    if let Some(core) = &core {
+        show_coins(provider, core, seed).await?;
+    }
     let mut displayed_invoice = None;
     loop {
         tokio::task::block_in_place(|| node.sync_wallets())?;

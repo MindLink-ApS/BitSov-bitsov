@@ -120,12 +120,19 @@ async fn core_scan_excludes_mempool_spends_and_rejects_changed_prevouts() {
     let script = tx.output[0].script_pubkey.to_hex_string();
     let bad = Arc::new(AtomicBool::new(false));
     let spent = Arc::new(AtomicBool::new(false));
+    let pruned = Arc::new(AtomicBool::new(false));
+    let raw = bitcoin::consensus::encode::serialize_hex(&tx);
     let bad_server = bad.clone();
+    let pruned_server = pruned.clone();
     let spent_server = spent.clone();
     let app = axum::Router::new().route("/", axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
-        let bad = bad_server.clone(); let spent = spent_server.clone(); let script = script.clone();
+        let bad = bad_server.clone(); let spent = spent_server.clone(); let script = script.clone(); let pruned = pruned_server.clone(); let raw = raw.clone();
         async move {
             let result = match body["method"].as_str().unwrap() {
+                "getblockchaininfo" if pruned.load(Ordering::SeqCst) => json!({"initialblockdownload":false,"blocks":20,"headers":20,"bestblockhash":"ab".repeat(32),"pruned":true,"pruneheight":20}),
+                "getblockhash" => { assert_eq!(body["params"], json!([19])); json!("cd".repeat(32)) }
+                "getblockheader" => json!({"time":1_700_000_000}),
+                "getrawtransaction" => { assert_eq!(body["params"], json!([txid, false, "cd".repeat(32)])); json!(raw) }
                 "getblockchaininfo" => json!({"initialblockdownload":false,"blocks":20,"headers":20,"bestblockhash":"ab".repeat(32)}),
                 "scantxoutset" => json!({"success":true,"bestblock":"ab".repeat(32),"height":20,"unspents":[{"txid":txid,"vout":0,"height":19,"amount":0.00055,"scriptPubKey":script}]}),
                 "gettxout" if spent.load(Ordering::SeqCst) => Value::Null,
@@ -152,6 +159,28 @@ async fn core_scan_excludes_mempool_spends_and_rejects_changed_prevouts() {
     .unwrap();
     let outputs = chain.scan(&keys.scripts()[..1]).await.unwrap();
     assert_eq!(outputs[0].txout, tx.output[0]);
+    // The same coin with all that a new wallet needs to show and spend it.
+    let coins = chain.wallet_coins(&keys.scripts()[..1]).await.unwrap();
+    assert_eq!((coins.height, coins.coins.len()), (20, 1));
+    assert_eq!(coins.coins[0].transaction, tx);
+    assert_eq!(coins.coins[0].height, 19);
+    assert_eq!(coins.coins[0].block_hash.to_string(), "cd".repeat(32));
+    // A pruned Core still lists the coin and no longer has its block. That is
+    // said with the amount, never shown as less money.
+    pruned.store(true, Ordering::SeqCst);
+    let error = chain
+        .wallet_coins(&keys.scripts()[..1])
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, ChainError::NotAvailable(_)));
+    let error = error.to_string();
+    assert!(
+        error.contains("55000 sats") && error.contains("NOT gone"),
+        "{error}"
+    );
+    assert_eq!(chain.scan(&keys.scripts()[..1]).await.unwrap(), outputs);
+    pruned.store(false, Ordering::SeqCst);
     spent.store(true, Ordering::SeqCst);
     assert!(chain.scan(&keys.scripts()[..1]).await.unwrap().is_empty());
     spent.store(false, Ordering::SeqCst);

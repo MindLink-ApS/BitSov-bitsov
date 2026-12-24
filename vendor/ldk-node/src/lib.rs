@@ -220,7 +220,7 @@ pub struct Node {
 	async_payments_role: Option<AsyncPaymentsRole>,
 }
 
-pub use wallet::LocalSpendReservation;
+pub use wallet::{LocalSpendReservation, RestoredCoin};
 
 impl Node {
 	/// Current LDK cooperative-close fee estimates (minimum, normal), in sat/vB.
@@ -236,6 +236,17 @@ impl Node {
 				.to_sat_per_vb_ceil(),
 		)
 	}
+	/// Add confirmed coins that a restored wallet owned before this store existed.
+	/// For recovery on the owner's console only; see [`RestoredCoin`]. Returns the
+	/// wallet's tip: import again if it is above the height the coins were listed at.
+	pub fn import_restored_coins(
+		&self,
+		coins: &[RestoredCoin],
+		last_used: [Option<u32>; 2],
+	) -> Result<u32, NodeError> {
+		self.wallet.import_restored_coins(coins, last_used)
+	}
+
 	/// Prepare a signed migration drain without reserving or broadcasting it.
 	/// Owner-console caller must hold the node lease and onchain_operation_lock.
 	/// Never use this with historical/restored channel state.

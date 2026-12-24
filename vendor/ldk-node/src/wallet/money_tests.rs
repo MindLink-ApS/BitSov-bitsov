@@ -2913,3 +2913,76 @@ fn move_home_replay_refuses_conflicted_or_replaced_inputs() {
 		}
 	}
 }
+
+/// A restored wallet on a chain that is long past its coins, as with bitcoind:
+/// the only checkpoint above genesis is the tip of the day.
+fn restored_tip(wallet: &super::Wallet, height: u32) {
+	let mut inner = wallet.inner.lock().unwrap();
+	let block = bdk_chain::BlockId { height, hash: block_hash(height) };
+	let chain = Some(inner.latest_checkpoint().insert(block));
+	inner.apply_update(Update { chain, ..Default::default() }).unwrap();
+}
+fn block_hash(height: u32) -> bitcoin::BlockHash {
+	bitcoin::BlockHash::from_byte_array([height as u8; 32])
+}
+fn restored_coin(wallet: &super::Wallet, index: u32, height: u32, sats: u64) -> RestoredCoin {
+	let script_pubkey = wallet
+		.inner
+		.lock()
+		.unwrap()
+		.peek_address(KeychainKind::External, index)
+		.address
+		.script_pubkey();
+	RestoredCoin {
+		transaction: Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::from_consensus(height),
+			input: vec![TxIn {
+				previous_output: OutPoint { txid: Txid::from_byte_array([42; 32]), vout: index },
+				..Default::default()
+			}],
+			output: vec![TxOut { value: Amount::from_sat(sats), script_pubkey }],
+		},
+		height,
+		block_hash: block_hash(height),
+		block_time: 1,
+	}
+}
+
+#[test]
+fn restored_coins_are_shown_whatever_their_age_and_stay_after_a_restart() {
+	let dir = tempfile::tempdir().unwrap();
+	{
+		let node = node(dir.path());
+		restored_tip(&node.wallet, 200);
+		assert_eq!(node.list_balances().total_onchain_balance_sats, 0);
+		// Index 60 is far past the addresses a fresh wallet watches by itself.
+		let mut coins = vec![
+			restored_coin(&node.wallet, 0, 7, 100_000),
+			restored_coin(&node.wallet, 60, 190, 40_000),
+			restored_coin(&node.wallet, 61, 201, 9_000),
+		];
+		assert_eq!(node.import_restored_coins(&coins, [Some(61), None]).unwrap(), 200);
+		assert_eq!(
+			node.list_balances().total_onchain_balance_sats,
+			140_000,
+			"block sync brings what is above the tip, not the import"
+		);
+		assert_eq!(node.wallet.current_best_block().height, 200, "the tip stays");
+		assert_eq!(node.wallet.current_best_block().block_hash, block_hash(200));
+		// A second run, or one after a crash, changes nothing.
+		assert_eq!(node.import_restored_coins(&coins, [Some(61), None]).unwrap(), 200);
+		assert_eq!(node.list_balances().total_onchain_balance_sats, 140_000);
+		// A block the wallet knows differently: refuse, never lose the tip.
+		coins[1].block_hash = block_hash(1);
+		assert!(node.import_restored_coins(&coins[1..2], [None, None]).is_err());
+		assert_eq!(node.wallet.current_best_block().height, 200);
+	}
+	let node = node(dir.path());
+	assert_eq!(node.list_balances().total_onchain_balance_sats, 140_000);
+	let (tx, fee) = node
+		.wallet
+		.prepare_move_home(&move_home_destination(), FeeRate::from_sat_per_vb(2).unwrap())
+		.unwrap();
+	assert_eq!(tx.output[0].value.to_sat() + fee, 140_000, "and they can be spent");
+}

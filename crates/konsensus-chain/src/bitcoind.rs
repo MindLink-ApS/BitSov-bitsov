@@ -133,6 +133,17 @@ pub struct BitcoindProvider {
     network: Option<NetworkGate>,
 }
 
+/// For `scantxoutset`, which only recovery on the owner's console asks for,
+/// Core reads its whole list of unspent coins: minutes on a real network,
+/// where the ordinary limit would give up every time.
+fn rpc_timeout(body: &Value) -> std::time::Duration {
+    std::time::Duration::from_secs(if body["method"] == "scantxoutset" {
+        2 * 3600
+    } else {
+        30
+    })
+}
+
 #[derive(Deserialize)]
 struct RpcResponse {
     result: Value,
@@ -246,6 +257,7 @@ impl BitcoindProvider {
             .post(self.config.url())
             .basic_auth(user, Some(password))
             .json(body)
+            .timeout(rpc_timeout(body))
             .send()
             .await
             .map_err(|_| ChainError::Connection("bitcoind RPC request failed".into()))
