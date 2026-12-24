@@ -36,7 +36,10 @@ pub(super) async fn run(
         match step {
             Leaving::Waiting => {}
             Leaving::Unconfirmed { sats } => println!("{sats} sats are on their way to this box and not in a block yet. Waiting for them."),
-            Leaving::Preview { sends, too_small } => {
+            Leaving::Preview { sends, too_small, later } => {
+                if let Some(text) = comes_later(later) {
+                    println!("{text}");
+                }
                 for send in sends {
                     let amount = send.sweep.validate(&to).map_err(anyhow::Error::msg)?;
                     let fee = send.sweep.fee_sats;
@@ -76,6 +79,11 @@ pub(super) async fn run(
             _ = tokio::time::sleep(Duration::from_secs(30)) => {}
         }
     }
+}
+
+/// Said before the consent, so that the sum below is not taken for everything.
+fn comes_later((coins, sats): (usize, u64)) -> Option<String> {
+    (coins > 0).then(|| format!("This is NOT everything yet. Only the 1,000 largest coins go now, because a larger transaction is not passed on. {sats} sats in {coins} more coin(s) stay here for now. They are offered after these have arrived; if you stop before that, run the same command again."))
 }
 
 /// One true line for each approved transaction, again when it changes.
@@ -143,6 +151,18 @@ async fn ensure_no_new_channel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn coins_that_do_not_fit_are_named_before_the_consent() {
+        assert_eq!(comes_later((0, 0)), None);
+        let text = comes_later((7, 9_100)).unwrap();
+        for part in [
+            "NOT everything",
+            "9100 sats in 7 more",
+            "same command again",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+    }
     #[test]
     fn each_transaction_has_its_own_true_line() {
         let say = |fate| {

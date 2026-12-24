@@ -332,6 +332,8 @@ pub enum Leaving {
     Preview {
         sends: Vec<Send>,
         too_small: TooSmall,
+        /// Coins and sats beyond the 1,000 largest: offered after these have arrived.
+        later: (usize, u64),
     },
     /// All that is left is not in a block yet.
     Unconfirmed {
@@ -403,7 +405,11 @@ impl Job {
         leave_behind(&small);
         inputs = kept;
         inputs.sort_by_key(|coin| std::cmp::Reverse(coin.txout.value));
-        inputs.truncate(MOST_INPUTS);
+        let rest = inputs.split_off(inputs.len().min(MOST_INPUTS));
+        let later = (
+            rest.len(),
+            rest.iter().map(|coin| coin.txout.value.to_sat()).sum(),
+        );
         inputs.sort_by_key(|coin| coin.outpoint);
         let (wallet, channels): (Vec<_>, Vec<_>) = inputs
             .into_iter()
@@ -441,7 +447,14 @@ impl Job {
             }
         }
         if !sends.is_empty() {
-            return Ok((Leaving::Preview { sends, too_small }, approved));
+            return Ok((
+                Leaving::Preview {
+                    sends,
+                    too_small,
+                    later,
+                },
+                approved,
+            ));
         }
         let sats = waiting.iter().map(|coin| coin.txout.value.to_sat()).sum();
         Ok((

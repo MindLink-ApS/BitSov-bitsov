@@ -245,3 +245,118 @@ async fn electrum_batch_authenticates_raw_amounts_and_scripts() {
     assert!(chain.scan(&keys.scripts()[..1]).await.is_err());
     server.abort();
 }
+
+/// What a source says when it is given a transaction that is in a block already,
+/// and what it says when it does not take one. Real answers of Core, electrs and
+/// ElectrumX; Core itself says yes to one that is in its mempool.
+const IN_A_BLOCK: &str = r#"sendrawtransaction RPC error: {"code":-27,"message":"Transaction outputs already in utxo set"}"#;
+const FEE_TOO_LOW: &str =
+    r#"sendrawtransaction RPC error: {"code":-26,"message":"min relay fee not met"}"#;
+
+#[test]
+fn core_that_already_has_the_transaction_has_taken_it() {
+    let (_, tx) = fixture();
+    let txid = tx.compute_txid();
+    let taken = |answer| super::bitcoind::taken(answer, txid);
+    // In its mempool: Core names it again. In a block: code -27.
+    taken(Ok(json!(txid.to_string()))).unwrap();
+    taken(Err(-27)).unwrap();
+    for refused in [-25, -26] {
+        assert!(matches!(taken(Err(refused)), Err(ChainError::Backend(_))));
+    }
+    assert!(taken(Ok(json!("ab".repeat(32)))).is_err());
+}
+
+#[tokio::test]
+async fn an_electrum_server_that_already_has_the_transaction_has_taken_it() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (_, tx) = fixture();
+    let error = Arc::new(std::sync::Mutex::new(Value::Null));
+    let answer = error.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], "blockchain.transaction.broadcast");
+                let error = answer.lock().unwrap().clone();
+                if error.is_null() {
+                    break; // The connection ends without an answer.
+                }
+                let reply = json!({"jsonrpc":"2.0","id":request["id"],"error":error});
+                let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+            }
+        }
+    });
+    let chain = ElectrumProvider::new(ElectrumConfig {
+        server_url: format!("tcp://{address}"),
+        operator: ElectrumOperator::Own,
+    })
+    .unwrap();
+    for (message, taken) in [
+        (IN_A_BLOCK, true),
+        ("the transaction was rejected by network rules.\n\ntransaction already in block chain\n", true),
+        ("the transaction was rejected by network rules.\n\ntxn-already-in-mempool\n", true),
+        (FEE_TOO_LOW, false),
+        ("the transaction was rejected by network rules.\n\nbad-txns-inputs-missingorspent\n", false),
+    ] {
+        *error.lock().unwrap() = json!({"code":1,"message":message});
+        match chain.broadcast(&tx).await {
+            Ok(()) => assert!(taken, "{message}"),
+            Err(error) => assert!(
+                !taken && matches!(error, ChainError::Backend(_)),
+                "{message}: {error}"
+            ),
+        }
+    }
+    *error.lock().unwrap() = Value::Null;
+    assert!(matches!(
+        chain.broadcast(&tx).await,
+        Err(ChainError::Connection(_))
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_esplora_server_that_already_has_the_transaction_has_taken_it() {
+    let (_, tx) = fixture();
+    let reply = Arc::new(std::sync::Mutex::new((400u16, "")));
+    let answer = reply.clone();
+    let app = axum::Router::new().route(
+        "/api/tx",
+        axum::routing::post(move || {
+            let (status, text) = *answer.lock().unwrap();
+            async move { (axum::http::StatusCode::from_u16(status).unwrap(), text) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let chain = EsploraProvider::new(EsploraConfig::custom(url, TrustLevel::ServerTrust)).unwrap();
+    for (text, taken) in [
+        (IN_A_BLOCK, true),
+        ("txn-already-in-mempool", true),
+        (FEE_TOO_LOW, false),
+        ("bad-txns-inputs-missingorspent", false),
+    ] {
+        *reply.lock().unwrap() = (400, text);
+        match chain.broadcast(&tx).await {
+            Ok(()) => assert!(taken, "{text}"),
+            Err(error) => assert!(
+                !taken && matches!(error, ChainError::Backend(_)),
+                "{text}: {error}"
+            ),
+        }
+    }
+    // A gateway that gave up says nothing about the transaction.
+    *reply.lock().unwrap() = (504, "");
+    assert!(matches!(
+        chain.broadcast(&tx).await,
+        Err(ChainError::Connection(_))
+    ));
+    server.abort();
+}

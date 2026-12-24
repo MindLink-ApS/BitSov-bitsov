@@ -158,7 +158,23 @@ impl RecoveryChain for ElectrumProvider {
     async fn broadcast(&self, tx: &Transaction) -> Result<(), ChainError> {
         let tx = tx.clone();
         self.query(move |client| {
-            let txid = client.transaction_broadcast(&tx).map_err(failure)?;
+            let txid = match client.transaction_broadcast(&tx) {
+                Ok(txid) => txid,
+                Err(electrum_client::Error::Protocol(error)) => {
+                    // The text is read here and never kept or logged.
+                    let text = error["message"].as_str().or(error.as_str());
+                    if text.is_some_and(crate::bearer::says_known) {
+                        return Ok(());
+                    }
+                    return Err(ChainError::Backend("Electrum broadcast rejected".into()));
+                }
+                // It did not say no. The transaction may have gone out.
+                Err(_) => {
+                    return Err(ChainError::Connection(
+                        "Electrum broadcast without a clear answer".into(),
+                    ))
+                }
+            };
             if txid != tx.compute_txid() {
                 return Err(invalid());
             }

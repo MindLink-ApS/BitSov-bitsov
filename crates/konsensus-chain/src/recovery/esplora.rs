@@ -167,7 +167,7 @@ impl RecoveryChain for EsploraProvider {
         let result = self
             .recovery_broadcast(&bitcoin::consensus::encode::serialize_hex(tx))
             .await?;
-        if result.trim() != tx.compute_txid().to_string() {
+        if result != crate::bearer::KNOWN && result.trim() != tx.compute_txid().to_string() {
             return Err(invalid());
         }
         Ok(())

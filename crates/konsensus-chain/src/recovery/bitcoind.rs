@@ -388,16 +388,21 @@ impl RecoveryChain for BitcoindProvider {
         steady!(self.recheck_once(outputs))
     }
     async fn broadcast(&self, tx: &Transaction) -> Result<(), ChainError> {
-        let result = self
-            .call(
-                "sendrawtransaction",
-                json!([bitcoin::consensus::encode::serialize_hex(tx)]),
-            )
-            .await?;
-        if result.as_str() != Some(tx.compute_txid().to_string().as_str()) {
-            return Err(invalid());
-        }
-        Ok(())
+        let raw = bitcoin::consensus::encode::serialize_hex(tx);
+        let answer = self.rpc("sendrawtransaction", json!([raw])).await?;
+        taken(answer, tx.compute_txid())
+    }
+}
+/// Core's answer to a broadcast.
+pub(super) fn taken(answer: Result<Value, i64>, txid: Txid) -> Result<(), ChainError> {
+    match answer {
+        Ok(id) if id.as_str() == Some(txid.to_string().as_str()) => Ok(()),
+        Ok(_) => Err(invalid()),
+        // Its outputs are in the list of unspent coins: it is in a block.
+        Err(-27) => Ok(()),
+        Err(code) => Err(ChainError::Backend(format!(
+            "bitcoind sendrawtransaction failed (RPC {code})"
+        ))),
     }
 }
 

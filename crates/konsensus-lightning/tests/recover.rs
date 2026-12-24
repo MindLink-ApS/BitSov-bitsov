@@ -15,6 +15,10 @@ struct Chain {
     sent: Mutex<Vec<Transaction>>,
     /// A chain source that takes no transaction, as Core does in a fee spike.
     refuses: std::sync::atomic::AtomicBool,
+    /// Takes the transaction, but the answer is lost on the way back.
+    loses_answer: std::sync::atomic::AtomicBool,
+    /// Nor does it show the transaction afterwards.
+    hides_sent: std::sync::atomic::AtomicBool,
     /// Core without an index: an old transaction is found only by its output.
     no_index: std::sync::atomic::AtomicBool,
     /// Takes no transaction that pays exactly this much.
@@ -80,6 +84,9 @@ impl RecoveryChain for Chain {
             let mut inputs = t.transaction.input.iter();
             inputs.any(|i| i.previous_output == output.outpoint)
         });
+        if self.hides_sent.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(None);
+        }
         if spent && self.no_index.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(ChainError::TxNotFound("old".into()));
         }
@@ -128,6 +135,9 @@ impl RecoveryChain for Chain {
             transaction: tx.clone(),
             confirmations: 0,
         });
+        if self.loses_answer.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ChainError::Connection("no answer".into()));
+        }
         Ok(())
     }
 }
@@ -166,6 +176,8 @@ fn fixture() -> (tempfile::TempDir, RecoveryKeys, Chain, Plan) {
         refuses: std::sync::atomic::AtomicBool::new(false),
         refuses_sats: Default::default(),
         no_index: Default::default(),
+        loses_answer: Default::default(),
+        hides_sent: Default::default(),
         scanned: Mutex::new(vec![]),
     };
     let plan = Plan::new(
@@ -1708,4 +1720,88 @@ async fn the_look_at_the_start_says_how_far_a_wallet_must_look() {
     let found = look(&[600, 1_800]).await;
     assert_eq!((found.coins, found.sats), (2, 140_000));
     assert!(found.addresses > 1_800, "{}", found.addresses);
+}
+
+/// One approved sweep, not sent yet.
+async fn one_approved() -> (tempfile::TempDir, Chain, Job, FoundOutput) {
+    let (dir, keys, chain, plan) = fixture();
+    let mut job = Job::load_or_begin(dir.path(), plan, vec![]).unwrap();
+    let Progress::SweepPreview { sweep, inputs } =
+        job.advance(&chain, &keys, keys.scripts()).await.unwrap()
+    else {
+        panic!("preview")
+    };
+    let close = inputs[0].clone();
+    job.approve(&chain, sweep, inputs).await.unwrap();
+    (dir, chain, job, close)
+}
+
+#[tokio::test]
+async fn a_send_whose_answer_was_lost_is_not_said_as_not_sent() {
+    let (_dir, chain, mut job, _) = one_approved().await;
+    chain
+        .loses_answer
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let approved = job.settle_approved(&chain).await.unwrap();
+    assert_eq!(approved[0].fate, Fate::Confirming(0));
+    assert_eq!(chain.sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_source_that_refuses_what_it_already_has_does_not_make_it_unsent() {
+    let (_dir, chain, mut job, close) = one_approved().await;
+    job.settle_approved(&chain).await.unwrap();
+    confirm(&chain, 3);
+    // Its list of coins is behind and still shows the one that was spent.
+    chain.outputs.lock().unwrap().push(close);
+    chain
+        .refuses
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let approved = job.settle_approved(&chain).await.unwrap();
+    assert_eq!(approved[0].fate, Fate::Confirming(3));
+    assert!(matches!(
+        job.resume_sweeps(&chain).await.unwrap(),
+        Some(Progress::Confirming {
+            confirmations: 3,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn a_source_without_an_answer_leaves_the_question_open() {
+    let (_dir, chain, mut job, _) = one_approved().await;
+    chain
+        .loses_answer
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    chain
+        .hides_sent
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let approved = job.settle_approved(&chain).await.unwrap();
+    assert!(matches!(approved[0].fate, Fate::Unknown(_)), "{approved:?}");
+}
+
+#[tokio::test]
+async fn coins_beyond_the_first_thousand_are_named_and_offered_next() {
+    let coins = (0..1_007).map(|i| wallet_coin(0, i, 50_000 + u64::from(i), 9));
+    let (_dir, chain, mut job) = no_hub(coins.collect());
+    let home = to(HOME, 2);
+    let Leaving::Preview {
+        mut sends, later, ..
+    } = step(&mut job, &chain, &home).await
+    else {
+        panic!("preview")
+    };
+    assert_eq!(sends[0].inputs.len(), 1_000);
+    // The seven smallest.
+    assert_eq!(later, (7, 7 * 50_000 + 21));
+    job.approve_leaving(&chain, &home, sends.remove(0))
+        .await
+        .unwrap();
+    waiting(&mut job, &chain, &home).await;
+    confirm(&chain, 6);
+    let Leaving::Preview { sends, later, .. } = step(&mut job, &chain, &home).await else {
+        panic!("the rest")
+    };
+    assert_eq!((sends[0].inputs.len(), later), (7, (0, 0)));
 }

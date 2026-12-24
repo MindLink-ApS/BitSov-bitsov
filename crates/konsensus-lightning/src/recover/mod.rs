@@ -7,7 +7,7 @@ pub use journal::{
     ensure_normal_start, ensure_recovery_root, ensure_verification_store, initialize, status, Job,
     JournalState, Report, Status, Verification,
 };
-use konsensus_chain::recovery::RecoveryChain;
+use konsensus_chain::recovery::{ChainTransaction, RecoveryChain};
 use konsensus_recovery::{BackupIndex, FoundOutput, RecoveryError, RecoveryKeys, RecoveryScript};
 use std::borrow::Cow;
 pub use wallet::{
@@ -68,30 +68,41 @@ async fn settle(
 ) -> Result<Fate> {
     use konsensus_core::traits::chain::ChainError;
     let tx = sweep.tx()?;
-    if chain.recheck(inputs).await? {
-        return Ok(match chain.broadcast(&tx).await {
-            Ok(()) => Fate::Confirming(0),
-            Err(error) => Fate::Refused(error.to_string()),
-        });
-    }
     let own = FoundOutput {
         outpoint: OutPoint::new(tx.compute_txid(), 0),
         txout: tx.output[0].clone(),
         confirmations: 0,
     };
+    let seen = |current: ChainTransaction| -> Result<Fate> {
+        match current {
+            current if current.transaction != tx => {
+                Err("chain transaction differs from approved sweep".into())
+            }
+            current if current.confirmations < FINAL_CONFIRMATIONS => {
+                Ok(Fate::Confirming(current.confirmations))
+            }
+            _ => Ok(Fate::Final),
+        }
+    };
+    if chain.recheck(inputs).await? {
+        let Err(error) = chain.broadcast(&tx).await else {
+            return Ok(Fate::Confirming(0));
+        };
+        // A lost answer, or a source whose list of coins is behind: look for it
+        // before it is called not sent.
+        return match (chain.transaction_of(&own).await, error) {
+            (Ok(Some(current)), _) => seen(current),
+            (_, ChainError::Connection(reason)) => Ok(Fate::Unknown(reason)),
+            (_, error) => Ok(Fate::Refused(error.to_string())),
+        };
+    }
     let current = match chain.transaction_of(&own).await {
         Ok(current) => current,
         Err(ChainError::TxNotFound(_)) => None,
         Err(error) => return Err(error.into()),
     };
     Ok(match current {
-        Some(current) if current.transaction != tx => {
-            return Err("chain transaction differs from approved sweep".into())
-        }
-        Some(current) if current.confirmations < FINAL_CONFIRMATIONS => {
-            Fate::Confirming(current.confirmations)
-        }
-        Some(_) => Fate::Final,
+        Some(current) => return seen(current),
         // A coin of it was in a block when it was approved and is not now. Asked
         // first: whatever was final before, a sweep of this coin is not.
         None if chain.unconfirmed(inputs).await? => Fate::WaitsFor(
@@ -357,7 +368,11 @@ impl Job {
                     "the inputs of the approved sweep {txid} are spent but the chain source does not show it; the journal remains open"
                 )
                 .into()),
-                Fate::Refused(reason) | Fate::Unknown(reason) => return Err(format!(
+                Fate::Unknown(reason) => return Err(format!(
+                    "the approved sweep {txid} is saved, but the chain source gave no answer about it ({reason}). It is NOT known whether it was sent. Run the same command again: it looks, and never sends a second one"
+                )
+                .into()),
+                Fate::Refused(reason) => return Err(format!(
                     "the approved sweep {txid} is saved but was not sent: the chain source did not take it ({reason}). Run the same command again later: it sends the same transaction"
                 )
                 .into()),

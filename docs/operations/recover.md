@@ -218,6 +218,10 @@ never new ones for the same coins, also if another address or fee rate is given
 the second time: the approved ones go first. The fee rate is fixed once
 approved. If fees rise and a transaction waits, nothing is lost; run the command
 again later, or raise the fee from the receiving wallet (child pays for parent).
+More than 1,000 coins do not fit in one transaction. Then the largest go first,
+and the preview names the number and sum of the others. They are offered after the
+first have arrived, or at the next run.
+
 `--fee-rate` is the rate of these sends only. Coins worth less than their own
 fee stay, and are named.
 

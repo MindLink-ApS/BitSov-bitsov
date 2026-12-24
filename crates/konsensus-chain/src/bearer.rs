@@ -323,16 +323,24 @@ pub(crate) mod tests;
 /// has the transaction. The text is read here and never kept or logged.
 async fn already_known(response: Response) -> bool {
     match crate::network::read_limited_text(response, 1024).await {
-        Ok(text) => [
-            "txn-already-known",
-            "txn-already-in-mempool",
-            "\"code\":-27",
-        ]
-        .iter()
-        .any(|reason| text.contains(reason)),
+        Ok(text) => says_known(&text),
         Err(_) => false,
     }
 }
+/// Core's own words for it, which Electrum and Esplora servers pass on.
+pub(crate) fn says_known(text: &str) -> bool {
+    [
+        "txn-already-known",
+        "txn-already-in-mempool",
+        "already in utxo set",
+        "already in block chain",
+        "\"code\":-27",
+    ]
+    .iter()
+    .any(|reason| text.contains(reason))
+}
+/// What a broadcast answers here instead of such a refusal.
+pub(crate) const KNOWN: &str = "txn-already-known";
 
 /// How long a source that failed is tried last: doubled on each failure, from
 /// the first value up to the second.
@@ -725,7 +733,7 @@ impl HttpTransport for BearerFailover {
                         } else if broadcast && already_known(response).await {
                             self.failed
                                 .store(false, std::sync::atomic::Ordering::Relaxed);
-                            return Ok(http::Response::new(String::new()).into());
+                            return Ok(http::Response::new(KNOWN.to_owned()).into());
                         }
                         upstream_status.get_or_insert(status.as_u16());
                     }

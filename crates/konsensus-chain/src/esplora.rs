@@ -324,8 +324,21 @@ impl EsploraProvider {
                 self.lost_connection(index);
                 ChainError::Connection("recovery broadcast unavailable".into())
             })?;
-        if !response.status().is_success() {
-            return Err(ChainError::Backend("recovery broadcast rejected".into()));
+        let status = response.status();
+        if status.is_server_error() {
+            // It did not say no. The transaction may have gone out.
+            return Err(ChainError::Connection(
+                "recovery broadcast without a clear answer".into(),
+            ));
+        }
+        if !status.is_success() {
+            // The text is read here and never kept or logged.
+            let text = crate::network::read_limited_text(response, 1024).await;
+            return if text.is_ok_and(|text| crate::bearer::says_known(&text)) {
+                Ok(crate::bearer::KNOWN.into())
+            } else {
+                Err(ChainError::Backend("recovery broadcast rejected".into()))
+            };
         }
         response.text().await.map_err(|_| {
             self.lost_connection(index);
