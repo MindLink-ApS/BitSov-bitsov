@@ -36,8 +36,9 @@ confirm. It does not import a backup and it does not repair a lost disk.
 It passes `ensure_no_recovery` through `ensure_bound`. An open recovery journal
 refuses the command. It does not pass `ensure_no_move_home`: this command owns
 `ldk/move-home.json`, and normal startup keeps refusing while that journal
-exists. It does not pass `ensure_fresh_root`. It requires
-`ldk/ldk_node_data.sqlite` on the original live store.
+exists. A move that has closed and sent nothing can be taken back with
+`konsensus move-home --cancel` ([steps](move-home.md)). It does not pass
+`ensure_fresh_root`. It requires `ldk/ldk_node_data.sqlite` on the original live store.
 
 ## Lost or wiped disk: recover
 

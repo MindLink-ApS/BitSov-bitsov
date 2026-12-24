@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::Args;
 use konsensus_core::traits::lightning::LightningProvider;
 use konsensus_lightning::{
-    move_home::{Backend, Job, LdkBackend, Plan, Progress, Snapshot, JOURNAL_FILE},
+    move_home::{plain_id, Backend, Job, LdkBackend, Plan, Progress, Snapshot, JOURNAL_FILE},
     LdkConfig, LdkProvider,
 };
 use std::{
@@ -20,8 +20,8 @@ pub struct MoveHomeArgs {
     #[arg(short, long, default_value = "konsensus.toml")]
     pub config: PathBuf,
     /// The ONLY destination of every migration sweep. Must match the node network.
-    #[arg(long)]
-    pub destination: String,
+    #[arg(long, required_unless_present = "cancel")]
+    pub destination: Option<String>,
     /// Sweep rate in sat/vB (1..=10000). Exact amount/fee needs separate console consent.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=10000))]
     pub fee_rate: u64,
@@ -34,6 +34,9 @@ pub struct MoveHomeArgs {
     /// Additional authorization gate; also requires a separate typed console confirmation.
     #[arg(long, requires = "force_close")]
     pub confirm_force_close: bool,
+    /// Take back a move-home that has closed and sent nothing, so that `start` works again. Refused once a close was requested or a send approved.
+    #[arg(long, conflicts_with_all = ["confirm", "force_close", "destination"])]
+    pub cancel: bool,
     /// Read encrypted-seed password from inherited descriptor (otherwise prompt on terminal).
     #[arg(long, value_parser = clap::value_parser!(i32).range(0..))]
     pub password_fd: Option<i32>,
@@ -85,13 +88,10 @@ pub async fn run(args: MoveHomeArgs) -> Result<()> {
         anyhow::bail!("move-home requires the current embedded LDK node");
     };
     // Validate destination/fee before state startup or opening any wallet.
-    Plan::new(
-        "validation".into(),
-        network,
-        &args.destination,
-        args.fee_rate,
-    )
-    .map_err(anyhow::Error::msg)?;
+    if let Some(destination) = &args.destination {
+        Plan::new("validation".into(), network, destination, args.fee_rate)
+            .map_err(anyhow::Error::msg)?;
+    }
     let data_dir = config
         .identity
         .mnemonic_file
@@ -165,10 +165,23 @@ pub async fn run(args: MoveHomeArgs) -> Result<()> {
     // fields by loading the journal with the identity derived from the live seed.
     let node_id =
         konsensus_lightning::move_home::node_id_from_seed(&seed).map_err(anyhow::Error::msg)?;
-    let plan = Plan::new(node_id, network, &args.destination, args.fee_rate)
-        .map_err(anyhow::Error::msg)?;
     let journal = storage_dir.join(JOURNAL_FILE);
-    let existing = Job::load(&journal, &plan).map_err(anyhow::Error::msg)?;
+    let (plan, existing) = if let Some(destination) = &args.destination {
+        let plan =
+            Plan::new(node_id, network, destination, args.fee_rate).map_err(anyhow::Error::msg)?;
+        let existing = Job::load(&journal, &plan).map_err(anyhow::Error::msg)?;
+        (plan, existing)
+    } else {
+        // --cancel: the journal knows its own destination and fee rate.
+        let job = Job::open(&journal)
+            .map_err(anyhow::Error::msg)?
+            .context("there is no move-home to cancel; `konsensus start` works")?;
+        anyhow::ensure!(
+            job.plan().node_id == node_id && job.plan().network == *network,
+            "this move-home journal belongs to another node or network"
+        );
+        (job.plan().clone(), Some(job))
+    };
     let deny_work = Arc::new(move || {
         let _lease = &lease;
         false
@@ -200,6 +213,13 @@ async fn run_job(
             println!("Saved sweep {txid}: {confirmations}/6 confirmations (zero is queued/unconfirmed/unknown).");
         }
     }
+    if args.cancel {
+        let job = existing.context("there is no move-home to cancel")?;
+        owner_confirm("CANCEL MOVE HOME")?;
+        let kept = job.cancel(&backend).map_err(anyhow::Error::msg)?;
+        println!("Move home cancelled. Nothing was closed or sent. The old journal is kept as {}. `konsensus start` works again.", kept.display());
+        return Ok(());
+    }
     if !args.confirm {
         if let Some(job) = existing {
             println!("Existing migration to {}. Resume with --confirm, the same destination and fee rate.", job.plan().destination);
@@ -227,7 +247,7 @@ async fn run_job(
         None => Job::begin(&journal, plan).map_err(anyhow::Error::msg)?,
     };
     if !args.force_close.is_empty() {
-        let selected: BTreeSet<_> = args.force_close.iter().cloned().collect();
+        let selected: BTreeSet<_> = args.force_close.iter().map(|id| plain_id(id)).collect();
         println!("Force-close spends CURRENT live state, costs more, and may lock funds for CSV/HTLC delays. Channels: {selected:?}");
         owner_confirm(&format!(
             "FORCE CLOSE {}",
@@ -278,6 +298,25 @@ mod tests {
         assert!(validate_confirmation("MOVE HOME a", "yes").is_err());
         assert!(validate_confirmation("MOVE HOME a", "MOVE HOME a").is_ok());
         assert!(validate_confirmation("FORCE CLOSE 1", "MOVE HOME a").is_err());
+    }
+    #[test]
+    fn cancel_stands_alone_and_needs_no_destination() {
+        use crate::cli::Cli;
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from([&["konsensus", "move-home"], extra].concat()).is_ok()
+        };
+        assert!(parse(&["--cancel"]));
+        assert!(parse(&["--destination", "a"]));
+        assert!(!parse(&[]), "a destination is still needed to move");
+        assert!(!parse(&["--cancel", "--destination", "a"]));
+        assert!(!parse(&["--cancel", "--confirm"]));
+        assert!(!parse(&[
+            "--cancel",
+            "--confirm",
+            "--force-close",
+            "1",
+            "--confirm-force-close"
+        ]));
     }
     #[test]
     fn force_flag_requires_separate_confirmation_flag() {

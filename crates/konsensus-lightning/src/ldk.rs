@@ -2776,7 +2776,8 @@ impl LightningProvider for LdkProvider {
                         .map(|ch| ch.counterparty_node_id)
                         .ok_or_else(|| {
                             LightningError::Backend(format!(
-                                "channel not found for user_channel_id {user_channel_id}"
+                                "channel not found for user_channel_id {}",
+                                user_channel_id.0
                             ))
                         })?;
                     if force {
@@ -4291,7 +4292,9 @@ where
 }
 
 // Compatibility for clients holding IDs returned before decimal serialization.
-fn parse_user_channel_id(channel_id: &str) -> Result<ldk_node::UserChannelId, LightningError> {
+pub(crate) fn parse_user_channel_id(
+    channel_id: &str,
+) -> Result<ldk_node::UserChannelId, LightningError> {
     channel_id
         .strip_prefix("UserChannelId(")
         .and_then(|s| s.strip_suffix(')'))
@@ -4509,7 +4512,7 @@ pub fn ensure_no_move_home(storage_dir: &std::path::Path) -> Result<(), Lightnin
         .map_err(|e| LightningError::InvalidStartupConfig(e.to_string()))?
     {
         return Err(LightningError::InvalidStartupConfig(
-            "move-home migration journal exists; resume `konsensus move-home` with the original destination. Do not delete the journal or restore historical state.".into()));
+            "move-home migration journal exists; resume `konsensus move-home` with the original destination, or, if it has closed and sent nothing, take it back with `konsensus move-home --cancel`. Do not delete the journal or restore historical state.".into()));
     }
     Ok(())
 }

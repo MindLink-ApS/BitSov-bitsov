@@ -1,5 +1,17 @@
 use super::*;
 
+/// The one written form of a channel id: the plain decimal number that
+/// `--force-close`, the journal, the preview and the owner API all use.
+/// `UserChannelId`'s own Display wraps it (`UserChannelId(n)`), which `close`
+/// cannot read back.
+pub fn channel_id(id: ldk_node::UserChannelId) -> String {
+    id.0.to_string()
+}
+/// Reads the plain form and the wrapped form that earlier releases wrote.
+pub fn parse_channel_id(text: &str) -> Result<ldk_node::UserChannelId> {
+    Ok(crate::ldk::parse_user_channel_id(text.trim())?)
+}
+
 /// Only constructed by the owner-console maintenance command (or regtest).
 pub struct LdkBackend<'a> {
     pub node: &'a ldk_node::Node,
@@ -32,7 +44,7 @@ impl Backend for LdkBackend<'_> {
                 .list_channels()
                 .into_iter()
                 .map(|ch| Channel {
-                    id: ch.user_channel_id.to_string(),
+                    id: channel_id(ch.user_channel_id),
                     peer: ch.counterparty_node_id.to_string(),
                     shutting_down: closing.contains(&ch.user_channel_id),
                     connected: peers
@@ -60,7 +72,16 @@ impl Backend for LdkBackend<'_> {
         })
     }
     fn close(&self, channel: &Channel, force: bool) -> Result<()> {
-        let id = ldk_node::UserChannelId(channel.id.parse()?);
+        let id = parse_channel_id(&channel.id)?;
+        // LDK refuses this too, with a sentence that names no reason. Refusing
+        // here also means nothing was asked of LDK, so nothing can be closing.
+        if !force && !channel.connected {
+            return Err(format!(
+                "the other box ({}) is not connected, so the channel cannot be closed together yet. Leave this running and it is asked as soon as it is back. If it will not come back, see --force-close",
+                channel.peer
+            )
+            .into());
+        }
         let peer = channel.peer.parse()?;
         self.node.close_channel_for_move_home(&id, peer, force)?;
         Ok(())

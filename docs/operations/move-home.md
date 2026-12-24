@@ -21,6 +21,36 @@ or passing an API token does not authorize a send. For an encrypted seed it
 prompts for the password, or accepts the existing `--password-fd N` mechanism.
 No new mnemonic is created or copied. Never point it at an old directory copy.
 
+## A box that an earlier version locked
+
+In every release from v0.3.0-rc10 to v0.3.0-rc28 this command could not close a
+channel. Each pass printed `Close pending/error: UserChannelId(…): invalid digit
+found in string`, with the partner online or offline and with `--force-close`.
+Nothing was closed and nothing was sent, but the box had written
+`ldk/move-home.json`, and `konsensus start` refused from then on. The money is
+where it was. Never delete the journal and never go back to an older copy.
+
+1. Install a version with this fix, on the same box, over the same data.
+2. Decide. To **stay** with this box, take the move back:
+
+   ```sh
+   konsensus move-home --config /path/to/konsensus.toml --cancel
+   ```
+
+   Type `CANCEL MOVE HOME`. Then `konsensus start` works as before.
+3. To **leave**, run the same `move-home … --confirm` command as the first time,
+   with the same destination and fee rate. It now closes the channels. If you no
+   longer know them, any other destination is refused with a message that names
+   the first one. To choose a new address, cancel (step 2) and begin again.
+4. If a partner stays away, add `--force-close` as described below.
+
+`--cancel` is refused once a close was asked for or a send was approved, also if
+the box lost power at that moment and cannot know whether the partner heard it.
+Then the only way is forward: run the command with `--confirm` until it reports
+that the move is complete. A partner that is offline was not asked, so waiting
+for one does not take the way back away. The old journal is kept beside the
+store as `move-home.cancelled-….json`.
+
 ## Preview and begin
 
 ```sh
@@ -86,7 +116,8 @@ konsensus move-home --config /path/to/konsensus.toml \
   --force-close USER_CHANNEL_ID --confirm-force-close
 ```
 
-Use the `user_channel_id` shown as `id` in the channel preview; repeat
+Use the plain number shown as `id` in the channel preview (the owner API calls
+it `user_channel_id`); repeat
 `--force-close` to name several channels. The command additionally requires the
 exact `FORCE CLOSE …` line on the console. It refuses unknown channels. This
 separate consent permits force-close regardless of connection state or whether
@@ -149,7 +180,10 @@ BITCOIND_EXE=/path/to/bitcoind cargo test -p konsensus-lightning \
   --test move_home_regtest -- --ignored --nocapture
 ```
 
-The ignored regtest creates and advances a real channel, asserts the historical
+`scripts/regress/move_home_regtest.sh` runs both ignored regtests; the nightly
+regtest workflow does the same. The second one starts from the journal of a box
+that an earlier version locked, with its partner gone, and gets the money back.
+The first one creates and advances a real channel, asserts the historical
 restore entry point cannot write/start/broadcast, closes using current state,
 restarts during cooperative negotiation and after durable sweep consent but before broadcast, and verifies the
 single destination output and confirmed completion. It needs Bitcoin Core;

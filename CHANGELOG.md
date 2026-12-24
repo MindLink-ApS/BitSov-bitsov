@@ -5,6 +5,13 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- `konsensus move-home` can close channels again. In every release from
+  v0.3.0-rc10 it wrote a channel's id in a form that it could not read back, so
+  it closed nothing, with `--force-close` neither, and still left the journal
+  that makes `konsensus start` refuse. A journal from those releases is read and
+  goes on. A move that has closed and sent nothing can be taken back with
+  `konsensus move-home --cancel`. See "A box that an earlier version locked" in
+  `docs/operations/move-home.md`.
 - A node with a fallback Esplora source now switches to it while it runs, not
   only at start. Before, a first source that began to limit requests or stopped
   answering left the wallet not ready until a restart, although the fallback

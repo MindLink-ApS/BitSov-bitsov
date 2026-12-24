@@ -5,7 +5,7 @@
 //! is deliberately absent from LightningProvider and every device/API route.
 mod ldk;
 use bitcoin::{address::NetworkUnchecked, Address, Network, Transaction};
-pub use ldk::LdkBackend;
+pub use ldk::{channel_id, parse_channel_id, LdkBackend};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -44,8 +44,10 @@ impl Plan {
         Ok(plan)
     }
     pub fn address(&self) -> Result<Address> {
-        Ok(Address::<NetworkUnchecked>::from_str(&self.destination)?
-            .require_network(Network::from_str(&self.network)?)?)
+        let network = Network::from_str(&self.network)?;
+        Address::<NetworkUnchecked>::from_str(&self.destination)
+            .and_then(|address| address.require_network(network))
+            .map_err(|_| format!("{} is not an address on {network}", self.destination).into())
     }
     fn validate(&self) -> Result<()> {
         self.address()?;
@@ -135,6 +137,27 @@ struct State {
     cooperative_attempted: BTreeSet<String>,
     force_approved: BTreeSet<String>,
     sweeps: Vec<Sweep>,
+    /// Written before LDK is asked to close, taken back only when LDK refused.
+    /// A crash in between leaves the id here: the close may have gone out.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    close_requested: BTreeSet<String>,
+}
+impl State {
+    /// Releases up to v0.3.0-rc28 wrote channel ids as `UserChannelId(n)`.
+    fn plain_ids(&mut self) {
+        for ids in [
+            &mut self.cooperative_attempted,
+            &mut self.force_approved,
+            &mut self.close_requested,
+        ] {
+            *ids = ids.iter().map(|id| plain_id(id)).collect();
+        }
+    }
+}
+/// `n` for `n` and for `UserChannelId(n)`. Anything else stays as it is and
+/// then names no channel.
+pub fn plain_id(id: &str) -> String {
+    parse_channel_id(id).map_or_else(|_| id.to_string(), channel_id)
 }
 pub struct Job {
     path: PathBuf,
@@ -168,6 +191,7 @@ impl Job {
                 cooperative_attempted: BTreeSet::new(),
                 force_approved: BTreeSet::new(),
                 sweeps: vec![],
+                close_requested: BTreeSet::new(),
             },
             poisoned: false,
         };
@@ -175,19 +199,34 @@ impl Job {
         Ok(job)
     }
     pub fn load(path: &Path, plan: &Plan) -> Result<Option<Self>> {
+        let Some(job) = Self::open(path)? else {
+            return Ok(None);
+        };
+        if job.state.plan != *plan {
+            return Err(format!(
+                "move-home journal does not match node, network, destination or fee rate; refusing to change the approved plan. It was begun with --destination {} --fee-rate {} on {}",
+                job.state.plan.destination, job.state.plan.fee_rate_sat_vb, job.state.plan.network
+            )
+            .into());
+        }
+        Ok(Some(job))
+    }
+    /// The journal with its own plan. The caller checks whose it is.
+    pub fn open(path: &Path) -> Result<Option<Self>> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let state: State = serde_json::from_slice(&bytes)?;
+        let mut state: State = serde_json::from_slice(&bytes)?;
         state.plan.validate()?;
-        if state.version != 1 || state.plan != *plan {
-            return Err("move-home journal does not match node, network, destination or fee rate; refusing to change the approved plan".into());
+        if state.version != 1 {
+            return Err("unsupported move-home journal version".into());
         }
         for sweep in &state.sweeps {
-            sweep.validate(plan)?;
+            sweep.validate(&state.plan)?;
         }
+        state.plain_ids();
         // Also repair durability after a prior interrupted/failed directory sync.
         File::open(path)?.sync_all()?;
         File::open(path.parent().ok_or("journal has no parent")?)?.sync_all()?;
@@ -220,19 +259,79 @@ impl Job {
         self.state = next;
         Ok(())
     }
+    /// Take back a move-home that has closed and sent nothing, so the box can
+    /// start again. Any request to close, any approved send and any channel
+    /// that is already closing refuses: from there the only way is forward.
+    ///
+    /// Up to v0.3.0-rc28 no close ever reached LDK (the id could not be read
+    /// back), so their journals hold at most a force consent that did nothing.
+    /// The caller has shown this to the owner and has their typed consent.
+    /// The journal is renamed, never deleted.
+    pub fn cancel(self, backend: &impl Backend) -> Result<PathBuf> {
+        if self.poisoned {
+            return Err("journal write failed; restart before continuing".into());
+        }
+        if !self.state.sweeps.is_empty() {
+            return Err(
+                "a send home was already approved; finish move-home, it cannot be taken back"
+                    .into(),
+            );
+        }
+        if !self.state.cooperative_attempted.is_empty() || !self.state.close_requested.is_empty() {
+            return Err(
+                "a channel close was already requested; finish move-home, it cannot be taken back"
+                    .into(),
+            );
+        }
+        let snapshot = backend.snapshot()?;
+        if let Some(channel) = snapshot.channels.iter().find(|c| c.shutting_down) {
+            return Err(format!(
+                "channel {} is already closing; finish move-home, it cannot be taken back",
+                channel.id
+            )
+            .into());
+        }
+        if let Some(id) = self
+            .state
+            .force_approved
+            .iter()
+            .find(|id| !snapshot.channels.iter().any(|c| c.id == **id))
+        {
+            return Err(format!(
+                "channel {id} was approved for a one-sided close and is no longer open; finish move-home, it cannot be taken back"
+            )
+            .into());
+        }
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let kept = self
+            .path
+            .with_file_name(format!("move-home.cancelled-{seconds}.json"));
+        if kept.try_exists()? {
+            return Err("a cancelled journal of this second exists; try again".into());
+        }
+        fs::rename(&self.path, &kept)?;
+        File::open(self.path.parent().ok_or("journal has no parent")?)?.sync_all()?;
+        Ok(kept)
+    }
     pub fn approve_force(
         &mut self,
         selected: &BTreeSet<String>,
         backend: &impl Backend,
     ) -> Result<()> {
         let snapshot = backend.snapshot()?;
-        for id in selected {
+        let selected: BTreeSet<String> = selected.iter().map(|id| plain_id(id)).collect();
+        for id in &selected {
             if !snapshot.channels.iter().any(|ch| &ch.id == id) {
-                return Err(format!("force-close {id} requires a named live channel").into());
+                return Err(format!(
+                    "force-close {id} requires a named live channel; use the \"id\" of a channel in the preview"
+                )
+                .into());
             }
         }
         let mut next = self.state.clone();
-        next.force_approved.extend(selected.iter().cloned());
+        next.force_approved.extend(selected);
         self.persist(next)
     }
     pub fn approve_sweep(&mut self, sweep: &Sweep, backend: &impl Backend) -> Result<()> {
@@ -281,8 +380,24 @@ impl Job {
             if !force && channel.shutting_down {
                 continue;
             }
+            // The request is on disk before LDK hears it. An unconnected
+            // partner is not asked at all, so nothing is recorded for it.
+            let first_request =
+                (force || channel.connected) && !self.state.close_requested.contains(&channel.id);
+            if first_request {
+                let mut next = self.state.clone();
+                next.close_requested.insert(channel.id.clone());
+                self.persist(next)?;
+            }
             match backend.close(channel, force) {
-                Err(error) => close_errors.push(format!("{}: {error}", channel.id)),
+                Err(error) => {
+                    if first_request {
+                        let mut next = self.state.clone();
+                        next.close_requested.remove(&channel.id);
+                        self.persist(next)?;
+                    }
+                    close_errors.push(format!("{}: {error}", channel.id));
+                }
                 Ok(()) if !force && !self.state.cooperative_attempted.contains(&channel.id) => {
                     let mut next = self.state.clone();
                     next.cooperative_attempted.insert(channel.id.clone());

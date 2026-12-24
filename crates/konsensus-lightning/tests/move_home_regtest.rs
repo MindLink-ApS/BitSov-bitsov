@@ -2,7 +2,9 @@
 //! --test move_home_regtest -- --ignored --nocapture
 //! No auto-downloads. This test is compiled in the ordinary test suite.
 use bitcoin::Network;
-use konsensus_lightning::move_home::{Backend, Job, LdkBackend, Plan, Progress, JOURNAL_FILE};
+use konsensus_lightning::move_home::{
+    channel_id, Backend, Job, LdkBackend, Plan, Progress, JOURNAL_FILE,
+};
 use serde_json::{json, Value};
 use std::{
     path::Path,
@@ -120,16 +122,24 @@ fn node(core: &Core, path: &Path, seed: [u8; 64], listen: u16) -> ldk_node::Node
     node
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a local bitcoind binary; closes real regtest channels"]
-async fn close_current_channel_restart_and_send_only_home() {
+/// Two boxes with one 500,000-sat channel that A opened.
+struct Pair {
+    core: Core,
+    a: ldk_node::Node,
+    b: ldk_node::Node,
+    a_dir: tempfile::TempDir,
+    b_dir: tempfile::TempDir,
+    a_port: u16,
+    b_port: u16,
+}
+async fn pair() -> Pair {
     let core = Core::start().await;
     let a_dir = tempfile::tempdir().unwrap();
     let b_dir = tempfile::tempdir().unwrap();
     let a_port = port();
     let b_port = port();
-    let mut a = node(&core, a_dir.path(), [1; 64], a_port);
-    let mut b = node(&core, b_dir.path(), [2; 64], b_port);
+    let a = node(&core, a_dir.path(), [1; 64], a_port);
+    let b = node(&core, b_dir.path(), [2; 64], b_port);
     assert_eq!(
         a.node_id().to_string(),
         konsensus_lightning::move_home::node_id_from_seed(&[1; 64]).unwrap()
@@ -164,6 +174,29 @@ async fn close_current_channel_restart_and_send_only_home() {
         }
     }
     assert!(a.list_channels().iter().any(|c| c.is_channel_ready));
+    Pair {
+        core,
+        a,
+        b,
+        a_dir,
+        b_dir,
+        a_port,
+        b_port,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local bitcoind binary; closes real regtest channels"]
+async fn close_current_channel_restart_and_send_only_home() {
+    let Pair {
+        core,
+        mut a,
+        mut b,
+        a_dir,
+        b_dir,
+        a_port,
+        b_port,
+    } = pair().await;
     // A snapshot exists, then state advances. The lock must refuse before
     // booting a historical LDK node or producing a revoked commitment.
     let scb = a_dir.path().join("snapshot");
@@ -214,8 +247,21 @@ async fn close_current_channel_restart_and_send_only_home() {
     let plan = Plan::new(a.node_id().to_string(), "regtest", &destination, 2).unwrap();
     let journal = a_dir.path().join(JOURNAL_FILE);
     let mut job = Job::begin(&journal, plan.clone()).unwrap();
+    let id = channel_id(a.list_channels()[0].user_channel_id);
     b.stop().unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
+    let Progress::Waiting { close_errors, .. } = job.advance(&mut LdkBackend { node: &a }).unwrap()
+    else {
+        panic!("an open channel must be waited for");
+    };
+    assert!(
+        close_errors[0].contains("not connected"),
+        "{close_errors:?}"
+    );
+    // Nothing was asked of anybody, so the owner may still change their mind.
+    job.cancel(&LdkBackend { node: &a }).unwrap();
+    konsensus_lightning::ldk::ensure_no_move_home(a_dir.path()).unwrap();
+    job = Job::begin(&journal, plan.clone()).unwrap();
     job.advance(&mut LdkBackend { node: &a }).unwrap();
     assert!(a
         .list_peers()
@@ -232,9 +278,31 @@ async fn close_current_channel_restart_and_send_only_home() {
     let mut restarted = false;
     let mut swept = false;
     let mut completed = false;
-    for _ in 0..100 {
+    let mut closed_by_us = false;
+    // The boxes look for each other once a minute, and nothing is asked before
+    // that: about 100 passes can go by until the close even begins.
+    for pass in 0..400 {
         let mut backend = LdkBackend { node: &a };
-        match job.advance(&mut backend).unwrap() {
+        let progress = job.advance(&mut backend).unwrap();
+        match &progress {
+            Progress::Waiting { snapshot, .. } if pass % 20 == 0 => {
+                println!(
+                    "pass {pass}: waiting, {} channel(s), connected {:?}, sweeps {}",
+                    snapshot.channels.len(),
+                    snapshot.channels.first().map(|c| c.connected),
+                    snapshot.pending_sweeps
+                );
+            }
+            Progress::Waiting { .. } => {}
+            Progress::SweepPreview(_) => println!("pass {pass}: preview"),
+            Progress::Confirming { confirmations, .. } => {
+                println!("pass {pass}: {confirmations}/6")
+            }
+            Progress::Complete => println!("pass {pass}: complete"),
+        }
+        let saved: Value = serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+        closed_by_us |= saved["cooperative_attempted"] == json!([id]);
+        match progress {
             Progress::SweepPreview(sweep) => {
                 assert!(backend.snapshot().unwrap().channels.is_empty());
                 let tx = sweep.tx().unwrap();
@@ -288,6 +356,10 @@ async fn close_current_channel_restart_and_send_only_home() {
         "restarted={restarted}, swept={swept}, completed={completed}, snapshot={:?}",
         LdkBackend { node: &a }.snapshot().unwrap()
     );
+    assert!(
+        closed_by_us,
+        "move-home itself must have closed the channel"
+    );
     let received = core
         .rpc("getreceivedbyaddress", json!([destination, 6]))
         .await;
@@ -295,4 +367,59 @@ async fn close_current_channel_restart_and_send_only_home() {
     assert!(a.list_channels().is_empty());
     a.stop().unwrap();
     b.stop().unwrap();
+}
+
+/// A box that v0.3.0-rc10 to rc28 locked: their journal, a force consent in
+/// their wrapped id form that never did anything, and a partner that is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local bitcoind binary; force-closes a real regtest channel"]
+async fn an_old_locked_box_gets_out_without_its_partner() {
+    let Pair {
+        core,
+        a,
+        b,
+        a_dir,
+        b_dir: _b_dir,
+        ..
+    } = pair().await;
+    b.stop().unwrap();
+    drop(b);
+    let destination = core.rpc("getnewaddress", json!([])).await;
+    let destination = destination.as_str().unwrap();
+    let plan = Plan::new(a.node_id().to_string(), "regtest", destination, 2).unwrap();
+    let journal = a_dir.path().join(JOURNAL_FILE);
+    let old = json!({
+        "version": 1, "plan": plan, "cooperative_attempted": [], "sweeps": [],
+        "force_approved": [a.list_channels()[0].user_channel_id.to_string()],
+    });
+    std::fs::write(&journal, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
+    assert!(konsensus_lightning::ldk::ensure_no_move_home(a_dir.path()).is_err());
+    let mut job = Job::load(&journal, &plan).unwrap().unwrap();
+    // Up to the money being back in the box's own wallet. The wait for LDK's
+    // pruning after that and the send home are the other test's.
+    let mut home = 0;
+    for _ in 0..60 {
+        let Progress::Waiting {
+            snapshot,
+            close_errors,
+        } = job.advance(&mut LdkBackend { node: &a }).unwrap()
+        else {
+            panic!("a one-sided close is waited for until LDK has pruned it")
+        };
+        assert!(close_errors.is_empty(), "{close_errors:?}");
+        if snapshot.channels.is_empty() && snapshot.lightning_sats == 0 {
+            home = snapshot.onchain_sats;
+            if home > 1_990_000 {
+                break;
+            }
+        }
+        // The partner's delay for our own money is 144 blocks here.
+        core.mine(30, &[&a]).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(home > 1_990_000, "2,000,000 less fees, got {home}");
+    let error = job.cancel(&LdkBackend { node: &a }).unwrap_err();
+    assert!(error.to_string().contains("cannot be taken back"));
+    println!("MOVE HOME old locked box has its money back: {home} sats");
+    a.stop().unwrap();
 }

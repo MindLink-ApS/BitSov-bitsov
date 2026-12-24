@@ -2,6 +2,17 @@ use bitcoin::{absolute, transaction, Amount, Transaction, TxOut};
 use konsensus_lightning::move_home::*;
 use std::collections::BTreeSet;
 
+/// Ids exactly as the real backend writes and reads them. The pretend one used
+/// "1" and "2" before, which hid that the real ids could not be read back.
+fn id(n: u128) -> String {
+    channel_id(ldk_node::UserChannelId(FIRST_ID + n))
+}
+const FIRST_ID: u128 = 88_160_000_000_000_000_000_000_000_000_000_000_000;
+/// How releases up to v0.3.0-rc28 wrote the same id into the journal.
+fn old_id(n: u128) -> String {
+    ldk_node::UserChannelId(FIRST_ID + n).to_string()
+}
+
 const DEST: &str = "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn";
 
 #[derive(Default)]
@@ -22,6 +33,7 @@ impl Backend for Fake {
         Ok(snapshot)
     }
     fn close(&self, channel: &Channel, force: bool) -> Result<()> {
+        parse_channel_id(&channel.id)?;
         self.closes.borrow_mut().push((channel.id.clone(), force));
         if self.close_fails {
             return Err("peer disconnected".into());
@@ -145,13 +157,13 @@ fn named_force_consent_escapes_connected_stalled_negotiation_and_survives_restar
     let mut job = Job::begin(&path, plan()).unwrap();
     let mut backend = Fake::default();
     backend.snapshot.channels.push(Channel {
-        id: "1".into(),
+        id: id(1),
         peer: "p".into(),
         connected: true,
         ..Default::default()
     });
     backend.snapshot.channels.push(Channel {
-        id: "2".into(),
+        id: id(2),
         peer: "q".into(),
         connected: true,
         ..Default::default()
@@ -162,7 +174,7 @@ fn named_force_consent_escapes_connected_stalled_negotiation_and_survives_restar
     assert!(job
         .approve_force(&BTreeSet::from(["unknown".into()]), &backend)
         .is_err());
-    job.approve_force(&BTreeSet::from(["1".into()]), &backend)
+    job.approve_force(&BTreeSet::from([id(1)]), &backend)
         .unwrap();
     let mut job = Job::load(&path, &plan()).unwrap().unwrap();
     job.advance(&mut backend).unwrap();
@@ -173,7 +185,7 @@ fn named_force_consent_escapes_connected_stalled_negotiation_and_survives_restar
         .filter(|(_, force)| *force)
         .cloned()
         .collect();
-    assert_eq!(forced, vec![("1".into(), true)]);
+    assert_eq!(forced, vec![(id(1), true)]);
 }
 
 #[test]
@@ -186,7 +198,7 @@ fn failed_cooperative_close_is_not_recorded_and_can_retry() {
         ..Default::default()
     };
     backend.snapshot.channels.push(Channel {
-        id: "1".into(),
+        id: id(1),
         ..Default::default()
     });
     let original = std::fs::read(&path).unwrap();
@@ -198,7 +210,7 @@ fn failed_cooperative_close_is_not_recorded_and_can_retry() {
     backend.close_fails = false;
     job.advance(&mut backend).unwrap();
     let state: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(state["cooperative_attempted"], serde_json::json!(["1"]));
+    assert_eq!(state["cooperative_attempted"], serde_json::json!([id(1)]));
     assert_eq!(backend.closes.borrow().len(), 2);
 }
 
@@ -211,17 +223,17 @@ fn disconnected_peer_can_be_explicitly_forced_even_when_cooperative_close_failed
         ..Default::default()
     };
     backend.snapshot.channels.push(Channel {
-        id: "1".into(),
+        id: id(1),
         ..Default::default()
     });
     job.advance(&mut backend).unwrap();
-    job.approve_force(&BTreeSet::from(["1".into()]), &backend)
+    job.approve_force(&BTreeSet::from([id(1)]), &backend)
         .unwrap();
     backend.close_fails = false;
     job.advance(&mut backend).unwrap();
     assert_eq!(
         *backend.closes.borrow(),
-        vec![("1".into(), false), ("1".into(), true)]
+        vec![(id(1), false), (id(1), true)]
     );
 }
 
@@ -232,7 +244,7 @@ fn successful_cooperative_close_is_not_reissued_or_persisted_on_later_ticks() {
     let mut job = Job::begin(&path, plan()).unwrap();
     let mut backend = Fake::default();
     backend.snapshot.channels.push(Channel {
-        id: "1".into(),
+        id: id(1),
         connected: true,
         ..Default::default()
     });
@@ -247,7 +259,7 @@ fn successful_cooperative_close_is_not_reissued_or_persisted_on_later_ticks() {
         };
         assert!(close_errors.is_empty());
     }
-    assert_eq!(*backend.closes.borrow(), vec![("1".into(), false)]);
+    assert_eq!(*backend.closes.borrow(), vec![(id(1), false)]);
 }
 #[test]
 fn live_shutdown_state_overrides_missing_or_legacy_attempt_records() {
@@ -256,7 +268,7 @@ fn live_shutdown_state_overrides_missing_or_legacy_attempt_records() {
     let mut job = Job::begin(&path, plan()).unwrap();
     let mut backend = Fake::default();
     backend.snapshot.channels.push(Channel {
-        id: "1".into(),
+        id: id(1),
         shutting_down: true,
         ..Default::default()
     });
@@ -267,12 +279,12 @@ fn live_shutdown_state_overrides_missing_or_legacy_attempt_records() {
     assert_eq!(std::fs::read(&path).unwrap(), original);
     // Older versions recorded failed requests. They must not suppress a retry.
     let mut state: serde_json::Value = serde_json::from_slice(&original).unwrap();
-    state["cooperative_attempted"] = serde_json::json!(["1"]);
+    state["cooperative_attempted"] = serde_json::json!([id(1)]);
     std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
     let mut job = Job::load(&path, &plan()).unwrap().unwrap();
     backend.snapshot.channels[0].shutting_down = false;
     job.advance(&mut backend).unwrap();
-    assert_eq!(*backend.closes.borrow(), vec![("1".into(), false)]);
+    assert_eq!(*backend.closes.borrow(), vec![(id(1), false)]);
 }
 
 #[test]
@@ -344,4 +356,203 @@ fn normal_startup_refuses_even_malformed_migration_journal() {
     konsensus_lightning::ldk::ensure_no_move_home(tmp.path()).unwrap();
     std::fs::write(tmp.path().join(JOURNAL_FILE), b"corrupt").unwrap();
     assert!(konsensus_lightning::ldk::ensure_no_move_home(tmp.path()).is_err());
+}
+
+#[test]
+fn an_id_has_one_written_form_and_the_old_one_is_still_read() {
+    assert_eq!(id(1), "88160000000000000000000000000000000001");
+    assert_eq!(
+        old_id(1),
+        "UserChannelId(88160000000000000000000000000000000001)"
+    );
+    for text in [id(1), old_id(1), format!(" {} ", id(1))] {
+        assert_eq!(plain_id(&text), id(1));
+        assert_eq!(parse_channel_id(&text).unwrap().0, FIRST_ID + 1);
+    }
+    assert_eq!(plain_id("nonsense"), "nonsense");
+    assert!(parse_channel_id("nonsense").is_err());
+}
+
+/// The journal of a box that v0.3.0-rc10 to rc28 locked, byte for byte in
+/// their layout: begun, perhaps with a force consent, and nothing closed.
+fn old_journal(path: &std::path::Path, force: &[String]) {
+    let text = serde_json::to_vec_pretty(&serde_json::json!({
+        "version": 1,
+        "plan": {"node_id": "node", "network": "regtest", "destination": DEST, "fee_rate_sat_vb": 2},
+        "cooperative_attempted": [], "force_approved": force, "sweeps": []
+    }))
+    .unwrap();
+    std::fs::write(path, text).unwrap();
+}
+fn one_channel(connected: bool) -> Fake {
+    let mut backend = Fake::default();
+    backend.snapshot.channels.push(Channel {
+        id: id(1),
+        peer: "p".into(),
+        connected,
+        ..Default::default()
+    });
+    backend
+}
+
+#[test]
+fn an_old_locked_journal_goes_on_and_keeps_its_force_consent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(JOURNAL_FILE);
+    old_journal(&path, &[old_id(1)]);
+    let mut backend = one_channel(false);
+    let mut job = Job::load(&path, &plan()).unwrap().unwrap();
+    job.advance(&mut backend).unwrap();
+    assert_eq!(*backend.closes.borrow(), vec![(id(1), true)]);
+}
+
+#[test]
+fn force_consent_takes_both_written_forms_of_an_id() {
+    for text in [id(1), old_id(1)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(JOURNAL_FILE);
+        let mut job = Job::begin(&path, plan()).unwrap();
+        let mut backend = one_channel(false);
+        job.approve_force(&BTreeSet::from([text]), &backend)
+            .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["force_approved"], serde_json::json!([id(1)]));
+        job.advance(&mut backend).unwrap();
+        assert_eq!(*backend.closes.borrow(), vec![(id(1), true)]);
+    }
+}
+
+#[test]
+fn an_old_locked_journal_can_be_cancelled_and_start_is_free_again() {
+    for force in [vec![], vec![old_id(1)]] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(JOURNAL_FILE);
+        old_journal(&path, &force);
+        let before = std::fs::read(&path).unwrap();
+        assert!(konsensus_lightning::ldk::ensure_no_move_home(tmp.path()).is_err());
+        let job = Job::open(&path).unwrap().unwrap();
+        let kept = job.cancel(&one_channel(true)).unwrap();
+        konsensus_lightning::ldk::ensure_no_move_home(tmp.path()).unwrap();
+        assert_eq!(std::fs::read(kept).unwrap(), before, "kept, not deleted");
+        // The way out can be begun again later, to any address.
+        Job::begin(&path, plan()).unwrap();
+    }
+}
+
+#[test]
+fn cancel_is_refused_as_soon_as_anything_was_closed_or_sent() {
+    let refused = |path: &std::path::Path, backend: &Fake| {
+        let before = std::fs::read(path).unwrap();
+        let error = Job::open(path)
+            .unwrap()
+            .unwrap()
+            .cancel(backend)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cannot be taken back"), "{error}");
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    };
+    // A close that LDK accepted, also when the channel still looks open.
+    for force in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(JOURNAL_FILE);
+        let mut job = Job::begin(&path, plan()).unwrap();
+        let mut backend = one_channel(true);
+        if force {
+            job.approve_force(&BTreeSet::from([id(1)]), &backend)
+                .unwrap();
+        }
+        job.advance(&mut backend).unwrap();
+        drop(job);
+        refused(&path, &one_channel(true));
+    }
+    // Closing already, whoever asked for it.
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(JOURNAL_FILE);
+    old_journal(&path, &[]);
+    let mut closing = one_channel(true);
+    closing.snapshot.channels[0].shutting_down = true;
+    refused(&path, &closing);
+    // Approved for a one-sided close, and gone.
+    old_journal(&path, &[old_id(1)]);
+    refused(&path, &Fake::default());
+    // An approved send, not broadcast yet.
+    std::fs::remove_file(&path).unwrap();
+    let mut job = Job::begin(&path, plan()).unwrap();
+    let mut backend = Fake::default();
+    backend.snapshot.onchain_sats = 10_000;
+    let Progress::SweepPreview(sweep) = job.advance(&mut backend).unwrap() else {
+        panic!()
+    };
+    job.approve_sweep(&sweep, &backend).unwrap();
+    drop(job);
+    refused(&path, &backend);
+}
+
+#[test]
+fn a_crash_while_a_close_is_being_requested_leaves_no_way_to_cancel() {
+    struct Crash(Fake);
+    impl Backend for Crash {
+        fn snapshot(&self) -> Result<Snapshot> {
+            self.0.snapshot()
+        }
+        fn close(&self, _: &Channel, _: bool) -> Result<()> {
+            panic!("the box lost power here")
+        }
+        fn prepare_sweep(&self, plan: &Plan) -> Result<Sweep> {
+            self.0.prepare_sweep(plan)
+        }
+        fn broadcast(&mut self, sweep: &Sweep, plan: &Plan) -> Result<()> {
+            self.0.broadcast(sweep, plan)
+        }
+        fn confirmations(&self, sweep: &Sweep) -> Result<u32> {
+            self.0.confirmations(sweep)
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(JOURNAL_FILE);
+    let mut job = Job::begin(&path, plan()).unwrap();
+    let mut backend = Crash(one_channel(true));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = job.advance(&mut backend);
+    }))
+    .is_err());
+    let job = Job::open(&path).unwrap().unwrap();
+    assert!(job.cancel(&one_channel(true)).is_err());
+    // Going on asks again and finishes the request.
+    let mut job = Job::load(&path, &plan()).unwrap().unwrap();
+    let mut backend = one_channel(true);
+    job.advance(&mut backend).unwrap();
+    assert_eq!(*backend.closes.borrow(), vec![(id(1), false)]);
+}
+
+#[test]
+fn an_absent_partner_leaves_the_way_back_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(JOURNAL_FILE);
+    let mut job = Job::begin(&path, plan()).unwrap();
+    let mut backend = one_channel(false);
+    backend.close_fails = true;
+    for _ in 0..3 {
+        job.advance(&mut backend).unwrap();
+    }
+    job.cancel(&backend).unwrap();
+    konsensus_lightning::ldk::ensure_no_move_home(tmp.path()).unwrap();
+}
+
+#[test]
+fn a_wrong_destination_names_the_one_the_journal_was_begun_with() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(JOURNAL_FILE);
+    Job::begin(&path, plan()).unwrap();
+    let other = Plan {
+        destination: "n2eMqTT929pb1RDNuqEnxdaLau1rxy3efi".into(),
+        ..plan()
+    };
+    let error = Job::load(&path, &other).err().unwrap().to_string();
+    assert!(
+        error.contains(DEST) && error.contains("--fee-rate 2"),
+        "{error}"
+    );
 }

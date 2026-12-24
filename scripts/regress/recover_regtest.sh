@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # Seed-only channel recovery on local regtest (bitcoind only). No downloads.
+# move_home_regtest.sh runs its own test target through this same supervisor.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/bitsov-target-recover-regtest}"
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 export BITCOIND_SKIP_DOWNLOAD=1
+export REGTEST_TARGET="${REGTEST_TARGET:-recover_regtest}"
+# One exact test name; empty runs every ignored test of the target.
+export REGTEST_NAME="${REGTEST_NAME-recover_force_closed_channel_from_seed_after_data_loss}"
 
 find_binary() {
   local name="$1" candidate
@@ -28,7 +32,7 @@ if [[ ! -x "$BITCOIND_EXE" ]]; then
   if [[ "${REGTEST_ALLOW_MISSING:-0}" != 1 ]]; then
     exit 1
   fi
-  echo "Local bitcoind unavailable; compiling recover_regtest before reporting SKIP."
+  echo "Local bitcoind unavailable; compiling $REGTEST_TARGET before reporting SKIP."
   export REGTEST_BUILD_ONLY=1
 fi
 
@@ -65,16 +69,15 @@ try:
     env.update(TMPDIR=root, TEMPDIR_ROOT=root, NO_PROXY="*", no_proxy="*")
     command = [
         "cargo", "test", "--offline", "--locked", "-p", "konsensus-lightning",
-        "--test", "recover_regtest",
+        "--test", env["REGTEST_TARGET"],
     ]
     build_only = env.get("REGTEST_BUILD_ONLY") == "1"
     if build_only:
         command += ["--no-run"]
     else:
-        command += [
-            "recover_force_closed_channel_from_seed_after_data_loss",
-            "--", "--exact", "--ignored", "--nocapture", "--test-threads=1",
-        ]
+        name = env.get("REGTEST_NAME")
+        command += [name, "--", "--exact"] if name else ["--"]
+        command += ["--ignored", "--nocapture", "--test-threads=1"]
     child = subprocess.Popen(command, env=env, start_new_session=True)
     if pending_signal is not None:
         raise SystemExit(128 + pending_signal)

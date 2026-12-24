@@ -258,6 +258,12 @@ jobs:
           set -euo pipefail
           scripts/regress/recover_regtest.sh 2>&1 | tee recover-regtest.log
           grep -q '^test result: ok\. 1 passed;' recover-regtest.log
+      - name: Move home closes its channels and sends everything out
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/regress/move_home_regtest.sh 2>&1 | tee move-home-regtest.log
+          grep -q '^test result: ok\. 2 passed;' move-home-regtest.log
       - name: Retain evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -273,4 +279,5 @@ jobs:
             app-grant.log
             local-owner.log
             recover-regtest.log
+            move-home-regtest.log
           if-no-files-found: ignore
