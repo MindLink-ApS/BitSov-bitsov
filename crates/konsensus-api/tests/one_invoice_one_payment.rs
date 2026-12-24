@@ -454,7 +454,17 @@ async fn two_ways_at_the_same_instant_after_a_failure_pay_once() {
             *box_.wallet.end.lock().unwrap() = End::Settled;
             let (a, b) = (box_.ready(one).await, box_.ready(other).await);
             let said = tokio::join!(a.go(), b.go());
-            if box_.sent() != 1 + usize::from(tries_again(one) || tries_again(other)) {
+            // A gift that comes first claims the invoice, hears of the failure and
+            // lets go: whoever came in that moment was refused, and can ask again.
+            let mut fits = vec![1 + usize::from(tries_again(one) || tries_again(other))];
+            if one == Payer::Sponsor || other == Payer::Sponsor {
+                fits.push(1);
+                if box_.sent() == 1 && tries_again(one) != tries_again(other) {
+                    box_.ready(if tries_again(one) { one } else { other }).await.go().await;
+                    fits = vec![2];
+                }
+            }
+            if !fits.contains(&box_.sent()) {
                 wrong.push(format!("{one:?} and {other:?}: sent {}: {said:?}", box_.sent()));
             }
         }
