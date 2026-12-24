@@ -1,0 +1,57 @@
+# Test binaries of one exact commit. Not a release: no tag, no release page,
+# no signature. Goes only on the throw-away branch named below.
+name: Test binaries
+
+on:
+  push:
+    branches: [build/relay-test-binaries]
+
+permissions:
+  contents: read
+
+env:
+  COMMIT: 9203c37b15f3a72fd0aa7a73629aab0df5e3683b
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04, not latest: a binary runs on its build system's glibc or newer.
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+      - name: The checkout is the named commit
+        run: test "$(git rev-parse HEAD)" = "$COMMIT"
+      - name: Read release toolchain pin
+        id: pin
+        run: echo "version=$(cat scripts/release-toolchain)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ steps.pin.outputs.version }}
+          targets: ${{ matrix.target }}
+      - name: Build with the release recipe
+        run: bash scripts/release-build.sh ${{ matrix.target }}
+      - name: Name, hash and describe
+        run: |
+          set -euo pipefail
+          mkdir out
+          cp "target/${{ matrix.target }}/release/konsensus" "out/konsensus-${{ matrix.target }}"
+          cd out
+          "./konsensus-${{ matrix.target }}" --version
+          sha256sum "konsensus-${{ matrix.target }}" | tee "konsensus-${{ matrix.target }}.sha256"
+          { echo "commit=$COMMIT"; echo "target=${{ matrix.target }}"; ldd --version | head -1; } > "konsensus-${{ matrix.target }}.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: konsensus-${{ matrix.target }}
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
