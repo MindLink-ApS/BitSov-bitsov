@@ -358,6 +358,11 @@ impl Job {
         });
         self.save(next)
     }
+    /// Channel money in the approved sweeps, less their fees.
+    pub fn swept_sats(&self) -> Result<u64> {
+        let sweeps = self.sweeps().iter();
+        sweeps.map(|s| s.sweep.validate(self.plan())).sum()
+    }
     pub fn sent(&self) -> Result<Sent> {
         let r = self.recovery();
         Ok(Sent {

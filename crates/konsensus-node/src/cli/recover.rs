@@ -183,6 +183,14 @@ fn wallet_amount(shown: u64, owned: Option<u64>) -> Result<String> {
         None => Ok(format!("This box shows {shown} sats on-chain now. The look at the start did not succeed, so this amount is not checked against it.")),
     }
 }
+/// The look at the start, and what was swept to this wallet after it. Without the
+/// second, swept money could make up for a coin that the wallet does not show.
+fn owned_now(look: Option<OnchainMoney>, swept_since: u64) -> Option<OnchainMoney> {
+    look.map(|look| OnchainMoney {
+        sats: look.sats + swept_since,
+        ..look
+    })
+}
 /// A sweep that cannot go out now. The close it spends has left its block.
 fn sweep_waits(txid: &str, parent: &str) -> String {
     format!("Sweep {txid} is approved and saved, but NOT sent yet. It spends money of the closed channel {parent}, which is in no block now. It is sent as soon as that is in a block. Waiting for it.")
@@ -509,6 +517,13 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
     crate::move_home_cmd::owner_confirm("RECOVER FROM HUB CLOSE")?;
     let mut job = Job::load_or_begin(&storage, plan, funding).map_err(anyhow::Error::msg)?;
     let partners = liquidity.providers.len();
+    // The look at the start has seen these, or they were not sent then.
+    let swept_before = job.swept_sats().map_err(anyhow::Error::msg)?;
+    let owned = |job: &Job| -> Result<Option<OnchainMoney>> {
+        let swept = job.swept_sats().map_err(anyhow::Error::msg)? - swept_before;
+        let home = args.destination.is_none();
+        Ok(owned_now(owned, if home { swept } else { 0 }))
+    };
     if job.done() {
         if collect_late(&mut job, chain.as_ref(), &keys, &scripts).await? {
             println!("Nothing more to collect now. This box can start normally.\n{OWN_CLOSE}");
@@ -529,6 +544,7 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
         if !collect_late(&mut job, chain.as_ref(), &keys, &scripts).await? {
             return Ok(());
         }
+        let owned = owned(&job)?;
         return verification::run(
             &args,
             &mut job,
@@ -628,6 +644,7 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
     let verify = result?;
     shutdown?;
     if verify {
+        let owned = owned(&job)?;
         verification::run(
             &args,
             &mut job,
@@ -780,7 +797,16 @@ mod tests {
                 assert!(error.contains(part), "{error}");
             }
         }
-        // Swept channel money comes on top.
+        // Channel money that was swept after the look does not hide a missing coin.
+        let look = super::OnchainMoney {
+            coins: 3,
+            sats: 279_695,
+            addresses: 4_000,
+        };
+        let owned = super::owned_now(Some(look), 84_057).unwrap();
+        assert_eq!((owned.sats, owned.addresses), (363_752, 4_000));
+        assert!(super::wallet_amount(293_752, Some(owned.sats)).is_err());
+        // More than expected is no reason to stop.
         for shown in [139_695, 223_752] {
             let text = super::wallet_amount(shown, Some(139_695)).unwrap();
             assert_eq!(text, format!("This box shows {shown} sats on-chain now."));
