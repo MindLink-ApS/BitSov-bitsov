@@ -24,9 +24,10 @@
 //! clock alone.
 //!
 //! One case would never end: the node stopped around the moment it handed the
-//! payment to the wallet, and the wallet has no record of it. That is no proof
-//! that nothing was sent, because a wallet can send before it writes its own
-//! record. So it is never called failed. Once the wallet is ready, still does
+//! payment to the wallet, and the wallet has no record of it. The embedded wallet
+//! now writes its record before it sends, but it did not in earlier versions, and
+//! an approval does not say which version it was tried with. So it is no proof
+//! that nothing was sent, and it is never called failed. Once the wallet is ready, still does
 //! not know the payment, and the money could not leave any more and would be out
 //! of every limit if it had ([`HELD_AT_MOST_BLOCKS`]), the payment ends as
 //! unknown and stops holding back others. The invoice has long expired, so it

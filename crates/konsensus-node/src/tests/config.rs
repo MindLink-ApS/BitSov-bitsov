@@ -4491,6 +4491,51 @@ fn raised_spend_bounds_need_an_explicit_mainnet_switch() {
     spend_config("backend = \"ldk\"\nnetwork = \"signet\"", BETA_SPEND).validate_spend().unwrap();
 }
 
+/// Only a bound above its default is a raise: a mainnet node may narrow
+/// any bound without `allow_on_mainnet`, but any bound above its default,
+/// also next to a narrowed one, needs the switch.
+#[test]
+fn only_a_bound_above_its_default_needs_the_mainnet_switch() {
+    let mainnet = "backend = \"ldk\"\nnetwork = \"bitcoin\"";
+    // The default daily cap is the per-payment cap, so a lower day needs a
+    // per-payment cap no higher than it to load at all.
+    for reduced in [
+        "max_per_payment_sats = 2000",
+        "max_daily_sats = 2000\nmax_per_payment_sats = 2000",
+        "max_weekly_sats = 5000",
+        "breaker_sats_per_10_minutes = 500",
+        "max_per_payment_sats = 1000\nmax_daily_sats = 2000\nmax_weekly_sats = 5000\n\
+         breaker_sats_per_10_minutes = 500",
+    ] {
+        let config = spend_config(mainnet, reduced);
+        assert!(!config.spend.bounds().unwrap().raised(), "{reduced}");
+        config
+            .validate_spend()
+            .unwrap_or_else(|e| panic!("{reduced}: {e}"));
+    }
+    // A per-payment cap above 2,500 also needs a day and a breaker that hold it.
+    for raised in [
+        "max_per_payment_sats = 3000\nmax_daily_sats = 3000\nbreaker_sats_per_10_minutes = 3000",
+        "max_daily_sats = 5000",
+        "max_weekly_sats = 20000",
+        "breaker_sats_per_10_minutes = 2000",
+        "max_daily_sats = 5000\nbreaker_sats_per_10_minutes = 500",
+        "max_weekly_sats = 20000\nmax_per_payment_sats = 2000",
+    ] {
+        let config = spend_config(mainnet, raised);
+        assert!(config.spend.bounds().unwrap().raised(), "{raised}");
+        let error = config.validate_spend().unwrap_err().to_string();
+        assert!(
+            error.contains("allow_on_mainnet = true"),
+            "{raised}: {error}"
+        );
+        let on = format!("{raised}\nallow_on_mainnet = true");
+        spend_config(mainnet, &on)
+            .validate_spend()
+            .unwrap_or_else(|e| panic!("{on}: {e}"));
+    }
+}
+
 #[test]
 fn a_raised_per_payment_bound_with_the_default_breaker_refuses_to_load() {
     let raised = "max_per_payment_sats = 6000\nmax_daily_sats = 25000\nmax_weekly_sats = 25000";

@@ -268,3 +268,6 @@ async fn zero_fee_retry_replaces_failed_attempt_skim_and_survives_restart() {
 
 #[path = "security_071_events.rs"]
 mod security_071_tests;
+
+#[path = "bitsov_record_first.rs"]
+mod bitsov_record_first;

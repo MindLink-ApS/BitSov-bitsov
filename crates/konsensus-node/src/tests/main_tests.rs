@@ -707,3 +707,34 @@ fn a_started_node_enforces_the_spend_bounds_of_its_config() {
     assert!(ask_weekly_on_started_node("", 17_500_000, 2_500_000), "2,500 allowed");
     assert!(!ask_weekly_on_started_node("", 17_500_000, 2_501_000), "2,501 refused");
 }
+
+/// One warning line at start when a `[spend]` section leaves the ten-minute
+/// breaker below the per-payment maximum; none when the breaker lets a whole
+/// payment through, and none on this version's own numbers (no section).
+#[test]
+fn a_breaker_below_the_per_payment_maximum_warns_at_start() {
+    let spend = |per_payment, breaker| crate::config::SpendConfig {
+        max_per_payment_sats: per_payment,
+        breaker_sats_per_10_minutes: breaker,
+        ..Default::default()
+    };
+    let low = spend(Some(2_000), Some(500));
+    let line = spend_breaker_warning(&low, &low.bounds().unwrap()).expect("warned");
+    assert!(
+        line.contains("500 sats") && line.contains("2000-sat"),
+        "{line}"
+    );
+    assert!(!line.contains('\n'), "one line: {line}");
+    let whole = spend(Some(2_000), Some(2_000));
+    assert_eq!(
+        spend_breaker_warning(&whole, &whole.bounds().unwrap()),
+        None
+    );
+    let defaults = crate::config::SpendConfig::default();
+    let bounds = defaults.bounds().unwrap();
+    assert!(
+        bounds.breaker_below_per_payment(),
+        "the defaults alone would warn"
+    );
+    assert_eq!(spend_breaker_warning(&defaults, &bounds), None);
+}
