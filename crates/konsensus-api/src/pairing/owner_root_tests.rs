@@ -2248,6 +2248,113 @@ fn lowered_bounds_reach_a_stored_weekly_budget_at_every_payment() {
     );
 }
 
+/// A message and the admission it turns out to need are one payment: under a
+/// lowered per-payment bound they are held to it together, whether or not the
+/// message itself was repriced.
+#[test]
+fn a_lowered_bound_holds_a_message_and_its_admission_together() {
+    let f = Fixture::with_bounds(false, "console", beta());
+    f.approve(&f.ask(beta_weekly(25_000_000, 6_000_000)).unwrap())
+        .unwrap();
+    let (client, epoch) = (f.requester.client_id.clone(), f.requester.epoch);
+    let contact = "bb".repeat(32);
+    let terms = GrantTerms::new(1_000_000)
+        .per_call(1_000_000)
+        .recipient(&contact, 1_000_000)
+        .for_secs(3_600);
+    f.svc
+        .create_budget_elevation_request(&client, vec![Scope::Spend], Some(terms))
+        .unwrap();
+    f.persist();
+    // Five sats per payment: below the 6-sat cap every message already has.
+    let lowered = SpendBounds::from_sats(Some(5), None, None, None).unwrap();
+    let svc = open_with(f.dir.path(), false, lowered);
+    let used = || svc.grant_view_for(&client).unwrap().used_msat;
+    let parent = svc
+        .reserve_spend(
+            &client,
+            epoch,
+            vec![Charge {
+                recipient: contact.clone(),
+                amount_msat: 4_000,
+            }],
+        )
+        .unwrap();
+    let refused = Err(BudgetRefusal::PerCall { max_msat: 5_000 });
+    // The message keeps its price: 4,000 and 1,001 more.
+    assert_eq!(
+        svc.reserve_readmission(&parent, &contact, 1_001, 4_000)
+            .map(|_| ()),
+        refused
+    );
+    // The message is repriced to 4,500: with 501 more, one msat too much.
+    assert_eq!(
+        svc.reserve_quoted_readmission(
+            &parent,
+            &contact,
+            4_500,
+            501,
+            4_000,
+            None,
+            ReadmissionBasis::Send
+        )
+        .map(|_| ()),
+        refused
+    );
+    assert_eq!(used(), 4_000, "a refusal reserves nothing");
+    svc.reserve_readmission(&parent, &contact, 1_000, 4_000)
+        .unwrap();
+    assert_eq!(used(), 5_000);
+}
+
+/// A call held before the bounds were lowered keeps its hold, but a renewal
+/// is held to the lower numbers: the call in all per payment, and what it
+/// adds within what is left of the day.
+#[test]
+fn a_renewal_of_a_call_held_before_the_bounds_were_lowered_obeys_them() {
+    let f = Fixture::with_bounds(false, "console", beta());
+    f.approve(&f.ask(beta_weekly(25_000_000, 6_000_000)).unwrap())
+        .unwrap();
+    let (client, epoch) = (f.requester.client_id.clone(), f.requester.epoch);
+    let terms = GrantTerms::new(20_000_000)
+        .per_call(6_000_000)
+        .for_secs(3_600);
+    f.svc
+        .create_budget_elevation_request(&client, vec![Scope::Spend], Some(terms))
+        .unwrap();
+    let capacity = u64::MAX / 4;
+    for (id, msat) in [("long", 1_500_000), ("short", 800_000)] {
+        f.svc
+            .reserve_call_spend(&client, epoch, hold(id, msat), capacity)
+            .unwrap();
+    }
+    f.persist();
+    let lowered =
+        SpendBounds::from_sats(Some(2_000), Some(3_000), None, Some(12_000)).unwrap();
+    let svc = open_with(f.dir.path(), false, lowered);
+    let renew = |id: &str| {
+        svc.renew_call_spend(&client, epoch, &"aa".repeat(32), id, 1, 1, u64::MAX, capacity)
+            .map(|_| ())
+    };
+    let refused = |refusal| Err(super::call_spend::CallRenewRefusal::Budget(refusal));
+    // 1,500 twice is above 2,000 per payment.
+    assert_eq!(
+        renew("long"),
+        refused(BudgetRefusal::PerCall {
+            max_msat: 2_000_000
+        })
+    );
+    // 800 twice is within it, but only 700 are left of the day's 3,000.
+    assert_eq!(
+        renew("short"),
+        refused(BudgetRefusal::Total {
+            remaining_msat: 700_000
+        })
+    );
+    let view = svc.grant_view_for(&client).unwrap();
+    assert_eq!((view.used_msat, view.remaining_msat), (2_300_000, 700_000));
+}
+
 /// Under the raised beta numbers (6,010 sats per payment, 12,100 per ten
 /// minutes) a call of 6,010 sats in all meets the breaker, whether its hold
 /// is taken at once or reached by a renewal: two such calls fit in ten

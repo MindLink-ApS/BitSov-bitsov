@@ -4635,21 +4635,6 @@ impl PairingService {
                 inner.file.grants[grant_idx].budget = before;
                 return Err(e);
             }
-            // The whole repriced act is one payment under the bounds in effect.
-            if let Err(e) = self.check_window_bounds(
-                &inner.file,
-                &inner.file.grants[grant_idx],
-                total,
-                message_top_up,
-                now,
-            ) {
-                inner.file.grants[grant_idx].budget = before;
-                return Err(e);
-            }
-            let budget = inner.file.grants[grant_idx]
-                .budget
-                .as_mut()
-                .ok_or(BudgetRefusal::NoGrant)?;
             if let Some(amount) = budget
                 .pending
                 .get_mut(&parent.id)
@@ -4657,6 +4642,18 @@ impl PairingService {
             {
                 *amount += message_top_up;
             }
+        }
+        // The message and its admission are one payment under the bounds in
+        // effect, repriced or not.
+        if let Err(e) = self.check_window_bounds(
+            &inner.file,
+            &inner.file.grants[grant_idx],
+            total,
+            message_top_up,
+            chrono::Utc::now().timestamp(),
+        ) {
+            inner.file.grants[grant_idx].budget = before;
+            return Err(e);
         }
         // Eligibility and reservation share the replacement/revocation mutex.
         let admission = self.reserve_spend_locked(

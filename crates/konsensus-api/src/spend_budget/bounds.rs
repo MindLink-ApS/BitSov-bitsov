@@ -269,7 +269,8 @@ impl SpendBounds {
     /// Whether stored breakers verify: every limit is positive and at or
     /// below what this node allows now. A breaker stored under an earlier,
     /// lower raise stays valid; one above what the config now allows (the
-    /// section removed or lowered past it) authorizes nothing.
+    /// section removed or lowered past it) does not verify until it is
+    /// tightened, which every start does ([`Self::tightened`]).
     pub fn breakers_allowed(&self, breakers: &BreakerLimits) -> bool {
         let c = self.ceiling();
         breakers.valid()
