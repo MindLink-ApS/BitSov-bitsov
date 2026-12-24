@@ -155,7 +155,7 @@ pub(crate) async fn pay(state: &Arc<AppState>, view: &ApprovalView) -> direct::R
     tokio::spawn(async move {
         // Kept with the mark below. Without one, the first height seen later
         // takes its place.
-        let height = crate::error::chain_tip(&state).await.ok();
+        let height = height(&state).await;
         let result = direct::run(
             &state,
             ROUTE,
@@ -245,7 +245,7 @@ async fn proven_outcome(
 /// without a height, and never while the wallet cannot answer.
 async fn given_up(state: &Arc<AppState>, service: &PairingService, payment: &ApprovedPayment) -> bool {
     let Some(terms) = payment.terms() else { return false };
-    let Ok(height) = crate::error::chain_tip(state).await else { return false };
+    let Some(height) = height(state).await else { return false };
     if payment.sent_height.is_none() {
         if let Err(error) = service.note_sent_height(payment.op_id(), height) {
             tracing::warn!(operation_id = %payment.op_id(), %error, "block height of a payment not written");
@@ -257,10 +257,19 @@ async fn given_up(state: &Arc<AppState>, service: &PairingService, payment: &App
         && matches!(ask_wallet(state, &terms.payment_hash).await, WalletSays::NotKnown)
 }
 
+/// The block height, or none if it is not known within a second. Read the way
+/// the status screens do: an app polls its open payment, and a read that it
+/// cancels by going away starts over each time and can close the chain source
+/// for the wallet too (`shown_height`). Without a height a payment waits.
+async fn height(state: &AppState) -> Option<u64> {
+    let shown = state.message_runtime.shown_height.read(&state.chain).await;
+    shown.map(|(height, _)| height).filter(|height| *height > 0)
+}
+
 /// About when an open payment could end as unknown, at ten minutes a block.
 /// Unix seconds, for a person to read; nothing is decided by it.
 pub(crate) async fn unknown_from(state: &AppState, payment: &ApprovedPayment) -> Option<i64> {
-    let height = crate::error::chain_tip(state).await.ok()?;
+    let height = height(state).await?;
     let secs = i64::try_from(payment.blocks_left(height)).ok()?.saturating_mul(600);
     Some(chrono::Utc::now().timestamp().saturating_add(secs))
 }

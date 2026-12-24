@@ -29,7 +29,21 @@ const TIP: u64 = 800_000;
 const SECOND: [u8; 32] = [55; 32];
 
 /// A chain source whose height the test sets; 0 is no height.
-struct Tip(Arc<AtomicU64>);
+#[derive(Clone, Default)]
+struct Tip {
+    height: Arc<AtomicU64>,
+    /// How long each read takes.
+    slow_ms: Arc<AtomicU64>,
+    /// Reads that began, and those that came to their end.
+    begun: Arc<AtomicU64>,
+    ended: Arc<AtomicU64>,
+}
+
+impl Tip {
+    fn store(&self, height: u64, order: Ordering) {
+        self.height.store(height, order);
+    }
+}
 
 #[async_trait::async_trait]
 impl ChainProvider for Tip {
@@ -37,7 +51,13 @@ impl ChainProvider for Tip {
         TrustLevel::FullValidation
     }
     async fn get_block_height(&self) -> Result<u64, ChainError> {
-        Ok(self.0.load(Ordering::SeqCst))
+        self.begun.fetch_add(1, Ordering::SeqCst);
+        let slow = self.slow_ms.load(Ordering::SeqCst);
+        if slow > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(slow)).await;
+        }
+        self.ended.fetch_add(1, Ordering::SeqCst);
+        Ok(self.height.load(Ordering::SeqCst))
     }
     async fn get_block_header(&self, _: u64) -> Result<BlockHeader, ChainError> {
         Err(ChainError::Connection("not here".into()))
@@ -231,7 +251,7 @@ struct Home {
     mac: Mac,
     wallet: Arc<Wallet>,
     payee: SharedMockProvider,
-    tip: Arc<AtomicU64>,
+    tip: Tip,
 }
 
 impl Home {
@@ -261,7 +281,8 @@ impl Home {
             go_on: Default::default(),
         });
         let payee = mock("payee");
-        let mut this = Self { mac, wallet, payee, tip: Arc::new(AtomicU64::new(TIP)) };
+        let mut this = Self { mac, wallet, payee, tip: Tip::default() };
+        this.tip.store(TIP, Ordering::SeqCst);
         this.connect(None);
         this
     }
@@ -270,7 +291,7 @@ impl Home {
     fn connect(&mut self, storage: Option<Arc<dyn konsensus_storage::Storage>>) {
         let mut state = (*self.mac.state).clone();
         state.lightning = self.wallet.clone();
-        state.chain = Arc::new(Tip(self.tip.clone()));
+        state.chain = Arc::new(self.tip.clone());
         // The backend whose fees are believed.
         state.lightning_backend = "ldk".into();
         if let Some(storage) = storage {
@@ -900,6 +921,30 @@ async fn a_record_without_a_height_counts_from_now() {
     assert_eq!(home.read(&op).await["status"], "in_flight");
     home.tip.store(start + 2_016, Ordering::SeqCst);
     assert_eq!(home.read(&op).await["status"], "unknown");
+}
+
+/// A chain source that answers slowly does not hold up what the app is told of
+/// an open payment, and an app that stops waiting does not cancel the read: a
+/// cancelled one can close the source for the wallet too.
+#[tokio::test]
+async fn a_slow_height_holds_up_no_answer_and_is_not_cancelled() {
+    const SLOW: std::time::Duration = std::time::Duration::from_secs(8);
+    let home = Home::new().await;
+    home.wallet.set(Mode::Held);
+    let (op, ..) = home.pay(PRICE, 5_000).await;
+    home.tip.slow_ms.store(8_000, Ordering::SeqCst);
+    let begun = home.tip.begun.load(Ordering::SeqCst);
+    let gone = tokio::time::timeout(std::time::Duration::from_millis(500), home.read(&op)).await;
+    assert!(gone.is_err(), "the app went away while the height was read");
+    assert_eq!(home.tip.begun.load(Ordering::SeqCst), begun + 1);
+
+    let asked = tokio::time::Instant::now();
+    let result = home.read(&op).await;
+    assert!(asked.elapsed() < SLOW / 2, "answered after {:?}", asked.elapsed());
+    assert_eq!((&result["status"], &result["unknown_from"]), (&json!("in_flight"), &json!(null)), "{result}");
+    tokio::time::sleep(SLOW).await;
+    assert_eq!(home.tip.begun.load(Ordering::SeqCst), begun + 1, "one read for both");
+    assert_eq!(home.tip.ended.load(Ordering::SeqCst), begun + 1, "it came to its end");
 }
 
 /// A payment that ended as unknown and settled after all counts for the limits

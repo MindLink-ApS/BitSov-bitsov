@@ -1,13 +1,14 @@
-//! The block height that `/health` and `/status` show.
+//! The block height that `/health` and `/status` show, and that tells how long
+//! an approved payment without an outcome has waited.
 //!
-//! Both answer within a second. A source can take longer than that, so the
+//! They answer within a second. A source can take longer than that, so the
 //! read is a task of its own and the limit is on waiting for it only. The task
 //! ends by itself and leaves its header in the chain provider's cache, where
 //! the next poll finds it. Cancelling the read instead would start it over with
 //! every poll, and a cancelled first request after a 429 closes the source for
 //! wallet and Lightning sync as well (`esplora_client::rate_limit`).
 //!
-//! Display only. Payments read the tip themselves.
+//! Nothing is priced, signed or sent on this height: that reads the tip itself.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
