@@ -133,7 +133,7 @@ pub struct BitcoindProvider {
     network: Option<NetworkGate>,
     /// Unconfirmed transactions that recovery has read and that pay none of its
     /// scripts. A real mempool is large; only new ones are read at the next pass.
-    pub(crate) strangers: std::sync::Mutex<std::collections::HashSet<String>>,
+    pub(crate) strangers: std::sync::Mutex<crate::recovery::Strangers>,
 }
 
 /// For `scantxoutset`, which only recovery on the owner's console asks for,

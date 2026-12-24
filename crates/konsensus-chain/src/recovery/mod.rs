@@ -4,6 +4,7 @@ mod coins;
 mod electrum;
 mod esplora;
 pub use bitcoind::{WalletCoin, WalletCoins};
+pub(crate) use coins::Strangers;
 
 use async_trait::async_trait;
 use bitcoin::{Transaction, Txid};
@@ -32,6 +33,12 @@ pub trait RecoveryChain: Scanner<Error = ChainError> + Send + Sync {
         output: &FoundOutput,
     ) -> Result<Option<ChainTransaction>, ChainError> {
         self.transaction(output.outpoint.txid).await
+    }
+    /// Confirmations of exactly this output while it is unspent, from a source that
+    /// can tell without the block that holds it. The id commits to the whole
+    /// transaction, so this proves it as well. `None`: spent, or not to be told so.
+    async fn unspent_depth(&self, _output: &FoundOutput) -> Result<Option<u32>, ChainError> {
+        Ok(None)
     }
     /// Includes mempool spends; fails closed on a changing tip or unknown prevout.
     async fn recheck(&self, outputs: &[FoundOutput]) -> Result<bool, ChainError>;

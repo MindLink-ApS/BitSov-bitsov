@@ -180,7 +180,7 @@ impl Scanner for BitcoindProvider {
         // First what is on its way: if it is mined meanwhile, the list of coins
         // has it, and it counts once, as confirmed.
         let wanted = scripts.iter().map(|s| s.script_pubkey.clone()).collect();
-        let known = |lock: &std::sync::Mutex<HashSet<String>>| {
+        let known = |lock: &std::sync::Mutex<coins::Strangers>| {
             std::mem::take(&mut *lock.lock().unwrap_or_else(|e| e.into_inner()))
         };
         let mut strangers = known(&self.strangers);
@@ -373,6 +373,9 @@ impl RecoveryChain for BitcoindProvider {
             // Spent, or not in a block yet.
             None => self.transaction(outpoint.txid).await,
         }
+    }
+    async fn unspent_depth(&self, output: &FoundOutput) -> Result<Option<u32>, ChainError> {
+        coins::unspent_depth(output, &mut |method, params| self.rpc(method, params)).await
     }
     async fn unconfirmed(&self, outputs: &[FoundOutput]) -> Result<bool, ChainError> {
         for output in outputs {

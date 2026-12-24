@@ -235,12 +235,31 @@ where
     }
 }
 
+/// Unconfirmed transactions already read, and the scripts that none of them pays.
+/// What pays none of a list pays none of a part of it either, and nothing else is
+/// said: the wallet's addresses and the channels' are asked in turns.
+#[derive(Default)]
+pub(crate) struct Strangers(Vec<(HashSet<ScriptBuf>, HashSet<String>)>);
+impl Strangers {
+    const LISTS: usize = 4;
+    fn to(&self, scripts: &HashSet<ScriptBuf>) -> HashSet<String> {
+        let wider = self.0.iter().filter(|(list, _)| scripts.is_subset(list));
+        wider.flat_map(|(_, ids)| ids).cloned().collect()
+    }
+    fn keep(&mut self, scripts: &HashSet<ScriptBuf>, ids: HashSet<String>) {
+        self.0.retain(|(list, _)| list != scripts);
+        self.0.push((scripts.clone(), ids));
+        if self.0.len() > Self::LISTS {
+            self.0.remove(0);
+        }
+    }
+}
+
 /// Unspent outputs of unconfirmed transactions. The list of coins has only what is
 /// in a block, and a close on its way must not be mistaken for no close.
-/// `strangers` are transactions already read that pay none of the scripts.
 pub(super) async fn unconfirmed<F, Fut>(
     scripts: &HashSet<ScriptBuf>,
-    strangers: &mut HashSet<String>,
+    known: &mut Strangers,
     rpc: &mut F,
 ) -> Result<Vec<FoundOutput>, ChainError>
 where
@@ -250,6 +269,7 @@ where
     let ids = answer(rpc("getrawmempool", json!([])).await, "getrawmempool")?;
     let ids: Vec<String> = serde_json::from_value(ids).map_err(|_| invalid())?;
     let now: HashSet<&String> = ids.iter().collect();
+    let mut strangers = known.to(scripts);
     strangers.retain(|id| now.contains(id));
     let mut found = Vec::new();
     for id in &ids {
@@ -282,6 +302,7 @@ where
             }
         }
     }
+    known.keep(scripts, strangers);
     Ok(found)
 }
 
@@ -317,7 +338,7 @@ where
         Err(_) if tip(rpc).await?.1 != tip_hash => return Err(moved()),
         Err(_) => {
             return Err(ChainError::NotAvailable(format!(
-                "{sats} sats of these words are in transaction {id} in block {height}, and this Bitcoin Core no longer has that block (pruned), so the transaction cannot be checked here. The money is NOT gone. Send it out without that check with --send-everything-to ADDRESS, or use a Bitcoin Core that has all blocks"
+                "{sats} sats of these words are in transaction {id} in block {height}, and this Bitcoin Core no longer has that block (pruned), so the transaction cannot be checked here. The money is NOT gone. Use a Bitcoin Core that has all blocks, or an Electrum server. A recovery that is not finished can also send it out without that check, with --send-everything-to ADDRESS"
             )))
         }
     };
@@ -329,6 +350,30 @@ where
         transaction,
         confirmations,
     }))
+}
+
+/// Core's list of unspent coins names the depth, also on a pruned Core.
+pub(super) async fn unspent_depth<F, Fut>(
+    output: &FoundOutput,
+    rpc: &mut F,
+) -> Result<Option<u32>, ChainError>
+where
+    F: FnMut(&'static str, Value) -> Fut,
+    Fut: Future<Output = Reply>,
+{
+    let asked = json!([
+        output.outpoint.txid.to_string(),
+        output.outpoint.vout,
+        false
+    ]);
+    let live = answer(rpc("gettxout", asked).await, "gettxout")?;
+    if live.is_null() {
+        return Ok(None);
+    }
+    if txout(&live)? != output.txout {
+        return Err(invalid());
+    }
+    Ok(Some(number(&live["confirmations"])?))
 }
 
 /// Height and hash of the active chain's tip. A header can be a moment ahead of

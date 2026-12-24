@@ -328,6 +328,18 @@ async fn a_close_of_any_age_is_read_from_its_own_block_without_an_index() {
     for part in ["80000 sats", "block 1,", "NOT gone", "--send-everything-to"] {
         assert!(error.contains(part), "{error}");
     }
+    // Its depth is still known, and that proves this output.
+    let output = |sats| FoundOutput {
+        outpoint: coin(&close),
+        txout: TxOut {
+            value: Amount::from_sat(sats),
+            ..close.output[0].clone()
+        },
+        confirmations: 0,
+    };
+    let depth = unspent_depth(&output(80_000), &mut rpc).await.unwrap();
+    assert_eq!(depth, Some(401));
+    assert!(unspent_depth(&output(80_001), &mut rpc).await.is_err());
     // Spent or unknown: not an error, the caller asks in another way.
     let nothing = OutPoint::new(close.compute_txid(), 3);
     assert!(maker(nothing, 1, &mut rpc).await.unwrap().is_none());
@@ -342,7 +354,7 @@ async fn a_close_in_no_block_yet_is_seen_and_strangers_are_read_once() {
     // An unconfirmed output that is itself spent already is not there to wait for.
     core.mempool.insert(coin(&gone));
     let scripts = (1..=9).map(script).collect();
-    let mut strangers = HashSet::new();
+    let mut strangers = Default::default();
     let core = std::cell::RefCell::new(core);
     let mut rpc = |method, params| {
         let reply = core.borrow_mut().answer(method, params);
@@ -355,8 +367,40 @@ async fn a_close_in_no_block_yet_is_seen_and_strangers_are_read_once() {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].outpoint, coin(&close));
         assert_eq!(found[0].confirmations, 0);
-        assert_eq!(strangers.len(), 1);
         // Three transactions at first, then only the two that matter.
         assert_eq!(core.borrow().asked["getrawtransaction"], 1 + 2 * pass);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_look_at_other_scripts_does_not_hide_a_close_on_its_way() {
+    let mut core = Core::default();
+    core.mine(vec![]);
+    let close = pay(None, 9, 80_000);
+    core.pending = vec![close.clone(), pay(None, 77, 5)];
+    let core = std::cell::RefCell::new(core);
+    let mut rpc = |method, params| {
+        let reply = core.borrow_mut().answer(method, params);
+        async move { Ok(reply) }
+    };
+    let mut strangers = Default::default();
+    let (wallet, channels): (HashSet<_>, HashSet<_>) =
+        ((1..=4).map(script).collect(), (5..=9).map(script).collect());
+    // First the wallet's own addresses, then the channels', as `recover` does.
+    for _ in 0..3 {
+        let coins = unconfirmed(&wallet, &mut strangers, &mut rpc)
+            .await
+            .unwrap();
+        assert!(coins.is_empty());
+        let found = unconfirmed(&channels, &mut strangers, &mut rpc)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1, "the close is on its way");
+        // Only some of the channels: what paid none of all pays none of these.
+        let some = [script(9)].into_iter().collect();
+        let found = unconfirmed(&some, &mut strangers, &mut rpc).await.unwrap();
+        assert_eq!(found.len(), 1);
+    }
+    // Each stranger once for each of the two lists, the close again at every look.
+    assert_eq!(core.borrow().asked["getrawtransaction"], 2 + 2 + 1 + 4);
 }
