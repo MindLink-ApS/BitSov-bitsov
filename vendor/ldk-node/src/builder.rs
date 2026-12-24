@@ -1830,9 +1830,10 @@ fn build_with_store_internal(
 		Arc::clone(&runtime),
 	);
 
+	let sweep_fees = Arc::new(fee_estimator.for_sweeper());
 	let output_sweeper = match io::utils::read_output_sweeper(
 		Arc::clone(&tx_broadcaster),
-		Arc::clone(&fee_estimator),
+		Arc::clone(&sweep_fees),
 		Arc::clone(&chain_source),
 		Arc::clone(&keys_manager),
 		Arc::clone(&kv_store),
@@ -1844,7 +1845,7 @@ fn build_with_store_internal(
 				Arc::new(OutputSweeper::new(
 					channel_manager.current_best_block(),
 					Arc::clone(&tx_broadcaster),
-					Arc::clone(&fee_estimator),
+					Arc::clone(&sweep_fees),
 					Some(Arc::clone(&chain_source)),
 					Arc::clone(&keys_manager),
 					Arc::clone(&keys_manager),

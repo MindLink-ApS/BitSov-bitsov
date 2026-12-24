@@ -5,7 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-mod bitcoind;
+pub(crate) mod bitcoind;
 mod bitcoind_rpc_auth;
 mod electrum;
 mod esplora;

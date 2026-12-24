@@ -154,6 +154,7 @@ use lightning::ln::funding::SpliceContribution;
 use lightning::ln::msgs::SocketAddress;
 use lightning::routing::gossip::NodeAlias;
 use lightning::util::persist::KVStoreSync;
+use lightning::util::sweep::OutputSpendStatus;
 use lightning_background_processor::process_events_async;
 use liquidity::{LSPS1Liquidity, LiquiditySource};
 use logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
@@ -222,7 +223,7 @@ pub struct Node {
 }
 
 pub use fee_estimator::DEFAULT_MAX_FEE_RATE_SAT_PER_VB;
-pub use wallet::{LocalSpendReservation, OnchainSend};
+pub use wallet::{LocalSpendReservation, OnchainSend, MAX_FEE_SHARE_OF_AMOUNT};
 
 impl Node {
 	/// Current LDK cooperative-close fee estimates (minimum, normal), in sat/vB.
@@ -1353,9 +1354,9 @@ impl Node {
 		if !*self.is_running.read().unwrap() {
 			return Err(Error::NotRunning);
 		}
-		// The rate is fixed and checked here, before any peer is dialed. It cannot
-		// change while the peer negotiates.
-		let funding_policy = match funding_policy {
+		// The rate and the fee are fixed and checked here, before any peer is dialed. They
+		// cannot change while the peer negotiates.
+		let mut funding_policy = match funding_policy {
 			Some(policy) => policy,
 			None => funding::FundingPolicy::new(
 				funding::FundingPriority::Normal,
@@ -1363,6 +1364,19 @@ impl Node {
 				None,
 			)?,
 		};
+		let fee_sats = self.funding_fee_sats(channel_amount_sats, &funding_policy)?;
+		if funding_policy.max_fee_sats.is_none() {
+			// Without the owner's own limit, the same share as for a send.
+			let limit_sats = channel_amount_sats / MAX_FEE_SHARE_OF_AMOUNT;
+			if fee_sats > limit_sats {
+				return Err(Error::OnchainFeeAboveLimit {
+					fee_sats,
+					sat_per_vb: funding_policy.estimated_fee_rate_sat_per_kwu().div_ceil(250),
+					limit_sats,
+				});
+			}
+			funding_policy.max_fee_sats = Some(limit_sats);
+		}
 
 		let peer_info = PeerInfo { node_id, address };
 
@@ -1377,7 +1391,10 @@ impl Node {
 		})?;
 
 		// Check funds availability after connection (includes anchor reserve calculation)
-		self.check_sufficient_funds_for_channel(channel_amount_sats, &node_id)?;
+		self.check_sufficient_funds_for_channel(
+			channel_amount_sats.saturating_add(fee_sats),
+			&node_id,
+		)?;
 
 		let mut user_config = default_user_config(&self.config);
 		user_config.channel_handshake_config.announce_for_forwarding = announce_for_forwarding;
@@ -1452,6 +1469,24 @@ impl Node {
 	) -> Result<funding::FundingPolicy, Error> {
 		let rate = self.fee_estimator.funding_rate(priority.target())?;
 		funding::FundingPolicy::new(priority, rate, max_fee_sats)
+	}
+
+	/// The exact miner fee of opening a channel of `amount_sats` with the wallet's coins as
+	/// they are now. Nothing is signed or reserved.
+	pub fn funding_fee_sats(
+		&self,
+		amount_sats: u64,
+		policy: &funding::FundingPolicy,
+	) -> Result<u64, Error> {
+		self.wallet.funding_fee_sats(amount_sats, policy.fee_rate)
+	}
+
+	/// Why the coins of a closed channel are not in the wallet yet, when a fee holds them.
+	pub fn closed_channel_sweep_note(&self) -> Option<String> {
+		let waiting = self.output_sweeper.tracked_spendable_outputs().iter().any(|output| {
+			!matches!(output.status, OutputSpendStatus::PendingThresholdConfirmations { .. })
+		});
+		self.fee_estimator.sweep_note().filter(|_| waiting)
 	}
 
 	/// The rate and cap pinned when this node opened the channel.

@@ -138,7 +138,8 @@ pub enum Error {
 		fee_sats: u64,
 		/// The rate it was built at, rounded up.
 		sat_per_vb: u64,
-		/// The owner's limit, or one tenth of the amount without one.
+		/// The owner's limit, or one tenth of the amount without one. Zero for a rate the
+		/// owner named above the ceiling without a limit.
 		limit_sats: u64,
 	},
 	/// A payment with the given hash has already been initiated.
@@ -224,7 +225,8 @@ impl fmt::Display for Error {
 			Self::FundingFeeCapExceeded => write!(f, "Funding fee exceeds max_funding_fee_sats; no funding transaction signed."),
 			// 141 vbytes: one input, the recipient and change.
 			Self::FeeRateAboveCeiling { sat_per_vb, ceiling_sat_per_vb } => write!(f, "The chain source's fee estimate is {} sat/vB, about {} sats for a small transaction. That is above this node's ceiling of {} sat/vB, so nothing was signed.", sat_per_vb, sat_per_vb.saturating_mul(141), ceiling_sat_per_vb),
-			Self::OnchainFeeAboveLimit { fee_sats, sat_per_vb, limit_sats } => write!(f, "The miner fee would be {} sats ({} sat/vB), above the {} sats allowed for this send, so nothing was signed.", fee_sats, sat_per_vb, limit_sats),
+			Self::OnchainFeeAboveLimit { fee_sats, sat_per_vb, limit_sats: 0 } => write!(f, "The miner fee would be {} sats ({} sat/vB), and paying that needs a fee limit of your own, so nothing was signed.", fee_sats, sat_per_vb),
+			Self::OnchainFeeAboveLimit { fee_sats, sat_per_vb, limit_sats } => write!(f, "The miner fee would be {} sats ({} sat/vB), above the {} sats allowed, so nothing was signed.", fee_sats, sat_per_vb, limit_sats),
 			Self::InvalidFeeRate => write!(f, "The given fee rate is invalid."),
 			Self::DuplicatePayment => {
 				write!(f, "A payment with the given hash has already been initiated.")

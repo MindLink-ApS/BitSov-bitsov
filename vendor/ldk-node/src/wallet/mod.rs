@@ -79,8 +79,9 @@ enum Abandoner {
 	Rollback,
 }
 
-/// Without the owner's own limit, a send pays at most one tenth of its amount in fees.
-const MAX_FEE_SHARE_OF_AMOUNT: u64 = 10;
+/// Without the owner's own limit, a send or a channel open pays at most one tenth of its
+/// amount in fees.
+pub const MAX_FEE_SHARE_OF_AMOUNT: u64 = 10;
 
 /// What an on-chain send cost, or would cost.
 #[derive(Clone, Copy, Debug)]
@@ -110,6 +111,7 @@ pub(crate) mod ser;
 pub(crate) struct Wallet {
 	local_spends: Mutex<local_spends::LocalSpends>,
 	pub(crate) operation_lock: Arc<tokio::sync::Mutex<()>>,
+	bump_selection: Mutex<bump::BumpSelection>,
 	// A BDK on-chain wallet.
 	inner: Mutex<PersistedWallet<KVStoreWalletPersister>>,
 	persister: Mutex<KVStoreWalletPersister>,
@@ -151,6 +153,7 @@ impl Wallet {
 			logger,
 			local_spends: Mutex::new(local_spends),
 			operation_lock: Arc::new(tokio::sync::Mutex::new(())),
+			bump_selection: Mutex::new(bump::BumpSelection::default()),
 		};
 		for (txid, quiet_at) in deadlines {
 			wallet.broadcaster.arm_local_spend(txid, quiet_at);
@@ -380,6 +383,25 @@ impl Wallet {
 				locktime,
 			),
 		}
+	}
+
+	/// The exact fee of a channel's funding transaction at `fee_rate`. Every funding script is
+	/// a P2WSH, so the size does not depend on the peer.
+	#[allow(deprecated)]
+	pub(crate) fn funding_fee_sats(
+		&self,
+		amount_sats: u64,
+		fee_rate: FeeRate,
+	) -> Result<u64, Error> {
+		let mut locked_wallet = self.inner.lock().unwrap();
+		let unavailable = self.local_spends.lock().unwrap().unavailable();
+		let mut tx_builder = locked_wallet.build_tx();
+		tx_builder.unspendable(unavailable);
+		let script = ScriptBuf::new().to_p2wsh();
+		tx_builder.add_recipient(script, Amount::from_sat(amount_sats)).fee_rate(fee_rate);
+		let psbt = tx_builder.finish()?;
+		locked_wallet.cancel_tx(&psbt.unsigned_tx);
+		Ok(psbt.fee().map_err(|_| Error::OnchainTxCreationFailed)?.to_sat())
 	}
 
 	#[allow(deprecated)]
@@ -1101,7 +1123,14 @@ impl Wallet {
 				.filter(|out| out.script_pubkey == script)
 				.map(|out| out.value.to_sat())
 				.sum();
-			let allowed_fee_sats = max_fee_sats.unwrap_or(sent_sats / MAX_FEE_SHARE_OF_AMOUNT);
+			// A named rate above the ceiling is a mistake until the owner names the fee too:
+			// on a large amount one tenth would not stop it.
+			let limit_sats = if self.fee_estimator.is_above_ceiling(fee_rate) {
+				0
+			} else {
+				sent_sats / MAX_FEE_SHARE_OF_AMOUNT
+			};
+			let allowed_fee_sats = max_fee_sats.unwrap_or(limit_sats);
 			// A preview shows a fee that a send would refuse only for its share.
 			if fee_sats > allowed_fee_sats && !(preview && max_fee_sats.is_none()) {
 				locked_wallet.cancel_tx(&psbt.unsigned_tx);
@@ -1597,6 +1626,7 @@ impl NodeSigner for WalletKeysManager {
 
 impl OutputSpender for WalletKeysManager {
 	/// See [`KeysManager::spend_spendable_outputs`] for documentation on this method.
+	/// Only the output sweeper calls it, and tries again after an error.
 	fn spend_spendable_outputs(
 		&self,
 		descriptors: &[&SpendableOutputDescriptor],
@@ -1606,14 +1636,40 @@ impl OutputSpender for WalletKeysManager {
 		locktime: Option<LockTime>,
 		secp_ctx: &Secp256k1<All>,
 	) -> Result<Transaction, ()> {
-		self.inner.spend_spendable_outputs(
+		let tx = self.inner.spend_spendable_outputs(
 			descriptors,
 			outputs,
 			change_destination_script,
 			feerate_sat_per_1000_weight,
 			locktime,
 			secp_ctx,
-		)
+		);
+		let value_sats: u64 = descriptors
+			.iter()
+			.map(|descriptor| match descriptor {
+				SpendableOutputDescriptor::StaticOutput { output, .. } => output.value.to_sat(),
+				SpendableOutputDescriptor::DelayedPaymentOutput(d) => d.output.value.to_sat(),
+				SpendableOutputDescriptor::StaticPaymentOutput(d) => d.output.value.to_sat(),
+			})
+			.sum();
+		// No transaction at all: the fee would take everything.
+		let swept_sats = tx.as_ref().map_or(0, |tx| {
+			tx.output.iter().map(|output| output.value.to_sat()).sum()
+		});
+		let fee_sats = value_sats.saturating_sub(swept_sats);
+		let fine = self.wallet.fee_estimator.sweep_may_pay(
+			value_sats,
+			fee_sats,
+			feerate_sat_per_1000_weight,
+		);
+		if fine && tx.is_err() {
+			log_error!(self.logger, "Failed to build the sweep of a closed channel's coins.");
+		}
+		// An owner who is moving the node waits for these coins: do not hold them.
+		if !fine && !self.wallet.config.cooperative_close_only {
+			return Err(());
+		}
+		tx
 	}
 }
 
