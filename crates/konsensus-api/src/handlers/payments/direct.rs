@@ -852,6 +852,8 @@ async fn settle_briefly(
             .max(Duration::from_millis(50));
         if let Ok(Ok(details)) = tokio::time::timeout(
             remaining,
+            // Asked directly: the wallet has answered about this payment, so
+            // what it says is of it (`once::status` is for all others).
             state.lightning.get_payment_status(&latest.payment_hash),
         )
         .await
