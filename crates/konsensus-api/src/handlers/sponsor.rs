@@ -339,6 +339,12 @@ fn save(dir: &Path, ledger: &Ledger) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// The payment hash of every gift that may have been sent.
+pub(crate) fn gift_hashes(state: &AppState) -> Result<Vec<String>, ApiError> {
+    let Some(dir) = state.data_dir.as_ref().map(|dir| dir.join("sponsor")) else { return Ok(Vec::new()) };
+    Ok(load(&dir)?.kits.into_iter().filter_map(|kit| kit.candidate.map(|c| c.payment_hash)).collect())
+}
+
 /// What the kits say of a gift paid with `payment_hash` that has not failed,
 /// leaving out the kit `own`.
 pub(crate) fn sent(state: &AppState, payment_hash: &str, own: Option<&str>) -> Result<Option<super::payments::once::Sent>, ApiError> {
@@ -689,9 +695,10 @@ pub(crate) async fn approve_owner(
     // timestamps). Sponsor gifts only dispatch fresh invoices. Persist the
     // proof before calling the backend so failure reconciliation survives a
     // process restart. Lookup errors other than absence fail before dispatch.
-    let paid_before = super::payments::once::check(
+    let paid_before = super::payments::once::take(
         &state, &candidate.payment_hash, super::payments::once::Payer::Sponsor(&body.intro_id),
-    ).await;
+    ).await.map(drop);
+    let claimed = paid_before.is_ok();
     let preflight = match state.lightning.get_payment_status(&candidate.payment_hash).await {
         _ if paid_before.is_err() => Err(LightningError::PaymentNotDispatched(
             paid_before.err().map(|e| e.to_string()).unwrap_or_default(),
@@ -720,6 +727,9 @@ pub(crate) async fn approve_owner(
         Err(ApiError::BudgetExceeded(e)) => Err(LightningError::PaymentNotDispatched(e.to_string())),
         Err(e) => Err(LightningError::Backend(e.to_string())),
     };
+    if claimed && matches!(paid, Err(LightningError::PaymentNotDispatched(_) | LightningError::NotReady)) {
+        super::payments::once::release(&state, &candidate.payment_hash).await;
+    }
     let outcome = with_ledger(&state, |ledger, now| {
         let kit = ledger.kit_mut(&body.intro_id)?;
         record_outcome(kit, &paid, now, true);

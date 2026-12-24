@@ -117,6 +117,11 @@ pub(super) fn invoice_hash(row: &ChannelOpenOperation) -> Option<String> {
     Some(invoice.payment_hash().to_string())
 }
 
+/// Whether `id` is the key of an invoice payment in this ledger.
+pub(super) fn is_key(id: &str) -> bool {
+    id.starts_with("pay:") || id.starts_with("pay_approved:")
+}
+
 /// What a row says of its payment, or `None` if it is final and failed. A row
 /// that cannot be read may have been paid.
 pub(super) fn sent(row: &ChannelOpenOperation) -> Option<super::once::Sent> {
@@ -303,18 +308,16 @@ where
         return replay(state, row, &ident, &op, &hash).await;
     }
     let pending = ChannelOpenOperation::pending(ident.key.clone(), hash.clone(), request);
-    // One invoice is paid once, whoever asks: looked up in every record the box
-    // has, and written among them, before another request can look.
-    let one_at_a_time = state.message_runtime.invoice_payments.lock().await;
+    // One invoice is paid once, whoever asks: looked for in every record the box
+    // has, and claimed, before another payment can look.
+    let mut turn = None;
     if let Some(invoice) = op.payment_hash.as_deref() {
-        let payer = match route {
-            "pay_approved" => super::once::Payer::Approved(Some(&ident.key)),
-            _ => super::once::Payer::Direct(&ident.key),
-        };
-        if let Err(refused) = super::once::check(state, invoice, payer).await {
-            return Err(caller.same_grant_paid(state, invoice).unwrap_or(refused).with_routing_fee(op.max_routing_fee_msat));
+        match super::once::take(state, invoice, super::once::Payer::Direct(&ident.key)).await {
+            Ok(claimed) => turn = Some(claimed),
+            Err(refused) => {
+                return Err(caller.same_grant_paid(state, invoice).unwrap_or(refused).with_routing_fee(op.max_routing_fee_msat));
+            }
         }
-        super::once::note(state, invoice, &ident.key).await?;
     }
     if !state
         .storage
@@ -328,16 +331,17 @@ where
             .await
             .map_err(storage)?
             .ok_or_else(|| storage("missing operation after duplicate insert"))?;
+        drop(turn);
         return replay(state, row, &ident, &op, &hash).await;
     }
-    drop(one_at_a_time);
+    drop(turn);
     let cap = op.max_routing_fee_msat;
     // Only the durable insert winner reaches the budget and the backend. A
     // refusal before dispatch frees the id; anything after may have paid.
     let debit = match debit(&op) {
         Ok(debit) => debit,
         Err(error) => {
-            release(state, &ident.key).await;
+            release(state, &ident.key, op.payment_hash.as_deref()).await;
             return Err(error.with_routing_fee(cap));
         }
     };
@@ -349,7 +353,7 @@ where
         Err(error @ ApiError::BudgetExceeded(_)) => {
             // Authority was lost before the backend was polled: nothing moved.
             guard.released(&op.recipient);
-            release(state, &ident.key).await;
+            release(state, &ident.key, op.payment_hash.as_deref()).await;
             Err(error.with_routing_fee(cap))
         }
         Err(error) => {
@@ -366,7 +370,7 @@ where
         }
         Ok(Err(error @ (LightningError::PaymentNotDispatched(_) | LightningError::NotReady))) => {
             guard.released(&op.recipient);
-            release(state, &ident.key).await;
+            release(state, &ident.key, op.payment_hash.as_deref()).await;
             Err(ApiError::from(error).with_routing_fee(cap))
         }
         Ok(Err(error)) => {
@@ -671,7 +675,11 @@ pub(super) async fn terminal_outgoing(state: &AppState, payment_hash: &str) -> O
 
 /// Free an id after a proven non-dispatch. Not retried: after an ambiguous
 /// acknowledgement another request may already own a new pending row.
-async fn release(state: &AppState, key: &str) {
+async fn release(state: &AppState, key: &str, invoice: Option<&str>) {
+    // First: while the row stands nobody else can have claimed the invoice.
+    if let Some(hash) = invoice {
+        super::once::release(state, hash).await;
+    }
     if let Err(error) = state
         .storage
         .delete_pending_channel_open_operation(key)

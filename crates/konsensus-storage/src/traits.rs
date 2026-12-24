@@ -392,9 +392,18 @@ pub trait Storage: Send + Sync {
         Ok(Vec::new())
     }
     /// Message operations that name `payment_hash` as their own payment or as
-    /// their admission's; `open_only`: own payments without an outcome.
-    async fn list_outbox_operations_by_payment(&self, _payment_hash: &str, _open_only: bool) -> Result<Vec<crate::OutboxOperation>, StorageError> {
+    /// their admission's.
+    async fn list_outbox_operations_by_payment(&self, _payment_hash: &str) -> Result<Vec<crate::OutboxOperation>, StorageError> {
         Ok(Vec::new())
+    }
+    /// Every payment hash a message operation names, and every one `sender` paid
+    /// a stored message with. May name one more than once.
+    async fn list_sent_payment_hashes(&self, _sender: &str) -> Result<Vec<String>, StorageError> {
+        Ok(Vec::new())
+    }
+    /// Whether `sender` paid a stored message with `payment_hash`.
+    async fn sent_message_paid_with(&self, _sender: &str, _payment_hash: &str) -> Result<bool, StorageError> {
+        Ok(false)
     }
     async fn delete_pending_channel_open_operation(&self, _id: &str) -> Result<bool, StorageError> {
         Err(StorageError::Unsupported("channel open operations".into()))

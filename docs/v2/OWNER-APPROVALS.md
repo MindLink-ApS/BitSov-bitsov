@@ -743,14 +743,28 @@ a second time: the record is kept for as long as the invoice can be paid, and at
 least 30 days.
 
 **One invoice, one payment, by any route.** Before the box hands an invoice to the
-wallet it looks for the payment hash in all its own records: approved payments,
-`POST /payments/pay`, messages and admissions, and sponsor gifts. One that was
+wallet it writes down the payment hash, once, and it looks for the hash in all its
+own records: approved payments, `POST /payments/pay`, messages and admissions, and
+sponsor gifts. The rule is the same for every one of them. One that was
 settled, is on its way or ended without an answer is not paid again, whoever asks,
 the owner's own key included: HTTP 409 `payment_already_made`,
 `payment_unresolved` or `payment_invoice_used`. The recipient can make a new
 invoice. A payment that is proven to have failed may be tried again, as far as the
 wallet takes the same invoice twice. A repeat under the same `request_id` answers
 from its record, as before.
+
+If one of these records cannot be read, no invoice is paid, not by a message
+either: it may be the one that says so. The answer is `payment_records_unreadable`
+and names the record. The box reads it again at the next payment, so nothing has to
+be restarted once it can be read.
+
+If the box stops after it wrote the hash down and before it is sure that the wallet
+was asked, that invoice stays refused with `payment_invoice_used`, although nothing
+may have been sent: ask the recipient for a new one. The hash is given back only when
+it is proven that nothing was sent or that the payment failed.
+
+A box restored from its 24 words starts without these records. It does not know which
+invoices the lost box paid.
 
 **One total for the box.** Per ten minutes, day and week, settled payments,
 messages and calls count together, over all pairings, against the box's spend

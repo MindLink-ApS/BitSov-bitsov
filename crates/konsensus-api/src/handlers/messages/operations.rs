@@ -2384,36 +2384,48 @@ async fn drain_resolutions(state: &AppState, op: &mut OutboxOperation) -> Result
 
 type LinkedReservation = (crate::spend_budget::OperationReservationLink, Reservation);
 
-/// What message operations and the admission journal say of payments of
-/// `payment_hash` that have not failed. `open_only` looks at payments without an
-/// outcome only, and never at `own`.
+/// What messages and their operations say of payments of `payment_hash` that have not failed. `admitting` has just named it for an
+/// admission it is about to send.
 pub(crate) async fn sent_invoice(
     state: &AppState,
     payment_hash: &str,
-    open_only: bool,
-    own: Option<&str>,
+    admitting: Option<&str>,
 ) -> Result<Vec<crate::handlers::payments::once::Sent>, ApiError> {
     use crate::handlers::payments::once::Sent;
-    let rows = state.storage.list_outbox_operations_by_payment(payment_hash, open_only).await.map_err(storage)?;
     let mut sent = Vec::new();
-    for op in rows.iter().filter(|op| own != Some(op.operation_id.as_str())) {
+    for op in state.storage.list_outbox_operations_by_payment(payment_hash).await.map_err(storage)? {
         if op.payment_hash.as_deref() == Some(payment_hash) {
             // Cleared again when nothing was sent.
             sent.push(if op.settled_msat > 0 { Sent::Settled } else { Sent::Open });
         }
         if op.admission_payment_hash.as_deref() == Some(payment_hash) {
             // Named before the admission is sent, and kept when it is not.
-            if op.settled_msat > 0 || op.readmission_msat > 0 {
+            let data = recovery(&op).ok();
+            let settled = op.settled_msat > 0
+                || op.readmission_msat > 0
+                || data.as_ref().is_some_and(|data| data.admission_msat > 0);
+            if settled {
                 sent.push(Sent::Settled);
-            } else if recovery(op).map_or(true, |data| data.admission_pending) {
+            } else if admitting != Some(op.operation_id.as_str()) && data.is_none_or(|data| data.admission_pending) {
                 sent.push(Sent::Open);
             }
         }
     }
-    if !open_only {
-        sent.extend(super::admission_journal::sent(state, payment_hash)?);
+    let me = state.identity.node_id().to_hex();
+    if state.storage.sent_message_paid_with(&me, payment_hash).await.map_err(storage)? {
+        sent.push(Sent::Settled);
     }
     Ok(sent)
+}
+
+/// What the admission journal says of payments of `payment_hash`.
+pub(crate) fn sent_admission(state: &AppState, payment_hash: &str) -> Result<Vec<crate::handlers::payments::once::Sent>, ApiError> {
+    super::admission_journal::sent(state, payment_hash)
+}
+
+/// The payment hash of every admission in the journal.
+pub(crate) fn journaled_admissions(state: &AppState) -> Result<Vec<String>, ApiError> {
+    super::admission_journal::hashes(state)
 }
 
 /// Run at startup and periodically. It only queries payment status and repairs

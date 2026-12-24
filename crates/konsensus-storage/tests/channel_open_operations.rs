@@ -138,11 +138,53 @@ async fn payments_on_record_are_found_for_an_invoice() {
         op.recovery = b"{}".to_vec();
         assert!(db.insert_outbox_operation(&op).await.unwrap());
     }
-    for (open_only, expected) in [(true, vec!["open", "unknown"]), (false, vec!["admitted", "done", "open", "unknown"])] {
-        let rows = db.list_outbox_operations_by_payment("h", open_only).await.unwrap();
-        assert!(rows.iter().all(|op| op.recovery == b"{}"));
-        let mut ids: Vec<_> = rows.into_iter().map(|op| op.operation_id).collect();
-        ids.sort();
-        assert_eq!(ids, expected);
+    let rows = db.list_outbox_operations_by_payment("h").await.unwrap();
+    assert!(rows.iter().all(|op| op.recovery == b"{}"));
+    let mut ids: Vec<_> = rows.into_iter().map(|op| op.operation_id).collect();
+    ids.sort();
+    assert_eq!(ids, ["admitted", "done", "open", "unknown"]);
+
+    // Messages this box sent and paid for, not those it was paid for.
+    for (id, sender, hash) in [("1", "me", "m"), ("2", "you", "y")] {
+        sqlx::query("INSERT INTO messages (id, kind, sender, recipient_type, recipient_id, timestamp_ms, ciphertext, payment_hash, preimage, amount_msat, signature, nonce, references_json) VALUES (?, 0, ?, 'node', 'x', 1, X'00', ?, 'p', 1, 's', 'n', '[]')")
+            .bind(id).bind(sender).bind(hash)
+            .execute(db.inner().pool())
+            .await
+            .unwrap();
+    }
+    let mut hashes = db.list_sent_payment_hashes("me").await.unwrap();
+    hashes.sort();
+    hashes.dedup();
+    assert_eq!(hashes, ["h", "m", "x"]);
+    for (hash, sent) in [("m", true), ("y", false), ("h", false)] {
+        assert_eq!(db.sent_message_paid_with("me", hash).await.unwrap(), sent, "{hash}");
+    }
+}
+
+/// Two connections write the same key at the same instant: the store lets
+/// exactly one through, and says so to it alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_key_is_written_by_exactly_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("box.db");
+    let open = || SqliteStorage::open(path.to_str().unwrap());
+    let stores = [std::sync::Arc::new(open().await.unwrap()), std::sync::Arc::new(open().await.unwrap())];
+    for round in 0..25 {
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let writers: Vec<_> = (0..8)
+            .map(|n| {
+                let (db, start) = (stores[n % 2].clone(), start.clone());
+                tokio::spawn(async move {
+                    let op = ChannelOpenOperation::pending(format!("invoice:{round}"), String::new(), vec![n as u8]);
+                    start.wait().await;
+                    db.insert_channel_open_operation(&op).await.unwrap()
+                })
+            })
+            .collect();
+        let mut won = 0;
+        for writer in writers {
+            won += usize::from(writer.await.unwrap());
+        }
+        assert_eq!(won, 1);
     }
 }

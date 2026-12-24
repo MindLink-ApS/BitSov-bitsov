@@ -573,11 +573,6 @@ impl Debit {
         }
     }
 
-    /// The message operation this debit pays for, if it is journaled.
-    pub(crate) fn operation_id(&self) -> Option<&str> {
-        self.operation.as_ref().map(|op| op.id.as_str())
-    }
-
     /// Called after dispatch intent is durable. Fresh call validation and spend
     /// authority both remain serialized through the first wallet poll.
     pub(crate) async fn dispatch_message_payment<F>(&self, state: &AppState, tip: &crate::error::ObservedTip, future: F) -> Result<F::Output, ApiError>

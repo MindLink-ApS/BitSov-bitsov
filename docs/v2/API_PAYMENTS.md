@@ -39,6 +39,7 @@ Within a budget grant the id is also still consumed once, as before
 | `400` `not_dispatched` | — | Refused before anything left (fee ceiling, local validation, backend refusal). The ledger frees the id and the owner may retry it; a paired client's grant still holds the id (`409 duplicate_payment`, see [spend budget grants](../SPEND_BUDGET_GRANTS.md)), so it must use a new one. |
 | `409` `operation_mismatch` | — | The same `request_id` with different parameters. Nothing is dispatched; use a new id for a new payment. |
 | `409` with `reason` `payment_already_made`, `payment_unresolved` or `payment_invoice_used` | — | Another record of the box, from any route, says that this invoice was paid, is being paid, or may have been paid (an earlier payment ended without an answer). Nothing is dispatched, for the owner's own key either. Ask the recipient; they can make a new invoice. A payment that is proven to have failed does not count. |
+| `409` with `reason` `payment_records_unreadable` | — | A record of earlier payments cannot be read, so the box does not know whether this invoice was paid before. Nothing is dispatched. `error` names the record. Read again at the next payment; no restart is needed. A message is refused with `400` `not_dispatched` and the same `reason`. |
 | `502` | — | A positive backend failure after dispatch (`"… payment failed before settlement"`), or an ambiguous backend error. |
 | `503` `not_ready` | — | The wallet is not money-ready. Saved receipts still answer. |
 
