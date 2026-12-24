@@ -971,6 +971,41 @@ async fn a_late_settlement_of_an_unknown_payment_counts() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// An invoice whose payment ended as unknown may have been paid. It is not paid
+/// again while it can still be paid, also when the wallet knows nothing of it;
+/// another invoice is.
+#[tokio::test]
+async fn an_invoice_with_an_unknown_end_is_not_paid_again() {
+    let mut home = Home::new().await;
+    home.wallet.set(Mode::Held);
+    let invoice = home.invoice(PRICE).await;
+    // Asked for twice before the first one is signed.
+    let (_, op) = home.ask(&invoice, None).await;
+    let (_, again) = home.ask(&invoice, None).await;
+    home.mac.approve(&op).await;
+    home.wallet.set(Mode::Settles);
+    home.wallet.known.lock().unwrap().clear();
+    let now = chrono::Utc::now().timestamp();
+    // It ends as unknown: the blocks have passed, and the wallet lost it.
+    home.tip.store(TIP + 2_016, Ordering::SeqCst);
+    assert_eq!(home.read(&op).await["status"], "unknown");
+    let answer = home.mac.approve(&again).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_invoice_used"), "{}", answer.1);
+    for at in [now - 60, now - 40 * 86_400] {
+        home.edit_store(|store| store["approved_payments"][0]["outcome"] = json!({"state":"unknown","at":at}));
+        let answer = home.ask(&invoice, None).await;
+        assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_invoice_used"), "{}", answer.1);
+        assert!(answer.1["error"].as_str().unwrap().contains("ask the recipient"), "{}", answer.1);
+    }
+    assert_eq!(home.wallet.sent(), 1);
+    let (_, status, body) = home.pay(1_000, 0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The payment before it is still on record, 40 days on: its invoice lives.
+    let answer = home.ask(&invoice, None).await;
+    assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_invoice_used"), "{}", answer.1);
+    assert_eq!(home.wallet.sent(), 2);
+}
+
 /// A wallet that answers slowly that a payment is over has answered: that is
 /// its outcome, not a payment still held.
 #[tokio::test]
