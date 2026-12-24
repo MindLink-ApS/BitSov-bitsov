@@ -42,6 +42,16 @@ struct SavedLeaving {
     to: Plan,
     sweep: Sweep,
     inputs: Vec<FoundOutput>,
+    /// From a closed channel, not from the wallet.
+    #[serde(default)]
+    channel_money: bool,
+}
+/// What the owner has approved so far.
+pub struct Sent {
+    /// Some of it, here or in a sweep of the recovery, was channel money.
+    pub channel_money: bool,
+    /// Amounts sent out of the box.
+    pub sends: Vec<u64>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -266,34 +276,27 @@ impl Job {
         self.approved()
             .any(|(_, _, inputs)| inputs.iter().any(|i| i.outpoint == coin.outpoint))
     }
-    pub(super) fn save_leaving(
-        &mut self,
-        to: &Plan,
-        sweep: Sweep,
-        inputs: Vec<FoundOutput>,
-    ) -> Result<()> {
+    pub(super) fn save_leaving(&mut self, to: &Plan, send: Send) -> Result<()> {
         let mut next = self.journal.clone();
         let r = next.recovery.as_mut().ok_or("missing recovery")?;
         r.leaving.push(SavedLeaving {
             to: to.clone(),
-            sweep,
-            inputs,
+            sweep: send.sweep,
+            inputs: send.inputs,
+            channel_money: send.channel_money,
         });
         self.save(next)
     }
-    /// Amounts of the approved channel sweeps and of the sends out of the box.
-    pub fn sent_sats(&self) -> Result<(Vec<u64>, Vec<u64>)> {
+    pub fn sent(&self) -> Result<Sent> {
         let r = self.recovery();
-        Ok((
-            r.sweeps
-                .iter()
-                .map(|s| s.sweep.validate(&r.plan))
-                .collect::<Result<_>>()?,
-            r.leaving
+        Ok(Sent {
+            channel_money: !r.sweeps.is_empty() || r.leaving.iter().any(|s| s.channel_money),
+            sends: r
+                .leaving
                 .iter()
                 .map(|s| s.sweep.validate(&s.to))
                 .collect::<Result<_>>()?,
-        ))
+        })
     }
     pub fn verification(&self) -> Option<&Verification> {
         self.recovery().verification.as_ref()

@@ -3,7 +3,7 @@ use konsensus_chain::recovery::{ChainTransaction, RecoveryChain};
 use konsensus_core::traits::chain::ChainError;
 use konsensus_lightning::{
     move_home::Plan,
-    recover::{self, Job, Leaving, Progress, TooSmall},
+    recover::{self, Job, Leaving, Progress, Send, TooSmall},
 };
 use konsensus_recovery::{FoundOutput, RecoveryError, RecoveryKeys, RecoveryScript, Scanner};
 use std::sync::Mutex;
@@ -817,7 +817,28 @@ fn confirm(chain: &Chain, confirmations: u32) {
     transactions.last_mut().unwrap().confirmations = confirmations;
 }
 async fn step(job: &Job, chain: &Chain, to: &Plan) -> Leaving {
-    job.advance_leaving(chain, &WALLET, to).await.unwrap().0
+    job.advance_leaving(chain, &WALLET, &channel_keys(), to)
+        .await
+        .unwrap()
+        .0
+}
+fn channel_keys() -> RecoveryKeys {
+    RecoveryKeys::from_ldk_seed(&[9; 32]).unwrap()
+}
+/// The one transaction of a preview.
+fn only(step: Leaving) -> Send {
+    let Leaving::Preview { mut sends, .. } = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(sends.len(), 1);
+    sends.remove(0)
+}
+fn made(sweep: konsensus_lightning::move_home::Sweep, inputs: Vec<FoundOutput>) -> Send {
+    Send {
+        sweep,
+        inputs,
+        channel_money: false,
+    }
 }
 
 #[tokio::test]
@@ -829,15 +850,7 @@ async fn leaving_sends_every_coin_once_without_a_hub() {
         wallet_coin(0, 700, 10_000, 1),
     ]);
     let home = to(HOME, 2);
-    let Leaving::Preview {
-        sweep,
-        inputs,
-        too_small,
-    } = step(&job, &chain, &home).await
-    else {
-        panic!("preview")
-    };
-    assert_eq!(too_small, TooSmall::default());
+    let Send { sweep, inputs, .. } = only(step(&job, &chain, &home).await);
     assert_eq!(inputs.len(), 3);
     let tx = sweep.tx().unwrap();
     assert_eq!(sweep.validate(&home).unwrap() + sweep.fee_sats, 232_087);
@@ -849,7 +862,7 @@ async fn leaving_sends_every_coin_once_without_a_hub() {
         sweep.fee_sats
     );
     assert!(chain.sent.lock().unwrap().is_empty());
-    job.approve_leaving(&chain, &home, sweep.clone(), inputs.clone())
+    job.approve_leaving(&chain, &home, made(sweep.clone(), inputs.clone()))
         .await
         .unwrap();
     // Power cut between consent and broadcast. The owner comes back with
@@ -866,7 +879,7 @@ async fn leaving_sends_every_coin_once_without_a_hub() {
     }
     assert_eq!(*chain.sent.lock().unwrap(), vec![tx]);
     assert!(job
-        .approve_leaving(&chain, &home, sweep, inputs)
+        .approve_leaving(&chain, &home, made(sweep, inputs))
         .await
         .unwrap_err()
         .to_string()
@@ -881,14 +894,12 @@ async fn leaving_sends_every_coin_once_without_a_hub() {
         .lock()
         .unwrap()
         .push(wallet_coin(0, 8, 50_000, 1));
-    let Leaving::Preview { sweep, inputs, .. } = step(&job, &chain, &other).await else {
-        panic!("preview")
-    };
-    job.approve_leaving(&chain, &other, sweep, inputs)
+    let Send { sweep, inputs, .. } = only(step(&job, &chain, &other).await);
+    job.approve_leaving(&chain, &other, made(sweep, inputs))
         .await
         .unwrap();
     assert!(recover::ensure_normal_start(dir.path()).is_err());
-    assert_eq!(job.sent_sats().unwrap().1.len(), 2);
+    assert_eq!(job.sent().unwrap().sends.len(), 2);
 }
 
 #[tokio::test]
@@ -913,9 +924,7 @@ async fn leaving_includes_channel_money_that_was_swept_to_the_box_itself() {
         .lock()
         .unwrap()
         .push(wallet_coin(0, 5, 20_000, 9));
-    let Leaving::Preview { inputs, .. } = step(&job, &chain, &home).await else {
-        panic!("preview")
-    };
+    let Send { inputs, .. } = only(step(&job, &chain, &home).await);
     assert_eq!(inputs, vec![wallet_coin(0, 5, 20_000, 9)]);
     chain
         .refuses
@@ -938,9 +947,7 @@ async fn leaving_includes_channel_money_that_was_swept_to_the_box_itself() {
         },
         wallet_coin(1, 0, 49_695, 40),
     ]);
-    let Leaving::Preview { sweep, inputs, .. } = step(&job, &chain, &home).await else {
-        panic!("preview")
-    };
+    let Send { sweep, inputs, .. } = only(step(&job, &chain, &home).await);
     assert_eq!(inputs.len(), 2);
     assert_eq!(
         sweep.validate(&home).unwrap() + sweep.fee_sats,
@@ -953,10 +960,8 @@ async fn leaving_works_after_a_hub_test_that_never_came_and_then_ends_it() {
     let (dir, chain, mut job) = no_hub(vec![wallet_coin(0, 0, 49_695, 6)]);
     job.begin_verification("hub".into()).unwrap();
     let home = to(HOME, 2);
-    let Leaving::Preview { sweep, inputs, .. } = step(&job, &chain, &home).await else {
-        panic!("preview")
-    };
-    job.approve_leaving(&chain, &home, sweep, inputs)
+    let Send { sweep, inputs, .. } = only(step(&job, &chain, &home).await);
+    job.approve_leaving(&chain, &home, made(sweep, inputs))
         .await
         .unwrap();
     assert!(job.begin_verification("hub".into()).is_err());
@@ -968,18 +973,16 @@ async fn leaving_works_after_a_hub_test_that_never_came_and_then_ends_it() {
 async fn a_send_the_chain_refuses_is_kept_and_repeated_unchanged() {
     let (dir, chain, mut job) = no_hub(vec![wallet_coin(0, 0, 49_695, 6)]);
     let home = to(HOME, 1);
-    let Leaving::Preview { sweep, inputs, .. } = step(&job, &chain, &home).await else {
-        panic!("preview")
-    };
+    let Send { sweep, inputs, .. } = only(step(&job, &chain, &home).await);
     let approved = sweep.tx().unwrap();
-    job.approve_leaving(&chain, &home, sweep, inputs)
+    job.approve_leaving(&chain, &home, made(sweep, inputs))
         .await
         .unwrap();
     chain
         .refuses
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let error = job
-        .advance_leaving(&chain, &WALLET, &home)
+        .advance_leaving(&chain, &WALLET, &channel_keys(), &home)
         .await
         .unwrap_err()
         .to_string();
@@ -1003,11 +1006,9 @@ async fn a_send_the_chain_refuses_is_kept_and_repeated_unchanged() {
 async fn a_send_the_chain_no_longer_shows_does_not_lock_later_money() {
     let (_dir, chain, mut job) = no_hub(vec![wallet_coin(0, 0, 49_695, 6)]);
     let home = to(HOME, 2);
-    let Leaving::Preview { sweep, inputs, .. } = step(&job, &chain, &home).await else {
-        panic!("preview")
-    };
+    let Send { sweep, inputs, .. } = only(step(&job, &chain, &home).await);
     let txid = sweep.txid().unwrap();
-    job.approve_leaving(&chain, &home, sweep, inputs.clone())
+    job.approve_leaving(&chain, &home, made(sweep, inputs.clone()))
         .await
         .unwrap();
     // Weeks later, Core without a transaction index: spent, and not found. The
@@ -1015,11 +1016,11 @@ async fn a_send_the_chain_no_longer_shows_does_not_lock_later_money() {
     let mut old = inputs[0].clone();
     old.confirmations = 0;
     *chain.outputs.lock().unwrap() = vec![old, wallet_coin(0, 1, 30_000, 3)];
-    let (Leaving::Preview { inputs, .. }, unseen) =
-        job.advance_leaving(&chain, &WALLET, &home).await.unwrap()
-    else {
-        panic!("preview")
-    };
+    let (now, unseen) = job
+        .advance_leaving(&chain, &WALLET, &channel_keys(), &home)
+        .await
+        .unwrap();
+    let Send { inputs, .. } = only(now);
     assert_eq!(unseen, vec![txid]);
     assert_eq!(inputs, vec![wallet_coin(0, 1, 30_000, 3)]);
 }
@@ -1032,12 +1033,11 @@ async fn leaving_says_what_stays_and_waits_for_what_comes() {
         wallet_coin(0, 1, 682, 6),
         wallet_coin(0, 2, 7_000, 0),
     ]);
-    let Leaving::Preview {
-        inputs, too_small, ..
-    } = step(&job, &chain, &home).await
-    else {
+    let step_now = step(&job, &chain, &home).await;
+    let Leaving::Preview { too_small, .. } = step_now else {
         panic!("preview")
     };
+    let Send { inputs, .. } = only(step_now);
     assert_eq!(inputs, vec![wallet_coin(0, 0, 50_000, 6)]);
     assert_eq!(
         too_small,
@@ -1070,7 +1070,7 @@ async fn leaving_refuses_wrong_places_and_changed_coins() {
     let (dir, chain, mut job) = no_hub(vec![wallet_coin(0, 0, 49_695, 6)]);
     let own = recover::wallet_address(&WALLET, bitcoin::Network::Regtest).unwrap();
     let error = job
-        .advance_leaving(&chain, &WALLET, &to(&own.to_string(), 2))
+        .advance_leaving(&chain, &WALLET, &channel_keys(), &to(&own.to_string(), 2))
         .await
         .unwrap_err()
         .to_string();
@@ -1083,28 +1083,26 @@ async fn leaving_refuses_wrong_places_and_changed_coins() {
         ..to(HOME, 2)
     };
     assert!(job
-        .advance_leaving(&chain, &WALLET, &stranger)
+        .advance_leaving(&chain, &WALLET, &channel_keys(), &stranger)
         .await
         .is_err());
     let home = to(HOME, 2);
-    let Leaving::Preview { sweep, inputs, .. } = step(&job, &chain, &home).await else {
-        panic!("preview")
-    };
+    let Send { sweep, inputs, .. } = only(step(&job, &chain, &home).await);
     let before = std::fs::read(dir.path().join("recover.json")).unwrap();
     // Approved for one address, asked for another; a wrong fee; a gone coin.
     assert!(job
-        .approve_leaving(&chain, &to(OTHER, 2), sweep.clone(), inputs.clone())
+        .approve_leaving(&chain, &to(OTHER, 2), made(sweep.clone(), inputs.clone()))
         .await
         .is_err());
     let mut wrong_fee = sweep.clone();
     wrong_fee.fee_sats += 1;
     assert!(job
-        .approve_leaving(&chain, &home, wrong_fee, inputs.clone())
+        .approve_leaving(&chain, &home, made(wrong_fee, inputs.clone()))
         .await
         .is_err());
     chain.outputs.lock().unwrap().clear();
     assert!(job
-        .approve_leaving(&chain, &home, sweep, inputs)
+        .approve_leaving(&chain, &home, made(sweep, inputs))
         .await
         .is_err());
     assert_eq!(
@@ -1112,4 +1110,78 @@ async fn leaving_refuses_wrong_places_and_changed_coins() {
         before
     );
     assert!(chain.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn leaving_takes_closed_channel_money_that_nobody_has_swept() {
+    // The partner has closed; the recovery that would sweep it never ran.
+    let (dir, keys, chain, plan) = fixture();
+    let close = chain.outputs.lock().unwrap()[0].clone();
+    chain
+        .outputs
+        .lock()
+        .unwrap()
+        .push(wallet_coin(0, 0, 49_695, 6));
+    let mut job = Job::load_or_begin(dir.path(), plan, vec![]).unwrap();
+    let home = to(HOME, 2);
+    let Leaving::Preview { sends, .. } = step(&job, &chain, &home).await else {
+        panic!("preview")
+    };
+    let amounts: Vec<_> = sends
+        .iter()
+        .map(|s| {
+            let total = s.sweep.validate(&home).unwrap() + s.sweep.fee_sats;
+            (s.channel_money, total)
+        })
+        .collect();
+    assert_eq!(amounts, vec![(true, 90_000), (false, 49_695)]);
+    let tx = sends[0].sweep.tx().unwrap();
+    assert_eq!(tx.input[0].previous_output, close.outpoint);
+    assert_eq!(
+        tx.input[0].sequence.0, 1,
+        "an anchor output needs its one block"
+    );
+    for send in sends {
+        job.approve_leaving(&chain, &home, send).await.unwrap();
+    }
+    assert!(job.sent().unwrap().channel_money);
+    // Both go out in one pass, and a later recovery finds nothing to sweep.
+    assert!(matches!(
+        step(&job, &chain, &home).await,
+        Leaving::Confirming { .. }
+    ));
+    assert_eq!(chain.sent.lock().unwrap().len(), 2);
+    for transaction in chain.transactions.lock().unwrap().iter_mut() {
+        transaction.confirmations = 6;
+    }
+    assert!(matches!(
+        step(&job, &chain, &home).await,
+        Leaving::Empty { too_small } if too_small == TooSmall::default()
+    ));
+    assert!(matches!(
+        job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
+        Progress::WaitingForHub
+    ));
+}
+
+#[tokio::test]
+async fn channel_money_too_small_or_too_new_is_named_not_forgotten() {
+    let home = to(HOME, 50);
+    let (dir, _, chain, plan) = fixture();
+    let job = Job::load_or_begin(dir.path(), plan, vec![]).unwrap();
+    chain.outputs.lock().unwrap()[0].txout.value = Amount::from_sat(3_000);
+    assert!(matches!(
+        step(&job, &chain, &home).await,
+        Leaving::Empty {
+            too_small: TooSmall {
+                coins: 1,
+                sats: 3_000
+            }
+        }
+    ));
+    chain.outputs.lock().unwrap()[0].confirmations = 0;
+    assert!(matches!(
+        step(&job, &chain, &home).await,
+        Leaving::Unconfirmed { sats: 3_000 }
+    ));
 }

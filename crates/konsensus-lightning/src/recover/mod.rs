@@ -10,7 +10,7 @@ pub use journal::{
 use konsensus_chain::recovery::RecoveryChain;
 use konsensus_recovery::{BackupIndex, FoundOutput, RecoveryKeys, RecoveryScript};
 use std::borrow::Cow;
-pub use wallet::{show_restored_coins, Leaving, TooSmall};
+pub use wallet::{show_restored_coins, Leaving, Send, TooSmall};
 
 #[derive(Debug)]
 pub enum Progress {

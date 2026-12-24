@@ -1,5 +1,6 @@
 //! Recovery uses only public scripts and chain transactions, never channel state.
 mod bitcoind;
+mod coins;
 mod electrum;
 mod esplora;
 pub use bitcoind::{WalletCoin, WalletCoins};
@@ -78,3 +79,5 @@ mod tests {
 
 #[cfg(test)]
 mod adapters_tests;
+#[cfg(test)]
+mod coins_tests;

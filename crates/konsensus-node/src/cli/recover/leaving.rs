@@ -11,21 +11,25 @@ pub(super) async fn run(
     storage: &Path,
     mnemonic: &str,
     seed: &[u8; 64],
+    channel_keys: &RecoveryKeys,
 ) -> Result<()> {
     anyhow::ensure!(
         !job.done(),
         "recovery is complete and this box starts normally; to leave it, use konsensus move-home"
     );
     let chain = chain(&config.chain, Network::from_str(&to.network)?).await?;
-    let nothing_sent = job.sent_sats().map_err(anyhow::Error::msg)?.1.is_empty();
+    let nothing_sent = job.sent().map_err(anyhow::Error::msg)?.sends.is_empty();
     if let (Some(verification), true) = (job.verification(), nothing_sent) {
         ensure_no_new_channel(config, storage, mnemonic, &verification.store_id).await?;
     }
-    println!("Looking for all on-chain money of these words. On a real network this usually takes some minutes, on a small computer up to half an hour.");
+    if matches!(config.chain, ChainConfig::Esplora { .. }) {
+        println!("This asks your Esplora service about at least 4000 addresses each time, one request each. It learns them, and its rate limits apply.");
+    }
+    println!("Looking for all on-chain money of these words, closed channels included. On a real network this usually takes some minutes, on a small computer up to half an hour.");
     let mut told = Vec::new();
     loop {
         let (step, unseen) = job
-            .advance_leaving(chain.as_ref(), seed, &to)
+            .advance_leaving(chain.as_ref(), seed, channel_keys, &to)
             .await
             .map_err(anyhow::Error::msg)?;
         for txid in unseen
@@ -40,20 +44,26 @@ pub(super) async fn run(
         match step {
             Leaving::Confirming { txid, confirmations } => println!("Transaction {txid}: {confirmations}/6 confirmations. Waiting until it has 6."),
             Leaving::Unconfirmed { sats } => println!("{sats} sats are on their way to this box and not in a block yet. Waiting for them."),
-            Leaving::Preview { sweep, inputs, too_small } => {
-                let amount = sweep.validate(&to).map_err(anyhow::Error::msg)?;
-                let total = amount + sweep.fee_sats;
-                println!("On-chain money here: {total} sats in {} coin(s) on {}.\nYou receive {amount} sats at {}.\nFee {} sats, {:.1} % of it, at {} sat/vB. Left on this box: {} sats{}.\nTransaction {}", inputs.len(), to.network, to.destination, sweep.fee_sats, sweep.fee_sats as f64 * 100.0 / total as f64, to.fee_rate_sat_vb, too_small.sats, if too_small.coins > 0 { " that cost more to send than they are worth" } else { "" }, sweep.txid().map_err(anyhow::Error::msg)?);
-                crate::move_home_cmd::owner_confirm(&format!("SEND {amount} FEE {} TO {}", sweep.fee_sats, to.destination))?;
-                job.approve_leaving(chain.as_ref(), &to, sweep, inputs).await.map_err(anyhow::Error::msg)?;
-                println!("Approved and saved. Sending.");
+            Leaving::Preview { sends, too_small } => {
+                for send in sends {
+                    let amount = send.sweep.validate(&to).map_err(anyhow::Error::msg)?;
+                    let fee = send.sweep.fee_sats;
+                    let total = amount + fee;
+                    println!("{} here: {total} sats in {} coin(s) on {}.\nYou receive {amount} sats at {}.\nFee {fee} sats, {:.1} % of it, at {} sat/vB.\nTransaction {}", if send.channel_money { "Money of closed channels" } else { "On-chain money" }, send.inputs.len(), to.network, to.destination, fee as f64 * 100.0 / total as f64, to.fee_rate_sat_vb, send.sweep.txid().map_err(anyhow::Error::msg)?);
+                    crate::move_home_cmd::owner_confirm(&format!("SEND {amount} FEE {fee} TO {}", to.destination))?;
+                    job.approve_leaving(chain.as_ref(), &to, send).await.map_err(anyhow::Error::msg)?;
+                    println!("Approved and saved. Sending.");
+                }
+                if too_small.coins > 0 {
+                    println!("{} sats in {} coin(s) stay on this box: they cost more to send than they are worth.", too_small.sats, too_small.coins);
+                }
                 continue;
             }
             Leaving::Empty { too_small } => {
-                let (channels, sends) = job.sent_sats().map_err(anyhow::Error::msg)?;
-                println!("{} sats sent out in {} transaction(s). On-chain money left here: {} sats{}.", sends.iter().sum::<u64>(), sends.len(), too_small.sats, if too_small.coins > 0 { ", which cost more to send than they are worth at this fee rate" } else { "" });
-                if channels.is_empty() {
-                    println!("No channel money has come home through this recovery yet. If this box had channels, that money is still theirs to give back: run konsensus recover --confirm with the partners in the config and --destination {}{}.", job.plan().destination, if job.plan().fee_rate_sat_vb == 2 { String::new() } else { format!(" --fee-rate {}", job.plan().fee_rate_sat_vb) });
+                let sent = job.sent().map_err(anyhow::Error::msg)?;
+                println!("{} sats sent out in {} transaction(s). On-chain money left here: {} sats{}.", sent.sends.iter().sum::<u64>(), sent.sends.len(), too_small.sats, if too_small.coins > 0 { ", which cost more to send than they are worth at this fee rate" } else { "" });
+                if !sent.channel_money {
+                    println!("No money of closed channels was found. If this box still had channels, their partners have not closed them yet: run konsensus recover --confirm with the partners in the config and --destination {}{}.", job.plan().destination, if job.plan().fee_rate_sat_vb == 2 { String::new() } else { format!(" --fee-rate {}", job.plan().fee_rate_sat_vb) });
                 }
                 println!("Keep the words: money that arrives later can be sent with this same command. This box does not start again. To use these words in a new box, restore them into a new directory.");
                 return Ok(());

@@ -2973,6 +2973,22 @@ fn restored_coins_are_shown_whatever_their_age_and_stay_after_a_restart() {
 		// A second run, or one after a crash, changes nothing.
 		assert_eq!(node.import_restored_coins(&coins, [Some(61), None]).unwrap(), 200);
 		assert_eq!(node.list_balances().total_onchain_balance_sats, 140_000);
+		// A coin that a block the wallet passed unaware has spent: with the
+		// spending transaction it goes, without it the wallet would keep it.
+		let gone = restored_coin(&node.wallet, 5, 180, 70_000);
+		node.import_restored_coins(&[gone.clone()], [Some(61), None]).unwrap();
+		assert_eq!(node.list_balances().total_onchain_balance_sats, 210_000);
+		let mut spender = restored_coin(&node.wallet, 6, 195, 1);
+		spender.transaction.input[0].previous_output =
+			OutPoint { txid: gone.transaction.compute_txid(), vout: 0 };
+		spender.transaction.output[0].script_pubkey = move_home_destination().script_pubkey();
+		node.import_restored_coins(&[spender], [Some(61), None]).unwrap();
+		assert_eq!(node.list_balances().total_onchain_balance_sats, 140_000);
+		// Emptied or not, an address up to there is not given out again.
+		let next = node.onchain_payment().new_address().unwrap();
+		let wallet = node.wallet.inner.lock().unwrap();
+		assert_eq!(next, wallet.peek_address(KeychainKind::External, 62).address);
+		drop(wallet);
 		// A block the wallet knows differently: refuse, never lose the tip.
 		coins[1].block_hash = block_hash(1);
 		assert!(node.import_restored_coins(&coins[1..2], [None, None]).is_err());

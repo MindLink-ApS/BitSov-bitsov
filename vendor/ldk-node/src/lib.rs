@@ -242,9 +242,9 @@ impl Node {
 	pub fn import_restored_coins(
 		&self,
 		coins: &[RestoredCoin],
-		last_used: [Option<u32>; 2],
+		known: [Option<u32>; 2],
 	) -> Result<u32, NodeError> {
-		self.wallet.import_restored_coins(coins, last_used)
+		self.wallet.import_restored_coins(coins, known)
 	}
 
 	/// Prepare a signed migration drain without reserving or broadcasting it.

@@ -160,7 +160,10 @@ async fn core_scan_excludes_mempool_spends_and_rejects_changed_prevouts() {
     let outputs = chain.scan(&keys.scripts()[..1]).await.unwrap();
     assert_eq!(outputs[0].txout, tx.output[0]);
     // The same coin with all that a new wallet needs to show and spend it.
-    let coins = chain.wallet_coins(&keys.scripts()[..1]).await.unwrap();
+    let coins = chain
+        .wallet_coins(&keys.scripts()[..1], None)
+        .await
+        .unwrap();
     assert_eq!((coins.height, coins.coins.len()), (20, 1));
     assert_eq!(coins.coins[0].transaction, tx);
     assert_eq!(coins.coins[0].height, 19);
@@ -169,7 +172,7 @@ async fn core_scan_excludes_mempool_spends_and_rejects_changed_prevouts() {
     // said with the amount, never shown as less money.
     pruned.store(true, Ordering::SeqCst);
     let error = chain
-        .wallet_coins(&keys.scripts()[..1])
+        .wallet_coins(&keys.scripts()[..1], None)
         .await
         .err()
         .unwrap();

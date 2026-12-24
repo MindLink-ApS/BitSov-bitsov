@@ -905,19 +905,24 @@ async fn leave_without_a_hub(
     expected: u64,
 ) {
     use konsensus_lightning::recover::Leaving;
+    let master = Xpriv::new_master(Network::Regtest, seed).unwrap();
+    let keys = RecoveryKeys::from_ldk_seed(&master.private_key.secret_bytes()).unwrap();
     let outside = core.rpc("getnewaddress", json!([])).await;
     let outside = outside.as_str().unwrap();
     let mut job = Job::resume(storage).unwrap().unwrap();
     let to = Plan::new(job.plan().node_id.clone(), "regtest", outside, 3).unwrap();
-    let (Leaving::Preview { sweep, inputs, .. }, _) =
-        job.advance_leaving(chain, seed, &to).await.unwrap()
+    let (Leaving::Preview { mut sends, .. }, _) =
+        job.advance_leaving(chain, seed, &keys, &to).await.unwrap()
     else {
         panic!("preview")
     };
+    assert_eq!(sends.len(), 1);
+    let send = sends.remove(0);
+    let sweep = &send.sweep;
     let amount = sweep.validate(&to).unwrap();
     assert_eq!(amount + sweep.fee_sats, expected, "old and swept money");
     let txid = sweep.txid().unwrap();
-    job.approve_leaving(chain, &to, sweep, inputs)
+    job.approve_leaving(chain, &to, send)
         .await
         .unwrap();
     assert_eq!(core.rpc("getrawmempool", json!([])).await, json!([]));
@@ -925,7 +930,7 @@ async fn leave_without_a_hub(
     for (pass, depth) in [0, 0, 1, 2, 3, 4, 5].into_iter().enumerate() {
         let job = Job::resume(storage).unwrap().unwrap();
         let (Leaving::Confirming { confirmations, .. }, _) =
-            job.advance_leaving(chain, seed, &to).await.unwrap()
+            job.advance_leaving(chain, seed, &keys, &to).await.unwrap()
         else {
             panic!("confirming")
         };
@@ -938,7 +943,7 @@ async fn leave_without_a_hub(
     }
     let job = Job::resume(storage).unwrap().unwrap();
     assert!(matches!(
-        job.advance_leaving(chain, seed, &to).await.unwrap().0,
+        job.advance_leaving(chain, seed, &keys, &to).await.unwrap().0,
         Leaving::Empty { .. }
     ));
     assert!(recover::ensure_normal_start(storage).is_err());

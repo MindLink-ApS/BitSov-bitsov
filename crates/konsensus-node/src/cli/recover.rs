@@ -130,6 +130,16 @@ fn esplora_request_warning(scripts: usize, backup: bool) -> String {
     format!("Esplora recovery can cost {bound} and reveals these scripts to the configured service; rate limits apply.")
 }
 
+/// A backup whose channels are all archived has no channel money to wait for.
+/// Leaving the box does not need one: it looks at every script by itself.
+fn ensure_scripts(scripts: &[konsensus_recovery::RecoveryScript], leaving: bool) -> Result<()> {
+    anyhow::ensure!(
+        leaving || !scripts.is_empty(),
+        "backup has no active recoverable v2 channels; to send the on-chain money out, use --send-everything-to ADDRESS"
+    );
+    Ok(())
+}
+
 fn ldk_config(config: &NodeConfig, storage_dir: PathBuf, mnemonic: &str) -> Result<LdkConfig> {
     let LightningConfig::Ldk {
         network,
@@ -241,10 +251,7 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
         None
     };
     let scripts = konsensus_lightning::recover::scripts(&keys, index.as_ref());
-    anyhow::ensure!(
-        !scripts.is_empty(),
-        "backup has no active recoverable v2 channels"
-    );
+    ensure_scripts(&scripts, args.send_everything_to.is_some())?;
     let node_id =
         konsensus_lightning::move_home::node_id_from_seed(&seed).map_err(anyhow::Error::msg)?;
     let destination = args.destination.clone().unwrap_or(
@@ -292,7 +299,7 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
             Some(job) => job,
             None => Job::load_or_begin(&storage, plan, funding).map_err(anyhow::Error::msg)?,
         };
-        return leaving::run(job, to, &config, &storage, &mnemonic, &seed).await;
+        return leaving::run(job, to, &config, &storage, &mnemonic, &seed, &keys).await;
     }
     // No chain source or LDK construction in preview, including a resumed job.
     if !args.confirm {
@@ -515,6 +522,11 @@ mod tests {
             assert!(warning
                 .contains("reveals these scripts to the configured service; rate limits apply."));
         }
+    }
+    #[test]
+    fn a_backup_of_archived_channels_does_not_hold_the_onchain_money() {
+        assert!(super::ensure_scripts(&[], false).is_err());
+        super::ensure_scripts(&[], true).unwrap();
     }
     #[test]
     fn leaving_a_box_takes_an_address_and_nothing_else() {

@@ -1,7 +1,8 @@
 //! Coins of a wallet restored from its words, found outside of block sync.
 use super::*;
 
-/// A confirmed transaction that pays a restored wallet, and its block.
+/// A confirmed transaction that pays a restored wallet, or spends a coin that was
+/// imported before, and its block.
 #[derive(Debug, Clone)]
 pub struct RestoredCoin {
 	/// The full transaction. The caller has checked its id.
@@ -19,8 +20,9 @@ impl Wallet {
 	/// meets older coins. This adds them with their blocks. The wallet's tip does
 	/// not move: block sync goes on where it was, and brings every block above it.
 	///
-	/// `last_used` is the highest receive and change index known to be in use.
-	/// Addresses up to there are watched from now on.
+	/// Receive and change addresses up to `known` count as given out: they are
+	/// watched from now on, and new receive addresses begin after them. Change goes
+	/// to the lowest address without a transaction here, as in any wallet.
 	///
 	/// Coins above the wallet's tip are left to block sync. The returned height is
 	/// that tip. If it is above the height at which the coins were listed, blocks
@@ -28,14 +30,14 @@ impl Wallet {
 	pub(crate) fn import_restored_coins(
 		&self,
 		coins: &[RestoredCoin],
-		last_used: [Option<u32>; 2],
+		known: [Option<u32>; 2],
 	) -> Result<u32, Error> {
 		let mut wallet = self.inner.lock().unwrap();
 		let mut chain = wallet.latest_checkpoint();
 		let tip = chain.height();
 		let mut update = Update::default();
 		for (keychain, index) in
-			[KeychainKind::External, KeychainKind::Internal].into_iter().zip(last_used)
+			[KeychainKind::External, KeychainKind::Internal].into_iter().zip(known)
 		{
 			if let Some(index) = index {
 				update.last_active_indices.insert(keychain, index);
