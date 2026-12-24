@@ -136,12 +136,14 @@ connect a Core with all blocks, or an Electrum server, and run it again.
 With Electrum or Esplora the wallet reads the history of its addresses. A box
 gives out a new address at every request, so many in a row can be unused. The
 first reading of a recovered wallet goes on past 1,000 unused addresses, not 20
-as in a new one. On Esplora that is one request for each address.
+as in a new one. On Esplora that is one request for each address. If the look at
+the start had to go further to find all coins, the wallet looks as far.
 It comes also if the box was first connected to another source, or was recovered
 by a release that looked past 20 only: then once, at the first sync after the
 update. While it runs, `recover` says every minute how far it is. An amount
-smaller than the one said at the start is never shown as the truth; `recover`
-stops there and says so.
+smaller than the one said at the start is never shown as the truth: `recover`
+reads all addresses once more, and stops there and says so if some is still
+missing.
 
 Whatever the source, `recover --confirm` begins by saying how much on-chain
 money the words own, before anything about channels.

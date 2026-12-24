@@ -87,6 +87,7 @@ pub(crate) const WALLET_SYNC_INTERVAL_MINIMUM_SECS: u64 = 10;
 pub(crate) const BDK_WALLET_SYNC_TIMEOUT_SECS: u64 = 20;
 
 // The same for the one wide scan of a restored wallet: thousands of requests on Esplora.
+// For each 1,000 addresses of the gap.
 pub(crate) const RESTORED_WALLET_SCAN_TIMEOUT_SECS: u64 = 30 * 60;
 
 // The timeout after which we abort a wallet syncing operation.
@@ -242,7 +243,10 @@ impl Config {
 	/// Unused addresses in a row that end the first scan, and its time limit.
 	pub(crate) fn first_scan(&self) -> (usize, u64) {
 		match self.restored_wallet_gap {
-			Some(gap) => (gap, RESTORED_WALLET_SCAN_TIMEOUT_SECS),
+			Some(gap) => {
+				let thousands = (gap as u64).div_ceil(1000).max(1);
+				(gap, thousands * RESTORED_WALLET_SCAN_TIMEOUT_SECS)
+			},
 			None => (BDK_CLIENT_STOP_GAP, BDK_WALLET_SYNC_TIMEOUT_SECS),
 		}
 	}

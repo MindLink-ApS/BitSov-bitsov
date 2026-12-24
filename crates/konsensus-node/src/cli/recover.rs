@@ -11,7 +11,7 @@ use konsensus_chain::recovery::RecoveryChain;
 use konsensus_core::traits::{chain::TrustLevel, lightning::LightningProvider};
 use konsensus_lightning::{
     move_home::Plan,
-    recover::{Job, Late, Progress},
+    recover::{Job, Late, OnchainMoney, Progress},
     LdkConfig, LdkProvider,
 };
 use konsensus_recovery::{BackupIndex, RecoveryKeys, MAX_BACKUP_BYTES};
@@ -136,8 +136,8 @@ fn esplora_request_warning(scripts: usize, backup: bool) -> String {
 struct Words<'a> {
     keys: &'a RecoveryKeys,
     scripts: &'a [konsensus_recovery::RecoveryScript],
-    /// On-chain sats that the look at the start found. `None`: it could not be read.
-    owned: Option<u64>,
+    /// What the look at the start found. `None`: it could not be read.
+    owned: Option<OnchainMoney>,
 }
 
 /// Says once a minute that a long read goes on, until it is dropped.
@@ -165,11 +165,11 @@ impl StillReading {
 fn still_reading(minutes: u64, how_far: &str) -> String {
     format!("Still reading after {minutes} min: {how_far}. This only reads. Nothing is sent, and no money is lost meanwhile. If it is cut off, the next run begins this reading again.")
 }
-fn scan_position(position: Option<(bool, u32)>) -> String {
+fn scan_position(position: Option<(bool, u32)>, gap: usize) -> String {
     match position {
         None => "the reading of the wallet's addresses has not begun yet".into(),
         Some((change, number)) => format!(
-            "it is at {} address number {number}, and looks at 1000 or more of the receive addresses, then at as many change addresses",
+            "it is at {} address number {number}, and looks at {gap} or more of the receive addresses, then at as many change addresses",
             if change { "change" } else { "receive" }
         ),
     }
@@ -182,6 +182,10 @@ fn wallet_amount(shown: u64, owned: Option<u64>) -> Result<String> {
         Some(_) => Ok(format!("This box shows {shown} sats on-chain now.")),
         None => Ok(format!("This box shows {shown} sats on-chain now. The look at the start did not succeed, so this amount is not checked against it.")),
     }
+}
+/// A sweep that cannot go out now. The close it spends has left its block.
+fn sweep_waits(txid: &str, parent: &str) -> String {
+    format!("Sweep {txid} is approved and saved, but NOT sent yet. It spends money of the closed channel {parent}, which is in no block now. It is sent as soon as that is in a block. Waiting for it.")
 }
 
 /// How long a recovery from words alone looks for the close of a partner that it
@@ -221,18 +225,31 @@ async fn collect_late(
 ) -> Result<bool> {
     println!("Looking for channels that closed later.");
     loop {
-        if let Some(progress) = job.resume_sweeps(chain).await.map_err(anyhow::Error::msg)? {
+        let progress = job.resume_sweeps(chain).await.map_err(anyhow::Error::msg)?;
+        let waits = match &progress {
+            Some(Progress::WaitsFor { txid, parent }) => {
+                println!("{}", sweep_waits(txid, parent));
+                true
+            }
+            _ => false,
+        };
+        if let (Some(progress), false) = (&progress, waits) {
             println!("Approved sweep: {progress:?}");
         } else {
+            // A sweep that waits does not hold back the money of other channels,
+            // but this is not finished before it has arrived.
             match job
                 .late_closes(chain, keys, scripts)
                 .await
                 .map_err(anyhow::Error::msg)?
             {
+                Late::Nothing if waits => {}
                 Late::Nothing => return Ok(true),
                 Late::TooSmall { sats } => {
                     println!("{sats} sats of a closed channel cost more to send than they are worth. They stay.");
-                    return Ok(true);
+                    if !waits {
+                        return Ok(true);
+                    }
                 }
                 Late::Unconfirmed { sats } => println!(
                     "{sats} sats of a closed channel are not in a block yet. Waiting for them."
@@ -460,10 +477,10 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
     )
     .await;
     drop(reading);
-    let owned = found.as_ref().ok().map(|(_, sats)| *sats);
+    let owned = found.as_ref().ok().copied();
     match &found {
-        Ok((0, _)) => println!("No on-chain money of these words besides channels."),
-        Ok((coins, sats)) => println!("These words own {sats} sats on-chain in {coins} coin(s), whatever happens with the channels. To send them out at any time: --send-everything-to ADDRESS."),
+        Ok(OnchainMoney { coins: 0, .. }) => println!("No on-chain money of these words besides channels."),
+        Ok(OnchainMoney { coins, sats, .. }) => println!("These words own {sats} sats on-chain in {coins} coin(s), whatever happens with the channels. To send them out at any time: --send-everything-to ADDRESS."),
         Err(error) => println!("The on-chain money could not be read ({error}). It is not shown here; that does not mean there is none. The channels go on."),
     }
     anyhow::ensure!(
@@ -561,7 +578,7 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
             match job.advance(chain.as_ref(), &keys, &scripts).await.map_err(anyhow::Error::msg)? {
                 Progress::WaitingForHub => {
                     println!("Waiting for confirmed hub close outputs. No funds found does not mean recovery is complete.");
-                    if !waited && matches!(found, Ok((0, _))) {
+                    if !waited && matches!(found, Ok(OnchainMoney { coins: 0, .. })) {
                         println!("{}", nothing_found(&job.plan().node_id, &config));
                     } else if !waited {
                         println!("If the old box had no channel, nothing will come here. Its on-chain money goes out with --send-everything-to ADDRESS.");
@@ -571,6 +588,7 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
                 Progress::SweepPreview { sweep, inputs } => approve_sweep(&mut job, chain.as_ref(), sweep, inputs).await?,
                 Progress::TooSmall { sats } => println!("{sats} sats of a closed channel cost more to send than they are worth at this fee rate. Waiting for other channels to close. If there is none, send the on-chain money out with --send-everything-to ADDRESS."),
                 Progress::Confirming { txid, confirmations } => println!("Sweep {txid}: {confirmations}/6 confirmations"),
+                Progress::WaitsFor { txid, parent } => println!("{}", sweep_waits(&txid, &parent)),
                 Progress::SelfTest
                     if !job.knows_all_channels()
                         && met.is_some_and(|height| provider.node().status().current_best_block.height < height + BLOCKS_FOR_A_CLOSE) =>
@@ -773,16 +791,17 @@ mod tests {
     }
     #[test]
     fn a_long_read_says_what_it_does_how_far_and_that_nothing_is_lost() {
-        let text = super::still_reading(3, &super::scan_position(Some((false, 640))));
+        let text = super::still_reading(3, &super::scan_position(Some((false, 640)), 2000));
         for part in [
             "after 3 min",
             "receive address number 640",
+            "2000 or more",
             "no money is lost",
         ] {
             assert!(text.contains(part), "{text}");
         }
-        assert!(super::scan_position(Some((true, 7))).contains("change address number 7"));
-        assert!(super::scan_position(None).contains("not begun"));
+        assert!(super::scan_position(Some((true, 7)), 1000).contains("change address number 7"));
+        assert!(super::scan_position(None, 1000).contains("not begun"));
     }
     #[test]
     fn a_backup_of_archived_channels_does_not_hold_the_onchain_money() {

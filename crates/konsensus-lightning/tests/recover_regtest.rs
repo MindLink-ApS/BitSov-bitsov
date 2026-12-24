@@ -1090,9 +1090,10 @@ async fn verify_lightning(
         }],
     };
     let id = job.verification().unwrap().store_id.clone();
-    let recovered = LdkProvider::new_for_recovery_verification(cfg.clone(), &id)
-        .await
-        .unwrap();
+    let recovered =
+        LdkProvider::new_for_recovery_verification(cfg.clone(), &id, recover::RESTORED_WALLET_GAP)
+            .await
+            .unwrap();
     // A fresh Bitcoind-backed wallet starts at the current tip, so old seed
     // funds are not a synchronized reserve for this verification store.
     println!(
@@ -1207,9 +1208,10 @@ async fn verify_lightning(
     assert!(recovered.money_ready().await);
     // Restart the canonical verification store before journal completion.
     recovered.shutdown().await.unwrap();
-    let resumed = LdkProvider::new_for_recovery_verification(cfg, &id)
-        .await
-        .unwrap();
+    let resumed =
+        LdkProvider::new_for_recovery_verification(cfg, &id, recover::RESTORED_WALLET_GAP)
+            .await
+            .unwrap();
     assert_eq!(resumed.node().list_channels().len(), 1);
     let report = job
         .finish(chain, "LSPS2 funded; 1-sat hub payment settled".into())

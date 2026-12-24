@@ -34,6 +34,7 @@ use tracing::{debug, error, info, instrument, warn};
 use zeroize::Zeroizing;
 
 use crate::liquidity::{JitBackend, LiquidityClient, LiquidityConfig};
+use crate::recover::RESTORED_WALLET_GAP;
 use konsensus_core::traits::liquidity::{LiquidityInfo, LiquidityQuote, LiquidityReceipt};
 
 use crate::scb_export::write_monitor_store_scb;
@@ -829,7 +830,7 @@ impl LdkProvider {
         config: LdkConfig,
         admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<Self, LightningError> {
-        Self::new_inner(config, admission, false).await
+        Self::new_inner(config, admission, false, RESTORED_WALLET_GAP).await
     }
 
     /// Owner-console maintenance only. Caller holds the existing live-state
@@ -844,7 +845,7 @@ impl LdkProvider {
         config.lsp_address = None;
         config.lsp_token = None;
         config.forward_to_private_channels = false;
-        Self::new_inner(config, Some(deny_work), true).await
+        Self::new_inner(config, Some(deny_work), true, RESTORED_WALLET_GAP).await
     }
 
     /// Recovery can only construct a brand-new session. No existing LDK store
@@ -867,9 +868,12 @@ impl LdkProvider {
 
     /// Post-sweep verification in the journal-designated new canonical store.
     /// No API/listener is started; only the configured LSPS2 hub can open channels.
+    /// `wallet_gap`: the wallet's first scan on Electrum or Esplora goes on past so
+    /// many unused addresses. A store that was scanned with fewer is scanned again.
     pub async fn new_for_recovery_verification(
         mut config: LdkConfig,
         store_id: &str,
+        wallet_gap: usize,
     ) -> Result<Self, LightningError> {
         crate::recover::ensure_verification_store(&config.storage_dir, store_id)
             .map_err(|e| LightningError::InvalidStartupConfig(e.to_string()))?;
@@ -882,13 +886,14 @@ impl LdkProvider {
         config.listening_address = None;
         config.lsps2_service = Default::default();
         config.forward_to_private_channels = false;
-        Self::new_inner(config, None, true).await
+        Self::new_inner(config, None, true, wallet_gap).await
     }
 
     async fn new_inner(
         mut config: LdkConfig,
         admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
         moving_home: bool,
+        wallet_gap: usize,
     ) -> Result<Self, LightningError> {
         if !moving_home {
             ensure_no_move_home(&config.storage_dir)?;
@@ -999,7 +1004,7 @@ impl LdkProvider {
             .storage_dir
             .join("RECOVERY_STORE")
             .is_file()
-            .then_some(crate::recover::RESTORED_WALLET_GAP);
+            .then_some(wallet_gap);
         node_config.channel_peer_allowlist = channel_peer_allowlist;
         let tower = crate::tower::client::ClientCore::open(
             &config.tower,

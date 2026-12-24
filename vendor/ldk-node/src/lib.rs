@@ -249,6 +249,13 @@ impl Node {
 		self.wallet.import_restored_coins(coins, known)
 	}
 
+	/// The next sync of a restored wallet on Electrum or Esplora is the wide scan once
+	/// more. For a coin that came, after that scan, to an address that the wallet does
+	/// not watch: it is only found so. No effect without `Config::restored_wallet_gap`.
+	pub fn scan_restored_wallet_again(&self) {
+		self.node_metrics.write().unwrap().restored_wallet_scan_gap = None;
+	}
+
 	/// How far the first scan of the wallet is, for the owner to read.
 	pub fn first_scan_position(&self) -> FirstScanPosition {
 		self.wallet.first_scan_position()

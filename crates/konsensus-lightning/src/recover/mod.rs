@@ -11,7 +11,7 @@ use konsensus_chain::recovery::RecoveryChain;
 use konsensus_recovery::{BackupIndex, FoundOutput, RecoveryError, RecoveryKeys, RecoveryScript};
 use std::borrow::Cow;
 pub use wallet::{
-    onchain_money, show_restored_coins, Leaving, Send, TooSmall, RESTORED_WALLET_GAP,
+    onchain_money, show_restored_coins, Leaving, OnchainMoney, Send, TooSmall, RESTORED_WALLET_GAP,
 };
 
 #[derive(Debug)]
@@ -28,6 +28,12 @@ pub enum Progress {
     Confirming {
         txid: String,
         confirmations: u32,
+    },
+    /// Approved and saved, not sent: a close that it spends, `parent`, is in no
+    /// block, or was thrown out of one by a reorganisation.
+    WaitsFor {
+        txid: String,
+        parent: String,
     },
     SelfTest,
     Complete,
@@ -86,14 +92,15 @@ async fn settle(
             Fate::Confirming(current.confirmations)
         }
         Some(_) => Fate::Final,
-        None if was_final => Fate::Final,
-        // A coin of it was in a block when it was approved and is not now.
+        // A coin of it was in a block when it was approved and is not now. Asked
+        // first: whatever was final before, a sweep of this coin is not.
         None if chain.unconfirmed(inputs).await? => Fate::WaitsFor(
             inputs
                 .first()
                 .map(|input| input.outpoint.txid.to_string())
                 .unwrap_or_default(),
         ),
+        None if was_final => Fate::Final,
         None => Fate::Unseen,
     })
 }
@@ -192,7 +199,6 @@ impl Job {
         if let Some(progress) = self.resume_sweeps(chain).await? {
             return Ok(progress);
         }
-        self.mark_final()?;
         let mut targets = self.scan_targets(scripts);
         loop {
             let outputs = chain.scan(&targets).await?;
@@ -336,13 +342,17 @@ impl Job {
 
     /// Resume previously authorized sweeps without opening/replacing any LDK
     /// store. Also used during the canonical Lightning verification phase.
-    pub async fn resume_sweeps(&self, chain: &dyn RecoveryChain) -> Result<Option<Progress>> {
+    /// `None`: every one of them has six confirmations.
+    pub async fn resume_sweeps(&mut self, chain: &dyn RecoveryChain) -> Result<Option<Progress>> {
         self.check()?;
+        let mut waits = None;
         // Every saved transaction is rechecked on the current chain after restart.
-        for saved in self.sweeps() {
+        for (i, saved) in self.sweeps().to_vec().iter().enumerate() {
             let txid = saved.sweep.txid()?;
             match settle(chain, &saved.sweep, &saved.inputs, saved.was_final).await? {
-                Fate::Final | Fate::WaitsFor(_) => {}
+                Fate::Final => self.mark_final(i)?,
+                // The others go on meanwhile.
+                Fate::WaitsFor(parent) => waits = Some(Progress::WaitsFor { txid, parent }),
                 Fate::Unseen => return Err(format!(
                     "the inputs of the approved sweep {txid} are spent but the chain source does not show it; the journal remains open"
                 )
@@ -359,7 +369,7 @@ impl Job {
                 }
             }
         }
-        Ok(None)
+        Ok(waits)
     }
 
     async fn authenticate_closes(

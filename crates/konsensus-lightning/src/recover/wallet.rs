@@ -19,7 +19,8 @@ use std::time::Duration;
 /// of them is in use.
 const FIRST_ADDRESSES: u32 = 1000;
 const MOST_ADDRESSES: u32 = 16_000;
-/// The same width for the wallet itself on Electrum and Esplora.
+/// The same width for the wallet itself on Electrum and Esplora, unless the look
+/// at the start needed more: see [`OnchainMoney::addresses`].
 pub const RESTORED_WALLET_GAP: usize = FIRST_ADDRESSES as usize;
 /// More than this in one transaction would not be relayed; the rest follows.
 const MOST_INPUTS: usize = 1000;
@@ -276,19 +277,34 @@ pub async fn show_restored_coins(
     Err("the wallet did not keep up with the chain; run the same command again".into())
 }
 
-/// What these words own on-chain besides channels, from any chain source: coins
-/// and sats, for the owner to read. Nothing is imported or sent.
+/// What these words own on-chain besides channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnchainMoney {
+    pub coins: usize,
+    pub sats: u64,
+    /// So many receive and so many change addresses were looked at. A wallet that
+    /// goes on past as many unused addresses finds each of these coins, wherever
+    /// among them it is.
+    pub addresses: usize,
+}
+
+/// Looks for that money on any chain source, for the owner to read. Nothing is
+/// imported or sent.
 pub async fn onchain_money(
     chain: &dyn RecoveryChain,
     seed: &[u8; 64],
     network: Network,
-) -> Result<(usize, u64)> {
+) -> Result<OnchainMoney> {
     let mut keys = WalletKeys::new(seed, network, FIRST_ADDRESSES)?;
     loop {
         let coins = patiently!(chain.scan(&keys.scripts))?;
         if !keys.too_few(keys.last_used(coins.iter().map(|c| &c.txout.script_pubkey))) {
             let sats = coins.iter().map(|c| c.txout.value.to_sat()).sum();
-            return Ok((coins.len(), sats));
+            return Ok(OnchainMoney {
+                coins: coins.len(),
+                sats,
+                addresses: keys.count as usize,
+            });
         }
         keys = WalletKeys::new(seed, network, keys.count * 2)?;
     }

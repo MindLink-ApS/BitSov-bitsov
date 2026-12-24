@@ -1299,16 +1299,20 @@ mod bitsov_two_source_tests {
 	}
 
 	/// A box whose words own one coin, at receive address 400, and its data folder.
-	fn coin_at_400() -> Transaction {
+	fn coin_at_400() -> Transaction { coin_at(400) }
+	fn coin_at(index: usize) -> Transaction {
 		let f = Fixture::new(headers(0, 0), headers(0, 0));
-		for _ in 0..400 {
+		for _ in 0..index {
 			f.node.wallet.get_new_address().unwrap();
 		}
 		incoming(&f)
 	}
 	impl Fixture {
 		fn restored(dir: tempfile::TempDir, coin: &Transaction) -> Self {
-			let f = Self::open(dir, Some(1000), headers(8, 0), headers(8, 0));
+			Self::restored_with(dir, coin, 1000)
+		}
+		fn restored_with(dir: tempfile::TempDir, coin: &Transaction, gap: usize) -> Self {
+			let f = Self::open(dir, Some(gap), headers(8, 0), headers(8, 0));
 			for server in &f.two.servers { server.lock().unwrap().tx = Some(coin.clone()); }
 			f
 		}
@@ -1354,6 +1358,45 @@ mod bitsov_two_source_tests {
 		let f = Fixture::restored(dir, &coin);
 		f.onchain().await.unwrap();
 		assert_eq!(f.shown(), 50_000);
+	}
+
+	#[tokio::test]
+	async fn a_restored_wallet_scanned_with_a_smaller_gap_is_scanned_again_with_the_wanted_one() {
+		let coin = coin_at(1200);
+		let f = Fixture::restored(tempfile::tempdir().unwrap(), &coin);
+		f.onchain().await.unwrap();
+		assert_eq!(f.shown(), 0, "beyond 1,000 unused addresses");
+		let Fixture { _dir: dir, node, .. } = f;
+		drop(node);
+		let f = Fixture::restored_with(dir, &coin, 2000);
+		f.onchain().await.unwrap();
+		assert_eq!(f.shown(), 50_000);
+		// A normal start wants 1,000 again; more than that has been done.
+		let Fixture { _dir: dir, node, .. } = f;
+		drop(node);
+		let f = Fixture::restored(dir, &coin);
+		f.onchain().await.unwrap();
+		assert!(f.scripts_asked() < 1_500, "only addresses in use");
+		assert_eq!(f.shown(), 50_000);
+	}
+
+	#[tokio::test]
+	async fn a_coin_that_came_after_the_wide_scan_is_found_by_scanning_again() {
+		let coin = coin_at_400();
+		let f = Fixture::open(tempfile::tempdir().unwrap(), Some(1000), headers(8, 0), headers(8, 0));
+		f.onchain().await.unwrap();
+		for server in &f.two.servers { server.lock().unwrap().tx = Some(coin.clone()); }
+		f.onchain().await.unwrap();
+		assert_eq!(f.shown(), 0, "address 400 is not watched");
+		f.node.scan_restored_wallet_again();
+		f.onchain().await.unwrap();
+		assert_eq!(f.shown(), 50_000);
+	}
+
+	#[test]
+	fn a_wider_look_has_more_time() {
+		let secs = |gap| Config { restored_wallet_gap: gap, ..Default::default() }.first_scan().1;
+		assert_eq!((secs(None), secs(Some(1000)), secs(Some(4000))), (20, 1800, 7200));
 	}
 
 	#[tokio::test]

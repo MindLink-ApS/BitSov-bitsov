@@ -324,14 +324,14 @@ impl Job {
         }
         Ok(approved)
     }
-    /// `resume_sweeps` has just seen six confirmations of every sweep.
-    pub(super) fn mark_final(&mut self) -> Result<()> {
-        if self.sweeps().iter().all(|s| s.was_final) {
+    /// Six confirmations of this one sweep have just been seen.
+    pub(super) fn mark_final(&mut self, sweep: usize) -> Result<()> {
+        if self.sweeps()[sweep].was_final {
             return Ok(());
         }
         let mut next = self.journal.clone();
         let r = next.recovery.as_mut().ok_or("missing recovery")?;
-        r.sweeps.iter_mut().for_each(|s| s.was_final = true);
+        r.sweeps[sweep].was_final = true;
         self.save(next)
     }
     /// Without a backup index nobody can say how many channels there were.

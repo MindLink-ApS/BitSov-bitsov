@@ -278,7 +278,7 @@ async fn verification_keeps_its_live_store_while_rebroadcasting_an_evicted_sweep
     chain.transactions.lock().unwrap().pop();
     *chain.outputs.lock().unwrap() = originals;
     drop(job);
-    let job = Job::load_or_begin(dir.path(), plan, vec![]).unwrap();
+    let mut job = Job::load_or_begin(dir.path(), plan, vec![]).unwrap();
     assert_eq!(
         job.verification().unwrap().previous_invoices,
         vec!["expired pending invoice"]
@@ -1540,4 +1540,172 @@ async fn a_close_worth_less_than_its_fee_is_named_and_holds_nothing_back() {
             .unwrap(),
         Late::TooSmall { sats: 300 }
     ));
+}
+
+/// An approved sweep whose close a reorganisation has put back into the mempool.
+fn throw_out_the_close(chain: &Chain, close: &FoundOutput) {
+    chain.transactions.lock().unwrap().truncate(1);
+    chain.transactions.lock().unwrap()[0].confirmations = 0;
+    let mut output = close.clone();
+    output.confirmations = 0;
+    *chain.outputs.lock().unwrap() = vec![output];
+}
+
+#[tokio::test]
+async fn a_sweep_that_never_landed_is_not_final_because_its_close_was_reorganised_out() {
+    let (dir, keys, chain, plan) = fixture();
+    let mut job = Job::load_or_begin(dir.path(), plan.clone(), vec![]).unwrap();
+    let Progress::SweepPreview { sweep, inputs } =
+        job.advance(&chain, &keys, keys.scripts()).await.unwrap()
+    else {
+        panic!("preview")
+    };
+    let close = inputs[0].clone();
+    let txid = sweep.txid().unwrap();
+    job.approve(&chain, sweep, inputs).await.unwrap();
+    throw_out_the_close(&chain, &close);
+    for _ in 0..2 {
+        let Progress::WaitsFor { txid: id, parent } =
+            job.advance(&chain, &keys, keys.scripts()).await.unwrap()
+        else {
+            panic!("it waits")
+        };
+        assert_eq!(
+            (id, parent),
+            (txid.clone(), close.outpoint.txid.to_string())
+        );
+        assert!(job.finish(&chain, "tested".into()).await.is_err());
+        // Also after a restart.
+        job = Job::load_or_begin(dir.path(), plan.clone(), vec![]).unwrap();
+        assert!(!job.done());
+    }
+    assert!(chain.sent.lock().unwrap().is_empty());
+    // The close is in a block again: the same sweep goes out, and only that one.
+    chain.transactions.lock().unwrap()[0].confirmations = 1;
+    chain.outputs.lock().unwrap()[0].confirmations = 1;
+    assert!(matches!(
+        job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
+        Progress::Confirming {
+            confirmations: 0,
+            ..
+        }
+    ));
+    let sent = chain.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].compute_txid().to_string(), txid);
+}
+
+#[tokio::test]
+async fn a_final_sweep_is_not_final_any_more_when_its_close_is_in_no_block() {
+    let (dir, keys, chain, plan) = fixture();
+    let mut job = Job::load_or_begin(dir.path(), plan, vec![]).unwrap();
+    let Progress::SweepPreview { sweep, inputs } =
+        job.advance(&chain, &keys, keys.scripts()).await.unwrap()
+    else {
+        panic!("preview")
+    };
+    let close = inputs[0].clone();
+    job.approve(&chain, sweep, inputs).await.unwrap();
+    job.resume_sweeps(&chain).await.unwrap();
+    confirm(&chain, 6);
+    job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+    throw_out_the_close(&chain, &close);
+    assert!(job.finish(&chain, "tested".into()).await.is_err());
+    let approved = job.settle_approved(&chain).await.unwrap();
+    assert_eq!(
+        approved[0].fate,
+        Fate::WaitsFor(close.outpoint.txid.to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_late_sweep_that_arrived_and_was_spent_on_does_not_stop_the_next_look() {
+    // Core without an index; the next run is weeks after the late sweep.
+    let (dir, keys, chain, plan) = fixture();
+    chain
+        .no_index
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut job = Job::load_or_begin(dir.path(), plan.clone(), vec![]).unwrap();
+    let Late::Sweep { sweep, inputs } = job
+        .late_closes(&chain, &keys, keys.scripts())
+        .await
+        .unwrap()
+    else {
+        panic!("the late close")
+    };
+    job.approve(&chain, sweep, inputs).await.unwrap();
+    job.resume_sweeps(&chain).await.unwrap();
+    confirm(&chain, 6);
+    assert!(job.resume_sweeps(&chain).await.unwrap().is_none());
+    // The box spends the money that came home.
+    let mut spent = chain.transactions.lock().unwrap()[0].clone();
+    spent.transaction.input[0].previous_output =
+        OutPoint::new(chain.sent.lock().unwrap()[0].compute_txid(), 0);
+    chain.transactions.lock().unwrap().push(spent);
+    let mut job = Job::load_or_begin(dir.path(), plan, vec![]).unwrap();
+    assert!(job.resume_sweeps(&chain).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_sweep_that_waits_does_not_hide_the_close_of_another_channel() {
+    let (dir, keys, chain, plan) = fixture();
+    let mut job = Job::load_or_begin(dir.path(), plan, vec![]).unwrap();
+    let Late::Sweep { sweep, inputs } = job
+        .late_closes(&chain, &keys, keys.scripts())
+        .await
+        .unwrap()
+    else {
+        panic!("the close")
+    };
+    let close = inputs[0].clone();
+    job.approve(&chain, sweep, inputs).await.unwrap();
+    throw_out_the_close(&chain, &close);
+    let mut other = chain.transactions.lock().unwrap()[0].clone();
+    other.transaction.input[0].previous_output.vout = 7;
+    other.confirmations = 1;
+    chain.outputs.lock().unwrap().push(FoundOutput {
+        outpoint: OutPoint::new(other.transaction.compute_txid(), 0),
+        txout: other.transaction.output[0].clone(),
+        confirmations: 1,
+    });
+    chain.transactions.lock().unwrap().push(other);
+    assert!(matches!(
+        job.resume_sweeps(&chain).await.unwrap(),
+        Some(Progress::WaitsFor { .. })
+    ));
+    let Late::Sweep { sweep, inputs } = job
+        .late_closes(&chain, &keys, keys.scripts())
+        .await
+        .unwrap()
+    else {
+        panic!("the other close")
+    };
+    job.approve(&chain, sweep, inputs).await.unwrap();
+    // The second one goes out although the first still waits.
+    assert!(matches!(
+        job.resume_sweeps(&chain).await.unwrap(),
+        Some(Progress::Confirming { .. })
+    ));
+    assert_eq!(chain.sent.lock().unwrap().len(), 1);
+    confirm(&chain, 6);
+    assert!(matches!(
+        job.resume_sweeps(&chain).await.unwrap(),
+        Some(Progress::WaitsFor { .. })
+    ));
+}
+
+#[tokio::test]
+async fn the_look_at_the_start_says_how_far_a_wallet_must_look() {
+    let look = |indices: &'static [u32]| async move {
+        let coins = indices.iter().map(|i| wallet_coin(0, *i, 70_000, 3));
+        let (_dir, chain, _job) = no_hub(coins.collect());
+        recover::onchain_money(&chain, &WALLET, bitcoin::Network::Regtest)
+            .await
+            .unwrap()
+    };
+    assert_eq!(look(&[400]).await.addresses, recover::RESTORED_WALLET_GAP);
+    // From 600 on a wallet that stops after 1,000 unused ones ends at 1,600.
+    let found = look(&[600, 1_800]).await;
+    assert_eq!((found.coins, found.sats), (2, 140_000));
+    assert!(found.addresses > 1_800, "{}", found.addresses);
 }

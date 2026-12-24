@@ -27,9 +27,19 @@ pub(super) async fn run(
         .clone();
     let partners = config.liquidity.providers.len();
     let core = core(&config)?;
-    let provider = LdkProvider::new_for_recovery_verification(config, &store_id).await?;
+    // As far as the look at the start had to go, so the wallet finds what it found.
+    let gap = words.owned.map_or(0, |owned| owned.addresses);
+    let gap = gap.max(konsensus_lightning::recover::RESTORED_WALLET_GAP);
+    let provider = LdkProvider::new_for_recovery_verification(config, &store_id, gap).await?;
     let result = async {
-        show_wallet(&provider, core.as_ref(), seed, words.owned).await?;
+        show_wallet(
+            &provider,
+            core.as_ref(),
+            seed,
+            words.owned.map(|o| o.sats),
+            gap,
+        )
+        .await?;
         verify(args, job, chain, &provider, seed, &hub).await
     }
     .await;
@@ -55,6 +65,8 @@ pub(super) async fn run(
     Ok(())
 }
 
+const NOT_READ: &str = "the wallet of this box could not be read to the end, so no amount is shown. No money is lost. Run the same command again: it begins this reading again";
+
 /// The wallet with all its money, or an error: nothing after this may go on with
 /// an amount that is too low.
 async fn show_wallet(
@@ -62,18 +74,27 @@ async fn show_wallet(
     core: Option<&konsensus_chain::BitcoindProvider>,
     seed: &[u8; 64],
     owned: Option<u64>,
+    gap: usize,
 ) -> Result<()> {
     let node = provider.node();
     if let Some(core) = core {
         show_coins(provider, core, seed).await?;
     } else {
-        println!("Reading the wallet of these words from the chain source: at least 1000 receive and 1000 change addresses, one request each on Esplora. This can take many minutes. It only reads, and no money is lost meanwhile. Leave this running.");
+        println!("Reading the wallet of these words from the chain source: at least {gap} receive and {gap} change addresses, one request each on Esplora. This can take many minutes. It only reads, and no money is lost meanwhile. Leave this running.");
     }
     let position = node.first_scan_position();
-    let _reading = StillReading::start(move || scan_position(position.get()));
-    tokio::task::block_in_place(|| node.sync_wallets())
-        .context("the wallet of this box could not be read to the end, so no amount is shown. No money is lost. Run the same command again: it begins this reading again")?;
-    let shown = node.move_home_balances()?.0.total_onchain_balance_sats;
+    let _reading = StillReading::start(move || scan_position(position.get(), gap));
+    tokio::task::block_in_place(|| node.sync_wallets()).context(NOT_READ)?;
+    let mut shown = node.move_home_balances()?.0.total_onchain_balance_sats;
+    if core.is_none() && owned.is_some_and(|owned| shown < owned) {
+        // Money that came to an old address after an earlier run had read them all.
+        println!(
+            "The wallet does not show all of the money yet. Reading all its addresses once more."
+        );
+        node.scan_restored_wallet_again();
+        tokio::task::block_in_place(|| node.sync_wallets()).context(NOT_READ)?;
+        shown = node.move_home_balances()?.0.total_onchain_balance_sats;
+    }
     println!("{}", wallet_amount(shown, owned)?);
     Ok(())
 }
