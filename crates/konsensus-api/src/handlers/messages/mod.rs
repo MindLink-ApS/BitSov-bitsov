@@ -28,6 +28,7 @@ mod admission_journal;
 mod compose;
 pub(crate) mod operations;
 pub use operations::reconcile_operations;
+pub(crate) use operations::sent_invoice;
 mod query;
 mod receive;
 mod resync;

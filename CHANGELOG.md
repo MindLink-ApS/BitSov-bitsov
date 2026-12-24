@@ -13,8 +13,11 @@ also live on the corresponding GitHub pre-release pages.
   could settle. The 2,016 blocks alone could be over sooner when blocks come fast,
   while such a payment still counted for the week. `unknown_from` says the later
   moment.
-- An invoice whose approved payment ended as unknown is not paid again
-  (`payment_invoice_used`): it may have been paid.
+- An invoice the box has paid, is paying, or may have paid (an earlier payment
+  ended without an answer) is not paid again by any route: an approval on an owner
+  device, `POST /payments/pay` with a paired app or the owner's own key, a message
+  or a sponsor gift. HTTP 409 with `payment_already_made`, `payment_unresolved` or
+  `payment_invoice_used`. Ask the recipient; they can make a new invoice.
 - A node with a fallback Esplora source now switches to it while it runs, not
   only at start. Before, a first source that began to limit requests or stopped
   answering left the wallet not ready until a restart, although the fallback

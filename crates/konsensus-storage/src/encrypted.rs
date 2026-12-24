@@ -556,6 +556,31 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         let result = result.map(|r| self.encrypt("channel_open_operations", "result", &expected.operation_id, r)).transpose()?;
         self.inner.record_channel_open_outcome(expected, state, result.as_deref(), last_error).await
     }
+    async fn list_direct_payment_operations(&self) -> Result<Vec<crate::ChannelOpenOperation>, StorageError> {
+        let mut rows = self.inner.list_direct_payment_operations().await?;
+        // One damaged row must not hide the others: it is listed with nothing in
+        // it, and reading it by its id still says what is wrong.
+        for op in &mut rows {
+            op.request = self
+                .decrypt("channel_open_operations", "request", &op.operation_id, &op.request)
+                .unwrap_or_default();
+            op.result = op
+                .result
+                .as_deref()
+                .and_then(|r| self.decrypt("channel_open_operations", "result", &op.operation_id, r).ok());
+        }
+        Ok(rows)
+    }
+    async fn list_outbox_operations_by_payment(&self, payment_hash: &str, open_only: bool) -> Result<Vec<crate::OutboxOperation>, StorageError> {
+        let mut rows = self.inner.list_outbox_operations_by_payment(payment_hash, open_only).await?;
+        for op in &mut rows {
+            if !op.recovery.is_empty() {
+                op.recovery =
+                    self.decrypt("outbox_operations", "recovery", &op.operation_id, &op.recovery).unwrap_or_default();
+            }
+        }
+        Ok(rows)
+    }
     async fn delete_pending_channel_open_operation(&self, id: &str) -> Result<bool, StorageError> {
         self.inner.delete_pending_channel_open_operation(id).await
     }

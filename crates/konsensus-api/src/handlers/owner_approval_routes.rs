@@ -7,7 +7,7 @@ use super::{
 use crate::{
     auth::scoped::{Read, ScopedAuth},
     error::ApiError,
-    handlers::payments::approved,
+    handlers::payments::{approved, once},
     pairing::approval::{ApprovalError, ApprovalRequest, ApprovalView, APPROVAL_USED},
     pairing::approved_payment::{ApprovedPayment, PaymentState, UNRESOLVED},
     pairing::{PairingError, PairingService},
@@ -210,10 +210,14 @@ fn approval_error(e: ApprovalError) -> ApiError {
     }
 }
 
-/// A wallet that cannot pay now must not use up a signature.
+/// A wallet that cannot pay now must not use up a signature, nor must an
+/// invoice that was paid by another way since it was asked for.
 async fn ready_to_pay(state: &Arc<AppState>, op: &str) -> Result<(), ApiError> {
     if service(state)?.approval_kind_for_audit(op) == Some("pay_invoice") {
         crate::error::require_money_ready(state).await?;
+        if let Some(hash) = service(state)?.approval_payment_hash(op) {
+            once::check(state, &hash, once::Payer::Approved(None)).await?;
+        }
     }
     Ok(())
 }

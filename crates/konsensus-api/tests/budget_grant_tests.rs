@@ -1709,6 +1709,48 @@ async fn all_in_invoice_reserves_fee_before_dispatch_and_settles_actual_fee() {
     assert_eq!(fx.used(), 1400);
 }
 
+/// An invoice without an answer, paid under one budget: not under the next one,
+/// not with a message whose recipient names the same invoice. Nothing is reserved
+/// for what is refused.
+#[tokio::test]
+async fn an_invoice_without_an_answer_is_paid_by_no_later_grant_and_no_message() {
+    let mut fx = fixture().await;
+    let peer = fx.peer;
+    let requests = fx.state.invoice_requests.clone();
+    Arc::get_mut(&mut fx.state).unwrap().transport = Arc::new(
+        ConnectedStubTransport::new(vec![peer], requests).with_invoice_responder(move |_, amount| {
+            let bolt11 = create_test_bolt11(amount);
+            let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
+            Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
+                payment_hash: invoice.payment_hash().to_string(),
+                recipient: peer,
+                bolt11,
+            })
+        }),
+    );
+    fx.state.peer_ln_pubkeys.lock().await.clear();
+    let pay = |id: &str| json!({"request_id": id, "bolt11": create_test_bolt11(1_000), "max_routing_fee_msat": 0});
+    let token = fx.grant(None, GrantTerms::new(20_000)).await;
+    fx.wallet.set(UNKNOWN);
+    fx.call("POST", "/api/v1/payments/pay", Some(pay("first")), Some(&token)).await;
+    assert_eq!(fx.wallet.money(), 1);
+    fx.wallet.set(SETTLE);
+    fx.wallet.outgoing.lock().unwrap().clear();
+    // The same budget says so as before, the next one for its own reason.
+    let (_, body) = fx.call("POST", "/api/v1/payments/pay", Some(pay("again")), Some(&token)).await;
+    assert_eq!(body["reason"], "duplicate_payment", "{body}");
+    let token = fx.grant(None, GrantTerms::new(20_000)).await;
+    let used = fx.service.grant_view_for(&fx.client_id).unwrap().used_msat;
+    let (status, body) = fx.call("POST", "/api/v1/payments/pay", Some(pay("next")), Some(&token)).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("payment_invoice_used")), "{body}");
+    let (status, body) = fx.compose(&token).await;
+    assert!(!status.is_success(), "{body}");
+    assert!(body.to_string().contains("may have been paid already"), "{body}");
+    assert_eq!(fx.wallet.money(), 1, "sent once");
+    assert_eq!(fx.service.grant_view_for(&fx.client_id).unwrap().used_msat, used);
+}
+
 #[tokio::test]
 async fn invoice_fee_refusal_releases_message_reservation() {
     let mut fx = fixture().await;

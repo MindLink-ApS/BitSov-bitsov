@@ -1327,6 +1327,19 @@ impl Storage for PostgresStorage {
             .execute(&self.pool).await?.rows_affected();
         Ok(changed == 1)
     }
+    async fn list_direct_payment_operations(&self) -> Result<Vec<crate::ChannelOpenOperation>, StorageError> {
+        Ok(sqlx::query_as("SELECT operation_id, request_hash, state, request, result, last_error, created_at, updated_at FROM channel_open_operations WHERE substr(operation_id, 1, 4) = 'pay:' OR substr(operation_id, 1, 13) = 'pay_approved:' ORDER BY created_at")
+            .fetch_all(&self.pool).await?)
+    }
+    async fn list_outbox_operations_by_payment(&self, payment_hash: &str, open_only: bool) -> Result<Vec<crate::OutboxOperation>, StorageError> {
+        Ok(if open_only {
+            sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE state IN ('paying', 'payment_unknown') AND payment_hash = $1")
+                .bind(payment_hash).fetch_all(&self.pool).await?
+        } else {
+            sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE payment_hash = $1 OR admission_payment_hash = $1")
+                .bind(payment_hash).fetch_all(&self.pool).await?
+        })
+    }
     async fn delete_pending_channel_open_operation(&self, id: &str) -> Result<bool, StorageError> {
         Ok(sqlx::query("DELETE FROM channel_open_operations WHERE operation_id = $1 AND state = 'pending'")
             .bind(id)

@@ -386,6 +386,16 @@ pub trait Storage: Send + Sync {
     }
     /// Remove a `pending` record after a proven non-dispatch, so the same id
     /// may be retried. Resolved records are never removed.
+    /// Every direct payment of an invoice on record (`pay:` and `pay_approved:`
+    /// ids), whatever became of it. Never pruned.
+    async fn list_direct_payment_operations(&self) -> Result<Vec<crate::ChannelOpenOperation>, StorageError> {
+        Ok(Vec::new())
+    }
+    /// Message operations that name `payment_hash` as their own payment or as
+    /// their admission's; `open_only`: own payments without an outcome.
+    async fn list_outbox_operations_by_payment(&self, _payment_hash: &str, _open_only: bool) -> Result<Vec<crate::OutboxOperation>, StorageError> {
+        Ok(Vec::new())
+    }
     async fn delete_pending_channel_open_operation(&self, _id: &str) -> Result<bool, StorageError> {
         Err(StorageError::Unsupported("channel open operations".into()))
     }

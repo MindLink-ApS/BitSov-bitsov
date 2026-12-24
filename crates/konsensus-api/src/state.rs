@@ -82,7 +82,12 @@ pub struct MessageRuntime {
     pub(crate) block_times: crate::block_times::BlockTimes,
     /// Held while approved payments are looked up one after the other: the
     /// operation whose turn was last.
-    pub(crate) payment_look_ups: tokio::sync::Mutex<Option<String>>,
+    pub(crate) payment_look_ups: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// Held while a direct payment is checked against the box's records and
+    /// written among them, so two for one invoice cannot both pass.
+    pub(crate) invoice_payments: tokio::sync::Mutex<()>,
+    /// Where each invoice's direct payments are recorded (`payments::once`).
+    pub(crate) direct_payment_keys: tokio::sync::Mutex<Option<crate::handlers::payments::once::DirectKeys>>,
 }
 
 /// Shared state for the API server.

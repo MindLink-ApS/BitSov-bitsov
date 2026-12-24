@@ -952,6 +952,18 @@ fn pay_admission_invoice<'a>(
     }
 }
 
+/// A contact names the invoice, so it can name one the box has paid by another
+/// way, or may have: that one is not paid with a message either.
+async fn refuse_invoice_paid_before(
+    state: &AppState,
+    invoice: &lightning_invoice::Bolt11Invoice,
+    debit: &Debit,
+) -> Result<(), ApiError> {
+    use crate::handlers::payments::once;
+    let hash = invoice.payment_hash().to_string();
+    once::check_message(state, &hash, debit.operation_id()).await
+}
+
 /// Pay an invoice the contact being paid issued. When the contact's verified
 /// Lightning key is the payee, the wallet may add route hops the contact's
 /// proven peers shared, so a contact behind more than one private channel is
@@ -1995,6 +2007,7 @@ async fn create_payment_proof_via_invoice(
         "invoice payee does not match recipient",
     )
     .await?;
+    refuse_invoice_paid_before(state, &invoice, debit).await?;
 
     if promotion_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
         return Err(admission_refusal(peer_id));
@@ -3955,6 +3968,13 @@ async fn first_contact_admission_at(
             r.released(&peer_id.to_hex());
         }
         return Err(quote_generation_changed(peer_id));
+    }
+    // The quote can be minutes old: what the box paid since counts too.
+    if let Err(refused) = refuse_invoice_paid_before(state, &invoice, debit).await {
+        if let Some(r) = readmit.as_ref().and_then(|r| r.reserved.as_ref()) {
+            r.released(&peer_id.to_hex());
+        }
+        return Err(refused);
     }
     // 4. Record a DispatchUnknown guard from the BOLT11 payment hash BEFORE
     //    dispatching, then pay. This closes the ambiguous-dispatch window (review

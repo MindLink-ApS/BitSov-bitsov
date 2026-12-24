@@ -1115,6 +1115,12 @@ impl PairingService {
             .get(op_id)
             .map(|p| p.operation.request.kind())
     }
+    /// The payment hash an operation that is waiting for its signature would pay.
+    pub(crate) fn approval_payment_hash(&self, op_id: &str) -> Option<String> {
+        let inner = self.lock();
+        let payment = inner.owner_approvals.pending.get(op_id)?.operation.payment.as_ref()?;
+        Some(payment.payment_hash.clone())
+    }
     /// Console status is observational; it never approves a device operation.
     pub fn pending_owner_approvals(&self) -> Vec<ApprovalView> {
         let mut inner = self.lock();

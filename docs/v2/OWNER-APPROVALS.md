@@ -733,13 +733,24 @@ node reports `in_flight` and does not guess. It ends such a payment as
 have passed since the wallet was asked, and the newest block was made at least
 eight days after the one 1,008 blocks after that moment. A payment can be held
 for at most 1,008 blocks and would then count for a week; the eighth day covers
-how far a block's timestamp may be off. Blocks and their timestamps decide, never
-the box's clock; without them the node waits. Nothing is sent again, and new
+how far a block's timestamp may be off, and that block is read once more before
+the wait ends. Blocks and their timestamps decide, never the box's clock; without
+them the node waits. Nothing is sent again, and new
 payments work from then on. If the wallet learns of it after all, the outcome is
 corrected and counts for the limits. `unknown` is not `failed`: the recipient can tell whether the money
 arrived. An invoice can live longer than these blocks take, so it is not approved
 a second time: the record is kept for as long as the invoice can be paid, and at
 least 30 days.
+
+**One invoice, one payment, by any route.** Before the box hands an invoice to the
+wallet it looks for the payment hash in all its own records: approved payments,
+`POST /payments/pay`, messages and admissions, and sponsor gifts. One that was
+settled, is on its way or ended without an answer is not paid again, whoever asks,
+the owner's own key included: HTTP 409 `payment_already_made`,
+`payment_unresolved` or `payment_invoice_used`. The recipient can make a new
+invoice. A payment that is proven to have failed may be tried again, as far as the
+wallet takes the same invoice twice. A repeat under the same `request_id` answers
+from its record, as before.
 
 **One total for the box.** Per ten minutes, day and week, settled payments,
 messages and calls count together, over all pairings, against the box's spend
