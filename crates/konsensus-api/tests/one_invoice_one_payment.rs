@@ -53,6 +53,11 @@ struct Wallet {
     end: Mutex<End>,
     sent: AtomicUsize,
     known: Mutex<HashMap<String, (u64, End)>>,
+    /// Refuse what it is paying at this moment, as a real wallet does, and what
+    /// it refused.
+    guards_itself: std::sync::atomic::AtomicBool,
+    paying: Mutex<Vec<String>>,
+    refused: AtomicUsize,
 }
 
 impl Wallet {
@@ -85,6 +90,13 @@ impl LightningProvider for Wallet {
     async fn pay_invoice_with_fee_limit(&self, bolt11: &str, _: u64) -> Result<PaymentDetails, LightningError> {
         let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
         let (hash, amount) = (invoice.payment_hash().to_string(), invoice.amount_milli_satoshis().unwrap());
+        if self.guards_itself.load(Ordering::SeqCst) {
+            if self.paying.lock().unwrap().contains(&hash) {
+                self.refused.fetch_add(1, Ordering::SeqCst);
+                return Err(LightningError::PaymentNotDispatched("on its way already".into()));
+            }
+            self.paying.lock().unwrap().push(hash.clone());
+        }
         self.sent.fetch_add(1, Ordering::SeqCst);
         // Everybody who is let through is here before the first is over.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -212,7 +224,7 @@ fn introduction(port: u16) -> IntroductionSettings {
 impl Pay {
     async fn new(end: End) -> Self {
         let mut mac = Mac::new().await;
-        let wallet = Arc::new(Wallet { end: Mutex::new(end), sent: Default::default(), known: Default::default() });
+        let wallet = Arc::new(Wallet { end: Mutex::new(end), sent: Default::default(), known: Default::default(), guards_itself: Default::default(), paying: Default::default(), refused: Default::default() });
         mac.state = Arc::new(AppState {
             lightning: wallet.clone(),
             storage: Arc::new(MemStorage::new()),
@@ -443,6 +455,44 @@ async fn two_ways_at_the_same_instant_after_a_failure_pay_once() {
         }
     }
     assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), PAYERS.len().pow(2), wrong.join("\n"));
+}
+
+/// After a failure one is on its way when a second comes and does not get through.
+/// The first one's claim still stands: nobody else pays, whether the wallet still
+/// knows the payment or has lost it.
+#[tokio::test(start_paused = true)]
+async fn whoever_is_refused_leaves_the_claim_of_the_one_on_its_way() {
+    let _turn = TURN.lock().await;
+    let mut wrong = Vec::new();
+    for &one in PAYERS.iter().filter(|payer| tries_again(**payer)) {
+        for &other in PAYERS {
+            let box_ = Pay::new(End::Failed).await;
+            box_.ready(Payer::Direct).await.go().await;
+            let hash = box_.wallet.known.lock().unwrap().keys().next().unwrap().clone();
+            *box_.wallet.end.lock().unwrap() = End::Open;
+            box_.wallet.guards_itself.store(true, Ordering::SeqCst);
+            let (a, b) = (box_.ready(one).await, box_.ready(other).await);
+            tokio::join!(a.go(), b.go());
+            let claim = box_.mac.state.storage.get_channel_open_operation(&format!("invoice:{hash}")).await.unwrap();
+            if claim.is_none() || box_.wallet.refused.load(Ordering::SeqCst) != 0 {
+                wrong.push(format!("{one:?} on its way, {other:?} beside it: claim {}, asked the wallet too", claim.is_some()));
+            }
+            // By now the wallet would take it: only the box stands in the way.
+            box_.wallet.paying.lock().unwrap().clear();
+            for forgotten in [false, true] {
+                if forgotten {
+                    box_.wallet.known.lock().unwrap().clear();
+                }
+                for third in [Payer::Direct, Payer::Message, Payer::File] {
+                    let said = box_.ready(third).await.go().await;
+                    if box_.sent() != 2 {
+                        wrong.push(format!("{one:?} on its way, {other:?} refused, then {third:?} (forgotten: {forgotten}): sent {}: {said}", box_.sent()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// The same request twice at the same moment, as a client does whose answer got

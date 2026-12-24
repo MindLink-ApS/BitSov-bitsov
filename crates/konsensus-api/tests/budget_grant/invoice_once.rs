@@ -309,7 +309,8 @@ async fn the_same_request_at_the_same_instant_is_told_of_the_one_payment() {
     let dir = tempfile::tempdir().unwrap();
     let db = konsensus_storage::SqliteStorage::open(dir.path().join("box.db").to_str().unwrap()).await.unwrap();
     let names = Arc::new(Names::on(Arc::new(db)).await);
-    for round in 1..=20 {
+    // Few enough for the box's limit on requests.
+    for round in 1..=8 {
         names.next_invoice();
         let (start, request) = (Arc::new(tokio::sync::Barrier::new(6)), id());
         let callers: Vec<_> = (0..6)
