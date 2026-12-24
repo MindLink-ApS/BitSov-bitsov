@@ -513,12 +513,10 @@ POST /pair/approval/{op_id}/approve
 ```
 
 It takes only an operation the node marked `self_approval`: the caller's own
-`weekly_budget`, `first_contact` or `pay_invoice`, on a box with exactly one
-owner device.
-The signed bytes, the limits and the checks at request and at signature are
-`weekly_budget` or `first_contact` (and the invite kinds of the next section),
-on a box with exactly one owner device. The signed bytes, the limits and the checks at request and at signature are
-those of the two sections above, run by the same code.
+`weekly_budget`, `first_contact`, `pay_invoice` or one of the invite kinds of the
+next section, on a box with exactly one owner device. For a weekly budget and a
+first contact, the signed bytes, the limits and the checks at request and at
+signature are those of the two sections above, run by the same code.
 
 Reaching the local API authorizes nothing, and neither does a paired token. The
 owner key's signature over that exact operation does. Another program on the

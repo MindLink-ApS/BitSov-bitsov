@@ -171,7 +171,7 @@ fn signals_persist_before_drop() {
         logging::init();
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let signal = shutdown_signal().unwrap();
+            let signal = shutdown_signal(None).unwrap();
             let accepting = std::sync::atomic::AtomicBool::new(true);
             let provider = PersistenceProbe {
                 accepting: &accepting,
