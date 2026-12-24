@@ -877,6 +877,9 @@ async fn recover_force_closed_channel_from_seed_after_data_loss() {
     assert_eq!(shown(provider.node()), swept + 50_000);
     println!("OLD COINS SHOWN sats={}", swept + 50_000);
     provider.shutdown().await.unwrap();
+    // The same recovery for an owner who has no hub, continued further below.
+    let no_hub = root.path().join("no-hub");
+    copy_dir(&restored, &no_hub);
     // The HTLC is still on the force-close. The hub must time it out and sweep
     // the second-stage CSV output before LSPS2 will archive the monitor.
     resolve_outgoing_htlc_timeout(&core, &h).await;
@@ -887,7 +890,65 @@ async fn recover_force_closed_channel_from_seed_after_data_loss() {
     assert!(job.done());
     recover::ensure_normal_start(&restored).unwrap();
     h.stop().unwrap();
+    // The hub test above added a reserve of 50,000 sats at these words.
+    leave_without_a_hub(&core, &no_hub, &chain, &seed, swept + 100_000).await;
     proxy.abort();
+}
+
+/// Everything on-chain to an outside address, with no hub and no LDK store.
+/// Each pass is a new run of the command.
+async fn leave_without_a_hub(
+    core: &Core,
+    storage: &Path,
+    chain: &BitcoindProvider,
+    seed: &[u8; 64],
+    expected: u64,
+) {
+    use konsensus_lightning::recover::Leaving;
+    let outside = core.rpc("getnewaddress", json!([])).await;
+    let outside = outside.as_str().unwrap();
+    let mut job = Job::resume(storage).unwrap().unwrap();
+    let to = Plan::new(job.plan().node_id.clone(), "regtest", outside, 3).unwrap();
+    let (Leaving::Preview { sweep, inputs, .. }, _) =
+        job.advance_leaving(chain, seed, &to).await.unwrap()
+    else {
+        panic!("preview")
+    };
+    let amount = sweep.validate(&to).unwrap();
+    assert_eq!(amount + sweep.fee_sats, expected, "old and swept money");
+    let txid = sweep.txid().unwrap();
+    job.approve_leaving(chain, &to, sweep, inputs)
+        .await
+        .unwrap();
+    assert_eq!(core.rpc("getrawmempool", json!([])).await, json!([]));
+    drop(job); // Power cut: approved, not broadcast.
+    for (pass, depth) in [0, 0, 1, 2, 3, 4, 5].into_iter().enumerate() {
+        let job = Job::resume(storage).unwrap().unwrap();
+        let (Leaving::Confirming { confirmations, .. }, _) =
+            job.advance_leaving(chain, seed, &to).await.unwrap()
+        else {
+            panic!("confirming")
+        };
+        assert_eq!(confirmations, depth);
+        if pass == 0 {
+            assert_eq!(core.rpc("getrawmempool", json!([])).await, json!([txid]));
+        } else {
+            core.mine(1, &[]).await;
+        }
+    }
+    let job = Job::resume(storage).unwrap().unwrap();
+    assert!(matches!(
+        job.advance_leaving(chain, seed, &to).await.unwrap().0,
+        Leaving::Empty { .. }
+    ));
+    assert!(recover::ensure_normal_start(storage).is_err());
+    let received = core
+        .rpc("getreceivedbyaddress", json!([outside, 6]))
+        .await
+        .as_f64()
+        .unwrap();
+    assert_eq!((received * 1e8).round() as u64, amount);
+    println!("LEFT WITHOUT A HUB sats={amount}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

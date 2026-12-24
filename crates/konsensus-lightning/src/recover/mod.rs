@@ -10,7 +10,7 @@ pub use journal::{
 use konsensus_chain::recovery::RecoveryChain;
 use konsensus_recovery::{BackupIndex, FoundOutput, RecoveryKeys, RecoveryScript};
 use std::borrow::Cow;
-pub use wallet::show_restored_coins;
+pub use wallet::{show_restored_coins, Leaving, TooSmall};
 
 #[derive(Debug)]
 pub enum Progress {
@@ -25,6 +25,55 @@ pub enum Progress {
     },
     SelfTest,
     Complete,
+}
+
+/// Where an approved transaction is now.
+enum Settled {
+    /// Six confirmations.
+    Final,
+    Confirming(u32),
+    /// Its inputs are gone, and the chain source does not show it.
+    Unseen(String),
+    /// Not taken by the chain source, for example at a fee too low for now.
+    Refused(String),
+}
+
+/// Broadcasts exactly this transaction while its inputs are unspent; nothing
+/// else ever spends them.
+async fn settle(
+    chain: &dyn RecoveryChain,
+    sweep: &Sweep,
+    inputs: &[FoundOutput],
+) -> Result<Settled> {
+    use konsensus_core::traits::chain::ChainError;
+    let tx = sweep.tx()?;
+    if chain.recheck(inputs).await? {
+        if let Err(error) = chain.broadcast(&tx).await {
+            return Ok(Settled::Refused(format!(
+                "the approved transaction {} is saved, but the chain source did not take it ({error}). Nothing else was sent. Run the same command again later: it sends the same transaction",
+                tx.compute_txid()
+            )));
+        }
+        return Ok(Settled::Confirming(0));
+    }
+    let current = match chain.transaction(tx.compute_txid()).await {
+        Ok(Some(current)) => current,
+        Ok(None) => {
+            return Ok(Settled::Unseen(
+                "approved inputs are spent but sweep is unknown; journal remains open".into(),
+            ))
+        }
+        Err(error @ ChainError::NotAvailable(_)) => return Ok(Settled::Unseen(error.to_string())),
+        Err(error) => return Err(error.into()),
+    };
+    if current.transaction != tx {
+        return Err("chain transaction differs from approved sweep".into());
+    }
+    Ok(if current.confirmations < FINAL_CONFIRMATIONS {
+        Settled::Confirming(current.confirmations)
+    } else {
+        Settled::Final
+    })
 }
 
 /// Metadata only. A stale snapshot cannot provide a transaction or a signer.
@@ -175,27 +224,15 @@ impl Job {
         self.check()?;
         // Every saved transaction is rechecked on the current chain after restart.
         for saved in self.sweeps() {
-            let tx = saved.sweep.tx()?;
-            if chain.recheck(&saved.inputs).await? {
-                chain.broadcast(&tx).await?;
-                return Ok(Some(Progress::Confirming {
-                    txid: tx.compute_txid().to_string(),
-                    confirmations: 0,
-                }));
-            } else if let Some(current) = chain.transaction(tx.compute_txid()).await? {
-                if current.transaction != tx {
-                    return Err("chain transaction differs from approved sweep".into());
-                }
-                if current.confirmations < FINAL_CONFIRMATIONS {
+            match settle(chain, &saved.sweep, &saved.inputs).await? {
+                Settled::Final => {}
+                Settled::Unseen(reason) | Settled::Refused(reason) => return Err(reason.into()),
+                Settled::Confirming(confirmations) => {
                     return Ok(Some(Progress::Confirming {
-                        txid: tx.compute_txid().to_string(),
-                        confirmations: current.confirmations,
-                    }));
+                        txid: saved.sweep.txid()?,
+                        confirmations,
+                    }))
                 }
-            } else {
-                return Err(
-                    "approved inputs are spent but sweep is unknown; journal remains open".into(),
-                );
             }
         }
         Ok(None)
@@ -238,14 +275,29 @@ impl Job {
         inputs: Vec<FoundOutput>,
     ) -> Result<()> {
         self.check()?;
-        sweep.validate(self.plan())?;
+        self.check_consent(chain, self.plan(), &sweep, &inputs)
+            .await?;
+        self.authenticate_closes(chain, &inputs).await?;
+        // Persist before the first possible broadcast, including an interrupted command.
+        self.save_sweep(sweep, inputs)?;
+        // The approved inputs are about to be spent: once the sweep confirms, the
+        // next pass scans every script again so late hub closes are not missed.
+        self.focus.clear();
+        Ok(())
+    }
+
+    /// What the owner typed is exactly this transaction: these inputs, all of
+    /// their value, one address. No input was ever approved before.
+    async fn check_consent(
+        &self,
+        chain: &dyn RecoveryChain,
+        plan: &Plan,
+        sweep: &Sweep,
+        inputs: &[FoundOutput],
+    ) -> Result<()> {
+        sweep.validate(plan)?;
         let tx = sweep.tx()?;
-        if self.sweeps().iter().any(|saved| {
-            saved
-                .inputs
-                .iter()
-                .any(|old| inputs.iter().any(|new| old.outpoint == new.outpoint))
-        }) {
+        if inputs.iter().any(|input| self.is_approved_input(input)) {
             return Err("sweep input already authorized; resume the saved transaction".into());
         }
         if inputs.is_empty()
@@ -253,7 +305,7 @@ impl Job {
             || tx
                 .input
                 .iter()
-                .zip(&inputs)
+                .zip(inputs)
                 .any(|(i, o)| i.previous_output != o.outpoint)
         {
             return Err("sweep inputs differ from preview".into());
@@ -265,15 +317,9 @@ impl Job {
         if tx.output[0].value.to_sat().checked_add(sweep.fee_sats) != Some(total) {
             return Err("sweep fee differs from preview".into());
         }
-        if !chain.recheck(&inputs).await? {
+        if !chain.recheck(inputs).await? {
             return Err("inputs changed during consent; preview again".into());
         }
-        self.authenticate_closes(chain, &inputs).await?;
-        // Persist before the first possible broadcast, including an interrupted command.
-        self.save_sweep(sweep, inputs)?;
-        // The approved inputs are about to be spent: once the sweep confirms, the
-        // next pass scans every script again so late hub closes are not missed.
-        self.focus.clear();
         Ok(())
     }
 }

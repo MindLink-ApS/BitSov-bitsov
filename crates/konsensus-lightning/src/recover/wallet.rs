@@ -1,9 +1,15 @@
-//! The on-chain coins of a restored box, shown in its new wallet.
+//! The on-chain coins of a restored box: showing them in its new wallet, and
+//! sending all of them to one address without a hub or any channel state.
+//!
+//! No LDK store is opened to send. The coins are found by their public scripts
+//! and signed here, so an old channel state cannot be started on the way.
 use super::*;
 use bitcoin::{
-    bip32::{ChildNumber, Xpriv, Xpub},
+    absolute,
+    bip32::{ChildNumber, DerivationPath, Xpriv, Xpub},
+    psbt::Psbt,
     secp256k1::Secp256k1,
-    Network,
+    transaction, Amount, Network, Sequence, Transaction, TxIn, TxOut, Weight, Witness,
 };
 use konsensus_core::traits::chain::ChainError;
 use konsensus_recovery::OutputKind;
@@ -13,20 +19,30 @@ use std::time::Duration;
 /// of them is in use.
 const FIRST_ADDRESSES: u32 = 1000;
 const MOST_ADDRESSES: u32 = 16_000;
+/// More than this in one transaction would not be relayed; the rest follows.
+const MOST_INPUTS: usize = 1000;
+/// A P2WPKH input with the longest signature.
+const INPUT_WEIGHT: Weight = Weight::from_wu(273);
 /// How often a read is repeated when a new block arrived in the middle of it.
 const READS: usize = 5;
 
-/// Public scripts of BIP84 account 0 of the wallet seed.
+/// BIP84 account 0 of the wallet seed. No Debug: it holds the account key.
 struct WalletKeys {
+    account: Xpriv,
     count: u32,
     /// `count` receive addresses, then `count` change addresses.
     scripts: Vec<RecoveryScript>,
+}
+impl Drop for WalletKeys {
+    fn drop(&mut self) {
+        self.account.private_key.non_secure_erase();
+    }
 }
 impl WalletKeys {
     fn new(seed: &[u8; 64], network: Network, count: u32) -> Result<Self> {
         let secp = Secp256k1::new();
         let mut master = Xpriv::new_master(network, seed)?;
-        let mut account = master.derive_priv(
+        let account = master.derive_priv(
             &secp,
             &[
                 ChildNumber::from_hardened_idx(84)?,
@@ -36,7 +52,6 @@ impl WalletKeys {
         )?;
         master.private_key.non_secure_erase();
         let public = Xpub::from_priv(&secp, &account);
-        account.private_key.non_secure_erase();
         let mut scripts = Vec::with_capacity(count as usize * 2);
         for keychain in 0..2 {
             let parent = public.derive_pub(&secp, &[ChildNumber::from_normal_idx(keychain)?])?;
@@ -49,7 +64,11 @@ impl WalletKeys {
                 });
             }
         }
-        Ok(Self { count, scripts })
+        Ok(Self {
+            account,
+            count,
+            scripts,
+        })
     }
     fn position(&self, output: &FoundOutput) -> Option<u32> {
         self.scripts
@@ -70,7 +89,80 @@ impl WalletKeys {
     fn too_few(&self, last: [Option<u32>; 2]) -> bool {
         self.count < MOST_ADDRESSES && last.iter().flatten().any(|index| *index >= self.count / 2)
     }
+    /// Everything in `coins`, less the fee, to `to`. One output, no change.
+    fn sign_all(&self, coins: &[FoundOutput], to: &Plan) -> Result<Sweep> {
+        let secp = Secp256k1::new();
+        let mut tx = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: coins
+                .iter()
+                .map(|coin| TxIn {
+                    previous_output: coin.outpoint,
+                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    // The longest it can be, so the fee is never too low.
+                    witness: Witness::from_slice(&[vec![0; 72], vec![0; 33]]),
+                    ..Default::default()
+                })
+                .collect(),
+            output: vec![TxOut {
+                value: Amount::ZERO,
+                script_pubkey: to.address()?.script_pubkey(),
+            }],
+        };
+        let total: u64 = coins.iter().map(|coin| coin.txout.value.to_sat()).sum();
+        let fee = rate(to)?
+            .fee_wu(tx.weight())
+            .ok_or("fee calculation overflow")?
+            .to_sat();
+        let amount = total
+            .checked_sub(fee)
+            .filter(|n| *n >= tx.output[0].script_pubkey.minimal_non_dust().to_sat())
+            .ok_or(TooLittle)?;
+        tx.output[0].value = Amount::from_sat(amount);
+        for input in &mut tx.input {
+            input.witness = Witness::new();
+        }
+        let mut psbt = Psbt::from_unsigned_tx(tx)?;
+        let public = Xpub::from_priv(&secp, &self.account);
+        for (input, coin) in psbt.inputs.iter_mut().zip(coins) {
+            let position = self
+                .position(coin)
+                .ok_or("coin does not belong to these words")?;
+            let path = [
+                ChildNumber::from_normal_idx(position / self.count)?,
+                ChildNumber::from_normal_idx(position % self.count)?,
+            ];
+            input.witness_utxo = Some(coin.txout.clone());
+            input.bip32_derivation.insert(
+                public.derive_pub(&secp, &path)?.public_key,
+                (public.fingerprint(), DerivationPath::from(&path[..])),
+            );
+        }
+        if psbt.sign(&self.account, &secp).is_err() {
+            return Err("could not sign for these coins".into());
+        }
+        for input in &mut psbt.inputs {
+            let (key, signature) = input.partial_sigs.pop_first().ok_or("signature missing")?;
+            input.final_script_witness = Some(Witness::p2wpkh(&signature, &key.inner));
+        }
+        let sweep = Sweep {
+            transaction: bitcoin::consensus::encode::serialize_hex(&psbt.extract_tx()?),
+            fee_sats: fee,
+        };
+        sweep.validate(to)?;
+        Ok(sweep)
+    }
 }
+/// The coins together do not pay for their own transaction.
+#[derive(Debug, thiserror::Error)]
+#[error("too little to send at this fee rate")]
+struct TooLittle;
+
+fn rate(plan: &Plan) -> Result<FeeRate> {
+    Ok(FeeRate::from_sat_per_vb(plan.fee_rate_sat_vb).ok_or("invalid fee rate")?)
+}
+
 /// Core answers for one tip only and refuses when a block arrives while it
 /// reads, which on a real network it often does. Ask again a few times.
 macro_rules! patiently {
@@ -151,4 +243,161 @@ pub async fn show_restored_coins(
         return Ok(sats);
     }
     Err("new blocks kept arriving while the coins were read; run the same command again".into())
+}
+
+/// Coins that cost more to send than they are worth at the chosen fee rate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TooSmall {
+    pub coins: usize,
+    pub sats: u64,
+}
+#[derive(Debug)]
+pub enum Leaving {
+    /// An approved transaction is on its way and has no six confirmations yet:
+    /// a send out of the box, or channel money when nothing else is left.
+    Confirming {
+        txid: String,
+        confirmations: u32,
+    },
+    Preview {
+        sweep: Sweep,
+        inputs: Vec<FoundOutput>,
+        too_small: TooSmall,
+    },
+    /// All that is left is not in a block yet.
+    Unconfirmed {
+        sats: u64,
+    },
+    Empty {
+        too_small: TooSmall,
+    },
+}
+
+impl Job {
+    /// One step of sending every on-chain coin of these words to `to`. Needs no
+    /// hub, no channel partner and no LDK store. Second value: approved
+    /// transactions that this chain source can no longer show. Their coins are
+    /// spent or unconfirmed and are never used again.
+    pub async fn advance_leaving(
+        &self,
+        chain: &dyn RecoveryChain,
+        seed: &[u8; 64],
+        to: &Plan,
+    ) -> Result<(Leaving, Vec<String>)> {
+        self.check_leaving(to)?;
+        let network: Network = to.network.parse()?;
+        let mut unseen = Vec::new();
+        // A sweep of channel money spends none of these coins. It is sent again
+        // if need be, and does not hold them back when its fee is too low now.
+        let mut channel_money = None;
+        for (from_channel, sweep, inputs) in self.approved() {
+            let confirmations = match settle(chain, sweep, inputs).await? {
+                Settled::Final => continue,
+                Settled::Unseen(_) => {
+                    unseen.push(sweep.txid()?);
+                    continue;
+                }
+                Settled::Refused(_) if from_channel => 0,
+                Settled::Refused(reason) => return Err(reason.into()),
+                Settled::Confirming(confirmations) => confirmations,
+            };
+            let on_its_way = Leaving::Confirming {
+                txid: sweep.txid()?,
+                confirmations,
+            };
+            if !from_channel {
+                return Ok((on_its_way, unseen));
+            }
+            channel_money = Some(on_its_way);
+        }
+        let mut keys = WalletKeys::new(seed, network, FIRST_ADDRESSES)?;
+        let coins = loop {
+            let coins = patiently!(chain.scan(&keys.scripts))?;
+            if !keys.too_few(keys.last_used(coins.iter())) {
+                break coins;
+            }
+            keys = WalletKeys::new(seed, network, keys.count * 2)?;
+        };
+        let destination = to.address()?.script_pubkey();
+        if keys.scripts.iter().any(|s| s.script_pubkey == destination) {
+            return Err("this address belongs to the box you are leaving; give one of your own wallet elsewhere".into());
+        }
+        let (mut inputs, waiting): (Vec<_>, Vec<_>) = coins
+            .into_iter()
+            .filter(|coin| !self.is_approved_input(coin))
+            .partition(|coin| coin.confirmations > 0);
+        let price = rate(to)?
+            .fee_wu(INPUT_WEIGHT)
+            .ok_or("fee calculation overflow")?;
+        let mut too_small = TooSmall::default();
+        inputs.retain(|coin| {
+            let worth_it = coin.txout.value > price;
+            if !worth_it {
+                too_small.coins += 1;
+                too_small.sats += coin.txout.value.to_sat();
+            }
+            worth_it
+        });
+        inputs.sort_by_key(|coin| std::cmp::Reverse(coin.txout.value));
+        inputs.truncate(MOST_INPUTS);
+        inputs.sort_by_key(|coin| coin.outpoint);
+        if !inputs.is_empty() {
+            match keys.sign_all(&inputs, to) {
+                Ok(sweep) => {
+                    return Ok((
+                        Leaving::Preview {
+                            sweep,
+                            inputs,
+                            too_small,
+                        },
+                        unseen,
+                    ))
+                }
+                Err(error) if error.is::<TooLittle>() => {
+                    too_small.coins += inputs.len();
+                    too_small.sats += inputs
+                        .iter()
+                        .map(|coin| coin.txout.value.to_sat())
+                        .sum::<u64>();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let sats = waiting.iter().map(|coin| coin.txout.value.to_sat()).sum();
+        Ok((
+            if let Some(on_its_way) = channel_money {
+                on_its_way
+            } else if sats > 0 {
+                Leaving::Unconfirmed { sats }
+            } else {
+                Leaving::Empty { too_small }
+            },
+            unseen,
+        ))
+    }
+
+    /// The owner has approved exactly this transaction on the console. It is on
+    /// disk when this returns, and is not broadcast before.
+    pub async fn approve_leaving(
+        &mut self,
+        chain: &dyn RecoveryChain,
+        to: &Plan,
+        sweep: Sweep,
+        inputs: Vec<FoundOutput>,
+    ) -> Result<()> {
+        self.check_leaving(to)?;
+        self.check_consent(chain, to, &sweep, &inputs).await?;
+        self.save_leaving(to, sweep, inputs)
+    }
+
+    fn check_leaving(&self, to: &Plan) -> Result<()> {
+        self.check()?;
+        if self.done() {
+            return Err("recovery is complete and this box starts normally; to leave it, use konsensus move-home".into());
+        }
+        if to.node_id != self.plan().node_id || to.network != self.plan().network {
+            return Err("this recovery journal belongs to another node or network".into());
+        }
+        Ok(())
+    }
 }

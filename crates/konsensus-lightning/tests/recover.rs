@@ -3,7 +3,7 @@ use konsensus_chain::recovery::{ChainTransaction, RecoveryChain};
 use konsensus_core::traits::chain::ChainError;
 use konsensus_lightning::{
     move_home::Plan,
-    recover::{self, Job, Progress},
+    recover::{self, Job, Leaving, Progress, TooSmall},
 };
 use konsensus_recovery::{FoundOutput, RecoveryError, RecoveryKeys, RecoveryScript, Scanner};
 use std::sync::Mutex;
@@ -13,6 +13,8 @@ struct Chain {
     outputs: Mutex<Vec<FoundOutput>>,
     transactions: Mutex<Vec<ChainTransaction>>,
     sent: Mutex<Vec<Transaction>>,
+    /// A chain source that takes no transaction, as Core does in a fee spike.
+    refuses: std::sync::atomic::AtomicBool,
     /// Number of scripts requested by each `scan` call, in order.
     scanned: Mutex<Vec<usize>>,
 }
@@ -86,6 +88,9 @@ impl RecoveryChain for Chain {
         }))
     }
     async fn broadcast(&self, tx: &Transaction) -> Result<(), ChainError> {
+        if self.refuses.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ChainError::Backend("fee too low".into()));
+        }
         self.sent.lock().unwrap().push(tx.clone());
         self.outputs
             .lock()
@@ -130,6 +135,7 @@ fn fixture() -> (tempfile::TempDir, RecoveryKeys, Chain, Plan) {
             confirmations: 1,
         }]),
         sent: Mutex::new(vec![]),
+        refuses: std::sync::atomic::AtomicBool::new(false),
         scanned: Mutex::new(vec![]),
     };
     let plan = Plan::new(
@@ -769,4 +775,341 @@ async fn backup_index_keeps_scanning_every_active_channel_script() {
         ));
     }
     assert_eq!(chain.scanned.lock().unwrap().as_slice(), &[3, 3, 3]);
+}
+
+const WALLET: [u8; 64] = [6; 64];
+const HOME: &str = "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn";
+const OTHER: &str = "n2eMqTT929pb1RDNuqEnxdaLau1rxy3efi";
+fn to(address: &str, rate: u64) -> Plan {
+    Plan::new("node".into(), "regtest", address, rate).unwrap()
+}
+/// A coin at receive (0) or change (1) address `index` of the wallet.
+fn wallet_coin(keychain: u32, index: u32, sats: u64, confirmations: u32) -> FoundOutput {
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let path: bitcoin::bip32::DerivationPath =
+        format!("m/84'/1'/0'/{keychain}/{index}").parse().unwrap();
+    let key = bitcoin::bip32::Xpriv::new_master(bitcoin::Network::Regtest, &WALLET)
+        .unwrap()
+        .derive_priv(&secp, &path)
+        .unwrap();
+    let key = bitcoin::bip32::Xpub::from_priv(&secp, &key).to_pub();
+    FoundOutput {
+        outpoint: OutPoint {
+            txid: bitcoin::hashes::Hash::from_byte_array([keychain as u8 + 7; 32]),
+            vout: index,
+        },
+        txout: TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey: bitcoin::Address::p2wpkh(&key, bitcoin::Network::Regtest)
+                .script_pubkey(),
+        },
+        confirmations,
+    }
+}
+fn no_hub(coins: Vec<FoundOutput>) -> (tempfile::TempDir, Chain, Job) {
+    let (dir, _, chain, plan) = fixture();
+    *chain.outputs.lock().unwrap() = coins;
+    let job = Job::load_or_begin(dir.path(), plan, vec![]).unwrap();
+    (dir, chain, job)
+}
+fn confirm(chain: &Chain, confirmations: u32) {
+    let mut transactions = chain.transactions.lock().unwrap();
+    transactions.last_mut().unwrap().confirmations = confirmations;
+}
+async fn step(job: &Job, chain: &Chain, to: &Plan) -> Leaving {
+    job.advance_leaving(chain, &WALLET, to).await.unwrap().0
+}
+
+#[tokio::test]
+async fn leaving_sends_every_coin_once_without_a_hub() {
+    // Index 700 is past the first half of the addresses looked at first.
+    let (dir, chain, mut job) = no_hub(vec![
+        wallet_coin(0, 0, 139_390, 9),
+        wallet_coin(1, 3, 82_697, 6),
+        wallet_coin(0, 700, 10_000, 1),
+    ]);
+    let home = to(HOME, 2);
+    let Leaving::Preview {
+        sweep,
+        inputs,
+        too_small,
+    } = step(&job, &chain, &home).await
+    else {
+        panic!("preview")
+    };
+    assert_eq!(too_small, TooSmall::default());
+    assert_eq!(inputs.len(), 3);
+    let tx = sweep.tx().unwrap();
+    assert_eq!(sweep.validate(&home).unwrap() + sweep.fee_sats, 232_087);
+    // Never below the rate asked for, and at most a few bytes above.
+    let exact = (2 * tx.weight().to_wu()).div_ceil(4);
+    assert!(
+        (exact..=exact + 4).contains(&sweep.fee_sats),
+        "{} sats, {exact} needed",
+        sweep.fee_sats
+    );
+    assert!(chain.sent.lock().unwrap().is_empty());
+    job.approve_leaving(&chain, &home, sweep.clone(), inputs.clone())
+        .await
+        .unwrap();
+    // Power cut between consent and broadcast. The owner comes back with
+    // another address: the approved transaction goes first, unchanged.
+    drop(job);
+    let mut job = Job::resume(dir.path()).unwrap().unwrap();
+    let other = to(OTHER, 5);
+    for confirmations in 0..6 {
+        assert!(matches!(
+            step(&job, &chain, &other).await,
+            Leaving::Confirming { confirmations: n, .. } if n == confirmations
+        ));
+        confirm(&chain, confirmations + 1);
+    }
+    assert_eq!(*chain.sent.lock().unwrap(), vec![tx]);
+    assert!(job
+        .approve_leaving(&chain, &home, sweep, inputs)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("already authorized"));
+    assert!(matches!(
+        step(&job, &chain, &other).await,
+        Leaving::Empty { too_small } if too_small == TooSmall::default()
+    ));
+    // Money that arrives later is a new send with its own consent.
+    chain
+        .outputs
+        .lock()
+        .unwrap()
+        .push(wallet_coin(0, 8, 50_000, 1));
+    let Leaving::Preview { sweep, inputs, .. } = step(&job, &chain, &other).await else {
+        panic!("preview")
+    };
+    job.approve_leaving(&chain, &other, sweep, inputs)
+        .await
+        .unwrap();
+    assert!(recover::ensure_normal_start(dir.path()).is_err());
+    assert_eq!(job.sent_sats().unwrap().1.len(), 2);
+}
+
+#[tokio::test]
+async fn leaving_includes_channel_money_that_was_swept_to_the_box_itself() {
+    let (dir, keys, chain, _) = fixture();
+    let own = recover::wallet_address(&WALLET, bitcoin::Network::Regtest).unwrap();
+    let mut job = Job::load_or_begin(dir.path(), to(&own.to_string(), 2), vec![]).unwrap();
+    let Progress::SweepPreview { sweep, inputs } =
+        job.advance(&chain, &keys, keys.scripts()).await.unwrap()
+    else {
+        panic!("preview")
+    };
+    let swept = sweep.tx().unwrap();
+    job.approve(&chain, sweep, inputs).await.unwrap();
+    let home = to(HOME, 2);
+    // A fee spike keeps the channel money waiting. Other coins still go.
+    chain
+        .refuses
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    chain
+        .outputs
+        .lock()
+        .unwrap()
+        .push(wallet_coin(0, 5, 20_000, 9));
+    let Leaving::Preview { inputs, .. } = step(&job, &chain, &home).await else {
+        panic!("preview")
+    };
+    assert_eq!(inputs, vec![wallet_coin(0, 5, 20_000, 9)]);
+    chain
+        .refuses
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    chain.outputs.lock().unwrap().pop();
+    // On its way, and nothing else here: wait for it, do not say "empty".
+    assert!(matches!(
+        step(&job, &chain, &home).await,
+        Leaving::Confirming {
+            confirmations: 0,
+            ..
+        }
+    ));
+    confirm(&chain, 6);
+    chain.outputs.lock().unwrap().extend([
+        FoundOutput {
+            outpoint: OutPoint::new(swept.compute_txid(), 0),
+            txout: swept.output[0].clone(),
+            confirmations: 6,
+        },
+        wallet_coin(1, 0, 49_695, 40),
+    ]);
+    let Leaving::Preview { sweep, inputs, .. } = step(&job, &chain, &home).await else {
+        panic!("preview")
+    };
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(
+        sweep.validate(&home).unwrap() + sweep.fee_sats,
+        swept.output[0].value.to_sat() + 49_695
+    );
+}
+
+#[tokio::test]
+async fn leaving_works_after_a_hub_test_that_never_came_and_then_ends_it() {
+    let (dir, chain, mut job) = no_hub(vec![wallet_coin(0, 0, 49_695, 6)]);
+    job.begin_verification("hub".into()).unwrap();
+    let home = to(HOME, 2);
+    let Leaving::Preview { sweep, inputs, .. } = step(&job, &chain, &home).await else {
+        panic!("preview")
+    };
+    job.approve_leaving(&chain, &home, sweep, inputs)
+        .await
+        .unwrap();
+    assert!(job.begin_verification("hub".into()).is_err());
+    let mut job = Job::resume(dir.path()).unwrap().unwrap();
+    assert!(job.begin_verification("hub".into()).is_err());
+}
+
+#[tokio::test]
+async fn a_send_the_chain_refuses_is_kept_and_repeated_unchanged() {
+    let (dir, chain, mut job) = no_hub(vec![wallet_coin(0, 0, 49_695, 6)]);
+    let home = to(HOME, 1);
+    let Leaving::Preview { sweep, inputs, .. } = step(&job, &chain, &home).await else {
+        panic!("preview")
+    };
+    let approved = sweep.tx().unwrap();
+    job.approve_leaving(&chain, &home, sweep, inputs)
+        .await
+        .unwrap();
+    chain
+        .refuses
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let error = job
+        .advance_leaving(&chain, &WALLET, &home)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("is saved") && error.contains("same transaction"),
+        "{error}"
+    );
+    chain
+        .refuses
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let job = Job::resume(dir.path()).unwrap().unwrap();
+    // A higher rate now does not make a second transaction.
+    assert!(matches!(
+        step(&job, &chain, &to(HOME, 50)).await,
+        Leaving::Confirming { .. }
+    ));
+    assert_eq!(*chain.sent.lock().unwrap(), vec![approved]);
+}
+
+#[tokio::test]
+async fn a_send_the_chain_no_longer_shows_does_not_lock_later_money() {
+    let (_dir, chain, mut job) = no_hub(vec![wallet_coin(0, 0, 49_695, 6)]);
+    let home = to(HOME, 2);
+    let Leaving::Preview { sweep, inputs, .. } = step(&job, &chain, &home).await else {
+        panic!("preview")
+    };
+    let txid = sweep.txid().unwrap();
+    job.approve_leaving(&chain, &home, sweep, inputs.clone())
+        .await
+        .unwrap();
+    // Weeks later, Core without a transaction index: spent, and not found. The
+    // old coin turns up unconfirmed; it must never be chosen again.
+    let mut old = inputs[0].clone();
+    old.confirmations = 0;
+    *chain.outputs.lock().unwrap() = vec![old, wallet_coin(0, 1, 30_000, 3)];
+    let (Leaving::Preview { inputs, .. }, unseen) =
+        job.advance_leaving(&chain, &WALLET, &home).await.unwrap()
+    else {
+        panic!("preview")
+    };
+    assert_eq!(unseen, vec![txid]);
+    assert_eq!(inputs, vec![wallet_coin(0, 1, 30_000, 3)]);
+}
+
+#[tokio::test]
+async fn leaving_says_what_stays_and_waits_for_what_comes() {
+    let home = to(HOME, 10);
+    let (_dir, chain, job) = no_hub(vec![
+        wallet_coin(0, 0, 50_000, 6),
+        wallet_coin(0, 1, 682, 6),
+        wallet_coin(0, 2, 7_000, 0),
+    ]);
+    let Leaving::Preview {
+        inputs, too_small, ..
+    } = step(&job, &chain, &home).await
+    else {
+        panic!("preview")
+    };
+    assert_eq!(inputs, vec![wallet_coin(0, 0, 50_000, 6)]);
+    assert_eq!(
+        too_small,
+        TooSmall {
+            coins: 1,
+            sats: 682
+        }
+    );
+    chain.outputs.lock().unwrap().remove(0);
+    assert!(matches!(
+        step(&job, &chain, &home).await,
+        Leaving::Unconfirmed { sats: 7_000 }
+    ));
+    // Worth more than its input, less than a whole transaction.
+    *chain.outputs.lock().unwrap() = vec![wallet_coin(0, 1, 1_200, 6)];
+    assert!(matches!(
+        step(&job, &chain, &home).await,
+        Leaving::Empty {
+            too_small: TooSmall {
+                coins: 1,
+                sats: 1_200
+            }
+        }
+    ));
+}
+
+#[tokio::test]
+async fn leaving_refuses_wrong_places_and_changed_coins() {
+    assert!(Plan::new("node".into(), "bitcoin", HOME, 2).is_err());
+    let (dir, chain, mut job) = no_hub(vec![wallet_coin(0, 0, 49_695, 6)]);
+    let own = recover::wallet_address(&WALLET, bitcoin::Network::Regtest).unwrap();
+    let error = job
+        .advance_leaving(&chain, &WALLET, &to(&own.to_string(), 2))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("belongs to the box you are leaving"),
+        "{error}"
+    );
+    let stranger = Plan {
+        node_id: "another".into(),
+        ..to(HOME, 2)
+    };
+    assert!(job
+        .advance_leaving(&chain, &WALLET, &stranger)
+        .await
+        .is_err());
+    let home = to(HOME, 2);
+    let Leaving::Preview { sweep, inputs, .. } = step(&job, &chain, &home).await else {
+        panic!("preview")
+    };
+    let before = std::fs::read(dir.path().join("recover.json")).unwrap();
+    // Approved for one address, asked for another; a wrong fee; a gone coin.
+    assert!(job
+        .approve_leaving(&chain, &to(OTHER, 2), sweep.clone(), inputs.clone())
+        .await
+        .is_err());
+    let mut wrong_fee = sweep.clone();
+    wrong_fee.fee_sats += 1;
+    assert!(job
+        .approve_leaving(&chain, &home, wrong_fee, inputs.clone())
+        .await
+        .is_err());
+    chain.outputs.lock().unwrap().clear();
+    assert!(job
+        .approve_leaving(&chain, &home, sweep, inputs)
+        .await
+        .is_err());
+    assert_eq!(
+        std::fs::read(dir.path().join("recover.json")).unwrap(),
+        before
+    );
+    assert!(chain.sent.lock().unwrap().is_empty());
 }

@@ -32,6 +32,16 @@ struct Recovery {
     report: Option<Report>,
     #[serde(default)]
     verification: Option<Verification>,
+    /// On-chain money sent out of a box that will not be used again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    leaving: Vec<SavedLeaving>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedLeaving {
+    to: Plan,
+    sweep: Sweep,
+    inputs: Vec<FoundOutput>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,7 +148,7 @@ pub fn ensure_normal_start(storage: &Path) -> Result<()> {
                 .is_some_and(|r| r.report.is_none())
         {
             return Err(
-                "recover.json is open; resume konsensus recover on the owner console".into(),
+                "recover.json is open; resume konsensus recover on the owner console. No hub for the last step? `konsensus recover --confirm --send-everything-to ADDRESS` sends the on-chain money out without one".into(),
             );
         }
     }
@@ -199,13 +209,17 @@ impl Job {
         let mut journal = read(&path)?.ok_or("restore the seed into a fresh directory first")?;
         if let Some(r) = &journal.recovery {
             if r.plan != plan || r.funding != funding {
-                return Err(
-                    "recovery plan changed; use the original node/network/destination/fee/backup"
-                        .into(),
-                );
+                return Err(format!(
+                    "recovery plan changed; use the original node/network/destination/fee/backup. It was begun with --destination {} --fee-rate {}",
+                    r.plan.destination, r.plan.fee_rate_sat_vb
+                )
+                .into());
             }
             for s in &r.sweeps {
                 s.sweep.validate(&plan)?;
+            }
+            for s in &r.leaving {
+                s.sweep.validate(&s.to)?;
             }
         } else {
             if journal.state != "open" {
@@ -218,6 +232,7 @@ impl Job {
                 sweeps: vec![],
                 report: None,
                 verification: None,
+                leaving: vec![],
             });
         }
         persist(&path, &journal)?;
@@ -228,10 +243,65 @@ impl Job {
             focus: Vec::new(),
         })
     }
+    /// A recovery that was begun before, under the plan it was begun with.
+    pub fn resume(storage: &Path) -> Result<Option<Self>> {
+        let Some(recovery) = read(&storage.join(JOURNAL_FILE))?.and_then(|j| j.recovery) else {
+            return Ok(None);
+        };
+        Self::load_or_begin(storage, recovery.plan, recovery.funding).map(Some)
+    }
+    /// Every transaction the owner has approved, channel money (`true`) first.
+    pub(super) fn approved(&self) -> impl Iterator<Item = (bool, &Sweep, &[FoundOutput])> {
+        let r = self.recovery();
+        r.sweeps
+            .iter()
+            .map(|s| (true, &s.sweep, s.inputs.as_slice()))
+            .chain(
+                r.leaving
+                    .iter()
+                    .map(|s| (false, &s.sweep, s.inputs.as_slice())),
+            )
+    }
+    pub(super) fn is_approved_input(&self, coin: &FoundOutput) -> bool {
+        self.approved()
+            .any(|(_, _, inputs)| inputs.iter().any(|i| i.outpoint == coin.outpoint))
+    }
+    pub(super) fn save_leaving(
+        &mut self,
+        to: &Plan,
+        sweep: Sweep,
+        inputs: Vec<FoundOutput>,
+    ) -> Result<()> {
+        let mut next = self.journal.clone();
+        let r = next.recovery.as_mut().ok_or("missing recovery")?;
+        r.leaving.push(SavedLeaving {
+            to: to.clone(),
+            sweep,
+            inputs,
+        });
+        self.save(next)
+    }
+    /// Amounts of the approved channel sweeps and of the sends out of the box.
+    pub fn sent_sats(&self) -> Result<(Vec<u64>, Vec<u64>)> {
+        let r = self.recovery();
+        Ok((
+            r.sweeps
+                .iter()
+                .map(|s| s.sweep.validate(&r.plan))
+                .collect::<Result<_>>()?,
+            r.leaving
+                .iter()
+                .map(|s| s.sweep.validate(&s.to))
+                .collect::<Result<_>>()?,
+        ))
+    }
     pub fn verification(&self) -> Option<&Verification> {
         self.recovery().verification.as_ref()
     }
     pub fn begin_verification(&mut self, hub: String) -> Result<()> {
+        if !self.recovery().leaving.is_empty() {
+            return Err("this box is being emptied and is not put back into use; go on with --send-everything-to. To use these words again, restore them into a new directory".into());
+        }
         if let Some(v) = self.verification() {
             if v.hub != hub {
                 return Err("verification hub changed".into());

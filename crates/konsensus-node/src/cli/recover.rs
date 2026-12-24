@@ -1,4 +1,6 @@
 //! Owner console only: no HTTP route, stdin consent, or backup state startup.
+#[path = "recover/leaving.rs"]
+mod leaving;
 #[path = "recover/verification.rs"]
 mod verification;
 use crate::config::{ChainConfig, LightningConfig, NodeConfig};
@@ -38,6 +40,9 @@ pub struct RecoverArgs {
     pub confirm: bool,
     #[arg(long, value_parser = clap::value_parser!(i32).range(0..))]
     pub password_fd: Option<i32>,
+    /// Leave this box for good: send ALL its on-chain money, old and recovered, to this address. Needs no hub. Each send is shown and approved first. With this, --fee-rate is the rate of that send.
+    #[arg(long, value_name = "ADDRESS")]
+    pub send_everything_to: Option<String>,
     /// External funding invoice amount for the fresh LSPS2 self-test channel.
     #[arg(long, default_value_t = 20_000, value_parser = clap::value_parser!(u64).range(1..=10_000_000))]
     pub self_test_funding_sats: u64,
@@ -107,7 +112,7 @@ async fn show_coins(
     let network = provider.node().config().network;
     konsensus_lightning::recover::show_restored_coins(provider, core, seed, network)
         .await
-        .map_err(|e| anyhow::anyhow!("{e}. Recovery stays open. Connect a Bitcoin Core that has all blocks, or an Electrum server, and run recover again"))?;
+        .map_err(|e| anyhow::anyhow!("{e}. Recovery stays open. To send the money out as it is, without this box's wallet, run recover with --send-everything-to ADDRESS. To use it here, connect a Bitcoin Core that has all blocks, or an Electrum server, and run recover again"))?;
     Ok(())
 }
 
@@ -125,16 +130,61 @@ fn esplora_request_warning(scripts: usize, backup: bool) -> String {
     format!("Esplora recovery can cost {bound} and reveals these scripts to the configured service; rate limits apply.")
 }
 
-pub async fn run(args: RecoverArgs) -> Result<()> {
-    let config = NodeConfig::load(&args.config)?;
+fn ldk_config(config: &NodeConfig, storage_dir: PathBuf, mnemonic: &str) -> Result<LdkConfig> {
     let LightningConfig::Ldk {
         network,
         esplora_url,
         esplora_url_fallback,
         credentials_file,
         rgs_url,
-        liquidity,
         ..
+    } = &config.lightning
+    else {
+        anyhow::bail!("recover requires embedded LDK");
+    };
+    Ok(LdkConfig {
+        tower: Default::default(),
+        logging: config.logging,
+        electrum: match &config.chain {
+            ChainConfig::Electrum(server) => Some(server.clone()),
+            _ => None,
+        },
+        bitcoind: match &config.chain {
+            ChainConfig::Bitcoind(rpc) => Some(rpc.clone()),
+            _ => None,
+        },
+        liquidity: Default::default(),
+        lsps2_service: Default::default(),
+        channel_peers: crate::guarded_lightning::ChannelPeers::from_config(&config.lightning)?
+            .allowlist(),
+        channel_capacity_limits: config
+            .lightning
+            .channel_capacity_limits()
+            .expect("LDK config"),
+        storage_dir,
+        scb_backup_dir: None,
+        scb_rotation_count: config.backup.rotation_count,
+        mnemonic: mnemonic.to_string(),
+        passphrase: Some(config.identity.passphrase.clone()).filter(|s| !s.is_empty()),
+        network: network.clone(),
+        esplora_url: esplora_url.clone(),
+        esplora_url_fallback: esplora_url_fallback.clone(),
+        esplora_sync_intervals: config.lightning.esplora_sync_intervals(),
+        credentials_file: credentials_file.clone(),
+        rgs_url: rgs_url.clone(),
+        lsp_node_id: None,
+        lsp_address: None,
+        lsp_token: None,
+        listening_address: None,
+        forward_to_private_channels: false,
+        our_to_self_delay_blocks: None,
+    })
+}
+
+pub async fn run(args: RecoverArgs) -> Result<()> {
+    let config = NodeConfig::load(&args.config)?;
+    let LightningConfig::Ldk {
+        network, liquidity, ..
     } = &config.lightning
     else {
         anyhow::bail!("recover requires embedded LDK");
@@ -222,6 +272,28 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
             esplora_request_warning(scripts.len(), index.is_some())
         );
     }
+    if let Some(address) = &args.send_everything_to {
+        let to = Plan::new(plan.node_id.clone(), network, address, args.fee_rate)
+            .map_err(anyhow::Error::msg)?;
+        // A recovery that already began keeps its plan. One that begins here
+        // sends channel money to the same place if no other was named.
+        let plan = if args.destination.is_some() {
+            plan
+        } else {
+            to.clone()
+        };
+        println!("Leaving this box: ALL its on-chain money goes to {address} on {network}. The box is not used again afterwards.");
+        if !args.confirm {
+            println!("Offline preview only. With --confirm the amount and the fee are shown before anything is sent.");
+            return Ok(());
+        }
+        crate::move_home_cmd::owner_confirm("OLD NODE IS GONE")?;
+        let job = match Job::resume(&storage).map_err(anyhow::Error::msg)? {
+            Some(job) => job,
+            None => Job::load_or_begin(&storage, plan, funding).map_err(anyhow::Error::msg)?,
+        };
+        return leaving::run(job, to, &config, &storage, &mnemonic, &seed).await;
+    }
     // No chain source or LDK construction in preview, including a resumed job.
     if !args.confirm {
         println!("Offline preview only. Use --confirm on the owner console to connect to the configured hubs.");
@@ -245,10 +317,10 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
             "backup peer is not a configured hub"
         );
     }
-    anyhow::ensure!(
-        liquidity.selected()?.is_some(),
-        "enable and select the LSPS2 hub for the post-sweep self-test"
-    );
+    let hub_selected = liquidity.selected()?.is_some();
+    if !hub_selected {
+        println!("No hub is selected. That is enough to bring the channel money home. It is not enough to put this box back into use: that needs a hub for a last test. Without one, send the on-chain money out afterwards with --send-everything-to.");
+    }
     crate::move_home_cmd::owner_confirm("OLD NODE IS GONE")?;
     crate::move_home_cmd::owner_confirm("RECOVER FROM HUB CLOSE")?;
     let mut job = Job::load_or_begin(&storage, plan, funding).map_err(anyhow::Error::msg)?;
@@ -258,47 +330,12 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
     }
     let chain = chain(&config.chain, Network::from_str(network)?).await?;
     let session = storage.join(format!("recover-session-{}", uuid::Uuid::new_v4()));
-    let ldk_config = LdkConfig {
-        tower: Default::default(),
-        logging: config.logging,
-        electrum: match &config.chain {
-            ChainConfig::Electrum(server) => Some(server.clone()),
-            _ => None,
-        },
-        bitcoind: match &config.chain {
-            ChainConfig::Bitcoind(rpc) => Some(rpc.clone()),
-            _ => None,
-        },
-        liquidity: Default::default(),
-        lsps2_service: Default::default(),
-        channel_peers: crate::guarded_lightning::ChannelPeers::from_config(&config.lightning)?
-            .allowlist(),
-        channel_capacity_limits: config
-            .lightning
-            .channel_capacity_limits()
-            .expect("LDK config"),
-        storage_dir: session,
-        scb_backup_dir: None,
-        scb_rotation_count: config.backup.rotation_count,
-        mnemonic: mnemonic.to_string(),
-        passphrase: Some(config.identity.passphrase.clone()).filter(|s| !s.is_empty()),
-        network: network.clone(),
-        esplora_url: esplora_url.clone(),
-        esplora_url_fallback: esplora_url_fallback.clone(),
-        esplora_sync_intervals: config.lightning.esplora_sync_intervals(),
-        credentials_file: credentials_file.clone(),
-        rgs_url: rgs_url.clone(),
-        lsp_node_id: None,
-        lsp_address: None,
-        lsp_token: None,
-        listening_address: None,
-        forward_to_private_channels: false,
-        our_to_self_delay_blocks: None,
-    };
+    let ldk_config = ldk_config(&config, session, &mnemonic)?;
     let mut verification_config = ldk_config.clone();
     verification_config.storage_dir = storage;
     verification_config.liquidity = liquidity.clone();
     if job.verification().is_some() {
+        anyhow::ensure!(hub_selected, "the last test began with a hub that is no longer selected; select it again, or leave this box with --send-everything-to ADDRESS");
         return verification::run(&args, &mut job, chain.as_ref(), verification_config, &seed)
             .await;
     }
@@ -327,6 +364,10 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
                     job.approve(chain.as_ref(), sweep, inputs).await.map_err(anyhow::Error::msg)?;
                 }
                 Progress::Confirming { txid, confirmations } => println!("Sweep {txid}: {confirmations}/6 confirmations"),
+                Progress::SelfTest if !hub_selected => {
+                    println!("The channel money is home at {}. No hub is selected, so this box stays closed. To send ALL on-chain money out, run:\nkonsensus recover --config {} --confirm --send-everything-to YOUR_ADDRESS --fee-rate N", job.plan().destination, args.config.display());
+                    return Ok(false);
+                }
                 Progress::SelfTest => {
                     if let (true, Some(core)) = (args.destination.is_none(), core(&verification_config)?) {
                         // This session began at today's block. A sweep that
@@ -474,6 +515,22 @@ mod tests {
             assert!(warning
                 .contains("reveals these scripts to the configured service; rate limits apply."));
         }
+    }
+    #[test]
+    fn leaving_a_box_takes_an_address_and_nothing_else() {
+        let parse = |extra: &[&str]| {
+            crate::cli::Cli::try_parse_from([&["konsensus", "recover"], extra].concat())
+        };
+        assert!(parse(&["--send-everything-to"]).is_err());
+        let crate::cli::Command::Recover(args) =
+            parse(&["--confirm", "--send-everything-to", "a", "--fee-rate", "9"])
+                .unwrap()
+                .command
+        else {
+            panic!("wrong command");
+        };
+        assert_eq!(args.send_everything_to.as_deref(), Some("a"));
+        assert_eq!(args.fee_rate, 9);
     }
     #[test]
     fn recover_preview_defaults_and_rejects_remote_consent() {
