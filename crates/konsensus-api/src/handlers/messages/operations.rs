@@ -2384,8 +2384,8 @@ async fn drain_resolutions(state: &AppState, op: &mut OutboxOperation) -> Result
 
 type LinkedReservation = (crate::spend_budget::OperationReservationLink, Reservation);
 
-/// What messages and their operations say of payments of `payment_hash` that have not failed. `admitting` has just named it for an
-/// admission it is about to send.
+/// What messages and their operations say of payments of `payment_hash` that have
+/// not failed. `admitting` has just named it for an admission it is about to send.
 pub(crate) async fn sent_invoice(
     state: &AppState,
     payment_hash: &str,
