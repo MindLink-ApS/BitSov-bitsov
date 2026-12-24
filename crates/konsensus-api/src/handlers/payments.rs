@@ -179,11 +179,8 @@ async fn payment_status(
     State(state): State<Arc<AppState>>,
     Path(hash): Path<String>,
 ) -> Result<Json<PaymentStatusResponse>, ApiError> {
-    let details = state
-        .lightning
-        .get_payment_status(&hash)
-        .await
-        .map_err(ApiError::from)?;
+    // Not "failed" while a second try of the invoice may have paid.
+    let details = once::status(&state, &hash).await.map_err(ApiError::from)?;
 
     let liquidity = state
         .lightning
