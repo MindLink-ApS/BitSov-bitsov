@@ -88,7 +88,9 @@ impl LightningProvider for Wallet {
         unreachable!("always with a fee ceiling")
     }
     async fn pay_invoice_with_fee_limit(&self, bolt11: &str, _: u64) -> Result<PaymentDetails, LightningError> {
-        let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
+        // Exactly as it is given, as the real wallets do.
+        let invoice: lightning_invoice::Bolt11Invoice =
+            bolt11.parse().map_err(|e| LightningError::InvalidBolt11(format!("{e}")))?;
         let (hash, amount) = (invoice.payment_hash().to_string(), invoice.amount_milli_satoshis().unwrap());
         if self.guards_itself.load(Ordering::SeqCst) {
             if self.paying.lock().unwrap().contains(&hash) {
@@ -119,6 +121,9 @@ impl LightningProvider for Wallet {
         Err(LightningError::PaymentNotDispatched("no route".into()))
     }
     async fn get_payment_status(&self, hash: &str) -> Result<PaymentDetails, LightningError> {
+        // A wallet takes a moment, and others go on meanwhile.
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        let hash = &hash.to_ascii_lowercase();
         let known = self.known.lock().unwrap().get(hash).copied();
         known.map(|(amount, end)| Self::details(hash, amount, end)).ok_or_else(|| LightningError::PaymentNotFound(hash.into()))
     }
@@ -412,7 +417,7 @@ async fn after_a_failure_an_invoice_is_tried_once_more_and_not_twice() {
             }
             // Nobody is told that it failed, or they would pay once more.
             let hash = box_.wallet.known.lock().unwrap().keys().next().unwrap().clone();
-            let path = format!("/api/v1/payments/{hash}");
+            let path = format!("/api/v1/payments/{}", hash.to_ascii_uppercase());
             let (_, shown) = local_owner::send(test_router(box_.mac.state.clone()), &box_.owner(), "GET", &path, json!(null)).await;
             if shown["status"] != "InFlight" {
                 wrong.push(format!("{first:?} failed, {then:?} unknown: shown as {shown}"));
@@ -493,6 +498,88 @@ async fn whoever_is_refused_leaves_the_claim_of_the_one_on_its_way() {
         }
     }
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A second try the wallet has answered about: what it says then is of that one.
+/// On its way, there is no third; failed too, there is one.
+#[tokio::test(start_paused = true)]
+async fn a_second_try_the_wallet_answered_is_believed() {
+    let _turn = TURN.lock().await;
+    let mut wrong = Vec::new();
+    for &second in PAYERS.iter().filter(|payer| tries_again(**payer)) {
+        for (end, sent, shown_as) in [(End::Open, 2, "InFlight"), (End::Failed, 3, "Failed")] {
+            for started_again in [false, true] {
+                let mut box_ = Pay::new(End::Failed).await;
+                box_.ready(Payer::Direct).await.go().await;
+                let hash = box_.wallet.known.lock().unwrap().keys().next().unwrap().clone();
+                *box_.wallet.end.lock().unwrap() = end;
+                box_.ready(second).await.go().await;
+                let path = format!("/api/v1/payments/{hash}");
+                let (_, shown) = local_owner::send(test_router(box_.mac.state.clone()), &box_.owner(), "GET", &path, json!(null)).await;
+                if shown["status"] != shown_as {
+                    wrong.push(format!("{second:?} {end:?}: shown as {shown}"));
+                }
+                if started_again {
+                    box_.mac.state = Arc::new(AppState { message_runtime: Default::default(), ..(*box_.mac.state).clone() });
+                }
+                *box_.wallet.end.lock().unwrap() = End::Settled;
+                let said = box_.ready(Payer::File).await.go().await;
+                if box_.sent() != sent {
+                    wrong.push(format!("{second:?} {end:?}, started again: {started_again}: sent {}: {said}", box_.sent()));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Many at once after a failure, on the store a box has and on several threads,
+/// while the wallet takes a moment to say that it failed: one more payment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_at_once_after_a_failure_pay_once_on_the_real_store() {
+    let _turn = TURN.lock().await;
+    for round in 0..6 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut box_ = Pay::new(End::Failed).await;
+        let db = konsensus_storage::SqliteStorage::open(dir.path().join("box.db").to_str().unwrap()).await.unwrap();
+        box_.mac.state = Arc::new(AppState { storage: Arc::new(db), ..(*box_.mac.state).clone() });
+        box_.ready(Payer::File).await.go().await;
+        assert_eq!(box_.sent(), 1);
+        *box_.wallet.end.lock().unwrap() = End::Settled;
+        let start = Arc::new(tokio::sync::Barrier::new(6));
+        let mut payers = Vec::new();
+        for payer in [Payer::Direct, Payer::Message, Payer::File, Payer::Direct, Payer::Message, Payer::File] {
+            let (ready, start) = (box_.ready(payer).await, start.clone());
+            payers.push(tokio::spawn(async move {
+                start.wait().await;
+                ready.go().await
+            }));
+        }
+        let mut said = Vec::new();
+        for payer in payers {
+            said.push(payer.await.unwrap());
+        }
+        assert_eq!(box_.sent(), 2, "round {round}: {said:?}");
+    }
+}
+
+/// Pasted text: the wallet is given what was read, so the invoice is paid, once.
+#[tokio::test(start_paused = true)]
+async fn a_line_break_around_an_invoice_does_not_use_it_up() {
+    let _turn = TURN.lock().await;
+    for (before, after) in [("", "\n"), (" ", ""), ("\t", " \r\n")] {
+        let box_ = Pay::new(End::Settled).await;
+        let Ready::Go(state, token, path, mut body, _) = box_.ready(Payer::Direct).await else { unreachable!() };
+        let clean = body.clone();
+        body["bolt11"] = json!(format!("{before}{}{after}", body["bolt11"].as_str().unwrap()));
+        let said = Ready::Go(state.clone(), token.clone(), path.clone(), body, None).go().await;
+        assert_eq!((&said["http"], &said["status"]), (&json!(200), &json!("settled")), "{before:?} {after:?}: {said}");
+        // The clean one is the same request, and under a new id the same invoice.
+        let said = Ready::Go(state, token, path, clean, None).go().await;
+        assert_eq!((&said["http"], &said["replayed"]), (&json!(200), &json!(true)), "{said}");
+        assert_eq!(box_.ready(Payer::Direct).await.go().await["reason"], "payment_already_made");
+        assert_eq!(box_.sent(), 1);
+    }
 }
 
 /// The same request twice at the same moment, as a client does whose answer got

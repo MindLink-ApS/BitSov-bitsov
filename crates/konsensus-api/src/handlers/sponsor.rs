@@ -713,10 +713,16 @@ pub(crate) async fn approve_owner(
             paid_before.map(|e| e.to_string()).unwrap_or_default(),
         )),
         Err(LightningError::PaymentNotFound(_)) => {
-            with_ledger(&state, |ledger, _now| {
+            let marked = with_ledger(&state, |ledger, _now| {
                 ledger.kit_mut(&body.intro_id)?.fresh_payment_hash = true;
                 Ok(())
-            }).await?;
+            }).await;
+            if let Err(error) = marked {
+                if let Some(claim) = &mut claim {
+                    claim.release(&state).await;
+                }
+                return Err(error);
+            }
             Ok(())
         }
         Ok(_) => Err(LightningError::PaymentNotDispatched("sponsor invoice already has a payment record; request a fresh invoice".into())),

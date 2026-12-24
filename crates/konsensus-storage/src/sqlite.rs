@@ -1162,7 +1162,7 @@ impl Storage for SqliteStorage {
         Ok(changed == 1)
     }
     async fn list_direct_payment_operations(&self) -> Result<Vec<crate::ChannelOpenOperation>, StorageError> {
-        Ok(sqlx::query_as("SELECT operation_id, request_hash, state, request, result, last_error, created_at, updated_at FROM channel_open_operations WHERE substr(operation_id, 1, 4) = 'pay:' OR substr(operation_id, 1, 13) = 'pay_approved:' ORDER BY created_at")
+        Ok(sqlx::query_as("SELECT operation_id, request_hash, state, request, result, last_error, created_at, updated_at FROM channel_open_operations WHERE (operation_id >= 'pay:' AND operation_id < 'pay;') OR (operation_id >= 'pay_approved:' AND operation_id < 'pay_approved;') ORDER BY created_at")
             .fetch_all(&self.pool).await?)
     }
     async fn list_outbox_operations_by_payment(&self, payment_hash: &str) -> Result<Vec<crate::OutboxOperation>, StorageError> {

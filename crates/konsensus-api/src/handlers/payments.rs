@@ -287,6 +287,7 @@ async fn run_pay_invoice(
     req: PayInvoiceRequest,
     request_id: String,
 ) -> direct::Response {
+    // One text for everything: what is read here is what the wallet is given.
     let bolt11 = req.bolt11.trim().to_ascii_lowercase();
     let metered_id = request_id.clone();
     direct::run(
@@ -350,7 +351,7 @@ async fn run_pay_invoice(
         |op| {
             state
                 .lightning
-                .pay_invoice_with_fee_limit(&req.bolt11, op.max_routing_fee_msat)
+                .pay_invoice_with_fee_limit(&bolt11, op.max_routing_fee_msat)
         },
     )
     .await

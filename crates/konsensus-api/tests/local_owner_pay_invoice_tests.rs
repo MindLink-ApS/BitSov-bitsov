@@ -1207,6 +1207,28 @@ async fn an_approved_invoice_with_an_unknown_end_is_paid_by_no_other_route() {
     assert_eq!(home.wallet.sent(), 2);
 }
 
+/// Nobody can tell how it ended when the wallet names an earlier payment of the
+/// invoice and the answer about this one is lost. Then it ends as unknown by the
+/// blocks, and does not hold back every later approval for good.
+#[tokio::test]
+async fn an_approved_payment_nobody_can_tell_the_end_of_ends_as_unknown() {
+    let home = Home::new().await;
+    home.wallet.set(Mode::Held);
+    let (op, ..) = home.pay(PRICE, 0).await;
+    let hash = op["payment"]["payment_hash"].as_str().unwrap().to_owned();
+    let storage = home.mac.state.storage.clone();
+    let claim = storage.get_channel_open_operation(&format!("invoice:{hash}")).await.unwrap().unwrap();
+    let holder = json!({"attempt": "stopped", "by": "message", "phase": "again_sent"}).to_string();
+    assert!(storage.record_channel_open_outcome(&claim, "pending", Some(holder.as_bytes()), None).await.unwrap());
+    home.wallet.known.lock().unwrap().insert(hash, (PRICE, PaymentStatus::Failed));
+    home.wallet.set(Mode::Settles);
+    home.still_open(&op, "not said to have failed").await;
+    home.tip.store(TIP + 2_016, Ordering::SeqCst);
+    assert_eq!(home.read(&op).await["status"], "unknown");
+    let (_, status, body) = home.pay(1_000, 0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 /// The other way round: paid through `/payments/pay` without an answer, then
 /// asked for on the owner device. The same request still answers from its record,
 /// and a proven failure may be tried again.

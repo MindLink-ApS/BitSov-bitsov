@@ -2013,10 +2013,12 @@ async fn create_payment_proof_via_invoice(
     // payment, as for keysend: a binding that changed during the journal and
     // budget awaits refuses it as not dispatched, so nothing is paid. The
     // read does not wait: the first poll of this future is the wallet's.
+    let asked = std::sync::atomic::AtomicBool::new(false);
     let dispatch = async {
         if let Err(reason) = invoice_payee_reason_now(state, peer_id, &invoice) {
             return Err(LightningError::PaymentNotDispatched(reason.to_owned()));
         }
+        asked.store(true, std::sync::atomic::Ordering::SeqCst);
         pay_contact_invoice(state, peer_id, &response.bolt11, fee_limit).await
     };
     // A contact names the invoice, so it can name one the box has paid before, or
@@ -2031,6 +2033,8 @@ async fn create_payment_proof_via_invoice(
     match &dispatched {
         Ok(answer) => claim.answered(state, answer).await,
         Err(ApiError::BudgetExceeded(_) | ApiError::ChainNotReady) => claim.release(state).await,
+        // An error before the wallet was asked, as of the journal.
+        Err(_) if !asked.load(std::sync::atomic::Ordering::SeqCst) => claim.release(state).await,
         Err(_) => {}
     }
     let details = dispatched?
@@ -4051,7 +4055,12 @@ async fn first_contact_admission_at(
     // call below. Cancellation while admission_started awaited leaves false.
     attempt.dispatch_started = true;
     attempt.previous_attempt = None;
-    super::admission_journal::save(state, peer_id, &attempt)?;
+    if let Err(error) = super::admission_journal::save(state, peer_id, &attempt) {
+        if let Some(claim) = &mut claim {
+            claim.release(state).await;
+        }
+        return Err(error);
+    }
     if let Some(event) = readmission_event {
         lock_admission_ledger(state).readmissions.insert(*peer_id, event);
     } else {
@@ -4089,7 +4098,7 @@ async fn first_contact_admission_at(
         Ok(details) => details,
         Err(LightningError::NotReady) => {
             super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
-            if let Some(claim) = &mut claim { claim.release(state).await; }
+            if let Some(claim) = &mut claim { claim.refused(state).await; }
             if let Some(operation) = &charge.operation { operation.admission_not_dispatched().await?; }
             super::admission_journal::clear_failed(state, peer_id)?;
             lock_admission_ledger(state).clear_tracked(peer_id, &bolt11_payment_hash);
@@ -4098,7 +4107,7 @@ async fn first_contact_admission_at(
         }
         Err(LightningError::PaymentNotDispatched(reason)) => {
             super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
-            if let Some(claim) = &mut claim { claim.release(state).await; }
+            if let Some(claim) = &mut claim { claim.refused(state).await; }
             if let Some(operation) = &charge.operation { operation.admission_not_dispatched().await?; }
             super::admission_journal::clear_failed(state, peer_id)?;
             lock_admission_ledger(state).clear_tracked(peer_id, &bolt11_payment_hash);

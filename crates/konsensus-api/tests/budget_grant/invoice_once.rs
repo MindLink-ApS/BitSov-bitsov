@@ -399,7 +399,7 @@ async fn an_unreadable_record_stops_payments_until_it_can_be_read() {
         for body in [body, sent] {
             assert_eq!(body["reason"], "payment_records_unreadable", "{body}");
             let error = body["error"].as_str().unwrap();
-            for words in ["cannot read", said, "Nothing was sent", "a restart is not needed"] {
+            for words in ["cannot read", said, "Nothing was sent", "a restart is not needed", "move that file out of its folder"] {
                 assert!(error.contains(words), "{words}: {error}");
             }
         }
@@ -410,6 +410,45 @@ async fn an_unreadable_record_stops_payments_until_it_can_be_read() {
         names.next_invoice();
         assert_eq!(names.pay("by-hand").await.0, StatusCode::OK);
         assert_eq!(names.fx.wallet.money(), 2);
+    }
+}
+
+/// Once all files could be read, every admission and gift has a claim, and what the
+/// files named is written down. So one that goes bad later stops nobody, and the
+/// invoices it named are still not paid again.
+#[tokio::test]
+async fn a_file_that_goes_bad_later_stops_no_payment() {
+    for (dir, file) in [("admission-attempts", "cd".repeat(32)), ("sponsor", "kits.json".into())] {
+        let mut names = Names::new().await;
+        // An admission from before there were claims.
+        names.connect(names.stranger);
+        names.fx.wallet.set(UNKNOWN);
+        names.send(&names.stranger, &id()).await;
+        assert_eq!(names.fx.wallet.money(), 1);
+        let (admitted, admission) = (names.hash(), names.invoice.lock().unwrap().clone());
+        names.start_again(false).await;
+        names.fx.state.storage.delete_pending_channel_open_operation("invoices:read-from-files").await.unwrap();
+        names.fx.wallet.outgoing.lock().unwrap().clear();
+        names.fx.wallet.set(SETTLE);
+        names.connect(names.fx.peer);
+        names.next_invoice();
+        assert_eq!(names.message(&id()).await.0, StatusCode::OK, "every file was read here");
+        // Now the file of that admission, or another one, is damaged.
+        let path = names.fx.tmp.path().join(dir);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join(&file), b"half").unwrap();
+        if dir == "admission-attempts" {
+            std::fs::write(path.join(names.stranger.to_hex()), b"half").unwrap();
+        }
+        names.start_again(true).await;
+        names.next_invoice();
+        assert_eq!(names.message(&id()).await.0, StatusCode::OK, "{file}: others are paid");
+        assert_eq!(names.fx.wallet.money(), 3);
+        *names.invoice.lock().unwrap() = admission;
+        assert_eq!(names.hash(), admitted);
+        let (status, body) = names.pay("by-hand").await;
+        assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("payment_invoice_used")), "{file}: {body}");
+        assert_eq!(names.fx.wallet.money(), 3, "{file}: the invoice of the admission");
     }
 }
 

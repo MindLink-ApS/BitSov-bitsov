@@ -317,10 +317,12 @@ enum WalletSays {
 
 async fn ask_wallet(state: &AppState, payment_hash: &str) -> WalletSays {
     use konsensus_core::traits::lightning::LightningError;
-    let answer = tokio::time::timeout(WALLET_ANSWER, super::once::status(state, payment_hash));
+    let answer = tokio::time::timeout(WALLET_ANSWER, super::once::status_or_unclear(state, payment_hash));
     match answer.await {
-        Ok(Ok(details)) if details.direction != PaymentDirection::Outgoing => WalletSays::NotKnown,
-        Ok(Ok(details)) => match details.status {
+        Ok(Ok((details, _))) if details.direction != PaymentDirection::Outgoing => WalletSays::NotKnown,
+        // Nobody can tell: it ends as unknown like one the wallet has lost.
+        Ok(Ok((_, true))) => WalletSays::NotKnown,
+        Ok(Ok((details, false))) => match details.status {
             PaymentStatus::Settled | PaymentStatus::Failed | PaymentStatus::Expired => WalletSays::Over(details),
             PaymentStatus::Pending | PaymentStatus::InFlight => WalletSays::Open,
         },
