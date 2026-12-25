@@ -41,7 +41,7 @@ pub(super) async fn run(
     }
     println!("Looking for all on-chain money of these words, closed channels included. On a real network this usually takes some minutes, on a small computer up to half an hour.");
     let mut passes = 0;
-    let mut seen = (0, 0);
+    let mut seen = Seen::default();
     loop {
         // First what is approved: this sends, and the reading after it does not.
         let approved = job
@@ -83,6 +83,9 @@ pub(super) async fn run(
             }
             Leaving::Unconfirmed { sats } => println!("{sats} sats are on their way to this box and not in a block yet. Waiting for them."),
             Leaving::Preview { sends, too_small, later, kept: whole } => {
+                let again = sends.iter().map(|send| job.instead_of(&send.inputs));
+                let again: Vec<_> = again.collect::<Result<_, _>>().map_err(anyhow::Error::msg)?;
+                let can_go = last_test.keep.as_ref().and_then(|_| can_still_go(&approved, &again));
                 let back = sends.iter().filter_map(|send| send.kept.as_ref());
                 let stays = whole + back.map(|kept| kept.value.to_sat()).sum::<u64>();
                 if let Some(text) = comes_later(later) {
@@ -100,8 +103,11 @@ pub(super) async fn run(
                     println!("{} here: {total} sats in {} coin(s) on {}.\nYou receive {amount} sats at {}.\nFee {fee} sats, {:.1} % of it, at {} sat/vB.\nTransaction {txid}", if send.channel_money { "Money of closed channels" } else { "On-chain money" }, send.inputs.len(), to.network, to.destination, fee as f64 * 100.0 / total as f64, to.fee_rate_sat_vb);
                     if kept > 0 {
                         println!("{kept} sats of it come back to this box.");
+                        if let Some(text) = instead_of_a_deposit(&last_test) {
+                            println!("{text}");
+                        }
                     }
-                    if let Some(text) = for_the_fee(stays, &last_test) {
+                    for text in [for_the_fee(stays, &last_test), can_go.clone()].into_iter().flatten() {
                         println!("{text}");
                     }
                     ensure_taken(chain.as_ref(), &send.sweep).await?;
@@ -133,7 +139,7 @@ pub(super) async fn run(
                 if sent.sends.is_empty() && !sent.channel_money && too_small.coins == 0 && kept + store == 0 {
                     println!("{}", nothing_found(&job.plan().node_id, config));
                 }
-                println!("{} A channel that a partner has not closed yet is not in these sums: to bring it home, run konsensus recover --confirm with the partners in the config and --destination {}{}.", if sent.channel_money { "Money of closed channels was sent too." } else { "No money of closed channels was found." }, job.plan().destination, if job.plan().fee_rate_sat_vb == 2 { String::new() } else { format!(" --fee-rate {}", job.plan().fee_rate_sat_vb) });
+                println!("{} A channel that a partner has not closed yet is not in these sums: to bring it home, run konsensus recover --confirm with the partners in the config and --destination {}{}.", if sent.channel_money { "Money of closed channels was sent too." } else { "No money of closed channels was found." }, job.plan().destination, if to.fee_rate_sat_vb == 2 { String::new() } else { format!(" --fee-rate {}", to.fee_rate_sat_vb) });
                 if job.verification().is_some() && sent.sends.is_empty() {
                     println!("{HUB_FIRST_OFF}");
                 }
@@ -256,17 +262,35 @@ async fn look(
     Ok(left)
 }
 
-/// Whether that store has something to do now. `seen`: what was here at the last look
-/// for the fee, and of money that it collects.
-fn look_again(step: &Leaving, test: &LastTest, passes: u32, seen: &mut (u64, u64)) -> bool {
+/// What was here at the last look.
+#[derive(Default)]
+struct Seen {
+    /// Kept for a fee when nothing else was left.
+    kept: u64,
+    /// Collected by the store of the last test.
+    store: u64,
+    /// In the wallet before a preview.
+    wallet: u64,
+}
+/// Whether that store has something to do now.
+fn look_again(step: &Leaving, test: &LastTest, passes: u32, seen: &mut Seen) -> bool {
     match step {
+        // A deposit of any size is first of all for the fee, before it is offered.
+        Leaving::Preview { sends, kept, .. } => {
+            let coins = sends.iter().filter(|send| !send.channel_money);
+            let coins = coins.flat_map(|send| &send.inputs);
+            let wallet = kept + coins.map(|coin| coin.txout.value.to_sat()).sum::<u64>();
+            let more = (test.no_fee_coin || test.low_fee) && wallet > seen.wallet;
+            seen.wallet = wallet;
+            more
+        }
         // A close in no block yet. Its fee only goes up while the store runs.
         Leaving::Waiting | Leaving::Unconfirmed { .. } if test.busy && !test.no_fee_coin => true,
         // The owner's deposit can have come meanwhile.
         Leaving::Waiting => test.no_fee_coin && passes % SAY_AGAIN == SAY_AGAIN - 1,
         Leaving::Empty { kept, store, .. } => {
-            let more = test.no_fee_coin && *kept > seen.0 || *store > seen.1;
-            *seen = (*kept, *store);
+            let more = test.no_fee_coin && *kept > seen.kept || *store > seen.store;
+            (seen.kept, seen.store) = (*kept, *store);
             more
         }
         _ => false,
@@ -352,39 +376,83 @@ fn not_finished(left: &Left) -> Option<String> {
     let test = &left.test;
     if let Some(at) = test.closes_at {
         let blocks = at.saturating_sub(left.height).max(1);
-        return Some(format!("A payment is still under way in the channel of the last test, with {} sats of yours. They are NOT part of what is sent now. If that payment does not end, this box itself closes the channel, but only while it runs, from block {at} on: in {}. Run this same command again then: it closes the channel, collects the sats and sends them out too. The fee of that can take {} sats, from a coin of this box. {KEEP_DIRECTORY}", test.open_sats, about(blocks, left.at), test.fee_sats));
+        return Some(format!("A payment is still under way in the channel of the last test, with {} sats of yours. They are NOT part of what is sent now. If that payment does not end, this box itself closes the channel, but only while it runs, from block {at} on: in {}. Run this same command again then: it closes the channel, collects the sats and sends them out too. The fee of that can take {} sats, from a coin of this box.{} {KEEP_DIRECTORY}", test.open_sats, about(blocks, left.at), test.fee_sats, dear(test)));
     }
     let sats = test.closed_sats;
+    let before = test.claim_before.map(|height| {
+        let blocks = height.saturating_sub(left.height).max(1);
+        format!(" That must be done before block {height}, in {}: from then on the hub can take a payment that is part of these sats.", about(blocks, left.at))
+    });
+    let before = before.unwrap_or_default();
+    let doubtful = match test.doubtful_sats {
+        0 => String::new(),
+        sats => format!(" {sats} sats are on their way to this box, but they are too few, or their fee is low or not known here, so they can be too late. If you have just sent enough with a high fee, wait for that. If not:"),
+    };
+    let dear = dear(test);
     if let (true, Some(keep)) = (test.no_fee_coin, &left.keep) {
-        let before = test.claim_before.map(|height| {
-            let blocks = height.saturating_sub(left.height).max(1);
-            format!(" Do that soon: from block {height} on, in {}, the hub can take a payment that is part of them.", about(blocks, left.at))
-        });
-        let before = before.unwrap_or_default();
         let what = format!("This box closed the channel of the last test, but a transaction for that is NOT sent: its fee must be paid with a coin of this box, and there is none that is free for it and large enough. {sats} sats wait for this.");
         if test.arriving_sats > 0 {
-            return Some(format!("{what} {} sats for it are on their way to this box, so do not send more. After one confirmation this same command sends that transaction. {KEEP_DIRECTORY}", test.arriving_sats));
+            return Some(format!("{what} {} sats for it are on their way to this box, so do not send more. After one confirmation this same command sends that transaction.{before} {KEEP_DIRECTORY}", test.arriving_sats));
         }
-        return Some(format!("{what} Send {} sats to {}, an address of this box, wait for one confirmation, and run this same command again: it sends that transaction, collects the sats and sends out what is left of your coin too.{before} {KEEP_DIRECTORY}", keep.sats, keep.address));
+        return Some(format!("{what}{doubtful} Send {} sats to {}, an address of this box, with a high fee, wait for one confirmation, and run this same command again: it sends that transaction, collects the sats and sends out what is left of your coin too.{before}{dear} {KEEP_DIRECTORY}", keep.sats, keep.address));
     }
     if let (true, Some(keep)) = (test.low_fee, &left.keep) {
         let what = format!("This box closed the channel of the last test. The transaction for that is sent, but with a low fee, because no coin of this box is free and large enough to add more. {sats} sats wait for it.");
         return Some(if test.arriving_sats > 0 {
-            format!("{what} {} sats for it are on their way to this box, so do not send more. After one confirmation this same command raises the fee. {KEEP_DIRECTORY}", test.arriving_sats)
+            format!("{what} {} sats for it are on their way to this box, so do not send more. After one confirmation this same command raises the fee.{before} {KEEP_DIRECTORY}", test.arriving_sats)
         } else {
-            format!("{what} It can go into a block as it is: run this same command again later. If that takes too long, send {} sats to {}, an address of this box, wait for one confirmation, and run this same command again: it raises the fee, collects the sats and sends out what is left of your coin too. {KEEP_DIRECTORY}", keep.sats, keep.address)
+            let first = if before.is_empty() {
+                " It can go into a block as it is: run this same command again later. If that takes too long:"
+            } else {
+                ""
+            };
+            format!("{what}{first}{doubtful} Send {} sats to {}, an address of this box, with a high fee, wait for one confirmation, and run this same command again: it raises the fee, collects the sats and sends out what is left of your coin too.{before}{dear} {KEEP_DIRECTORY}", keep.sats, keep.address)
         });
     }
-    let free = match test.blocks {
+    let free = match test.blocks.filter(|_| before.is_empty()) {
         Some(blocks) => format!("They are free in {}. Run this same command again then", about(blocks, left.at)),
-        None => "The transaction for that is in no block yet, and this box can raise its fee only while this command runs. Run it again soon".into(),
+        None => "A transaction for that is in no block yet, and this box can raise its fee only while this command runs. Run it again soon".into(),
     };
-    (sats > 0).then(|| format!("A channel of the last test is closed, and {sats} sats of it are not back in the wallet of this box yet. They are NOT part of what is sent now. {free}: it collects them and sends them out too. {KEEP_DIRECTORY}"))
+    (sats > 0).then(|| format!("A channel of the last test is closed, and {sats} sats of it are not back in the wallet of this box yet. They are NOT part of what is sent now. {free}: it collects them and sends them out too.{before} {KEEP_DIRECTORY}"))
+}
+/// The owner decides whether to pay more than it brings back.
+fn dear(test: &LastTest) -> String {
+    let sats = test.open_sats + test.closed_sats;
+    if test.cost_sats <= sats {
+        return String::new();
+    }
+    format!(" NOTE: at the fees of today it takes about {} sats, more than the {sats} sats that it is for. Fees can fall again; if you can wait, wait for that.", test.cost_sats)
+}
+/// Before a send that itself brings back the coin that [`not_finished`] asks for. It
+/// has only the fee of the send, so it is no answer where the hub can be faster.
+fn instead_of_a_deposit(left: &Left) -> Option<&'static str> {
+    let test = &left.test;
+    let missing = test.no_fee_coin || test.low_fee;
+    (missing && test.claim_before.is_none()).then_some("They can pay the fee that is missing: if you approve this, do not send a coin to this box yourself, and run this same command again after one confirmation.")
+}
+/// Approved sends that no source takes now, for as long as that lasts. `again`: those
+/// that are offered once more now.
+fn can_still_go(approved: &[Approved], again: &[Option<String>]) -> Option<String> {
+    let refused = approved.iter().filter(|a| {
+        a.leaves_box
+            && matches!(a.fate, Fate::Refused(_))
+            && !again.iter().flatten().any(|id| *id == a.txid)
+    });
+    let lines: Vec<_> = refused
+        .map(|a| {
+            let stays = match a.kept {
+                0 => "nothing of them stays here".into(),
+                sats => format!("only {sats} sats of them stay here"),
+            };
+            format!("Transaction {} is still approved, although the chain source does not take it now. Its coins are not counted here: if it is taken, they go too, and {stays}.", a.txid)
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 /// The way on when the hub went away after it opened the channel of the last test.
 fn stays_behind(left: &Left) -> String {
     let fee = left.keep.as_ref().map(|keep| format!("\nA part of your on-chain money stays here too, {} to {} sats if there is so much: {WHY_KEPT} Before each transaction you see how much.", keep.sats, keep.sats * 2));
-    format!("The last test of this recovery opened a channel in this box, and {} sats are in it. They are NOT part of what is sent now.\nIf the hub answers, better stop here: finish with `konsensus recover --confirm`, without --send-everything-to, then leave with konsensus move-home, which brings these sats too.\nIf the hub is gone, go on. When the hub closes that channel, the sats come to an address of these words, and this same command, run again, finds and sends them. If the hub never closes it, they stay there. Keep this directory: this box may have to close the channel itself.{}", left.test.open_sats, fee.unwrap_or_default())
+    format!("The last test of this recovery opened a channel in this box, and {} sats are in it. They are NOT part of what is sent now.\nIf the hub answers, better stop here: finish with `konsensus recover --confirm`, without --send-everything-to, then leave with konsensus move-home, which brings these sats too.\nIf the hub is gone, go on. When the hub closes that channel, the sats come to an address of these words, and this same command, run again, finds and sends them. If the hub never closes it, they stay there. Keep this directory: this box may have to close the channel itself.{}{}", left.test.open_sats, fee.unwrap_or_default(), dear(&left.test))
 }
 /// Said before each consent and at the end: what really stays here for the fee of a
 /// close, and what the owner can do if that is too little.
@@ -536,7 +604,7 @@ mod tests {
             &text,
             &[
                 "is sent, but with a low fee",
-                "send 25000 sats to bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+                "Send 25000 sats to bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
                 "one confirmation",
             ],
         );
@@ -546,8 +614,13 @@ mod tests {
         };
         let text = not_finished(&left(coming)).unwrap();
         has(&text, &["25000 sats for it are on their way"]);
-        assert!(!text.contains("send 25000"), "{text}");
-        assert!(look_again(&Leaving::Waiting, &test, 0, &mut (0, 0)));
+        assert!(!text.contains("Send 25000"), "{text}");
+        assert!(look_again(
+            &Leaving::Waiting,
+            &test,
+            0,
+            &mut Seen::default()
+        ));
     }
     #[test]
     fn a_payment_that_waits_for_a_fee_has_its_last_block() {
@@ -568,6 +641,37 @@ mod tests {
                 "hub can take",
             ],
         );
+    }
+    #[test]
+    fn the_last_block_is_named_whatever_else_is_true() {
+        let test = LastTest {
+            closed_sats: 38_000,
+            busy: true,
+            fee_sats: 25_000,
+            claim_before: Some(1_018),
+            ..Default::default()
+        };
+        for no_fee_coin in [true, false] {
+            for arriving_sats in [0, 25_000] {
+                let test = LastTest {
+                    no_fee_coin,
+                    low_fee: !no_fee_coin,
+                    arriving_sats,
+                    ..test
+                };
+                let text = not_finished(&left(test)).unwrap();
+                has(&text, &["block 1018", "hub can take"]);
+                assert!(!text.contains("as it is"), "not to be waited for: {text}");
+            }
+        }
+        // A delay runs too, for another part of the money. That is no reason to wait.
+        let test = LastTest {
+            blocks: Some(144),
+            ..test
+        };
+        let text = not_finished(&left(test)).unwrap();
+        has(&text, &["block 1018", "again soon"]);
+        assert!(!text.contains("144 blocks"), "{text}");
     }
     #[test]
     fn a_deposit_that_is_on_its_way_is_not_asked_for_again() {
@@ -598,8 +702,9 @@ mod tests {
             no_fee_coin,
             ..Default::default()
         };
-        let again =
-            |step: &Leaving, test: LastTest, passes| look_again(step, &test, passes, &mut (0, 0));
+        let again = |step: &Leaving, test: LastTest, passes| {
+            look_again(step, &test, passes, &mut Seen::default())
+        };
         // Its close is in no block after some blocks. Only while it runs, its fee rises.
         for step in [Leaving::Waiting, Leaving::Unconfirmed { sats: 7 }] {
             assert!(again(&step, test(true, false), 0), "{step:?}");
@@ -608,7 +713,7 @@ mod tests {
         }
         assert!(again(&Leaving::Waiting, test(true, true), SAY_AGAIN - 1));
         // The coin that it asked for is here: once for each.
-        let mut seen = (0, 0);
+        let mut seen = Seen::default();
         assert!(!look_again(&empty(0, 0), &test(true, true), 0, &mut seen));
         assert!(look_again(
             &empty(25_000, 0),
@@ -636,6 +741,125 @@ mod tests {
             &mut seen
         ));
         assert!(!again(&empty(25_000, 0), test(false, false), 0));
+        // A deposit larger than the fee would be offered. The store sees it first, once.
+        let deposit = |kept| Leaving::Preview {
+            sends: vec![],
+            too_small: Default::default(),
+            later: (0, 0),
+            kept,
+        };
+        let mut seen = Seen::default();
+        let looks = [100_000, 100_000, 25_000, 90_000]
+            .map(|sats| look_again(&deposit(sats), &test(true, true), 0, &mut seen));
+        assert_eq!(looks, [true, false, false, true]);
+        assert!(!again(&deposit(100_000), test(true, false), 0));
+    }
+    #[test]
+    fn a_coin_that_may_come_too_late_does_not_silence_the_request() {
+        let test = LastTest {
+            closed_sats: 38_000,
+            busy: true,
+            fee_sats: 25_000,
+            no_fee_coin: true,
+            claim_before: Some(1_018),
+            doubtful_sats: 40_000,
+            ..Default::default()
+        };
+        let own_close = LastTest {
+            no_fee_coin: false,
+            low_fee: true,
+            ..test
+        };
+        for test in [test, own_close] {
+            has(
+                &not_finished(&left(test)).unwrap(),
+                &[
+                    "40000 sats are on their way",
+                    "too late",
+                    "Send 25000 sats to bcrt1",
+                    "with a high fee",
+                    "block 1018",
+                ],
+            );
+        }
+    }
+    #[test]
+    fn a_fee_above_what_it_brings_back_is_said_before_it_is_paid() {
+        let cheap = LastTest {
+            closed_sats: 18_000,
+            fee_sats: 25_000,
+            cost_sats: 2_400,
+            no_fee_coin: true,
+            ..Default::default()
+        };
+        assert!(!not_finished(&left(cheap)).unwrap().contains("NOTE"));
+        let dear = LastTest {
+            fee_sats: 180_000,
+            cost_sats: 180_000,
+            ..cheap
+        };
+        let words = "180000 sats, more than the 18000 sats";
+        has(&not_finished(&left(dear)).unwrap(), &[words]);
+        let open = LastTest {
+            closed_sats: 0,
+            open_sats: 18_000,
+            no_fee_coin: false,
+            ..dear
+        };
+        has(&stays_behind(&left(open)), &[words]);
+        let at = LastTest {
+            closes_at: Some(1_144),
+            ..open
+        };
+        has(&not_finished(&left(at)).unwrap(), &[words]);
+    }
+    #[test]
+    fn a_send_that_no_source_takes_is_said_with_what_would_stay() {
+        let refused = |txid: &str, kept| Approved {
+            txid: txid.into(),
+            sats: 273_000,
+            destination: "bcrt1home".into(),
+            leaves_box: true,
+            kept,
+            fate: Fate::Refused("fee".into()),
+        };
+        let approved = [
+            refused("ab12", 25_000),
+            refused("cd34", 0),
+            Approved {
+                fate: Fate::Final,
+                ..refused("ef56", 0)
+            },
+        ];
+        let text = can_still_go(&approved, &[None]).unwrap();
+        for part in [
+            "ab12 is still approved",
+            "only 25000 sats of them stay",
+            "cd34 is still approved",
+            "nothing of them stays",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains("ef56"), "{text}");
+        let again = ["ab12", "cd34"].map(|id| Some(id.to_string()));
+        assert_eq!(can_still_go(&approved, &again), None);
+    }
+    #[test]
+    fn a_send_that_brings_the_missing_coin_back_makes_a_deposit_needless() {
+        let test = LastTest {
+            closed_sats: 18_000,
+            fee_sats: 25_000,
+            no_fee_coin: true,
+            ..Default::default()
+        };
+        assert!(instead_of_a_deposit(&left(test)).is_some());
+        // It has the fee of the send only. The hub can be faster.
+        let late = LastTest {
+            claim_before: Some(1_018),
+            ..test
+        };
+        assert_eq!(instead_of_a_deposit(&left(late)), None);
+        assert_eq!(instead_of_a_deposit(&left(LastTest::default())), None);
     }
     #[test]
     fn what_stays_for_a_fee_is_what_is_really_here() {
@@ -704,6 +928,7 @@ mod tests {
                 sats: 84_057,
                 destination: "bcrt1home".into(),
                 leaves_box: true,
+                kept: 0,
                 fate,
             })
         };
@@ -724,6 +949,7 @@ mod tests {
             sats: 1,
             destination: String::new(),
             leaves_box: true,
+            kept: 0,
             fate,
         });
         let text = waits_for(&open).unwrap();

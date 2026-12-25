@@ -381,7 +381,7 @@ pub enum Leaving {
         /// Coins and sats beyond the 1,000 largest: offered after these have arrived.
         later: (usize, u64),
         /// Coins that stay whole for the fee of a close, beside what comes back from
-        /// these sends: see [`Keep`].
+        /// these sends: see [`Keep`]. Without those of an approved send.
         kept: u64,
     },
     /// All that is left is not in a block yet.
@@ -498,9 +498,10 @@ impl Job {
         });
         let held: u64 = kept.iter().map(|coin| coin.txout.value.to_sat()).sum();
         // The wallet has too little for the fee of a close: channel money pays for it.
+        // Coins of a send that no source takes now are not counted: it still can.
         let short = back
             .clone()
-            .filter(|back| !change && held + self.not_taken_sats(&[]) < back.value.to_sat());
+            .filter(|back| !change && held < back.value.to_sat());
         let change = back.filter(|_| change);
         inputs = [sent, channels].concat();
         inputs.sort_by_key(|coin| std::cmp::Reverse(coin.txout.value));
@@ -595,8 +596,6 @@ impl Job {
             }
         }
         let kept: u64 = kept.iter().map(|coin| coin.txout.value.to_sat()).sum();
-        // A close may spend these too, as long as no source takes the send.
-        let kept = kept + self.not_taken_sats(&sends);
         if !sends.is_empty() {
             return Ok((
                 Leaving::Preview {

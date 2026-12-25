@@ -54,7 +54,8 @@ also live on the corresponding GitHub pre-release pages.
   payment is still under way in the channel of the last test, it names the block at
   which this box closes the channel, and does not ask the owner to leave that money. If
   the wallet has no coin for the fee, it names the amount and the address for
-  a deposit instead of saying that the money is on its way.
+  a deposit, and the block before which it must be here if the hub can take a payment
+  after that. The amount follows the owner's own money in the channel, not its size.
 - An approved transaction that lost a coin to another one no longer holds its other
   coins for ever. They are offered again, and once that is approved the old transaction
   is never sent. The store of the last test does not pay a fee with coins that are

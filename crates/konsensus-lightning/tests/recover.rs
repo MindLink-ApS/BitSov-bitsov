@@ -2625,6 +2625,30 @@ async fn a_refused_send_of_a_coin_far_out_can_still_get_a_higher_fee() {
     assert_eq!(only(offer).inputs, vec![coins[1].clone()]);
 }
 
+/// The source can take that send at any moment, and then its coins are gone.
+#[tokio::test]
+async fn coins_of_a_send_that_no_source_takes_are_no_money_that_stays() {
+    let (_dir, chain, mut job) = no_hub(vec![wallet_coin(0, 0, 300_000, 6)]);
+    job.keep_for_close(Some(keep(25_000)));
+    set(&chain.refuses);
+    let first = approve_only(&mut job, &chain, &to(HOME, 2)).await;
+    assert_eq!(first.kept.unwrap().value.to_sat(), 25_000);
+    waiting(&mut job, &chain, &to(HOME, 2)).await;
+    another_close(&chain, 9, 100_000, 6);
+    // At the same rate, and at a higher one, which offers the first again as well.
+    for (rate, offers) in [(2, 1), (5, 2)] {
+        let Leaving::Preview { sends, kept, .. } = step(&mut job, &chain, &to(HOME, rate)).await
+        else {
+            panic!()
+        };
+        assert_eq!((sends.len(), kept), (offers, 0), "sends, and whole coins");
+        for send in &sends {
+            let back = send.kept.as_ref().map(|kept| kept.value.to_sat());
+            assert_eq!(back, Some(25_000), "channel money: {}", send.channel_money);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_send_that_no_source_takes_does_not_lock_the_fee_of_a_close() {
     let (_dir, chain, mut job) = no_hub(vec![wallet_coin(0, 0, 300_000, 6)]);

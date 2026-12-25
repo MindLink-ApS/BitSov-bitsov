@@ -7,6 +7,7 @@
 use crate::move_home::{Result, FINAL_CONFIRMATIONS};
 use bitcoin::OutPoint;
 use konsensus_chain::recovery::RecoveryChain;
+use konsensus_core::traits::chain::ChainError;
 use konsensus_recovery::FoundOutput;
 use ldk_node::{
     lightning::{chain::channelmonitor::BalanceSource, ln::types::ChannelId},
@@ -39,10 +40,17 @@ pub struct LastTest {
     /// It is sent, and in no block yet, with less than the fee that is usual now: the
     /// wallet has no coin to add more.
     pub low_fee: bool,
-    /// Height at which the hub can take a payment that such a claim is for.
+    /// Height at which the hub can take a payment of a closed channel, if this box has
+    /// not claimed it in a block before.
     pub claim_before: Option<u32>,
-    /// A coin that is enough for the fee is on its way to this wallet, in no block yet.
+    /// A coin that is enough for the fee is on its way to this wallet, in no block yet,
+    /// and has the fee to be in one soon.
     pub arriving_sats: u64,
+    /// On its way too, but too little, or with a low or unknown fee.
+    pub doubtful_sats: u64,
+    /// What this box would pay for its close and claims now. `fee_sats` is never below
+    /// the usual reserve.
+    pub cost_sats: u64,
 }
 /// What the store of the last test does by itself, for one that sends everything out.
 #[derive(Clone, Debug, Default)]
@@ -88,32 +96,42 @@ impl LastTest {
         let mut left = Self::read(&open, &balances, monitors, height, own.at_height);
         if left.fee_sats > 0 {
             left.fee_sats = own.keep_sats;
-        }
-        if own.fee_coins_sats >= own.fee_sats {
-            return Ok(left);
+            left.cost_sats = own.fee_sats;
         }
         let claims = balances.lightning_balances.iter().map(claim);
         let claims: HashSet<_> = claims.map(|(id, _)| id).collect();
-        for (id, outpoint, txout, before) in own.waits {
-            if open.contains(&id) || !claims.contains(&id) {
-                continue;
-            }
+        let mut waits = own.waits;
+        waits.retain(|wait| !open.contains(&wait.channel_id) && claims.contains(&wait.channel_id));
+        left.claim_before = waits.iter().filter_map(|wait| wait.claim_before).min();
+        if own.fee_coins_sats >= own.fee_sats {
+            return Ok(left);
+        }
+        for wait in waits {
             // Its close, or its claim, is on its way as soon as that output is spent. A
             // close goes out without a coin too, with the little fee that it has itself.
-            let output = [funding(outpoint, txout)];
+            // The hub can have spent the funding output as well, or both together.
+            let output = [funding(wait.outpoint, wait.txout)];
             if chain.unspent(&output).await?.iter().any(Option::is_some) {
                 left.no_fee_coin = true;
-                let known = [left.claim_before, before];
-                left.claim_before = known.into_iter().flatten().min();
-            } else {
-                left.low_fee = true;
+                continue;
             }
+            let mut own = wait.commitments.is_empty();
+            for txid in wait.commitments {
+                own = own
+                    || match chain.transaction(txid).await {
+                        Err(ChainError::TxNotFound(_)) => false,
+                        shown => shown?.is_some(),
+                    };
+            }
+            left.low_fee |= own;
         }
         left.low_fee &= !left.no_fee_coin;
-        if (left.no_fee_coin || left.low_fee)
-            && own.fee_coins_sats + own.arriving_sats >= own.fee_sats
-        {
-            left.arriving_sats = own.arriving_sats;
+        if left.no_fee_coin || left.low_fee {
+            if own.fee_coins_sats + own.arriving_sats >= own.fee_sats {
+                left.arriving_sats = own.arriving_sats;
+            } else {
+                left.doubtful_sats = own.arriving_sats + own.slow_sats;
+            }
         }
         Ok(left)
     }

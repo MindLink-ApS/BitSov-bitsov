@@ -208,6 +208,8 @@ pub struct Approved {
     pub destination: String,
     /// A send out of the box, not a sweep of the recovery.
     pub leaves_box: bool,
+    /// What such a send brings back to the box, for the fee of a close.
+    pub kept: u64,
     pub fate: Fate,
 }
 

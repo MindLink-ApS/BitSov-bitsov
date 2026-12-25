@@ -446,6 +446,7 @@ impl Job {
                 sats: leaves(sweep, plan, kept)?,
                 destination: plan.destination.clone(),
                 leaves_box,
+                kept: kept.map_or(0, |kept| kept.value.to_sat()),
                 fate,
             });
         }
@@ -662,19 +663,6 @@ impl Job {
         let keep = self.keep.iter().map(|keep| keep.address.script_pubkey());
         let known = kept.chain(promised).map(|out| out.script_pubkey.clone());
         known.chain(keep).collect()
-    }
-    /// Sats in sends that no source took at the last look, for a close that needs them.
-    pub(super) fn not_taken_sats(&self, but: &[Send]) -> u64 {
-        let leaving = self.recovery().leaving.iter().filter(|s| !s.channel_money);
-        let offered = |coin: &OutPoint| {
-            let mut inputs = but.iter().flat_map(|send| &send.inputs);
-            inputs.any(|input| input.outpoint == *coin)
-        };
-        let coins = leaving.flat_map(|s| &s.inputs);
-        coins
-            .filter(|c| self.not_taken.contains(&c.outpoint) && !offered(&c.outpoint))
-            .map(|c| c.txout.value.to_sat())
-            .sum()
     }
     pub(super) fn is_approved_input(&self, coin: &FoundOutput) -> bool {
         let r = self.recovery();

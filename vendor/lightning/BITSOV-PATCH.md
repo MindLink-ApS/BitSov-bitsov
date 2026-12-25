@@ -27,7 +27,9 @@ Local changes (plus rustfmt on these files):
   which `should_broadcast_holder_commitment_txn` would close the channel, whether a
   close is in a block, how many payments of this node's own commitment need a
   transaction with a wallet coin, those outputs that wait for one now, and the script on
-  which the partner's close pays this node. Nothing is changed or serialized.
+  which the partner's close pays this node. While no close is in a block, also what this
+  node's commitment holds beside the partner's output, the ids of its commitments, and the
+  lowest expiry of a received payment that it can claim. Nothing is changed or serialized.
 - `ln/shutdown_tests.rs`: stalled negotiation still times out normally, but stays
   open without broadcast under the explicit-consent policy.
 - `chain/chainmonitor.rs`: pending event visibility through queueing, processing,

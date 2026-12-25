@@ -1425,6 +1425,15 @@ pub struct OwnClose {
 	pub waiting_claims: Vec<(BitcoinOutPoint, bitcoin::TxOut, Option<u32>)>,
 	/// Where the partner's own close pays this node.
 	pub partner_pays_to: ScriptBuf,
+	/// What the current commitment of this node holds beside the partner's own output.
+	pub value_sats: u64,
+	/// The payments that `claims` counts.
+	pub claims_sats: u64,
+	/// Height at which the partner can take a payment that this node has received, if
+	/// nothing of the channel is in a block before.
+	pub claim_before: Option<u32>,
+	/// The commitments with which this node itself would close now.
+	pub commitments: Vec<Txid>,
 }
 
 // Returns a `&FundingScope` for the one we are currently observing/handling commitment transactions
@@ -2795,6 +2804,10 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			claims: 0,
 			waiting_claims: Vec::new(),
 			partner_pays_to: self.counterparty_payment_script.clone(),
+			value_sats: 0,
+			claims_sats: 0,
+			claim_before: None,
+			commitments: Vec::new(),
 		};
 		let funding = get_confirmed_funding_scope!(self);
 		let features = funding.channel_type_features();
@@ -2827,6 +2840,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 					Some(Balance::MaybeTimeoutClaimableHTLC { claimable_height, .. }) => {
 						if claimable_height > self.best_block.height {
 							own.claims += 1;
+							own.claims_sats += htlc.amount_msat / 1000;
 							continue;
 						}
 						None
@@ -2834,6 +2848,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 					_ => continue,
 				};
 				own.claims += 1;
+				own.claims_sats += htlc.amount_msat / 1000;
 				if let Some(vout) = htlc.transaction_output_index {
 					let outpoint = BitcoinOutPoint::new(txid, vout);
 					own.waiting_claims.push((outpoint, outputs[vout as usize].clone(), until));
@@ -2857,6 +2872,10 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				};
 				htlc.cltv_expiry.saturating_add(grace)
 			} else if self.payment_preimages.contains_key(&htlc.payment_hash) {
+				if htlc.transaction_output_index.is_some() {
+					let known = [own.claim_before, Some(htlc.cltv_expiry)];
+					own.claim_before = known.into_iter().flatten().min();
+				}
 				htlc.cltv_expiry.saturating_sub(CLTV_CLAIM_BUFFER)
 			} else {
 				return;
@@ -2875,9 +2894,17 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				see(htlc, source.as_deref(), false);
 			}
 		}
+		let current = &funding.current_holder_commitment_tx;
 		if coin_needed {
-			own.claims = funding.current_holder_commitment_tx.nondust_htlcs().len();
+			let htlcs = current.nondust_htlcs();
+			own.claims = htlcs.len();
+			own.claims_sats = htlcs.iter().map(|htlc| htlc.amount_msat / 1000).sum();
 		}
+		let outputs = &current.trust().built_transaction().transaction.output;
+		let all: u64 = outputs.iter().map(|output| output.value.to_sat()).sum();
+		own.value_sats = all.saturating_sub(current.to_countersignatory_value_sat());
+		let known = [Some(current), funding.prev_holder_commitment_tx.as_ref()];
+		own.commitments = known.into_iter().flatten().map(|tx| tx.trust().txid()).collect();
 		own
 	}
 

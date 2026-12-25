@@ -236,18 +236,35 @@ pub struct OwnCloses {
 	/// Height at which this node closes an open channel by itself, because of a payment
 	/// in it. `None`: there is none for which it would.
 	pub at_height: Option<u32>,
-	/// Outputs that this node must spend with a transaction of its own that needs a coin
-	/// of this wallet: the funding of a channel without a close in a block, and payments
-	/// of its own commitment, with the height at which the partner can take one instead.
-	pub waits: Vec<(lightning::ln::types::ChannelId, bitcoin::OutPoint, bitcoin::TxOut, Option<u32>)>,
+	/// See [`OwnWait`].
+	pub waits: Vec<OwnWait>,
 	/// The fee of all of that now.
 	pub fee_sats: u64,
 	/// The same, and never less than the usual reserve.
 	pub keep_sats: u64,
 	/// Confirmed coins of this wallet that can pay it, without the locked ones.
 	pub fee_coins_sats: u64,
-	/// Sats that somebody sends to this wallet, in no block yet.
+	/// Sats on their way to a receive address, in no block yet, with at least the fee
+	/// that is urgent now.
 	pub arriving_sats: u64,
+	/// The same with a lower fee, or with one that this wallet cannot work out.
+	pub slow_sats: u64,
+}
+/// An output that this node must spend with a transaction of its own that needs a coin
+/// of the wallet: the funding of a channel without a close in a block, or a payment in
+/// its own commitment.
+#[derive(Clone, Debug)]
+pub struct OwnWait {
+	/// The channel that it belongs to.
+	pub channel_id: lightning::ln::types::ChannelId,
+	/// The output.
+	pub outpoint: bitcoin::OutPoint,
+	/// Its value and script.
+	pub txout: bitcoin::TxOut,
+	/// Height at which the partner can take a payment that depends on this.
+	pub claim_before: Option<u32>,
+	/// Only for a funding output: the transactions of this node that would spend it.
+	pub commitments: Vec<bitcoin::Txid>,
 }
 /// Money that this node itself claims, for a console that sends the wallet's coins and
 /// closed channel money with keys of its own. Two transactions for one output would
@@ -2259,30 +2276,44 @@ impl Node {
 			if channels.iter().any(|c| c.channel_id == id) {
 				at_height = [at_height, own.at_height].into_iter().flatten().min();
 			}
-			let mut weight = own.claims as u64 * OWN_CLAIM_WEIGHT;
+			let mut fee = 0;
 			if !own.in_a_block {
-				weight += OWN_CLOSE_WEIGHT;
+				fee += self.own_close_fee(rate, OWN_CLOSE_WEIGHT, own.value_sats);
 				let (outpoint, txout) = funding_of(&monitor);
-				waits.push((id, outpoint, txout, None));
+				waits.push(OwnWait {
+					channel_id: id,
+					outpoint,
+					txout,
+					claim_before: own.claim_before,
+					commitments: own.commitments,
+				});
 			}
-			waits.extend(own.waiting_claims.into_iter().map(|(o, t, until)| (id, o, t, until)));
-			if weight > 0 {
-				let fee = self.own_close_fee(rate, weight, monitor.get_funding_value_satoshis());
+			waits.extend(own.waiting_claims.into_iter().map(|(outpoint, txout, claim_before)| {
+				OwnWait { channel_id: id, outpoint, txout, claim_before, commitments: Vec::new() }
+			}));
+			if own.claims > 0 {
+				let weight = own.claims as u64 * OWN_CLAIM_WEIGHT;
+				fee += self.own_close_fee(rate, weight, own.claims_sats);
+			}
+			if fee > 0 {
 				fee_sats += fee;
 				keep_sats += fee.max(reserve);
 			}
 		}
+		let (arriving_sats, slow_sats) = self.wallet.arriving_sats(rate);
 		Ok(OwnCloses {
 			at_height,
 			waits,
 			fee_sats,
 			keep_sats,
 			fee_coins_sats: self.wallet.fee_coins_sats()?,
-			arriving_sats: self.wallet.arriving_sats(),
+			arriving_sats,
+			slow_sats,
 		})
 	}
 
-	/// What `wallet::bump` pays at most for a claim of `value_sats` at this rate.
+	/// What `wallet::bump` pays at most for a claim of `value_sats` at this rate. That is
+	/// the money of this node alone: in a commitment without the partner's own output.
 	fn own_close_fee(&self, rate: bitcoin::FeeRate, weight: u64, value_sats: u64) -> u64 {
 		let asked = u32::try_from(rate.to_sat_per_kwu()).unwrap_or(u32::MAX);
 		let rate = self.fee_estimator.bump_rate(asked, value_sats, weight);

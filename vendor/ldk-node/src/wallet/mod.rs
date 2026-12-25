@@ -1349,15 +1349,23 @@ impl Wallet {
 		Ok(coins.iter().map(|coin| coin.output.value.to_sat()).sum())
 	}
 
-	/// On its way to a receive address, in no block yet. Change is not counted: it was
-	/// this wallet's before.
-	pub(crate) fn arriving_sats(&self) -> u64 {
+	/// On its way to a receive address, in no block yet: with a fee of at least this rate,
+	/// and with a lower or unknown one. Change is not counted: it was this wallet's before.
+	/// A send of this wallet can pay to a receive address too.
+	pub(crate) fn arriving_sats(&self, rate: FeeRate) -> (u64, u64) {
 		let wallet = self.inner.lock().unwrap();
-		wallet
-			.list_unspent()
-			.filter(|u| u.keychain == KeychainKind::External && !u.chain_position.is_confirmed())
-			.map(|u| u.txout.value.to_sat())
-			.sum()
+		let (mut fast, mut slow) = (0, 0);
+		for coin in wallet.list_unspent() {
+			if coin.keychain != KeychainKind::External || coin.chain_position.is_confirmed() {
+				continue;
+			}
+			let pays = wallet.get_tx(coin.outpoint.txid).is_some_and(|tx| {
+				let fee = wallet.calculate_fee(&tx.tx_node.tx);
+				fee.is_ok_and(|fee| fee >= rate * tx.tx_node.tx.weight())
+			});
+			*(if pays { &mut fast } else { &mut slow }) += coin.txout.value.to_sat();
+		}
+		(fast, slow)
 	}
 
 	/// Without transactions that another one has replaced.

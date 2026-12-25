@@ -241,17 +241,23 @@ while that can still happen, the command keeps 25,000 sats here, or more when fe
 are high or payments in the channel must be claimed: one coin of one to two times that
 size, or change of the send, also of a send of channel money. It says before each line
 that you type how much really stays, and if that is too little, the amount, the address
-and the last block for a deposit. What stays goes out with the same command once the
-close is in a block. If the hub is gone for good and you want it at once, `konsensus
-restore` the words into a new directory and run the command there; this box can then
-not pay for a close any more.
+and the last block for a deposit. Coins of an approved send that the chain source does
+not take now are not in that sum: it can still take them, and the command says what
+would stay then. What stays goes out with the same command once the close is in a
+block. If the hub is gone for good and you want it at once, `konsensus restore` the
+words into a new directory and run the command there; this box can then not pay for a
+close any more.
 
 If the box is closing and has no such coin, the close goes out with the little fee it
 has itself, and may wait. The transaction that claims a payment after it is not sent at
 all without a coin. The command says which it is, and names an amount and an address of
-this box: send that and wait for one confirmation. A running command goes on by itself
-then; otherwise run it again. The address is always the wallet's first one, so a second run never asks for a second
-deposit. While a close is in no block, the command looks at that store again and again,
+this box: send that with a high fee and wait for one confirmation. A running command goes
+on by itself then; otherwise run it again. If the hub can take a payment of that channel
+from some block on, the command names that block each time. A coin that is on its way
+already counts only if this box can see that its fee is high enough for one of the next
+blocks. With Bitcoin Core as source it cannot see the fee of a deposit, and says so. If
+the fee is more than what it brings back, that is said too. The address is always the
+wallet's first one. While a close is in no block, the command looks at that store again and again,
 because its fee can only be raised while it runs.
 
 If the hub closes the channel while the command runs, the store collects that money

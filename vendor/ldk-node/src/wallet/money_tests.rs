@@ -511,9 +511,37 @@ fn a_console_learns_what_this_wallet_spent_and_what_is_on_its_way() {
 		.unwrap();
 	let coin = spend.input[0].previous_output;
 	assert_eq!(node.move_home_spends(&coins), [(coin, spend.compute_txid())]);
-	// Not the change of its own spend, which is in no block either.
-	assert_eq!(node.move_home_own_closes().unwrap().arriving_sats, 25_000);
 	assert_eq!(node.move_home_addresses(), [1, 1]);
+}
+
+/// A console that waits for a coin must not wait for one that may come too late.
+#[test]
+fn only_a_coin_with_the_fee_of_today_is_on_its_way() {
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund(&node.wallet);
+	let urgent = lightning::chain::chaininterface::ConfirmationTarget::UrgentOnChainSweep;
+	let today = FeeRate::from_sat_per_kwu(12 * 250);
+	node.fee_estimator.set_test_fee_rate_cache([(urgent.into(), today)].into());
+	let coins = node.wallet.list_confirmed_utxos_inner().unwrap();
+	let to_itself = |input: OutPoint, sats: u64| Transaction {
+		version: bitcoin::transaction::Version::TWO,
+		lock_time: LockTime::ZERO,
+		input: vec![TxIn { previous_output: input, ..Default::default() }],
+		output: vec![TxOut {
+			value: Amount::from_sat(sats),
+			script_pubkey: node.first_onchain_address().unwrap().script_pubkey(),
+		}],
+	};
+	let now = local_spends::now();
+	// What an own send at 2 sat/vB brings back, and one whose fee this wallet cannot know.
+	let slow = to_itself(coins[0].outpoint, 149_800);
+	let unknown = to_itself(OutPoint { txid: Txid::from_byte_array([44; 32]), vout: 0 }, 30_000);
+	node.wallet.apply_mempool_txs(vec![(slow, now), (unknown, now)], vec![]).unwrap();
+	assert_eq!(node.move_home_own_closes().unwrap().arriving_sats, 0);
+	let fast = to_itself(coins[1].outpoint, 140_000);
+	node.wallet.apply_mempool_txs(vec![(fast, now)], vec![]).unwrap();
+	assert_eq!(node.move_home_own_closes().unwrap().arriving_sats, 140_000);
 }
 
 #[test]
