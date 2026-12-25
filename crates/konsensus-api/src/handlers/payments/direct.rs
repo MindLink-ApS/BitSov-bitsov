@@ -364,7 +364,14 @@ where
     let guard = debit.as_ref().unwrap_or(&unmetered);
     // Subscribed before dispatch so a hint emitted during the call is kept.
     let updates = SettlementUpdates::subscribe(state.lightning.as_ref());
-    let sent = guard.dispatch(send(&op)).await;
+    let (asked, wallet) = (claim.as_mut().map(super::once::Claim::asking), send(&op));
+    let sent = guard.dispatch(async move {
+        if let Some(asked) = asked {
+            asked.now();
+        }
+        wallet.await
+    })
+    .await;
     if let (Some(claim), Ok(answer @ Ok(_))) = (&mut claim, &sent) {
         claim.answered(state, answer).await;
     }

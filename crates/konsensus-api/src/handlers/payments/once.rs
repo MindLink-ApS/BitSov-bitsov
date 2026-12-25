@@ -36,6 +36,7 @@ use konsensus_storage::channel_open::CHANNEL_OPEN_PENDING;
 use konsensus_storage::ChannelOpenOperation;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Why nothing is paid while a record of earlier payments cannot be read.
@@ -146,6 +147,19 @@ pub(crate) struct Claim {
     hash: String,
     holder: Holder,
     runtime: Arc<crate::state::MessageRuntime>,
+    asked: Option<Asked>,
+}
+
+/// Whether the wallet was asked, for a payment that something can still refuse
+/// between [`Claim::hand_over`] and that moment.
+#[derive(Clone, Default)]
+pub(crate) struct Asked(Arc<AtomicBool>);
+
+impl Asked {
+    /// The wallet is asked now, with nothing to wait for in between.
+    pub(crate) fn now(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Drop for Claim {
@@ -159,6 +173,17 @@ fn under_way(runtime: &crate::state::MessageRuntime) -> std::sync::MutexGuard<'_
 }
 
 impl Claim {
+    /// From here the payer says itself when it asks the wallet. A payer that does
+    /// not call this counts as having asked.
+    pub(crate) fn asking(&mut self) -> Asked {
+        self.asked.get_or_insert_with(Asked::default).clone()
+    }
+
+    /// Whether it is proven that the wallet was not asked.
+    pub(crate) fn never_asked(&self) -> bool {
+        self.asked.as_ref().is_some_and(|asked| !asked.0.load(Ordering::SeqCst))
+    }
+
     /// The wallet is asked next. Only a payment of an invoice that has failed
     /// before needs this written down, and is not sent if it cannot be.
     pub(crate) async fn hand_over(&mut self, state: &AppState) -> Result<(), ApiError> {
@@ -184,9 +209,13 @@ impl Claim {
         }
     }
 
-    /// The wallet was asked and sent nothing. It can have written down a failure
-    /// all the same, so the next payment of the invoice is a second one.
+    /// Nothing was sent. If the wallet was asked it can have written down a failure
+    /// all the same, so the next payment of the invoice is a second one. If it was
+    /// not, what it says of the next one is of that one.
     pub(crate) async fn refused(&mut self, state: &AppState) {
+        if self.never_asked() {
+            return self.release(state).await;
+        }
         if let Err(error) = self.write(state, Phase::Over).await {
             tracing::warn!(%error, "an invoice that was not paid stays claimed");
         }
@@ -271,7 +300,7 @@ pub(super) async fn take<'a>(state: &'a AppState, hash: &str, payer: Payer<'_>) 
         phase: if before.again { Phase::Again } else { Phase::First },
     };
     under_way(&state.message_runtime).insert(holder.attempt.clone());
-    let claim = Claim { hash: hash.into(), holder, runtime: Arc::clone(&state.message_runtime) };
+    let claim = Claim { hash: hash.into(), holder, runtime: Arc::clone(&state.message_runtime), asked: None };
     let claimed = match &before.claim {
         // It is of a payment that failed or was never sent.
         Some(theirs) => keep(state, theirs, &claim.holder).await,

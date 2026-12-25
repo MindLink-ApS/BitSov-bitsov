@@ -708,7 +708,9 @@ pub(crate) async fn approve_owner(
     if let Some(claim) = &mut claim {
         paid_before = claim.hand_over(&state).await.err();
     }
-    let preflight = match state.lightning.get_payment_status(&candidate.payment_hash).await {
+    let looked_up = state.lightning.get_payment_status(&candidate.payment_hash).await;
+    let known = looked_up.is_ok();
+    let preflight = match looked_up {
         _ if paid_before.is_some() => Err(LightningError::PaymentNotDispatched(
             paid_before.map(|e| e.to_string()).unwrap_or_default(),
         )),
@@ -728,12 +730,21 @@ pub(crate) async fn approve_owner(
         Ok(_) => Err(LightningError::PaymentNotDispatched("sponsor invoice already has a payment record; request a fresh invoice".into())),
         Err(e) => Err(LightningError::PaymentNotDispatched(format!("cannot establish a fresh sponsor invoice: {e}"))),
     };
+    // A wallet that already has a record of the invoice can go on naming that one:
+    // then this claim stays as if the wallet had been asked.
+    let asked = match &mut claim {
+        Some(claim) if !known => Some(claim.asking()),
+        _ => None,
+    };
     let result = debit.dispatch(async {
         preflight?;
         let now = with_ledger(&state, |_, now| Ok(now)).await
             .map_err(|e| LightningError::PaymentNotDispatched(e.to_string()))?;
         if now >= deadline {
             return Err(LightningError::PaymentNotDispatched("sponsor request expired before dispatch".into()));
+        }
+        if let Some(asked) = asked {
+            asked.now();
         }
         state.lightning.pay_invoice_with_fee_limit(&candidate.bolt11, fee_msat).await
     }).await;

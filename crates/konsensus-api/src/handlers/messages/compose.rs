@@ -944,6 +944,7 @@ fn pay_admission_invoice<'a>(
     bolt11: &'a str,
     fee_ceiling_msat: u64,
     _tip: &crate::error::ObservedTip,
+    asked: Option<once::Asked>,
 ) -> impl std::future::Future<Output = Result<PaymentDetails, LightningError>> + 'a {
     async move {
         let invoice = bolt11
@@ -951,6 +952,9 @@ fn pay_admission_invoice<'a>(
             .map_err(|_| LightningError::PaymentNotDispatched(INVOICE_PAYEE_MISMATCH.to_owned()))?;
         if let Err(reason) = invoice_payee_reason_now(state, peer_id, &invoice) {
             return Err(LightningError::PaymentNotDispatched(reason.to_owned()));
+        }
+        if let Some(asked) = asked {
+            asked.now();
         }
         pay_contact_invoice(state, peer_id, bolt11, fee_ceiling_msat).await
     }
@@ -2013,14 +2017,7 @@ async fn create_payment_proof_via_invoice(
     // payment, as for keysend: a binding that changed during the journal and
     // budget awaits refuses it as not dispatched, so nothing is paid. The
     // read does not wait: the first poll of this future is the wallet's.
-    let asked = std::sync::atomic::AtomicBool::new(false);
-    let dispatch = async {
-        if let Err(reason) = invoice_payee_reason_now(state, peer_id, &invoice) {
-            return Err(LightningError::PaymentNotDispatched(reason.to_owned()));
-        }
-        asked.store(true, std::sync::atomic::Ordering::SeqCst);
-        pay_contact_invoice(state, peer_id, &response.bolt11, fee_limit).await
-    };
+    //
     // A contact names the invoice, so it can name one the box has paid before, or
     // may have, for whatever: that one is not paid again.
     let message_hash = invoice.payment_hash().to_string();
@@ -2029,12 +2026,20 @@ async fn create_payment_proof_via_invoice(
         claim.release(state).await;
         return Err(once::not_sent(error));
     }
+    let asked = claim.asking();
+    let dispatch = async {
+        if let Err(reason) = invoice_payee_reason_now(state, peer_id, &invoice) {
+            return Err(LightningError::PaymentNotDispatched(reason.to_owned()));
+        }
+        asked.now();
+        pay_contact_invoice(state, peer_id, &response.bolt11, fee_limit).await
+    };
     let dispatched = debit.dispatch_message(state, Some(message_hash.clone()), invoice_amount_msat, tip, dispatch).await;
     match &dispatched {
         Ok(answer) => claim.answered(state, answer).await,
         Err(ApiError::BudgetExceeded(_) | ApiError::ChainNotReady) => claim.release(state).await,
         // An error before the wallet was asked, as of the journal.
-        Err(_) if !asked.load(std::sync::atomic::Ordering::SeqCst) => claim.release(state).await,
+        Err(_) if claim.never_asked() => claim.release(state).await,
         Err(_) => {}
     }
     let details = dispatched?
@@ -4078,7 +4083,8 @@ async fn first_contact_admission_at(
         counter.fetch_add(admission_fee_ceiling, std::sync::atomic::Ordering::Relaxed);
     }
     let updates = SettlementUpdates::subscribe(state.lightning.as_ref());
-    let dispatched = match debit.dispatch(pay_admission_invoice(state, peer_id, &response.bolt11, admission_fee_ceiling, &tip)).await {
+    let asked = claim.as_mut().map(once::Claim::asking);
+    let dispatched = match debit.dispatch(pay_admission_invoice(state, peer_id, &response.bolt11, admission_fee_ceiling, &tip, asked)).await {
         Ok(result) => result,
         Err(error @ ApiError::BudgetExceeded(_)) => {
             super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
