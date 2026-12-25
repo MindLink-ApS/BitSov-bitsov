@@ -70,7 +70,8 @@ pub struct MemStorage {
     pub outbox_dispatch_gate: Mutex<Option<Arc<PeerWriteGate>>>,
     pub call_offer_dispatch_gate: Mutex<Option<Arc<PeerWriteGate>>>,
     pub fail_call_get_for: Mutex<Option<String>>,
-    /// What the next reads of an invoice's claim fail with, one after the other.
+    /// What the next reads of an invoice's claim fail with, one after the other, and the
+    /// next writes of one that stands for it.
     pub fail_claim_gets: Mutex<Vec<StorageError>>,
     pub fail_call_put_for: Mutex<Option<String>>,
     /// The next write of this call lands, but reports a failure (a lost acknowledgement).
@@ -365,6 +366,11 @@ impl Storage for MemStorage {
         &self,
         op: &konsensus_storage::ChannelOpenOperation,
     ) -> Result<bool, StorageError> {
+        if op.operation_id.starts_with("beside:") {
+            if let Some(error) = self.fail_claim_gets.lock().unwrap().pop() {
+                return Err(error);
+            }
+        }
         let mut rows = self.operations.lock().unwrap();
         if rows.contains_key(&op.operation_id) {
             return Ok(false);

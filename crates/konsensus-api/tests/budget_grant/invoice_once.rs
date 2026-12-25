@@ -1243,41 +1243,152 @@ async fn where_no_new_record_can_be_written_no_other_invoice_is_promised() {
 }
 
 /// One small part of a large index is spoiled: the invoice whose claim belongs there is
-/// refused, and it is said that others are paid, as they are.
+/// refused, and it is said that others are paid, as they are. Nearer to where the box
+/// tries, less is promised.
 #[tokio::test]
 async fn only_where_others_are_paid_is_a_new_invoice_advised() {
+    for (at, said) in [
+        ("200", "Other invoices can still be paid; the recipient can make a new one"),
+        ("400", "A new invoice can be refused too until the database is repaired"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("box.db");
+        let sqlite = konsensus_storage::SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+        let pool = sqlite.pool().clone();
+        let mut names = Names::on(Arc::new(sqlite)).await;
+        names.next_invoice();
+        assert_eq!(names.pay("first").await.0, StatusCode::OK);
+        for n in 0..4_096 {
+            sqlx::query("INSERT INTO channel_open_operations VALUES (?, '', 'pending', X'00', NULL, NULL, 1, 1)")
+                .bind(format!("invoice:{n:03x}{:061}", 0)).execute(&pool).await.unwrap();
+        }
+        let sqlite = spoil(&path, pool, 10, &format!("invoice:{at}{:061}", 0)).await;
+        let pool = sqlite.pool().clone();
+        names.go_on_with(sqlite).await;
+        let mut there = false;
+        for _ in 0..5_000 {
+            names.next_invoice();
+            let found = sqlx::query("SELECT 1 FROM channel_open_operations WHERE operation_id = ?")
+                .bind(format!("invoice:{}", names.hash())).fetch_optional(&pool).await;
+            there = found.is_err();
+            if there {
+                break;
+            }
+        }
+        assert!(there, "no invoice belongs on the spoiled part");
+        for body in names.refused_as_damaged().await {
+            assert!(body.contains(said), "{at}: {body}");
+            assert!(body.contains("konsensus repair payment-records"), "{body}");
+        }
+        names.next_invoice();
+        assert_eq!(names.pay("other").await.0, StatusCode::OK);
+        assert_eq!(names.fx.wallet.money(), 2);
+    }
+}
+
+/// From now on the disk refuses every write to the database at `path`, as one does that
+/// went read-only under a running box: what is open can still be read.
+fn stop_writes(path: &std::path::Path) {
+    use std::os::fd::{AsRawFd as _, BorrowedFd};
+    use std::os::unix::fs::MetadataExt as _;
+    let log = std::fs::File::open(format!("{}-wal", path.display())).unwrap();
+    let is = log.metadata().map(|m| (m.dev(), m.ino())).unwrap();
+    let mut stopped = 0;
+    for fd in (0..4_096).filter(|fd| *fd != log.as_raw_fd()) {
+        // SAFETY: only looked at, and one that is not open is an error.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+            continue;
+        }
+        let Ok(open) = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned() else { continue };
+        if std::fs::File::from(open).metadata().is_ok_and(|m| (m.dev(), m.ino()) == is) {
+            // SAFETY: both are open, and this file belongs to this test alone.
+            assert!(unsafe { libc::dup2(log.as_raw_fd(), fd) } >= 0);
+            stopped += 1;
+        }
+    }
+    assert!(stopped > 0);
+}
+
+/// The disk takes no writes any more, and everything can still be read. No claim can be
+/// written, so no other invoice is promised.
+#[tokio::test]
+async fn where_the_disk_takes_no_writes_no_other_invoice_is_promised() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("box.db");
     let sqlite = konsensus_storage::SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
-    let pool = sqlite.pool().clone();
-    let mut names = Names::on(Arc::new(sqlite)).await;
+    let names = Names::on(Arc::new(sqlite)).await;
     names.next_invoice();
     assert_eq!(names.pay("first").await.0, StatusCode::OK);
-    for n in 0..4_096 {
-        sqlx::query("INSERT INTO channel_open_operations VALUES (?, '', 'pending', X'00', NULL, NULL, 1, 1)")
-            .bind(format!("invoice:{n:03x}{:061}", 0)).execute(&pool).await.unwrap();
-    }
-    let sqlite = spoil(&path, pool, 10, &format!("invoice:200{:061}", 0)).await;
-    let pool = sqlite.pool().clone();
-    names.go_on_with(sqlite).await;
-    let mut there = false;
-    for _ in 0..5_000 {
-        names.next_invoice();
-        let found = sqlx::query("SELECT 1 FROM channel_open_operations WHERE operation_id = ?")
-            .bind(format!("invoice:{}", names.hash())).fetch_optional(&pool).await;
-        there = found.is_err();
-        if there {
-            break;
-        }
-    }
-    assert!(there, "no invoice belongs on the spoiled part");
-    for body in names.refused_as_damaged().await {
-        assert!(body.contains("Other invoices can still be paid; the recipient can make a new one"), "{body}");
-        assert!(body.contains("konsensus repair payment-records"), "{body}");
-    }
+    stop_writes(&path);
     names.next_invoice();
-    assert_eq!(names.pay("other").await.0, StatusCode::OK);
-    assert_eq!(names.fx.wallet.money(), 2);
+    let (_, body) = names.pay("next").await;
+    assert_eq!(body["reason"], "payment_records_unreadable", "{body}");
+    let said = body["error"].as_str().unwrap();
+    assert!(said.contains("The disk may not take writes, so a new invoice can be refused too"), "{body}");
+    assert!(!said.contains("the recipient can make a new one"), "{body}");
+    assert_eq!(names.fx.wallet.money(), 1);
+}
+
+/// The claim of an invoice can be neither read nor replaced, or the database is busy.
+/// What else is known of that payment is told first; without it nobody is sent for a new
+/// invoice, because this one may be paid.
+#[tokio::test]
+async fn an_unreadable_claim_does_not_hide_that_the_invoice_was_paid() {
+    let dir = tempfile::tempdir().unwrap();
+    for (busy, first, knows, reason) in [
+        (false, SETTLE, true, "payment_already_made"),
+        (false, SETTLE, false, "payment_already_made"),
+        (false, UNKNOWN, true, "payment_already_made"),
+        (false, UNKNOWN, false, "payment_records_unreadable"),
+        (true, SETTLE, false, "payment_already_made"),
+        (true, UNKNOWN, true, "payment_already_made"),
+        (true, UNKNOWN, false, "payment_records_unreadable"),
+    ] {
+        let case = format!("busy: {busy}, first: {first}, the wallet knows: {knows}");
+        let storage = Arc::new(MemStorage::new());
+        let names = Names::on(storage.clone()).await;
+        names.next_invoice();
+        names.fx.wallet.set(first);
+        names.pay("first").await;
+        assert_eq!(names.fx.wallet.money(), 1, "{case}");
+        names.fx.wallet.set(SETTLE);
+        names.fx.wallet.outgoing.lock().unwrap().clear();
+        if knows {
+            names.fx.wallet.outgoing.lock().unwrap().insert(names.hash(), 1_000);
+        }
+        for by_message in [false, true] {
+            *storage.fail_claim_gets.lock().unwrap() = if busy {
+                (0..40).map(|_| konsensus_storage::StorageError::Database(sqlx::Error::PoolTimedOut)).collect()
+            } else {
+                page_errors(&dir.path().join(format!("{}.db", id())), 40).await
+            };
+            let (_, body) = if by_message { names.message(&id()).await } else { names.pay("again").await };
+            assert_eq!(body["reason"], reason, "{case}: {body}");
+            let said = body["error"].as_str().unwrap();
+            assert!(!said.contains("the recipient can make a new one"), "{case}: {body}");
+            assert!(said.contains("Nothing was sent now."), "{case}: {body}");
+            if reason == "payment_records_unreadable" {
+                assert!(said.contains("It may already be paid: do not pay it again"), "{case}: {body}");
+            }
+        }
+        assert_eq!(names.fx.wallet.money(), 1, "{case}");
+    }
+}
+
+/// What a database says at a page it cannot read.
+async fn page_errors(path: &std::path::Path, many: usize) -> Vec<konsensus_storage::StorageError> {
+    use konsensus_storage::Storage as _;
+    let other = konsensus_storage::SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+    let pool = other.pool().clone();
+    assert!(other.insert_channel_open_operation(&konsensus_storage::ChannelOpenOperation::pending("bad".into(), "zzzz".into(), vec![])).await.unwrap());
+    let other = spoil(path, pool, 13, "badzzzz").await;
+    let mut errors = Vec::new();
+    for _ in 0..many {
+        let error = other.get_channel_open_operation("bad").await.unwrap_err();
+        assert!(error.is_damaged_page(), "{error}");
+        errors.push(error);
+    }
+    errors
 }
 
 /// A database that is only busy is not called damaged.
@@ -1299,12 +1410,6 @@ async fn a_busy_database_is_not_called_damaged() {
 async fn a_claim_that_can_be_read_again_is_not_replaced() {
     use konsensus_storage::Storage as _;
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("other.db");
-    let other = konsensus_storage::SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
-    let pool = other.pool().clone();
-    assert!(other.insert_channel_open_operation(&konsensus_storage::ChannelOpenOperation::pending("bad".into(), "zzzz".into(), vec![])).await.unwrap());
-    let other = spoil(&path, pool, 13, "badzzzz").await;
-
     let storage = Arc::new(MemStorage::new());
     let names = Names::on(storage.clone()).await;
     names.next_invoice();
@@ -1313,11 +1418,8 @@ async fn a_claim_that_can_be_read_again_is_not_replaced() {
     names.message(&operation).await;
     assert_eq!(names.fx.wallet.money(), 1);
     names.fx.wallet.set(FAILED);
-    for _ in 0..3 {
-        let error = other.get_channel_open_operation("bad").await.unwrap_err();
-        assert!(error.is_damaged_page(), "{error}");
-        storage.fail_claim_gets.lock().unwrap().push(error);
-    }
+    let errors = page_errors(&dir.path().join("other.db"), 3).await;
+    *storage.fail_claim_gets.lock().unwrap() = errors;
     for _ in 0..2 {
         konsensus_api::handlers::messages::reconcile_operations(&names.fx.state).await.unwrap();
     }

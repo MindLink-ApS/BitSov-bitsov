@@ -102,6 +102,16 @@ pub const NOT_TEXT: &str = "hex:";
 /// What the name of rows begins with of which only their place in a table is known.
 pub const PLACE: &str = "rows:";
 
+/// How the index over the ids of the ledger stands to its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerIndex {
+    Whole,
+    /// The rows can be read without it.
+    Damaged,
+    /// Both can be read, and they do not name the same ids. Either can be wrong.
+    Disagrees,
+}
+
 impl DamagedRow {
     /// The rows of `table` from `first` on, up to and with `last`: nothing of them can
     /// be read, not even whether there is one.

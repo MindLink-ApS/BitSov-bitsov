@@ -1269,13 +1269,14 @@ impl Storage for SqliteStorage {
         Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE payment_hash = ? OR admission_payment_hash = ?")
             .bind(payment_hash).bind(payment_hash).fetch_all(&self.pool).await?)
     }
-    async fn is_payment_index_damaged(&self) -> Result<bool, StorageError> {
+    async fn payment_index(&self) -> Result<crate::LedgerIndex, StorageError> {
+        use crate::LedgerIndex::{Damaged, Disagrees, Whole};
         let read: Result<i64, _> = sqlx::query_scalar(
             "SELECT COUNT(*) FROM channel_open_operations INDEXED BY sqlite_autoindex_channel_open_operations_1 WHERE operation_id >= ''",
         )
         .fetch_one(&self.pool).await.map_err(StorageError::from);
         match read {
-            Err(error) if error.is_damaged_page() => return Ok(true),
+            Err(error) if error.is_damaged_page() => return Ok(Damaged),
             read => read?,
         };
         // What the index says can also be wrong without an error. That is only seen
@@ -1283,16 +1284,17 @@ impl Storage for SqliteStorage {
         let rows: Result<i64, _> = sqlx::query_scalar("SELECT COUNT(*) FROM channel_open_operations NOT INDEXED")
             .fetch_one(&self.pool).await.map_err(StorageError::from);
         match rows {
-            Err(error) if error.is_damaged_page() => return Ok(false),
+            Err(error) if error.is_damaged_page() => return Ok(Whole),
             rows => rows?,
         };
         let faults: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check(channel_open_operations)")
             .fetch_all(&self.pool).await?;
-        Ok(faults.iter().any(|fault| fault.contains("sqlite_autoindex_channel_open_operations_1")))
+        let named = faults.iter().any(|fault| fault.contains("sqlite_autoindex_channel_open_operations_1"));
+        Ok(if named { Disagrees } else { Whole })
     }
     async fn try_channel_open_operation(&self, id: &str) -> Result<(), StorageError> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("INSERT INTO channel_open_operations (operation_id, request_hash, state, request, created_at, updated_at) VALUES (?, '', 'pending', X'', 0, 0) ON CONFLICT(operation_id) DO NOTHING")
+        sqlx::query("INSERT INTO channel_open_operations (operation_id, request_hash, state, request, created_at, updated_at) VALUES (?, '', 'pending', zeroblob(1000), 0, 0) ON CONFLICT(operation_id) DO NOTHING")
             .bind(id).execute(&mut *tx).await?;
         Ok(tx.rollback().await?)
     }

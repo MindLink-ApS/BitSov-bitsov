@@ -822,9 +822,11 @@ goes by the rest: rows there are damaged rows as above, and a note of one invoic
 cannot be read there gets another beside it, which counts for as long as that is so. If
 the index is damaged and the rows are whole, all of them are still read; new rows that
 belong on the bad part of the index are refused. On a box with few payments that is every
-new one. `konsensus repair payment-records` names a damaged index, also one the
-database does not notice by itself, and says whether new rows can be written. To repair the
-index, stop the node, keep a copy of the database, and write the rows into a new file. No
+new one. `konsensus repair payment-records` names a damaged index, and says whether new rows
+can be written: it writes one that stands for no payment and deletes it again. If it says
+that the records and their index do not agree, do not repair it: one of the two names an
+invoice wrongly, nobody can tell which, and the repair keeps only what the rows say. Keep the
+database as it is. If only the index is damaged, stop the node, keep a copy of the database, and write the rows into a new file. No
 file with the name `new.db` may be there before:
 
 ```sh
@@ -843,7 +845,9 @@ it: a record that is missing is an invoice the box could pay again. That is also
 are damaged too; `new.db` is then empty.
 
 If the part of the table that new rows go to is damaged, every payment is refused, and
-there is no repair here that keeps every record. Keep the database as it is.
+there is no repair here that keeps every record. Keep the database as it is. If the disk
+takes no writes, every payment is refused too: that is the disk's fault, and the database can
+be whole.
 
 If the box stops after it wrote the hash down and before it is sure that the wallet
 was asked, that invoice stays refused with `payment_invoice_used`, although nothing

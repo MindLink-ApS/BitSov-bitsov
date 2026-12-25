@@ -107,7 +107,7 @@ fn unreadable(what: &'static str) -> impl Fn(&dyn std::fmt::Display) -> ApiError
         };
         ApiError::Conflict(format!(
             "This box cannot read {what}, so it does not know whether this invoice was paid before. \
-             Nothing was sent. It pays no invoice until it can read it, and tries again at the next \
+             Nothing was sent now. It pays no invoice until it can read it, and tries again at the next \
              payment.{way_out} The reason: {error}"
         ))
         .with_reason(RECORDS_UNREADABLE)
@@ -506,23 +506,61 @@ pub(super) async fn is_claimed_by_another(state: &AppState, hash: &str, payer: P
     claim.is_ok_and(|claim| claim.is_some_and(|(_, holder)| holder.by != payer.name() && holder.by != DAMAGED))
 }
 
-/// The refusal of an invoice whose record can be neither read nor written. A new
-/// invoice is advised only if the box could write that one down.
+/// The refusal of an invoice that nothing speaks against, and whose record cannot be
+/// written. A new one is advised only if the box could write that one down.
 async fn no_record(state: &AppState, hash: &str, error: StorageError) -> ApiError {
-    if !error.is_damaged_row() && !error.is_damaged_page() {
+    if !error.is_damaged_page() {
         return unreadable(LEDGER)(&error);
     }
-    let others = match super::damaged::new_invoices(state.storage.as_ref()).await {
-        Ok(NewInvoices::All) => "Other invoices can still be paid; the recipient can make a new one.",
-        Ok(NewInvoices::Some) => "A new invoice can be refused too until the database is repaired.",
-        Ok(NewInvoices::None) => "No invoice can be paid until the database is repaired, so a new one does not help.",
-        Err(error) => return unreadable(LEDGER)(&error),
+    let others = if error.is_corrupt_page() {
+        match super::damaged::new_invoices(state.storage.as_ref()).await {
+            Ok(NewInvoices::All) => "Other invoices can still be paid; the recipient can make a new one.",
+            Ok(NewInvoices::Some) => "A new invoice can be refused too until the database is repaired.",
+            Ok(NewInvoices::None) => "No invoice can be paid until the database is repaired, so a new one does not help.",
+            Err(error) => return unreadable(LEDGER)(&error),
+        }
+    } else {
+        "The disk may not take writes, so a new invoice can be refused too."
     };
-    tracing::warn!(row = %claim_key(hash), %error, others, "an invoice is not paid: its record can be neither read nor written");
+    tracing::warn!(row = %claim_key(hash), %error, others, "an invoice is not paid: its record cannot be written");
     ApiError::Conflict(format!(
-        "This box cannot read or write its record of this invoice, because its database is damaged there. \
-         Nothing was sent. {others} On the box, `konsensus repair payment-records` shows its owner what is \
-         damaged, and docs/v2/OWNER-APPROVALS.md says what can be done. The reason: {error}"
+        "This box cannot write down that it pays this invoice, because its database is damaged there or its \
+         disk fails. Nothing was sent. {others} {REPAIR} The reason: {error}"
+    ))
+    .with_reason(RECORDS_UNREADABLE)
+}
+
+const REPAIR: &str = "On the box, `konsensus repair payment-records` shows its owner what is damaged, and \
+                      docs/v2/OWNER-APPROVALS.md says what can be done.";
+
+/// The refusal of an invoice whose claim cannot be read, and so may be paid already.
+/// `found` is what is known of it so far. A failure that the wallet names can be the one
+/// of an earlier try, and is not told.
+async fn unread_claim(state: &AppState, hash: &str, payer: Payer<'_>, mut found: Vec<Sent>, error: StorageError) -> ApiError {
+    if !found.contains(&Sent::Settled) {
+        found.extend(records(state, hash, payer, None, &mut Vec::new()).await);
+    }
+    if found.contains(&Sent::Settled) {
+        return refused(Sent::Settled, false);
+    }
+    let answer = tokio::time::timeout(direct::STATUS_READ_TIMEOUT, state.lightning.get_payment_status(hash)).await;
+    if let Ok(Ok(d)) = answer {
+        match d.status {
+            _ if d.direction != PaymentDirection::Outgoing => {}
+            PaymentStatus::Settled => return refused(Sent::Settled, false),
+            PaymentStatus::Pending | PaymentStatus::InFlight => return refused(Sent::Open, true),
+            PaymentStatus::Failed | PaymentStatus::Expired => {}
+        }
+    }
+    let (why, then) = if error.is_damaged_row() || error.is_damaged_page() {
+        ("its database is damaged there", REPAIR)
+    } else {
+        ("its database did not answer", "It tries again at the next payment.")
+    };
+    tracing::warn!(row = %claim_key(hash), %error, "an invoice is not paid: its record can be neither read nor replaced");
+    ApiError::Conflict(format!(
+        "This box cannot read its record of this invoice, because {why}. It may already be paid: do not pay \
+         it again in another way without asking the recipient. Nothing was sent now. {then} The reason: {error}"
     ))
     .with_reason(RECORDS_UNREADABLE)
 }
@@ -704,7 +742,7 @@ async fn look(state: &AppState, hash: &str, payer: Payer<'_>, approvals_asked: b
     let owner = matches!(payer, Payer::Direct(key) if key.starts_with("pay:owner:"));
     let (claim, holder) = match read_claim(state, hash).await {
         Ok(found) => found.unzip(),
-        Err(error) => return Err(no_record(state, hash, error).await),
+        Err(error) => return Err(unread_claim(state, hash, payer, found, error).await),
     };
     // An approval on record is an earlier payment too.
     let again = claim.is_some() || !found.is_empty() || is_old(state, hash, owner).await?;

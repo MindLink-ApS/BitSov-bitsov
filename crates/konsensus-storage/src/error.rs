@@ -87,14 +87,24 @@ impl StorageError {
     /// read: the disk fails there, or what is there makes no sense. Other parts of the
     /// same file can be whole.
     pub fn is_damaged_page(&self) -> bool {
-        // SQLITE_IOERR and SQLITE_CORRUPT, whatever their extended code says.
-        let page = |code: &str| code.parse::<u32>().is_ok_and(|code| matches!(code & 0xff, 10 | 11));
+        // SQLITE_IOERR and SQLITE_CORRUPT.
+        matches!(self.sqlite_code(), Some(10 | 11))
+    }
+
+    /// Whether what is there makes no sense, and the disk itself did not fail. Of a disk
+    /// that fails, nobody knows what it still takes.
+    pub fn is_corrupt_page(&self) -> bool {
+        self.sqlite_code() == Some(11)
+    }
+
+    /// The primary code, without what the extended one adds.
+    fn sqlite_code(&self) -> Option<u32> {
         match self {
             Self::Database(sqlx::Error::Database(error)) => {
-                error.try_downcast_ref::<sqlx::sqlite::SqliteError>().is_some()
-                    && error.code().is_some_and(|code| page(&code))
+                error.try_downcast_ref::<sqlx::sqlite::SqliteError>()?;
+                error.code()?.parse::<u32>().ok().map(|code| code & 0xff)
             }
-            _ => false,
+            _ => None,
         }
     }
 }
