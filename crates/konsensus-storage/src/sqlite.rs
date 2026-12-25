@@ -1161,9 +1161,10 @@ impl Storage for SqliteStorage {
             .execute(&self.pool).await?.rows_affected();
         Ok(changed == 1)
     }
-    async fn list_direct_payment_operations(&self) -> Result<Vec<crate::ChannelOpenOperation>, StorageError> {
-        Ok(sqlx::query_as("SELECT operation_id, request_hash, state, request, result, last_error, created_at, updated_at FROM channel_open_operations WHERE (operation_id >= 'pay:' AND operation_id < 'pay;') OR (operation_id >= 'pay_approved:' AND operation_id < 'pay_approved;') ORDER BY created_at")
-            .fetch_all(&self.pool).await?)
+    async fn list_direct_payment_operations(&self) -> Result<crate::DirectPayments, StorageError> {
+        let rows = sqlx::query_as("SELECT operation_id, request_hash, state, request, result, last_error, created_at, updated_at FROM channel_open_operations WHERE (operation_id >= 'pay:' AND operation_id < 'pay;') OR (operation_id >= 'pay_approved:' AND operation_id < 'pay_approved;') ORDER BY created_at")
+            .fetch_all(&self.pool).await?;
+        Ok(crate::DirectPayments { rows, unreadable: Vec::new() })
     }
     async fn list_outbox_operations_by_payment(&self, payment_hash: &str) -> Result<Vec<crate::OutboxOperation>, StorageError> {
         Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE payment_hash = ? OR admission_payment_hash = ?")

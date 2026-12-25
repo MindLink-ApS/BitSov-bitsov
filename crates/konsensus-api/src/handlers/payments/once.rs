@@ -22,8 +22,8 @@
 //! An earlier
 //! request under the same id is not asked here: it answers from its record. A
 //! record that cannot be read refuses every payment until it can be: nobody
-//! knows what it says. For the files of admissions and gifts that ends once all
-//! of them were read (`in_files`).
+//! knows what it says. For what is older than the claims that ends once all of
+//! it was read (`before_claims`).
 //!
 //! One database serves one box: that two payments do not take over a claim at the
 //! same moment is held in memory.
@@ -81,6 +81,7 @@ fn unreadable(what: &'static str) -> impl Fn(&dyn std::fmt::Display) -> ApiError
                  folder to go on. It is the only record of the invoices it names, and the box could \
                  then pay one of them again."
             }
+            ROWS => " Restore the database from a backup. docs/v2/OWNER-APPROVALS.md says what is left without one.",
             _ => "",
         };
         ApiError::Conflict(format!(
@@ -93,6 +94,7 @@ fn unreadable(what: &'static str) -> impl Fn(&dyn std::fmt::Display) -> ApiError
 }
 /// The records, as the owner is told of them.
 const LEDGER: &str = "its payment ledger (in its database)";
+const ROWS: &str = "some rows of its payment ledger (in its database)";
 const MESSAGES: &str = "its sent messages (in its database)";
 const ADMISSIONS: &str = "its record of paid admissions (the files in admission-attempts)";
 const GIFTS: &str = "its record of sponsor gifts (sponsor/kits.json)";
@@ -510,33 +512,38 @@ async fn read_old(state: &AppState) -> Result<tokio::sync::MutexGuard<'_, Option
         let mut read = OldHashes::new();
         let me = state.identity.node_id().to_hex();
         read.extend(state.storage.list_sent_payment_hashes(&me).await.map_err(|e| unreadable(MESSAGES)(&e))?.iter().filter_map(|h| bytes(h)));
-        for row in state.storage.list_direct_payment_operations().await.map_err(|e| unreadable(LEDGER)(&e))? {
-            match direct::invoice_hash(&row).as_deref().and_then(bytes) {
-                Some(hash) => _ = read.insert(hash),
-                // Its hash is lost with it. Its claim, if it has one, is not.
-                None => tracing::warn!(operation_id = %row.operation_id, "a payment record does not say which invoice it paid"),
-            }
-        }
-        read.extend(in_files(state).await?.iter().filter_map(|h| bytes(h)));
+        read.extend(before_claims(state).await?.iter().filter_map(|h| bytes(h)));
         *old = Some(read);
     }
     Ok(old)
 }
 
-/// The one row that says the files were read, and which invoices they named.
-const FILES_READ: &str = "invoices:read-from-files";
+/// The one row that says that every earlier record was read, and which invoices
+/// they named.
+const ALL_READ: &str = "invoices:read-from-before";
 
-/// The invoices that admissions and gifts name, which are kept in files.
+/// The invoices that earlier payments name in the ledger, and admissions and gifts
+/// in their files.
 ///
-/// From the first time all of them could be read, every admission and gift has a
-/// claim of its own, and what was there before is written down here. So a file
-/// that cannot be read later stops nobody: only one that never could be.
-async fn in_files(state: &AppState) -> Result<Vec<String>, ApiError> {
-    let kept = state.storage.get_channel_open_operation(FILES_READ).await.map_err(|e| unreadable(LEDGER)(&e))?;
+/// From the first time all of them could be read, every payment has a claim of its
+/// own, and what was there before is written down here. So a row or a file that
+/// cannot be read later stops nobody: only one that never could be. It may be the
+/// one, so until then no invoice is paid.
+async fn before_claims(state: &AppState) -> Result<Vec<String>, ApiError> {
+    let kept = state.storage.get_channel_open_operation(ALL_READ).await.map_err(|e| unreadable(LEDGER)(&e))?;
     let mut hashes: Vec<String> = match &kept {
         Some(kept) => serde_json::from_slice(&kept.request).map_err(|e| unreadable(LEDGER)(&e))?,
         None => Vec::new(),
     };
+    let payments = named_by_payments(state).await?;
+    hashes.extend(payments.hashes.into_iter().map(|(hash, _)| hash));
+    if !payments.damaged.is_empty() {
+        let damaged = payments.damaged.join(", ");
+        if kept.is_none() {
+            return Err(unreadable(ROWS)(&damaged));
+        }
+        tracing::warn!(rows = %damaged, "payment records cannot be read; the invoices they named are known");
+    }
     let files = [
         (ADMISSIONS, crate::handlers::messages::journaled_admissions(state)),
         (GIFTS, crate::handlers::sponsor::gift_hashes(state)),
@@ -550,12 +557,31 @@ async fn in_files(state: &AppState) -> Result<Vec<String>, ApiError> {
     }
     if kept.is_none() {
         let request = serde_json::to_vec(&hashes).map_err(|e| unreadable(LEDGER)(&e))?;
-        let row = ChannelOpenOperation::pending(FILES_READ.into(), String::new(), request);
+        let row = ChannelOpenOperation::pending(ALL_READ.into(), String::new(), request);
         if let Err(error) = state.storage.insert_channel_open_operation(&row).await {
-            tracing::warn!(%error, "not written down that all files were read; read again after the next start");
+            tracing::warn!(%error, "not written down that every record was read; read again after the next start");
         }
     }
     Ok(hashes)
+}
+
+/// The invoice payments in the ledger: the invoice each names, with its row, and
+/// the ids of the damaged rows, which name none.
+struct Payments {
+    hashes: Vec<(String, ChannelOpenOperation)>,
+    damaged: Vec<String>,
+}
+
+async fn named_by_payments(state: &AppState) -> Result<Payments, ApiError> {
+    let found = state.storage.list_direct_payment_operations().await.map_err(|e| unreadable(LEDGER)(&e))?;
+    let mut payments = Payments { hashes: Vec::new(), damaged: found.unreadable };
+    for row in found.rows {
+        match direct::invoice_hash(&row).filter(|hash| bytes(hash).is_some()) {
+            Some(hash) => payments.hashes.push((hash, row)),
+            None => payments.damaged.push(row.operation_id),
+        }
+    }
+    Ok(payments)
 }
 
 /// What the records say of payments of `hash` that have not failed.
@@ -585,10 +611,15 @@ async fn records(
         Payer::Direct(key) => key,
         _ => "",
     };
-    for row in state.storage.list_direct_payment_operations().await.map_err(|e| unreadable(LEDGER)(&e))? {
-        if row.operation_id != own && direct::invoice_hash(&row).as_deref() == Some(hash) {
-            found.extend(direct::sent(&row));
+    let payments = named_by_payments(state).await?;
+    for (named, row) in &payments.hashes {
+        if row.operation_id != own && named == hash {
+            found.extend(direct::sent(row));
         }
+    }
+    // This invoice is on record. A row that cannot be read may be the one.
+    if payments.damaged.iter().any(|id| id != own) {
+        found.push(Sent::Open);
     }
     let kit = match payer {
         Payer::Sponsor(id) => Some(id),

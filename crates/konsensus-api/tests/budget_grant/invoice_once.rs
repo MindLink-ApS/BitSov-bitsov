@@ -413,6 +413,75 @@ async fn an_unreadable_record_stops_payments_until_it_can_be_read() {
     }
 }
 
+/// One row of the payment ledger, of a box from before there were claims, is damaged,
+/// and the wallet knows nothing. Until every row could be read once it may be of any
+/// invoice: none is paid, and the row is named. Afterwards the invoices are known, and
+/// only that one stays refused.
+#[tokio::test]
+async fn a_damaged_payment_row_is_never_passed_over() {
+    const ROW: &str = "pay:owner:by-hand";
+    for (wallet, field, read_before) in [
+        (SETTLE, "request", false),
+        (SETTLE, "result", false),
+        (UNKNOWN, "request", false),
+        (SETTLE, "request", true),
+        (UNKNOWN, "request", true),
+    ] {
+        let case = format!("wallet {wallet}, {field} damaged, every row read before: {read_before}");
+        let sqlite = konsensus_storage::SqliteStorage::in_memory().await.unwrap();
+        let store = Arc::new(konsensus_storage::EncryptedStorage::new(sqlite, &[7; 32]));
+        let pool = store.inner().pool().clone();
+        let mut names = Names::on(store).await;
+        names.fx.wallet.set(wallet);
+        names.next_invoice();
+        names.pay("by-hand").await;
+        names.fx.wallet.outgoing.lock().unwrap().clear();
+        names.fx.wallet.set(SETTLE);
+        let first = names.invoice.lock().unwrap().clone();
+        names.start_again(false).await;
+        names.fx.state.storage.delete_pending_channel_open_operation("invoices:read-from-before").await.unwrap();
+        if read_before {
+            names.next_invoice();
+            assert_eq!(names.message(&id()).await.0, StatusCode::OK, "{case}");
+            names.start_again(true).await;
+        }
+        let sent = names.fx.wallet.money();
+        let whole: Vec<u8> = sqlx::query_scalar(&format!("SELECT {field} FROM channel_open_operations WHERE operation_id = ?"))
+            .bind(ROW).fetch_one(&pool).await.unwrap();
+        let write = |value: Vec<u8>| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(&format!("UPDATE channel_open_operations SET {field} = ? WHERE operation_id = ?"))
+                    .bind(value).bind(ROW).execute(&pool).await.unwrap()
+            }
+        };
+        write(vec![0]).await;
+
+        *names.invoice.lock().unwrap() = first.clone();
+        let reason = if read_before { "payment_invoice_used" } else { "payment_records_unreadable" };
+        for body in [names.pay("again").await.1, names.message(&id()).await.1] {
+            assert_eq!(names.fx.wallet.money(), sent, "{case}: paid again: {body}");
+            assert_eq!(body["reason"], reason, "{case}: {body}");
+            assert!(read_before || body["error"].as_str().unwrap().contains(ROW), "{case}: {body}");
+        }
+        names.next_invoice();
+        let (status, body) = names.message(&id()).await;
+        if read_before {
+            assert_eq!(status, StatusCode::OK, "{case}: another invoice: {body}");
+            continue;
+        }
+        assert_eq!(body["reason"], reason, "{case}: any may be the one: {body}");
+        assert_eq!(names.fx.wallet.money(), sent, "{case}");
+        // Repaired, without a restart.
+        write(whole).await;
+        assert_eq!(names.message(&id()).await.0, StatusCode::OK, "{case}");
+        *names.invoice.lock().unwrap() = first;
+        let (status, body) = names.pay("again").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+        assert_eq!(names.fx.wallet.money(), sent + 1, "{case}");
+    }
+}
+
 /// Once all files could be read, every admission and gift has a claim, and what the
 /// files named is written down. So one that goes bad later stops nobody, and the
 /// invoices it named are still not paid again.
@@ -427,7 +496,7 @@ async fn a_file_that_goes_bad_later_stops_no_payment() {
         assert_eq!(names.fx.wallet.money(), 1);
         let (admitted, admission) = (names.hash(), names.invoice.lock().unwrap().clone());
         names.start_again(false).await;
-        names.fx.state.storage.delete_pending_channel_open_operation("invoices:read-from-files").await.unwrap();
+        names.fx.state.storage.delete_pending_channel_open_operation("invoices:read-from-before").await.unwrap();
         names.fx.wallet.outgoing.lock().unwrap().clear();
         names.fx.wallet.set(SETTLE);
         names.connect(names.fx.peer);

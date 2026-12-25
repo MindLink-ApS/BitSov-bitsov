@@ -419,10 +419,11 @@ impl Storage for MemStorage {
         op.updated_at = chrono::Utc::now().timestamp_millis();
         Ok(true)
     }
-    async fn list_direct_payment_operations(&self) -> Result<Vec<konsensus_storage::ChannelOpenOperation>, StorageError> {
+    async fn list_direct_payment_operations(&self) -> Result<konsensus_storage::DirectPayments, StorageError> {
         let rows = self.operations.lock().unwrap();
         let direct = |id: &str| id.starts_with("pay:") || id.starts_with("pay_approved:");
-        Ok(rows.values().filter(|op| direct(&op.operation_id)).cloned().collect())
+        let rows = rows.values().filter(|op| direct(&op.operation_id)).cloned().collect();
+        Ok(konsensus_storage::DirectPayments { rows, unreadable: Vec::new() })
     }
     async fn list_outbox_operations_by_payment(
         &self,

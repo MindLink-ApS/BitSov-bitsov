@@ -770,6 +770,13 @@ and cannot be repaired, keep a copy and move that one file out of its folder: th
 then goes on. Do this last: the file is the only record of the invoices it names, and
 the box could pay one of them again.
 
+The same holds for a damaged row of the payment ledger: until every row could be read
+once, a row that cannot be read stops all invoice payments, and the answer names it.
+Restore the database from a backup. Without one, and with the box stopped, the last
+resort is to delete the row with that `operation_id` from the table
+`channel_open_operations`: the box then no longer knows that invoice and could pay it
+again.
+
 If the box stops after it wrote the hash down and before it is sure that the wallet
 was asked, that invoice stays refused with `payment_invoice_used`, although nothing
 may have been sent: ask the recipient for a new one. The hash is given back only when

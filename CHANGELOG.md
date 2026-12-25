@@ -23,8 +23,8 @@ also live on the corresponding GitHub pre-release pages.
   invoice it never saw costs the same however many payments there are. No migration.
   If a record of earlier payments cannot be read, no invoice is paid until it can be
   (`payment_records_unreadable`, naming the record and the way out); no restart is
-  needed. The files of admissions and gifts have to be readable once; one that goes
-  bad later stops nothing. A box restored from its 24 words does not have these
+  needed. The files of admissions and gifts and the rows of the payment ledger have to
+  be readable once; one that goes bad later stops nothing. A box restored from its 24 words does not have these
   records. The wallet refuses an invoice it knows, also after a failure: ask for a
   new one.
 - A second try of a failed invoice whose answer is lost no longer shows as on its way
