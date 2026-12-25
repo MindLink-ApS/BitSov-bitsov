@@ -180,7 +180,8 @@ async fn payment_status(
     Path(hash): Path<String>,
 ) -> Result<Json<PaymentStatusResponse>, ApiError> {
     // Not "failed" while a second try of the invoice may have paid.
-    let details = once::status(&state, &hash).await.map_err(ApiError::from)?;
+    let (details, unclear) = once::status_or_unclear(&state, &hash).await.map_err(ApiError::from)?;
+    let lost = unclear && once::is_lost(&state, &hash).await;
 
     let liquidity = state
         .lightning
@@ -191,7 +192,8 @@ async fn payment_status(
         fee_paid_msat: fee_paid_msat(&state.lightning_backend, &details),
         liquidity,
         payment_hash: details.payment_hash,
-        status: format!("{:?}", details.status),
+        // Over, and nobody can tell how: see `direct::STATUS_UNKNOWN`.
+        status: if lost { "Unknown".into() } else { format!("{:?}", details.status) },
         amount_msat: details.amount_msat,
         direction: format!("{:?}", details.direction),
     }))

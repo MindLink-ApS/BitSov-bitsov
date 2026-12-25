@@ -27,7 +27,7 @@
 //!
 //! One database serves one box: that two payments do not take over a claim at the
 //! same moment is held in memory.
-use super::direct;
+use super::{approved, direct};
 use crate::error::ApiError;
 use crate::pairing::approved_payment::{ALREADY_MADE, INVOICE_USED, UNRESOLVED};
 use crate::state::AppState;
@@ -128,13 +128,17 @@ struct Holder {
     attempt: String,
     by: String,
     phase: Phase,
+    /// The block height when a second try was handed over, or the first one seen
+    /// after that. Nothing of it can be older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    height: Option<u64>,
 }
 
 impl Holder {
     fn of(claim: &ChannelOpenOperation) -> Result<Self, ApiError> {
         let Some(kept) = claim.result.as_deref() else {
             let by = String::from_utf8_lossy(&claim.request).into_owned();
-            return Ok(Self { attempt: String::new(), by, phase: Phase::First });
+            return Ok(Self { attempt: String::new(), by, phase: Phase::First, height: None });
         };
         serde_json::from_slice(kept).map_err(|e| unreadable(LEDGER)(&e))
     }
@@ -190,6 +194,7 @@ impl Claim {
         if self.holder.phase != Phase::Again {
             return Ok(());
         }
+        self.holder.height = approved::height(state).await;
         if self.write(state, Phase::AgainSent).await.map_err(|e| unreadable(LEDGER)(&e))? {
             return Ok(());
         }
@@ -298,6 +303,7 @@ pub(super) async fn take<'a>(state: &'a AppState, hash: &str, payer: Payer<'_>) 
         attempt: uuid::Uuid::new_v4().to_string(),
         by: by.into(),
         phase: if before.again { Phase::Again } else { Phase::First },
+        height: None,
     };
     under_way(&state.message_runtime).insert(holder.attempt.clone());
     let claim = Claim { hash: hash.into(), holder, runtime: Arc::clone(&state.message_runtime), asked: None };
@@ -345,6 +351,43 @@ pub(crate) async fn status_or_unclear(state: &AppState, hash: &str) -> Result<(P
         }
     }
     Ok((details, unclear))
+}
+
+/// Whether the last payment of `hash` is a second try whose answer is lost and
+/// which is over all the same: nobody can tell any more how it ended, by the rule
+/// and the blocks an approved payment ends by. The invoice stays used.
+pub(crate) async fn is_lost(state: &AppState, hash: &str) -> bool {
+    let Some((claim, holder)) = lost_answer(state, hash).await else { return false };
+    let Some(height) = approved::height(state).await else { return false };
+    let Some(sent_height) = holder.height else {
+        // It counts from now. Nobody changes the claim meanwhile.
+        let _turn = state.message_runtime.invoice_claims.lock().await;
+        let unchanged = lost_answer(state, hash).await.is_some_and(|(_, now)| now.attempt == holder.attempt);
+        if unchanged {
+            if let Err(error) = keep(state, &claim, &Holder { height: Some(height), ..holder }).await {
+                tracing::warn!(%error, "block height of a payment not written");
+            }
+        }
+        return false;
+    };
+    if !approved::is_over(state, sent_height, height).await {
+        return false;
+    }
+    // Only a payment the wallet does not speak of. It is asked last, now that
+    // nothing can change any more.
+    match state.lightning.get_payment_status(hash).await {
+        Ok(d) => d.direction == PaymentDirection::Outgoing && matches!(d.status, PaymentStatus::Failed | PaymentStatus::Expired),
+        Err(error) => matches!(error, LightningError::PaymentNotFound(_)),
+    }
+}
+
+/// The claim of a second try that was handed over, is not under way any more and
+/// has no answer.
+async fn lost_answer(state: &AppState, hash: &str) -> Option<(ChannelOpenOperation, Holder)> {
+    let claim = state.storage.get_channel_open_operation(&claim_key(hash)).await.ok()??;
+    let holder = Holder::of(&claim).ok()?;
+    let lost = holder.phase == Phase::AgainSent && !under_way(&state.message_runtime).contains(&holder.attempt);
+    lost.then_some((claim, holder))
 }
 
 /// As [`take`], without claiming: for an invoice that is only asked about. The

@@ -753,7 +753,8 @@ invoice. A payment that is proven to have failed may be tried again, as far as t
 wallet takes the same invoice twice. The built-in wallet does not: it refuses a hash
 it knows, and nothing is paid. If the answer to that second try is lost, the
 wallet can go on naming the first failure, so the invoice is not tried a third time:
-ask for a new one. A repeat under the same `request_id`, also at the same moment, is
+ask for a new one. That second try ends as `unknown` by the same blocks as an approved
+payment above, and the invoice stays used. A repeat under the same `request_id`, also at the same moment, is
 told what became of that one payment.
 
 If one of these records cannot be read, no invoice is paid, not by a message

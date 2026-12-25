@@ -10,7 +10,7 @@ use super::{direct, invoice_terms, MAX_BOLT11_LEN};
 use crate::error::ApiError;
 use crate::pairing::approval::{ApprovalRequest, ApprovalView};
 use crate::pairing::approved_payment::{
-    ApprovedPayment, PaymentState, PaymentTerms, ALREADY_MADE, COUNTS_AT_MOST_SECS, INVOICE_USED, INVOICE_EXPIRED, LIMIT_PER_PAYMENT, UNRESOLVED,
+    blocks_left, route_ends_at, ApprovedPayment, PaymentState, PaymentTerms, ALREADY_MADE, COUNTS_AT_MOST_SECS, INVOICE_USED, INVOICE_EXPIRED, LIMIT_PER_PAYMENT, UNRESOLVED,
 };
 use crate::pairing::PairingService;
 use crate::state::AppState;
@@ -249,23 +249,30 @@ async fn proven_outcome(
     }
 }
 
-/// Whether to stop waiting for a payment if the wallet, which is ready, does not
-/// know it: so many blocks have passed that nothing of it can be held any more,
-/// and so much time by their timestamps that it would count for no limit. Never
-/// on the box's clock, never without a height and the times of those blocks, and
-/// never while the wallet cannot answer.
+/// Whether to stop waiting for a payment if the wallet does not know it: see
+/// [`is_over`].
 async fn given_up(state: &Arc<AppState>, service: &PairingService, payment: &ApprovedPayment) -> bool {
     let Some(height) = height(state).await else { return false };
-    if payment.sent_height.is_none() {
+    let Some(sent_height) = payment.sent_height else {
         if let Err(error) = service.note_sent_height(payment.op_id(), height) {
             tracing::warn!(operation_id = %payment.op_id(), %error, "block height of a payment not written");
         }
         return false;
-    }
-    if payment.blocks_left(height) > 0 {
+    };
+    is_over(state, sent_height, height).await
+}
+
+/// Whether a payment that was sent at `sent_height` is over at `height`, however
+/// it ended, and the wallet is ready to say what it knows of it: so many blocks
+/// have passed that nothing of it can be held any more, and so much time by their
+/// timestamps that it would count for no limit. Never on the box's clock, never
+/// without a height and the times of those blocks, and never while the wallet
+/// cannot answer.
+pub(super) async fn is_over(state: &AppState, sent_height: u64, height: u64) -> bool {
+    if blocks_left(sent_height, height) > 0 {
         return false;
     }
-    let (times, chain, route_ends_at) = (&state.message_runtime.block_times, &state.chain, payment.route_ends_at(height));
+    let (times, chain, route_ends_at) = (&state.message_runtime.block_times, &state.chain, route_ends_at(sent_height));
     let Some(newest) = times.read(chain, height).await else { return false };
     let passed = |route_ended: i64| newest.saturating_sub(route_ended) >= COUNTS_AT_MOST_SECS;
     if !times.read(chain, route_ends_at).await.is_some_and(passed) {
@@ -281,7 +288,7 @@ async fn given_up(state: &Arc<AppState>, service: &PairingService, payment: &App
 /// the status screens do: an app polls its open payment, and a read that it
 /// cancels by going away starts over each time and can close the chain source
 /// for the wallet too (`shown_height`). Without a height a payment waits.
-async fn height(state: &AppState) -> Option<u64> {
+pub(super) async fn height(state: &AppState) -> Option<u64> {
     let shown = state.message_runtime.shown_height.read(&state.chain).await;
     shown.map(|(height, _)| height).filter(|height| *height > 0)
 }

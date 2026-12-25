@@ -62,6 +62,11 @@ const SETTLE_WAIT: Duration = Duration::from_secs(3);
 /// timely answer (`202 in_flight`) instead of hanging the request.
 pub(super) const STATUS_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Of a payment that is over and whose outcome nobody can tell any more.
+pub(super) const STATUS_UNKNOWN: &str = "unknown";
+
+const UNKNOWN_MESSAGE: &str = "Nobody can tell any more whether this payment arrived: its answer was lost, and it can no longer be on its way. Ask the recipient. Nothing is dispatched again, under this request_id or another; the recipient can make a new invoice.";
+
 const IN_FLIGHT_MESSAGE: &str = "Not settled yet. Repeat this request with the same request_id to learn the outcome, or poll GET /api/v1/payments/{payment_hash}. Nothing is dispatched again under this request_id.";
 
 /// The response of both direct payment routes. The pre-existing fields keep
@@ -69,7 +74,8 @@ const IN_FLIGHT_MESSAGE: &str = "Not settled yet. Repeat this request with the s
 /// `replayed` are additions.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DirectPaymentResponse {
-    /// `settled` or `in_flight` (a failure is an error response).
+    /// `settled`, `in_flight`, or `unknown` when nobody can tell any more (a
+    /// failure is an error response).
     pub status: String,
     /// The client's idempotency key, echoed.
     pub request_id: String,
@@ -515,13 +521,36 @@ async fn replay(
         }
     }
     let mut body = template;
-    body.status = STATUS_IN_FLIGHT.into();
-    body.message = Some(IN_FLIGHT_MESSAGE.into());
+    if is_unknown(state, &row, &body).await {
+        body.status = STATUS_UNKNOWN.into();
+        body.message = Some(UNKNOWN_MESSAGE.into());
+    } else {
+        body.status = STATUS_IN_FLIGHT.into();
+        body.message = Some(IN_FLIGHT_MESSAGE.into());
+    }
     let mut value = view(body, true)?;
     if let Some(error) = row.last_error {
         value["last_error"] = error.into();
     }
     Ok((StatusCode::ACCEPTED, Json(value)))
+}
+
+/// Whether nobody can tell any more how `row`'s payment ended, written down when
+/// that is first known. The row is not final: a settlement the wallet learns of
+/// after all is still told. An approval has a record of its own for this.
+async fn is_unknown(state: &AppState, row: &ChannelOpenOperation, body: &DirectPaymentResponse) -> bool {
+    if body.status == STATUS_UNKNOWN {
+        return true;
+    }
+    if !row.operation_id.starts_with("pay:") || !super::once::is_lost(state, &body.payment_hash).await {
+        return false;
+    }
+    let body = DirectPaymentResponse { status: STATUS_UNKNOWN.into(), ..body.clone() };
+    // An earlier version reads it as in flight. Not written: found again.
+    if let Ok(receipt) = serde_json::to_vec(&Receipt::InFlight(body)) {
+        write(state, row, CHANNEL_OPEN_UNCERTAIN, Some(&receipt), row.last_error.as_deref()).await;
+    }
+    true
 }
 
 /// Report `details` and record it against `expected`: the row this request
