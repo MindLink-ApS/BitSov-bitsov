@@ -20,7 +20,7 @@ fn peer() -> String {
 }
 
 fn full(period: BoxPeriod) -> BudgetRefusal {
-    BudgetRefusal::BoxLimit { period }
+    BudgetRefusal::BoxLimit { period, held_msat: 0 }
 }
 
 /// A box with a Mac and a phone paired, each with a console budget far above
@@ -406,7 +406,11 @@ fn every_kind_of_spending_draws_on_the_one_total() {
             assert_eq!(spend(&b, 5_001), Err(full(period)), "{kind}");
             assert_eq!(b.svc.lock().file.box_spend, before, "{kind}: a refusal counts nothing");
             spend(&b, 5_000).unwrap_or_else(|e| panic!("{kind}: {e:?}"));
-            assert_eq!(b.hold(&b.phone, 1).unwrap_err(), full(period), "{kind}: counted in full");
+            // Held, it says so where that is what the room waits for.
+            let held_msat = if period == BoxPeriod::TenMinutes { 0 } else { b.svc.box_room().held_msat };
+            assert_eq!(held_msat > 0, period != BoxPeriod::TenMinutes, "{kind}");
+            let refusal = b.hold(&b.phone, 1).unwrap_err();
+            assert_eq!(refusal, BudgetRefusal::BoxLimit { period, held_msat }, "{kind}: counted in full");
         }
     }
 }
@@ -442,6 +446,27 @@ fn a_renewed_call_draws_on_the_total_once() {
     // 30 of 150 were used: the rest is given back when the call ends.
     b.svc.close_call_spend(&hold).unwrap();
     assert_eq!(b.room(&b.phone), 120_000);
+}
+
+/// A call's minute nobody can tell the end of, long over: the box lets go of it as of
+/// any other payment, while the call runs and after it ended.
+#[test]
+fn a_calls_lost_minute_leaves_the_total_when_it_is_over() {
+    for ended in [false, true] {
+        let b = Pair::new();
+        let terms = CallSpendTerms::new(&peer(), "call", 10_000, 0, 10).unwrap();
+        let hold = b.svc.reserve_call_spend(&b.mac.client_id, b.mac.epoch, terms, 1_000_000).unwrap();
+        let block = b
+            .svc
+            .draw_call_spend(&b.mac.client_id, b.mac.epoch, &peer(), "call", 0, 10_000, 0, link("0"))
+            .unwrap();
+        if ended {
+            b.svc.close_call_spend(&hold).unwrap();
+        }
+        b.age(HOUR);
+        b.svc.resolve_spend_long_over(&block).unwrap();
+        assert_eq!(b.svc.box_room().daily_remaining_msat, if ended { DAILY } else { DAILY - 90_000 }, "ended {ended}");
+    }
 }
 
 /// A call that goes on in its app's next budget counts once.

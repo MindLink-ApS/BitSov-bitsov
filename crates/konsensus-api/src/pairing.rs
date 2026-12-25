@@ -68,6 +68,7 @@ pub mod approved_payment;
 pub mod box_spend;
 pub mod console;
 mod call_spend;
+mod unlinked;
 pub(crate) use call_spend::CallRenewRefusal;
 pub mod device;
 pub mod owner_keys;
@@ -4984,16 +4985,6 @@ impl PairingService {
         self.try_resolve_spend_resolution(reservation, recipient, actual_msat, payment_failed, false)
     }
 
-    /// The payment behind `reservation` is over and nobody can tell how it ended
-    /// (`once::is_lost`). It may have been paid, so its budget keeps the whole
-    /// amount as spent.
-    pub(crate) fn resolve_spend_long_over(&self, reservation: &Reservation) -> Result<(), PairingError> {
-        for charge in &reservation.charges {
-            self.try_resolve_spend(reservation, &charge.recipient, charge.amount_msat)?;
-        }
-        Ok(())
-    }
-
     /// [`Self::try_resolve_spend_outcome`]; `refused_unpaid`: released
     /// because the send was refused before any payment was dispatched, which
     /// does not count toward the consecutive-failure pause.
@@ -5091,8 +5082,6 @@ impl PairingService {
             budget.pending.remove(&reservation.id);
             budget.operation_links.remove(&reservation.id);
         }
-        // A call's minute goes back into the count of its call, as when it is paid.
-        let long_over = long_over && !budget.holds_draw(&reservation.id);
         if !budget.resolve_call_draw(&reservation.id, recipient, reserved, actual_msat, payment_failed) {
             budget.resolve(recipient, reserved, actual_msat);
             budget.record_resolution(reserved, actual_msat, chrono::Utc::now().timestamp(), refused_unpaid);

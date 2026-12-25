@@ -587,14 +587,18 @@ or a relation grant, and invoices an owner device approved one by one.
 **How it counts.**
 
 - For the day and the week, what is reserved or held counts in full for as long
-  as it is, also past midnight. An unknown outcome is held. One way it ends: a
-  second try of a failed invoice whose answer was lost, by the same blocks as an
-  [approved payment](v2/OWNER-APPROVALS.md). Had it left, it would be out of the
-  week by then, so the total lets go of it; the app's own budget keeps it as spent. What turns out not to
+  as it is, also past midnight. An unknown outcome is held. It ends by the same
+  blocks as an [approved payment](v2/OWNER-APPROVALS.md) for a second try of a failed
+  invoice whose answer was lost, and for a payment that no record names: one an earlier
+  version reserved money for, or a file, a room or shared content whose answer was lost.
+  Those blocks count from when the box first looked for it. Had it left, it would be out
+  of the week by then, so the total lets go of it; the app's own budget keeps it as spent.
+  A keysend of this version whose answer was lost stays held. What turns out not to
   be spent is given back at once; what was spent counts from when that is known,
   for its period and up to ten minutes longer. A slow `/payments/pay` or
   `/payments/keysend` tells the budget and the box how it ended as soon as the box
-  learns it, also after a restart and without being asked again.
+  learns it, also after a restart and without being asked again. One that an earlier
+  version made is found again in the box's records after the update.
 - For the ten minutes, what is started counts when it is started, as in the
   circuit breaker: a failure or a lower price is not given back. A payment that
   cost more than was reserved adds the difference when that is known.
@@ -609,7 +613,9 @@ or a relation grant, and invoices an owner device approved one by one.
 An app's own limit is named first. Where only the total is in the way, the
 refusal is `box_limit_10_minutes`, `box_limit_daily` or `box_limit_weekly`.
 Nothing was reserved or sent. A call that is running is not cut off: its minutes
-come out of the hold it already has. Renewing it needs room in the total.
+come out of the hold it already has. Renewing it needs room in the total. For the day
+and the week the refusal names in `held_msat` how much is held by payments and calls that
+have not finished. That room comes back when they end, not with time.
 
 **What the app can say.** With `box_spend_total_v1` in `GET /api/v1/status`, a
 paired app with `wallet_read` reads what is left of the total in

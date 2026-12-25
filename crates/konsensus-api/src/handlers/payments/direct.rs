@@ -41,7 +41,7 @@ use konsensus_storage::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, sync::{atomic, Arc}, time::Duration};
 
 pub(super) type Response = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -549,6 +549,139 @@ fn let_go(state: &AppState, row: &ChannelOpenOperation) {
     }
 }
 
+/// Earlier versions reserved money for a payment without writing down which row of the
+/// ledger it was for, so how it ended never reached the budget. Find those rows, once
+/// in a run, by the request ids the budget did write down, the payee and the amount.
+/// From then on they end like any other ([`settle`]).
+pub(super) async fn link_old_payments(state: &AppState, service: &PairingService) {
+    if state.message_runtime.old_payments_linked.load(atomic::Ordering::SeqCst) {
+        return;
+    }
+    let linked: std::collections::HashSet<_> =
+        service.pending_operation_reservations().into_iter().map(|(link, _)| link.operation_id).collect();
+    let mut taken = std::collections::HashSet::new();
+    // What is held for the same payee and amount by the same budget can be told apart
+    // by nothing but the ids, and those are of all payments of that budget.
+    let mut alike = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for unlinked in service.unlinked_reservations() {
+        let [charge] = unlinked.reservation.charges.as_slice() else { continue };
+        let of = (unlinked.reservation.client_id.clone(), unlinked.payment_ids.clone(), charge.recipient.clone(), charge.amount_msat);
+        alike.entry(of).or_default().push(unlinked.reservation);
+    }
+    for ((client_id, payment_ids, recipient, reserved), reservations) in alike {
+        let mut rows = Vec::new();
+        for id in payment_ids.iter().filter_map(|id| id.strip_prefix("request:")) {
+            for route in ["pay", "keysend"] {
+                let key = Caller::Client(client_id.clone()).key(route, id);
+                if linked.contains(&key) || taken.contains(&key) {
+                    continue;
+                }
+                match state.storage.get_channel_open_operation(&key).await {
+                    Ok(Some(row)) => {
+                        if let Some(end) = old_payment(state, &row, &recipient, reserved) {
+                            rows.push((end, row));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) if error.is_damaged_row() => tracing::warn!(operation_id = %key, %error, "payment record unreadable"),
+                    // The database did not answer. Looked for again in the next pass.
+                    Err(error) => return tracing::warn!(%error, "old payments not looked up yet"),
+                }
+            }
+        }
+        // Those that are not over are what is held, then what cost something. What
+        // failed comes last: a budget forgets no id, also not of what failed at once.
+        rows.sort_by_key(|(end, row)| (*end, std::cmp::Reverse(row.created_at)));
+        if rows.iter().filter(|(end, _)| *end == Old::Open).count() > reservations.len() {
+            continue;
+        }
+        for (reservation, (end, row)) in reservations.iter().zip(rows) {
+            if end == Old::Lost {
+                continue;
+            }
+            let link = OperationReservationLink {
+                operation_id: row.operation_id.clone(),
+                execution_id: row.created_at.to_string(),
+                readmission: false,
+            };
+            taken.insert(row.operation_id);
+            if let Err(error) = service.link_reservation(reservation, link) {
+                return tracing::warn!(%error, "an old payment is not tied to its record yet");
+            }
+        }
+    }
+    state.message_runtime.old_payments_linked.store(true, atomic::Ordering::SeqCst);
+}
+
+/// How far a payment on record is, in the order in which it can be what is held.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Old {
+    Open,
+    /// Nobody can ask how it ended. It stays held ([`let_go_of_unnamed`]).
+    Lost,
+    Settled,
+    Failed,
+}
+
+/// How far `row` is, if a payment of it reserved so much for `recipient`.
+fn old_payment(state: &AppState, row: &ChannelOpenOperation, recipient: &str, reserved: u64) -> Option<Old> {
+    let request: Value = serde_json::from_slice(&row.request).ok()?;
+    let (amount_msat, payee) = match request["bolt11"].as_str() {
+        Some(invoice) => super::invoice_terms(invoice).ok()?,
+        None => (request["amount_msat"].as_u64()?, request["dest_pubkey"].as_str()?.to_owned()),
+    };
+    let receipt = row.result.as_deref().and_then(|kept| serde_json::from_slice::<Receipt>(kept).ok());
+    let final_row = row.state == CHANNEL_OPEN_OPENED;
+    let (end, fee) = match receipt {
+        Some(Receipt::Settled(body)) if final_row => (Old::Settled, body.max_routing_fee_msat),
+        Some(Receipt::Failed { max_routing_fee_msat, .. }) if final_row => (Old::Failed, max_routing_fee_msat),
+        Some(Receipt::InFlight(body)) if !body.payment_hash.is_empty() => (Old::Open, body.max_routing_fee_msat),
+        _ => {
+            let fee = state.lightning.routing_fee_policy().ceiling(amount_msat, request["max_routing_fee_msat"].as_u64());
+            // A keysend whose answer was lost has no hash to ask for.
+            (if final_row || invoice_hash(row).is_none() { Old::Lost } else { Old::Open }, fee)
+        }
+    };
+    let same = |key: &str| crate::spend_budget::canonical_recipient(key);
+    (same(&payee) == same(recipient) && amount_msat.checked_add(fee) == Some(reserved)).then_some(end)
+}
+
+/// Let go of what is held for a payment that no record names, or whose record is
+/// retired or says nothing any more, when it could no longer be on its way: by the
+/// same blocks as an approved payment, counted from when this version first saw it.
+/// Its budget keeps it as spent.
+pub(super) async fn let_go_of_unnamed(state: &AppState, service: &PairingService) {
+    let mut unnamed: Vec<_> = service.unlinked_reservations().into_iter().map(|unlinked| unlinked.reservation).collect();
+    for (link, reservation) in service.pending_operation_reservations() {
+        if !is_metered_key(&link.operation_id) {
+            continue;
+        }
+        if let Ok(Some(row)) = state.storage.get_channel_open_operation(&link.operation_id).await {
+            let says = row.result.as_deref().is_some_and(|kept| serde_json::from_slice::<Receipt>(kept).is_ok());
+            if row.state == CHANNEL_OPEN_OPENED && !says {
+                unnamed.push(reservation);
+            }
+        }
+    }
+    if unnamed.is_empty() {
+        return;
+    }
+    let Some(height) = super::approved::height(state).await else { return };
+    let ids: Vec<_> = unnamed.iter().map(|reservation| reservation.id.clone()).collect();
+    let seen = match service.first_seen(&ids, height) {
+        Ok(seen) => seen,
+        Err(error) => return tracing::warn!(%error, "block height of a payment not written"),
+    };
+    for (reservation, seen) in unnamed.iter().zip(seen) {
+        if super::approved::is_over(state, seen, height).await {
+            tracing::warn!(reservation_id = %reservation.id, "a payment that no record names is over; it counts as spent");
+            if let Err(error) = service.resolve_spend_long_over(reservation) {
+                tracing::warn!(reservation_id = %reservation.id, %error, "still held; tried again");
+            }
+        }
+    }
+}
+
 /// Look up a direct payment a budget still holds money for, and tell the ledger
 /// and the budget how it ended, if that is known. Sends nothing.
 pub(super) async fn settle(state: &Arc<AppState>, key: &str) {
@@ -575,7 +708,7 @@ pub(super) async fn settle(state: &Arc<AppState>, key: &str) {
     let hash = template.as_ref().map(|body| body.payment_hash.clone()).filter(|hash| !hash.is_empty());
     // A keysend whose answer was lost names no hash: nobody can ask for it.
     let Some(hash) = hash.or_else(|| invoice_hash(&row)) else { return };
-    let Some(details) = terminal_outgoing(state, &hash).await else {
+    let Some(details) = terminal_outgoing(state, &hash, key).await else {
         let body = template.unwrap_or_else(|| lost_template(state, &row, hash));
         is_unknown(state, &row, &body).await;
         return;
@@ -637,7 +770,7 @@ fn settle_final_row(state: &AppState, row: &ChannelOpenOperation) {
     match row.result.as_deref().map(serde_json::from_slice::<Receipt>) {
         Some(Ok(Receipt::Settled(body))) => settle_budget_as(state, row, Some((body.amount_msat, body.fee_paid_msat))),
         Some(Ok(Receipt::Failed { .. })) => settle_budget_as(state, row, None),
-        // Unreadable: it may have cost all it reserved, and stays reserved.
+        // Unreadable: it may have cost all it reserved ([`let_go_of_unnamed`]).
         _ => {}
     }
 }

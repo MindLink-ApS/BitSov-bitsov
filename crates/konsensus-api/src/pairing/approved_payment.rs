@@ -394,7 +394,10 @@ impl PairingService {
         now: i64,
     ) -> Result<(), BudgetRefusal> {
         match self.box_period_over(file, msat, now) {
-            Some(period) if msat > 0 => Err(BudgetRefusal::BoxLimit { period }),
+            Some(period) if msat > 0 => {
+                let held_msat = if period == BoxPeriod::TenMinutes { 0 } else { file.unfinished() };
+                Err(BudgetRefusal::BoxLimit { period, held_msat })
+            }
             _ => Ok(()),
         }
     }

@@ -2505,7 +2505,10 @@ fn payments_messages_and_calls_share_the_box_bounds() {
             };
             message(6_000).unwrap();
             hold("a").unwrap();
-            let full = BudgetRefusal::BoxLimit { period };
+            let full = BudgetRefusal::BoxLimit {
+                period,
+                held_msat: if period == BoxPeriod::TenMinutes { 0 } else { f.svc.box_room().held_msat },
+            };
             assert_eq!(message(1).unwrap_err(), full, "{bounds:?}");
             assert_eq!(hold("b").unwrap_err(), full, "{bounds:?}");
             assert_eq!(reason(1), Some(refused), "{bounds:?}");

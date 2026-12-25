@@ -1032,6 +1032,18 @@ impl Reservation {
     }
 }
 
+/// When a full box has room again.
+fn room_again(held_msat: u64) -> String {
+    if held_msat == 0 {
+        return "There is room again as earlier spending gets older than that.".into();
+    }
+    format!(
+        "Payments and calls that have not finished hold {} sats of it. That room comes back when they end, \
+         not with time; the rest as earlier spending gets older than that.",
+        held_msat.div_ceil(1_000)
+    )
+}
+
 /// Why a debit was refused. Nothing was reserved and nothing was dispatched.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BudgetRefusal {
@@ -1057,10 +1069,13 @@ pub enum BudgetRefusal {
     VelocityLimit,
     /// What every paired app spent or still holds, together, has reached the
     /// most that may leave the box. The owner's limit, not a fault.
-    #[error("This box has reached its own limit for {}, for all its apps together. Nothing was sent or paid. There is room again as earlier spending gets older than that.", .period.text())]
+    #[error("This box has reached its own limit for {}, for all its apps together. Nothing was sent or paid. {}", .period.text(), room_again(*.held_msat))]
     BoxLimit {
         /// Which limit.
         period: BoxPeriod,
+        /// How much of it payments and calls hold that have not finished. That does
+        /// not get older: it counts until they end.
+        held_msat: u64,
     },
     #[error(
         "payment hash or request ID already used within this grant — no new payment dispatched"
@@ -1139,7 +1154,7 @@ impl BudgetRefusal {
             BudgetRefusal::RateLimitMinute => "rate_limit_minute",
             BudgetRefusal::RateLimitHour => "rate_limit_hour",
             BudgetRefusal::VelocityLimit => "velocity_limit",
-            BudgetRefusal::BoxLimit { period } => match period {
+            BudgetRefusal::BoxLimit { period, .. } => match period {
                 BoxPeriod::TenMinutes => "box_limit_10_minutes",
                 BoxPeriod::Day => "box_limit_daily",
                 BoxPeriod::Week => "box_limit_weekly",

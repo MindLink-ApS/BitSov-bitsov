@@ -47,11 +47,15 @@ pub struct BoxSpend {
     /// breaker counts them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recent: Vec<Recent>,
+    /// Payments that no record names, by reservation: the block height at which each
+    /// was first seen. It was not sent after that.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) unnamed: BTreeMap<String, u64>,
 }
 
 impl BoxSpend {
     pub(super) fn is_empty(&self) -> bool {
-        self.spent.is_empty() && self.counted.is_empty() && self.recent.is_empty()
+        self.spent.is_empty() && self.counted.is_empty() && self.recent.is_empty() && self.unnamed.is_empty()
     }
 
     fn add(&mut self, msat: u64, now: i64) {
@@ -138,6 +142,7 @@ impl PairingFile {
         box_spend.counted.retain(|op_id, _| grants.iter().any(|g| g.op_id == *op_id));
         box_spend.spent.retain(|step, _| *step > now - KEEP_SECS);
         box_spend.recent.retain(|r| r.at > now - TEN_MINUTES);
+        box_spend.unnamed.retain(|id, _| grants.iter().filter_map(|g| g.budget.as_ref()).any(|b| b.pending.contains_key(id)));
     }
 
     /// A store from before this record existed: take over what its weekly

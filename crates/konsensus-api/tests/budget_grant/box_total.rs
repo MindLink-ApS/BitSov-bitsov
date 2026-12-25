@@ -314,3 +314,111 @@ async fn a_stuck_payment_frees_the_box_when_it_is_over() {
         assert_eq!(fx.wallet.money(), 2, "nothing is sent again");
     }
 }
+
+/// Put the pairing store back to what an earlier version wrote: it did not say which
+/// record a slow payment was for, and kept no total for the box.
+fn as_an_earlier_version_wrote(fx: &mut Fx, mut store: Value, forget_ids: bool) {
+    store.as_object_mut().unwrap().remove("box_spend");
+    for grant in store["grants"].as_array_mut().unwrap() {
+        let budget = grant["budget"].as_object_mut().unwrap();
+        budget.remove("operation_links").expect("written since");
+        if forget_ids {
+            budget.remove("payment_ids").unwrap();
+        }
+    }
+    std::fs::write(fx.service.dir().join("clients.json"), store.to_string()).unwrap();
+    let bounds = konsensus_api::spend_budget::SpendBounds::from_sats(None, None, None, Some(2_500)).unwrap();
+    super::spend_bounds::restart_with(fx, bounds);
+    fx.state = Arc::new(AppState { message_runtime: Default::default(), ..(*fx.state).clone() });
+}
+
+fn store(fx: &Fx) -> Value {
+    serde_json::from_slice(&std::fs::read(fx.service.dir().join("clients.json")).unwrap()).unwrap()
+}
+
+/// Three slow payments an earlier version left reserved without saying what for
+/// find their records after the update, and end like any other: when the wallet
+/// knows, or at once if the record already does. A box they had locked is free.
+#[tokio::test]
+async fn slow_payments_of_an_earlier_version_end_after_the_update() {
+    for (outcome, cost) in [(FAILED, 0), (SETTLE, 3 * 700_000)] {
+        for known in [false, true] {
+            let (mut fx, app, requests) = three_slow_payments().await;
+            let before = store(&fx);
+            if known {
+                fx.wallet.set(outcome);
+                for request in &requests {
+                    fx.call("POST", "/api/v1/payments/pay", Some(request.clone()), Some(&app)).await;
+                }
+                assert_eq!(held(&fx), 0);
+            }
+            as_an_earlier_version_wrote(&mut fx, before, false);
+            assert_eq!((day_used(&fx), held(&fx)), (3 * (700_000 + FEE), 3));
+            if !known {
+                sweep(&fx).await;
+                assert_eq!((day_used(&fx), held(&fx)), (3 * (700_000 + FEE), 3), "not over yet");
+                fx.wallet.set(outcome);
+            }
+            for _ in 0..2 {
+                sweep(&fx).await;
+                assert_eq!((day_used(&fx), held(&fx)), (cost, 0), "outcome {outcome}, known {known}");
+            }
+            assert_eq!(fx.wallet.money(), 3, "nothing is sent again");
+        }
+    }
+}
+
+/// What no record names, and a keysend whose answer an earlier version lost, take
+/// room in the box until they can no longer be on their way. Their budget keeps
+/// them as spent. A like payment that failed says nothing about a lost one.
+#[tokio::test]
+async fn a_payment_no_record_names_frees_the_box_when_it_is_over() {
+    for keysend in [false, true] {
+        let mut fx = fixture().await;
+        let blocks = Blocks(Arc::new(AtomicU64::new(TIP)));
+        fx.state = Arc::new(AppState { chain: Arc::new(blocks.clone()), ..(*fx.state).clone() });
+        let app = fx.grant(None, GrantTerms::new(10_000_000)).await;
+        if keysend {
+            fx.wallet.set(FAILED);
+            fx.keysend(&app, OTHER_LN, 200_000).await;
+            fx.wallet.set(UNKNOWN);
+            fx.keysend(&app, OTHER_LN, 200_000).await;
+        } else {
+            fx.wallet.set(UNKNOWN);
+            fx.call("POST", "/api/v1/payments/pay", Some(slow_invoice(1)), Some(&app)).await;
+        }
+        let holds = day_used(&fx);
+        assert_eq!(held(&fx), 1);
+        let before = store(&fx);
+        as_an_earlier_version_wrote(&mut fx, before, !keysend);
+        for passed in [0, 2_015] {
+            blocks.0.store(TIP + passed, Ordering::SeqCst);
+            sweep(&fx).await;
+            assert_eq!((day_used(&fx), held(&fx)), (holds, 1), "keysend {keysend}, {passed} blocks");
+        }
+        let bounds = konsensus_api::spend_budget::SpendBounds::from_sats(None, None, None, Some(2_500)).unwrap();
+        super::spend_bounds::restart_with(&mut fx, bounds);
+        blocks.0.store(TIP + 2_016, Ordering::SeqCst);
+        for _ in 0..2 {
+            sweep(&fx).await;
+            assert_eq!((day_used(&fx), held(&fx)), (0, 0), "keysend {keysend}");
+        }
+        let file = fx.service.reload_from_disk().unwrap();
+        let used: u64 = file.grants.iter().filter_map(|g| g.budget.as_ref()).map(|b| b.used_msat).sum();
+        assert_eq!(used, holds, "the budget keeps it as spent");
+    }
+}
+
+/// A box that unfinished payments fill says so: their room does not come back with
+/// time, and the app is told how much it is.
+#[tokio::test]
+async fn a_box_full_of_unfinished_payments_says_so() {
+    let (mut fx, app, _) = three_slow_payments().await;
+    let bounds = konsensus_api::spend_budget::SpendBounds::from_sats(None, None, None, Some(5_000)).unwrap();
+    super::spend_bounds::restart_with(&mut fx, bounds);
+    let (status, body) = fx.keysend(&app, OTHER_LN, 500_000).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!((body["reason"].as_str(), body["held_msat"].as_u64()), (Some("box_limit_daily"), Some(3 * (700_000 + FEE))));
+    let said = body["error"].as_str().unwrap();
+    assert!(said.contains("have not finished hold 2103 sats") && said.contains("not with time"), "{said}");
+}

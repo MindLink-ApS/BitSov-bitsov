@@ -387,6 +387,8 @@ async fn settle_in_turn(state: &Arc<AppState>, already: Option<String>) {
     let pass = tokio::spawn(async move {
         let Some(service) = state.pairing.as_ref() else { return };
         let begun = tokio::time::Instant::now();
+        direct::link_old_payments(&state, service).await;
+        direct::let_go_of_unnamed(&state, service).await;
         let mut op_ids = service.payments_to_look_up();
         op_ids.extend(direct::to_settle(&state, service));
         if let Some(turn) = last.as_ref().and_then(|last| op_ids.iter().position(|id| id == last)) {

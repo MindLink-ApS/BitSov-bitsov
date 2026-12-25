@@ -826,7 +826,9 @@ owner raised them in `[spend]` (`GET /pair/grant` reports them as
 first. What a message or a call would cost beyond the total is refused with HTTP
 409 `budget_exceeded` and `box_limit_10_minutes`, `box_limit_daily` or
 `box_limit_weekly`. That is the owner's limit, not a fault: nothing was sent or
-paid, and there is room again as earlier spending ages. What the owner pays at the
+paid, and there is room again as earlier spending ages. What is held by payments and
+calls that have not finished (`held_msat`) does not age: it comes back when they end.
+What the owner pays at the
 terminal, with the owner's own key, neither counts nor is stopped. How it is counted, and
 what is outside of it, is in
 [one total for the box](../SPEND_BUDGET_GRANTS.md#one-total-for-the-box).
