@@ -99,7 +99,7 @@ async fn show_wallet(
     Ok(())
 }
 
-const NO_HUB: &str = "the hub of the last test does not answer. Nothing is lost. Run the same command again when it is back. If it is gone for good: `konsensus recover --confirm --send-everything-to ADDRESS` sends the on-chain money out without it";
+const NO_HUB: &str = "the hub of the last test does not answer. Nothing is lost. Run the same command again when it is back. If it is gone for good: `konsensus recover --confirm --send-everything-to ADDRESS` sends the on-chain money out without it. If another partner still holds a channel: set enabled = false in [lightning.liquidity] and run `konsensus recover --confirm`, which meets the other partners only";
 
 async fn verify(
     args: &RecoverArgs,

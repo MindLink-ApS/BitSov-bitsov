@@ -10,6 +10,7 @@ use clap::Args;
 use konsensus_chain::recovery::RecoveryChain;
 use konsensus_core::traits::{chain::TrustLevel, lightning::LightningProvider};
 use konsensus_lightning::{
+    liquidity::{LiquidityConfig, LspConfig},
     move_home::Plan,
     recover::{Job, Late, OnchainMoney, Progress},
     LdkConfig, LdkProvider,
@@ -255,6 +256,26 @@ fn nothing_found(node_id: &str, config: &NodeConfig) -> String {
         "a passphrase"
     };
     format!("NOTHING was found for these words. That is not proof that nothing is there. This looked on the network {network}, with {passphrase}, for the Lightning key {node_id}. If the old box had another Lightning key, was on another network or had a passphrase ([identity] passphrase in the config), these are not its words or not its settings: correct them and run this again.")
+}
+
+/// Whether this run goes on with the last test. If not, it meets the partners that
+/// may still hold a channel: for a box that is being emptied, or whose hub is gone.
+fn last_test_goes_on(hub_selected: bool, emptied: bool) -> bool {
+    hub_selected && !emptied
+}
+/// Whom an empty session meets, and who is left out. Whoever it meets closes its
+/// channel with these words, also the one that the last test opened. That one goes
+/// only when its owner has left the box.
+fn to_meet<'a>(
+    liquidity: &'a LiquidityConfig,
+    test_hub: Option<&str>,
+    emptied: bool,
+) -> (Vec<&'a LspConfig>, Option<&'a LspConfig>) {
+    let (kept, others): (Vec<_>, Vec<_>) = liquidity
+        .providers
+        .iter()
+        .partition(|p| !emptied && Some(p.node_id.as_str()) == test_hub);
+    (others, kept.first().copied())
 }
 
 /// Said whenever a recovery from words alone goes on or ends.
@@ -552,7 +573,12 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
         );
     }
     let hub_selected = liquidity.selected()?.is_some();
-    if !hub_selected {
+    // As it is on disk. The consents below come before anything is done.
+    let begun = Job::resume(&storage).map_err(anyhow::Error::msg)?;
+    let emptied = begun.as_ref().is_some_and(Job::leaves_box);
+    if emptied {
+        println!("This box is being emptied and is not put back into use. This run only brings home channels that partners still hold.");
+    } else if !hub_selected {
         println!("No hub is selected. That is enough to bring the channel money home. It is not enough to put this box back into use: that needs a hub for a last test. Without one, send the on-chain money out afterwards with --send-everything-to.");
     }
     crate::move_home_cmd::owner_confirm("OLD NODE IS GONE")?;
@@ -580,8 +606,8 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
     let mut verification_config = ldk_config.clone();
     verification_config.storage_dir = storage;
     verification_config.liquidity = liquidity.clone();
-    if job.verification().is_some() {
-        anyhow::ensure!(hub_selected, "the last test began with a hub that is no longer selected; select it again, or leave this box with --send-everything-to ADDRESS");
+    let test_hub = job.verification().map(|v| v.hub.clone());
+    if test_hub.is_some() && last_test_goes_on(hub_selected, emptied) {
         // A channel can have closed while the last test waited.
         if !collect_late(&mut job, chain.as_ref(), &keys, &scripts).await? {
             return Ok(());
@@ -601,6 +627,10 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
         )
         .await;
     }
+    let (partners_now, left_out) = to_meet(liquidity, test_hub.as_deref(), emptied);
+    if let Some(hub) = left_out {
+        println!("Partner {} is not met now: it holds the channel of the last test, and would close it. To go on with that test, select it again.", hub.node_id);
+    }
     let provider = LdkProvider::new_for_recovery(ldk_config).await?;
     let result = async {
         if args.destination.is_none() {
@@ -617,7 +647,7 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
         loop {
             // One partner that is away must not hold back what the others, or the
             // chain, already give. It is tried again at every pass.
-            for peer in &liquidity.providers {
+            for peer in partners_now.iter().copied() {
                 let (id, address) = (peer.node_id.parse()?, peer.address.parse()?);
                 if provider.node().list_peers().iter().any(|p| p.node_id == id && p.is_connected) {
                     continue;
@@ -661,12 +691,12 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
                 {
                     println!("Nothing more is on-chain now. A partner was met less than {BLOCKS_FOR_A_CLOSE} blocks ago, and its close may still be on its way. Waiting for it.");
                 }
-                Progress::SelfTest if !hub_selected => {
+                Progress::SelfTest if !hub_selected || test_hub.is_some() => {
                     if let Some(text) = maybe_more_channels(&job, partners) {
                         println!("{text}");
                     }
                     println!("{OWN_CLOSE}");
-                    println!("The money of the channels that closed is home at {}. No hub is selected, so this box stays closed. To send ALL on-chain money out, run:\nkonsensus recover --config {} --confirm --send-everything-to YOUR_ADDRESS --fee-rate N", job.plan().destination, args.config.display());
+                    println!("The money of the channels that closed is home at {}. This box stays closed. To send ALL on-chain money out, run:\nkonsensus recover --config {} --confirm --send-everything-to YOUR_ADDRESS --fee-rate N", job.plan().destination, args.config.display());
                     return Ok(false);
                 }
                 Progress::SelfTest => {
@@ -918,6 +948,32 @@ mod tests {
         }
         assert!(super::scan_position(Some((true, 7)), 1000).contains("change address number 7"));
         assert!(super::scan_position(None, 1000).contains("not begun"));
+    }
+    #[test]
+    fn a_partner_can_be_met_after_the_last_test_began() {
+        let hub = |id: &str| super::LspConfig {
+            node_id: id.into(),
+            address: "127.0.0.1:1".into(),
+            token: None,
+            trust_no_reserve: false,
+        };
+        let liquidity = super::LiquidityConfig {
+            enabled: false,
+            selected_provider: None,
+            providers: vec![hub("test-hub"), hub("friend")],
+        };
+        let ids = |emptied| {
+            let (met, left_out) = super::to_meet(&liquidity, Some("test-hub"), emptied);
+            let met: Vec<_> = met.iter().map(|p| p.node_id.as_str()).collect();
+            (met.join(" "), left_out.map(|p| p.node_id.clone()))
+        };
+        // The hub is gone: the friend is met, and the test's channel is not closed.
+        assert!(!super::last_test_goes_on(false, false));
+        assert_eq!(ids(false), ("friend".into(), Some("test-hub".into())));
+        // The owner has left the box: whoever still holds a channel closes it now.
+        assert!(!super::last_test_goes_on(true, true));
+        assert_eq!(ids(true), ("test-hub friend".into(), None));
+        assert!(super::last_test_goes_on(true, false));
     }
     #[test]
     fn a_backup_of_archived_channels_does_not_hold_the_onchain_money() {

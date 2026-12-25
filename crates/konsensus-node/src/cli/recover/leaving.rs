@@ -253,7 +253,7 @@ mod tests {
             "18000 sats",
             "NOT part",
             "`konsensus recover --confirm`",
-            "same command finds",
+            "same command, run again",
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }

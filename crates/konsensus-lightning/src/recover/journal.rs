@@ -397,11 +397,15 @@ impl Job {
                 .collect::<Result<_>>()?,
         })
     }
+    /// Money was sent out of the box: it is not put back into use.
+    pub fn leaves_box(&self) -> bool {
+        !self.recovery().leaving.is_empty()
+    }
     pub fn verification(&self) -> Option<&Verification> {
         self.recovery().verification.as_ref()
     }
     pub fn begin_verification(&mut self, hub: String) -> Result<()> {
-        if !self.recovery().leaving.is_empty() {
+        if self.leaves_box() {
             return Err("this box is being emptied and is not put back into use; go on with --send-everything-to. A new box needs new words: `konsensus init` in a new directory".into());
         }
         if let Some(v) = self.verification() {
