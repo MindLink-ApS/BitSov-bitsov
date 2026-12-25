@@ -621,3 +621,31 @@ async fn a_paid_message_is_sent_again_on_an_admitted_connection_for_free() {
     assert_eq!((status, net.spent().await), (200, LISTED_MSAT), "{body}");
     net.assert_resent(&body);
 }
+
+/// The entry fee of a first contact is paid, but its proof does not get there, so
+/// no session opens. The retry's refusals say what is paid and what is needed.
+#[tokio::test]
+async fn a_first_contact_retry_is_told_what_is_already_paid() {
+    let net = net_with(80_000, true).await;
+    let operation_id = new_id();
+    net.greedy.lose_proof.store(true, Ordering::SeqCst);
+    let (status, body) = net.chat(&operation_id, Some(100_000)).await;
+    assert_ne!(status, 200, "{body}");
+    assert_eq!(net.spent().await, 80_000, "{body}");
+    net.state.peer_prices.update_kind_price(net.greedy.peer, KIND_CHAT, LISTED_MSAT, TIP).await;
+
+    let (status, body) = net.chat(&operation_id, None).await;
+    refusal("message", status, &body, "total_cap_required");
+    assert_eq!((&body["already_paid_msat"], &body["required_msat"]), (&85_000.into(), &serde_json::Value::Null), "{body}");
+
+    // This retry sends the proof again, and the session opens.
+    let (status, body) = net.chat(&operation_id, Some(50_000)).await;
+    assert_eq!((status, &body["code"]), (409, &"price_cap_exceeded".into()), "{body}");
+    assert_eq!((&body["already_paid_msat"], &body["required_msat"]), (&85_000.into(), &91_000.into()), "{body}");
+    let text = body["error"].as_str().unwrap();
+    assert!(text.contains("max_total_msat=50000") && text.contains("91000 msat"), "{text}");
+    assert_eq!(net.spent().await, 80_000, "{body}");
+
+    let (status, body) = net.chat(&operation_id, Some(91_000)).await;
+    assert_eq!((status, net.spent().await), (200, 81_000), "{body}");
+}

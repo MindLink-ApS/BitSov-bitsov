@@ -5097,9 +5097,9 @@ pub(super) async fn compose_peer(
             // The owner's key too: a payment to a peer without an open session
             // (first contact or re-admission) is bounded by a total the caller
             // states. A cap of 0 is a cap ("pay nothing new") and passes here.
-            return Err(ApiError::PriceCapExceeded(
+            return Err(super::caps::over_cap_after(paid_before, None,
                 "a payment to a peer without an open session needs max_total_msat (0 pays \
-                 nothing new) — nothing was requested or paid"
+                 nothing new) — nothing was requested or paid now."
                     .into(),
             )
             .with_reason("total_cap_required"));
@@ -5279,9 +5279,20 @@ pub(super) async fn compose_peer(
                     })?
             }
         };
-        super::caps::first_contact_total(
-            super::caps::all_in(&state, admission.settled_msat, req.max_routing_fee_msat)?,
-            super::caps::all_in(&state, price_msat, req.max_routing_fee_msat)?, cap)?;
+        // What is left of the cap after the entry fee, paid by this try or an
+        // earlier one, must cover the message.
+        let entry_all_in = super::caps::all_in(&state, admission.settled_msat, req.max_routing_fee_msat)?;
+        let message_all_in = super::caps::all_in(&state, price_msat, req.max_routing_fee_msat)?;
+        super::caps::first_contact_total(entry_all_in, message_all_in, cap).map_err(|refusal| {
+            let spent = paid_before.saturating_add(entry_all_in);
+            match asked_cap {
+                Some(asked) if spent > 0 => super::caps::over_cap_after(spent, (!price_unknown).then_some(message_all_in), format!(
+                    "this message costs {message_all_in} msat including the routing fee, more than is left of \
+                     max_total_msat={asked}; nothing more was paid."
+                )),
+                _ => refusal,
+            }
+        })?;
         let ciphertext = ratchet_message_to_bytes(&ratchet_msg);
 
         let draft = konsensus_core::UkmEnvelopeBuilder::new(
