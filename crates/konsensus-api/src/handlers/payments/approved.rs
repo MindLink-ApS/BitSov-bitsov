@@ -252,9 +252,9 @@ async fn proven_outcome(
         WalletSays::Over(d) if d.status == PaymentStatus::Settled => (Some(settled(d.amount_msat, d.fee_msat)), false),
         WalletSays::Over(_) => (Some(PaymentState::Failed), false),
         WalletSays::Open | WalletSays::Nothing => (None, false),
-        // Refused just now before anything was sent.
+        // Never asked, or refused just now before anything was sent.
         WalletSays::NotKnown => {
-            let never_sent = just_tried && matches!(recorded, Ok(None));
+            let never_sent = !payment.started || (just_tried && matches!(recorded, Ok(None)));
             (never_sent.then_some(PaymentState::Failed), true)
         }
     }
