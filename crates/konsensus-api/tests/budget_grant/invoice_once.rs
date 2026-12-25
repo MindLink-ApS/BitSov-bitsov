@@ -877,14 +877,15 @@ async fn a_spoiled_part_of_the_database_does_not_stop_the_box_for_good() {
             let later = konsensus_storage::ChannelOpenOperation::pending(format!("later:{n}"), String::new(), vec![1; 1_000]);
             assert!(names.fx.state.storage.insert_channel_open_operation(&later).await.unwrap());
         }
-        sqlx::query("UPDATE channel_open_operations SET last_error = printf('%.*c', ?, 'z') WHERE operation_id = ?")
-            .bind(3_600).bind(spoiled).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE channel_open_operations SET last_error = printf('%.*c', 3800 - length(operation_id) - length(request_hash) - length(request) - ifnull(length(result), 0), 'z') WHERE operation_id = ?")
+            .bind(spoiled).execute(&pool).await.unwrap();
         sqlx::query("VACUUM").execute(&pool).await.unwrap();
         sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&pool).await.unwrap();
         pool.close().await;
         let mut bytes = std::fs::read(&path).unwrap();
-        let at = bytes.windows(500).position(|w| w.iter().all(|b| *b == b'z')).unwrap() / 4_096 * 4_096;
-        bytes[at..at + 100].fill(0);
+        // A page of rows begins with 13. Its bytes can also be left in one of the index.
+        let page = bytes.chunks_mut(4_096).find(|page| page[0] == 13 && page.windows(500).any(|w| w.iter().all(|b| *b == b'z')));
+        page.unwrap()[..100].fill(0);
         std::fs::write(&path, bytes).unwrap();
         let sqlite = konsensus_storage::SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
         let error = sqlite.get_channel_open_operation(spoiled).await.unwrap_err();
@@ -910,7 +911,7 @@ async fn a_spoiled_part_of_the_database_does_not_stop_the_box_for_good() {
         assert_eq!((status, names.fx.wallet.money()), (StatusCode::OK, sent + 1), "{case}: {body}");
         if spoiled == LIST[0] {
             *names.invoice.lock().unwrap() = old;
-            assert_eq!(names.pay("again").await.1["reason"], "payment_invoice_used", "{case}");
+            assert_eq!(names.pay("again").await.1["reason"], "payment_already_made", "{case}");
             assert_eq!(names.fx.wallet.money(), sent + 1, "{case}");
         }
     }
