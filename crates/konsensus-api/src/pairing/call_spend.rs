@@ -245,7 +245,13 @@ impl PairingService {
                         return Err(BudgetRefusal::Ledger(error.to_string()));
                     }
                 }
-                return Err(refusal);
+                // The hold that was just undone is not one that has to end.
+                return Err(match refusal {
+                    BudgetRefusal::BoxLimit { period, held_msat } => {
+                        BudgetRefusal::BoxLimit { period, held_msat: held_msat.min(inner.file.unfinished()) }
+                    }
+                    refusal => refusal,
+                });
             }
         };
         if let Err(error) = self.persist(&mut inner.file) {

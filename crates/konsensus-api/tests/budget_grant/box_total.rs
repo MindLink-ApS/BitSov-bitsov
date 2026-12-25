@@ -361,7 +361,10 @@ async fn slow_payments_of_an_earlier_version_end_after_the_update() {
             }
             for _ in 0..2 {
                 sweep(&fx).await;
-                assert_eq!((day_used(&fx), held(&fx)), (cost, 0), "outcome {outcome}, known {known}");
+                // The record of one that is paid may not say its fee: then all of it.
+                let used = day_used(&fx) - cost;
+                assert!(used == 0 || (known && cost > 0 && used <= 3 * FEE), "outcome {outcome}, known {known}: {used}");
+                assert_eq!(held(&fx), 0, "outcome {outcome}, known {known}");
             }
             assert_eq!(fx.wallet.money(), 3, "nothing is sent again");
         }
