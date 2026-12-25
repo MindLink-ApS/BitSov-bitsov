@@ -116,12 +116,14 @@ async fn payments_on_record_are_found_for_an_invoice() {
         .execute(db.inner().pool())
         .await
         .unwrap();
-    let mut rows = db.list_direct_payment_operations().await.unwrap();
+    let found = db.list_direct_payment_operations().await.unwrap();
+    assert_eq!(found.unreadable, ["pay:owner:c"], "a damaged row is named, never handed out empty");
+    let mut rows = found.rows;
     rows.sort_by(|a, b| a.operation_id.cmp(&b.operation_id));
     let said: Vec<_> = rows.iter().map(|r| (r.operation_id.as_str(), r.request.len(), r.result.as_deref())).collect();
     assert_eq!(
         said,
-        [("pay:owner:a", 20, Some(&b"r"[..])), ("pay:owner:c", 0, None), ("pay_approved:client:c:b", 20, None)]
+        [("pay:owner:a", 20, Some(&b"r"[..])), ("pay_approved:client:c:b", 20, None)]
     );
 
     for (id, state, own, admission) in [
@@ -144,6 +146,18 @@ async fn payments_on_record_are_found_for_an_invoice() {
     ids.sort();
     assert_eq!(ids, ["admitted", "done", "open", "unknown"]);
 
+    // A damaged state is not the empty one of a row from an early version, which
+    // says that nothing is pending.
+    let mut early = OutboxOperation::prepared("legacy:x:y".into(), "aa".repeat(32), 100, "digest".into());
+    (early.admission_payment_hash, early.recovery) = (Some("e".into()), b"{}".to_vec());
+    assert!(db.insert_outbox_operation(&early).await.unwrap());
+    sqlx::query("UPDATE outbox_operations SET recovery = X'00' WHERE operation_id = 'legacy:x:y'")
+        .execute(db.inner().pool())
+        .await
+        .unwrap();
+    let rows = db.list_outbox_operations_by_payment("e").await.unwrap();
+    assert!(rows.len() == 1 && !rows[0].recovery.is_empty(), "read as nothing pending");
+
     // Messages this box sent and paid for, not those it was paid for.
     for (id, sender, hash) in [("1", "me", "m"), ("2", "you", "y")] {
         sqlx::query("INSERT INTO messages (id, kind, sender, recipient_type, recipient_id, timestamp_ms, ciphertext, payment_hash, preimage, amount_msat, signature, nonce, references_json) VALUES (?, 0, ?, 'node', 'x', 1, X'00', ?, 'p', 1, 's', 'n', '[]')")
@@ -155,7 +169,7 @@ async fn payments_on_record_are_found_for_an_invoice() {
     let mut hashes = db.list_sent_payment_hashes("me").await.unwrap();
     hashes.sort();
     hashes.dedup();
-    assert_eq!(hashes, ["h", "m", "x"]);
+    assert_eq!(hashes, ["e", "h", "m", "x"]);
     for (hash, sent) in [("m", true), ("y", false), ("h", false)] {
         assert_eq!(db.sent_message_paid_with("me", hash).await.unwrap(), sent, "{hash}");
     }

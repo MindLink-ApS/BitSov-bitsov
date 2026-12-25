@@ -387,9 +387,10 @@ pub trait Storage: Send + Sync {
     /// Remove a `pending` record after a proven non-dispatch, so the same id
     /// may be retried. Resolved records are never removed.
     /// Every direct payment of an invoice on record (`pay:` and `pay_approved:`
-    /// ids), whatever became of it. Never pruned.
-    async fn list_direct_payment_operations(&self) -> Result<Vec<crate::ChannelOpenOperation>, StorageError> {
-        Ok(Vec::new())
+    /// ids), whatever became of it. Never pruned. A damaged one is named, not left
+    /// out: it may be the payment that is looked for.
+    async fn list_direct_payment_operations(&self) -> Result<crate::DirectPayments, StorageError> {
+        Ok(crate::DirectPayments::default())
     }
     /// Message operations that name `payment_hash` as their own payment or as
     /// their admission's.

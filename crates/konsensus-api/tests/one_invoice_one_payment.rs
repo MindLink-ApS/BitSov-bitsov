@@ -58,6 +58,10 @@ struct Wallet {
     guards_itself: std::sync::atomic::AtomicBool,
     paying: Mutex<Vec<String>>,
     refused: AtomicUsize,
+    /// Says nothing of any payment.
+    mute: std::sync::atomic::AtomicBool,
+    /// Done when the box gets ready to hand a payment over.
+    just_before: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Wallet {
@@ -121,11 +125,20 @@ impl LightningProvider for Wallet {
         Err(LightningError::PaymentNotDispatched("no route".into()))
     }
     async fn get_payment_status(&self, hash: &str) -> Result<PaymentDetails, LightningError> {
+        if self.mute.load(Ordering::SeqCst) {
+            return Err(LightningError::Connection("no answer".into()));
+        }
         // A wallet takes a moment, and others go on meanwhile.
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         let hash = &hash.to_ascii_lowercase();
         let known = self.known.lock().unwrap().get(hash).copied();
         known.map(|(amount, end)| Self::details(hash, amount, end)).ok_or_else(|| LightningError::PaymentNotFound(hash.into()))
+    }
+    fn outgoing_payment_updates(&self) -> Option<futures::stream::BoxStream<'static, String>> {
+        if let Some(just_before) = &*self.just_before.lock().unwrap() {
+            just_before();
+        }
+        None
     }
     async fn get_balance_msat(&self) -> Result<u64, LightningError> {
         Ok(1_000_000_000)
@@ -219,6 +232,8 @@ struct Pay {
     wallet: Arc<Wallet>,
     /// Behind the one payment hash of every invoice named here.
     preimage: [u8; 32],
+    /// The contacts that have named an invoice.
+    named: Arc<Mutex<Vec<NodeId>>>,
 }
 
 fn introduction(port: u16) -> IntroductionSettings {
@@ -229,7 +244,7 @@ fn introduction(port: u16) -> IntroductionSettings {
 impl Pay {
     async fn new(end: End) -> Self {
         let mut mac = Mac::new().await;
-        let wallet = Arc::new(Wallet { end: Mutex::new(end), sent: Default::default(), known: Default::default(), guards_itself: Default::default(), paying: Default::default(), refused: Default::default() });
+        let wallet = Arc::new(Wallet { end: Mutex::new(end), sent: Default::default(), known: Default::default(), guards_itself: Default::default(), paying: Default::default(), refused: Default::default(), mute: Default::default(), just_before: Default::default() });
         mac.state = Arc::new(AppState {
             lightning: wallet.clone(),
             storage: Arc::new(MemStorage::new()),
@@ -237,7 +252,31 @@ impl Pay {
             introduction: introduction(9001),
             ..(*mac.state).clone()
         });
-        Self { mac, wallet, preimage: rand::random() }
+        Self { mac, wallet, preimage: rand::random(), named: Default::default() }
+    }
+
+    /// The next payment is refused after its invoice is claimed and before the
+    /// wallet is asked: the contact's key has changed, or, for a gift, the wallet
+    /// does not say whether it knows the invoice.
+    fn refuse_early(&self, payer: Payer) {
+        let (keys, named) = (self.mac.state.peer_ln_pubkeys.clone(), self.named.clone());
+        self.wallet.mute.store(payer == Payer::Sponsor, Ordering::SeqCst);
+        *self.wallet.just_before.lock().unwrap() = Some(Box::new(move || {
+            for peer in named.lock().unwrap().iter() {
+                keys.try_lock().unwrap().insert(*peer, PeerLightningKey::Verified(format!("02{}", "11".repeat(32))));
+            }
+        }));
+    }
+
+    fn refuse_early_no_more(&self) {
+        self.wallet.mute.store(false, Ordering::SeqCst);
+        *self.wallet.just_before.lock().unwrap() = None;
+    }
+
+    /// The invoice's status, as anybody who asks for it by its hash is told.
+    async fn shown(&self, hash: &str) -> Value {
+        let path = format!("/api/v1/payments/{hash}");
+        local_owner::send(test_router(self.mac.state.clone()), &self.owner(), "GET", &path, json!(null)).await.1["status"].clone()
     }
 
     fn sent(&self) -> usize {
@@ -252,7 +291,7 @@ impl Pay {
     /// A contact of its own, connected, that names the one payment hash.
     async fn contact(&self, session: bool, callable: bool) -> (Arc<AppState>, NodeId) {
         let (state, identity) = (&self.mac.state, NodeIdentity::generate().unwrap().1);
-        let (peer, preimage) = (*identity.node_id(), self.preimage);
+        let (peer, preimage, named) = (*identity.node_id(), self.preimage, self.named.clone());
         if session {
             let theirs = konsensus_crypto::SessionManager::new(Arc::new(identity));
             state.session_manager.initiate_session(&peer, &theirs.prekey_bundle().await).await.unwrap();
@@ -264,6 +303,7 @@ impl Pay {
         let transport = ConnectedStubTransport::answering(vec![peer], state).with_invoice_responder(move |id, amount| {
             let bolt11 = create_test_bolt11_for(amount, preimage, &format!("konsensus:{id}:message={PRICE}"), 55);
             let payment_hash = bolt11.parse::<lightning_invoice::Bolt11Invoice>().unwrap().payment_hash().to_string();
+            named.lock().unwrap().push(peer);
             Some(InvoiceResponseData { payee_binding: None, recipient: peer, bolt11, payment_hash })
         });
         (Arc::new(AppState { transport: Arc::new(transport), ..(**state).clone() }), peer)
@@ -439,6 +479,60 @@ async fn after_a_failure_an_invoice_is_tried_once_more_and_not_twice() {
         }
     }
     assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), PAYERS.len().pow(2), wrong.join("\n"));
+}
+
+/// Refused before the wallet was asked: that try leaves no trace. What the wallet
+/// says of the next one is of that one, so its failure is believed and the invoice
+/// can be paid. That an earlier payment failed stays known all the same.
+///
+/// A direct and an approved payment have no such refusal: the wallet is the first
+/// thing they ask, and a budget that is gone lets go of the claim already.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_before_the_wallet_was_asked_uses_nothing_up() {
+    let _turn = TURN.lock().await;
+    let mut wrong = Vec::new();
+    for &first in PAYERS.iter().filter(|payer| !matches!(payer, Payer::Direct | Payer::Approved)) {
+        for &then in PAYERS {
+            for failed_before in [false, true] {
+                // The wallet's failure stops a gift, and it has not been asked to
+                // pay: but it knows the invoice, which is no early refusal.
+                if failed_before && (first == Payer::Sponsor || !tries_again(then)) {
+                    continue;
+                }
+                let box_ = Pay::new(End::Failed).await;
+                if failed_before {
+                    box_.ready(Payer::Direct).await.go().await;
+                }
+                let before = box_.sent();
+                let ready = box_.ready(first).await;
+                box_.refuse_early(first);
+                let one = ready.go().await;
+                box_.refuse_early_no_more();
+                let said = format!("{first:?} refused early, then {then:?}, failed before: {failed_before}");
+                if box_.sent() != before || one["http"] == 200 && !matches!(first, Payer::Room | Payer::Calendar) {
+                    wrong.push(format!("{said}: not refused: {one}"));
+                    continue;
+                }
+                // The answer to the next one is lost; the wallet says it failed.
+                *box_.wallet.end.lock().unwrap() = End::Unknown;
+                let two = box_.ready(then).await.go().await;
+                if box_.sent() != before + 1 {
+                    wrong.push(format!("{said}: sent {}: {one} {two}", box_.sent()));
+                    continue;
+                }
+                let hash = box_.wallet.known.lock().unwrap().keys().next().unwrap().clone();
+                box_.wallet.known.lock().unwrap().insert(hash.clone(), (PRICE, End::Failed));
+                let shown = box_.shown(&hash).await;
+                *box_.wallet.end.lock().unwrap() = End::Settled;
+                let three = box_.ready(Payer::Message).await.go().await;
+                let (says, sent) = if failed_before { ("InFlight", before + 1) } else { ("Failed", before + 2) };
+                if shown != says || box_.sent() != sent {
+                    wrong.push(format!("{said}: shown as {shown}, then sent {}: {three}", box_.sent()));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// Two at the same instant after a failure, while the wallet still says "failed".

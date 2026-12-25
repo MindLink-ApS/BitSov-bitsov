@@ -760,7 +760,8 @@ invoice. A payment that is proven to have failed may be tried again, as far as t
 wallet takes the same invoice twice. The built-in wallet does not: it refuses a hash
 it knows, and nothing is paid. If the answer to that second try is lost, the
 wallet can go on naming the first failure, so the invoice is not tried a third time:
-ask for a new one. A repeat under the same `request_id`, also at the same moment, is
+ask for a new one. That second try ends as `unknown` by the same blocks as an approved
+payment above, and the invoice stays used. A repeat under the same `request_id`, also at the same moment, is
 told what became of that one payment.
 
 If one of these records cannot be read, no invoice is paid, not by a message
@@ -772,16 +773,24 @@ Admissions and gifts are kept in files: `admission-attempts/<contact>` and
 `sponsor/kits.json` in the data folder. They have to be readable once, at the first
 payment with this version. From then on the box knows the invoices they name from its
 database, and a file that goes bad later stops nothing. If one is damaged before that
-and cannot be repaired, move it out of its folder: the box then goes on, and no longer
-knows the invoices that file named.
+and cannot be repaired, keep a copy and move that one file out of its folder: the box
+then goes on. Do this last: the file is the only record of the invoices it names, and
+the box could pay one of them again.
+
+The same holds for a damaged row of the payment ledger: until every row could be read
+once, a row that cannot be read stops all invoice payments, and the answer names it.
+Restore the database from a backup. Without one, and with the box stopped, the last
+resort is to delete the row with that `operation_id` from the table
+`channel_open_operations`: the box then no longer knows that invoice and could pay it
+again.
 
 If the box stops after it wrote the hash down and before it is sure that the wallet
 was asked, that invoice stays refused with `payment_invoice_used`, although nothing
 may have been sent: ask the recipient for a new one. The hash is given back only when
 it is proven that nothing was sent or that the payment failed.
 
-A box restored from its 24 words starts without these records. It does not know which
-invoices the lost box paid.
+A box restored from its 24 words starts without these records, and its wallet without
+the memory of its payments. Nothing knows which invoices the lost box paid.
 
 **One total for the box.** Per ten minutes, day and week, everything the paired
 apps spend counts together against the box's spend bounds: these payments,

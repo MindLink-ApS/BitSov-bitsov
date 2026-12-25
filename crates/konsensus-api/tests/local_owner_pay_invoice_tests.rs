@@ -1239,6 +1239,74 @@ async fn an_approved_payment_nobody_can_tell_the_end_of_ends_as_unknown() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// The same for `/payments/pay`: a second try of a failed invoice whose answer is
+/// lost ends as unknown by the blocks, for whoever repeats the request or asks by
+/// the hash. The invoice stays used, and a late settlement is still told.
+#[tokio::test]
+async fn a_second_try_nobody_can_tell_the_end_of_ends_as_unknown() {
+    // Whether the wallet still names the earlier failure or has lost both, and
+    // whether the box wrote down at what height it asked.
+    for (names_failure, height_kept) in [(true, true), (true, false), (false, true)] {
+        let mut home = Home::new().await;
+        let invoice = home.invoice(PRICE).await;
+        home.wallet.set(Mode::Fails);
+        home.owner_pays(&invoice, "first").await;
+        home.wallet.set(Mode::AnswerLost);
+        home.owner_pays(&invoice, "second").await;
+        home.wallet.set(Mode::Settles);
+        assert_eq!(home.wallet.sent(), 2);
+        let hash = home.wallet.known.lock().unwrap().keys().next().unwrap().clone();
+        let wallet_says = |status| home.wallet.known.lock().unwrap().insert(hash.clone(), (PRICE, status));
+        wallet_says(PaymentStatus::Failed);
+        if !names_failure {
+            home.wallet.known.lock().unwrap().clear();
+        }
+        let path = format!("/api/v1/payments/{hash}");
+        let shown = |state: &Arc<konsensus_api::state::AppState>, owner: String| {
+            let (router, path) = (common::test_router(state.clone()), path.clone());
+            async move { local_owner::send(router, &owner, "GET", &path, json!(null)).await.1["status"].clone() }
+        };
+        let said = |by_hash: &str| if names_failure { json!(by_hash) } else { json!(null) };
+        if !height_kept {
+            let storage = home.mac.state.storage.clone();
+            let claim = storage.get_channel_open_operation(&format!("invoice:{hash}")).await.unwrap().unwrap();
+            let mut holder: Value = serde_json::from_slice(claim.result.as_deref().unwrap()).unwrap();
+            assert_eq!(holder["height"], json!(TIP), "{holder}");
+            holder.as_object_mut().unwrap().remove("height");
+            assert!(storage.record_channel_open_outcome(&claim, "pending", Some(holder.to_string().as_bytes()), None).await.unwrap());
+        }
+        for blocks in [0, 1, 2_015] {
+            home.tip.store(TIP + blocks, Ordering::SeqCst);
+            let (status, body) = home.owner_pays(&invoice, "second").await;
+            assert_eq!((status, &body["status"]), (StatusCode::ACCEPTED, &json!("in_flight")), "{blocks} blocks: {body}");
+            assert_eq!(shown(&home.mac.state, home.owner()).await, said("InFlight"), "{blocks} blocks");
+        }
+        // Enough blocks, but the wallet cannot answer.
+        home.tip.store(TIP + 2_016, Ordering::SeqCst);
+        home.wallet.mute.store(true, Ordering::SeqCst);
+        assert_eq!(home.owner_pays(&invoice, "second").await.1["status"], "in_flight");
+        home.wallet.mute.store(false, Ordering::SeqCst);
+        home.wallet.down.store(true, Ordering::SeqCst);
+        assert_eq!(home.owner_pays(&invoice, "second").await.1["status"], "in_flight");
+        home.wallet.down.store(false, Ordering::SeqCst);
+        assert_eq!(shown(&home.mac.state, home.owner()).await, said("Unknown"));
+        // Written down: from then on no height is needed.
+        let (status, body) = home.owner_pays(&invoice, "second").await;
+        assert_eq!((status, &body["status"]), (StatusCode::ACCEPTED, &json!("unknown")), "{body}");
+        assert!(body["message"].as_str().unwrap().contains("Ask the recipient"), "{body}");
+        home.restart();
+        home.tip.store(0, Ordering::SeqCst);
+        assert_eq!(home.owner_pays(&invoice, "second").await.1["status"], "unknown");
+        home.owner_refused(&invoice, "third", "payment_invoice_used").await;
+        assert_eq!(home.wallet.sent(), 2);
+        // The first one failed, and still says so.
+        assert_eq!(home.owner_pays(&invoice, "first").await.0, StatusCode::BAD_GATEWAY);
+        home.wallet.known.lock().unwrap().insert(hash.clone(), (PRICE, PaymentStatus::Settled));
+        let (status, body) = home.owner_pays(&invoice, "second").await;
+        assert_eq!((status, &body["status"]), (StatusCode::OK, &json!("settled")), "{body}");
+    }
+}
+
 /// The other way round: paid through `/payments/pay` without an answer, then
 /// asked for on the owner device. The same request still answers from its record,
 /// and a proven failure may be tried again.

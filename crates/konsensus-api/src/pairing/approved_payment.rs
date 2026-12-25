@@ -178,6 +178,17 @@ pub struct ApprovedPayment {
     pub outcome: PaymentState,
 }
 
+/// How many more blocks must pass after `height` before a payment that was sent
+/// at `sent_height` can end as unknown.
+pub(crate) fn blocks_left(sent_height: u64, height: u64) -> u64 {
+    sent_height.saturating_add(HELD_AT_MOST_BLOCKS).saturating_sub(height)
+}
+
+/// The last block in which a payment that was sent at `sent_height` can settle.
+pub(crate) fn route_ends_at(sent_height: u64) -> u64 {
+    sent_height.saturating_add(ROUTE_AT_MOST_BLOCKS)
+}
+
 fn assume_asked() -> bool {
     true
 }
@@ -186,16 +197,13 @@ impl ApprovedPayment {
     /// How many more blocks must pass after `height` before this payment can
     /// end as unknown, if the wallet turns out not to know it.
     pub(crate) fn blocks_left(&self, height: u64) -> u64 {
-        self.sent_height
-            .unwrap_or(height)
-            .saturating_add(HELD_AT_MOST_BLOCKS)
-            .saturating_sub(height)
+        blocks_left(self.sent_height.unwrap_or(height), height)
     }
 
     /// The last block in which this payment could still settle; `height` stands
     /// in for the height it was sent at while that is not known.
     pub(crate) fn route_ends_at(&self, height: u64) -> u64 {
-        self.sent_height.unwrap_or(height).saturating_add(ROUTE_AT_MOST_BLOCKS)
+        route_ends_at(self.sent_height.unwrap_or(height))
     }
     /// The approval operation; it pays nothing else.
     pub fn op_id(&self) -> &str {

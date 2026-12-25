@@ -70,3 +70,10 @@ macro_rules! channel_open_from_row {
 }
 channel_open_from_row!(sqlx::sqlite::SqliteRow);
 channel_open_from_row!(sqlx::postgres::PgRow);
+
+/// The invoice payments on record, and the ids of those that cannot be read.
+#[derive(Debug, Default)]
+pub struct DirectPayments {
+    pub rows: Vec<ChannelOpenOperation>,
+    pub unreadable: Vec<String>,
+}

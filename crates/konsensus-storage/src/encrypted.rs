@@ -556,20 +556,22 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         let result = result.map(|r| self.encrypt("channel_open_operations", "result", &expected.operation_id, r)).transpose()?;
         self.inner.record_channel_open_outcome(expected, state, result.as_deref(), last_error).await
     }
-    async fn list_direct_payment_operations(&self) -> Result<Vec<crate::ChannelOpenOperation>, StorageError> {
-        let mut rows = self.inner.list_direct_payment_operations().await?;
-        // One damaged row must not hide the others: it is listed with nothing in
-        // it, and reading it by its id still says what is wrong.
-        for op in &mut rows {
-            op.request = self
-                .decrypt("channel_open_operations", "request", &op.operation_id, &op.request)
-                .unwrap_or_default();
-            op.result = op
-                .result
-                .as_deref()
-                .and_then(|r| self.decrypt("channel_open_operations", "result", &op.operation_id, r).ok());
+    async fn list_direct_payment_operations(&self) -> Result<crate::DirectPayments, StorageError> {
+        let stored = self.inner.list_direct_payment_operations().await?;
+        let mut read = crate::DirectPayments { unreadable: stored.unreadable, ..Default::default() };
+        for mut op in stored.rows {
+            let field = |name, value: &[u8]| self.decrypt("channel_open_operations", name, &op.operation_id, value);
+            let request = field("request", &op.request);
+            let result = op.result.as_deref().map(|r| field("result", r)).transpose();
+            match (request, result) {
+                (Ok(request), Ok(result)) => {
+                    (op.request, op.result) = (request, result);
+                    read.rows.push(op);
+                }
+                _ => read.unreadable.push(op.operation_id),
+            }
         }
-        Ok(rows)
+        Ok(read)
     }
     async fn list_sent_payment_hashes(&self, sender: &str) -> Result<Vec<String>, StorageError> {
         self.inner.list_sent_payment_hashes(sender).await
@@ -581,8 +583,12 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         let mut rows = self.inner.list_outbox_operations_by_payment(payment_hash).await?;
         for op in &mut rows {
             if !op.recovery.is_empty() {
-                op.recovery =
-                    self.decrypt("outbox_operations", "recovery", &op.operation_id, &op.recovery).unwrap_or_default();
+                match self.decrypt("outbox_operations", "recovery", &op.operation_id, &op.recovery) {
+                    Ok(recovery) => op.recovery = recovery,
+                    // Left as it is stored, which reads as damaged. An empty one
+                    // would read as a row that has nothing pending.
+                    Err(error) => tracing::warn!(operation_id = %op.operation_id, %error, "the state of a message cannot be read"),
+                }
             }
         }
         Ok(rows)
