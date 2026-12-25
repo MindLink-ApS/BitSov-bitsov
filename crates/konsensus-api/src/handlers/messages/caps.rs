@@ -4,6 +4,11 @@ use crate::error::ApiError;
 
 pub const CAPABILITY: &str = "paid_send_caps_v1";
 
+/// The most one recipient is paid, all-in, when the owner's key gives no
+/// `max_total_msat`: what a first contact may cost at most. It covers the whole
+/// action: the message and any admission their node asks for again.
+pub const UNCAPPED_RECIPIENT_MAX_MSAT: u64 = crate::spend_budget::FIRST_CONTACT_MAX_MSAT;
+
 /// A capped single-recipient chat pays a reconnect's re-admission when the
 /// contact's fresh signed quote (admission + message + both routing ceilings)
 /// fits the cap and any grant. A cap that does not fit is refused before any
@@ -91,6 +96,76 @@ pub fn check_payment(state: &crate::state::AppState, principal: u64, caller: Opt
         return Err(ApiError::PriceCapExceeded(format!("required {total} msat including max_routing_fee_msat={fee} exceeds the confirmed cap")).with_routing_fee(fee));
     }
     Ok(total)
+}
+
+/// [`check_payment`] where the owner's key may leave the cap out: the price is the
+/// other node's own word, so without a cap [`UNCAPPED_RECIPIENT_MAX_MSAT`] holds.
+pub fn check_owner_payment(
+    state: &crate::state::AppState,
+    principal: u64,
+    caller: Option<u64>,
+    cap: Option<u64>,
+) -> Result<u64, ApiError> {
+    check_owner_payment_after(state, principal, caller, cap, 0)
+}
+
+/// [`check_owner_payment`] for a retry of an action that already paid `spent`
+/// msat all-in: both together stay within the cap, or the bound without one.
+pub fn check_owner_payment_after(
+    state: &crate::state::AppState,
+    principal: u64,
+    caller: Option<u64>,
+    cap: Option<u64>,
+    spent: u64,
+) -> Result<u64, ApiError> {
+    let total = check_payment_after(state, principal, caller, cap, spent)?;
+    if cap.is_none() && total > 0 && spent.saturating_add(total) > UNCAPPED_RECIPIENT_MAX_MSAT {
+        return Err(over_cap_after(spent, Some(total), format!(
+            "their node asks {total} msat including the routing fee, more than is left of the {UNCAPPED_RECIPIENT_MAX_MSAT} msat paid without max_total_msat; nothing more was paid. Send max_total_msat to accept it."
+        )).with_reason("total_cap_required"));
+    }
+    Ok(total)
+}
+
+/// [`check_payment`] for a retry of an action that already paid `spent` msat
+/// all-in: `cap` covers that too.
+pub fn check_payment_after(
+    state: &crate::state::AppState,
+    principal: u64,
+    caller: Option<u64>,
+    cap: Option<u64>,
+    spent: u64,
+) -> Result<u64, ApiError> {
+    let total = all_in(state, principal, caller)?;
+    match cap {
+        Some(cap) if spent > 0 && total > 0 && spent.saturating_add(total) > cap => {
+            Err(over_cap_after(spent, Some(total), format!(
+                "their node asks {total} msat including the routing fee, more than is left of max_total_msat={cap}; nothing more was paid."
+            )).with_routing_fee(total - principal))
+        }
+        _ => check_payment(state, principal, caller, cap),
+    }
+}
+
+/// A refusal on a cap, unpaid by this try. When earlier tries of the same action
+/// paid `spent` msat it names that and, with what this try `asks`, the total
+/// needed: a retry never gets fresh money.
+pub(crate) fn over_cap_after(spent: u64, asks: Option<u64>, text: String) -> ApiError {
+    if spent == 0 {
+        return ApiError::PriceCapExceeded(text);
+    }
+    let required = asks.map(|asks| spent.saturating_add(asks));
+    let needed = required.map_or_else(
+        || "max_total_msat must cover that too".to_string(),
+        |total| format!("a max_total_msat of {total} msat covers both"),
+    );
+    ApiError::AlreadyPaid {
+        source: Box::new(ApiError::PriceCapExceeded(format!(
+            "{text} {spent} msat with fees is already paid for this message; {needed}."
+        ))),
+        already_paid_msat: spent,
+        required_msat: required,
+    }
 }
 
 #[cfg(test)]

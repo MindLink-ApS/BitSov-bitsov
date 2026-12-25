@@ -125,6 +125,10 @@ impl LightningProvider for Backend {
                 FUNDING_FEE_CAP_EXCEEDED.into(),
             )),
             2 => Err(LightningError::PaymentNotDispatched("preflight".into())),
+            // What the wallet answers before it dials: the reason, then the amounts.
+            4 => Err(LightningError::PaymentNotDispatched(format!(
+                "{FUNDING_FEE_CAP_EXCEEDED}: The miner fee would be 2142 sats (14 sat/vB), above the 2000 sats allowed, so nothing was signed."
+            ))),
             3 => Ok(ChannelOpenResult {
                 channel_id: "ab".repeat(32),
                 user_channel_id: Some("1".into()),
@@ -220,7 +224,7 @@ async fn open_uses_persisted_config_sizes_and_never_retries_ambiguous_dispatch()
 }
 #[tokio::test]
 async fn fee_cap_proof_refunds_but_other_non_dispatch_retries_only_three_times() {
-    for outcome in [1, 2] {
+    for outcome in [1, 2, 4] {
         let (hub, backend, peer) = setup(outcome).await;
         let id = uuid::Uuid::new_v4();
         hub.handle(peer, request(&hub, peer, id), Some(10))
@@ -231,16 +235,17 @@ async fn fee_cap_proof_refunds_but_other_non_dispatch_retries_only_three_times()
         }
         assert_eq!(
             backend.calls.load(Ordering::SeqCst),
-            if outcome == 1 { 1 } else { 3 }
+            if outcome == 2 { 3 } else { 1 },
+            "outcome {outcome}"
         );
         let g = hub.storage.starter_grants().await.unwrap().remove(0);
         assert_eq!(g.state, "refused");
         assert_eq!(
             g.reason.as_deref(),
-            Some(if outcome == 1 {
-                "fee_too_high"
-            } else {
+            Some(if outcome == 2 {
                 "open_failed"
+            } else {
+                "fee_too_high"
             })
         );
         assert_eq!(

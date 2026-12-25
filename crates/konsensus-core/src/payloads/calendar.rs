@@ -101,13 +101,16 @@ pub enum CalendarPayloadError {
     /// Not a valid wire JSON document of the expected shape.
     #[error("calendar payload is not valid wire JSON")]
     Malformed,
+    /// The sender is not the event's organizer.
+    #[error("only the organizer of a calendar event can send or change it")]
+    NotOrganizer,
 }
 
 impl CalendarPayloadError {
     /// Every refusal code, for the sender's terminal-rejection classifier: a
     /// `MessageReject` whose reason starts with one of these followed by `:`
     /// consumed the payment proof and must never be retried.
-    pub const CODES: [&'static str; 7] = [
+    pub const CODES: [&'static str; 8] = [
         "calendar_too_large",
         "calendar_field_too_long",
         "calendar_too_many_entries",
@@ -115,6 +118,7 @@ impl CalendarPayloadError {
         "calendar_recurrence_invalid",
         "calendar_timestamp_out_of_range",
         "calendar_malformed",
+        "calendar_not_organizer",
     ];
 
     /// Stable refusal code, sent to the peer as the `MessageReject` reason prefix.
@@ -127,6 +131,7 @@ impl CalendarPayloadError {
             Self::RecurrenceInvalid(_) => "calendar_recurrence_invalid",
             Self::TimestampOutOfRange { .. } => "calendar_timestamp_out_of_range",
             Self::Malformed => "calendar_malformed",
+            Self::NotOrganizer => "calendar_not_organizer",
         }
     }
 
@@ -135,7 +140,10 @@ impl CalendarPayloadError {
     pub fn is_cap(&self) -> bool {
         !matches!(
             self,
-            Self::Malformed | Self::RecurrenceInvalid(_) | Self::TimestampOutOfRange { .. }
+            Self::Malformed
+                | Self::NotOrganizer
+                | Self::RecurrenceInvalid(_)
+                | Self::TimestampOutOfRange { .. }
         )
     }
 }
@@ -1323,6 +1331,7 @@ mod tests {
                 "calendar_timestamp_out_of_range",
             ),
             (CalendarPayloadError::Malformed, "calendar_malformed"),
+            (CalendarPayloadError::NotOrganizer, "calendar_not_organizer"),
         ];
         for (err, code) in cases {
             assert_eq!(err.code(), code);

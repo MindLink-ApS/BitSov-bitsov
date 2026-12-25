@@ -643,6 +643,7 @@ async fn offline_fee_barrier_preserves_local_identity_and_storage() {
         hub_only_channels: None,
         forward_to_private_channels: false,
         our_to_self_delay_blocks: None,
+        max_onchain_fee_rate_sat_per_vb: None,
         lsps2_service: Default::default(),
         onchain_wallet_sync_interval_secs: None,
         lightning_wallet_sync_interval_secs: None,

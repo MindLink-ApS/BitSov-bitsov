@@ -158,6 +158,9 @@ pub(crate) const EXTERNAL_PATHFINDING_SCORES_SYNC_TIMEOUT_SECS: u64 = 5;
 pub struct Config {
 	/// Node-wide capacity admission. None preserves upstream admission behavior.
 	pub channel_limits: Option<crate::channel_limits::ChannelLimits>,
+	/// The most this node pays per vbyte when it chooses an on-chain fee itself.
+	/// See [`crate::DEFAULT_MAX_FEE_RATE_SAT_PER_VB`].
+	pub max_fee_rate_sat_per_vb: u64,
 	/// Owner maintenance: stalled cooperative negotiation must await explicit force consent.
 	pub cooperative_close_only: bool,
 	/// Opt in to forwarding payments into private channels, even without a node alias.
@@ -289,6 +292,7 @@ impl Default for Config {
 			work_admission: None,
 			channel_peer_allowlist: None,
 			channel_limits: None,
+			max_fee_rate_sat_per_vb: crate::DEFAULT_MAX_FEE_RATE_SAT_PER_VB,
 			cooperative_close_only: false,
 			accept_forwards_to_priv_channels: false,
 			our_to_self_delay: None,

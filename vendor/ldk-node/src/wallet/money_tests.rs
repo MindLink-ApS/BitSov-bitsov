@@ -13,6 +13,7 @@ use lightning::chain::chaininterface::BroadcasterInterface;
 use lightning::io;
 use lightning::util::persist::{KVStore, KVStoreSync};
 
+use crate::fee_estimator::FeeEstimator;
 use crate::io::test_utils::InMemoryStore;
 use crate::types::DynStore;
 
@@ -191,6 +192,14 @@ fn node(dir: &std::path::Path) -> crate::Node {
 }
 
 fn fund(wallet: &Wallet) {
+    fund_with(wallet, 150_000);
+}
+
+fn fund_with(wallet: &Wallet, coin_sats: u64) {
+	fund_coins(wallet, &[coin_sats; 2]);
+}
+
+fn fund_coins(wallet: &Wallet, coins_sats: &[u64]) {
 	let address = wallet.get_new_address().unwrap();
 	let tx = Transaction {
 		version: bitcoin::transaction::Version::TWO,
@@ -201,13 +210,13 @@ fn fund(wallet: &Wallet) {
 			sequence: Sequence::MAX,
 			witness: Witness::new(),
 		}],
-		output: vec![
-			TxOut {
-				value: Amount::from_sat(150_000),
-				script_pubkey: address.script_pubkey()
-			};
-			2
-		],
+		output: coins_sats
+			.iter()
+			.map(|sats| TxOut {
+				value: Amount::from_sat(*sats),
+				script_pubkey: address.script_pubkey(),
+			})
+			.collect(),
 	};
 	let tip = wallet.inner.lock().unwrap().latest_checkpoint();
 	let block =
@@ -2674,6 +2683,11 @@ fn funding_absolute_cap_accepts_exact_fee_and_refuses_one_sat_less() {
 				.unwrap();
 		crate::funding::save(node.kv_store.as_ref(), id, &policy).unwrap();
 		let script = node.wallet.get_new_address().unwrap().script_pubkey();
+		let next_change = || {
+			let mut wallet = node.wallet.inner.lock().unwrap();
+			wallet.next_unused_address(KeychainKind::Internal).index
+		};
+		let free_change = next_change();
 		let result = node.wallet.create_channel_funding_transaction(
 			script,
 			Amount::from_sat(80_000),
@@ -2684,6 +2698,8 @@ fn funding_absolute_cap_accepts_exact_fee_and_refuses_one_sat_less() {
 			Ok(tx) => Ok(node.wallet.inner.lock().unwrap().calculate_fee(&tx).unwrap().to_sat()),
 			Err(error) => {
 				assert!(node.wallet.local_spends.lock().unwrap().reservations().is_empty());
+				// A restore finds change by a gap, so a refused build may not use one up.
+				assert_eq!(next_change(), free_change, "its change address is free again");
 				Err(error)
 			}
 		}
@@ -2691,6 +2707,153 @@ fn funding_absolute_cap_accepts_exact_fee_and_refuses_one_sat_less() {
 	let fee = build(None).unwrap();
 	assert_eq!(build(Some(fee)), Ok(fee));
 	assert_eq!(build(Some(fee - 1)), Err(Error::FundingFeeCapExceeded));
+}
+
+/// The fee shown and checked before the peer is dialed is the fee of the transaction
+/// built afterwards, also when one coin is enough but two would do.
+#[test]
+fn the_early_funding_fee_is_the_fee_of_the_transaction_built() {
+	use crate::funding::{FundingPolicy, FundingPriority};
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund_coins(&node.wallet, &[49_000, 150_000]);
+	let rate = FeeRate::from_sat_per_kwu(2_500);
+	let shown: std::collections::BTreeSet<u64> =
+		(0..40).map(|_| node.wallet.funding_fee_sats(100_000, rate).unwrap()).collect();
+	assert_eq!(shown.len(), 1, "one wallet, one rate, one fee: {shown:?}");
+	let fee = *shown.first().unwrap();
+
+	let id = crate::funding::new_policy_channel_id();
+	let policy = FundingPolicy::new(FundingPriority::Normal, rate, Some(fee)).unwrap();
+	crate::funding::save(node.kv_store.as_ref(), id, &policy).unwrap();
+	let script = ScriptBuf::new().to_p2wsh();
+	let tx = node
+		.wallet
+		.create_channel_funding_transaction(script, Amount::from_sat(100_000), id, LockTime::ZERO)
+		.expect("the fee just shown is accepted");
+	assert_eq!(node.wallet.inner.lock().unwrap().calculate_fee(&tx).unwrap().to_sat(), fee);
+}
+
+/// An unconfirmed transaction that spends a coin from outside the wallet.
+fn receive_unconfirmed(wallet: &Wallet, keychain: KeychainKind, sats: u64, seed: u8) -> OutPoint {
+	let mut wallet = wallet.inner.lock().unwrap();
+	let script_pubkey = wallet.reveal_next_address(keychain).script_pubkey();
+	let tx = Transaction {
+		version: bitcoin::transaction::Version::TWO,
+		lock_time: LockTime::ZERO,
+		input: vec![TxIn {
+			previous_output: OutPoint { txid: Txid::from_byte_array([seed; 32]), vout: 0 },
+			..Default::default()
+		}],
+		output: vec![TxOut { value: Amount::from_sat(sats), script_pubkey }],
+	};
+	let coin = OutPoint { txid: tx.compute_txid(), vout: 0 };
+	wallet.apply_unconfirmed_txs([(tx, 1)]);
+	coin
+}
+
+/// Fund a channel as an open does: with the fee shown before the peer is dialed as limit.
+fn fund_channel(wallet: &Wallet, amount: u64) -> Result<Transaction, Error> {
+	let rate = FeeRate::from_sat_per_kwu(2_500);
+	let shown = wallet.funding_fee_sats(amount, rate)?;
+	let tx = wallet.create_funding_with_policy(
+		ScriptBuf::new().to_p2wsh(),
+		Amount::from_sat(amount),
+		rate,
+		Some(shown),
+		LockTime::ZERO,
+	)?;
+	let fee = wallet.inner.lock().unwrap().calculate_fee(&tx).unwrap().to_sat();
+	assert_eq!(fee, shown, "the fee shown is the fee built");
+	Ok(tx)
+}
+
+fn spends_from(tx: &Transaction, parent: Txid) -> bool {
+	tx.input.iter().any(|input| input.previous_output.txid == parent)
+}
+
+/// A deposit from someone else that is not confirmed is not in the balance a channel open
+/// is checked against, so the funding does not spend it either, although it is the largest
+/// coin: its sender can still replace it. The change of our own funding is in both.
+#[test]
+fn a_channel_is_not_funded_from_an_unconfirmed_deposit() {
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund_coins(&node.wallet, &[150_000]);
+	receive_unconfirmed(&node.wallet, KeychainKind::External, 2_000_000, 43);
+	assert_eq!(node.wallet.get_spendable_amount_sats(0).unwrap(), 150_000);
+	assert!(fund_channel(&node.wallet, 200_000).is_err(), "more than the balance counts");
+
+	let first = fund_channel(&node.wallet, 50_000).unwrap();
+	node.transaction_broadcast_verified(first.compute_txid()).unwrap();
+	let second = fund_channel(&node.wallet, 40_000).expect("the change of our own funding");
+	assert!(second.input.len() == 1 && spends_from(&second, first.compute_txid()));
+	// And the change of that one, two of our own transactions deep.
+	node.transaction_broadcast_verified(second.compute_txid()).unwrap();
+	let third = fund_channel(&node.wallet, 20_000).expect("the change of the change");
+	assert!(spends_from(&third, second.compute_txid()));
+}
+
+/// The change of a close's fee child is ours, but the close can need a new child at a
+/// higher fee, and that one spends the same coins again. A channel is not funded on it.
+#[test]
+fn a_channel_is_not_funded_from_the_change_of_a_close_fee_child() {
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund(&node.wallet);
+	let psbt = bump_psbt(&node.wallet);
+	let child = node.wallet.sign_psbt_inner(psbt.clone()).unwrap();
+	node.transaction_broadcast_verified(child.compute_txid()).unwrap();
+	assert!(node.wallet.get_spendable_amount_sats(0).unwrap() > 200_000, "the balance counts it");
+
+	assert!(fund_channel(&node.wallet, 170_000).is_err(), "more than the confirmed coin");
+	let funding = fund_channel(&node.wallet, 100_000).unwrap();
+	assert!(!spends_from(&funding, child.compute_txid()), "funded on the child's change");
+	let mut replacement = psbt;
+	replacement.unsigned_tx.output[0].value -= Amount::from_sat(500);
+	let replacement = node.wallet.sign_psbt_inner(replacement).unwrap();
+	assert_eq!(replacement.input[1].previous_output, child.input[1].previous_output);
+	assert_distinct_inputs(&replacement, &funding);
+}
+
+/// The sweep of a closed channel pays to one of our change addresses, and is built again at
+/// a new block. A channel is funded on it only once it is confirmed.
+#[test]
+fn a_channel_is_not_funded_from_an_unconfirmed_sweep() {
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund_coins(&node.wallet, &[150_000]);
+	let sweep = receive_unconfirmed(&node.wallet, KeychainKind::Internal, 300_000, 44);
+	assert_eq!(node.wallet.get_spendable_amount_sats(0).unwrap(), 450_000);
+	assert!(fund_channel(&node.wallet, 200_000).is_err(), "more than the confirmed coin");
+	assert!(!spends_from(&fund_channel(&node.wallet, 100_000).unwrap(), sweep.txid));
+}
+
+/// The change of our own send, when that send spent an unconfirmed deposit, goes with the
+/// deposit.
+#[test]
+fn a_channel_is_not_funded_from_the_change_of_a_spent_unconfirmed_deposit() {
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund_coins(&node.wallet, &[90_000]);
+	let deposit = receive_unconfirmed(&node.wallet, KeychainKind::External, 2_000_000, 45);
+	// A send picks its coins at random. This is the one that picked the deposit.
+	let sent = {
+		let mut wallet = node.wallet.inner.lock().unwrap();
+		let mut builder = wallet.build_tx();
+		builder.add_utxo(deposit).unwrap().manually_selected_only();
+		builder.add_recipient(ScriptBuf::new().to_p2wsh(), Amount::from_sat(80_000));
+		let mut psbt = builder.finish().unwrap();
+		wallet.sign(&mut psbt, SignOptions::default()).unwrap();
+		let tx = psbt.extract_tx().unwrap();
+		node.wallet
+			.record_outgoing_transaction(&mut wallet, &tx, local_spends::SpendKind::Onchain)
+			.unwrap();
+		tx.compute_txid()
+	};
+	node.transaction_broadcast_verified(sent).unwrap();
+	assert!(node.wallet.get_spendable_amount_sats(0).unwrap() > 1_000_000, "the balance counts it");
+	assert!(fund_channel(&node.wallet, 100_000).is_err(), "funded on an unconfirmed deposit");
 }
 
 #[test]
@@ -3062,4 +3225,598 @@ fn restored_coins_are_shown_whatever_their_age_and_stay_after_a_restart() {
 		.prepare_move_home(&move_home_destination(), FeeRate::from_sat_per_vb(2).unwrap())
 		.unwrap();
 	assert_eq!(tx.output[0].value.to_sat() + fee, 140_000, "and they can be spent");
+}
+
+/// The chain source says `sat_per_vb` for the two targets this wallet pays at.
+fn estimates(node: &crate::Node, sat_per_vb: u64) {
+    node.fee_estimator.set_test_fee_rate_cache(
+        [
+            ConfirmationTarget::OnchainPayment,
+            ConfirmationTarget::ChannelFunding,
+        ]
+        .map(|target| (target, FeeRate::from_sat_per_kwu(sat_per_vb * 250)))
+        .into_iter()
+        .collect(),
+    );
+}
+
+fn exact(amount_sats: u64) -> OnchainSendAmount {
+    OnchainSendAmount::ExactRetainingReserve {
+        amount_sats,
+        cur_anchor_reserve_sats: 0,
+    }
+}
+
+/// 5,000 sat/vB is a mistake or a lie. Nothing is signed at it, and the refusal
+/// names the rate, the fee and the ceiling.
+#[test]
+fn an_absurd_estimate_is_never_paid_by_a_send_or_a_channel_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path());
+    fund_with(&node.wallet, 5_000_000);
+    estimates(&node, 5_000);
+    let address = node.wallet.get_new_address().unwrap();
+    let send = node.wallet.send_to_address(&address, exact(50_000), None);
+    let open = small_funding(&node.wallet).map(|tx| tx.compute_txid());
+    for (what, result) in [("send", send), ("open", open)] {
+        let refusal = result.map_or_else(|error| error.to_string(), |_| "signed".into());
+        assert_eq!(
+			refusal,
+			"The chain source's fee estimate is 5000 sat/vB, about 705000 sats for a small transaction. That is above this node's ceiling of 300 sat/vB, so nothing was signed.",
+			"{what}"
+		);
+    }
+    assert!(
+        node.local_spend_reservations().is_empty(),
+        "no coins may be reserved"
+    );
+    // At the ceiling itself the wallet still opens.
+    estimates(&node, 300);
+    small_funding(&node.wallet).unwrap();
+}
+
+/// A source that stopped answering two hours ago says nothing about today's fee.
+#[test]
+fn an_old_estimate_is_never_paid_by_a_send_or_a_channel_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path());
+    fund(&node.wallet);
+    estimates(&node, 5);
+    node.fee_estimator
+        .age_estimates(std::time::Duration::from_secs(7200));
+    let address = node.wallet.get_new_address().unwrap();
+    let send = node.wallet.send_to_address(&address, exact(80_000), None);
+    assert_eq!(send, Err(Error::FeerateEstimationUpdateFailed));
+    assert_eq!(
+        small_funding(&node.wallet).map(|tx| tx.compute_txid()),
+        Err(Error::FeerateEstimationUpdateFailed)
+    );
+    assert!(node.local_spend_reservations().is_empty());
+    // The owner can still name a rate.
+    node.wallet
+        .send_to_address(
+            &address,
+            exact(80_000),
+            Some(FeeRate::from_sat_per_vb(2).unwrap()),
+        )
+        .unwrap();
+}
+
+/// 300 sat/vB is under the rate ceiling and still 42,300 sats on a 10,000-sat send.
+#[test]
+fn a_fee_above_a_tenth_of_the_amount_needs_the_owners_own_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path());
+    fund(&node.wallet);
+    estimates(&node, 300);
+    let address = node.wallet.get_new_address().unwrap();
+    for rate in [None, FeeRate::from_sat_per_vb(300)] {
+        let refusal = node
+            .wallet
+            .send_to_address(&address, exact(10_000), rate)
+            .map_or_else(|error| error.to_string(), |_| "signed".into());
+        assert!(
+            refusal.contains("sats (300 sat/vB), above the 1000 sats allowed, so"),
+            "named rate {rate:?}: {refusal}"
+        );
+    }
+    let shown = node
+        .wallet
+        .send_with_fee_limit(&address, exact(10_000), None, None, true)
+        .expect("a preview shows the fee a send would refuse");
+    assert_eq!((shown.txid, shown.allowed_fee_sats), (None, 1_000));
+    assert!(shown.fee_sats > 42_000, "{shown:?}");
+    let one_less = Some(shown.fee_sats - 1);
+    assert!(matches!(
+        node.wallet.send_with_fee_limit(&address, exact(10_000), None, one_less, false),
+        Err(Error::OnchainFeeAboveLimit { fee_sats, .. }) if fee_sats == shown.fee_sats
+    ));
+    assert!(node.local_spend_reservations().is_empty());
+    let sent = node
+        .wallet
+        .send_with_fee_limit(&address, exact(10_000), None, Some(shown.fee_sats), false)
+        .unwrap();
+    assert_eq!(sent.fee_sats, shown.fee_sats);
+    assert_eq!(
+        node.onchain_transaction_fee_sats(sent.txid.unwrap()),
+        Some(shown.fee_sats)
+    );
+}
+
+/// The owner agreed to the previewed fee. A jump before the send is not paid.
+#[test]
+fn a_fee_jump_between_preview_and_send_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path());
+    fund(&node.wallet);
+    estimates(&node, 10);
+    let address = node.wallet.get_new_address().unwrap();
+    let send = |limit, preview| {
+        node.wallet
+            .send_with_fee_limit(&address, exact(80_000), None, limit, preview)
+    };
+    let shown = send(None, true).unwrap();
+    assert_eq!(shown.txid, None);
+    assert!(
+        node.local_spend_reservations().is_empty(),
+        "a preview reserves nothing"
+    );
+    assert_eq!(node.list_balances().spendable_onchain_balance_sats, 300_000);
+    // Still under a tenth of the amount: only the owner's limit stops it.
+    estimates(&node, 20);
+    assert!(matches!(
+        send(Some(shown.fee_sats), false),
+        Err(Error::OnchainFeeAboveLimit { sat_per_vb: 20, limit_sats, .. }) if limit_sats == shown.fee_sats
+    ));
+    assert!(node.local_spend_reservations().is_empty());
+    estimates(&node, 10);
+    let sent = send(Some(shown.fee_sats), false).unwrap();
+    assert_eq!(
+        sent.fee_sats, shown.fee_sats,
+        "the send pays what the preview said"
+    );
+    assert_eq!(node.local_spend_reservations().len(), 1);
+}
+
+/// A decimal slip: 5,000 for 5. On a large amount the fee is under a tenth of it, so the
+/// rate itself has to stop it until the owner names the fee too.
+#[test]
+fn a_named_rate_above_the_ceiling_needs_the_owners_own_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path());
+    fund_with(&node.wallet, 20_000_000);
+    let address = node.wallet.get_new_address().unwrap();
+    let send = |sat_per_vb, limit, preview| {
+        let rate = Some(FeeRate::from_sat_per_vb(sat_per_vb).unwrap());
+        node.wallet
+            .send_with_fee_limit(&address, exact(10_000_000), rate, limit, preview)
+    };
+    let refusal = send(5_000, None, false)
+        .map_or_else(|error| error.to_string(), |sent| format!("signed: {sent:?}"));
+    assert!(
+        refusal.starts_with("The miner fee would be 70")
+            && refusal.contains("(5000 sat/vB), and paying that needs a fee limit of your own"),
+        "{refusal}"
+    );
+    assert!(node.local_spend_reservations().is_empty());
+    let shown = send(5_000, None, true).expect("a preview names the fee");
+    assert!(shown.fee_sats > 700_000 && shown.fee_sats < 1_000_000, "{shown:?}");
+    assert_eq!(shown.allowed_fee_sats, 0);
+    // The owner may still mean it; and at the ceiling nothing more is asked.
+    send(5_000, Some(shown.fee_sats), false).unwrap();
+    send(300, None, false).unwrap();
+}
+
+/// A channel open is held to the same share of the amount as a send, before the peer is
+/// dialed, and pins that limit for the funding transaction.
+#[test]
+fn a_channel_open_never_pays_more_than_a_tenth_unasked() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path());
+    fund(&node.wallet);
+    let peer = bitcoin::secp256k1::PublicKey::from_secret_key(
+        &Secp256k1::new(),
+        &SecretKey::from_slice(&[5; 32]).unwrap(),
+    );
+    // Nobody listens there: ConnectionFailed means the open got past the fee.
+    let nobody: lightning::ln::msgs::SocketAddress = "127.0.0.1:9".parse().unwrap();
+    // Running only during the call: this node was never started, so it cannot stop.
+    let running = |open: &dyn Fn() -> Result<crate::UserChannelId, Error>| {
+        *node.is_running.write().unwrap() = true;
+        let result = open();
+        *node.is_running.write().unwrap() = false;
+        result
+    };
+    let open = |amount_sats| {
+        running(&|| node.open_channel(peer, nobody.clone(), amount_sats, None, None))
+    };
+    let normal = crate::funding::FundingPriority::Normal;
+
+    estimates(&node, 299);
+    let quote = node.funding_fee_quote(normal, None).unwrap();
+    let fee = node.funding_fee_sats(50_000, &quote).unwrap();
+    assert!(fee > 40_000, "{fee}");
+    assert_eq!(
+        open(50_000),
+        Err(Error::OnchainFeeAboveLimit {
+            fee_sats: fee,
+            sat_per_vb: 299,
+            limit_sats: 5_000
+        })
+    );
+    // The owner's own limit is what counts when there is one, also before the dial.
+    let open_within = |limit_sats| {
+        let policy = node.funding_fee_quote(normal, Some(limit_sats)).unwrap();
+        running(&|| {
+            let policy = policy.clone();
+            node.open_channel_with_funding_policy(peer, nobody.clone(), 50_000, false, policy, None)
+        })
+    };
+    assert_eq!(
+        open_within(fee - 1),
+        Err(Error::OnchainFeeAboveLimit { fee_sats: fee, sat_per_vb: 299, limit_sats: fee - 1 })
+    );
+    assert_eq!(open_within(fee), Err(Error::ConnectionFailed));
+    estimates(&node, 10);
+    assert_eq!(open(50_000), Err(Error::ConnectionFailed));
+    // More than the wallet has, fee included.
+    assert_eq!(open(299_999), Err(Error::InsufficientFunds));
+    assert!(node.local_spend_reservations().is_empty());
+}
+
+/// The coins of a closed channel, on their way to the wallet.
+async fn closed_channel(node: &crate::Node, sats: u64, vout: u16) {
+    let script = node
+        .keys_manager
+        .inner
+        .get_destination_script([0; 32])
+        .unwrap();
+    let descriptor = SpendableOutputDescriptor::StaticOutput {
+        outpoint: lightning::chain::transaction::OutPoint {
+            txid: Txid::from_byte_array([77; 32]),
+            index: vout,
+        },
+        output: TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey: script,
+        },
+        channel_keys_id: None,
+    };
+    node.output_sweeper
+        .track_spendable_outputs(vec![descriptor], None, false, None)
+        .await
+        .unwrap();
+}
+
+fn sweep_estimate(node: &crate::Node, sat_per_vb: u64) {
+    let target = lightning::chain::chaininterface::ConfirmationTarget::OutputSpendingFee;
+    node.fee_estimator.set_test_fee_rate_cache(
+        [(target.into(), FeeRate::from_sat_per_kwu(sat_per_vb * 250))]
+            .into_iter()
+            .collect(),
+    );
+}
+
+async fn swept(node: &crate::Node) -> Option<Transaction> {
+    let _ = node
+        .output_sweeper
+        .regenerate_and_broadcast_spend_if_necessary()
+        .await;
+    let mut queue = node.tx_broadcaster.get_broadcast_queue().await;
+    queue.try_recv().ok().map(|mut package| package.remove(0))
+}
+
+/// 299 sat/vB is under the ceiling and takes most of a small channel. Only this node can
+/// spend these coins and no deadline runs, so they wait, and the owner can read why.
+#[tokio::test]
+async fn a_sweep_waits_while_the_fee_takes_more_than_a_tenth() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path());
+    closed_channel(&node, 45_000, 0).await;
+    sweep_estimate(&node, 299);
+    assert_eq!(swept(&node).await, None, "the fee takes most of 45,000 sats");
+    let note = node.closed_channel_sweep_note().unwrap_or_default();
+    assert!(
+        note.starts_with("45000 sats from a closed channel wait") && note.contains("(299 sat/vB)"),
+        "{note}"
+    );
+    // Also when the fee would take everything and no transaction can be built at all.
+    sweep_estimate(&node, 300_000);
+    assert_eq!(swept(&node).await, None);
+    assert!(node.closed_channel_sweep_note().is_some());
+    sweep_estimate(&node, 20);
+    let tx = swept(&node).await.expect("a fee under a tenth is paid");
+    assert!(45_000 - tx.output[0].value.to_sat() <= 4_500);
+    assert_eq!(node.closed_channel_sweep_note(), None);
+}
+
+/// Waiting is for a fee that can fall. A small output still goes out at 5 sat/vB, and an
+/// owner who is moving the node is never made to wait.
+#[tokio::test]
+async fn a_small_or_urgent_sweep_is_not_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path());
+    closed_channel(&node, 3_000, 0).await;
+    sweep_estimate(&node, 5);
+    assert!(swept(&node).await.is_some(), "3,000 sats at 5 sat/vB");
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::config::default_config();
+    config.network = bitcoin::Network::Regtest;
+    config.cooperative_close_only = true;
+    let mut builder = crate::Builder::from_config(config);
+    builder.set_storage_dir_path(dir.path().to_str().unwrap().into());
+    let moving = builder.build_with_fs_store().unwrap();
+    closed_channel(&moving, 45_000, 0).await;
+    sweep_estimate(&moving, 100);
+    assert!(swept(&moving).await.is_some(), "the owner is moving the node");
+}
+
+/// Above the ceiling a large sweep is offered at the ceiling, and the owner is told that it
+/// may wait and what to raise. While a sweep waits the sweeper keeps its place in the chain
+/// on disk: a restart must not replay every block since.
+#[tokio::test]
+async fn a_held_sweep_is_explained_and_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let node = node(dir.path());
+        closed_channel(&node, 45_000, 0).await;
+        sweep_estimate(&node, 299);
+        let mut block = bitcoin::constants::genesis_block(bitcoin::Network::Regtest);
+        block.header.prev_blockhash = node.output_sweeper.current_best_block().block_hash;
+        block.txdata.clear();
+        lightning::chain::Listen::block_connected(&*node.output_sweeper, &block, 1);
+        assert_eq!(swept(&node).await, None);
+        crate::chain::bitcoind::keep_sweepers_place(&node.output_sweeper).await;
+        assert_eq!(node.output_sweeper.tracked_spendable_outputs().len(), 1);
+    }
+    let node = node(dir.path());
+    assert_eq!(node.output_sweeper.current_best_block().height, 1);
+    closed_channel(&node, 10_000_000, 1).await;
+    sweep_estimate(&node, 5_000);
+    let tx = swept(&node).await.expect("offered at the ceiling");
+    let fee = 10_045_000 - tx.output[0].value.to_sat();
+    let rate = fee * 1000 / tx.weight().to_wu();
+    assert!((74_000..=76_000).contains(&rate), "{rate} per kWU");
+    let note = node.closed_channel_sweep_note().unwrap_or_default();
+    for part in ["300 sat/vB", "5000 sat/vB", "max_onchain_fee_rate_sat_per_vb"] {
+        assert!(note.contains(part), "{note}");
+    }
+}
+
+/// LDK's own event for a channel we closed one-sidedly while the server said 5,000 sat/vB.
+/// Our side of it is 100,000 sats.
+fn one_sided_close() -> lightning::events::bump_transaction::BumpTransactionEvent {
+    use lightning::ln::functional_test_utils::*;
+    let cfg = create_chanmon_cfgs(2);
+    let configs = create_node_cfgs(2, &cfg);
+    let mut anchors = test_default_channel_config();
+    anchors
+        .channel_handshake_config
+        .negotiate_anchors_zero_fee_htlc_tx = true;
+    anchors.manually_accept_inbound_channels = true;
+    let managers = create_node_chanmgrs(2, &configs, &[Some(anchors.clone()), Some(anchors)]);
+    let nodes = create_network(2, &configs, &managers);
+    let (_, _, id, _) = create_announced_chan_between_nodes(&nodes, 0, 1);
+    let peer = nodes[1].node.get_our_node_id();
+    *cfg[0].fee_estimator.sat_per_kw.lock().unwrap() = 5_000 * 250;
+    nodes[0]
+        .node
+        .force_close_broadcasting_latest_txn(&id, &peer, "test".into())
+        .unwrap();
+    let mut events = nodes[0]
+        .chain_monitor
+        .chain_monitor
+        .get_and_clear_pending_events();
+    let Some(lightning::events::Event::BumpTransaction(event)) = events.pop() else {
+        panic!("{events:?}")
+    };
+    // Dropped, these test nodes check for unread messages; not what is tested here.
+    std::mem::forget(nodes);
+    event
+}
+
+fn bump_handler(node: &crate::Node) -> crate::types::BumpTransactionEventHandler {
+    crate::types::BumpTransactionEventHandler::new(
+        node.tx_broadcaster.clone(),
+        Arc::new(bump::BumpWallet::new(
+            node.wallet.clone(),
+            node.logger.clone(),
+        )),
+        node.keys_manager.clone(),
+        node.logger.clone(),
+    )
+}
+
+/// Hand `event` to this node's own event handler and take what it broadcasts, with the fee
+/// of the whole package.
+async fn bumped(
+    node: &crate::Node,
+    event: &lightning::events::bump_transaction::BumpTransactionEvent,
+    today_sat_per_vb: u64,
+) -> (Vec<Transaction>, u64) {
+    use lightning::events::bump_transaction::BumpTransactionEvent;
+    let urgent = lightning::chain::chaininterface::ConfirmationTarget::UrgentOnChainSweep;
+    let rate = FeeRate::from_sat_per_kwu(today_sat_per_vb * 250);
+    node.fee_estimator
+        .set_test_fee_rate_cache([(urgent.into(), rate)].into_iter().collect());
+    let handler = crate::event::EventHandler::new(
+        node.event_queue.clone(),
+        node.wallet.clone(),
+        Arc::new(bump_handler(node)),
+        node.channel_manager.clone(),
+        node.connection_manager.clone(),
+        node.output_sweeper.clone(),
+        node.network_graph.clone(),
+        None,
+        node.payment_store.clone(),
+        node.peer_store.clone(),
+        None,
+        node.onion_messenger.clone(),
+        None,
+        node.runtime.clone(),
+        node.logger.clone(),
+        node.config.clone(),
+    );
+    handler
+        .handle_event(lightning::events::Event::BumpTransaction(event.clone()))
+        .await
+        .unwrap();
+    let mut queue = node.tx_broadcaster.get_broadcast_queue().await;
+    let package = tokio::time::timeout(Duration::from_secs(5), queue.recv())
+        .await
+        .expect("our commitment goes out")
+        .unwrap();
+    let BumpTransactionEvent::ChannelClose {
+        commitment_tx,
+        commitment_tx_fee_satoshis,
+        ..
+    } = event
+    else {
+        panic!("not a close")
+    };
+    assert_eq!(package[0].compute_txid(), commitment_tx.compute_txid());
+    let wallet = node.wallet.inner.lock().unwrap();
+    let mut fee = *commitment_tx_fee_satoshis;
+    for child in &package[1..] {
+        let coins = child.input[1..].iter().map(|input| {
+            let coin = wallet.get_tx(input.previous_output.txid).unwrap();
+            coin.tx_node.output[input.previous_output.vout as usize].value.to_sat()
+        });
+        let kept: u64 = child.output.iter().map(|output| output.value.to_sat()).sum();
+        fee += 330 + coins.sum::<u64>() - kept;
+    }
+    (package, fee)
+}
+
+/// The wallet holds the usual reserve of 25,000 sats, far less than 5,000 sat/vB would cost.
+/// Our commitment still goes out, with a child that pays what is there: while the server is
+/// absurd, and also when it is right again and LDK keeps asking for 5,000.
+#[tokio::test]
+async fn an_absurd_estimate_never_keeps_our_commitment_from_the_chain() {
+    let event = one_sided_close();
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path());
+    fund_with(&node.wallet, 12_500);
+    for today in [5_000, 12] {
+        let (package, fee) = bumped(&node, &event, today).await;
+        assert_eq!(package.len(), 2, "with today at {today}");
+        assert!((15_000..=26_500).contains(&fee), "{fee} with today at {today}");
+    }
+    // No coins at all: the commitment goes out with the fee it already has.
+    let dir = tempfile::tempdir().unwrap();
+    let empty = self::node(dir.path());
+    let (package, _) = bumped(&empty, &event, 5_000).await;
+    assert_eq!(package.len(), 1);
+}
+
+/// Claims of `count` payments of 20,000 sats each on our own commitment, at `rate` per kWU.
+fn htlc_claims(count: u32, rate: u32) -> lightning::events::bump_transaction::BumpTransactionEvent {
+    use bitcoin::secp256k1::{ecdsa::Signature, PublicKey};
+    use lightning::ln::chan_utils::{
+        ChannelPublicKeys, ChannelTransactionParameters, CounterpartyChannelTransactionParameters,
+        HTLCOutputInCommitment,
+    };
+    use lightning::sign::{ChannelDerivationParameters, HTLCDescriptor};
+    let point = PublicKey::from_slice(&[2; 33]).unwrap();
+    let pubkeys = ChannelPublicKeys {
+        funding_pubkey: point,
+        revocation_basepoint: point.into(),
+        payment_point: point,
+        delayed_payment_basepoint: point.into(),
+        htlc_basepoint: point.into(),
+    };
+    let transaction_parameters = ChannelTransactionParameters {
+        holder_pubkeys: pubkeys.clone(),
+        holder_selected_contest_delay: 42,
+        is_outbound_from_holder: true,
+        counterparty_parameters: Some(CounterpartyChannelTransactionParameters {
+            pubkeys,
+            selected_contest_delay: 42,
+        }),
+        funding_outpoint: Some(lightning::chain::transaction::OutPoint {
+            txid: Txid::from_byte_array([42; 32]),
+            index: 0,
+        }),
+        splice_parent_funding_txid: None,
+        channel_type_features:
+            lightning::types::features::ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies(
+            ),
+        channel_value_satoshis: 1_000_000,
+    };
+    let claim = |index| HTLCDescriptor {
+        channel_derivation_parameters: ChannelDerivationParameters {
+            value_satoshis: 1_000_000,
+            keys_id: [42; 32],
+            transaction_parameters: transaction_parameters.clone(),
+        },
+        commitment_txid: Txid::from_byte_array([43; 32]),
+        per_commitment_number: 0,
+        per_commitment_point: point,
+        feerate_per_kw: 0,
+        htlc: HTLCOutputInCommitment {
+            offered: true,
+            amount_msat: 20_000_000,
+            cltv_expiry: 100,
+            payment_hash: lightning::types::payment::PaymentHash([1; 32]),
+            transaction_output_index: Some(index),
+        },
+        preimage: None,
+        counterparty_sig: Signature::from_compact(&[1; 64]).unwrap(),
+    };
+    lightning::events::bump_transaction::BumpTransactionEvent::HTLCResolution {
+        channel_id: lightning::ln::types::ChannelId([42; 32]),
+        counterparty_node_id: point,
+        claim_id: lightning::chain::ClaimId([43; 32]),
+        target_feerate_sat_per_1000_weight: rate,
+        htlc_descriptors: (0..count).map(claim).collect(),
+        tx_lock_time: LockTime::ZERO,
+    }
+}
+
+/// A claim races a deadline: a rate the coins cannot pay is lowered until they can, and a
+/// claim that is already on its way is not sent twice.
+#[tokio::test]
+async fn a_rate_the_coins_cannot_pay_never_holds_an_htlc_claim_back() {
+    let claimed = |sent: &Transaction| -> Vec<u32> {
+        let commitment = Txid::from_byte_array([43; 32]);
+        let inputs = sent.input.iter().map(|input| input.previous_output);
+        inputs.filter(|out| out.txid == commitment).map(|out| out.vout).collect()
+    };
+    for (count, rate, expected) in [
+        (1, 5_000 * 250, vec![vec![0]]),
+        // Both coins pay for one claim at this rate, not for two.
+        (3, 17_000, vec![vec![0], vec![1, 2]]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let node = node(dir.path());
+        fund_with(&node.wallet, 12_500);
+        estimates(&node, 12);
+        bump::run(&node.wallet, &bump_handler(&node), htlc_claims(count, rate)).await;
+        let mut queue = node.tx_broadcaster.get_broadcast_queue().await;
+        let mut sent = Vec::new();
+        while let Ok(mut package) = queue.try_recv() {
+            sent.push(claimed(&package.remove(0)));
+        }
+        assert_eq!(sent, expected, "{count} claims at {rate} per kWU");
+    }
+}
+
+/// The wallet could pay 5,000 sat/vB, about two million sats, to get 100,000 back. Above the
+/// ceiling it pays at most half of that, here less than the ceiling comes to: so the ceiling.
+#[tokio::test]
+async fn a_full_wallet_never_pays_an_absurd_rate_for_a_close() {
+    let event = one_sided_close();
+    for today in [5_000, 100, 12] {
+        let dir = tempfile::tempdir().unwrap();
+        let node = node(dir.path());
+        fund_with(&node.wallet, 10_000_000);
+        let (package, fee) = bumped(&node, &event, today).await;
+        let vbytes = package.iter().map(|tx| tx.weight().to_wu()).sum::<u64>() / 4;
+        let rate = fee / vbytes;
+        assert!(
+            (290..=310).contains(&rate),
+            "{rate} sat/vB, {fee} sats with today at {today}"
+        );
+    }
 }

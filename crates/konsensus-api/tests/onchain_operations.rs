@@ -6,7 +6,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use konsensus_core::traits::lightning::{
-    Invoice, LightningError, LightningProvider, PaymentDetails,
+    Invoice, LightningError, LightningProvider, OnchainSend, OnchainSendOptions, PaymentDetails,
 };
 use konsensus_storage::{ChannelOpenOperation, SqliteStorage, Storage};
 use serde_json::{json, Value};
@@ -327,7 +327,7 @@ async fn disconnected_client_does_not_cancel_outcome_recording() {
 }
 
 #[tokio::test]
-async fn invalid_id_and_invalid_fee_never_dispatch_but_legacy_requests_still_work() {
+async fn invalid_id_and_invalid_fee_never_dispatch() {
     let wallet = Wallet::new(Outcome::Sent, false);
     let (_dir, app, auth) = setup(wallet.clone()).await;
     for id in [
@@ -353,14 +353,6 @@ async fn invalid_id_and_invalid_fee_never_dispatch_but_legacy_requests_still_wor
         );
     }
     assert_eq!(wallet.calls.load(Ordering::SeqCst), 0);
-    let mut legacy = body();
-    legacy.as_object_mut().unwrap().remove("request_id");
-    assert_eq!(
-        post(app.clone(), &auth, legacy.clone()).await.0,
-        StatusCode::OK
-    );
-    assert_eq!(post(app, &auth, legacy).await.0, StatusCode::OK);
-    assert_eq!(wallet.calls.load(Ordering::SeqCst), 2);
 }
 
 // Losing the pre-dispatch record must prevent any wallet call and hide DB details.
@@ -533,30 +525,23 @@ async fn ambiguous_error_keeps_txid_in_durable_row() {
     assert_eq!(wallet.calls.load(Ordering::SeqCst), 1);
 }
 
+/// A retry without an id sent the money twice. Now nothing is sent without one.
 #[tokio::test]
-async fn null_request_id_uses_legacy_path_without_retry_protection() {
+async fn a_send_without_a_request_id_sends_nothing_and_says_why() {
     let wallet = Wallet::new(Outcome::Sent, false);
-    let (dir, app, auth) = setup(wallet.clone()).await;
-    let mut request = body();
-    request["request_id"] = Value::Null;
-    for _ in 0..2 {
-        let (status, response) = post(app.clone(), &auth, request.clone()).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(response["txid"], TXID);
-        assert!(response.get("request_id").is_none());
+    let (_dir, app, auth) = setup(wallet.clone()).await;
+    let mut missing = body();
+    missing.as_object_mut().unwrap().remove("request_id");
+    let mut null = body();
+    null["request_id"] = Value::Null;
+    for request in [missing, null] {
+        let (status, response) = post(app.clone(), &auth, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        let error = response["error"].as_str().unwrap();
+        assert!(error.contains("request_id is required"), "{error}");
+        assert!(error.contains("nothing was sent"), "{error}");
     }
-    let pool = sqlx::SqlitePool::connect(&format!(
-        "sqlite:{}",
-        dir.path().join("operations.db").display()
-    ))
-    .await
-    .unwrap();
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM channel_open_operations")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(count, 0);
-    assert_eq!(wallet.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -605,4 +590,134 @@ async fn concurrent_new_requests_race_the_durable_insert_and_send_once() {
             assert_eq!(receipt["txid"], TXID);
         }
     }
+}
+
+/// A wallet that names its fee, holds the owner's limit and can preview.
+#[derive(Default)]
+struct FeeWallet {
+    fee_sats: std::sync::atomic::AtomicU64,
+    sent: AtomicUsize,
+}
+
+#[async_trait]
+impl LightningProvider for FeeWallet {
+    async fn create_invoice(&self, _: u64, _: &str, _: u32) -> Result<Invoice, LightningError> {
+        unreachable!()
+    }
+    async fn pay_invoice(&self, _: &str) -> Result<PaymentDetails, LightningError> {
+        unreachable!()
+    }
+    async fn get_payment_status(&self, _: &str) -> Result<PaymentDetails, LightningError> {
+        unreachable!()
+    }
+    async fn get_balance_msat(&self) -> Result<u64, LightningError> {
+        Ok(0)
+    }
+    async fn is_available(&self) -> bool {
+        true
+    }
+    async fn send_onchain_with_options(
+        &self,
+        _: &str,
+        amount_sats: u64,
+        options: OnchainSendOptions,
+    ) -> Result<OnchainSend, LightningError> {
+        let fee_sats = self.fee_sats.load(Ordering::SeqCst);
+        let allowed = options.max_fee_sats.unwrap_or(amount_sats / 10);
+        if fee_sats > allowed {
+            return Err(LightningError::PaymentNotDispatched(format!(
+                "fee {fee_sats} above {allowed}"
+            )));
+        }
+        if !options.preview {
+            self.sent.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(OnchainSend {
+            txid: (!options.preview).then(|| TXID.into()),
+            visible: !options.preview,
+            fee_sats: Some(fee_sats),
+            fee_rate_sat_per_vb: Some(5.0),
+            allowed_fee_sats: Some(allowed),
+        })
+    }
+}
+
+/// The owner sees the fee first, sends with that fee as the limit, and a jump in
+/// between is refused. The answer to the send names what was paid.
+#[tokio::test]
+async fn preview_then_send_names_the_fee_and_a_jump_in_between_is_refused() {
+    let wallet = Arc::new(FeeWallet::default());
+    wallet.fee_sats.store(705, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operations.db");
+    let db = Arc::new(SqliteStorage::open(path.to_str().unwrap()).await.unwrap());
+    let state = common::test_state_with_lightning_and_storage(wallet.clone(), db.clone());
+    let auth = common::auth_header(&state);
+    let app = common::test_router(state);
+
+    let ask = json!({"address": ADDRESS, "amount_sats": 10_000, "dry_run": true});
+    let (status, shown) = post(app.clone(), &auth, ask.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(
+        (&shown["status"], &shown["fee_sats"]),
+        (&json!("preview"), &json!(705)),
+        "{shown}"
+    );
+    assert!(shown.get("txid").is_none(), "{shown}");
+    let mut with_id = ask;
+    with_id["request_id"] = json!(ID);
+    assert_eq!(
+        post(app.clone(), &auth, with_id).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let key = format!("send-onchain:{ID}");
+    let send =
+        json!({"request_id": ID, "address": ADDRESS, "amount_sats": 10_000, "max_fee_sats": 705});
+    wallet.fee_sats.store(7_050, Ordering::SeqCst);
+    let (status, refused) = post(app.clone(), &auth, send.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["code"], "not_dispatched", "{refused}");
+    assert_eq!(wallet.sent.load(Ordering::SeqCst), 0);
+    assert!(
+        db.get_channel_open_operation(&key).await.unwrap().is_none(),
+        "the id stays free"
+    );
+
+    wallet.fee_sats.store(705, Ordering::SeqCst);
+    let (status, sent) = post(app.clone(), &auth, send.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(
+        (&sent["txid"], &sent["fee_sats"]),
+        (&json!(TXID), &json!(705)),
+        "{sent}"
+    );
+    assert_eq!(sent["fee_rate_sat_per_vb"], 5.0, "{sent}");
+    // The limit is part of what the id stands for.
+    let mut raised = send;
+    raised["max_fee_sats"] = json!(9_000);
+    let (status, body) = post(app, &auth, raised).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (StatusCode::CONFLICT, &json!("operation_mismatch"))
+    );
+    assert_eq!(wallet.sent.load(Ordering::SeqCst), 1);
+}
+
+/// A backend that cannot hold a limit or preview must not send instead.
+#[tokio::test]
+async fn a_backend_without_fee_limits_refuses_them_before_sending() {
+    let wallet = Wallet::new(Outcome::Sent, false);
+    let (_dir, app, auth) = setup(wallet.clone()).await;
+    let mut limited = body();
+    limited["max_fee_sats"] = json!(500);
+    let mut preview = body();
+    preview.as_object_mut().unwrap().remove("request_id");
+    preview["dry_run"] = json!(true);
+    for request in [limited, preview] {
+        let (status, response) = post(app.clone(), &auth, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(response["code"], "not_dispatched", "{response}");
+    }
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 0);
 }

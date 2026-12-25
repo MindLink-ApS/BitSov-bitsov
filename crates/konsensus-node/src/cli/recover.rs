@@ -404,6 +404,7 @@ fn ldk_config(config: &NodeConfig, storage_dir: PathBuf, mnemonic: &str) -> Resu
         esplora_url_fallback,
         credentials_file,
         rgs_url,
+        max_onchain_fee_rate_sat_per_vb,
         ..
     } = &config.lightning
     else {
@@ -445,6 +446,7 @@ fn ldk_config(config: &NodeConfig, storage_dir: PathBuf, mnemonic: &str) -> Resu
         listening_address: None,
         forward_to_private_channels: false,
         our_to_self_delay_blocks: None,
+        max_onchain_fee_rate_sat_per_vb: *max_onchain_fee_rate_sat_per_vb,
     })
 }
 

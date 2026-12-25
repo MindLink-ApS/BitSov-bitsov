@@ -8,6 +8,7 @@ use super::SendOnchainRequest;
 use crate::{error::ApiError, state::AppState};
 use axum::{http::StatusCode, Json};
 use konsensus_core::fee_rate::validate_fee_rate_sat_per_vb;
+use konsensus_core::traits::lightning::{OnchainSend, OnchainSendOptions};
 use konsensus_storage::{
     channel_open::{CHANNEL_OPEN_OPENED, CHANNEL_OPEN_UNCERTAIN},
     ChannelOpenOperation,
@@ -70,10 +71,15 @@ fn replay(op: ChannelOpenOperation, id: &str, hash: &str) -> Response {
 }
 
 pub(super) async fn send(state: Arc<AppState>, req: SendOnchainRequest) -> Response {
+    if req.dry_run {
+        return preview(&state, &req).await;
+    }
     if req.request_id.is_none() {
-        tracing::warn!("send-onchain without request_id: legacy request has no retry protection");
-        validate(&state, &req).await?;
-        return dispatch(&state, &req).await;
+        return Err(ApiError::BadRequest(
+            "request_id is required: make a UUIDv4 for this send and repeat it unchanged on every \
+             retry, so the money goes out once; nothing was sent"
+                .into(),
+        ));
     }
     // A dropped HTTP future detaches this task. The insert, backend call and
     // receipt write must survive together, including blocking wallet work.
@@ -91,12 +97,16 @@ async fn run(state: Arc<AppState>, req: SendOnchainRequest) -> Response {
     }
     let id = id.to_string();
     let key = format!("send-onchain:{id}");
-    let request = serde_json::to_vec(&json!({
+    let mut request = json!({
         "address": req.address,
         "amount_sats": req.amount_sats,
         "fee_rate_sat_per_vb_bits": req.fee_rate_sat_per_vb.map(f32::to_bits),
-    }))
-    .map_err(storage)?;
+    });
+    // Only when given: a retry of a send recorded before this field still matches.
+    if let Some(max_fee_sats) = req.max_fee_sats {
+        request["max_fee_sats"] = max_fee_sats.into();
+    }
+    let request = serde_json::to_vec(&request).map_err(storage)?;
     let hash = hex::encode(Sha256::digest(&request));
     // Saved receipts remain readable even while the wallet is not money-ready.
     if let Some(op) = state
@@ -233,6 +243,49 @@ async fn validate(state: &AppState, req: &SendOnchainRequest) -> Result<(), ApiE
     Ok(())
 }
 
+/// Build the send and report its fee. Nothing is recorded, signed or broadcast.
+async fn preview(state: &AppState, req: &SendOnchainRequest) -> Response {
+    if req.request_id.is_some() {
+        return Err(ApiError::NotDispatched(
+            "request_id cannot be combined with dry_run".into(),
+        ));
+    }
+    validate(state, req).await?;
+    let mut body = fee_body(req, &wallet_send(state, req, true).await?);
+    body["status"] = "preview".into();
+    body["warning"] =
+        "Nothing was sent. The fee can change: send with max_fee_sats to pay no more than this."
+            .into();
+    Ok((StatusCode::OK, Json(body)))
+}
+
+async fn wallet_send(
+    state: &AppState,
+    req: &SendOnchainRequest,
+    preview: bool,
+) -> Result<OnchainSend, ApiError> {
+    let options = OnchainSendOptions {
+        fee_rate_sat_per_vb: req.fee_rate_sat_per_vb,
+        max_fee_sats: req.max_fee_sats,
+        preview,
+    };
+    state
+        .lightning
+        .send_onchain_with_options(&req.address, req.amount_sats, options)
+        .await
+        .map_err(ApiError::from)
+}
+
+fn fee_body(req: &SendOnchainRequest, sent: &OnchainSend) -> Value {
+    json!({
+        "address": req.address,
+        "amount_sats": req.amount_sats,
+        "fee_sats": sent.fee_sats,
+        "fee_rate_sat_per_vb": sent.fee_rate_sat_per_vb,
+        "allowed_fee_sats": sent.allowed_fee_sats,
+    })
+}
+
 async fn dispatch(state: &AppState, req: &SendOnchainRequest) -> Response {
     // L0f: distinguish between "broadcast confirmed visible" (HTTP 200) and
     // "broadcast initiated, but the chain provider couldn't confirm
@@ -240,32 +293,14 @@ async fn dispatch(state: &AppState, req: &SendOnchainRequest) -> Response {
     // the txid). The 202 path lets the client poll for confirmation
     // rather than treating the silent-fail as success — covers the
     // documented 2026-04-23 ba91a6ac…45ef incident class.
-    match state
-        .lightning
-        .send_onchain(&req.address, req.amount_sats, req.fee_rate_sat_per_vb)
-        .await
-    {
-        Ok(txid) => Ok((
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "txid": txid,
-                "address": req.address,
-                "amount_sats": req.amount_sats,
-                "broadcast_status": "confirmed_visible",
-            })),
-        )),
-        Err(konsensus_core::traits::lightning::LightningError::BroadcastUnconfirmed { txid }) => {
-            Ok((
-                StatusCode::ACCEPTED,
-                Json(serde_json::json!({
-                    "txid": txid,
-                    "address": req.address,
-                    "amount_sats": req.amount_sats,
-                    "broadcast_status": "unconfirmed",
-                    "message": "Backend returned a txid but the chain provider could not verify mempool visibility within 10s. Poll mempool.space or call /tx/<txid> to confirm; the tx may still propagate.",
-                })),
-            ))
-        }
-        Err(e) => Err(ApiError::from(e)),
+    let sent = wallet_send(state, req, false).await?;
+    let mut body = fee_body(req, &sent);
+    body["txid"] = sent.txid.clone().into();
+    if sent.visible {
+        body["broadcast_status"] = "confirmed_visible".into();
+        return Ok((StatusCode::OK, Json(body)));
     }
+    body["broadcast_status"] = "unconfirmed".into();
+    body["message"] = "Backend returned a txid but the chain provider could not verify mempool visibility within 10s. Poll mempool.space or call /tx/<txid> to confirm; the tx may still propagate.".into();
+    Ok((StatusCode::ACCEPTED, Json(body)))
 }

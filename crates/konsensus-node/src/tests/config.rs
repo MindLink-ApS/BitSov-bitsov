@@ -3464,6 +3464,39 @@ fn our_to_self_delay_rejects_non_u16_values_at_parse() {
 }
 
 #[test]
+fn the_onchain_fee_ceiling_is_the_owners_within_bounds() {
+    let mut config = NodeConfig::default_for_tier(
+        NodeTier::Light,
+        PathBuf::from("/dev/null"),
+        Path::new("/tmp"),
+    );
+    config.peers.clear();
+    config.payment_gate.verify_lightning_settlement = Some(true);
+    for (setting, accepted) in [
+        ("", true),
+        ("max_onchain_fee_rate_sat_per_vb = 0", false),
+        ("max_onchain_fee_rate_sat_per_vb = 1", true),
+        ("max_onchain_fee_rate_sat_per_vb = 10000", true),
+        ("max_onchain_fee_rate_sat_per_vb = 10001", false),
+    ] {
+        config.lightning = toml::from_str(&format!("backend = 'ldk'\n{setting}")).unwrap();
+        let written = toml::to_string(&config.lightning).unwrap();
+        assert_eq!(
+            written.contains("max_onchain_fee_rate"),
+            !setting.is_empty(),
+            "{written}"
+        );
+        match config.validate() {
+            Ok(()) => assert!(accepted, "{setting} must be refused"),
+            Err(error) => assert!(
+                !accepted && error.to_string().contains("between 1 and 10000 sat/vB"),
+                "{setting}: {error}"
+            ),
+        }
+    }
+}
+
+#[test]
 fn our_to_self_delay_validation_bounds_precede_node_startup() {
     let mut config = NodeConfig::default_for_tier(
         NodeTier::Light,

@@ -729,6 +729,8 @@ mod readmission_ceiling {
         messages: AtomicUsize,
         /// The message price the contact signs into its admission quote.
         signed_message_msat: AtomicU64,
+        /// The entry fee it asks (0: the amount hinted in our request).
+        admission_msat: AtomicU64,
         /// Admission proofs received.
         proofs: AtomicUsize,
         /// Refuse the next message invoice after admission, once.
@@ -786,6 +788,10 @@ mod readmission_ceiling {
                 let description = if admission {
                     format!("konsensus:{request_id}:message={}", self.signed_message_msat.load(Ordering::SeqCst))
                 } else { "message".into() };
+                let amount_msat = match self.admission_msat.load(Ordering::SeqCst) {
+                    asked if admission && asked > 0 => asked,
+                    _ => amount_msat,
+                };
                 let invoice = self.payee.create_invoice(amount_msat, &description, 55).await.unwrap();
                 Ok(InvoiceResponseData { payee_binding: None, recipient: *peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash })
             };
@@ -837,6 +843,7 @@ mod readmission_ceiling {
             peer, payee, pending: state.invoice_requests.clone(), online: AtomicBool::new(false),
             admitted: AtomicBool::new(false), messages: AtomicUsize::new(0),
             signed_message_msat: AtomicU64::new(signed_message_msat),
+            admission_msat: AtomicU64::new(0),
             proofs: AtomicUsize::new(0), refuse_after_admission: AtomicBool::new(refuse_after_admission),
             since: std::sync::Mutex::new(std::time::Instant::now()),
             message_amounts: std::sync::Mutex::new(Vec::new()),
@@ -901,6 +908,30 @@ mod readmission_ceiling {
         assert_eq!(fx.transport.proofs.load(Ordering::SeqCst), 1, "admission never paid again");
         assert_eq!(fx.transport.messages.load(Ordering::SeqCst), 1);
         assert_eq!(fx.payer.get_balance_msat().await.unwrap(), before - 2_000, "admission once, message once");
+    }
+
+    /// An entry fee above what this node ever pays is their setting, not the
+    /// person's cap: the message waits for a better one until its deadline.
+    #[tokio::test]
+    async fn an_entry_fee_above_the_node_limit_keeps_the_message_held() {
+        let fx = setup(1_000, false).await;
+        let op = id();
+        assert_eq!(hold(&fx, &op, "wait for a better price", None).await["state"], "held");
+        let before = fx.payer.get_balance_msat().await.unwrap();
+        fx.transport.online.store(true, Ordering::SeqCst);
+        fx.transport.admission_msat.store(100_001, Ordering::SeqCst);
+        fx.state.peer_prices.update_kind_price(fx.peer, 0, 1_000, 850_000).await;
+        konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
+        assert_eq!(row.state, "held", "{row:?}");
+        assert!(row.last_error.as_deref().is_some_and(|e| e.contains("100001 msat for admission")), "{row:?}");
+        assert_eq!(fx.payer.get_balance_msat().await.unwrap(), before, "nothing paid");
+
+        fx.transport.admission_msat.store(1_000, Ordering::SeqCst);
+        konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
+        let row = fx.db.get_outbox_operation(&op).await.unwrap().unwrap();
+        assert!(matches!(row.state.as_str(), "paid" | "sent"), "{row:?}");
+        assert_eq!(fx.payer.get_balance_msat().await.unwrap(), before - 2_000, "admission and message once");
     }
 
     #[tokio::test]

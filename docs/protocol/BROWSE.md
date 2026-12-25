@@ -30,7 +30,8 @@ A porch read is an ordinary paid envelope. It needs a live Noise connection
 
 - **Contacts** already have both.
 - **Strangers** Knock first. A Knock is the existing paid first contact
-  (admission). A porch read **never pays admission implicitly**. Without a
+  (admission). A porch read **never pays admission implicitly**, whatever its kind
+  (500, 501 or 510), nor after it is paid. Without a
   session, the requester's own node refuses the read before anything is paid
   (`porch_knock_first`). A stranger's first read therefore costs one admission
   plus one read. With default prices that is about 3 sats.

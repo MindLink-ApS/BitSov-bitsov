@@ -56,7 +56,7 @@ async fn offline_money_routes_return_not_ready() {
         ),
         (
             "open-channel",
-            serde_json::json!({"peer_pubkey":"02","peer_addr":"localhost:9735","amount_sats":10000}),
+            serde_json::json!({"peer_pubkey":"02","peer_addr":"localhost:9735","amount_sats":10000,"operation_id":"6f1c9a52-6c8e-4c1e-9f3b-2d6a0e7b5c41"}),
         ),
         (
             "close-channel",
@@ -64,7 +64,7 @@ async fn offline_money_routes_return_not_ready() {
         ),
         (
             "send-onchain",
-            serde_json::json!({"address":"unused","amount_sats":1000}),
+            serde_json::json!({"address":"unused","amount_sats":1000,"request_id":"6f1c9a52-6c8e-4c1e-9f3b-2d6a0e7b5c41"}),
         ),
         (
             "liquidity/quote",

@@ -204,7 +204,7 @@ impl Pair {
                 .post(
                     "/api/v1/payments/open-channel",
                     json!({
-                        "peer_pubkey": wallets[other].node().node_id().to_string(),
+                        "operation_id": uuid::Uuid::new_v4().to_string(), "peer_pubkey": wallets[other].node().node_id().to_string(),
                         "peer_addr": configs[other].listening_address,
                         "amount_sats": 1_000_000, "announce": false,
                     }),

@@ -1241,3 +1241,58 @@ crate.
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib a_promised_coin
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib a_console_learns
+
+## Fee ceiling
+
+Upstream uses any fee estimate the chain source returns. Here every estimate is
+held to `Config::max_fee_rate_sat_per_vb` (default 300), in one place:
+`fee_estimator.rs`.
+
+- `funding_rate` (quotes, priced and JIT opens) and the new `wallet_rate` (sends,
+  policy-less funding, splices) refuse a rate above the ceiling with
+  `Error::FeeRateAboveCeiling`, and an old estimate. On mainnet they also refuse a
+  missing one; a test network without estimates keeps the upstream fallback.
+- `estimate_fee_rate`, which LDK calls, lowers the rate instead, because LDK
+  cannot be refused. Fees agreed with a peer use the ceiling but never less than
+  300. `UrgentOnChainSweep`, `OutputSpendingFee` and `MaximumFeeEstimate` are
+  untouched: the channel monitor asks for the first two for penalties, HTLC claims
+  and commitment bumps (`OutputSpendingFee` when no HTLC is pending).
+- The output sweeper asks for `OutputSpendingFee` as well, and has no deadline. It
+  gets its own view, `OnchainFeeEstimator::for_sweeper`, held to the ceiling.
+  `WalletKeysManager` also refuses to build a sweep that costs more than a tenth of its
+  outputs above 5 sat/vB (not while `cooperative_close_only` is set). The sweeper tries
+  again every half minute, and logs `Error spending outputs` each time it is held;
+  `Node::closed_channel_sweep_note` says why it waits.
+- `wallet::bump::run` calls LDK's handler for a `BumpTransaction` event. It first limits
+  the rate, because LDK never lowers a rate it once asked for and the on-chain wallet
+  pays. When the wallet's coins cannot pay the rate, LDK's handler sends nothing, also
+  not our own commitment, so `run` calls it again a fifth lower until they can, and at
+  the end with a target that sends the commitment on its own. HTLC claims already sent
+  are left out of the next call.
+- `chain::bitcoind::keep_sweepers_place` saves the sweeper's best block after each poll.
+  Upstream saves it only once a sweep is built, and a sweep can now wait for a long time.
+- `tower_justice_rate` is held to the ceiling (never less than 300), and
+  `form_candidate` keeps one penalty when every step costs too much.
+- The bitcoind source reads the fees again when they reach half of the age at which
+  they are refused, not only at a new block.
+- `Node::open_channel` pins a checked policy before it dials the peer, as
+  `open_channel_with_funding_policy` already did. Without a cap, both refuse a fee
+  above a tenth of the amount and pin that as the cap. `Node::funding_fee_sats`
+  names the fee: the PSBT is built and dropped, its change address freed. The
+  check of the available funds includes it. Both builds pick the largest coins first
+  and leave out unconfirmed coins that can still be replaced (`Wallet::stays_ours`): an
+  unconfirmed coin is used only when it is change of a transaction whose inputs are all
+  this wallet's own, each confirmed or such change too. That leaves out deposits, which
+  `trusted_spendable` does not count either, and the change of LDK's fee children and
+  sweeps, which it does count. A refused build frees its change address too.
+- `Wallet::send_with_fee_limit` refuses a fee above the caller's limit, or above a
+  tenth of the amount, before signing (`Error::OnchainFeeAboveLimit`). A named rate
+  above the ceiling needs the caller's limit. It can preview in the same way.
+- `Node::{channel_funding_policy, onchain_transaction_fee_sats}` report what an
+  open or send paid.
+
+Files: `fee_estimator.rs`, `wallet/{mod,bump,money_tests}.rs`, `error.rs`,
+`config.rs`, `builder.rs`, `lib.rs`, `payment/onchain.rs`, `event.rs`,
+`tower_hook.rs`, `chain/bitcoind.rs`.
+
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib -- fee_estimator bitsov_money_tests bitsov_fee_refresh tower_hook

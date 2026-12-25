@@ -106,6 +106,7 @@ fn config(storage: &Path, words: &str, esplora: &str, electrum: Option<&str>) ->
         listening_address: None,
         forward_to_private_channels: false,
         our_to_self_delay_blocks: None,
+        max_onchain_fee_rate_sat_per_vb: None,
     }
 }
 fn shown(provider: &LdkProvider) -> u64 {

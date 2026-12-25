@@ -476,8 +476,12 @@ async fn send_file(
     // separately approved re-admission recorded before its wallet dispatch.
     let ceiling = std::sync::Mutex::new(None);
     // Files are not chat: a confirmed cap refuses reconnect re-admission before
-    // any quote (Some(0)), matching pre-#111 fail-closed behaviour.
-    let readmission = super::messages::Readmission::for_cap(req.max_total_msat.map(|_| 0));
+    // any quote (Some(0)), matching pre-#111 fail-closed behaviour. Without a
+    // cap the file and the admission share the owner's default bound.
+    let readmission = match req.max_total_msat {
+        Some(_) => super::messages::Readmission::for_cap(Some(0)),
+        None => super::messages::Readmission::without_cap(auth.is_metered()),
+    };
     let result = tokio::time::timeout_at(deadline, send_file_inner(auth, state, file_id, req, &ceiling, &readmission)).await
         .unwrap_or_else(|_| Err(ApiError::PaymentUnresolved("file send deadline exceeded; payment may have dispatched; do not retry automatically".into())));
     let approved = *ceiling.lock().unwrap_or_else(|e| e.into_inner());
@@ -504,7 +508,8 @@ async fn send_file_inner(
     // settles and is then refused. Unknown → 409 peer_price_unknown, unpaid.
     let price_msat = super::messages::session_peer_price(&state, &peer_id, KIND_FILE_REF).await?;
 
-    let all_in = super::messages::caps::check_payment(&state, super::messages::caps::payable(price_msat), req.max_routing_fee_msat, req.max_total_msat)?;
+    let check = if auth.is_metered() { super::messages::caps::check_payment } else { super::messages::caps::check_owner_payment };
+    let all_in = check(&state, super::messages::caps::payable(price_msat), req.max_routing_fee_msat, req.max_total_msat)?;
     *ceiling.lock().unwrap_or_else(|e| e.into_inner()) = Some(all_in - super::messages::caps::payable(price_msat));
 
     // Do not retain bytes across pricing awaits: deletion or expiry could
