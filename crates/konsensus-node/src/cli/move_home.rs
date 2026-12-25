@@ -66,9 +66,32 @@ fn validate_confirmation(expected: &str, response: &str) -> Result<()> {
     );
     Ok(())
 }
+/// Who can say beforehand whether a transaction would be taken. Move-home needs
+/// nothing else of it: the closes and the sweep go through the Lightning node's own
+/// source. So a box without one here, or with one that fails, still gets home.
+async fn source_to_ask(
+    config: &crate::config::ChainConfig,
+    network: bitcoin::Network,
+) -> Option<Box<dyn konsensus_chain::recovery::RecoveryChain>> {
+    if matches!(config, crate::config::ChainConfig::Mock) {
+        return None;
+    }
+    match crate::recover_cmd::chain(config, network).await {
+        Ok(chain) => Some(chain),
+        Err(error) => {
+            println!("The source in [chain] cannot be asked ({error}). Move-home goes on without it. Only one check is missing: whether a transaction would be refused for its fee.");
+            None
+        }
+    }
+}
+/// Rounded up: at this rate nothing would pay more.
+fn rate_of(sweep: &konsensus_lightning::move_home::Sweep) -> Result<u64> {
+    let tx = sweep.tx().map_err(anyhow::Error::msg)?;
+    Ok(sweep.fee_sats.div_ceil(tx.vsize() as u64))
+}
 /// The approved send is in no block, and the chain source was asked to take it.
-fn not_taken(txid: &str, reason: &str, plan: &Plan) -> String {
-    format!("Sweep {txid} is approved and saved, but NOT sent: the chain source did not take it ({reason}). It is tried again while this runs, and at every later run. If its fee is too low for now, that can last until fees fall. Nothing is lost. To pay more for the same coins: `konsensus restore` the words into a NEW directory, and there run `konsensus recover --confirm --send-everything-to {} --fee-rate N` with N above {}. That needs no partner. All channels of this box are closed, so nothing else changes, and only one of the two transactions can ever arrive.", plan.destination, plan.fee_rate_sat_vb)
+fn not_taken(txid: &str, reason: &str, plan: &Plan, rate: u64) -> String {
+    format!("Sweep {txid} is approved and saved, but NOT sent: the chain source did not take it ({reason}). It is tried again while this runs, and at every later run. If its fee is too low for now, that can last until fees fall. Nothing is lost. To pay more for the same coins: `konsensus restore` the words into a NEW directory, and there run `konsensus recover --confirm --send-everything-to {} --fee-rate N` with N above {}. That needs no partner. All channels of this box are closed, so nothing else changes, and only one of the two transactions can ever arrive.", plan.destination, rate)
 }
 /// How long a number of blocks from now takes, with a date.
 /// Rounded up: too early is worse than too late.
@@ -229,7 +252,7 @@ pub async fn run(args: MoveHomeArgs) -> Result<()> {
     });
     // Asked before a consent, and what became of an approved send.
     let chain = if args.confirm {
-        Some(crate::recover_cmd::chain(&config.chain, network.parse()?).await?)
+        source_to_ask(&config.chain, network.parse()?).await
     } else {
         None
     };
@@ -373,7 +396,7 @@ async fn run_job(
                 println!("Sweep {txid}: {confirmations}/6 confirmations. Zero means queued, unconfirmed or unknown; broadcast acceptance is not assumed.");
                 if let (0, Some(chain), Some(sweep)) = (confirmations, chain, job.sweep(&txid)) {
                     if let Some(reason) = refused(chain, sweep).await? {
-                        println!("{}", not_taken(&txid, &reason, job.plan()));
+                        println!("{}", not_taken(&txid, &reason, job.plan(), rate_of(sweep)?));
                     }
                 }
             }
@@ -447,17 +470,47 @@ mod tests {
             2,
         )
         .unwrap();
-        let text = not_taken("ab12", "min relay fee not met", &plan);
+        let text = not_taken("ab12", "min relay fee not met", &plan, 5);
         for part in [
             "ab12",
             "NOT sent",
             "min relay fee not met",
             "NEW directory",
             "--send-everything-to mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
-            "above 2",
+            "above 5",
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
+    }
+    #[test]
+    fn the_rate_to_beat_is_the_one_of_the_approved_sweep() {
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![Default::default()],
+            output: vec![],
+        };
+        let sweep = |fee_sats| konsensus_lightning::move_home::Sweep {
+            transaction: bitcoin::consensus::encode::serialize_hex(&tx),
+            fee_sats,
+        };
+        let size = tx.vsize() as u64;
+        assert_eq!(rate_of(&sweep(5 * size)).unwrap(), 5);
+        assert_eq!(rate_of(&sweep(5 * size + 1)).unwrap(), 6);
+    }
+    #[tokio::test]
+    async fn a_box_whose_chain_source_cannot_be_asked_still_gets_home() {
+        use crate::config::ChainConfig;
+        let network = bitcoin::Network::Regtest;
+        assert!(source_to_ask(&ChainConfig::Mock, network).await.is_none());
+        let broken = ChainConfig::Bitcoind(konsensus_chain::BitcoindConfig {
+            rpc_host: "not a host".into(),
+            rpc_port: 1,
+            cookie_file: None,
+            rpc_user: None,
+            rpc_password_file: None,
+        });
+        assert!(source_to_ask(&broken, network).await.is_none());
     }
     #[test]
     fn cancel_stands_alone_and_needs_no_destination() {
