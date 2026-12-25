@@ -127,6 +127,10 @@ struct Recovery {
     /// nothing more.
     #[serde(default)]
     spend_limits: Option<SpendLimits>,
+    /// The send may not buy admission again (`ComposePolicy::may_readmit`), so
+    /// neither may the recovery of its paid envelope.
+    #[serde(default)]
+    readmission_forbidden: bool,
     /// Caps consented to by a `deliver_when_reachable` compose (`held`).
     #[serde(default)]
     held: Option<held::HeldTerms>,
@@ -1138,6 +1142,7 @@ async fn compose_locked(
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
         data.call_block = signal.seq.map(|seq| (signal.call_id, seq));
     }
+    data.readmission_forbidden = !policy.may_readmit(req.kind);
     data.compacted_fee_paid_msat = None;
     data.dispatched = false;
     data.settlement = None;
@@ -1488,6 +1493,10 @@ pub(crate) async fn readmit_and_resend(
         attempt.settle(&mut data);
         encode(&mut op, &data)?;
         save(state, &mut op).await?;
+    }
+    // What the send itself may not buy, its recovery may not buy either.
+    if data.readmission_forbidden || !super::compose::ComposePolicy::default().may_readmit(kind) {
+        return paid_not_delivered(state, op, "this send never pays admission again").await;
     }
     let link = link_id(state, peer).await;
     // This link already had its re-admission: the envelope waits for the

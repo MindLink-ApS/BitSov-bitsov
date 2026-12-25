@@ -10,21 +10,23 @@ use konsensus_api::{
     state::{AppState, InvoiceRequestOutcome, InvoiceResponseData, InvoiceResponseError},
 };
 use konsensus_core::{
-    kind::{KIND_CALL_INVITE, KIND_CHAT},
+    kind::{KIND_CALL_BLOCK, KIND_CALL_INVITE, KIND_CHAT, KIND_PAGE_REQUEST},
+    payloads::{call, content::{PageStatus, PORCH_QUOTE_CAPABILITY}},
     traits::{
         lightning::LightningProvider,
-        transport::{MessageTransport, TransportError},
+        transport::{ConnectedPeerInfo, MessageTransport, TransportError},
     },
-    NodeId, NodeIdentity, UkmEnvelope,
+    MessageId, NodeId, NodeIdentity, UkmEnvelope,
 };
 use konsensus_crypto::SessionManager;
 use konsensus_lightning::shared_mock::SharedMockProvider;
 use konsensus_message::wire::Frame;
 use konsensus_pricing::peer_prices::PeerPriceCache;
+use konsensus_storage::{SqliteStorage, Storage};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Instant,
@@ -40,12 +42,15 @@ const LISTED_MSAT: u64 = 1_000;
 const BOUND_MSAT: u64 = 100_000;
 /// The routing fee ceiling of a small payment.
 const FEE_MSAT: u64 = 5_000;
+const CALL: &str = "0123456789abcdef0123456789abcdef";
 const ROUTES: [&str; 4] = ["message", "room", "file", "call"];
 
 /// A contact (and the other members of its room) that lists one sat and asks an
 /// entry fee on every new connection.
 struct Greedy {
+    ours: NodeId,
     peer: NodeId,
+    storage: Arc<SqliteStorage>,
     requests: Arc<AsyncMutex<HashMap<String, oneshot::Sender<InvoiceRequestOutcome>>>>,
     prices: Arc<PeerPriceCache>,
     wallet: Arc<SharedMockProvider>,
@@ -58,6 +63,15 @@ struct Greedy {
     quoted_msat: AtomicU64,
     /// Refuse the next message invoice with this reason, although admitted.
     refuse_next: Mutex<Option<&'static str>>,
+    /// The connection changes as the next paid envelopes arrive, this many of
+    /// them: each is refused for admission, unredeemed.
+    refuse_paid: AtomicU64,
+    /// The connection is admitted again right after such a refusal.
+    admit_after_refusal: AtomicBool,
+    /// The next proof of a paid entry fee does not get there.
+    lose_proof: AtomicBool,
+    /// Every paid envelope that arrived, in order.
+    arrived: Mutex<Vec<MessageId>>,
     /// Both ends' sessions while they are strangers: the entry fee opens one.
     stranger: Mutex<Option<[Arc<SessionManager>; 2]>>,
 }
@@ -72,7 +86,22 @@ impl Greedy {
 #[async_trait]
 impl MessageTransport for Greedy {
     async fn send(&self, to: &NodeId, envelope: &UkmEnvelope) -> Result<(), TransportError> {
-        if envelope.ciphertext == b"konsensus:admission:v1" {
+        if envelope.ciphertext != b"konsensus:admission:v1" {
+            self.arrived.lock().unwrap().push(envelope.id);
+            if self.refuse_paid.load(Ordering::SeqCst) > 0 {
+                self.refuse_paid.fetch_sub(1, Ordering::SeqCst);
+                // What the refusal receipt of a node does.
+                self.reconnect();
+                let reason = invoice_refusal::ADMISSION_REQUIRED;
+                assert!(self.storage.reject_pending(&envelope.id, to, &self.ours, reason, false).await.unwrap());
+                self.storage.set_pending_retry_after(to, Some(&envelope.id), reason, i64::MAX).await.unwrap();
+                if self.admit_after_refusal.load(Ordering::SeqCst) {
+                    self.admitted.lock().unwrap().insert(*to);
+                }
+            }
+        } else if self.lose_proof.swap(false, Ordering::SeqCst) {
+            return Err(TransportError::NotConnected("proof lost".into()));
+        } else {
             self.admitted.lock().unwrap().insert(*to);
             let stranger = self.stranger.lock().unwrap().take();
             if let Some([ours, theirs]) = stranger {
@@ -99,6 +128,10 @@ impl MessageTransport for Greedy {
     async fn connected_since(&self, _: &NodeId) -> Option<Instant> {
         Some(*self.generation.lock().unwrap())
     }
+    async fn peer_info(&self, _: &NodeId) -> Option<ConnectedPeerInfo> {
+        let capabilities = vec![format!("Custom(\"{PORCH_QUOTE_CAPABILITY}\")")];
+        Some(ConnectedPeerInfo { tier: "T1".into(), capabilities })
+    }
     async fn admission_paid_on_connection(&self, peer: &NodeId) -> bool {
         self.admitted.lock().unwrap().contains(peer)
     }
@@ -107,6 +140,12 @@ impl MessageTransport for Greedy {
             Frame::PriceQuery { kind } => {
                 let listed = self.listed_msat.load(Ordering::SeqCst);
                 self.prices.update_kind_price(*to, kind, listed, TIP).await;
+                return Ok(());
+            }
+            Frame::PorchQuoteRequest { request_id, path } => {
+                let listed = self.listed_msat.load(Ordering::SeqCst);
+                konsensus_api::handlers::browse::receive_quote(
+                    self.ours, *to, request_id, path, PageStatus::Ok, Some(listed), false);
                 return Ok(());
             }
             Frame::RequestInvoice { request_id, purpose, amount_msat } => (request_id, purpose, amount_msat),
@@ -149,6 +188,17 @@ struct Net {
     _dir: tempfile::TempDir,
 }
 
+fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// Its connection is already admitted.
+async fn admitted(admission_msat: u64) -> Net {
+    let net = net(admission_msat).await;
+    net.greedy.admitted.lock().unwrap().insert(net.greedy.peer);
+    net
+}
+
 async fn net(admission_msat: u64) -> Net {
     net_with(admission_msat, false).await
 }
@@ -167,8 +217,11 @@ async fn net_with(admission_msat: u64, stranger: bool) -> Net {
     } else {
         (common::setup_e2ee_session(&state.session_manager).await, None)
     };
+    let storage = Arc::new(SqliteStorage::in_memory().await.unwrap());
     let greedy = Arc::new(Greedy {
+        ours: *state.identity.node_id(),
         peer,
+        storage: storage.clone(),
         requests: state.invoice_requests.clone(),
         prices: state.peer_prices.clone(),
         wallet: payee,
@@ -178,11 +231,15 @@ async fn net_with(admission_msat: u64, stranger: bool) -> Net {
         admission_msat: AtomicU64::new(admission_msat),
         quoted_msat: AtomicU64::new(LISTED_MSAT),
         refuse_next: Mutex::new(None),
+        refuse_paid: AtomicU64::new(0),
+        admit_after_refusal: AtomicBool::new(false),
+        lose_proof: AtomicBool::new(false),
+        arrived: Mutex::default(),
         stranger: Mutex::new(strangers),
     });
     let mutable = Arc::get_mut(&mut state).unwrap();
     mutable.transport = greedy.clone();
-    mutable.storage = Arc::new(konsensus_storage::SqliteStorage::in_memory().await.unwrap());
+    mutable.storage = storage;
     Net { state, greedy, payer, _dir: dir }
 }
 
@@ -202,24 +259,29 @@ impl Net {
     }
 
     async fn chat(&self, operation_id: &str, cap: Option<u64>) -> (u16, serde_json::Value) {
+        self.chat_under(operation_id, serde_json::json!({ "max_total_msat": cap })).await
+    }
+
+    async fn chat_under(&self, operation_id: &str, caps: serde_json::Value) -> (u16, serde_json::Value) {
+        self.compose(operation_id, KIND_CHAT, "hello", caps).await
+    }
+
+    async fn compose(&self, operation_id: &str, kind: u16, plaintext: &str, caps: serde_json::Value)
+        -> (u16, serde_json::Value) {
         let mut body = serde_json::json!({
-            "recipient": self.greedy.peer.to_hex(), "kind": KIND_CHAT, "plaintext": "hello",
+            "recipient": self.greedy.peer.to_hex(), "kind": kind, "plaintext": plaintext,
             "wait_ack_ms": 0, "operation_id": operation_id,
         });
-        if let Some(cap) = cap {
-            body["max_total_msat"] = cap.into();
-        }
+        body.as_object_mut().unwrap().extend(caps.as_object().unwrap().clone());
         self.post("/api/v1/messages/compose", body).await
     }
 
-    async fn call(&self, operation_id: &str) -> (u16, serde_json::Value) {
+    async fn call(&self, operation_id: &str, cap: Option<u64>) -> (u16, serde_json::Value) {
         let offer = serde_json::json!({
-            "v": 1, "call_id": "0123456789abcdef0123456789abcdef", "media": "audio", "sdp": "v=0 offer",
+            "v": 1, "call_id": CALL, "media": "audio", "sdp": "v=0 offer",
         });
-        self.post("/api/v1/messages/compose", serde_json::json!({
-            "recipient": self.greedy.peer.to_hex(), "kind": KIND_CALL_INVITE,
-            "plaintext": offer.to_string(), "wait_ack_ms": 0, "operation_id": operation_id,
-        })).await
+        let caps = serde_json::json!({ "max_total_msat": cap });
+        self.compose(operation_id, KIND_CALL_INVITE, &offer.to_string(), caps).await
     }
 
     async fn room(&self, members: &[NodeId]) -> (u16, serde_json::Value) {
@@ -248,9 +310,23 @@ impl Net {
                 let uri = format!("/api/v1/files/{}/send", file["file_id"].as_str().unwrap());
                 self.post(&uri, serde_json::json!({"recipient": peer.to_hex()})).await
             }
-            "call" => self.call(&uuid::Uuid::new_v4().to_string()).await,
+            "call" => self.call(&uuid::Uuid::new_v4().to_string(), None).await,
             other => unreachable!("{other}"),
         }
+    }
+
+    /// The one paid envelope arrived twice: refused, then sent again.
+    fn assert_resent(&self, body: &serde_json::Value) {
+        let arrived = self.greedy.arrived.lock().unwrap().clone();
+        assert!(arrived.len() == 2 && arrived[0] == arrived[1], "sent again: {arrived:?} {body}");
+        assert_eq!(body["state"], "sent", "{body}");
+    }
+
+    /// It arrived once, was refused and is never sent again.
+    async fn assert_paid_not_delivered(&self, body: &serde_json::Value, why: &str) {
+        assert_eq!(body["state"], "failed_paid", "{body}");
+        assert!(body["paid_not_delivered"].as_str().is_some_and(|text| text.contains(why)), "{body}");
+        assert_eq!(self.greedy.arrived.lock().unwrap().len(), 1, "{body}");
     }
 
     async fn spent(&self) -> u64 {
@@ -343,7 +419,7 @@ async fn a_retry_of_one_message_does_not_get_a_second_bound() {
         let net = net(80_000).await;
         let operation_id = uuid::Uuid::new_v4().to_string();
         let send = || async {
-            if call { net.call(&operation_id).await } else { net.chat(&operation_id, None).await }
+            if call { net.call(&operation_id, None).await } else { net.chat(&operation_id, None).await }
         };
         *net.greedy.refuse_next.lock().unwrap() = Some("busy");
         let (status, body) = send().await;
@@ -427,33 +503,50 @@ async fn a_price_raised_before_a_retry_is_held_to_what_is_left() {
 }
 
 /// Paid, then refused for admission because the connection changed before it
-/// arrived. Without a cap the entry fee is bought within the same bound.
+/// arrived. Without a cap the entry fee is bought within the same bound, and the
+/// same paid envelope is sent again.
 #[tokio::test]
 async fn a_paid_message_refused_for_admission_is_delivered_within_the_bound() {
     // The message is 6,000 with its routing ceiling.
     let most = BOUND_MSAT - LISTED_MSAT - 2 * FEE_MSAT;
     for (admission, fits) in [(most, true), (most + 1, false)] {
-        let net = net(admission).await;
-        net.greedy.admitted.lock().unwrap().insert(net.greedy.peer);
-        let operation_id = uuid::Uuid::new_v4().to_string();
-        let (status, body) = net.chat(&operation_id, None).await;
-        assert_eq!((status, net.spent().await), (200, LISTED_MSAT), "{body}");
-
-        net.greedy.reconnect();
-        let mut operation = net.state.storage.get_outbox_operation(&operation_id).await.unwrap().unwrap();
-        operation.state = "rejected_retryable".into();
-        operation.last_error = Some(invoice_refusal::ADMISSION_REQUIRED.into());
-        assert!(net.state.storage.update_outbox_operation(&operation).await.unwrap());
-
-        let (status, body) = net.chat(&operation_id, None).await;
+        let net = admitted(admission).await;
+        net.greedy.refuse_paid.store(1, Ordering::SeqCst);
+        let (status, body) = net.chat(&new_id(), None).await;
         assert_eq!(status, 200, "{body}");
         if fits {
-            assert_ne!(body["state"], "failed_paid", "{body}");
             assert_eq!(net.spent().await, LISTED_MSAT + admission, "admission only: {body}");
+            net.assert_resent(&body);
         } else {
-            assert_eq!(body["state"], "failed_paid", "{body}");
-            assert!(body["paid_not_delivered"].as_str().unwrap().contains("100000 msat"), "{body}");
-            assert_eq!(net.spent().await, LISTED_MSAT, "nothing beyond the bound: {body}");
+            net.assert_paid_not_delivered(&body, "100000 msat paid without max_total_msat").await;
+        }
+    }
+}
+
+/// A porch read and a call block never buy an entry fee: the send forbids it, so
+/// the recovery of the paid envelope does too, whatever cap was named.
+#[tokio::test]
+async fn a_paid_porch_read_or_call_block_never_buys_an_entry_fee() {
+    for kind in [KIND_PAGE_REQUEST, KIND_CALL_BLOCK] {
+        for cap in [None, Some(BOUND_MSAT)] {
+            let net = admitted(40_000).await;
+            let plaintext = if kind == KIND_PAGE_REQUEST {
+                serde_json::json!({
+                    "request_id": new_id(), "path": "/front-door.json", "method": "GET", "accept": ["text/plain"],
+                })
+            } else {
+                let now = chrono::Utc::now().timestamp_millis() as u64;
+                let offered = call::reserve(None, KIND_CALL_INVITE, "offer", "hash", now).unwrap();
+                let live = call::receive(Some(call::commit(offered, "offer", now).unwrap()), 401, None, now).unwrap();
+                net.state.storage.call_put(&net.greedy.peer, CALL, &live).await.unwrap();
+                serde_json::json!({ "call_id": CALL, "seq": 0 })
+            };
+            net.greedy.refuse_paid.store(1, Ordering::SeqCst);
+            let caps = serde_json::json!({ "max_total_msat": cap });
+            let (status, body) = net.compose(&new_id(), kind, &plaintext.to_string(), caps).await;
+            assert_eq!(net.spent().await, LISTED_MSAT, "kind {kind} under {cap:?} pays its price only: {body}");
+            assert_eq!(status, 200, "kind {kind} under {cap:?}: {body}");
+            net.assert_paid_not_delivered(&body, "never pays admission again").await;
         }
     }
 }

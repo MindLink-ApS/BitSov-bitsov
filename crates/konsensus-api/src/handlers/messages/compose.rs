@@ -98,6 +98,16 @@ pub(super) struct ComposePolicy {
     pub allow_readmission: bool,
 }
 
+impl ComposePolicy {
+    /// Whether a send of `kind` may buy admission again, before it is paid or
+    /// after. A porch read never pays an entry fee nobody agreed to, and a call
+    /// block pays its minute only.
+    pub(super) fn may_readmit(self, kind: u16) -> bool {
+        self.allow_readmission
+            && !matches!(kind, konsensus_core::kind::KIND_PAGE_REQUEST | konsensus_core::kind::KIND_CALL_BLOCK)
+    }
+}
+
 impl Default for ComposePolicy {
     fn default() -> Self {
         Self {
@@ -5291,7 +5301,7 @@ pub(super) async fn compose_peer(
         // Quoted capped re-admission is priced only for single-recipient chat.
         // Other kinds keep Some(0) refuse-before-quote when a cap is present.
         // Without one, every kind shares the owner's default bound with it.
-        let readmission_cap = if !policy.allow_readmission || req.kind == konsensus_core::kind::KIND_CALL_BLOCK {
+        let readmission_cap = if !policy.may_readmit(req.kind) {
             Some(0)
         } else if req.kind == konsensus_core::kind::KIND_CHAT {
             cap.or(default_left)
