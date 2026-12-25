@@ -121,6 +121,17 @@ impl Names {
         self.fx.call("POST", "/api/v1/payments/pay", Some(body), Some(&self.owner())).await
     }
 
+    /// What a message and a direct payment are told, both refused by damaged records
+    /// and with the way to the repair.
+    async fn refused_as_damaged(&self) -> [String; 2] {
+        [self.message(&id()).await.1, self.pay("next").await.1].map(|body| {
+            assert_eq!(body["reason"], "payment_records_unreadable", "{body}");
+            let said = body["error"].as_str().unwrap().to_owned();
+            assert!(said.contains("docs/v2/OWNER-APPROVALS.md"), "{body}");
+            said
+        })
+    }
+
     /// Name a new invoice from now on.
     fn next_invoice(&self) {
         *self.invoice.lock().unwrap() = Some(create_test_bolt11(1_000));
@@ -1202,10 +1213,84 @@ async fn with_a_spoiled_index_a_new_invoice_is_not_called_used() {
     let open = OpenMessage::with_a_spoiled_index(true).await;
     open.names.fx.wallet.set(SETTLE);
     open.names.next_invoice();
-    for (_, body) in [open.names.message(&id()).await, open.names.pay("next").await] {
-        assert_eq!(body["reason"], "payment_records_unreadable", "{body}");
+    for body in open.names.refused_as_damaged().await {
+        // Every claim belongs there, so a new invoice would not help.
+        assert!(body.contains("No invoice can be paid until the database is repaired"), "{body}");
+        assert!(!body.contains("the recipient can make a new one"), "{body}");
     }
     assert_eq!((open.names.fx.wallet.money(), open.stand_ins().await), (1, 0));
+}
+
+/// The end of the table is spoiled, where every new row goes. The index is whole.
+#[tokio::test]
+async fn where_no_new_record_can_be_written_no_other_invoice_is_promised() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("box.db");
+    let sqlite = konsensus_storage::SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+    let pool = sqlite.pool().clone();
+    let mut names = Names::on(Arc::new(sqlite)).await;
+    names.next_invoice();
+    assert_eq!(names.pay("first").await.0, StatusCode::OK);
+    fill_the_ledger(&pool).await;
+    let sqlite = spoil(&path, pool, 13, &format!("quite:{:0400}", 39)).await;
+    names.go_on_with(sqlite).await;
+    names.next_invoice();
+    for body in names.refused_as_damaged().await {
+        assert!(body.contains("No invoice can be paid until the database is repaired"), "{body}");
+        assert!(!body.contains("the recipient can make a new one"), "{body}");
+    }
+    assert_eq!(names.fx.wallet.money(), 1);
+}
+
+/// One small part of a large index is spoiled: the invoice whose claim belongs there is
+/// refused, and it is said that others are paid, as they are.
+#[tokio::test]
+async fn only_where_others_are_paid_is_a_new_invoice_advised() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("box.db");
+    let sqlite = konsensus_storage::SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+    let pool = sqlite.pool().clone();
+    let mut names = Names::on(Arc::new(sqlite)).await;
+    names.next_invoice();
+    assert_eq!(names.pay("first").await.0, StatusCode::OK);
+    for n in 0..4_096 {
+        sqlx::query("INSERT INTO channel_open_operations VALUES (?, '', 'pending', X'00', NULL, NULL, 1, 1)")
+            .bind(format!("invoice:{n:03x}{:061}", 0)).execute(&pool).await.unwrap();
+    }
+    let sqlite = spoil(&path, pool, 10, &format!("invoice:200{:061}", 0)).await;
+    let pool = sqlite.pool().clone();
+    names.go_on_with(sqlite).await;
+    let mut there = false;
+    for _ in 0..5_000 {
+        names.next_invoice();
+        let found = sqlx::query("SELECT 1 FROM channel_open_operations WHERE operation_id = ?")
+            .bind(format!("invoice:{}", names.hash())).fetch_optional(&pool).await;
+        there = found.is_err();
+        if there {
+            break;
+        }
+    }
+    assert!(there, "no invoice belongs on the spoiled part");
+    for body in names.refused_as_damaged().await {
+        assert!(body.contains("Other invoices can still be paid; the recipient can make a new one"), "{body}");
+        assert!(body.contains("konsensus repair payment-records"), "{body}");
+    }
+    names.next_invoice();
+    assert_eq!(names.pay("other").await.0, StatusCode::OK);
+    assert_eq!(names.fx.wallet.money(), 2);
+}
+
+/// A database that is only busy is not called damaged.
+#[tokio::test]
+async fn a_busy_database_is_not_called_damaged() {
+    let storage = Arc::new(MemStorage::new());
+    let names = Names::on(storage.clone()).await;
+    names.next_invoice();
+    storage.fail_claim_gets.lock().unwrap().push(konsensus_storage::StorageError::Database(sqlx::Error::PoolTimedOut));
+    let (_, body) = names.pay("busy").await;
+    assert_eq!(body["reason"], "payment_records_unreadable", "{body}");
+    assert!(body["error"].as_str().unwrap().contains("tries again at the next payment"), "{body}");
+    assert_eq!(names.pay("again").await.0, StatusCode::OK);
 }
 
 /// The disk fails at a claim for a moment, three reads long, and then reads it again.

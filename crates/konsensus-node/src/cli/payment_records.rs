@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use konsensus_api::handlers::payments::damaged::{self, DamagedPayment};
+use konsensus_api::handlers::payments::damaged::{self, DamagedPayment, NewInvoices};
 use konsensus_storage::Storage;
 
 pub async fn cmd_payment_records(
@@ -21,20 +21,34 @@ pub async fn cmd_payment_records(
 async fn payment_records(storage: &dyn Storage, me: &str, retire: Option<&str>, confirm: bool) -> Result<String> {
     let rows = damaged::list(storage, me).await.context("the payment records could not be read at all")?;
     let Some(id) = retire else {
-        let index = if storage.is_payment_index_damaged().await? {
-            "\n\nThe index of the payment records is damaged. They are read without it, but an invoice \
-             whose record belongs on that part is refused. docs/v2/OWNER-APPROVALS.md says how to repair it."
-        } else {
-            ""
+        let index = storage.is_payment_index_damaged().await?;
+        let mut more = String::new();
+        if index {
+            more.push_str(
+                "\n\nThe index of the payment records is damaged. \
+                 Repair it before you pay more invoices: the box could overlook a record.",
+            );
+        }
+        let refused = match damaged::new_invoices(storage).await? {
+            NewInvoices::All => "",
+            NewInvoices::Some => " Some invoices cannot be paid until the database is repaired.",
+            NewInvoices::None => " No invoice can be paid until the database is repaired.",
         };
+        if !refused.is_empty() {
+            more.push_str("\n\nNew payment records cannot be written everywhere, because the database is damaged where they go.");
+            more.push_str(refused);
+        }
+        if !more.is_empty() {
+            more.push_str("\n\ndocs/v2/OWNER-APPROVALS.md says what can be done.");
+        }
         if rows.is_empty() {
-            return Ok(format!("Every payment record can be read.{index}"));
+            return Ok(format!("Every payment record can be read.{more}"));
         }
         let shown: Vec<_> = rows.iter().map(describe).collect();
         return Ok(format!(
             "{} payment record(s) cannot be read:\n\n{}\n\nAsk each recipient whether they were paid. \
              A record that cannot be repaired can be retired:\n  \
-             konsensus repair payment-records --retire <ID> --confirm{index}",
+             konsensus repair payment-records --retire <ID> --confirm{more}",
             rows.len(),
             shown.join("\n\n")
         ));
@@ -117,10 +131,9 @@ mod tests {
         assert_eq!(payment_records(&storage, "me", None, false).await.unwrap(), "Every payment record can be read.");
     }
 
-    /// The index over the records is damaged and the records are whole: that is said,
-    /// with where to read how it is repaired.
-    #[tokio::test]
-    async fn a_damaged_index_is_named() {
+    /// A box with one claim. `change` spoils the page of `kind` that holds it: 10 is a
+    /// page of the index, 13 one of the rows.
+    async fn shown_after(kind: u8, change: impl Fn(&mut [u8])) -> String {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("box.db");
         let storage = SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
@@ -130,15 +143,37 @@ mod tests {
         sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(storage.pool()).await.unwrap();
         storage.pool().close().await;
         let mut bytes = std::fs::read(&path).unwrap();
-        // 10 is a page of an index.
-        let page = bytes.chunks_mut(4_096).find(|page| page[0] == 10 && page.windows(11).any(|w| w == b"invoice:one"));
-        page.unwrap()[..100].fill(0);
+        let holds = |page: &[u8]| page.windows(11).any(|w| w == b"invoice:one");
+        change(bytes.chunks_mut(4_096).find(|page| page[0] == kind && holds(page)).unwrap());
         std::fs::write(&path, bytes).unwrap();
-
         let storage = SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
-        let shown = payment_records(&storage, "me", None, false).await.unwrap();
-        for words in ["The index", "is damaged", "OWNER-APPROVALS.md"] {
+        payment_records(&storage, "me", None, false).await.unwrap()
+    }
+
+    /// The index over the records is damaged and the records are whole: that is said,
+    /// with where to read how it is repaired. Also where the database does not notice
+    /// it by itself.
+    #[tokio::test]
+    async fn a_damaged_index_is_named() {
+        let unseen = |page: &mut [u8]| {
+            let at = page.windows(11).position(|w| w == b"invoice:one").unwrap();
+            page[at + 10] ^= 1;
+        };
+        for shown in [shown_after(10, |page| page[..100].fill(0)).await, shown_after(10, unseen).await] {
+            for words in ["The index", "is damaged", "OWNER-APPROVALS.md"] {
+                assert!(shown.contains(words), "{words}: {shown}");
+            }
+        }
+    }
+
+    /// The rows that are there can lie elsewhere: what is said is that none can be
+    /// added, and not that the index is damaged.
+    #[tokio::test]
+    async fn a_place_for_new_records_that_is_damaged_is_named() {
+        let shown = shown_after(13, |page| page[..100].fill(0)).await;
+        for words in ["New payment records cannot be written", "No invoice can be paid", "OWNER-APPROVALS.md"] {
             assert!(shown.contains(words), "{words}: {shown}");
         }
+        assert!(!shown.contains("The index"), "{shown}");
     }
 }

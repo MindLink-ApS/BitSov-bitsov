@@ -820,14 +820,30 @@ all, no payment is made; if that stays so after a restart, the database file its
 damaged and there is no repair for it here. If only a part of it cannot be read, the box
 goes by the rest: rows there are damaged rows as above, and a note of one invoice that
 cannot be read there gets another beside it, which counts for as long as that is so. If
-the index is damaged and the rows are whole, all of them are still read, and
-`konsensus repair payment-records` says so; new rows that belong on the bad part of the
-index are refused. To repair that, stop the node, keep a copy of the database, and write
-the rows into a new one: `sqlite3 <database> .dump | sqlite3 new.db`. If rows are damaged
-too, `new.db` stays empty and is of no use. Otherwise it can take the place of the
-database, with the same owner and permissions; move the `-wal` and `-shm` files of the
-old one away with it. If the part of a table that new rows go to
-is damaged, every payment is refused until the database is repaired.
+the index is damaged and the rows are whole, all of them are still read; new rows that
+belong on the bad part of the index are refused. On a box with few payments that is every
+new one. `konsensus repair payment-records` names a damaged index, also one the
+database does not notice by itself, and says whether new rows can be written. To repair the
+index, stop the node, keep a copy of the database, and write the rows into a new file. No
+file with the name `new.db` may be there before:
+
+```sh
+sqlite3 <database> .dump | sqlite3 -bail new.db
+sqlite3 new.db "PRAGMA integrity_check"
+for t in channel_open_operations outbox_operations messages; do
+  sqlite3 <database> "SELECT COUNT(*) FROM $t NOT INDEXED"
+  sqlite3 new.db "SELECT COUNT(*) FROM $t"
+done
+```
+
+Only if no command shows an error, the check says `ok` and both counts of each table are the
+same may `new.db` take the place of the database, with the same owner and permissions; move
+the `-wal` and `-shm` files of the old one away with it. If anything differs, do not use
+it: a record that is missing is an invoice the box could pay again. That is also so if rows
+are damaged too; `new.db` is then empty.
+
+If the part of the table that new rows go to is damaged, every payment is refused, and
+there is no repair here that keeps every record. Keep the database as it is.
 
 If the box stops after it wrote the hash down and before it is sure that the wallet
 was asked, that invoice stays refused with `payment_invoice_used`, although nothing

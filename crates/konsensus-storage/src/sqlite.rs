@@ -1275,9 +1275,26 @@ impl Storage for SqliteStorage {
         )
         .fetch_one(&self.pool).await.map_err(StorageError::from);
         match read {
-            Err(error) if error.is_damaged_page() => Ok(true),
-            read => read.map(|_| false),
-        }
+            Err(error) if error.is_damaged_page() => return Ok(true),
+            read => read?,
+        };
+        // What the index says can also be wrong without an error. That is only seen
+        // next to the rows, if those can be read.
+        let rows: Result<i64, _> = sqlx::query_scalar("SELECT COUNT(*) FROM channel_open_operations NOT INDEXED")
+            .fetch_one(&self.pool).await.map_err(StorageError::from);
+        match rows {
+            Err(error) if error.is_damaged_page() => return Ok(false),
+            rows => rows?,
+        };
+        let faults: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check(channel_open_operations)")
+            .fetch_all(&self.pool).await?;
+        Ok(faults.iter().any(|fault| fault.contains("sqlite_autoindex_channel_open_operations_1")))
+    }
+    async fn try_channel_open_operation(&self, id: &str) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT INTO channel_open_operations (operation_id, request_hash, state, request, created_at, updated_at) VALUES (?, '', 'pending', X'', 0, 0) ON CONFLICT(operation_id) DO NOTHING")
+            .bind(id).execute(&mut *tx).await?;
+        Ok(tx.rollback().await?)
     }
     async fn list_sent_payment_hashes(&self, sender: &str) -> Result<crate::SentPayments, StorageError> {
         let all = sqlx::query_scalar(

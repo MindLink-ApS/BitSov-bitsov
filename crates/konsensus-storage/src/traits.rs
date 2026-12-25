@@ -400,10 +400,14 @@ pub trait Storage: Send + Sync {
     async fn list_direct_payment_operations(&self) -> Result<crate::DirectPayments, StorageError> {
         Ok(crate::DirectPayments::default())
     }
-    /// Whether the index over the ids of this ledger cannot be read. Its rows still
-    /// can, without it.
+    /// Whether the index over the ids of this ledger is damaged, though its rows can be
+    /// read without it. Reads the whole ledger.
     async fn is_payment_index_damaged(&self) -> Result<bool, StorageError> {
         Ok(false)
+    }
+    /// Whether a row with this id could be written to this ledger now. None is.
+    async fn try_channel_open_operation(&self, _id: &str) -> Result<(), StorageError> {
+        Ok(())
     }
     /// Message operations that name `payment_hash` as their own payment or as
     /// their admission's.
