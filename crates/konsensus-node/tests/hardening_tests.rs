@@ -25,6 +25,7 @@ fn setup_content_server(
         max_file_size,
         cache_seconds: 300,
         site_name: "Test Node".to_string(),
+        surf: None,
     };
     let server = ContentServer::new(config).unwrap();
     (server, dir)
@@ -165,6 +166,7 @@ fn content_server_binary_file_rejected_from_manifest() {
         max_file_size: 1024 * 1024,
         cache_seconds: 300,
         site_name: "Test".into(),
+        surf: None,
     };
     let server = ContentServer::new(config).unwrap();
     let manifest = server.build_manifest(850_000, 25);
@@ -247,6 +249,7 @@ fn content_server_max_size_boundary() {
         max_file_size: 512,
         cache_seconds: 300,
         site_name: "Test".into(),
+        surf: None,
     };
     let server = ContentServer::new(config).unwrap();
 
@@ -298,6 +301,7 @@ fn content_server_nonexistent_content_dir_created() {
         max_file_size: 1024,
         cache_seconds: 300,
         site_name: "Test".into(),
+        surf: None,
     };
     let server = ContentServer::new(config).unwrap();
 
@@ -315,6 +319,7 @@ fn content_server_empty_manifest() {
         max_file_size: 1024,
         cache_seconds: 300,
         site_name: "Test".into(),
+        surf: None,
     };
     let server = ContentServer::new(config).unwrap();
 
@@ -361,6 +366,7 @@ fn content_server_cache_seconds_from_config() {
         max_file_size: 1024 * 1024,
         cache_seconds: 3600,
         site_name: "Test".into(),
+        surf: None,
     };
     let server = ContentServer::new(config).unwrap();
 

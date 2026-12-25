@@ -77,6 +77,7 @@ async fn sovereign_browser_page_request_response() {
         max_file_size: 4 * 1024 * 1024,
         cache_seconds: 300,
         site_name: "Test Node".to_string(),
+        surf: None,
     };
     let content_server = ContentServer::new(cs_config).expect("create content server");
 
