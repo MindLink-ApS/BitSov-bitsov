@@ -390,6 +390,23 @@ impl Wallet {
 		}
 	}
 
+	/// Coins a channel's funding may not spend: those our own transactions hold, and an
+	/// unconfirmed deposit from someone else. `trusted_spendable` does not count that one
+	/// either: its sender can still replace it, and a funding on top of it goes with it.
+	/// Our own unconfirmed change stays usable, as in that balance.
+	fn funding_unspendable(&self, wallet: &PersistedWallet<KVStoreWalletPersister>) -> Vec<bitcoin::OutPoint> {
+		let mut unspendable = self.local_spends.lock().unwrap().unavailable();
+		unspendable.extend(
+			wallet
+				.list_unspent()
+				.filter(|coin| {
+					coin.keychain != KeychainKind::Internal && coin.chain_position.is_unconfirmed()
+				})
+				.map(|coin| coin.outpoint),
+		);
+		unspendable
+	}
+
 	/// The fee of a channel's funding transaction at `fee_rate`. Every funding script is a
 	/// P2WSH, so the size does not depend on the peer, and [`Self::create_funding_with_policy`]
 	/// picks the same coins. It differs from the fee paid later only if the wallet's coins change
@@ -401,9 +418,9 @@ impl Wallet {
 		fee_rate: FeeRate,
 	) -> Result<u64, Error> {
 		let mut locked_wallet = self.inner.lock().unwrap();
-		let unavailable = self.local_spends.lock().unwrap().unavailable();
+		let unspendable = self.funding_unspendable(&locked_wallet);
 		let mut tx_builder = locked_wallet.build_tx().coin_selection(FUNDING_COINS);
-		tx_builder.unspendable(unavailable);
+		tx_builder.unspendable(unspendable);
 		let script = ScriptBuf::new().to_p2wsh();
 		tx_builder.add_recipient(script, Amount::from_sat(amount_sats)).fee_rate(fee_rate);
 		let psbt = tx_builder.finish()?;
@@ -421,9 +438,9 @@ impl Wallet {
 		locktime: LockTime,
 	) -> Result<Transaction, Error> {
 		let mut locked_wallet = self.inner.lock().unwrap();
-		let unavailable = self.local_spends.lock().unwrap().unavailable();
+		let unspendable = self.funding_unspendable(&locked_wallet);
 		let mut tx_builder = locked_wallet.build_tx().coin_selection(FUNDING_COINS);
-		tx_builder.unspendable(unavailable);
+		tx_builder.unspendable(unspendable);
 
 		tx_builder.add_recipient(output_script, amount).fee_rate(fee_rate).nlocktime(locktime);
 

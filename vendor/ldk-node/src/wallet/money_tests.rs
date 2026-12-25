@@ -2666,6 +2666,56 @@ fn the_early_funding_fee_is_the_fee_of_the_transaction_built() {
 	assert_eq!(node.wallet.inner.lock().unwrap().calculate_fee(&tx).unwrap().to_sat(), fee);
 }
 
+/// A deposit from someone else that is not confirmed is not in the balance a channel open
+/// is checked against, so the funding does not spend it either, although it is the largest
+/// coin: its sender can still replace it. Our own unconfirmed change is in both.
+#[test]
+fn a_channel_is_funded_only_with_coins_the_spendable_balance_counts() {
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund_coins(&node.wallet, &[150_000]);
+	let receive = |keychain: KeychainKind, sats: u64, seed: u8| {
+		let mut wallet = node.wallet.inner.lock().unwrap();
+		let script_pubkey = wallet.reveal_next_address(keychain).script_pubkey();
+		let tx = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![TxIn {
+				previous_output: OutPoint { txid: Txid::from_byte_array([seed; 32]), vout: 0 },
+				..Default::default()
+			}],
+			output: vec![TxOut { value: Amount::from_sat(sats), script_pubkey }],
+		};
+		let coin = OutPoint { txid: tx.compute_txid(), vout: 0 };
+		wallet.apply_unconfirmed_txs([(tx, 1)]);
+		coin
+	};
+	let deposit = receive(KeychainKind::External, 2_000_000, 43);
+	assert_eq!(node.wallet.get_spendable_amount_sats(0).unwrap(), 150_000);
+
+	let rate = FeeRate::from_sat_per_kwu(2_500);
+	let build = |amount: u64| {
+		let shown = node.wallet.funding_fee_sats(amount, rate)?;
+		let tx = node.wallet.create_funding_with_policy(
+			ScriptBuf::new().to_p2wsh(),
+			Amount::from_sat(amount),
+			rate,
+			Some(shown),
+			LockTime::ZERO,
+		)?;
+		let fee = node.wallet.inner.lock().unwrap().calculate_fee(&tx).unwrap().to_sat();
+		assert_eq!(fee, shown, "the fee shown is the fee built");
+		Ok::<_, Error>(tx)
+	};
+	assert!(build(200_000).is_err(), "more than the balance counts is refused");
+	let change = receive(KeychainKind::Internal, 300_000, 44);
+	assert_eq!(node.wallet.get_spendable_amount_sats(0).unwrap(), 450_000);
+	let tx = build(400_000).expect("the confirmed coin and our own change");
+	let spent: Vec<_> = tx.input.iter().map(|input| input.previous_output).collect();
+	assert!(!spent.contains(&deposit), "the unconfirmed deposit is not spent: {spent:?}");
+	assert!(spent.len() == 2 && spent.contains(&change), "{spent:?}");
+}
+
 #[test]
 fn funding_quotes_and_channel_policies_are_independent() {
 	use crate::funding::FundingPriority;

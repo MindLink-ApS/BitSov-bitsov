@@ -54,6 +54,8 @@ also live on the corresponding GitHub pre-release pages.
   asked. See `docs/PAID_SEND_CAPS.md`.
 - A channel open whose fee is above the `max_funding_fee_sats` you named is refused
   before the peer is dialed. Before, the peer was dialed first.
+- A channel is no longer funded from an unconfirmed deposit that someone else sent, as
+  its sender can still replace it. The spendable balance never counted it.
 - Only the organizer's own node can send or change a calendar event. Before, any node
   that knew an event's id could replace its attendee list, and the organizer's next
   update paid the new names. Such a message is refused with `calendar_not_organizer`.
