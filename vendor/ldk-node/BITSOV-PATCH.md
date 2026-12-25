@@ -1160,6 +1160,10 @@ with a single source, and a node without such a transport, sync as before.
   is tried again and fails does not make the other one new each time. If a failed
   attempt moved the wallet's best block, the next source has to know that block,
   also the last one.
+- The first scan of a restored wallet on the owner's console
+  (`cooperative_close_only`) with a single source waits out an HTTP 429 and asks the
+  same again (`Patient`), for at most 30 minutes in a row and 12 hours in all. One
+  refused request used to throw away the whole scan. A running node does not wait.
 - `funding_present`: false only if every configured source answers 404. One that
   does not answer, or may not be asked, leaves the result unknown, and so does
   having none to ask. Its callers free reserved inputs, drop the balance of a

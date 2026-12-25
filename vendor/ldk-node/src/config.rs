@@ -90,6 +90,10 @@ pub(crate) const BDK_WALLET_SYNC_TIMEOUT_SECS: u64 = 20;
 // For each 1,000 addresses of the gap.
 pub(crate) const RESTORED_WALLET_SCAN_TIMEOUT_SECS: u64 = 30 * 60;
 
+// The same when the owner's console waits for nothing else: a public server lets some
+// hundred requests through and then none for minutes, again and again.
+pub(crate) const PATIENT_WALLET_SCAN_TIMEOUT_SECS: u64 = 12 * 60 * 60;
+
 // The timeout after which we abort a wallet syncing operation.
 pub(crate) const LDK_WALLET_SYNC_TIMEOUT_SECS: u64 = 10;
 
@@ -240,9 +244,15 @@ pub struct Config {
 }
 
 impl Config {
+	/// Whether the first scan waits while a source takes no more requests, and goes on
+	/// where it was. Not on a running node, whose channels need the same sync loop.
+	pub(crate) fn patient_scan(&self) -> bool {
+		self.restored_wallet_gap.is_some() && self.cooperative_close_only
+	}
 	/// Unused addresses in a row that end the first scan, and its time limit.
 	pub(crate) fn first_scan(&self) -> (usize, u64) {
 		match self.restored_wallet_gap {
+			Some(gap) if self.patient_scan() => (gap, PATIENT_WALLET_SCAN_TIMEOUT_SECS),
 			Some(gap) => {
 				let thousands = (gap as u64).div_ceil(1000).max(1);
 				(gap, thousands * RESTORED_WALLET_SCAN_TIMEOUT_SECS)

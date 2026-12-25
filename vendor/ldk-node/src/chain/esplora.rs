@@ -43,6 +43,55 @@ struct CompletedSync {
 	best: Option<BestBlock>,
 }
 
+/// Pauses in a row for one request. A server's own pause is five minutes at most.
+const MOST_WAITING: Duration = Duration::from_secs(30 * 60);
+
+/// Asks the same again after the pause that a source wants.
+#[derive(Debug)]
+struct Patient {
+	inner: Arc<dyn esplora_client::r#async::HttpTransport>,
+	/// Knows the pause if `inner` does not.
+	delay: Option<Arc<super::rate_limit::RateLimitedTransport>>,
+}
+impl esplora_client::r#async::HttpTransport for Patient {
+	fn redact_errors(&self) -> bool {
+		self.inner.redact_errors()
+	}
+	fn rate_limit_failure(&self) -> Option<super::sync_health::ChainSyncFailure> {
+		self.inner.rate_limit_failure()
+	}
+	fn retry_delay(&self) -> Duration {
+		self.delay.as_ref().map_or_else(|| self.inner.retry_delay(), |own| own.retry_delay())
+	}
+	fn execute(
+		&self, mut request: reqwest::RequestBuilder,
+	) -> std::pin::Pin<
+		Box<
+			dyn std::future::Future<Output = Result<reqwest::Response, esplora_client::Error>>
+				+ Send
+				+ '_,
+		>,
+	> {
+		Box::pin(async move {
+			let mut waited = Duration::ZERO;
+			loop {
+				let again = request.try_clone();
+				let answer = self.inner.execute(request).await;
+				let limited = matches!(&answer, Err(esplora_client::Error::HttpResponse { status: 429, .. }))
+					|| answer.as_ref().is_ok_and(|a| a.status().as_u16() == 429);
+				let Some(next) = again.filter(|_| limited && waited < MOST_WAITING) else {
+					return answer;
+				};
+				request = next;
+				// Zero while another request asks whether the pause is over.
+				let delay = self.retry_delay().max(Duration::from_secs(1));
+				waited += delay;
+				tokio::time::sleep(delay).await;
+			}
+		})
+	}
+}
+
 pub(super) struct EsploraChainSource {
     live_transport: Option<Arc<dyn esplora_client::r#async::HttpTransport>>,
 	pub(super) sync_config: EsploraSyncConfig,
@@ -375,9 +424,10 @@ impl EsploraChainSource {
 		} else {
 			let (gap, timeout_secs) = self.config.first_scan();
 			let full_scan_request = onchain_wallet.get_full_scan_request();
+			let client = self.scan_client();
 			let wallet_sync_timeout_fut = tokio::time::timeout(
 				Duration::from_secs(timeout_secs),
-				self.esplora_client.full_scan(
+				client.full_scan(
 					full_scan_request,
 					gap,
 					BDK_CLIENT_CONCURRENCY,
@@ -385,6 +435,23 @@ impl EsploraChainSource {
 			);
 			get_and_apply_wallet_update!(wallet_sync_timeout_fut)
 		}
+	}
+
+	/// The client for a first scan. With a single source there is no other to go to, so
+	/// a pause that it asks for is waited out: one refused request in thousands would
+	/// else throw away the whole scan, which begins again and meets the same limit.
+	fn scan_client(&self) -> EsploraAsyncClient {
+		let several = self.live_transport.as_ref().is_some_and(|t| t.configured() > 1);
+		if several || !self.config.patient_scan() {
+			return self.esplora_client.clone();
+		}
+		let own = Arc::clone(&self.rate_limit);
+		let (inner, delay): (Arc<dyn esplora_client::r#async::HttpTransport>, _) =
+			match self.live_transport.clone() {
+				Some(live) => (live, None),
+				None => (Arc::clone(&own) as _, Some(own)),
+			};
+		self.esplora_client.clone().with_transport(Arc::new(Patient { inner, delay }))
 	}
 
 	pub(super) async fn sync_lightning_wallet(
@@ -1143,6 +1210,10 @@ mod bitsov_two_source_tests {
 		servers: [Mutex<Server>; 2],
 		first_failed: std::sync::atomic::AtomicBool,
 		banned: [std::sync::atomic::AtomicBool; 2],
+		/// There is only the first one.
+		alone: std::sync::atomic::AtomicBool,
+		/// Answers this many requests, then once "too many requests".
+		pause_after: Mutex<Option<usize>>,
 		/// Requests that named no source.
 		unbound: std::sync::atomic::AtomicUsize,
 	}
@@ -1167,9 +1238,10 @@ mod bitsov_two_source_tests {
 		fn sources(&self) -> Vec<usize> {
 			let mut sources = if self.first_failed.load(std::sync::atomic::Ordering::SeqCst) { vec![1, 0] } else { vec![0, 1] };
 			sources.retain(|source| !self.banned[*source].load(std::sync::atomic::Ordering::SeqCst));
+			sources.retain(|source| *source < self.configured());
 			sources
 		}
-		fn configured(&self) -> usize { 2 }
+		fn configured(&self) -> usize { if self.alone.load(std::sync::atomic::Ordering::SeqCst) { 1 } else { 2 } }
 		fn wrong_network(&self, source: usize) {
 			self.banned[source].store(true, std::sync::atomic::Ordering::SeqCst);
 		}
@@ -1183,6 +1255,11 @@ mod bitsov_two_source_tests {
 			});
 			Box::pin(async move {
 				let path = request.build().unwrap().url().path().trim_start_matches("/api/").to_owned();
+				let left = self.pause_after.lock().unwrap().take();
+				if left == Some(0) {
+					return Err(esplora_client::Error::HttpResponse { status: 429, message: "test".into() });
+				}
+				*self.pause_after.lock().unwrap() = left.map(|left| left - 1);
 				let mut server = self.servers[source].lock().unwrap();
 				server.asked.push(path.clone());
 				match &mut server.left {
@@ -1273,13 +1350,17 @@ mod bitsov_two_source_tests {
 		}
 		/// The same words every time; `gap` as `recover` sets it.
 		fn open(dir: tempfile::TempDir, gap: Option<usize>, first: Vec<Header>, second: Vec<Header>) -> Self {
+			Self::with(dir, Config { restored_wallet_gap: gap, ..Default::default() }, first, second)
+		}
+		fn with(dir: tempfile::TempDir, config: Config, first: Vec<Header>, second: Vec<Header>) -> Self {
 			let two = Arc::new(Two {
 				servers: [first, second].map(|headers| Mutex::new(Server { headers, ..Default::default() })),
 				first_failed: false.into(),
 				banned: Default::default(),
+				alone: false.into(),
+				pause_after: None.into(),
 				unbound: 0.into(),
 			});
-			let config = Config { restored_wallet_gap: gap, ..Default::default() };
 			let mut builder = crate::Builder::from_config(config);
 			builder.set_entropy_seed_bytes([73; 64]);
 			builder.set_storage_dir_path(dir.path().to_str().unwrap().to_owned());
@@ -1414,10 +1495,38 @@ mod bitsov_two_source_tests {
 		}
 	}
 
+	/// One source, which wants a pause in the middle of the wide scan.
+	async fn paused_scan(console: bool) -> (Result<(), Error>, Fixture) {
+		let coin = coin_at_400();
+		let config = Config { restored_wallet_gap: Some(1000), cooperative_close_only: console, ..Default::default() };
+		let f = Fixture::with(tempfile::tempdir().unwrap(), config, headers(8, 0), headers(8, 0));
+		f.two.servers[0].lock().unwrap().tx = Some(coin);
+		f.two.alone.store(true, std::sync::atomic::Ordering::SeqCst);
+		*f.two.pause_after.lock().unwrap() = Some(1_200);
+		(f.onchain().await, f)
+	}
+
+	#[tokio::test]
+	async fn a_wide_look_goes_on_where_it_was_after_a_pause_that_the_source_wants() {
+		let (result, f) = paused_scan(true).await;
+		result.unwrap();
+		assert_eq!(f.shown(), 50_000);
+		let mut asked = f.two.asked(0);
+		asked.retain(|path| path.starts_with("scripthash"));
+		let all = asked.len();
+		asked.sort();
+		asked.dedup();
+		assert!(all >= 2_000 && asked.len() == all, "{all} requests for {} addresses", asked.len());
+		// A running node does not wait: its channels need the same loop.
+		assert!(paused_scan(false).await.0.is_err());
+	}
+
 	#[test]
 	fn a_wider_look_has_more_time() {
 		let secs = |gap| Config { restored_wallet_gap: gap, ..Default::default() }.first_scan().1;
 		assert_eq!((secs(None), secs(Some(1000)), secs(Some(4000))), (20, 1800, 7200));
+		let console = Config { restored_wallet_gap: Some(1000), cooperative_close_only: true, ..Default::default() };
+		assert_eq!(console.first_scan(), (1000, 43_200));
 	}
 
 	#[tokio::test]

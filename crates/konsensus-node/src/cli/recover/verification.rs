@@ -65,7 +65,7 @@ pub(super) async fn run(
     Ok(())
 }
 
-const NOT_READ: &str = "the wallet of this box could not be read to the end, so no amount is shown. No money is lost. Run the same command again: it begins this reading again";
+const NOT_READ: &str = "the wallet of this box could not be read to the end, so no amount is shown. No money is lost. If you run the same command again, it begins this reading again. A Bitcoin Core or your own Electrum server as chain source reads it much faster. To send the money out without this wallet: `konsensus recover --confirm --send-everything-to ADDRESS`";
 
 /// The wallet with all its money, or an error: nothing after this may go on with
 /// an amount that is too low.
