@@ -581,6 +581,9 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         }
         Ok(read)
     }
+    async fn is_payment_index_damaged(&self) -> Result<bool, StorageError> {
+        self.inner.is_payment_index_damaged().await
+    }
     async fn list_sent_payment_hashes(&self, sender: &str) -> Result<crate::SentPayments, StorageError> {
         self.inner.list_sent_payment_hashes(sender).await
     }

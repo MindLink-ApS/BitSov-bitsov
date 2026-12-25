@@ -813,17 +813,20 @@ database back: it does not know what the box has paid since.
 The list of the invoices from before is kept twice, in the database and in the file
 `invoices-read-from-before.json` in the data folder, and is made again from the records if
 both are damaged. If the note of one invoice (`invoice:<payment hash>`) is damaged,
-only that invoice is held back. What the wallet knows of it is still told, and if it knows
-nothing the payment ends as `unknown` by the blocks. If the database does not answer at
+only that invoice is held back. That its payment is on its way or arrived is still told. A
+failure is not, because it can be the one of an earlier try: like a payment the wallet
+knows nothing of, it is held, ends as `unknown` by the blocks and then counts as spent. If the database does not answer at
 all, no payment is made; if that stays so after a restart, the database file itself is
 damaged and there is no repair for it here. If only a part of it cannot be read, the box
 goes by the rest: rows there are damaged rows as above, and a note of one invoice that
-can be neither read nor moved gets another beside it. If the index is damaged and the
-rows are whole, all of them are still read; new rows that belong on the bad part of the
-index are refused. To repair that, stop the node, keep a copy of the database, and run
-`sqlite3 <database> "VACUUM INTO 'new.db'"`. Only if that ends without an error does
-`new.db` hold everything and can take the place of the database (move the `-wal` and
-`-shm` files beside the old one away with it). If the part of a table that new rows go to
+cannot be read there gets another beside it, which counts for as long as that is so. If
+the index is damaged and the rows are whole, all of them are still read, and
+`konsensus repair payment-records` says so; new rows that belong on the bad part of the
+index are refused. To repair that, stop the node, keep a copy of the database, and write
+the rows into a new one: `sqlite3 <database> .dump | sqlite3 new.db`. If rows are damaged
+too, `new.db` stays empty and is of no use. Otherwise it can take the place of the
+database, with the same owner and permissions; move the `-wal` and `-shm` files of the
+old one away with it. If the part of a table that new rows go to
 is damaged, every payment is refused until the database is repaired.
 
 If the box stops after it wrote the hash down and before it is sure that the wallet

@@ -1114,3 +1114,129 @@ async fn the_file_with_the_list_does_not_speak_for_another_database() {
     names.start_again(true).await;
     assert!(names.fx.state.storage.get_channel_open_operation(LIST[0]).await.unwrap().is_some());
 }
+
+/// A paired app's message is paid and its answer is lost. Then the part of the index
+/// over the ledger's ids that holds its claim is spoiled; the claim itself is whole.
+/// With `more`, the ids that begin with `beside:` belong on another part of the index.
+struct OpenMessage {
+    names: Names,
+    blocks: Arc<Blocks>,
+    hash: String,
+    operation: String,
+    pool: sqlx::SqlitePool,
+    _dir: tempfile::TempDir,
+}
+
+impl OpenMessage {
+    async fn with_a_spoiled_index(more: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("box.db");
+        let sqlite = konsensus_storage::SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+        let pool = sqlite.pool().clone();
+        let mut names = Names::on(Arc::new(sqlite)).await;
+        let blocks = Arc::new(Blocks::default());
+        names.fx.state = Arc::new(AppState { chain: blocks.clone(), ..(*names.fx.state).clone() });
+        let token = names.fx.grant(None, GrantTerms::new(100_000)).await;
+        names.next_invoice();
+        let (hash, operation) = (names.hash(), id());
+        names.fx.wallet.set(UNKNOWN);
+        let body = json!({"recipient": names.fx.peer.to_hex(), "kind": 0, "plaintext": "hello", "operation_id": operation, "max_total_msat": 9_000, "wait_ack_ms": 0});
+        names.fx.call("POST", "/api/v1/messages/compose", Some(body), Some(&token)).await;
+        assert_eq!(names.fx.wallet.money(), 1);
+        fill_the_ledger(&pool).await;
+        for n in 0..if more { 40 } else { 0 } {
+            sqlx::query("INSERT INTO channel_open_operations VALUES (?, '', 'pending', X'00', NULL, NULL, 1, 1)")
+                .bind(format!("channel:{n:0400}")).execute(&pool).await.unwrap();
+        }
+        let sqlite = spoil(&path, pool, 10, &format!("invoice:{hash}")).await;
+        let pool = sqlite.pool().clone();
+        names.go_on_with(sqlite).await;
+        names.fx.wallet.outgoing.lock().unwrap().clear();
+        Self { names, blocks, hash, operation, pool, _dir: dir }
+    }
+
+    async fn sweep(&self) -> (konsensus_storage::OutboxOperation, bool, u64) {
+        let state = &self.names.fx.state;
+        konsensus_api::handlers::messages::reconcile_operations(state).await.unwrap();
+        let op = state.storage.get_outbox_operation(&self.operation).await.unwrap().unwrap();
+        let budget = self.names.fx.service.reload_from_disk().unwrap().grants[0].budget.clone().unwrap();
+        (op, budget.pending.is_empty(), budget.used_msat)
+    }
+
+    async fn stand_ins(&self) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM channel_open_operations NOT INDEXED WHERE operation_id LIKE 'beside:%' OR operation_id LIKE 'retired:%'")
+            .fetch_one(&self.pool).await.unwrap()
+    }
+}
+
+/// A failure that the wallet has proven is told at once, and nothing stays held.
+#[tokio::test]
+async fn with_a_spoiled_index_a_failed_message_is_still_told_as_failed() {
+    for more in [true, false] {
+        let open = OpenMessage::with_a_spoiled_index(more).await;
+        open.names.fx.wallet.outgoing.lock().unwrap().insert(open.hash.clone(), 1_000);
+        open.names.fx.wallet.set(FAILED);
+        let (op, free, used) = open.sweep().await;
+        assert_eq!((op.state.as_str(), free, used), ("released", true, 0), "beside: elsewhere: {more}");
+        assert_eq!(open.stand_ins().await, 0, "beside: elsewhere: {more}");
+    }
+}
+
+/// One that the wallet knows nothing of ends by the blocks, also where a stand-in for
+/// its claim would belong on the spoiled part too.
+#[tokio::test]
+async fn with_a_spoiled_index_a_lost_message_still_ends() {
+    let open = OpenMessage::with_a_spoiled_index(false).await;
+    for (passed, over) in [(0, false), (2_015, false), (2_016, true)] {
+        open.blocks.0.store(passed, Ordering::SeqCst);
+        let (op, free, _) = open.sweep().await;
+        assert_eq!((op.last_error.as_deref().is_some_and(|e| e.contains("counts as spent")), free), (over, over), "{passed} blocks");
+    }
+    assert_eq!(open.stand_ins().await, 0);
+}
+
+/// A new invoice whose claim belongs on the spoiled part cannot be claimed, so it is
+/// not paid. It was never paid either, and that is not what its sender is told.
+#[tokio::test]
+async fn with_a_spoiled_index_a_new_invoice_is_not_called_used() {
+    let open = OpenMessage::with_a_spoiled_index(true).await;
+    open.names.fx.wallet.set(SETTLE);
+    open.names.next_invoice();
+    for (_, body) in [open.names.message(&id()).await, open.names.pay("next").await] {
+        assert_eq!(body["reason"], "payment_records_unreadable", "{body}");
+    }
+    assert_eq!((open.names.fx.wallet.money(), open.stand_ins().await), (1, 0));
+}
+
+/// The disk fails at a claim for a moment, three reads long, and then reads it again.
+/// The claim is still what it was: the failure the wallet names ends the message.
+#[tokio::test]
+async fn a_claim_that_can_be_read_again_is_not_replaced() {
+    use konsensus_storage::Storage as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("other.db");
+    let other = konsensus_storage::SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+    let pool = other.pool().clone();
+    assert!(other.insert_channel_open_operation(&konsensus_storage::ChannelOpenOperation::pending("bad".into(), "zzzz".into(), vec![])).await.unwrap());
+    let other = spoil(&path, pool, 13, "badzzzz").await;
+
+    let storage = Arc::new(MemStorage::new());
+    let names = Names::on(storage.clone()).await;
+    names.next_invoice();
+    names.fx.wallet.set(UNKNOWN);
+    let operation = id();
+    names.message(&operation).await;
+    assert_eq!(names.fx.wallet.money(), 1);
+    names.fx.wallet.set(FAILED);
+    for _ in 0..3 {
+        let error = other.get_channel_open_operation("bad").await.unwrap_err();
+        assert!(error.is_damaged_page(), "{error}");
+        storage.fail_claim_gets.lock().unwrap().push(error);
+    }
+    for _ in 0..2 {
+        konsensus_api::handlers::messages::reconcile_operations(&names.fx.state).await.unwrap();
+    }
+    assert!(storage.fail_claim_gets.lock().unwrap().is_empty());
+    let op = storage.get_outbox_operation(&operation).await.unwrap().unwrap();
+    assert_eq!(op.state, "released", "{:?}", op.last_error);
+}

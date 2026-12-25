@@ -70,6 +70,8 @@ pub struct MemStorage {
     pub outbox_dispatch_gate: Mutex<Option<Arc<PeerWriteGate>>>,
     pub call_offer_dispatch_gate: Mutex<Option<Arc<PeerWriteGate>>>,
     pub fail_call_get_for: Mutex<Option<String>>,
+    /// What the next reads of an invoice's claim fail with, one after the other.
+    pub fail_claim_gets: Mutex<Vec<StorageError>>,
     pub fail_call_put_for: Mutex<Option<String>>,
     /// The next write of this call lands, but reports a failure (a lost acknowledgement).
     pub lose_call_put_ack_for: Mutex<Option<String>>,
@@ -138,6 +140,7 @@ impl MemStorage {
             outbox_dispatch_gate: Mutex::new(None),
             call_offer_dispatch_gate: Mutex::new(None),
             fail_call_get_for: Mutex::new(None),
+            fail_claim_gets: Mutex::new(Vec::new()),
             fail_call_put_for: Mutex::new(None),
             lose_call_put_ack_for: Mutex::new(None),
             outbox_read_hook: Mutex::new(None),
@@ -373,6 +376,11 @@ impl Storage for MemStorage {
         &self,
         id: &str,
     ) -> Result<Option<konsensus_storage::ChannelOpenOperation>, StorageError> {
+        if id.starts_with("invoice:") {
+            if let Some(error) = self.fail_claim_gets.lock().unwrap().pop() {
+                return Err(error);
+            }
+        }
         Ok(self.operations.lock().unwrap().get(id).cloned())
     }
     async fn resolve_channel_open_operation(
