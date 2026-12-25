@@ -10,7 +10,7 @@ pub use journal::{
 };
 use konsensus_chain::recovery::{ChainTransaction, RecoveryChain};
 use konsensus_recovery::{BackupIndex, FoundOutput, RecoveryError, RecoveryKeys, RecoveryScript};
-pub use last_test::LastTest;
+pub use last_test::{LastTest, Store};
 use std::borrow::Cow;
 pub use wallet::{
     onchain_money, show_restored_coins, Keep, Leaving, OnchainMoney, Send, TooSmall,

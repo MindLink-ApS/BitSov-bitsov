@@ -3,7 +3,7 @@ use konsensus_chain::recovery::{ChainTransaction, RecoveryChain};
 use konsensus_core::traits::chain::ChainError;
 use konsensus_lightning::{
     move_home::Plan,
-    recover::{self, Fate, Job, Keep, Late, Leaving, Progress, Send, TooSmall},
+    recover::{self, Fate, Job, Keep, Late, Leaving, Progress, Send, Store, TooSmall},
 };
 use konsensus_recovery::{FoundOutput, RecoveryError, RecoveryKeys, RecoveryScript, Scanner};
 use std::sync::Mutex;
@@ -954,7 +954,7 @@ async fn leaving_sends_every_coin_once_without_a_hub() {
         .contains("already authorized"));
     assert!(matches!(
         step(&mut job, &chain, &other).await,
-        Leaving::Empty { too_small, kept: 0 } if too_small == TooSmall::default()
+        Leaving::Empty { too_small, kept: 0, store: 0 } if too_small == TooSmall::default()
     ));
     // Money that arrives later is a new send with its own consent.
     chain
@@ -1138,6 +1138,7 @@ async fn leaving_says_what_stays_and_waits_for_what_comes() {
                 sats: 1_200
             },
             kept: 0,
+            store: 0,
         }
     ));
 }
@@ -1234,7 +1235,7 @@ async fn leaving_takes_closed_channel_money_that_nobody_has_swept() {
     }
     assert!(matches!(
         step(&mut job, &chain, &home).await,
-        Leaving::Empty { too_small, kept: 0 } if too_small == TooSmall::default()
+        Leaving::Empty { too_small, kept: 0, store: 0 } if too_small == TooSmall::default()
     ));
     assert!(matches!(
         job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
@@ -1256,6 +1257,7 @@ async fn channel_money_too_small_or_too_new_is_named_not_forgotten() {
                 sats: 3_000
             },
             kept: 0,
+            store: 0,
         }
     ));
     chain.outputs.lock().unwrap()[0].confirmations = 0;
@@ -2536,4 +2538,243 @@ async fn every_refused_sweep_can_get_a_higher_fee_while_another_confirms() {
         assert_eq!(inputs[0].outpoint, coin);
         job.approve(&chain, sweep, inputs).await.unwrap();
     }
+}
+
+/// What a send left in this box, once it is in a block.
+fn came_back(chain: &Chain, send: &Send) -> FoundOutput {
+    let coin = FoundOutput {
+        outpoint: OutPoint::new(send.sweep.tx().unwrap().compute_txid(), 1),
+        txout: send.kept.clone().unwrap(),
+        confirmations: 6,
+    };
+    chain.outputs.lock().unwrap().push(coin.clone());
+    coin
+}
+
+#[tokio::test]
+async fn money_kept_on_an_address_far_out_is_found_and_sent_later() {
+    // An old box. The next address that its store gives out is beyond the first
+    // thousand, and once this coin is gone no other one is far out.
+    let home = to(HOME, 2);
+    let (dir, chain, mut job) = no_hub(vec![wallet_coin(0, 820, 1_000_000, 6)]);
+    let far = wallet_coin(0, 1_021, 1, 1).txout.script_pubkey;
+    job.keep_for_close(Some(Keep {
+        address: bitcoin::Address::from_script(&far, bitcoin::Network::Regtest).unwrap(),
+        ..keep(25_000)
+    }));
+    let send = approve_only(&mut job, &chain, &home).await;
+    waiting(&mut job, &chain, &home).await;
+    confirm(&chain, 6);
+    let kept = came_back(&chain, &send);
+    let end = step(&mut job, &chain, &home).await;
+    assert!(
+        matches!(end, Leaving::Empty { kept: 25_000, .. }),
+        "{end:?}"
+    );
+    // A later run, and no close can come any more.
+    drop(job);
+    let mut job = Job::resume(dir.path()).unwrap().unwrap();
+    let last = only(step(&mut job, &chain, &home).await);
+    assert_eq!(last.inputs, vec![kept]);
+}
+
+#[tokio::test]
+async fn channel_money_leaves_the_fee_of_a_close_when_the_wallet_has_too_little() {
+    let home = to(HOME, 2);
+    for wallet in [vec![], vec![wallet_coin(0, 0, 8_000, 6)]] {
+        let (_dir, chain, mut job) = no_hub(wallet);
+        another_close(&chain, 9, 300_000, 6);
+        job.keep_for_close(Some(keep(25_000)));
+        let send = approve_only(&mut job, &chain, &home).await;
+        assert!(send.channel_money);
+        let kept = send.kept.clone().expect("the fee of a close stays");
+        assert_eq!(kept.value.to_sat(), 25_000);
+        let sats = send.sats(&home).unwrap();
+        assert_eq!(sats + 25_000 + send.sweep.fee_sats, 300_000);
+        let weight = send.sweep.tx().unwrap().weight().to_wu();
+        assert!(send.sweep.fee_sats >= (2 * weight).div_ceil(4));
+        waiting(&mut job, &chain, &home).await;
+        assert_eq!(chain.sent.lock().unwrap().len(), 1);
+    }
+    // Too little for both: all of it goes, and the console says what is missing.
+    let (_dir, chain, mut job) = no_hub(vec![]);
+    another_close(&chain, 9, 20_000, 6);
+    job.keep_for_close(Some(keep(25_000)));
+    assert!(only(step(&mut job, &chain, &home).await).kept.is_none());
+}
+
+#[tokio::test]
+async fn a_refused_send_of_a_coin_far_out_can_still_get_a_higher_fee() {
+    let coins = [
+        wallet_coin(0, 600, 30_000, 6),
+        wallet_coin(0, 1_500, 90_000, 6),
+    ];
+    let (_dir, chain, mut job) = no_hub(coins.to_vec());
+    job.keep_for_close(Some(keep(25_000)));
+    set(&chain.refuses);
+    let send = approve_only(&mut job, &chain, &to(HOME, 2)).await;
+    assert_eq!(send.inputs, vec![coins[1].clone()]);
+    // The kept coin paid for a close. It was the one that made the look wide.
+    taken_by_another(&chain, &coins[0]);
+    let (offer, _) = job
+        .advance_leaving(&chain, &WALLET, &channel_keys(), &to(HOME, 50))
+        .await
+        .expect("one that cannot be offered again must not end the run");
+    assert_eq!(only(offer).inputs, vec![coins[1].clone()]);
+}
+
+#[tokio::test]
+async fn a_send_that_no_source_takes_does_not_lock_the_fee_of_a_close() {
+    let (_dir, chain, mut job) = no_hub(vec![wallet_coin(0, 0, 300_000, 6)]);
+    let home = to(HOME, 2);
+    set(&chain.refuses);
+    approve_only(&mut job, &chain, &home).await;
+    assert_eq!(job.promised().len(), 1, "nobody has said no yet");
+    waiting(&mut job, &chain, &home).await;
+    assert!(job.promised().is_empty(), "{:?}", job.promised());
+    // On its way again: nothing else may take its coin.
+    allow(&chain.refuses);
+    waiting(&mut job, &chain, &home).await;
+    assert_eq!(job.promised().len(), 1);
+}
+
+#[tokio::test]
+async fn a_send_whose_only_coin_paid_for_a_close_is_offered_again_and_never_sent() {
+    let coin = wallet_coin(0, 0, 300_000, 6);
+    let (dir, chain, mut job) = no_hub(vec![coin.clone()]);
+    let home = to(HOME, 2);
+    set(&chain.refuses);
+    let first = approve_only(&mut job, &chain, &home).await;
+    waiting(&mut job, &chain, &home).await;
+    // The store of the last test paid the fee of its close with that coin, and the
+    // rest is on a change address of this box.
+    taken_by_another(&chain, &coin);
+    let change = wallet_coin(1, 3, 280_000, 1);
+    chain.outputs.lock().unwrap().push(change.clone());
+    let own = first.sweep.tx().unwrap().compute_txid();
+    job.taken_by_store(&[(coin.outpoint, own)]).unwrap();
+    let approved = job.settle_approved(&chain).await.unwrap();
+    assert_eq!(approved[0].fate, Fate::Unseen, "its own spend says nothing");
+    job.taken_by_store(&[(coin.outpoint, change.outpoint.txid)])
+        .unwrap();
+    allow(&chain.refuses);
+    drop(job);
+    let mut job = Job::resume(dir.path()).unwrap().unwrap();
+    let (next, approved) = job
+        .advance_leaving(&chain, &WALLET, &channel_keys(), &home)
+        .await
+        .unwrap();
+    assert_eq!(approved[0].fate, Fate::Overtaken, "this box took it back");
+    assert_eq!(only(next).inputs, vec![change]);
+    // That close is thrown out of its block. Still nothing sends the first one.
+    chain.outputs.lock().unwrap().push(coin);
+    job.settle_approved(&chain).await.unwrap();
+    assert!(chain.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn money_that_the_store_collects_itself_is_not_sent_by_the_words() {
+    let home = to(HOME, 2);
+    let (_dir, chain, mut job) = no_hub(vec![]);
+    let ours = another_close(&chain, 9, 18_000, 1);
+    let old = another_close(&chain, 10, 70_000, 6);
+    let funding = |sats| FoundOutput {
+        outpoint: OutPoint::new(ours.txid, sats as u32),
+        txout: TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey: to(OTHER, 1).address().unwrap().script_pubkey(),
+        },
+        confirmations: 6,
+    };
+    let store = |index: usize, funding: FoundOutput| Store {
+        addresses: [1, 0],
+        channels: vec![(
+            channel_keys().scripts()[index].script_pubkey.clone(),
+            funding,
+        )],
+        outputs: vec![],
+    };
+    job.know_store(Some(store(9, funding(20_000))));
+    let send = approve_only(&mut job, &chain, &home).await;
+    assert_eq!(send.inputs.len(), 1);
+    assert_eq!(send.inputs[0].outpoint, old);
+    waiting(&mut job, &chain, &home).await;
+    confirm(&chain, 6);
+    let end = step(&mut job, &chain, &home).await;
+    assert!(
+        matches!(end, Leaving::Empty { store: 18_000, .. }),
+        "{end:?}"
+    );
+    // The store has seen the close, and spends that output now.
+    job.know_store(Some(Store {
+        outputs: vec![ours],
+        ..Default::default()
+    }));
+    let end = step(&mut job, &chain, &home).await;
+    assert!(
+        matches!(end, Leaving::Empty { store: 18_000, .. }),
+        "{end:?}"
+    );
+    // The channel of the store is still open: this came from another one, long ago.
+    let open = funding(20_001);
+    chain.outputs.lock().unwrap().push(open.clone());
+    job.know_store(Some(store(9, open)));
+    assert_eq!(
+        only(step(&mut job, &chain, &home).await).inputs[0].outpoint,
+        ours
+    );
+    // And without such a store the words send it.
+    job.know_store(None);
+    assert_eq!(
+        only(step(&mut job, &chain, &home).await).inputs[0].outpoint,
+        ours
+    );
+}
+
+#[tokio::test]
+async fn only_a_coin_that_the_store_can_spend_is_kept_whole() {
+    let coins = [
+        wallet_coin(0, 400, 30_000, 6),
+        wallet_coin(0, 3, 40_000, 6),
+        wallet_coin(1, 2, 90_000, 6),
+    ];
+    let (_dir, chain, mut job) = no_hub(coins.to_vec());
+    let home = to(HOME, 2);
+    job.keep_for_close(Some(keep(25_000)));
+    job.know_store(Some(Store {
+        addresses: [200, 5],
+        ..Default::default()
+    }));
+    let step_now = step(&mut job, &chain, &home).await;
+    assert!(
+        matches!(step_now, Leaving::Preview { kept: 40_000, .. }),
+        "{step_now:?}"
+    );
+    let sent = only(step_now).inputs;
+    assert!(sent.iter().all(|i| i.outpoint != coins[1].outpoint));
+    // Without such a one, the fee money comes back to an address that the store sees.
+    taken_by_another(&chain, &coins[1]);
+    let send = only(step(&mut job, &chain, &home).await);
+    assert_eq!((send.inputs.len(), send.kept.is_some()), (2, true));
+    // One alone, too small to share, and of no use here: it goes.
+    taken_by_another(&chain, &coins[2]);
+    taken_by_another(&chain, &coins[0]);
+    let small = wallet_coin(0, 401, 20_000, 6);
+    chain.outputs.lock().unwrap().push(small.clone());
+    assert_eq!(
+        only(step(&mut job, &chain, &home).await).inputs,
+        vec![small]
+    );
+}
+
+#[tokio::test]
+async fn a_deposit_beyond_the_first_thousand_addresses_is_found() {
+    let far = wallet_coin(0, 1_050, 25_000, 1);
+    let (_dir, chain, mut job) = no_hub(vec![far.clone()]);
+    job.know_store(Some(Store {
+        addresses: [1_051, 0],
+        ..Default::default()
+    }));
+    let send = only(step(&mut job, &chain, &to(HOME, 2)).await);
+    assert_eq!(send.inputs, vec![far]);
 }

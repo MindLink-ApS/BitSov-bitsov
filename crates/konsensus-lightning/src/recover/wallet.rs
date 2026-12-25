@@ -80,10 +80,12 @@ impl WalletKeys {
         })
     }
     fn position(&self, output: &FoundOutput) -> Option<u32> {
-        self.scripts
-            .iter()
-            .position(|s| s.script_pubkey == output.txout.script_pubkey)
-            .map(|p| p as u32)
+        self.position_of(&output.txout.script_pubkey)
+    }
+    fn position_of(&self, script: &bitcoin::Script) -> Option<u32> {
+        let mut scripts = self.scripts.iter();
+        let found = scripts.position(|s| *s.script_pubkey == *script);
+        found.map(|p| p as u32)
     }
     /// Highest receive and change index among these scripts.
     fn last_used<'a>(
@@ -341,19 +343,24 @@ pub struct Keep {
     pub address: bitcoin::Address,
 }
 /// Coins to keep, coins to send, and whether the sats to keep must come back as
-/// change. A coin much larger than needed is not held back for this.
+/// change. A coin much larger than needed is not held back for this. `use_of`: whether
+/// the store can spend a coin at all, and whether any other look would find it too.
 fn hold_back(
     coins: Vec<FoundOutput>,
     keep: Option<&Keep>,
+    use_of: impl Fn(&FoundOutput) -> (bool, bool),
 ) -> (Vec<FoundOutput>, Vec<FoundOutput>, bool) {
     let Some(sats) = keep.map(|keep| keep.sats) else {
         return (vec![], coins, false);
     };
     let value = |coin: &FoundOutput| coin.txout.value.to_sat();
     if coins.iter().map(value).sum::<u64>() <= sats {
-        return (coins, vec![], false);
+        let (kept, sent) = coins.into_iter().partition(|coin| use_of(coin).0);
+        return (kept, sent, false);
     }
-    let fits = |coin: &&FoundOutput| (sats..=sats * 2).contains(&value(coin));
+    let fits = |coin: &&FoundOutput| {
+        (sats..=sats * 2).contains(&value(coin)) && use_of(coin) == (true, true)
+    };
     let best = coins.iter().filter(fits).min_by_key(|coin| value(coin));
     let Some(best) = best.map(|coin| coin.outpoint) else {
         return (vec![], coins, true);
@@ -373,6 +380,9 @@ pub enum Leaving {
         too_small: TooSmall,
         /// Coins and sats beyond the 1,000 largest: offered after these have arrived.
         later: (usize, u64),
+        /// Coins that stay whole for the fee of a close, beside what comes back from
+        /// these sends: see [`Keep`].
+        kept: u64,
     },
     /// All that is left is not in a block yet.
     Unconfirmed { sats: u64 },
@@ -380,6 +390,8 @@ pub enum Leaving {
         too_small: TooSmall,
         /// Kept back for the fee of a close: see [`Keep`].
         kept: u64,
+        /// Channel money that the store of the last test itself collects.
+        store: u64,
     },
 }
 
@@ -420,7 +432,17 @@ impl Job {
             return Ok((Leaving::Waiting, approved));
         }
         let waits = approved.iter().any(|a| open(&a));
-        let mut keys = WalletKeys::new(seed, network, FIRST_ADDRESSES)?;
+        // As far out as the store has given out addresses: a deposit, or a close that the
+        // hub agrees to, can come to the last of them.
+        let given_out = self.store.iter().flat_map(|store| store.addresses).max();
+        let first = given_out.map_or(FIRST_ADDRESSES, |n| {
+            n.clamp(FIRST_ADDRESSES, MOST_ADDRESSES)
+        });
+        let mut keys = WalletKeys::new(seed, network, first)?;
+        let own = self.own_scripts();
+        while keys.count < MOST_ADDRESSES && own.iter().any(|s| keys.position_of(s).is_none()) {
+            keys = WalletKeys::new(seed, network, keys.count * 2)?;
+        }
         let coins = loop {
             let scripts = [&keys.scripts[..], channel_keys.scripts()].concat();
             let coins = patiently!(chain.scan(&scripts))?;
@@ -453,11 +475,33 @@ impl Job {
         let (wallet, channels): (Vec<_>, Vec<_>) = kept
             .into_iter()
             .partition(|coin| keys.position(coin).is_some());
-        let (mut kept, sent, change) = hold_back(wallet, self.keep.as_ref());
-        let change = self.keep.as_ref().filter(|_| change).map(|keep| TxOut {
+        let (channels, store) = self.without_stores(chain, channels).await?;
+        let use_of = |coin: &FoundOutput| {
+            let script = &coin.txout.script_pubkey;
+            if self
+                .keep
+                .as_ref()
+                .is_some_and(|k| k.address.script_pubkey() == *script)
+            {
+                return (true, true);
+            }
+            let position = keys.position(coin).unwrap_or_default();
+            let (keychain, index) = (position / keys.count, position % keys.count);
+            let store = self.store.as_ref();
+            let seen = store.is_none_or(|s| index < s.addresses[keychain as usize]);
+            (seen, index < FIRST_ADDRESSES)
+        };
+        let (mut kept, sent, change) = hold_back(wallet, self.keep.as_ref(), use_of);
+        let back = self.keep.as_ref().map(|keep| TxOut {
             value: Amount::from_sat(keep.sats),
             script_pubkey: keep.address.script_pubkey(),
         });
+        let held: u64 = kept.iter().map(|coin| coin.txout.value.to_sat()).sum();
+        // The wallet has too little for the fee of a close: channel money pays for it.
+        let short = back
+            .clone()
+            .filter(|back| !change && held + self.not_taken_sats(&[]) < back.value.to_sat());
+        let change = back.filter(|_| change);
         inputs = [sent, channels].concat();
         inputs.sort_by_key(|coin| std::cmp::Reverse(coin.txout.value));
         let rest = inputs.split_off(inputs.len().min(MOST_INPUTS));
@@ -471,23 +515,35 @@ impl Job {
             .partition(|coin| keys.position(coin).is_some());
         let mut sends = Vec::new();
         if !channels.is_empty() {
-            match channel_keys.build_sweep(&channels, destination, rate(to)?) {
+            let build = |kept: Option<&TxOut>| {
+                let rate = rate(to).map_err(|_| RecoveryError::ZeroFeeRate)?;
+                channel_keys.build_sweep_keeping(&channels, destination.clone(), rate, kept)
+            };
+            let too_little = |e: &RecoveryError| {
+                matches!(
+                    e,
+                    RecoveryError::InsufficientFunds | RecoveryError::DustOutput
+                )
+            };
+            let (signed, kept) = match build(short.as_ref()) {
+                Err(e) if short.is_some() && too_little(&e) => (build(None), None),
+                signed => (signed, short),
+            };
+            match signed {
                 Ok(signed) => {
                     let sweep = Sweep {
                         transaction: bitcoin::consensus::encode::serialize_hex(&signed.transaction),
                         fee_sats: signed.fee.to_sat(),
                     };
-                    sweep.validate(to)?;
+                    journal::leaves(&sweep, to, kept.as_ref())?;
                     sends.push(Send {
                         sweep,
                         inputs: channels,
                         channel_money: true,
-                        kept: None,
+                        kept,
                     });
                 }
-                Err(RecoveryError::InsufficientFunds | RecoveryError::DustOutput) => {
-                    leave_behind(&channels)
-                }
+                Err(error) if too_little(&error) => leave_behind(&channels),
                 Err(error) => return Err(error.into()),
             }
         }
@@ -512,7 +568,12 @@ impl Job {
             }
             let sweep = if channel_money {
                 channel_keys
-                    .build_sweep(&coins, to.address()?.script_pubkey(), rate(to)?)
+                    .build_sweep_keeping(
+                        &coins,
+                        to.address()?.script_pubkey(),
+                        rate(to)?,
+                        kept.as_ref(),
+                    )
                     .map(|signed| Sweep {
                         transaction: bitcoin::consensus::encode::serialize_hex(&signed.transaction),
                         fee_sats: signed.fee.to_sat(),
@@ -533,12 +594,16 @@ impl Job {
                 Err(error) => return Err(error),
             }
         }
+        let kept: u64 = kept.iter().map(|coin| coin.txout.value.to_sat()).sum();
+        // A close may spend these too, as long as no source takes the send.
+        let kept = kept + self.not_taken_sats(&sends);
         if !sends.is_empty() {
             return Ok((
                 Leaving::Preview {
                     sends,
                     too_small,
                     later,
+                    kept,
                 },
                 approved,
             ));
@@ -550,11 +615,42 @@ impl Job {
             } else if sats > 0 {
                 Leaving::Unconfirmed { sats }
             } else {
-                let kept = kept.iter().map(|coin| coin.txout.value.to_sat()).sum();
-                Leaving::Empty { too_small, kept }
+                Leaving::Empty {
+                    too_small,
+                    kept,
+                    store,
+                }
             },
             approved,
         ))
+    }
+
+    /// Channel money without what the store of the last test collects by itself, and how
+    /// much that is. Both could spend it, and each would only undo the other.
+    async fn without_stores(
+        &self,
+        chain: &dyn RecoveryChain,
+        channels: Vec<FoundOutput>,
+    ) -> Result<(Vec<FoundOutput>, u64)> {
+        let Some(store) = &self.store else {
+            return Ok((channels, 0));
+        };
+        let mut left = Vec::new();
+        let mut sats = 0;
+        for coin in channels {
+            let mut own = store.outputs.contains(&coin.outpoint);
+            let known = store.channels.iter();
+            for (_, funding) in known.filter(|(s, _)| *s == coin.txout.script_pubkey) {
+                // While that channel is open, a coin there is of another one.
+                own |= chain.unspent(std::slice::from_ref(funding)).await? == [None];
+            }
+            if own {
+                sats += coin.txout.value.to_sat();
+            } else {
+                left.push(coin);
+            }
+        }
+        Ok((left, sats))
     }
 
     /// The owner has approved exactly this transaction on the console. It is on

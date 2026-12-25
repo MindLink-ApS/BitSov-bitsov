@@ -308,6 +308,9 @@ pub struct Job {
     overtaken: Vec<String>,
     freed: std::collections::HashSet<OutPoint>,
     pub(super) keep: Option<Keep>,
+    pub(super) store: Option<Store>,
+    /// Coins of sends that the source did not take at the last look.
+    not_taken: std::collections::HashSet<OutPoint>,
 }
 impl Job {
     pub fn load_or_begin(storage: &Path, plan: Plan, funding: Vec<OutPoint>) -> Result<Self> {
@@ -368,6 +371,8 @@ impl Job {
             overtaken: Vec::new(),
             freed: Default::default(),
             keep: None,
+            store: None,
+            not_taken: Default::default(),
         })
     }
     /// A recovery that was begun before, under the plan it was begun with.
@@ -466,6 +471,13 @@ impl Job {
         if changed {
             self.save(next)?;
         }
+        let entries = r.sweeps.iter().map(|s| &s.inputs);
+        let entries = entries.chain(r.leaving.iter().map(|s| &s.inputs));
+        self.not_taken = entries
+            .zip(&approved)
+            .filter(|(_, a)| matches!(a.fate, Fate::Refused(_)))
+            .flat_map(|(inputs, _)| inputs.iter().map(|input| input.outpoint))
+            .collect();
         let overtaken: Vec<_> = approved.iter().map(|a| a.fate == Fate::Overtaken).collect();
         let (sweeps, leaving) = overtaken.split_at(r.sweeps.len());
         self.release(sweeps, Some(leaving));
@@ -499,7 +511,9 @@ impl Job {
     pub fn overtaken(&self) -> &[String] {
         &self.overtaken
     }
-    /// Coins that belong to an approved transaction: nothing else may spend them.
+    /// Coins that belong to an approved transaction: the store of the last test leaves
+    /// them alone. Not those of a send that no source took at the last look: a close of
+    /// that store, which cannot wait, may need one. See [`Job::taken_by_store`].
     pub fn promised(&self) -> Vec<OutPoint> {
         let r = self.recovery();
         let sweeps = r.sweeps.iter().flat_map(|s| &s.inputs);
@@ -507,13 +521,54 @@ impl Job {
         let mut coins: Vec<_> = inputs.map(|input| input.outpoint).collect();
         coins.sort_unstable();
         coins.dedup();
-        coins.retain(|coin| !self.freed.contains(coin));
+        coins.retain(|coin| !self.freed.contains(coin) && !self.not_taken.contains(coin));
         coins
+    }
+    /// Coins of every approved transaction, also those that are free again.
+    pub fn approved_coins(&self) -> Vec<OutPoint> {
+        let r = self.recovery();
+        let sweeps = r.sweeps.iter().flat_map(|s| &s.inputs);
+        let inputs = sweeps.chain(r.leaving.iter().flat_map(|s| &s.inputs));
+        inputs.map(|input| input.outpoint).collect()
     }
     /// So much stays in the box when its money is sent out, until this is called
     /// with `None`: see [`Keep`].
     pub fn keep_for_close(&mut self, keep: Option<Keep>) {
         self.keep = keep;
+    }
+    /// What the store of the last test does by itself: see [`Store`]. Again after each
+    /// time that it ran.
+    pub fn know_store(&mut self, store: Option<Store>) {
+        self.store = store;
+    }
+    /// `spends`: coins, and the transaction with which the last test's own store spent
+    /// each. An approved transaction that needs one of them is not sent any more, and
+    /// what is left of its money is offered again.
+    pub fn taken_by_store(&mut self, spends: &[(OutPoint, bitcoin::Txid)]) -> Result<()> {
+        let lost = |sweep: &Sweep, replaced: &[Sweep], inputs: &[FoundOutput]| -> Result<bool> {
+            let versions = replaced.iter().chain([sweep]).map(Sweep::txid);
+            let own = versions.collect::<Result<Vec<_>>>()?;
+            Ok(spends.iter().any(|(coin, by)| {
+                inputs.iter().any(|input| input.outpoint == *coin) && !own.contains(&by.to_string())
+            }))
+        };
+        let mut next = self.journal.clone();
+        let r = next.recovery.as_mut().ok_or("missing recovery")?;
+        let mut changed = false;
+        for s in &mut r.sweeps {
+            if !s.was_final && !s.given_up && lost(&s.sweep, &s.replaced, &s.inputs)? {
+                (s.given_up, changed) = (true, true);
+            }
+        }
+        for s in &mut r.leaving {
+            if !s.was_final && !s.given_up && lost(&s.sweep, &s.replaced, &s.inputs)? {
+                (s.given_up, changed) = (true, true);
+            }
+        }
+        if changed {
+            self.save(next)?;
+        }
+        Ok(())
     }
     /// Six confirmations of this one sweep have just been seen.
     pub(super) fn mark_final(&mut self, sweep: usize, version: Option<usize>) -> Result<()> {
@@ -596,6 +651,30 @@ impl Job {
                 )
             })
             .collect()
+    }
+    /// Addresses of this wallet where money is, or will be, that this box has sent there
+    /// or has promised. The look for coins must reach them, however far out they are.
+    pub(super) fn own_scripts(&self) -> Vec<bitcoin::ScriptBuf> {
+        let leaving = &self.recovery().leaving;
+        let kept = leaving.iter().filter_map(|s| s.kept.as_ref());
+        let open = leaving.iter().filter(|s| !s.was_final && !s.channel_money);
+        let promised = open.flat_map(|s| &s.inputs).map(|input| &input.txout);
+        let keep = self.keep.iter().map(|keep| keep.address.script_pubkey());
+        let known = kept.chain(promised).map(|out| out.script_pubkey.clone());
+        known.chain(keep).collect()
+    }
+    /// Sats in sends that no source took at the last look, for a close that needs them.
+    pub(super) fn not_taken_sats(&self, but: &[Send]) -> u64 {
+        let leaving = self.recovery().leaving.iter().filter(|s| !s.channel_money);
+        let offered = |coin: &OutPoint| {
+            let mut inputs = but.iter().flat_map(|send| &send.inputs);
+            inputs.any(|input| input.outpoint == *coin)
+        };
+        let coins = leaving.flat_map(|s| &s.inputs);
+        coins
+            .filter(|c| self.not_taken.contains(&c.outpoint) && !offered(&c.outpoint))
+            .map(|c| c.txout.value.to_sat())
+            .sum()
     }
     pub(super) fn is_approved_input(&self, coin: &FoundOutput) -> bool {
         let r = self.recovery();

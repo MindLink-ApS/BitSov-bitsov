@@ -4,7 +4,8 @@
 //! store alone: neither the words nor the hub bring it back. So it is told apart
 //! from a channel that is still open, whose money comes to the words when the hub
 //! closes it.
-use crate::move_home::Result;
+use crate::move_home::{Result, FINAL_CONFIRMATIONS};
+use bitcoin::OutPoint;
 use konsensus_chain::recovery::RecoveryChain;
 use konsensus_recovery::FoundOutput;
 use ldk_node::{
@@ -32,8 +33,44 @@ pub struct LastTest {
     /// So much must stay in the wallet: only this box can send its own close, and a
     /// coin of the wallet pays the fee of it. 0: no such close can come any more.
     pub fee_sats: u64,
-    /// A close of this box is NOT sent, because the wallet has no such coin.
+    /// A close of this box, or the claim of a payment in it, is NOT sent, because the
+    /// wallet has no such coin.
     pub no_fee_coin: bool,
+    /// Height at which the hub can take a payment that such a claim is for.
+    pub claim_before: Option<u32>,
+    /// A coin that is enough for the fee is on its way to this wallet, in no block yet.
+    pub arriving_sats: u64,
+}
+/// What the store of the last test does by itself, for one that sends everything out.
+#[derive(Clone, Debug, Default)]
+pub struct Store {
+    /// So many receive and change addresses it has given out. It sees no other coins.
+    pub addresses: [u32; 2],
+    /// Its channels that are not settled: where the hub's close pays this box, and the
+    /// funding output. The words can spend that too, but the store does.
+    pub channels: Vec<(bitcoin::ScriptBuf, FoundOutput)>,
+    /// Outputs that it is spending now.
+    pub outputs: Vec<OutPoint>,
+}
+impl Store {
+    pub fn of(node: &ldk_node::Node) -> Result<Self> {
+        let claims = node.move_home_own_claims()?;
+        let channels = claims.channels.into_iter();
+        Ok(Self {
+            addresses: node.move_home_addresses(),
+            channels: channels
+                .map(|(script, outpoint, txout)| (script, funding(outpoint, txout)))
+                .collect(),
+            outputs: claims.outputs,
+        })
+    }
+}
+fn funding(outpoint: OutPoint, txout: bitcoin::TxOut) -> FoundOutput {
+    FoundOutput {
+        outpoint,
+        txout,
+        confirmations: 1,
+    }
 }
 /// A payment that has run out for so long did not make this box close.
 const BLOCKS_TO_CLOSE: u32 = 6;
@@ -49,23 +86,25 @@ impl LastTest {
         if left.fee_sats > 0 {
             left.fee_sats = own.keep_sats;
         }
-        for balance in &balances.lightning_balances {
-            let LightningBalance::ClaimableOnChannelClose { channel_id, .. } = balance else {
-                continue;
-            };
-            if open.contains(channel_id) || own.fee_coins_sats >= own.fee_sats {
+        if own.fee_coins_sats >= own.fee_sats {
+            return Ok(left);
+        }
+        let claims = balances.lightning_balances.iter().map(claim);
+        let claims: HashSet<_> = claims.map(|(id, _)| id).collect();
+        for (id, outpoint, txout, before) in own.waits {
+            if open.contains(&id) || !claims.contains(&id) {
                 continue;
             }
-            // Its close is on its way as soon as the channel's money is spent.
-            let funding = own.fundings.iter().filter(|(id, ..)| id == channel_id);
-            let funding: Vec<_> = funding
-                .map(|(_, outpoint, txout)| FoundOutput {
-                    outpoint: *outpoint,
-                    txout: txout.clone(),
-                    confirmations: 1,
-                })
-                .collect();
-            left.no_fee_coin |= chain.unspent(&funding).await?.iter().any(Option::is_some);
+            // Its close, or its claim, is on its way as soon as that output is spent.
+            let output = [funding(outpoint, txout)];
+            if chain.unspent(&output).await?.iter().any(Option::is_some) {
+                left.no_fee_coin = true;
+                let known = [left.claim_before, before];
+                left.claim_before = known.into_iter().flatten().min();
+            }
+        }
+        if left.no_fee_coin && own.fee_coins_sats + own.arriving_sats >= own.fee_sats {
+            left.arriving_sats = own.arriving_sats;
         }
         Ok(left)
     }
@@ -96,7 +135,19 @@ impl LastTest {
         left.busy = left.closes_at.is_some_and(|at| at <= height);
         let mut claims = HashSet::new();
         for balance in &balances.lightning_balances {
-            let (id, sats) = claim(balance);
+            let (id, mut sats) = claim(balance);
+            // One that this box sent, and that has run out: it comes back to this box,
+            // unless the hub is faster.
+            if let LightningBalance::MaybeTimeoutClaimableHTLC {
+                amount_satoshis,
+                claimable_height,
+                ..
+            } = balance
+            {
+                if !open.contains(&id) && *claimable_height <= height {
+                    sats = *amount_satoshis;
+                }
+            }
             claims.insert(id);
             if open.contains(&id) {
                 left.open_sats += sats;
@@ -111,11 +162,15 @@ impl LastTest {
                 left.fee_sats = 1;
             }
             match balance {
+                // The delay of what this box closed or claimed itself. A few blocks are
+                // the usual six.
                 LightningBalance::ClaimableAwaitingConfirmations {
                     confirmation_height,
-                    source: BalanceSource::HolderForceClosed,
+                    source,
                     ..
-                } => {
+                } if *source == BalanceSource::HolderForceClosed
+                    || *confirmation_height > height + FINAL_CONFIRMATIONS =>
+                {
                     let blocks = (confirmation_height + 1).saturating_sub(height).max(1);
                     left.blocks = left.blocks.max(Some(blocks));
                 }
@@ -283,6 +338,32 @@ mod tests {
             amount_satoshis: 17_000,
         };
         assert!(read(false, &balances(vec![], vec![arrived])).is_nothing());
+    }
+    #[test]
+    fn a_payment_under_way_in_a_closed_channel_is_not_forgotten() {
+        let one = |balance| read(false, &balances(vec![balance], vec![]));
+        // Sent by this box. When it has run out, this box can take it back.
+        let sent = |claimable_height| LightningBalance::MaybeTimeoutClaimableHTLC {
+            channel_id: ChannelId([7; 32]),
+            counterparty_node_id: hub(),
+            amount_satoshis: 5_000,
+            claimable_height,
+            payment_hash: ldk_node::lightning_types::payment::PaymentHash([1; 32]),
+            outbound_payment: true,
+        };
+        let later = one(sent(HEIGHT + 9));
+        assert_eq!((later.closed_sats, later.busy), (0, false));
+        let now = one(sent(HEIGHT));
+        assert_eq!((now.closed_sats, now.busy), (5_000, true));
+    }
+    #[test]
+    fn a_claimed_payment_only_waits_for_its_delay() {
+        let one = |balance| read(false, &balances(vec![balance], vec![]));
+        // In a block, on a commitment of this box: nothing else is held back for it.
+        let own = one(waits(HEIGHT + 143, BalanceSource::Htlc));
+        assert_eq!((own.busy, own.blocks), (false, Some(144)));
+        // Claimed from a close of the hub: a few blocks, then the store sends it home.
+        assert!(one(waits(HEIGHT + 5, BalanceSource::Htlc)).busy);
     }
     #[test]
     fn an_event_that_nobody_has_taken_up_is_not_nothing() {
