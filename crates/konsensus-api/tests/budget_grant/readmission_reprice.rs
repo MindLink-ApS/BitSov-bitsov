@@ -581,6 +581,23 @@ async fn an_unbudgeted_recovery_that_was_not_a_first_contact_is_refused() {
     assert!(approval_open(&p), "the approval is untouched");
 }
 
+/// A paired app that named no cap buys no admission for a message it paid. On a
+/// connection that is admitted already the message is sent again for free.
+#[tokio::test]
+async fn a_paid_message_of_a_paired_app_without_a_cap_is_sent_again_only_for_free() {
+    for (admitted, state) in [(true, "sent"), (false, "failed_paid")] {
+        let p = Probe::new(true).await.on_disk().await;
+        p.contact.paid.store(true, Ordering::SeqCst);
+        let body = chat(&p, None);
+        assert_eq!(paid_then_refused_for_admission(&p, &body).await, 1_000);
+        p.contact.paid.store(admitted, Ordering::SeqCst);
+        let used = p.fx.used();
+        let (status, body) = p.fx.call("POST", "/api/v1/messages/compose", Some(body), Some(&p.token)).await;
+        assert_eq!((status, &body["state"]), (StatusCode::OK, &json!(state)), "admitted {admitted}: {body}");
+        assert_eq!((p.spent().await, p.fx.used()), (1_000, used), "nothing more paid: {body}");
+    }
+}
+
 /// A cap a paired app names on a retry covers the admission paid before it.
 #[tokio::test]
 async fn a_cap_named_on_a_paired_retry_covers_what_is_already_paid() {

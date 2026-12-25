@@ -96,9 +96,10 @@ request had the owner's key and named none, to the same bound. An earlier try's 
 those of a request sent after the payment, change nothing. A first contact the owner
 confirmed for a paired app stays within the confirmed total. If admission does not fit,
 the message stays paid and not delivered, and `paid_not_delivered` names the cap; on a
-connection that is already admitted it is sent again for free. A paired caller whose
-request named no cap buys nothing more there. A porch read and a call block never buy
-admission, before or after they are paid.
+connection that is already admitted it is sent again for free, whoever sent it. A
+paired caller whose request named no cap buys nothing more there. Porch traffic (kinds
+500, 501 and 510) and a call block never buy admission, before or after they are paid,
+and neither does a call answer or decline that went out free.
 
 One admission never costs more than 100,000 msat, whatever cap is named. A node
 that asks more is refused with 409 `price_cap_exceeded`,

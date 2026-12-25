@@ -104,7 +104,8 @@ impl ComposePolicy {
     /// block pays its minute only.
     pub(super) fn may_readmit(self, kind: u16) -> bool {
         self.allow_readmission
-            && !matches!(kind, konsensus_core::kind::KIND_PAGE_REQUEST | konsensus_core::kind::KIND_CALL_BLOCK)
+            && !konsensus_core::kind::is_porch_kind(kind)
+            && kind != konsensus_core::kind::KIND_CALL_BLOCK
     }
 }
 
@@ -1384,6 +1385,18 @@ pub(crate) async fn readmit_for_paid_envelope(
     // The message reservation is zero: nothing of the message is paid here.
     debit.settled(&peer_key, 0);
     result.map(|_| charge.readmission_msat)
+}
+
+/// Whether the current connection to `peer_id` is already admitted, so an envelope
+/// that is already paid can be sent again on it. Buys nothing.
+pub(crate) async fn connection_admitted(state: &AppState, peer_id: &NodeId) -> Result<bool, ApiError> {
+    let _guard = acquire_peer_admission_lock(state, peer_id).await
+        .ok_or_else(|| ApiError::Internal("admission capacity reached".into()))?;
+    recover_admission_attempt(state, peer_id).await?;
+    let connected_since = state.transport.connected_since(peer_id).await;
+    let paid_on_live = state.transport.admission_paid_on_connection(peer_id).await;
+    let coverage = lock_admission_ledger(state).settled_coverage(peer_id, connected_since, paid_on_live, Instant::now());
+    Ok(coverage == SettledCoverage::Covered)
 }
 
 /// Attempt a keysend (spontaneous) payment to a peer's Lightning node.
@@ -4511,14 +4524,7 @@ pub(super) async fn compose_message_with_policy(
     if req.is_room && crate::calls::is_call_kind(req.kind) {
         return Err(ApiError::BadRequest("calls are 1:1; a room cannot be called".into()).with_reason("call_room"));
     }
-    if req.is_room
-        && matches!(
-            req.kind,
-            konsensus_core::kind::KIND_PAGE_REQUEST
-                | konsensus_core::kind::KIND_PAGE_RESPONSE
-                | konsensus_core::kind::KIND_WEB_MANIFEST
-        )
-    {
+    if req.is_room && konsensus_core::kind::is_porch_kind(req.kind) {
         return Err(ApiError::BadRequest(
             "page and manifest messages require a single peer; room compose is not supported"
                 .into(),
@@ -4787,7 +4793,7 @@ pub(super) async fn compose_peer(
     references: Vec<MessageId>, operation: super::operations::Operation,
     policy: ComposePolicy, paid_before: u64,
 ) -> Result<Json<ComposeResponse>, ApiError> {
-    let policy = if req.kind == konsensus_core::kind::KIND_PAGE_REQUEST {
+    let policy = if konsensus_core::kind::is_porch_kind(req.kind) {
         ComposePolicy { allow_initial_admission: false, allow_readmission: false }
     } else { policy };
     let sender = *state.identity.node_id();

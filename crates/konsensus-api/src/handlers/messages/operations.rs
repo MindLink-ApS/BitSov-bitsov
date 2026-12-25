@@ -1532,10 +1532,6 @@ pub(crate) async fn readmit_and_resend(
         encode(&mut op, &data)?;
         save(state, &mut op).await?;
     }
-    // What the send itself may not buy, its recovery may not buy either.
-    if data.readmission_forbidden || !super::compose::ComposePolicy::default().may_readmit(kind) {
-        return paid_not_delivered(state, op, "this send never pays admission again").await;
-    }
     let link = link_id(state, peer).await;
     // This link already had its re-admission: the envelope waits for the
     // next link. The marker stays until then, so the same link never buys
@@ -1556,6 +1552,25 @@ pub(crate) async fn readmit_and_resend(
         }
         ReadmissionStep::Readmit => {}
     }
+    // Every recovery spend is held to the caps of the try that paid, never to
+    // those of a request made since: what they leave after everything this
+    // operation already paid, and their routing-fee ceiling. What the send
+    // itself may not buy, its recovery may not buy either, and a call reply that
+    // went out free never costs anything.
+    let never = data.readmission_forbidden || data.free_reply
+        || !super::compose::ComposePolicy::default().may_readmit(kind);
+    let left = if never { None } else { recovery_spend_left(state, &op, &data, !auth.is_metered()) };
+    let Some((cap_left, fee_limit)) = left else {
+        // Nothing may be bought. A connection that is admitted already costs nothing.
+        if super::compose::connection_admitted(state, peer).await.map_err(|error| contextual(error, &op))? {
+            return resend_admitted(state, id, peer, wait).await;
+        }
+        return paid_not_delivered(state, op, if never {
+            "this send never pays admission again"
+        } else {
+            "no confirmed cap for paying admission again"
+        }).await;
+    };
     // One peer's budget for re-admissions, shared by all its envelopes and
     // serialized so concurrent sends cannot overrun it.
     let _peer_guard = lock(state, &format!("admission-resend-peer:{}", peer.to_hex())).await?;
@@ -1565,12 +1580,6 @@ pub(crate) async fn readmit_and_resend(
     {
         return Ok(Json(response(&state.lightning_backend, &op, false)?));
     }
-    // Every recovery spend is held to the caps of the try that paid, never to
-    // those of a request made since: what they leave after everything this
-    // operation already paid, and their routing-fee ceiling.
-    let Some((cap_left, fee_limit)) = recovery_spend_left(state, &op, &data, !auth.is_metered()) else {
-        return paid_not_delivered(state, op, "no confirmed cap for paying admission again").await;
-    };
     // Count the attempt before anything is paid, so a crash never re-buys;
     // the counters before it are saved with it.
     let before = ReadmissionAttempt::of(&data);
@@ -1620,12 +1629,19 @@ pub(crate) async fn readmit_and_resend(
     }
     encode(&mut op, &data)?;
     save(state, &mut op).await?;
+    resend_admitted(state, id, peer, wait).await
+}
+
+/// Send an envelope that was refused for admission again, now that its connection
+/// is admitted.
+async fn resend_admitted(state: &Arc<AppState>, id: &str, peer: &NodeId, wait: Option<u64>)
+    -> Result<Json<ComposeResponse>, ApiError> {
+    let op = state.storage.get_outbox_operation(id).await.map_err(storage)?
+        .ok_or_else(|| storage("missing operation"))?;
     // The pending row was put on backoff by the refusal; resend now.
     let message_id = MessageId::from_hex(op.message_id.as_deref().ok_or_else(|| storage("missing message id"))?)
         .map_err(storage)?;
     state.storage.set_pending_retry_after(peer, Some(&message_id), crate::invoice_refusal::ADMISSION_REQUIRED, 0).await.map_err(storage)?;
-    let op = state.storage.get_outbox_operation(id).await.map_err(storage)?
-        .ok_or_else(|| storage("missing operation"))?;
     let delivered = resend(state, &op, None).await?;
     let response = wait_response(state, id, wait, delivered).await?;
     let op = state.storage.get_outbox_operation(id).await.map_err(storage)?

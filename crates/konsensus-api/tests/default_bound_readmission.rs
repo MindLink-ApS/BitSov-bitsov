@@ -10,7 +10,10 @@ use konsensus_api::{
     state::{AppState, InvoiceRequestOutcome, InvoiceResponseData, InvoiceResponseError},
 };
 use konsensus_core::{
-    kind::{KIND_CALL_BLOCK, KIND_CALL_INVITE, KIND_CHAT, KIND_PAGE_REQUEST},
+    kind::{
+        is_porch_kind, KIND_CALL_ANSWER, KIND_CALL_BLOCK, KIND_CALL_HANGUP, KIND_CALL_INVITE, KIND_CHAT,
+        KIND_PAGE_REQUEST, KIND_PAGE_RESPONSE, KIND_WEB_MANIFEST,
+    },
     payloads::{call, content::{PageStatus, PORCH_QUOTE_CAPABILITY}},
     traits::{
         lightning::LightningProvider,
@@ -129,7 +132,8 @@ impl MessageTransport for Greedy {
         Some(*self.generation.lock().unwrap())
     }
     async fn peer_info(&self, _: &NodeId) -> Option<ConnectedPeerInfo> {
-        let capabilities = vec![format!("Custom(\"{PORCH_QUOTE_CAPABILITY}\")")];
+        let capabilities = [PORCH_QUOTE_CAPABILITY, call::FREE_REPLY_CAPABILITY]
+            .map(|name| format!("Custom(\"{name}\")")).to_vec();
         Some(ConnectedPeerInfo { tier: "T1".into(), capabilities })
     }
     async fn admission_paid_on_connection(&self, peer: &NodeId) -> bool {
@@ -523,30 +527,97 @@ async fn a_paid_message_refused_for_admission_is_delivered_within_the_bound() {
     }
 }
 
-/// A porch read and a call block never buy an entry fee: the send forbids it, so
-/// the recovery of the paid envelope does too, whatever cap was named.
+/// The kinds that never buy an entry fee: all porch traffic and a call block.
+const NEVER_READMITTED: [u16; 4] = [KIND_PAGE_REQUEST, KIND_PAGE_RESPONSE, KIND_WEB_MANIFEST, KIND_CALL_BLOCK];
+
+/// What `kind` of [`NEVER_READMITTED`] sends; a call block needs its live call.
+async fn plaintext_of(net: &Net, kind: u16) -> String {
+    if is_porch_kind(kind) {
+        return serde_json::json!({
+            "request_id": new_id(), "path": "/front-door.json", "method": "GET", "accept": ["text/plain"],
+        }).to_string();
+    }
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    let offered = call::reserve(None, KIND_CALL_INVITE, "offer", "hash", now).unwrap();
+    let live = call::receive(Some(call::commit(offered, "offer", now).unwrap()), 401, None, now).unwrap();
+    net.state.storage.call_put(&net.greedy.peer, CALL, &live).await.unwrap();
+    serde_json::json!({ "call_id": CALL, "seq": 0 }).to_string()
+}
+
+/// Porch traffic and a call block never buy an entry fee: the send forbids it, so
+/// the recovery of the paid envelope does too, whatever cap was named. On a
+/// connection that is admitted already it is sent again for free.
 #[tokio::test]
 async fn a_paid_porch_read_or_call_block_never_buys_an_entry_fee() {
-    for kind in [KIND_PAGE_REQUEST, KIND_CALL_BLOCK] {
-        for cap in [None, Some(BOUND_MSAT)] {
-            let net = admitted(40_000).await;
-            let plaintext = if kind == KIND_PAGE_REQUEST {
-                serde_json::json!({
-                    "request_id": new_id(), "path": "/front-door.json", "method": "GET", "accept": ["text/plain"],
-                })
-            } else {
-                let now = chrono::Utc::now().timestamp_millis() as u64;
-                let offered = call::reserve(None, KIND_CALL_INVITE, "offer", "hash", now).unwrap();
-                let live = call::receive(Some(call::commit(offered, "offer", now).unwrap()), 401, None, now).unwrap();
-                net.state.storage.call_put(&net.greedy.peer, CALL, &live).await.unwrap();
-                serde_json::json!({ "call_id": CALL, "seq": 0 })
-            };
-            net.greedy.refuse_paid.store(1, Ordering::SeqCst);
-            let caps = serde_json::json!({ "max_total_msat": cap });
-            let (status, body) = net.compose(&new_id(), kind, &plaintext.to_string(), caps).await;
-            assert_eq!(net.spent().await, LISTED_MSAT, "kind {kind} under {cap:?} pays its price only: {body}");
-            assert_eq!(status, 200, "kind {kind} under {cap:?}: {body}");
+    for (kind, cap, admitted_again) in NEVER_READMITTED.into_iter()
+        .flat_map(|kind| [(kind, None, false), (kind, Some(BOUND_MSAT), false), (kind, None, true)])
+    {
+        let net = admitted(40_000).await;
+        let plaintext = plaintext_of(&net, kind).await;
+        net.greedy.refuse_paid.store(1, Ordering::SeqCst);
+        net.greedy.admit_after_refusal.store(admitted_again, Ordering::SeqCst);
+        let caps = serde_json::json!({ "max_total_msat": cap });
+        let (status, body) = net.compose(&new_id(), kind, &plaintext, caps).await;
+        assert_eq!(net.spent().await, LISTED_MSAT, "kind {kind} under {cap:?} pays its price only: {body}");
+        assert_eq!(status, 200, "kind {kind} under {cap:?}: {body}");
+        if admitted_again {
+            net.assert_resent(&body);
+        } else {
             net.assert_paid_not_delivered(&body, "never pays admission again").await;
+        }
+    }
+}
+
+/// Nor before it is paid, neither to a contact after a reconnect nor to a stranger.
+#[tokio::test]
+async fn porch_traffic_buys_no_entry_fee_before_it_is_paid() {
+    for kind in [KIND_PAGE_REQUEST, KIND_PAGE_RESPONSE, KIND_WEB_MANIFEST] {
+        for (stranger, reason) in [(false, "readmission_required"), (true, "porch_knock_first")] {
+            for cap in [None, Some(BOUND_MSAT)] {
+                let net = net_with(40_000, stranger).await;
+                let plaintext = plaintext_of(&net, kind).await;
+                let caps = serde_json::json!({ "max_total_msat": cap });
+                let (status, body) = net.compose(&new_id(), kind, &plaintext, caps).await;
+                assert_eq!(net.spent().await, 0, "kind {kind}, stranger {stranger}, {cap:?}: {body}");
+                assert_eq!((status, &body["reason"]), (409, &reason.into()), "kind {kind}, {cap:?}: {body}");
+            }
+        }
+    }
+}
+
+/// The answer or decline of a call that both nodes send for free costs nothing, also
+/// when the caller refuses it and asks for an entry fee.
+#[tokio::test]
+async fn a_free_call_reply_never_buys_an_entry_fee() {
+    for (kind, cap, admitted_again) in [KIND_CALL_ANSWER, KIND_CALL_HANGUP].into_iter()
+        .flat_map(|kind| [(kind, None, false), (kind, Some(BOUND_MSAT), false), (kind, None, true)])
+    {
+        let mut net = admitted(40_000).await;
+        net.state = Arc::new(AppState { call_reply_free: true, ..(*net.state).clone() });
+        let (store, peer) = (net.state.storage.clone(), net.greedy.peer);
+        let offer = serde_json::json!({ "v": 1, "call_id": CALL, "sdp": "offer", "media": "audio" }).to_string();
+        konsensus_api::calls::admit_incoming(
+            store.as_ref(), net.state.identity.node_id(), &peer, KIND_CALL_INVITE, Some(&offer),
+        ).await.unwrap();
+        let ringing = store.call_get(&peer, CALL).await.unwrap().unwrap()
+            .device_fetched(konsensus_api::calls::now_ms()).unwrap();
+        store.call_put(&peer, CALL, &ringing).await.unwrap();
+        let reply = if kind == KIND_CALL_ANSWER {
+            serde_json::json!({ "v": 1, "call_id": CALL, "sdp": "answer" })
+        } else {
+            serde_json::json!({ "v": 1, "call_id": CALL, "reason": "declined" })
+        };
+        net.greedy.refuse_paid.store(1, Ordering::SeqCst);
+        net.greedy.admit_after_refusal.store(admitted_again, Ordering::SeqCst);
+        let caps = serde_json::json!({ "max_total_msat": cap });
+        let (status, body) = net.compose(&new_id(), kind, &reply.to_string(), caps).await;
+        assert_eq!(net.spent().await, 0, "a free reply, kind {kind} under {cap:?}: {body}");
+        assert_eq!(status, 200, "kind {kind} under {cap:?}: {body}");
+        if admitted_again {
+            net.assert_resent(&body);
+        } else {
+            assert_eq!((&body["state"], &body["paid"]), (&"failed_paid".into(), &false.into()), "{body}");
+            assert_eq!(net.greedy.arrived.lock().unwrap().len(), 1, "never sent again: {body}");
         }
     }
 }
