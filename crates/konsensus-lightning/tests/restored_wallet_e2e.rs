@@ -140,7 +140,8 @@ async fn a_restored_wallet_finds_coins_far_past_unused_addresses() {
             let store = dir.path().join("ldk");
             initialize(&store).unwrap();
             let own = receive_address(&seed, 0).to_string();
-            let plan = Plan::new(node_id_from_seed(&seed).unwrap(), "regtest", &own, 2).unwrap();
+            let plan =
+                Plan::new(node_id_from_seed(&seed).unwrap(), "regtest", &own, 2, None).unwrap();
             let mut job = Job::load_or_begin(&store, plan, vec![]).unwrap();
             job.begin_verification(HUB.into()).unwrap();
             let id = job.verification().unwrap().store_id.clone();

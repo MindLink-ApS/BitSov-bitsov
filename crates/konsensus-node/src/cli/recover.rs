@@ -34,6 +34,7 @@ pub struct RecoverArgs {
     /// Default: this seed's own on-chain wallet. Must match the network.
     #[arg(long)]
     pub destination: Option<String>,
+    /// Rate in sat/vB, at most the node's ceiling for on-chain fees (300 unless set).
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=10000))]
     pub fee_rate: u64,
     /// Start/resume after typed owner-console consent. Default is offline preview.
@@ -452,8 +453,12 @@ fn ldk_config(config: &NodeConfig, storage_dir: PathBuf, mnemonic: &str) -> Resu
 
 pub async fn run(args: RecoverArgs) -> Result<()> {
     let config = NodeConfig::load(&args.config)?;
+    crate::move_home_cmd::within_the_ceiling(&config.lightning, args.fee_rate)?;
     let LightningConfig::Ldk {
-        network, liquidity, ..
+        network,
+        liquidity,
+        max_onchain_fee_rate_sat_per_vb,
+        ..
     } = &config.lightning
     else {
         anyhow::bail!("recover requires embedded LDK");
@@ -518,8 +523,14 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
             .map_err(anyhow::Error::msg)?
             .to_string(),
     );
-    let plan =
-        Plan::new(node_id, network, &destination, args.fee_rate).map_err(anyhow::Error::msg)?;
+    let plan = Plan::new(
+        node_id,
+        network,
+        &destination,
+        args.fee_rate,
+        *max_onchain_fee_rate_sat_per_vb,
+    )
+    .map_err(anyhow::Error::msg)?;
     let funding = index
         .as_ref()
         .map(|i| {
@@ -539,8 +550,14 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
         );
     }
     if let Some(address) = &args.send_everything_to {
-        let to = Plan::new(plan.node_id.clone(), network, address, args.fee_rate)
-            .map_err(anyhow::Error::msg)?;
+        let to = Plan::new(
+            plan.node_id.clone(),
+            network,
+            address,
+            args.fee_rate,
+            *max_onchain_fee_rate_sat_per_vb,
+        )
+        .map_err(anyhow::Error::msg)?;
         // A recovery that already began keeps its plan. One that begins here
         // sends channel money to the same place if no other was named.
         let plan = if args.destination.is_some() {

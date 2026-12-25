@@ -26,7 +26,7 @@ pub struct MoveHomeArgs {
     /// The ONLY destination of every migration sweep. Must match the node network.
     #[arg(long, required_unless_present = "cancel")]
     pub destination: Option<String>,
-    /// Sweep rate in sat/vB (1..=10000). Exact amount/fee needs separate console consent.
+    /// Sweep rate in sat/vB, at most the node's ceiling for on-chain fees (300 unless set). Exact amount/fee needs separate console consent.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=10000))]
     pub fee_rate: u64,
     /// Begin/resume after a destination-bound owner-console confirmation. Default: preview.
@@ -137,8 +137,22 @@ fn show_preview(plan: &Plan, snapshot: &Snapshot) -> Result<()> {
     Ok(())
 }
 
+/// Said before a password or a connection is asked for. `--fee-rate` can be anything up
+/// to the ceiling in the config.
+pub(super) fn within_the_ceiling(lightning: &LightningConfig, fee_rate: u64) -> Result<()> {
+    let LightningConfig::Ldk {
+        max_onchain_fee_rate_sat_per_vb: ceiling,
+        ..
+    } = lightning
+    else {
+        return Ok(());
+    };
+    konsensus_lightning::move_home::check_fee_rate(fee_rate, *ceiling).map_err(anyhow::Error::msg)
+}
+
 pub async fn run(args: MoveHomeArgs) -> Result<()> {
     let config = NodeConfig::load(&args.config)?;
+    within_the_ceiling(&config.lightning, args.fee_rate)?;
     let LightningConfig::Ldk {
         network,
         esplora_url,
@@ -154,8 +168,14 @@ pub async fn run(args: MoveHomeArgs) -> Result<()> {
     };
     // Validate destination/fee before state startup or opening any wallet.
     if let Some(destination) = &args.destination {
-        Plan::new("validation".into(), network, destination, args.fee_rate)
-            .map_err(anyhow::Error::msg)?;
+        Plan::new(
+            "validation".into(),
+            network,
+            destination,
+            args.fee_rate,
+            *max_onchain_fee_rate_sat_per_vb,
+        )
+        .map_err(anyhow::Error::msg)?;
     }
     let data_dir = config
         .identity
@@ -233,8 +253,14 @@ pub async fn run(args: MoveHomeArgs) -> Result<()> {
         konsensus_lightning::move_home::node_id_from_seed(&seed).map_err(anyhow::Error::msg)?;
     let journal = storage_dir.join(JOURNAL_FILE);
     let (plan, existing) = if let Some(destination) = &args.destination {
-        let plan =
-            Plan::new(node_id, network, destination, args.fee_rate).map_err(anyhow::Error::msg)?;
+        let plan = Plan::new(
+            node_id,
+            network,
+            destination,
+            args.fee_rate,
+            *max_onchain_fee_rate_sat_per_vb,
+        )
+        .map_err(anyhow::Error::msg)?;
         let existing = Job::load(&journal, &plan).map_err(anyhow::Error::msg)?;
         (plan, existing)
     } else {
@@ -464,12 +490,26 @@ mod tests {
         assert!(text.contains("keep this command running"), "{text}");
     }
     #[test]
+    fn a_rate_is_held_to_the_ceiling_in_the_config() {
+        let config = |line: &str| -> LightningConfig {
+            toml::from_str(&format!("backend = 'ldk'\n{line}")).unwrap()
+        };
+        let default = config("");
+        assert!(within_the_ceiling(&default, 300).is_ok());
+        let error = within_the_ceiling(&default, 301).unwrap_err().to_string();
+        assert!(error.contains("ceiling of 300 sat/vB"), "{error}");
+        let own = config("max_onchain_fee_rate_sat_per_vb = 20");
+        assert!(within_the_ceiling(&own, 20).is_ok());
+        assert!(within_the_ceiling(&own, 21).is_err());
+    }
+    #[test]
     fn a_send_that_nobody_takes_is_said_with_the_way_on() {
         let plan = Plan::new(
             "node".into(),
             "regtest",
             "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
             2,
+            None,
         )
         .unwrap();
         let text = not_taken("ab12", "min relay fee not met", &plan, 5);

@@ -201,6 +201,7 @@ fn fixture() -> (tempfile::TempDir, RecoveryKeys, Chain, Plan) {
         "regtest",
         "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
         2,
+        None,
     )
     .unwrap();
     (dir, keys, chain, plan)
@@ -839,7 +840,7 @@ const WALLET: [u8; 64] = [6; 64];
 const HOME: &str = "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn";
 const OTHER: &str = "n2eMqTT929pb1RDNuqEnxdaLau1rxy3efi";
 fn to(address: &str, rate: u64) -> Plan {
-    Plan::new("node".into(), "regtest", address, rate).unwrap()
+    Plan::new("node".into(), "regtest", address, rate, None).unwrap()
 }
 /// A coin at receive (0) or change (1) address `index` of the wallet.
 fn wallet_coin(keychain: u32, index: u32, sats: u64, confirmations: u32) -> FoundOutput {
@@ -1145,7 +1146,7 @@ async fn leaving_says_what_stays_and_waits_for_what_comes() {
 
 #[tokio::test]
 async fn leaving_refuses_wrong_places_and_changed_coins() {
-    assert!(Plan::new("node".into(), "bitcoin", HOME, 2).is_err());
+    assert!(Plan::new("node".into(), "bitcoin", HOME, 2, None).is_err());
     let (dir, chain, mut job) = no_hub(vec![wallet_coin(0, 0, 49_695, 6)]);
     let own = recover::wallet_address(&WALLET, bitcoin::Network::Regtest).unwrap();
     let error = job
@@ -1990,10 +1991,11 @@ async fn a_close_in_no_block_yet_is_said_with_its_amount_and_holds_nothing_back(
     confirm(&chain, 6);
     let seen = job.advance(&chain, &keys, keys.scripts()).await.unwrap();
     assert_eq!(say(seen), "Unconfirmed { sats: 60000 }");
-    let mut outputs = chain.outputs.lock().unwrap();
-    let output = outputs.iter_mut().find(|o| o.outpoint == waiting).unwrap();
-    output.confirmations = 1;
-    drop(outputs);
+    for output in chain.outputs.lock().unwrap().iter_mut() {
+        if output.outpoint == waiting {
+            output.confirmations = 1;
+        }
+    }
     for t in chain.transactions.lock().unwrap().iter_mut() {
         t.confirmations = t.confirmations.max(1);
     }

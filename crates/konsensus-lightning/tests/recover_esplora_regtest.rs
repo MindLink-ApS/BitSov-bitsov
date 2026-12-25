@@ -263,6 +263,7 @@ async fn seed_only_esplora_recovery_bounds_reads_after_the_first_pass() {
         "regtest",
         &destination.to_string(),
         2,
+        None,
     )
     .unwrap();
     let restored = tempfile::tempdir().unwrap();

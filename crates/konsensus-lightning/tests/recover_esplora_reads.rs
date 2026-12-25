@@ -186,6 +186,7 @@ async fn seed_only_recovery_bounds_unconfirmed_polls_and_rescans_before_preview(
         "regtest",
         "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
         2,
+        None,
     )
     .unwrap();
     let mut job = Job::load_or_begin(dir.path(), plan.clone(), vec![]).unwrap();

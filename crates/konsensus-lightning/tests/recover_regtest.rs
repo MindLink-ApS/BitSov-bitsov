@@ -360,6 +360,7 @@ async fn run(with_backup: bool) {
         "regtest",
         &destination.to_string(),
         2,
+        None,
     )
     .unwrap();
     let funding_hints = if with_backup { vec![funding] } else { vec![] };
@@ -777,6 +778,7 @@ async fn recover_force_closed_channel_from_seed_after_data_loss() {
         "regtest",
         &destination.to_string(),
         2,
+        None,
     )
     .unwrap();
     let mut job = Job::load_or_begin(&restored, plan.clone(), vec![]).unwrap();
@@ -959,7 +961,7 @@ async fn leave_without_a_hub(
     let outside = core.rpc("getnewaddress", json!([])).await;
     let outside = outside.as_str().unwrap();
     let mut job = Job::resume(storage).unwrap().unwrap();
-    let to = Plan::new(job.plan().node_id.clone(), "regtest", outside, 3).unwrap();
+    let to = Plan::new(job.plan().node_id.clone(), "regtest", outside, 3, None).unwrap();
     let (Leaving::Preview { mut sends, .. }, _) =
         job.advance_leaving(chain, seed, &keys, &to).await.unwrap()
     else {

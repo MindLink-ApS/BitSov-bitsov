@@ -66,14 +66,35 @@ impl Backend for Fake {
     }
 }
 fn plan() -> Plan {
-    Plan::new("node".into(), "regtest", DEST, 2).unwrap()
+    Plan::new("node".into(), "regtest", DEST, 2, None).unwrap()
 }
 
 #[test]
 fn invalid_network_and_fee_policy_rejected() {
-    assert!(Plan::new("n".into(), "bitcoin", DEST, 2).is_err());
-    assert!(Plan::new("n".into(), "regtest", DEST, 0).is_err());
-    assert!(Plan::new("n".into(), "regtest", DEST, 10001).is_err());
+    assert!(Plan::new("n".into(), "bitcoin", DEST, 2, None).is_err());
+    assert!(Plan::new("n".into(), "regtest", DEST, 0, None).is_err());
+    assert!(Plan::new("n".into(), "regtest", DEST, 10001, None).is_err());
+    // The ceiling of the node: 300 unless the owner has set another one.
+    for (rate, ceiling, fine) in [
+        (300, None, true),
+        (301, None, false),
+        (50, Some(50), true),
+        (51, Some(50), false),
+        (301, Some(400), true),
+        (10_001, Some(20_000), false),
+    ] {
+        let plan = Plan::new("n".into(), "regtest", DEST, rate, ceiling);
+        assert_eq!(plan.is_ok(), fine, "{rate} under {ceiling:?}");
+    }
+    let error = Plan::new("n".into(), "regtest", DEST, 5_000, None).unwrap_err();
+    for part in [
+        "5000",
+        "300 sat/vB",
+        "Nothing was sent",
+        "max_onchain_fee_rate_sat_per_vb = 5000",
+    ] {
+        assert!(error.to_string().contains(part), "{part}: {error}");
+    }
 }
 #[test]
 fn restart_replays_same_transaction_and_never_redirects() {
@@ -611,4 +632,18 @@ fn a_wrong_destination_names_the_one_the_journal_was_begun_with() {
     };
     let error = Job::load(&path, &other).err().unwrap().to_string();
     assert!(error.contains(DEST), "{error}");
+}
+
+/// A release without the ceiling can have begun with a rate above it. That journal must
+/// not lock the box: it goes on at the rate of now, and can be taken back.
+#[test]
+fn a_journal_with_a_rate_above_the_ceiling_is_still_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(JOURNAL_FILE);
+    let old = Plan::new("node".into(), "regtest", DEST, 5_000, Some(10_000)).unwrap();
+    Job::begin(&path, old).unwrap();
+    let job = Job::open(&path).unwrap().unwrap();
+    assert_eq!(job.plan().fee_rate_sat_vb, 5_000);
+    let job = Job::load(&path, &plan()).unwrap().unwrap();
+    assert_eq!(job.plan().fee_rate_sat_vb, 2);
 }

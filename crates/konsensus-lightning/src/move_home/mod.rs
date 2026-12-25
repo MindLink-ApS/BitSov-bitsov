@@ -28,13 +28,27 @@ pub struct Plan {
     pub destination: String,
     pub fee_rate_sat_vb: u64,
 }
+/// The most that a sweep may pay per vbyte: the node's own ceiling for on-chain fees,
+/// `ldk_node::DEFAULT_MAX_FEE_RATE_SAT_PER_VB` unless the owner has set another one. A
+/// rate typed a hundred times too high would else take most of the money.
+pub fn check_fee_rate(sat_per_vb: u64, ceiling: Option<u64>) -> Result<()> {
+    let ceiling = ceiling.unwrap_or(ldk_node::DEFAULT_MAX_FEE_RATE_SAT_PER_VB);
+    if sat_per_vb > ceiling {
+        return Err(format!("--fee-rate {sat_per_vb} is above this node's ceiling of {ceiling} sat/vB for on-chain fees. Nothing was sent. If you really want to pay so much, set max_onchain_fee_rate_sat_per_vb = {sat_per_vb} under [lightning] in the config, and run this again").into());
+    }
+    Ok(())
+}
 impl Plan {
+    /// `max_fee_rate`: see [`check_fee_rate`]. Only for a new rate: a journal of an
+    /// older release can hold a higher one, and is still read.
     pub fn new(
         node_id: String,
         network: &str,
         destination: &str,
         fee_rate_sat_vb: u64,
+        max_fee_rate: Option<u64>,
     ) -> Result<Self> {
+        check_fee_rate(fee_rate_sat_vb, max_fee_rate)?;
         let plan = Self {
             node_id,
             network: network.into(),
