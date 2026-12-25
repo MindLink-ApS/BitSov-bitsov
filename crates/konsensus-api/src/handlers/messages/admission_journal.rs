@@ -141,6 +141,11 @@ fn save_in(dir: &Path, peer: &NodeId, attempt: &Attempt) -> Result<(), ApiError>
     if let Some(parent) = dir.parent() {
         sync_dir(parent)?;
     }
+    write_whole(dir, &peer.to_hex(), &serde_json::to_vec(attempt).map_err(error)?)
+}
+
+/// Put `bytes` in the place of the file `name` in `dir`: all of them or none.
+pub(crate) fn write_whole(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), ApiError> {
     let tmp = dir.join(format!(".{}", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut options = OpenOptions::new();
@@ -151,10 +156,9 @@ fn save_in(dir: &Path, peer: &NodeId, attempt: &Attempt) -> Result<(), ApiError>
             options.mode(0o600);
         }
         let mut file = options.open(&tmp).map_err(error)?;
-        file.write_all(&serde_json::to_vec(attempt).map_err(error)?)
-            .map_err(error)?;
+        file.write_all(bytes).map_err(error)?;
         file.sync_all().map_err(error)?;
-        fs::rename(&tmp, dir.join(peer.to_hex())).map_err(error)?;
+        fs::rename(&tmp, dir.join(name)).map_err(error)?;
         sync_dir(dir)
     })();
     if result.is_err() {

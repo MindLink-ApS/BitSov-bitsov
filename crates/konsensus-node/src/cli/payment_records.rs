@@ -46,7 +46,7 @@ async fn payment_records(storage: &dyn Storage, retire: Option<&str>, confirm: b
     anyhow::ensure!(damaged::retire(storage, id).await?, "the record is gone. Nothing was changed");
     let left = damaged::list(storage).await?.len();
     Ok(format!(
-        "Retired: {id}. The record is kept in the database under another id. {}",
+        "Retired: {id}. Nothing of it is deleted. {}",
         if left == 0 { "Every other payment record can be read.".into() } else { format!("{left} more cannot be read.") }
     ))
 }
@@ -98,6 +98,15 @@ mod tests {
         assert_eq!(storage.get_channel_open_operation("pay:owner:good").await.unwrap().unwrap().request_hash, "digest");
 
         let done = payment_records(&storage, Some("pay:owner:bad"), true).await.unwrap();
+        assert!(done.contains("Every other payment record can be read"), "{done}");
+        assert_eq!(payment_records(&storage, None, false).await.unwrap(), "Every payment record can be read.");
+
+        // The id itself is damaged: it is shown so that it can be typed.
+        sqlx::query("UPDATE channel_open_operations SET operation_id = CAST(X'7061793aff62' AS TEXT) WHERE operation_id = 'pay:owner:good'")
+            .execute(storage.pool()).await.unwrap();
+        let shown = payment_records(&storage, None, false).await.unwrap();
+        assert!(shown.contains("hex:7061793aff62") && shown.contains(&"ab".repeat(32)), "{shown}");
+        let done = payment_records(&storage, Some("hex:7061793aff62"), true).await.unwrap();
         assert!(done.contains("Every other payment record can be read"), "{done}");
         assert_eq!(payment_records(&storage, None, false).await.unwrap(), "Every payment record can be read.");
     }

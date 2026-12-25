@@ -4,9 +4,10 @@
 //! invoice payment: it may be the one that says that the invoice was paid. Nothing in
 //! the box can repair it. So its owner is shown what is left of it, and can retire it
 //! after asking the recipient. Nothing is deleted: the row stays under another id, and
-//! a note takes its place, so that a repeat of that request is not a new payment.
+//! a note takes its place, so that a repeat of that request is not a new payment. A row
+//! that cannot be moved stays where it is, with a note of its own.
 use super::once;
-use konsensus_storage::channel_open::CHANNEL_OPEN_OPENED;
+use konsensus_storage::channel_open::{CHANNEL_OPEN_OPENED, NOT_TEXT};
 use konsensus_storage::{ChannelOpenOperation, Storage, StorageError};
 
 /// What is left of a damaged payment record.
@@ -65,5 +66,22 @@ pub async fn retire(storage: &dyn Storage, operation_id: &str) -> Result<bool, S
     note.state = CHANNEL_OPEN_OPENED.into();
     note.last_error = Some("the record could not be read; retired by the owner".into());
     note.created_at = damaged.created_at.unwrap_or(note.created_at);
-    storage.retire_channel_open_operation(&kept_as(&note), &note).await
+    // A row whose id is damaged itself cannot be found by it, and is left where it is.
+    if !operation_id.starts_with(NOT_TEXT) {
+        match storage.retire_channel_open_operation(&kept_as(&note), &note).await {
+            // It lies on a part of the disk that cannot be changed either.
+            Err(error) if error.is_damaged_page() => {}
+            done => return done,
+        }
+    }
+    note.operation_id = format!("{LEFT_IN_PLACE}{operation_id}");
+    storage.insert_channel_open_operation(&note).await
+}
+
+/// The id of the note about a damaged row that was retired and not moved.
+const LEFT_IN_PLACE: &str = "pay:left-in-place:";
+
+/// The damaged row that `row` is the note about, if that one was not moved.
+pub(super) fn left_in_place(row: &ChannelOpenOperation) -> Option<&str> {
+    row.operation_id.strip_prefix(LEFT_IN_PLACE).filter(|_| is_retired(row))
 }

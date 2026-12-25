@@ -1162,9 +1162,37 @@ impl Storage for SqliteStorage {
         Ok(changed == 1)
     }
     async fn list_direct_payment_operations(&self) -> Result<crate::DirectPayments, StorageError> {
-        let rows = sqlx::query("SELECT operation_id, request_hash, state, request, result, last_error, created_at, updated_at FROM channel_open_operations WHERE (operation_id >= 'pay:' AND operation_id < 'pay;') OR (operation_id >= 'pay_approved:' AND operation_id < 'pay_approved;') ORDER BY created_at")
+        const PAYMENTS: &str = "(operation_id >= 'pay:' AND operation_id < 'pay;') OR (operation_id >= 'pay_approved:' AND operation_id < 'pay_approved;')";
+        const COLUMNS: &str = "operation_id, request_hash, state, request, result, last_error, created_at, updated_at";
+        let all = sqlx::query(&format!("SELECT {COLUMNS} FROM channel_open_operations WHERE {PAYMENTS} ORDER BY created_at"))
+            .fetch_all(&self.pool).await.map_err(StorageError::from);
+        match all {
+            Err(error) if error.is_damaged_page() => {}
+            all => return Ok(all?.into()),
+        }
+        // Part of the table cannot be read. The index knows the ids; each row is then
+        // read by itself, so that only those on that part are lost.
+        const IDS: &str = "SELECT CAST(operation_id AS BLOB) FROM channel_open_operations WHERE operation_id >=";
+        let ids: Vec<Vec<u8>> = sqlx::query_scalar(&format!("{IDS} 'pay:' AND operation_id < 'pay;' UNION ALL {IDS} 'pay_approved:' AND operation_id < 'pay_approved;'"))
             .fetch_all(&self.pool).await?;
-        Ok(rows.into())
+        let mut found = crate::DirectPayments::default();
+        for id in ids {
+            let row = sqlx::query(&format!("SELECT {COLUMNS} FROM channel_open_operations WHERE operation_id = CAST(? AS TEXT)"))
+                .bind(&id).fetch_all(&self.pool).await.map_err(StorageError::from);
+            match row {
+                Ok(row) => {
+                    let row = crate::DirectPayments::from(row);
+                    found.rows.extend(row.rows);
+                    found.unreadable.extend(row.unreadable);
+                }
+                Err(error) if error.is_damaged_page() => {
+                    found.unreadable.push(crate::DamagedRow { operation_id: crate::DamagedRow::name(id), created_at: None, request: None });
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        found.rows.sort_by_key(|row| row.created_at);
+        Ok(found)
     }
     async fn list_outbox_operations_by_payment(&self, payment_hash: &str) -> Result<Vec<crate::OutboxOperation>, StorageError> {
         Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE payment_hash = ? OR admission_payment_hash = ?")

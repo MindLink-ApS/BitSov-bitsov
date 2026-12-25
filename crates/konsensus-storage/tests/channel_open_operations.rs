@@ -229,6 +229,21 @@ async fn one_damaged_cell_spoils_one_row() {
     }
 }
 
+/// The id of a row is damaged itself: the row is named by the bytes that are there.
+#[tokio::test]
+async fn a_row_with_a_damaged_id_is_named_by_its_bytes() {
+    let db = SqliteStorage::in_memory().await.unwrap();
+    for id in ["pay:owner:a", "pay:owner:b"] {
+        let op = ChannelOpenOperation::pending(id.into(), "digest".into(), b"{}".to_vec());
+        assert!(db.insert_channel_open_operation(&op).await.unwrap());
+    }
+    sqlx::query("UPDATE channel_open_operations SET operation_id = CAST(X'7061793aff62' AS TEXT) WHERE operation_id = 'pay:owner:b'")
+        .execute(db.pool()).await.unwrap();
+    let found = db.list_direct_payment_operations().await.unwrap();
+    assert_eq!((found.rows.len(), found.unreadable.len()), (1, 1));
+    assert_eq!(found.unreadable[0].operation_id, "hex:7061793aff62");
+}
+
 /// Two connections write the same key at the same instant: the store lets
 /// exactly one through, and says so to it alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
