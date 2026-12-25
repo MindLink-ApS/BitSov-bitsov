@@ -35,27 +35,7 @@ pub async fn cmd_whitelist_backup(
     mnemonic_password: Option<&str>,
     out: Option<&Path>,
 ) -> Result<()> {
-    let config = NodeConfig::load(config_path)
-        .with_context(|| format!("failed to load config: {}", config_path.display()))?;
-
-    let (password, _) = crate::mnemonic_password(
-        &config.identity.mnemonic_file,
-        mnemonic_password.map(|value| zeroize::Zeroizing::new(value.to_owned())),
-    )?;
-    let mnemonic = crate::mnemonic_crypto::read_mnemonic(
-        &config.identity.mnemonic_file,
-        password.as_deref().map(String::as_str),
-    )
-    .with_context(|| {
-        format!(
-            "failed to read mnemonic from {}",
-            config.identity.mnemonic_file.display()
-        )
-    })?;
-    let identity =
-        konsensus_core::NodeIdentity::from_mnemonic(&mnemonic, config.identity.passphrase.as_str())
-            .context("failed to derive identity from mnemonic")?;
-
+    let (config, identity) = open_identity(config_path, mnemonic_password)?;
     let storage = open_storage(&config, &identity).await?;
 
     let out_path: PathBuf = match out {
@@ -75,9 +55,36 @@ pub async fn cmd_whitelist_backup(
     Ok(())
 }
 
+/// The configuration, and the identity it names.
+pub(crate) fn open_identity(
+    config_path: &Path,
+    mnemonic_password: Option<&str>,
+) -> Result<(NodeConfig, konsensus_core::NodeIdentity)> {
+    let config = NodeConfig::load(config_path)
+        .with_context(|| format!("failed to load config: {}", config_path.display()))?;
+    let (password, _) = crate::mnemonic_password(
+        &config.identity.mnemonic_file,
+        mnemonic_password.map(|value| zeroize::Zeroizing::new(value.to_owned())),
+    )?;
+    let mnemonic = crate::mnemonic_crypto::read_mnemonic(
+        &config.identity.mnemonic_file,
+        password.as_deref().map(String::as_str),
+    )
+    .with_context(|| {
+        format!(
+            "failed to read mnemonic from {}",
+            config.identity.mnemonic_file.display()
+        )
+    })?;
+    let identity =
+        konsensus_core::NodeIdentity::from_mnemonic(&mnemonic, config.identity.passphrase.as_str())
+            .context("failed to derive identity from mnemonic")?;
+    Ok((config, identity))
+}
+
 /// Build the configured storage backend (mirrors node startup so the backup
 /// reads the same decrypted view the running node sees).
-async fn open_storage(
+pub(crate) async fn open_storage(
     config: &NodeConfig,
     identity: &konsensus_core::NodeIdentity,
 ) -> Result<Arc<dyn Storage>> {
@@ -162,25 +169,7 @@ pub async fn cmd_whitelist_restore(
     mnemonic_password: Option<&str>,
     from: &Path,
 ) -> Result<()> {
-    let config = NodeConfig::load(config_path)
-        .with_context(|| format!("failed to load config: {}", config_path.display()))?;
-    let (password, _) = crate::mnemonic_password(
-        &config.identity.mnemonic_file,
-        mnemonic_password.map(|value| zeroize::Zeroizing::new(value.to_owned())),
-    )?;
-    let mnemonic = crate::mnemonic_crypto::read_mnemonic(
-        &config.identity.mnemonic_file,
-        password.as_deref().map(String::as_str),
-    )
-    .with_context(|| {
-        format!(
-            "failed to read mnemonic from {}",
-            config.identity.mnemonic_file.display()
-        )
-    })?;
-    let identity =
-        konsensus_core::NodeIdentity::from_mnemonic(&mnemonic, config.identity.passphrase.as_str())
-            .context("failed to derive identity from mnemonic")?;
+    let (config, identity) = open_identity(config_path, mnemonic_password)?;
     let storage = open_storage(&config, &identity).await?;
 
     let restored = read_whitelist_backup(storage.as_ref(), identity.aes_key(), from).await?;

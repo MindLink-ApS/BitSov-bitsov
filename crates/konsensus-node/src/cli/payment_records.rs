@@ -1,0 +1,104 @@
+//! `konsensus repair payment-records` — the way out when a record of an earlier
+//! payment cannot be read and the box pays no invoice because of it.
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use konsensus_api::handlers::payments::damaged::{self, DamagedPayment};
+use konsensus_storage::Storage;
+
+pub async fn cmd_payment_records(
+    config_path: &Path,
+    mnemonic_password: Option<&str>,
+    retire: Option<&str>,
+    confirm: bool,
+) -> Result<()> {
+    let (config, identity) = crate::whitelist_cmd::open_identity(config_path, mnemonic_password)?;
+    let storage = crate::whitelist_cmd::open_storage(&config, &identity).await?;
+    println!("{}", payment_records(storage.as_ref(), retire, confirm).await?);
+    Ok(())
+}
+
+async fn payment_records(storage: &dyn Storage, retire: Option<&str>, confirm: bool) -> Result<String> {
+    let rows = damaged::list(storage).await.context("the payment records could not be read at all")?;
+    let Some(id) = retire else {
+        if rows.is_empty() {
+            return Ok("Every payment record can be read.".into());
+        }
+        let shown: Vec<_> = rows.iter().map(describe).collect();
+        return Ok(format!(
+            "{} payment record(s) cannot be read:\n\n{}\n\nAsk each recipient whether they were paid. \
+             A record that cannot be repaired can be retired:\n  \
+             konsensus repair payment-records --retire <ID> --confirm",
+            rows.len(),
+            shown.join("\n\n")
+        ));
+    };
+    let row = rows.iter().find(|row| row.operation_id == id).with_context(|| {
+        format!("no damaged payment record has the id {id}. One that can be read is not retired. Nothing was changed")
+    })?;
+    if !confirm {
+        anyhow::bail!(
+            "{}\n\nOnce this record is retired the box may pay its invoice a second time. \
+             Run it again with --confirm. Nothing was changed",
+            describe(row)
+        );
+    }
+    anyhow::ensure!(damaged::retire(storage, id).await?, "the record is gone. Nothing was changed");
+    let left = damaged::list(storage).await?.len();
+    Ok(format!(
+        "Retired: {id}. The record is kept in the database under another id. {}",
+        if left == 0 { "Every other payment record can be read.".into() } else { format!("{left} more cannot be read.") }
+    ))
+}
+
+fn describe(row: &DamagedPayment) -> String {
+    let date = row.created_at.and_then(chrono::DateTime::from_timestamp_millis);
+    format!(
+        "  id:      {}\n  date:    {}\n  amount:  {}\n  invoice: {}",
+        row.operation_id,
+        date.map_or("cannot be read".into(), |date| date.format("%Y-%m-%d %H:%M UTC").to_string()),
+        row.amount_msat.map_or("cannot be read".into(), |msat| format!("{} sat", msat.div_ceil(1_000))),
+        row.payment_hash.as_deref().unwrap_or("cannot be read"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use konsensus_storage::{ChannelOpenOperation, SqliteStorage};
+
+    /// Shown with what is left of it, retired only when that is confirmed, and one
+    /// that can be read is never touched.
+    #[tokio::test]
+    async fn a_damaged_payment_record_is_shown_and_retired() {
+        let storage = SqliteStorage::in_memory().await.unwrap();
+        for id in ["pay:owner:good", "pay:owner:bad"] {
+            let hash = "ab".repeat(32);
+            let request = serde_json::json!({"payment_hash": hash}).to_string().into_bytes();
+            let mut op = ChannelOpenOperation::pending(id.into(), "digest".into(), request);
+            op.created_at = 1_766_000_000_000;
+            assert!(storage.insert_channel_open_operation(&op).await.unwrap());
+        }
+        assert_eq!(payment_records(&storage, None, false).await.unwrap(), "Every payment record can be read.");
+        sqlx::query("UPDATE channel_open_operations SET last_error = CAST(X'FF' AS TEXT) WHERE operation_id = 'pay:owner:bad'")
+            .execute(storage.pool()).await.unwrap();
+
+        let shown = payment_records(&storage, None, false).await.unwrap();
+        for words in ["1 payment record(s)", "pay:owner:bad", "2025-12-17 19:33 UTC", &"ab".repeat(32), "--retire <ID> --confirm"] {
+            assert!(shown.contains(words), "{words}: {shown}");
+        }
+        assert!(!shown.contains("pay:owner:good"), "{shown}");
+
+        let asked = payment_records(&storage, Some("pay:owner:bad"), false).await.unwrap_err().to_string();
+        assert!(asked.contains("--confirm") && asked.contains("second time"), "{asked}");
+        assert_eq!(damaged::list(&storage).await.unwrap().len(), 1, "nothing is done unconfirmed");
+        for id in ["pay:owner:good", "pay:owner:none"] {
+            assert!(payment_records(&storage, Some(id), true).await.is_err(), "{id}");
+        }
+        assert_eq!(storage.get_channel_open_operation("pay:owner:good").await.unwrap().unwrap().request_hash, "digest");
+
+        let done = payment_records(&storage, Some("pay:owner:bad"), true).await.unwrap();
+        assert!(done.contains("Every other payment record can be read"), "{done}");
+        assert_eq!(payment_records(&storage, None, false).await.unwrap(), "Every payment record can be read.");
+    }
+}

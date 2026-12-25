@@ -384,8 +384,16 @@ pub trait Storage: Send + Sync {
     ) -> Result<bool, StorageError> {
         Err(StorageError::Unsupported("channel open operations".into()))
     }
-    /// Remove a `pending` record after a proven non-dispatch, so the same id
-    /// may be retried. Resolved records are never removed.
+    /// Put `tombstone` in the place of the row with its id, whatever state that is
+    /// in, and keep the row as it is under the id `kept_as`. Both in one write.
+    /// `false` if there is no such row.
+    async fn retire_channel_open_operation(
+        &self,
+        _kept_as: &str,
+        _tombstone: &crate::ChannelOpenOperation,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported("channel open operations".into()))
+    }
     /// Every direct payment of an invoice on record (`pay:` and `pay_approved:`
     /// ids), whatever became of it. Never pruned. A damaged one is named, not left
     /// out: it may be the payment that is looked for.
@@ -406,6 +414,8 @@ pub trait Storage: Send + Sync {
     async fn sent_message_paid_with(&self, _sender: &str, _payment_hash: &str) -> Result<bool, StorageError> {
         Ok(false)
     }
+    /// Remove a `pending` record after a proven non-dispatch, so the same id
+    /// may be retried. Resolved records are never removed.
     async fn delete_pending_channel_open_operation(&self, _id: &str) -> Result<bool, StorageError> {
         Err(StorageError::Unsupported("channel open operations".into()))
     }

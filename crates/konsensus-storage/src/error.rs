@@ -71,3 +71,15 @@ pub enum StorageError {
         max_known: i32,
     },
 }
+
+impl StorageError {
+    /// Whether the row was found and what it holds cannot be read, as opposed to a
+    /// database that did not answer.
+    pub fn is_damaged_row(&self) -> bool {
+        match self {
+            Self::Encryption(_) | Self::Serialization(_) | Self::Conversion(_) => true,
+            Self::Database(error) => matches!(error, sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_)),
+            _ => false,
+        }
+    }
+}

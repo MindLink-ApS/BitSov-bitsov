@@ -4984,6 +4984,16 @@ impl PairingService {
         self.try_resolve_spend_resolution(reservation, recipient, actual_msat, payment_failed, false)
     }
 
+    /// The payment behind `reservation` is over and nobody can tell how it ended
+    /// (`once::is_lost`). It may have been paid, so its budget keeps the whole
+    /// amount as spent.
+    pub(crate) fn resolve_spend_long_over(&self, reservation: &Reservation) -> Result<(), PairingError> {
+        for charge in &reservation.charges {
+            self.try_resolve_spend(reservation, &charge.recipient, charge.amount_msat)?;
+        }
+        Ok(())
+    }
+
     /// [`Self::try_resolve_spend_outcome`]; `refused_unpaid`: released
     /// because the send was refused before any payment was dispatched, which
     /// does not count toward the consecutive-failure pause.

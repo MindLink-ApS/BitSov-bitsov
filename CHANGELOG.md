@@ -48,13 +48,21 @@ also live on the corresponding GitHub pre-release pages.
   If a record of earlier payments cannot be read, no invoice is paid until it can be
   (`payment_records_unreadable`, naming the record and the way out); no restart is
   needed. The files of admissions and gifts and the rows of the payment ledger have to
-  be readable once; one that goes bad later stops nothing. A box restored from its 24 words does not have these
+  be readable once; one that goes bad later stops nothing. A payment record that is
+  damaged before that is shown by `konsensus repair payment-records` on the box, and
+  retired with `--retire <ID> --confirm`; it is kept under another id. A box restored from its 24 words does not have these
   records. The wallet refuses an invoice it knows, also after a failure: ask for a
   new one.
 - A second try of a failed invoice whose answer is lost no longer shows as on its way
   for ever. After 2,016 blocks, by the same rule as an approved payment,
   `POST /payments/pay` answers `202` with `status: "unknown"` and
   `GET /payments/{payment_hash}` says `Unknown`. The invoice is still not paid again.
+  A message, an admission and a sponsor gift end the same way: what a budget or the
+  purse held for them counts as spent and is no longer held.
+- A payment that failed, or an approval that was refused before anything was sent, is
+  not told the end of a later payment of the same invoice.
+- A gift that could not be paid because the box could not read its records can be
+  approved again.
 - `POST /payments/pay` gives the wallet the invoice it has read. With a space or a
   line break around it the wallet could not read it, and the invoice was kept as one
   that may have been paid.

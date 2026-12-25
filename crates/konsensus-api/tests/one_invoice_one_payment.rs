@@ -637,6 +637,121 @@ async fn a_second_try_the_wallet_answered_is_believed() {
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// The wallet has a payment of the invoice that no record of the box names, and
+/// refuses to make another. When it has lost that one too, the box still knows.
+#[tokio::test(start_paused = true)]
+async fn a_payment_only_the_wallet_knew_is_not_made_again_when_it_forgets() {
+    let _turn = TURN.lock().await;
+    let mut wrong = Vec::new();
+    for &first in PAYERS {
+        for &then in PAYERS {
+            let box_ = Pay::new(End::Settled).await;
+            let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(box_.preimage));
+            // Asked for before the wallet knows it, as a gift and an approval have to be.
+            let one = box_.ready(first).await;
+            box_.wallet.guards_itself.store(true, Ordering::SeqCst);
+            box_.wallet.paying.lock().unwrap().push(hash.clone());
+            box_.wallet.known.lock().unwrap().insert(hash, (PRICE, End::Settled));
+            let one = one.go().await;
+            box_.wallet.paying.lock().unwrap().clear();
+            box_.wallet.known.lock().unwrap().clear();
+            let two = box_.ready(then).await.go().await;
+            if box_.sent() != 0 {
+                wrong.push(format!("{first:?}, then {then:?}: sent {}: {one} {two}", box_.sent()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), PAYERS.len().pow(2), wrong.join("\n"));
+}
+
+/// A second try whose answer is lost ends by the blocks for a gift and an admission
+/// too: neither holds anything back for good, and the invoice stays used.
+#[tokio::test(start_paused = true)]
+async fn a_gift_and_an_admission_nobody_can_tell_the_end_of_end_as_unknown() {
+    let _turn = TURN.lock().await;
+    for names_failure in [true, false] {
+        // An admission is found out by the sweep, or by the next send to that contact.
+        for (payer, swept) in [(Payer::Sponsor, false), (Payer::Admission, true), (Payer::Admission, false)] {
+            let case = format!("{payer:?}, the wallet names the first failure: {names_failure}, swept: {swept}");
+            let mut box_ = Pay::new(End::Failed).await;
+            let blocks = Arc::new(Blocks::default());
+            box_.mac.state = Arc::new(AppState { chain: blocks.clone(), ..(*box_.mac.state).clone() });
+            box_.ready(Payer::Direct).await.go().await;
+            // A gift is not tried while the wallet names a failure.
+            let failure = std::mem::take(&mut *box_.wallet.known.lock().unwrap());
+            *box_.wallet.end.lock().unwrap() = End::Unknown;
+            let Ready::Go(state, token, path, body, _) = box_.ready(payer).await else { panic!("{case}") };
+            local_owner::send(test_router(state.clone()), &token, "POST", &path, body.clone()).await;
+            assert_eq!(box_.sent(), 2, "{case}");
+            *box_.wallet.known.lock().unwrap() = if names_failure { failure } else { Default::default() };
+            *box_.wallet.end.lock().unwrap() = End::Settled;
+            let ask = |state: Arc<AppState>| {
+                let (token, body) = (token.clone(), body.clone());
+                async move {
+                    if payer == Payer::Sponsor {
+                        let path = format!("/api/v1/sponsor/kits/{}/reconcile", body["intro_id"].as_str().unwrap());
+                        let kit = local_owner::send(test_router(state.clone()), &token, "POST", &path, json!({})).await.1;
+                        let purse = local_owner::send(test_router(state), &token, "GET", "/api/v1/sponsor", json!(null)).await.1;
+                        return json!([kit, purse]);
+                    }
+                    if swept {
+                        konsensus_api::handlers::messages::reconcile_operations(&state).await.unwrap();
+                        let op = state.storage.get_outbox_operation(body["operation_id"].as_str().unwrap()).await.unwrap().unwrap();
+                        return json!({"error": op.last_error, "state": op.state});
+                    }
+                    let mut body = body;
+                    body["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+                    local_owner::send(test_router(state), &token, "POST", "/api/v1/messages/compose", body).await.1
+                }
+            };
+            for (passed, over) in [(0, false), (2_015, false), (2_016, true)] {
+                blocks.0.store(passed, Ordering::SeqCst);
+                // A read of the height is good for a while.
+                tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+                let said = ask(state.clone()).await;
+                let told = if payer == Payer::Sponsor {
+                    assert_eq!(said[0]["state"], "unknown", "{case}, {passed} blocks: {said}");
+                    said[0]["reserved_msat"] == 0
+                } else {
+                    said["error"].as_str().unwrap_or("").contains("counts as spent")
+                };
+                assert_eq!(told, over, "{case}, {passed} blocks: {said}");
+                assert_eq!(box_.sent(), 2, "{case}, {passed} blocks: {said}");
+            }
+            let used = box_.ready(Payer::Direct).await.go().await;
+            assert_eq!(used["reason"], "payment_invoice_used", "{case}: {used}");
+            if payer == Payer::Sponsor {
+                // Counted for the day, and told if it arrived after all.
+                let hash = body["payment_hash"].as_str().unwrap().to_owned();
+                box_.wallet.known.lock().unwrap().insert(hash, (PRICE, End::Settled));
+                let said = ask(state.clone()).await;
+                assert_eq!(said[0]["state"], "funded", "{case}: {said}");
+            }
+            assert_eq!(box_.sent(), 2, "{case}");
+        }
+    }
+}
+
+/// The box could not read its records when a gift was approved. That says nothing of
+/// the gift: once they can be read it is approved again.
+#[tokio::test(start_paused = true)]
+async fn a_gift_refused_for_an_unreadable_record_can_be_approved_again() {
+    let _turn = TURN.lock().await;
+    let box_ = Pay::new(End::Settled).await;
+    let Ready::Go(state, token, path, body, _) = box_.ready(Payer::Sponsor).await else { panic!() };
+    let attempts = state.data_dir.as_ref().unwrap().join("admission-attempts");
+    std::fs::create_dir_all(&attempts).unwrap();
+    let file = attempts.join("ab".repeat(32));
+    std::fs::write(&file, b"half").unwrap();
+    let approve = || local_owner::send(test_router(state.clone()), &token, "POST", &path, body.clone());
+    let (_, said) = approve().await;
+    assert_eq!(said["reason"], "payment_records_unreadable", "{said}");
+    assert_eq!(box_.sent(), 0);
+    std::fs::remove_file(&file).unwrap();
+    let (status, said) = approve().await;
+    assert_eq!((status, box_.sent()), (StatusCode::OK, 1), "{said}");
+}
+
 /// Many at once after a failure, on the store a box has and on several threads,
 /// while the wallet takes a moment to say that it failed: one more payment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

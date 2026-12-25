@@ -1,0 +1,69 @@
+//! Payment records that cannot be read, and what the owner can do about them.
+//!
+//! Before the box had read all of its records once, a damaged one stops every
+//! invoice payment: it may be the one that says that the invoice was paid. Nothing in
+//! the box can repair it. So its owner is shown what is left of it, and can retire it
+//! after asking the recipient. Nothing is deleted: the row stays under another id, and
+//! a note takes its place, so that a repeat of that request is not a new payment.
+use super::once;
+use konsensus_storage::channel_open::CHANNEL_OPEN_OPENED;
+use konsensus_storage::{ChannelOpenOperation, Storage, StorageError};
+
+/// What is left of a damaged payment record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamagedPayment {
+    /// Its id: how it was paid, by whom and under which request.
+    pub operation_id: String,
+    /// Unix milliseconds.
+    pub created_at: Option<i64>,
+    pub amount_msat: Option<u64>,
+    pub payment_hash: Option<String>,
+}
+
+/// The id a row is kept under once another one has its place.
+pub(super) fn kept_as(row: &ChannelOpenOperation) -> String {
+    format!("retired:{}:{}", chrono::Utc::now().timestamp_micros(), row.operation_id)
+}
+
+const RETIRED: &str = "retired";
+
+/// Whether `row` stands where the owner retired one.
+pub(super) fn is_retired(row: &ChannelOpenOperation) -> bool {
+    row.request_hash == RETIRED
+}
+
+/// The payment records of this box that cannot be read.
+pub async fn list(storage: &dyn Storage) -> Result<Vec<DamagedPayment>, StorageError> {
+    let damaged = once::payments_in(storage).await?.damaged;
+    Ok(damaged
+        .into_iter()
+        .map(|row| {
+            let request: serde_json::Value =
+                row.request.and_then(|request| serde_json::from_slice(&request).ok()).unwrap_or_default();
+            let invoice = request["bolt11"].as_str().and_then(|text| text.parse::<lightning_invoice::Bolt11Invoice>().ok());
+            DamagedPayment {
+                operation_id: row.operation_id,
+                created_at: row.created_at,
+                amount_msat: invoice.as_ref().and_then(lightning_invoice::Bolt11Invoice::amount_milli_satoshis),
+                payment_hash: request["payment_hash"].as_str().map(str::to_owned)
+                    .or_else(|| invoice.map(|invoice| invoice.payment_hash().to_string())),
+            }
+        })
+        .collect())
+}
+
+/// Stop waiting for the damaged record `operation_id`. The box then no longer knows
+/// which invoice it was of, and could pay that one again. `false` if there is no
+/// damaged record with that id: one that can be read is never retired.
+pub async fn retire(storage: &dyn Storage, operation_id: &str) -> Result<bool, StorageError> {
+    let Some(damaged) = list(storage).await?.into_iter().find(|row| row.operation_id == operation_id) else {
+        return Ok(false);
+    };
+    let mut note = ChannelOpenOperation::pending(operation_id.into(), RETIRED.into(), Vec::new());
+    // If the invoice can still be read it stays used.
+    note.request = serde_json::json!({"retired_at": note.updated_at, "payment_hash": damaged.payment_hash}).to_string().into_bytes();
+    note.state = CHANNEL_OPEN_OPENED.into();
+    note.last_error = Some("the record could not be read; retired by the owner".into());
+    note.created_at = damaged.created_at.unwrap_or(note.created_at);
+    storage.retire_channel_open_operation(&kept_as(&note), &note).await
+}

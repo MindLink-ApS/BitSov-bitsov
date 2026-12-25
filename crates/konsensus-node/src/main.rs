@@ -42,6 +42,8 @@ mod peer_exchange;
 mod peer_invoices;
 mod pending_handler;
 mod profile_handler;
+#[path = "cli/payment_records.rs"]
+mod payment_records_cmd;
 #[path = "cli/recover.rs"]
 mod recover_cmd;
 mod relay;
@@ -317,6 +319,16 @@ async fn main() -> Result<()> {
         Command::Repair { command } => match command {
             RepairCommand::MarkInitialized { config, confirm } => {
                 owner_cmd::cmd_repair_mark_initialized(&config, confirm)?;
+            }
+            RepairCommand::PaymentRecords { config, retire, confirm, password_file, password_fd } => {
+                let password = supplied_seed_password(None, password_file.as_deref(), password_fd)?;
+                payment_records_cmd::cmd_payment_records(
+                    &config,
+                    password.as_deref().map(String::as_str),
+                    retire.as_deref(),
+                    confirm,
+                )
+                .await?;
             }
         },
         Command::Restore {

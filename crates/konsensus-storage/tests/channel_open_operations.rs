@@ -117,7 +117,8 @@ async fn payments_on_record_are_found_for_an_invoice() {
         .await
         .unwrap();
     let found = db.list_direct_payment_operations().await.unwrap();
-    assert_eq!(found.unreadable, ["pay:owner:c"], "a damaged row is named, never handed out empty");
+    let ids: Vec<_> = found.unreadable.iter().map(|row| row.operation_id.as_str()).collect();
+    assert_eq!(ids, ["pay:owner:c"], "a damaged row is named, never handed out empty");
     let mut rows = found.rows;
     rows.sort_by(|a, b| a.operation_id.cmp(&b.operation_id));
     let said: Vec<_> = rows.iter().map(|r| (r.operation_id.as_str(), r.request.len(), r.result.as_deref())).collect();
@@ -172,6 +173,59 @@ async fn payments_on_record_are_found_for_an_invoice() {
     assert_eq!(hashes, ["e", "h", "m", "x"]);
     for (hash, sent) in [("m", true), ("y", false), ("h", false)] {
         assert_eq!(db.sent_message_paid_with("me", hash).await.unwrap(), sent, "{hash}");
+    }
+}
+
+/// A cell that cannot be read as what its column holds spoils its own row only, in
+/// a plain store and in a sealed one. What is left of it is told, and it can be
+/// retired: its place is taken and nothing of it is deleted.
+#[tokio::test]
+async fn one_damaged_cell_spoils_one_row() {
+    let cells = [
+        ("request_hash", "CAST(X'FF' AS TEXT)"),
+        ("state", "CAST(X'FF' AS TEXT)"),
+        ("last_error", "CAST(X'FF' AS TEXT)"),
+        ("created_at", "'yesterday'"),
+        ("request", "7"),
+    ];
+    for sealed in [false, true] {
+        for (column, value) in cells {
+            let case = format!("{column}, sealed: {sealed}");
+            let sqlite = SqliteStorage::in_memory().await.unwrap();
+            let pool = sqlite.pool().clone();
+            let db: Box<dyn Storage> =
+                if sealed { Box::new(EncryptedStorage::new(sqlite, &[7; 32])) } else { Box::new(sqlite) };
+            for id in ["pay:owner:a", "pay:owner:b"] {
+                let op = ChannelOpenOperation::pending(id.into(), "digest".into(), b"{\"payment_hash\":\"h\"}".to_vec());
+                assert!(db.insert_channel_open_operation(&op).await.unwrap());
+            }
+            // As a disk does it: no statement could.
+            for statement in [
+                "PRAGMA ignore_check_constraints = ON".to_owned(),
+                format!("UPDATE channel_open_operations SET {column} = {value} WHERE operation_id = 'pay:owner:b'"),
+                "PRAGMA ignore_check_constraints = OFF".to_owned(),
+            ] {
+                sqlx::query(&statement).execute(&pool).await.unwrap();
+            }
+            let found = db.list_direct_payment_operations().await.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(found.rows.iter().map(|r| r.operation_id.as_str()).collect::<Vec<_>>(), ["pay:owner:a"], "{case}");
+            let [damaged] = found.unreadable.as_slice() else { panic!("{case}: {:?}", found.unreadable) };
+            assert_eq!(damaged.operation_id, "pay:owner:b", "{case}");
+            assert_eq!(damaged.created_at.is_some(), column != "created_at", "{case}");
+            let request = (column != "request").then(|| b"{\"payment_hash\":\"h\"}".to_vec());
+            assert_eq!(damaged.request, request, "{case}");
+
+            let tombstone = ChannelOpenOperation::pending("pay:owner:b".into(), "retired".into(), b"{}".to_vec());
+            assert!(db.retire_channel_open_operation("retired:b", &tombstone).await.unwrap(), "{case}");
+            assert!(db.list_direct_payment_operations().await.unwrap().unreadable.is_empty(), "{case}");
+            assert_eq!(db.get_channel_open_operation("pay:owner:b").await.unwrap().unwrap().request, b"{}", "{case}");
+            let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channel_open_operations WHERE operation_id = 'retired:b'")
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(kept, 1, "{case}");
+            let none = ChannelOpenOperation::pending("pay:owner:none".into(), String::new(), Vec::new());
+            assert!(!db.retire_channel_open_operation("retired:none", &none).await.unwrap(), "{case}");
+            assert!(db.get_channel_open_operation("pay:owner:none").await.unwrap().is_none(), "{case}");
+        }
     }
 }
 

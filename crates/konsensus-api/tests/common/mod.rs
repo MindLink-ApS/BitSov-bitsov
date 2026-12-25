@@ -419,6 +419,14 @@ impl Storage for MemStorage {
         op.updated_at = chrono::Utc::now().timestamp_millis();
         Ok(true)
     }
+    async fn retire_channel_open_operation(&self, kept_as: &str, tombstone: &konsensus_storage::ChannelOpenOperation) -> Result<bool, StorageError> {
+        let mut rows = self.operations.lock().unwrap();
+        let Some(mut old) = rows.remove(&tombstone.operation_id) else { return Ok(false) };
+        old.operation_id = kept_as.into();
+        rows.insert(kept_as.into(), old);
+        rows.insert(tombstone.operation_id.clone(), tombstone.clone());
+        Ok(true)
+    }
     async fn list_direct_payment_operations(&self) -> Result<konsensus_storage::DirectPayments, StorageError> {
         let rows = self.operations.lock().unwrap();
         let direct = |id: &str| id.starts_with("pay:") || id.starts_with("pay_approved:");
@@ -1413,6 +1421,34 @@ impl ChainProvider for StubChain {
         Ok(true)
     }
 
+    async fn is_synced(&self) -> bool {
+        true
+    }
+}
+
+/// A chain that has grown by so many blocks since a payment, made far enough apart
+/// that their number decides.
+#[derive(Default)]
+pub struct Blocks(pub std::sync::atomic::AtomicU64);
+
+#[async_trait]
+impl ChainProvider for Blocks {
+    fn trust_level(&self) -> TrustLevel {
+        TrustLevel::FullValidation
+    }
+    async fn get_block_height(&self) -> Result<u64, ChainError> {
+        Ok(850_000 + self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    async fn get_block_header(&self, height: u64) -> Result<BlockHeader, ChainError> {
+        let timestamp = 1_700_000_000 + (height - 850_000) * 700;
+        Ok(BlockHeader { height, hash: format!("{height:064x}"), timestamp, bits: 0 })
+    }
+    async fn estimate_fee(&self, _: u32) -> Result<FeeEstimate, ChainError> {
+        Err(ChainError::Connection("not here".into()))
+    }
+    async fn is_tx_confirmed(&self, _: &str, _: u32) -> Result<bool, ChainError> {
+        Err(ChainError::Connection("not here".into()))
+    }
     async fn is_synced(&self) -> bool {
         true
     }
