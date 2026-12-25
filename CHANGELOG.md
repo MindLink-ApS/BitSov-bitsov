@@ -20,9 +20,11 @@ also live on the corresponding GitHub pre-release pages.
   three seconds kept its money reserved for good, also after the box had learned
   how it ended. The budget and the box's total now learn it in the same step, by
   themselves, also after a restart. A payment nobody can tell the end of stays
-  reserved, as before.
+  reserved, as before. Only a second try of a failed invoice ends as unknown, and then
+  no longer takes room in the box's total.
 - `GET /api/v1/pair/grant` reports what the box may still spend over all its apps
-  as `box_room` (ten minutes, day and week, msat), and `GET /api/v1/pair` beside
+  as `box_room` (ten minutes, day and week, msat, and in `held_msat` what is held by
+  payments and calls that are not finished), and `GET /api/v1/pair` beside
   what each app has left of its own. Advertised as `box_spend_total_v1`.
 - A spend grant approved on an owner device is held to the `[spend]` amounts, as
   a weekly budget is: at most the daily bound in all and the per-payment bound a

@@ -10,7 +10,12 @@ async fn box_room(fx: &Fx, token: &str) -> Value {
 }
 
 fn room(ten_minutes: u64, day: u64, week: u64) -> Value {
+    room_held(ten_minutes, day, week, 0)
+}
+
+fn room_held(ten_minutes: u64, day: u64, week: u64, held: u64) -> Value {
     json!({
+        "held_msat": held,
         "ten_minutes_remaining_msat": ten_minutes,
         "daily_remaining_msat": day,
         "weekly_remaining_msat": week,
@@ -73,7 +78,8 @@ async fn an_unknown_payment_counts_and_a_failed_one_does_not() {
     fx.keysend(&app, OTHER_LN, 100_000).await;
     assert_eq!(fx.wallet.money(), 2);
     // Ten minutes count what was started, whatever became of it.
-    assert_eq!(box_room(&fx, &app).await, room(700_000, 2_300_000, 17_300_000));
+    // The lost one is on its way still, as far as anybody knows.
+    assert_eq!(box_room(&fx, &app).await, room_held(700_000, 2_300_000, 17_300_000, 200_000));
 }
 
 const FEE: u64 = 1_000;
@@ -106,17 +112,17 @@ async fn three_slow_payments() -> (Fx, String, Vec<Value>) {
     (fx, app, requests)
 }
 
-fn day_used(fx: &Fx) -> u64 {
+pub(super) fn day_used(fx: &Fx) -> u64 {
     2_500_000 - fx.service.box_room().daily_remaining_msat
 }
 
 /// Reservations nobody has resolved, in every budget on record.
-fn held(fx: &Fx) -> usize {
+pub(super) fn held(fx: &Fx) -> usize {
     let file = fx.service.reload_from_disk().unwrap();
     file.grants.iter().filter_map(|g| g.budget.as_ref()).map(|b| b.pending.len()).sum()
 }
 
-async fn sweep(fx: &Fx) {
+pub(super) async fn sweep(fx: &Fx) {
     konsensus_api::handlers::messages::reconcile_operations(&fx.state).await.unwrap();
 }
 
@@ -193,5 +199,118 @@ async fn a_payment_nobody_can_tell_the_end_of_stays_reserved() {
     for _ in 0..2 {
         sweep(&fx).await;
         assert_eq!((day_used(&fx), held(&fx)), (200_000 + 700_000 + FEE, 2));
+    }
+}
+
+/// Blocks 700 seconds apart, up to a height the test sets.
+#[derive(Clone)]
+pub(super) struct Blocks(pub(super) Arc<AtomicU64>);
+
+pub(super) const TIP: u64 = 900_000;
+
+#[async_trait]
+impl konsensus_core::traits::chain::ChainProvider for Blocks {
+    fn trust_level(&self) -> konsensus_core::traits::chain::TrustLevel {
+        konsensus_core::traits::chain::TrustLevel::FullValidation
+    }
+    async fn get_block_height(&self) -> Result<u64, konsensus_core::traits::chain::ChainError> {
+        Ok(self.0.load(Ordering::SeqCst))
+    }
+    async fn get_block_header(
+        &self,
+        height: u64,
+    ) -> Result<konsensus_core::traits::chain::BlockHeader, konsensus_core::traits::chain::ChainError> {
+        Ok(konsensus_core::traits::chain::BlockHeader {
+            height,
+            hash: format!("{height:064x}"),
+            timestamp: 1_700_000_000 + (height - TIP) * 700,
+            bits: 0,
+        })
+    }
+    async fn estimate_fee(
+        &self,
+        _: u32,
+    ) -> Result<konsensus_core::traits::chain::FeeEstimate, konsensus_core::traits::chain::ChainError> {
+        Err(konsensus_core::traits::chain::ChainError::Connection("not here".into()))
+    }
+    async fn is_tx_confirmed(&self, _: &str, _: u32) -> Result<bool, konsensus_core::traits::chain::ChainError> {
+        Err(konsensus_core::traits::chain::ChainError::Connection("not here".into()))
+    }
+    async fn is_synced(&self) -> bool {
+        true
+    }
+}
+
+/// A second try of a failed invoice whose answer is lost takes room in the box
+/// until it can no longer be on its way, and no longer: by itself, when the app
+/// asks again, after a stop before the budget learned it, and after the budget
+/// was revoked. The app's own budget keeps it as spent, for it may have been.
+#[tokio::test]
+async fn a_stuck_payment_frees_the_box_when_it_is_over() {
+    const HELD: u64 = 700_000 + FEE;
+    for how in ["by itself", "asked again", "after a stop", "after the budget was revoked"] {
+        let mut fx = fixture().await;
+        let blocks = Blocks(Arc::new(AtomicU64::new(TIP)));
+        fx.state = Arc::new(AppState { chain: Arc::new(blocks.clone()), ..(*fx.state).clone() });
+        let bounds = konsensus_api::spend_budget::SpendBounds::from_sats(None, None, None, Some(2_500)).unwrap();
+        super::spend_bounds::restart_with(&mut fx, bounds);
+        let mut terms = GrantTerms::new(10_000_000);
+        terms.breakers.max_msat_per_10_minutes = 10_000_000;
+        let app = fx.grant(None, terms).await;
+        let mut request = slow_invoice(1);
+        // The first try is the owner's: one budget never pays an invoice twice.
+        fx.wallet.set(FAILED);
+        let owner = auth_header(&fx.state);
+        let owner = owner.trim_start_matches("Bearer ");
+        fx.call("POST", "/api/v1/payments/pay", Some(request.clone()), Some(owner)).await;
+        request["request_id"] = json!("slow-again");
+        fx.wallet.set(UNKNOWN);
+        fx.call("POST", "/api/v1/payments/pay", Some(request.clone()), Some(&app)).await;
+        // The wallet goes on naming the first failure.
+        fx.wallet.set(FAILED);
+        assert_eq!(fx.wallet.money(), 2);
+        for passed in [0, 2_015] {
+            blocks.0.store(TIP + passed, Ordering::SeqCst);
+            sweep(&fx).await;
+            let said = fx.call("POST", "/api/v1/payments/pay", Some(request.clone()), Some(&app)).await.1;
+            assert_eq!(said["status"], "in_flight", "{how}, {passed} blocks: {said}");
+            assert_eq!((day_used(&fx), held(&fx)), (HELD, 1), "{how}, {passed} blocks");
+            assert_eq!(fx.service.box_room().held_msat, HELD);
+        }
+        blocks.0.store(TIP + 2_016, Ordering::SeqCst);
+        match how {
+            "asked again" => {
+                let said = fx.call("POST", "/api/v1/payments/pay", Some(request.clone()), Some(&app)).await.1;
+                assert_eq!(said["status"], "unknown", "{said}");
+            }
+            "after a stop" => {
+                let before = std::fs::read(fx.service.dir().join("clients.json")).unwrap();
+                sweep(&fx).await;
+                std::fs::write(fx.service.dir().join("clients.json"), before).unwrap();
+                super::spend_bounds::restart_with(&mut fx, bounds);
+                assert_eq!((day_used(&fx), held(&fx)), (HELD, 1));
+                // The ledger has it by now, so no height is needed.
+                blocks.0.store(0, Ordering::SeqCst);
+                sweep(&fx).await;
+            }
+            "after the budget was revoked" => {
+                fx.service.revoke_grants(None).unwrap();
+                sweep(&fx).await;
+            }
+            _ => sweep(&fx).await,
+        }
+        // Found over again, it is let go of once.
+        for _ in 0..2 {
+            assert_eq!((day_used(&fx), held(&fx)), (0, 0), "{how}");
+            assert_eq!(fx.service.box_room().held_msat, 0, "{how}");
+            sweep(&fx).await;
+        }
+        let file = fx.service.reload_from_disk().unwrap();
+        let used: u64 = file.grants.iter().filter_map(|g| g.budget.as_ref()).map(|b| b.used_msat).sum();
+        assert!(used == HELD || how == "after the budget was revoked", "{how}: {used}");
+        // And over a restart the box does not count it anew.
+        super::spend_bounds::restart_with(&mut fx, bounds);
+        assert_eq!(day_used(&fx), 0, "{how}");
+        assert_eq!(fx.wallet.money(), 2, "nothing is sent again");
     }
 }

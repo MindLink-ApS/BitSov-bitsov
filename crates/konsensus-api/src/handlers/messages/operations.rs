@@ -2507,6 +2507,9 @@ pub async fn reconcile_operations(state: &Arc<AppState>) -> Result<(), ApiError>
             if matches!(op.state.as_str(), "paying" | "payment_unknown") {
                 reconcile(state, &mut op).await?;
             }
+            if let (Some(linked), "payment_unknown") = (links.get(&id), op.state.as_str()) {
+                let_go_of_lost(state, &op, linked).await;
+            }
             recover_budget(state, &mut op).await?;
             // A call signal's reservation follows its operation here too, and
             // before any resend (review N1).
@@ -2537,6 +2540,28 @@ pub async fn reconcile_operations(state: &Arc<AppState>) -> Result<(), ApiError>
         tracing::warn!(%error, "free call reply receipt cleanup deferred");
     }
     compact_terminal_operations(state, &links).await
+}
+
+/// A message or admission whose payment is over and nobody can tell how
+/// (`once::is_lost`): the operation stays unknown and is never paid again, its
+/// budget keeps the amount as spent, and the box's total lets go of it.
+async fn let_go_of_lost(state: &AppState, op: &OutboxOperation, linked: &[LinkedReservation]) {
+    let Some(service) = &state.pairing else { return };
+    let (mut message, mut admission) = (false, false);
+    if let Some(hash) = &op.payment_hash {
+        message = once::is_lost(state, hash).await;
+    }
+    if let Some(hash) = &op.admission_payment_hash {
+        admission = once::is_lost(state, hash).await;
+    }
+    // The message behind an admission nobody can tell the end of stays held: should
+    // the admission settle after all, it is paid from there.
+    let over = |link: &crate::spend_budget::OperationReservationLink| if link.readmission { admission } else { message };
+    for (_, reservation) in linked.iter().filter(|(link, _)| over(link)) {
+        if let Err(error) = service.resolve_spend_long_over(reservation) {
+            tracing::warn!(operation_id = %op.operation_id, %error, "a payment nobody can tell the end of is still held; tried again");
+        }
+    }
 }
 
 /// Positive evidence that an operation holds no payment: nothing was

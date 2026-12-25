@@ -26,6 +26,10 @@ pub struct BoxRoom {
     pub daily_remaining_msat: u64,
     /// Left of the most that may leave in any seven days, msat.
     pub weekly_remaining_msat: u64,
+    /// Held by payments and calls that are not finished, msat: already taken off
+    /// the day and the week above, and free again once it is known that it was
+    /// not spent.
+    pub held_msat: u64,
 }
 
 /// The spend bounds in effect, as `GET /api/v1/pair/grant` reports them to a

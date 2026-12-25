@@ -4995,6 +4995,29 @@ impl PairingService {
         payment_failed: bool,
         refused_unpaid: bool,
     ) -> Result<(), PairingError> {
+        self.resolve_spend_as(reservation, recipient, actual_msat, payment_failed, refused_unpaid, false)
+    }
+
+    /// The payment behind `reservation` is over and nobody can tell how it ended
+    /// (`once::is_lost`). It may have been paid, so its budget keeps the whole
+    /// amount as spent. The box's total lets go of it: had it left, it would be out
+    /// of every period by now.
+    pub(crate) fn resolve_spend_long_over(&self, reservation: &Reservation) -> Result<(), PairingError> {
+        for charge in &reservation.charges {
+            self.resolve_spend_as(reservation, &charge.recipient, charge.amount_msat, false, false, true)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_spend_as(
+        &self,
+        reservation: &Reservation,
+        recipient: &str,
+        actual_msat: u64,
+        payment_failed: bool,
+        refused_unpaid: bool,
+        long_over: bool,
+    ) -> Result<(), PairingError> {
         let mut inner = self.lock();
         let mut found = inner
             .file
@@ -5058,6 +5081,8 @@ impl PairingService {
             budget.pending.remove(&reservation.id);
             budget.operation_links.remove(&reservation.id);
         }
+        // A call's minute goes back into the count of its call, as when it is paid.
+        let long_over = long_over && !budget.holds_draw(&reservation.id);
         if !budget.resolve_call_draw(&reservation.id, recipient, reserved, actual_msat, payment_failed) {
             budget.resolve(recipient, reserved, actual_msat);
             budget.record_resolution(reserved, actual_msat, chrono::Utc::now().timestamp(), refused_unpaid);
@@ -5066,6 +5091,9 @@ impl PairingService {
         // count it as well. A lower cost is never given back to them.
         let dearer_id = format!("{}+dearer:{recipient}", reservation.id);
         inner.file.box_spend.reserved(&dearer_id, actual_msat.saturating_sub(reserved), chrono::Utc::now().timestamp());
+        if long_over {
+            inner.file.box_spend.long_over(&grant_op_id, reserved);
+        }
         if let Err(e) = self.persist(&mut inner.file) {
             // May have been saved: the settled store is on disk and installed
             // here, pruned, so `index` may now name another grant. The payment
@@ -5074,6 +5102,9 @@ impl PairingService {
             if !matches!(e, PairingError::MaybeSaved(_)) {
                 restore_budget(&mut inner.file, &reservation.client_id, &grant_op_id, Some(before));
                 inner.file.box_spend.unreserved(&dearer_id);
+                if long_over {
+                    inner.file.box_spend.not_over(&grant_op_id, reserved);
+                }
             }
             return Err(e);
         }

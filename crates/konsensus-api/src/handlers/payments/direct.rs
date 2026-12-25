@@ -531,6 +531,20 @@ fn settle_budget_as(state: &AppState, row: &ChannelOpenOperation, settled: Optio
     });
 }
 
+/// `row`'s payment is over and nobody can tell how: its budget keeps the amount as
+/// spent, and the box's total lets go of it.
+fn let_go(state: &AppState, row: &ChannelOpenOperation) {
+    let Some(service) = state.pairing.as_ref() else { return };
+    let written = row.created_at.to_string();
+    for (link, reservation) in service.pending_operation_reservations() {
+        if link.operation_id == row.operation_id && link.execution_id == written {
+            if let Err(error) = service.resolve_spend_long_over(&reservation) {
+                tracing::warn!(operation_id = %row.operation_id, %error, "a payment nobody can tell the end of is still held; tried again");
+            }
+        }
+    }
+}
+
 /// Look up a direct payment a budget still holds money for, and tell the ledger
 /// and the budget how it ended, if that is known. Sends nothing.
 pub(super) async fn settle(state: &Arc<AppState>, key: &str) {
@@ -557,7 +571,11 @@ pub(super) async fn settle(state: &Arc<AppState>, key: &str) {
     let hash = template.as_ref().map(|body| body.payment_hash.clone()).filter(|hash| !hash.is_empty());
     // A keysend whose answer was lost names no hash: nobody can ask for it.
     let Some(hash) = hash.or_else(|| invoice_hash(&row)) else { return };
-    let Some(details) = terminal_outgoing(state, &hash).await else { return };
+    let Some(details) = terminal_outgoing(state, &hash).await else {
+        let body = template.unwrap_or_else(|| lost_template(state, &row, hash));
+        is_unknown(state, &row, &body).await;
+        return;
+    };
     let ident = Ident {
         route,
         key: key.into(),
@@ -579,6 +597,25 @@ pub(super) async fn settle(state: &Arc<AppState>, key: &str) {
     };
     // The answer is for a caller who is not here; what counts is what it writes.
     let _ = conclude(state, &ident, &op, &row, details, true).await;
+}
+
+/// What a row without an answer says of its payment.
+fn lost_template(state: &AppState, row: &ChannelOpenOperation, payment_hash: String) -> DirectPaymentResponse {
+    let request: Value = serde_json::from_slice(&row.request).unwrap_or_default();
+    let invoice = request["bolt11"].as_str().and_then(|text| text.parse::<lightning_invoice::Bolt11Invoice>().ok());
+    let amount_msat = invoice.and_then(|invoice| invoice.amount_milli_satoshis()).unwrap_or_default();
+    DirectPaymentResponse {
+        status: STATUS_IN_FLIGHT.into(),
+        request_id: last_part(&row.operation_id),
+        operation_id: row.operation_id.clone(),
+        replayed: false,
+        max_routing_fee_msat: state.lightning.routing_fee_policy().ceiling(amount_msat, request["max_routing_fee_msat"].as_u64()),
+        fee_paid_msat: None,
+        payment_hash,
+        amount_msat,
+        preimage: String::new(),
+        message: None,
+    }
 }
 
 /// The request id in a ledger key. A client's id has no colon; the owner's
@@ -716,6 +753,7 @@ async fn replay(
 /// after all is still told. An approval has a record of its own for this.
 async fn is_unknown(state: &AppState, row: &ChannelOpenOperation, body: &DirectPaymentResponse) -> bool {
     if body.status == STATUS_UNKNOWN {
+        let_go(state, row);
         return true;
     }
     if !row.operation_id.starts_with("pay:") || !super::once::is_lost(state, &body.payment_hash).await {
@@ -726,6 +764,7 @@ async fn is_unknown(state: &AppState, row: &ChannelOpenOperation, body: &DirectP
     if let Ok(receipt) = serde_json::to_vec(&Receipt::InFlight(body)) {
         write(state, row, CHANNEL_OPEN_UNCERTAIN, Some(&receipt), row.last_error.as_deref()).await;
     }
+    let_go(state, row);
     true
 }
 

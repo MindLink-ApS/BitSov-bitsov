@@ -587,7 +587,10 @@ or a relation grant, and invoices an owner device approved one by one.
 **How it counts.**
 
 - For the day and the week, what is reserved or held counts in full for as long
-  as it is, also past midnight. An unknown outcome is held. What turns out not to
+  as it is, also past midnight. An unknown outcome is held. One way it ends: a
+  second try of a failed invoice whose answer was lost, by the same blocks as an
+  [approved payment](v2/OWNER-APPROVALS.md). Had it left, it would be out of the
+  week by then, so the total lets go of it; the app's own budget keeps it as spent. What turns out not to
   be spent is given back at once; what was spent counts from when that is known,
   for its period and up to ten minutes longer. A slow `/payments/pay` or
   `/payments/keysend` tells the budget and the box how it ended as soon as the box
@@ -616,8 +619,12 @@ paired app with `wallet_read` reads what is left of the total in
 ```json
 "box_room": {"ten_minutes_remaining_msat": 300000,
              "daily_remaining_msat": 1800000,
-             "weekly_remaining_msat": 16800000}
+             "weekly_remaining_msat": 16800000,
+             "held_msat": 0}
 ```
+
+`held_msat` is what payments and calls that are not finished hold. It is already
+taken off the day and the week.
 
 It is the same for every app and never says which app spent. What an app can
 spend now is the lowest of these and its own numbers.
@@ -626,6 +633,10 @@ spend now is the lowest of these and its own numbers.
 metered: only the [all-in caps](v2/ALL-IN-FEE-CAPS.md) of a single payment bound
 it. The total does not hold it back, so an owner at the terminal can always close
 a channel, send on-chain and pay, and what it spends takes no room from the apps.
+
+**What it is a brake against.** Apps, not whoever owns the machine. The periods are
+measured by the machine's clock: who can set that clock forward makes room, and who
+can change `[spend]` or use the owner's key needs no room at all.
 
 **Upgrading.** The store keeps its version. A store that already has the box's
 record goes on from it. In an older one, what live grants have used and hold,
@@ -636,7 +647,8 @@ count.
 ## Spend bounds (`[spend]`)
 
 The bounds hold for what an owner device may approve, and the last three also for
-[the whole box](#one-total-for-the-box).
+[the whole box](#one-total-for-the-box): for all paired apps together. What the owner
+pays at the terminal, with the owner's own key, neither counts nor is stopped.
 
 Every key is optional. Unset, the node uses the numbers above and in
 [owner approvals](v2/OWNER-APPROVALS.md#weekly-budget-v1-sub-flag): nothing

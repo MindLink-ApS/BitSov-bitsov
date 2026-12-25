@@ -290,6 +290,19 @@ impl PairingFile {
         self.messages_in(period, from).saturating_add(self.payments_in(period, from))
     }
 
+    /// What payments and calls that are not finished hold: it is taken from the
+    /// day and the week for as long as they are not.
+    fn unfinished(&self) -> u64 {
+        let budgets = self.grants.iter().filter_map(|g| g.budget.as_ref()).map(super::spend_view::held_msat);
+        let approved = self
+            .approved_payments
+            .iter()
+            .filter(|p| p.outcome == PaymentState::Unresolved)
+            .filter_map(|p| p.terms())
+            .map(|terms| terms.max_total_msat);
+        budgets.chain(approved).fold(0, u64::saturating_add)
+    }
+
     /// What messages, calls and console budgets count for `period`, which began
     /// at `from`.
     fn messages_in(&self, period: BoxPeriod, from: i64) -> u64 {
@@ -400,6 +413,7 @@ impl PairingService {
             ten_minutes_remaining_msat: ten_minutes,
             daily_remaining_msat: day,
             weekly_remaining_msat: week,
+            held_msat: file.unfinished(),
         }
     }
 
