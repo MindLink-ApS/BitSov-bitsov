@@ -3,8 +3,8 @@
 //! claim is the dispatch boundary; a timeout or missing channel never authorizes a retry.
 use konsensus_core::{
     traits::lightning::{
-        unique_channel_match, FundingOptions, FundingPriority, LightningError, LightningProvider,
-        FUNDING_FEE_CAP_EXCEEDED,
+        is_funding_fee_cap_refusal, unique_channel_match, FundingOptions, FundingPriority,
+        LightningError, LightningProvider,
     },
     NodeId,
 };
@@ -635,7 +635,7 @@ impl StarterHub {
                 metrics::counter!("konsensus_starter_opens_total").increment(1);
             }
             Ok(Err(LightningError::PaymentNotDispatched(reason))) => {
-                let fee = reason == FUNDING_FEE_CAP_EXCEEDED;
+                let fee = is_funding_fee_cap_refusal(&reason);
                 self.storage
                     .starter_update(
                         StarterUpdate::NonDispatch {

@@ -1791,9 +1791,9 @@ fn offline_safety_checkpoint_never_uses_partial_best_block() {
 #[path = "ldk_late_failure.rs"]
 mod late_failure;
 
-#[test]
-fn channel_push_reaches_opener_with_and_without_funding_policy() {
-    // Obtain the opaque policy through the real estimator; its fields are private.
+/// A funding policy with a named fee limit of 1,000 sats, from the real estimator:
+/// its fields are private.
+fn policy_with_a_named_limit() -> ldk_node::funding::FundingPolicy {
     let mut server = mockito::Server::new();
     let _fees = server
         .mock("GET", "/fee-estimates")
@@ -1806,10 +1806,52 @@ fn channel_push_reaches_opener_with_and_without_funding_policy() {
     builder.set_chain_source_esplora(server.url(), None);
     let estimator = builder.build().unwrap();
     estimator.start().unwrap();
-    let funding_policy = estimator
+    let policy = estimator
         .funding_fee_quote(ldk_node::funding::FundingPriority::Economy, Some(1000))
         .unwrap();
     estimator.stop().unwrap();
+    policy
+}
+
+/// The starter hub ends a request on this reason, so a limit the caller named is
+/// refused with it, also before the dial. A larger channel would not help there.
+#[test]
+fn a_fee_above_a_named_limit_is_refused_with_the_reason_the_hub_reads() {
+    let mut node = MockChannelOpener::new();
+    node.expect_has_node_alias().return_const(true);
+    node.expect_has_listening_addresses().return_const(true);
+    node.expect_open_with_funding_policy()
+        .times(1)
+        .returning(|_, _, _, _, _, _| {
+            Err(ldk_node::NodeError::OnchainFeeAboveLimit {
+                fee_sats: 1_530,
+                sat_per_vb: 10,
+                limit_sats: 1_000,
+            })
+        });
+    let result = open_ldk_channel_with_policy(
+        &node,
+        CHANNEL_PEER,
+        "127.0.0.1:9735",
+        100_000,
+        false,
+        Some(policy_with_a_named_limit()),
+        None,
+    );
+    let Err(LightningError::PaymentNotDispatched(reason)) = &result else {
+        panic!("{result:?}")
+    };
+    assert!(
+        reason.starts_with("funding_fee_cap_exceeded: The miner fee would be 1530 sats"),
+        "{reason}"
+    );
+    assert!(reason.contains("max_funding_fee_sats = 1530"), "{reason}");
+    assert!(!reason.contains("make it larger"), "{reason}");
+}
+
+#[test]
+fn channel_push_reaches_opener_with_and_without_funding_policy() {
+    let funding_policy = policy_with_a_named_limit();
     for announce in [false, true] {
         for use_policy in [false, true] {
             let mut node = MockChannelOpener::new();

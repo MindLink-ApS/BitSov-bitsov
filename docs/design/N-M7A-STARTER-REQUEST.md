@@ -241,11 +241,11 @@ The open call: `open_channel_with_funding(ln_pubkey, peer_addr_from_list_peers, 
 | Open outcome | Hub action |
 |---|---|
 | `Ok(ChannelOpenResult)` | Record `channel_id`, `user_channel_id`, `funding_txid` on the operation and the grant; send `opening` |
-| `PaymentNotDispatched` with reason `funding_fee_cap_exceeded` | Proven non-dispatch. `refused/fee_too_high`, `retry_allowed`, +1 h; refund the reservation |
+| `PaymentNotDispatched` with reason `funding_fee_cap_exceeded`, alone or followed by `: ` and the amounts | Proven non-dispatch. `refused/fee_too_high`, `retry_allowed`, +1 h; refund the reservation |
 | Other `PaymentNotDispatched` | Proven non-dispatch. Back to `admitted`; after 3 attempts `refused/open_failed`; refund on refusal |
 | Any other error, timeout or crash before the result is recorded | Operation stays `pending`. Recover as below. **Never dispatch again** |
 
-The construction-time fee cap is the fee proof: LDK checks the absolute PSBT fee against `max_funding_fee_sats` before signing (`vendor/ldk-node/src/wallet/mod.rs:359-363`), and `open_channel_with_funding` surfaces that failure as `PaymentNotDispatched` (`ldk.rs:2186-2188`). PR-1 replaces the formatted text with a stable reason constant `FUNDING_FEE_CAP_EXCEEDED` in `konsensus-core/src/traits/lightning.rs` (like `CHANNEL_CAPACITY_EXCEEDED`), so the hub does not match on prose. There is no pre-open fee preview: `funding_fee_quote` returns a rate, not an absolute fee.
+The construction-time fee cap is the fee proof: LDK checks the absolute PSBT fee against `max_funding_fee_sats` before signing (`vendor/ldk-node/src/wallet/mod.rs:359-363`), and `open_channel_with_funding` surfaces that failure as `PaymentNotDispatched` (`ldk.rs:2186-2188`). PR-1 replaces the formatted text with a stable reason constant `FUNDING_FEE_CAP_EXCEEDED` in `konsensus-core/src/traits/lightning.rs` (like `CHANNEL_CAPACITY_EXCEEDED`), so the hub does not match on prose. The fee is also compared before the dial; that refusal has the same reason followed by the amounts, and `is_funding_fee_cap_refusal` reads both.
 
 **Recovery of a `pending` operation** uses #331's mechanism as it exists (`handlers/payments.rs:866-899`). PR-1 extracts it into a shared function. After the operation has been pending for 10 min, the hub lists channels to `ln_pubkey` and filters `capacity_msat == capacity_sats * 1000`:
 

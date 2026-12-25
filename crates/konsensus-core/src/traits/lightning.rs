@@ -33,6 +33,16 @@ pub struct ChannelSafetyStatus {
 }
 
 pub const FUNDING_FEE_CAP_EXCEEDED: &str = "funding_fee_cap_exceeded";
+
+/// Whether a channel open was refused because its funding fee is above the limit
+/// the caller named: [`FUNDING_FEE_CAP_EXCEEDED`], alone when the transaction was
+/// built, or followed by `: ` and the amounts when it was refused before the dial.
+pub fn is_funding_fee_cap_refusal(reason: &str) -> bool {
+    reason
+        .strip_prefix(FUNDING_FEE_CAP_EXCEEDED)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(": "))
+}
+
 pub const CHANNEL_CAPACITY_EXCEEDED: &str = "CHANNEL_CAPACITY_EXCEEDED";
 pub const TOTAL_CHANNEL_CAPACITY_EXCEEDED: &str = "TOTAL_CHANNEL_CAPACITY_EXCEEDED";
 

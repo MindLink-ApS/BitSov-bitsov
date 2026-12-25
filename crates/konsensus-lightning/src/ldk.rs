@@ -4449,6 +4449,7 @@ fn open_ldk_channel_with_policy(
     };
 
     // Open channel (connect + open in one call)
+    let named_limit = policy.as_ref().is_some_and(|p| p.max_fee_sats().is_some());
     let user_channel_id = if let Some(policy) = policy {
         node.open_with_funding_policy(
             node_pubkey,
@@ -4468,6 +4469,14 @@ fn open_ldk_channel_with_policy(
         // before connecting, checking funds, or calling create_channel.
         ldk_node::NodeError::NotRunning => {
             LightningError::PaymentNotDispatched(format!("open_channel failed: {e}"))
+        }
+        // The caller's own limit: the same stable reason as when the funding
+        // transaction is built, so a caller need not match on prose.
+        ldk_node::NodeError::OnchainFeeAboveLimit { fee_sats, .. } if named_limit => {
+            LightningError::PaymentNotDispatched(format!(
+                "{}: {e} Open the channel later, or accept this fee with max_funding_fee_sats = {fee_sats}.",
+                konsensus_core::traits::lightning::FUNDING_FEE_CAP_EXCEEDED
+            ))
         }
         // vendor/ldk-node/src/lib.rs: open_channel_inner chooses and checks the
         // funding rate before it dials the peer.
