@@ -85,6 +85,20 @@ impl Core {
             .await
             .unwrap_or_else(|| panic!("RPC {method} failed"))
     }
+    /// This Core as the chain source of a recovery.
+    fn source(&self) -> konsensus_chain::BitcoindProvider {
+        let password = self._dir.path().join("rpc-password");
+        std::fs::write(&password, "migration-test").unwrap();
+        konsensus_chain::BitcoindProvider::new(konsensus_chain::BitcoindConfig {
+            rpc_host: "127.0.0.1".into(),
+            rpc_port: self.port,
+            cookie_file: None,
+            rpc_user: Some("migration-test".into()),
+            rpc_password_file: Some(password),
+        })
+        .unwrap()
+        .with_network(Network::Regtest)
+    }
     async fn mine(&self, n: u32, nodes: &[&ldk_node::Node]) {
         let address = self.rpc("getnewaddress", json!([])).await;
         self.rpc("generatetoaddress", json!([n, address])).await;
@@ -120,6 +134,41 @@ fn in_channel_msat(node: &ldk_node::Node) -> u64 {
         .sum()
 }
 fn node(core: &Core, path: &Path, seed: [u8; 64], listen: u16) -> ldk_node::Node {
+    node_on(core.port, path, seed, listen)
+}
+/// This Core at a time of high fees: 10 sat/vB to be in a block soon, 1 for a day or
+/// more. A regtest Core has no estimates of its own, and then all rates are the same.
+async fn high_fees(core: &Core) -> (u16, tokio::task::JoinHandle<()>) {
+    use axum::{http::HeaderMap, routing::post, Json, Router};
+    let url = core.url.clone();
+    let app = Router::new().route(
+        "/",
+        post(move |headers: HeaderMap, Json(asked): Json<Value>| {
+            let url = url.clone();
+            async move {
+                if asked["method"] == "estimatesmartfee" {
+                    let blocks = asked["params"][0].as_u64().unwrap();
+                    let rate = if blocks < 144 { 0.0001 } else { 0.00001 };
+                    let result = json!({"feerate": rate, "blocks": blocks});
+                    return Json(json!({"result": result, "error": null, "id": asked["id"]}));
+                }
+                let answer = reqwest::Client::new()
+                    .post(url)
+                    .header("authorization", headers["authorization"].clone())
+                    .json(&asked)
+                    .send()
+                    .await
+                    .unwrap();
+                Json(answer.json::<Value>().await.unwrap())
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let serve = async move { axum::serve(listener, app).await.unwrap() };
+    (port, tokio::spawn(serve))
+}
+fn node_on(rpc: u16, path: &Path, seed: [u8; 64], listen: u16) -> ldk_node::Node {
     let mut builder = ldk_node::Builder::from_config(ldk_node::config::Config {
         cooperative_close_only: true,
         ..Default::default()
@@ -129,7 +178,7 @@ fn node(core: &Core, path: &Path, seed: [u8; 64], listen: u16) -> ldk_node::Node
     builder.set_storage_dir_path(path.to_str().unwrap().to_owned());
     builder.set_chain_source_bitcoind_rpc(
         "127.0.0.1".into(),
-        core.port,
+        rpc,
         "migration-test".into(),
         "migration-test".into(),
     );
@@ -493,7 +542,8 @@ async fn money_of_a_channel_this_box_closed_comes_home_on_a_later_run() {
         a_port,
         ..
     } = pair().await;
-    let open = LastTest::of(&a).unwrap();
+    let chain = core.source();
+    let open = LastTest::of(&a, &chain).await.unwrap();
     assert!(
         open.open_sats > 490_000 && open.closed_sats == 0,
         "{open:?}"
@@ -505,14 +555,14 @@ async fn money_of_a_channel_this_box_closed_comes_home_on_a_later_run() {
     let hub = a.list_channels()[0].counterparty_node_id;
     a.close_channel_for_move_home(&id, hub, true).unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let left = LastTest::of(&a).unwrap();
+    let left = LastTest::of(&a, &chain).await.unwrap();
     assert!(
         left.open_sats == 0 && left.closed_sats > 490_000,
         "{left:?}"
     );
     assert!(left.busy, "its close is in no block: {left:?}");
     core.mine(1, &[&a]).await;
-    let left = LastTest::of(&a).unwrap();
+    let left = LastTest::of(&a, &chain).await.unwrap();
     assert!(!left.busy && left.closed_sats > 490_000, "{left:?}");
     let blocks = left.blocks.unwrap();
     println!(
@@ -525,14 +575,14 @@ async fn money_of_a_channel_this_box_closed_comes_home_on_a_later_run() {
     core.mine(blocks - 2, &[]).await;
     let a = node(&core, a_dir.path(), [1; 64], a_port);
     a.sync_wallets().unwrap();
-    let left = LastTest::of(&a).unwrap();
+    let left = LastTest::of(&a, &chain).await.unwrap();
     assert_eq!((left.busy, left.blocks), (false, Some(2)), "not too early");
     // The later run: claimed, and in the wallet after a block.
     core.mine(2, &[&a]).await;
     let mut looks = 0;
-    while !LastTest::of(&a).unwrap().is_nothing() {
+    while !LastTest::of(&a, &chain).await.unwrap().is_nothing() {
         looks += 1;
-        assert!(looks < 20, "{:?}", LastTest::of(&a).unwrap());
+        assert!(looks < 20, "{:?}", LastTest::of(&a, &chain).await.unwrap());
         tokio::time::sleep(Duration::from_secs(1)).await;
         core.mine(1, &[&a]).await;
     }
@@ -540,4 +590,153 @@ async fn money_of_a_channel_this_box_closed_comes_home_on_a_later_run() {
     assert!(home > before + 480_000, "{before} then {home}");
     println!("OWN CLOSE HOME {} sats after {looks} looks", home - before);
     a.stop().unwrap();
+}
+
+/// The hub vanishes while the last test's payment is under way, and the owner sends
+/// everything out. When the payment has run out, this box closes the channel itself,
+/// and only a coin of its wallet can pay for that: one that the leaving kept, or, in
+/// a wallet that an older release emptied, the owner's deposit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local bitcoind binary; force-closes a real regtest channel"]
+async fn a_payment_under_way_comes_home_with_a_kept_coin_or_a_deposit() {
+    for keeps in [true, false] {
+        a_payment_runs_out(keeps).await;
+    }
+}
+async fn a_payment_runs_out(keeps: bool) {
+    use konsensus_lightning::recover::{self, Keep, LastTest, Leaving};
+    let Pair {
+        core,
+        a,
+        b,
+        a_dir,
+        b_dir: _b_dir,
+        a_port,
+        ..
+    } = pair().await;
+    let chain = core.source();
+    let open = LastTest::of(&a, &chain).await.unwrap();
+    assert_eq!((open.closes_at, open.fee_sats), (None, 25_000), "{open:?}");
+    // One sat that B never claims.
+    let invoice = b
+        .bolt11_payment()
+        .receive_for_hash(
+            1_000,
+            &ldk_node::lightning_invoice::Bolt11InvoiceDescription::Direct(
+                ldk_node::lightning_invoice::Description::new("test".into()).unwrap(),
+            ),
+            3_600,
+            ldk_node::lightning_types::payment::PaymentHash([5; 32]),
+        )
+        .unwrap();
+    a.bolt11_payment().send(&invoice, None).unwrap();
+    let mut left = open;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        left = LastTest::of(&a, &chain).await.unwrap();
+        if left.closes_at.is_some() {
+            break;
+        }
+    }
+    let closes_at = left.closes_at.expect("a payment is under way");
+    let height = a.status().current_best_block.height;
+    assert!(closes_at > height && !left.busy, "{left:?} at {height}");
+    b.stop().unwrap();
+    drop(b);
+
+    // The owner leaves, with what the command found.
+    let to = core.rpc("getnewaddress", json!([])).await;
+    let to = recover_plan(&a, to.as_str().unwrap());
+    let address = a.onchain_payment().new_address().unwrap();
+    a.stop().unwrap();
+    drop(a);
+    let journal = tempfile::tempdir().unwrap();
+    recover::initialize(journal.path()).unwrap();
+    let mut job = recover::Job::load_or_begin(journal.path(), to.clone(), vec![]).unwrap();
+    job.keep_for_close(keeps.then_some(Keep {
+        sats: left.fee_sats,
+        address,
+    }));
+    let keys = konsensus_recovery::RecoveryKeys::from_ldk_seed(&[9; 32]).unwrap();
+    for _ in 0..8 {
+        let (step, _) = job
+            .advance_leaving(&chain, &[1; 64], &keys, &to)
+            .await
+            .unwrap();
+        match step {
+            Leaving::Preview { sends, .. } => {
+                for send in sends {
+                    job.approve_leaving(&chain, &to, send).await.unwrap();
+                }
+            }
+            Leaving::Empty { kept, .. } => {
+                assert_eq!(kept, if keeps { 25_000 } else { 0 });
+                break;
+            }
+            _ => core.mine(6, &[]).await,
+        }
+    }
+    let rest = if keeps { 25_000 } else { 0 };
+
+    // Not one block too early.
+    let height = core.rpc("getblockcount", json!([])).await.as_u64().unwrap() as u32;
+    core.mine(closes_at - 1 - height, &[]).await;
+    let (rpc, proxy) = high_fees(&core).await;
+    let a = node_on(rpc, a_dir.path(), [1; 64], a_port);
+    a.sync_wallets().unwrap();
+    assert_eq!(a.list_balances().total_onchain_balance_sats, rest);
+    let left = LastTest::of(&a, &chain).await.unwrap();
+    assert!(left.open_sats > 490_000 && !left.busy, "{left:?}");
+    core.mine(1, &[&a]).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let left = LastTest::of(&a, &chain).await.unwrap();
+    assert!(
+        left.open_sats == 0 && left.closed_sats > 490_000 && left.busy,
+        "{left:?}"
+    );
+    assert_eq!(left.no_fee_coin, !keeps, "{left:?}");
+    let pool = core.rpc("getrawmempool", json!([])).await;
+    // The commitment and its child, or nothing at all.
+    let sent = if keeps { 2 } else { 0 };
+    assert_eq!(pool.as_array().unwrap().len(), sent, "{pool}");
+    if !keeps {
+        // More blocks change nothing. The deposit that the console names does.
+        core.mine(8, &[&a]).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let left = LastTest::of(&a, &chain).await.unwrap();
+        assert!(left.no_fee_coin && left.closed_sats > 490_000, "{left:?}");
+        let deposit = a.onchain_payment().new_address().unwrap().to_string();
+        let btc = left.fee_sats as f64 / 1e8;
+        core.rpc("sendtoaddress", json!([deposit, btc])).await;
+        core.mine(1, &[&a]).await;
+        assert!(!LastTest::of(&a, &chain).await.unwrap().no_fee_coin);
+    }
+    let mut looks = 0;
+    let blocks = loop {
+        looks += 1;
+        assert!(looks < 40, "{:?}", LastTest::of(&a, &chain).await.unwrap());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        core.mine(1, &[&a]).await;
+        let left = LastTest::of(&a, &chain).await.unwrap();
+        if let (Some(blocks), false) = (left.blocks, left.busy) {
+            assert_eq!(left.fee_sats, 0, "its close is in a block: {left:?}");
+            break blocks;
+        }
+    };
+    core.mine(blocks, &[&a]).await;
+    let mut looks = 0;
+    while !LastTest::of(&a, &chain).await.unwrap().is_nothing() {
+        looks += 1;
+        assert!(looks < 20, "{:?}", LastTest::of(&a, &chain).await.unwrap());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        core.mine(1, &[&a]).await;
+    }
+    let home = a.list_balances().total_onchain_balance_sats;
+    assert!(home > 490_000, "{home}");
+    println!("OWN CLOSE HOME {home} sats, kept coin: {keeps}");
+    a.stop().unwrap();
+    proxy.abort();
+}
+fn recover_plan(node: &ldk_node::Node, address: &str) -> Plan {
+    Plan::new(node.node_id().to_string(), "regtest", address, 2).unwrap()
 }

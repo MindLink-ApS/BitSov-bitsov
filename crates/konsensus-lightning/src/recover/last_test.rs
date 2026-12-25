@@ -5,6 +5,8 @@
 //! from a channel that is still open, whose money comes to the words when the hub
 //! closes it.
 use crate::move_home::Result;
+use konsensus_chain::recovery::RecoveryChain;
+use konsensus_recovery::FoundOutput;
 use ldk_node::{
     lightning::{chain::channelmonitor::BalanceSource, ln::types::ChannelId},
     BalanceDetails, LightningBalance, PendingSweepBalance,
@@ -24,15 +26,54 @@ pub struct LastTest {
     /// Blocks until the last of the closed money is free. The rest of `closed_sats`
     /// waits for nothing else.
     pub blocks: Option<u32>,
+    /// A payment is under way in an open channel, and this box closes the channel by
+    /// itself at this height if that does not end before.
+    pub closes_at: Option<u32>,
+    /// So much must stay in the wallet: only this box can send its own close, and a
+    /// coin of the wallet pays the fee of it. 0: no such close can come any more.
+    pub fee_sats: u64,
+    /// A close of this box is NOT sent, because the wallet has no such coin.
+    pub no_fee_coin: bool,
 }
+/// A payment that has run out for so long did not make this box close.
+const BLOCKS_TO_CLOSE: u32 = 6;
 impl LastTest {
     /// Of a store that was started for maintenance only; see
     /// [`crate::LdkProvider::new_for_move_home`].
-    pub fn of(node: &ldk_node::Node) -> Result<Self> {
+    pub async fn of(node: &ldk_node::Node, chain: &dyn RecoveryChain) -> Result<Self> {
         let (balances, monitors) = node.move_home_balances()?;
         let open = node.list_channels().iter().map(|c| c.channel_id).collect();
         let height = node.status().current_best_block.height;
-        Ok(Self::read(&open, &balances, monitors, height))
+        let own = node.move_home_own_closes()?;
+        let mut left = Self::read(&open, &balances, monitors, height, own.at_height);
+        if left.fee_sats > 0 {
+            left.fee_sats = own.keep_sats;
+        }
+        for balance in &balances.lightning_balances {
+            let LightningBalance::ClaimableOnChannelClose { channel_id, .. } = balance else {
+                continue;
+            };
+            if open.contains(channel_id) || own.fee_coins_sats >= own.fee_sats {
+                continue;
+            }
+            // Its close is on its way as soon as the channel's money is spent.
+            let funding = own.fundings.iter().filter(|(id, ..)| id == channel_id);
+            let funding: Vec<_> = funding
+                .map(|(_, outpoint, txout)| FoundOutput {
+                    outpoint: *outpoint,
+                    txout: txout.clone(),
+                    confirmations: 1,
+                })
+                .collect();
+            left.no_fee_coin |= chain.unspent(&funding).await?.iter().any(Option::is_some);
+        }
+        Ok(left)
+    }
+    /// No channel and no claim. Asks the store alone.
+    pub fn nothing_in(node: &ldk_node::Node) -> Result<bool> {
+        let (balances, monitors) = node.move_home_balances()?;
+        let open = node.list_channels().iter().map(|c| c.channel_id).collect();
+        Ok(Self::read(&open, &balances, monitors, 0, None).is_nothing())
     }
     pub fn is_nothing(&self) -> bool {
         *self == Self::default()
@@ -44,8 +85,15 @@ impl LastTest {
         balances: &BalanceDetails,
         monitors: usize,
         height: u32,
+        closes_at: Option<u32>,
     ) -> Self {
-        let mut left = Self::default();
+        let mut left = Self {
+            closes_at: closes_at.filter(|at| height < at.saturating_add(BLOCKS_TO_CLOSE)),
+            fee_sats: u64::from(!open.is_empty()),
+            ..Self::default()
+        };
+        // It closes in the block that comes next, or is just doing it.
+        left.busy = left.closes_at.is_some_and(|at| at <= height);
         let mut claims = HashSet::new();
         for balance in &balances.lightning_balances {
             let (id, sats) = claim(balance);
@@ -55,6 +103,13 @@ impl LastTest {
                 continue;
             }
             left.closed_sats += sats;
+            if !matches!(
+                balance,
+                LightningBalance::ClaimableAwaitingConfirmations { .. }
+                    | LightningBalance::CounterpartyRevokedOutputClaimable { .. }
+            ) {
+                left.fee_sats = 1;
+            }
             match balance {
                 LightningBalance::ClaimableAwaitingConfirmations {
                     confirmation_height,
@@ -162,7 +217,7 @@ mod tests {
     fn read(open: bool, balances: &BalanceDetails) -> LastTest {
         let open = open.then_some(ChannelId([7; 32])).into_iter().collect();
         let monitors = balances.lightning_balances.len();
-        LastTest::read(&open, balances, monitors, HEIGHT)
+        LastTest::read(&open, balances, monitors, HEIGHT, None)
     }
 
     #[test]
@@ -188,6 +243,27 @@ mod tests {
         assert!(theirs.busy && theirs.blocks.is_none());
     }
     #[test]
+    fn what_a_close_of_this_box_needs_is_known_before_the_wallet_is_emptied() {
+        let one = |balance| balances(vec![balance], vec![]);
+        // Open: this box can still be the one that closes it.
+        assert!(read(true, &one(not_in_a_block(18_000))).fee_sats > 0);
+        // Closed, and not in a block.
+        assert!(read(false, &one(not_in_a_block(18_000))).fee_sats > 0);
+        // In a block. Nothing needs a coin of the wallet any more.
+        let own = waits(HEIGHT + 143, BalanceSource::HolderForceClosed);
+        assert_eq!(read(false, &one(own)).fee_sats, 0);
+
+        let open = HashSet::from([ChannelId([7; 32])]);
+        let under_way = one(not_in_a_block(18_000));
+        let at = |closes_at| LastTest::read(&open, &under_way, 1, HEIGHT, Some(closes_at));
+        let later = at(HEIGHT + 40);
+        assert_eq!((later.closes_at, later.busy), (Some(HEIGHT + 40), false));
+        assert!(at(HEIGHT).busy, "it closes now");
+        // It did not. That is an open channel like any other.
+        let over = at(HEIGHT - BLOCKS_TO_CLOSE);
+        assert_eq!((over.closes_at, over.busy), (None, false));
+    }
+    #[test]
     fn closing_money_counts_until_it_is_back_in_a_block() {
         let on_its_way = PendingSweepBalance::PendingBroadcast {
             channel_id: None,
@@ -211,7 +287,7 @@ mod tests {
     #[test]
     fn an_event_that_nobody_has_taken_up_is_not_nothing() {
         let none = balances(vec![], vec![]);
-        assert!(LastTest::read(&HashSet::new(), &none, 0, HEIGHT).is_nothing());
-        assert!(LastTest::read(&HashSet::new(), &none, 1, HEIGHT).busy);
+        assert!(LastTest::read(&HashSet::new(), &none, 0, HEIGHT, None).is_nothing());
+        assert!(LastTest::read(&HashSet::new(), &none, 1, HEIGHT, None).busy);
     }
 }

@@ -3,7 +3,7 @@ use konsensus_chain::recovery::{ChainTransaction, RecoveryChain};
 use konsensus_core::traits::chain::ChainError;
 use konsensus_lightning::{
     move_home::Plan,
-    recover::{self, Fate, Job, Late, Leaving, Progress, Send, TooSmall},
+    recover::{self, Fate, Job, Keep, Late, Leaving, Progress, Send, TooSmall},
 };
 use konsensus_recovery::{FoundOutput, RecoveryError, RecoveryKeys, RecoveryScript, Scanner};
 use std::sync::Mutex;
@@ -905,6 +905,7 @@ fn made(sweep: konsensus_lightning::move_home::Sweep, inputs: Vec<FoundOutput>) 
         sweep,
         inputs,
         channel_money: false,
+        kept: None,
     }
 }
 
@@ -953,7 +954,7 @@ async fn leaving_sends_every_coin_once_without_a_hub() {
         .contains("already authorized"));
     assert!(matches!(
         step(&mut job, &chain, &other).await,
-        Leaving::Empty { too_small } if too_small == TooSmall::default()
+        Leaving::Empty { too_small, kept: 0 } if too_small == TooSmall::default()
     ));
     // Money that arrives later is a new send with its own consent.
     chain
@@ -1135,7 +1136,8 @@ async fn leaving_says_what_stays_and_waits_for_what_comes() {
             too_small: TooSmall {
                 coins: 1,
                 sats: 1_200
-            }
+            },
+            kept: 0,
         }
     ));
 }
@@ -1232,7 +1234,7 @@ async fn leaving_takes_closed_channel_money_that_nobody_has_swept() {
     }
     assert!(matches!(
         step(&mut job, &chain, &home).await,
-        Leaving::Empty { too_small } if too_small == TooSmall::default()
+        Leaving::Empty { too_small, kept: 0 } if too_small == TooSmall::default()
     ));
     assert!(matches!(
         job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
@@ -1252,7 +1254,8 @@ async fn channel_money_too_small_or_too_new_is_named_not_forgotten() {
             too_small: TooSmall {
                 coins: 1,
                 sats: 3_000
-            }
+            },
+            kept: 0,
         }
     ));
     chain.outputs.lock().unwrap()[0].confirmations = 0;
@@ -2262,4 +2265,275 @@ async fn a_refused_sweep_can_get_a_higher_fee_also_on_a_box_in_use() {
     let (sweep, inputs) = job.pay_more(&keys, &progress).unwrap().unwrap();
     assert_eq!(inputs[0].outpoint, late);
     job.approve(&chain, sweep, inputs).await.unwrap();
+}
+
+/// A stranger, or the store of this box itself, spends one of the wallet's coins.
+fn taken_by_another(chain: &Chain, coin: &FoundOutput) {
+    let mut outputs = chain.outputs.lock().unwrap();
+    outputs.retain(|output| output.outpoint != coin.outpoint);
+}
+/// Approves the only send of a preview, and gives it back as it was.
+async fn approve_only(job: &mut Job, chain: &Chain, to: &Plan) -> Send {
+    let send = only(step(job, chain, to).await);
+    let same = Send {
+        sweep: send.sweep.clone(),
+        inputs: send.inputs.clone(),
+        channel_money: send.channel_money,
+        kept: send.kept.clone(),
+    };
+    job.approve_leaving(chain, to, send).await.unwrap();
+    same
+}
+
+#[tokio::test]
+async fn a_send_that_lost_one_coin_gives_the_others_back() {
+    let coins = [
+        wallet_coin(0, 0, 40_000, 6),
+        wallet_coin(0, 1, 50_000, 6),
+        wallet_coin(0, 2, 60_000, 6),
+    ];
+    let (dir, chain, mut job) = no_hub(coins.to_vec());
+    let home = to(HOME, 2);
+    set(&chain.refuses);
+    let first = approve_only(&mut job, &chain, &home).await;
+    assert_eq!(job.promised().len(), 3, "all its coins are locked");
+    assert!(matches!(
+        waiting(&mut job, &chain, &home).await[..],
+        [Fate::Refused(_)]
+    ));
+    taken_by_another(&chain, &coins[1]);
+    let (step_now, approved) = job
+        .advance_leaving(&chain, &WALLET, &channel_keys(), &home)
+        .await
+        .unwrap();
+    assert_eq!(approved[0].fate, Fate::Overtaken);
+    let second = only(step_now);
+    let left: Vec<_> = second.inputs.iter().map(|i| i.outpoint).collect();
+    assert_eq!(left, [coins[0].outpoint, coins[2].outpoint]);
+    job.approve_leaving(&chain, &home, second).await.unwrap();
+    // The lost coin comes back. Still only the second one goes, also in a new run:
+    // the first would be in its way.
+    chain.outputs.lock().unwrap().push(coins[1].clone());
+    allow(&chain.refuses);
+    drop(job);
+    let mut job = Job::resume(dir.path()).unwrap().unwrap();
+    let approved = job.settle_approved(&chain).await.unwrap();
+    assert_eq!(approved[0].fate, Fate::Overtaken);
+    assert_eq!(approved[1].fate, Fate::Confirming(0));
+    let sent = chain.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_ne!(sent[0], first.sweep.tx().unwrap());
+    // What came back is offered by itself after that.
+    confirm(&chain, 6);
+    let third = only(step(&mut job, &chain, &home).await);
+    assert_eq!(third.inputs[0].outpoint, coins[1].outpoint);
+    assert_eq!(job.promised().len(), 2);
+}
+
+#[tokio::test]
+async fn a_sweep_that_lost_one_close_does_not_stop_the_recovery() {
+    let (_dir, keys, chain, plan) = fixture();
+    let friend = another_close(&chain, 9, 60_000, 1);
+    let mut job = Job::load_or_begin(_dir.path(), plan, vec![]).unwrap();
+    let offer = job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+    let Progress::SweepPreview { sweep, inputs } = offer else {
+        panic!("{offer:?}")
+    };
+    assert_eq!(inputs.len(), 2);
+    set(&chain.refuses);
+    job.approve(&chain, sweep, inputs.clone()).await.unwrap();
+    let hub = inputs.iter().find(|i| i.outpoint != friend).unwrap();
+    taken_by_another(&chain, hub);
+    let offer = job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+    let Progress::SweepPreview { sweep, inputs } = offer else {
+        panic!("the friend's money is offered again: {offer:?}")
+    };
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].outpoint, friend);
+    let sats = sweep.validate(job.plan()).unwrap();
+    allow(&chain.refuses);
+    job.approve(&chain, sweep, inputs).await.unwrap();
+    job.resume_sweeps(&chain).await.unwrap();
+    confirm(&chain, 6);
+    assert!(job.resume_sweeps(&chain).await.unwrap().is_none());
+    assert_eq!(job.swept_sats().unwrap(), sats, "only what arrives counts");
+    let report = job.finish(&chain, "tested".into()).await.unwrap();
+    assert_eq!((report.sweep_txids.len(), report.recovered_sats), (1, sats));
+}
+
+#[tokio::test]
+async fn a_send_whose_coins_are_all_spent_is_not_called_overtaken() {
+    let coin = wallet_coin(0, 0, 40_000, 6);
+    let (_dir, chain, mut job) = no_hub(vec![coin.clone()]);
+    let home = to(HOME, 2);
+    set(&chain.refuses);
+    approve_only(&mut job, &chain, &home).await;
+    taken_by_another(&chain, &coin);
+    let approved = job.settle_approved(&chain).await.unwrap();
+    assert_eq!(approved[0].fate, Fate::Unseen, "it may have arrived");
+    assert_eq!(job.promised().len(), 1);
+}
+
+fn keep(sats: u64) -> Keep {
+    let own = wallet_coin(0, 40, 1, 1).txout.script_pubkey;
+    Keep {
+        sats,
+        address: bitcoin::Address::from_script(&own, bitcoin::Network::Regtest).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn a_box_that_may_have_to_close_a_channel_keeps_a_coin_for_the_fee() {
+    let home = to(HOME, 2);
+    // The smallest single coin that is enough stays. The rest goes.
+    let coins = [12_000, 31_000, 48_000, 200_000];
+    let coins: Vec<_> = (0..4)
+        .map(|i| wallet_coin(0, i, coins[i as usize], 6))
+        .collect();
+    let (_dir, chain, mut job) = no_hub(coins.clone());
+    job.keep_for_close(Some(keep(25_000)));
+    let send = approve_only(&mut job, &chain, &home).await;
+    assert_eq!(send.inputs.len(), 3);
+    assert!(send.kept.is_none());
+    assert!(send.inputs.iter().all(|i| i.outpoint != coins[1].outpoint));
+    waiting(&mut job, &chain, &home).await;
+    confirm(&chain, 6);
+    let end = step(&mut job, &chain, &home).await;
+    assert!(
+        matches!(end, Leaving::Empty { kept: 31_000, .. }),
+        "{end:?}"
+    );
+    // The close is in a block: nothing is kept any more.
+    job.keep_for_close(None);
+    let last = only(step(&mut job, &chain, &home).await);
+    assert_eq!(last.inputs[0].outpoint, coins[1].outpoint);
+}
+
+#[tokio::test]
+async fn one_large_coin_is_sent_and_only_the_fee_money_comes_back() {
+    let home = to(HOME, 2);
+    let (dir, chain, mut job) = no_hub(vec![wallet_coin(0, 0, 900_000, 6)]);
+    job.keep_for_close(Some(keep(25_000)));
+    let send = approve_only(&mut job, &chain, &home).await;
+    let tx = send.sweep.tx().unwrap();
+    let own = send.kept.clone().unwrap();
+    assert_eq!(tx.output.len(), 2);
+    assert_eq!(tx.output[1], own);
+    assert_eq!(own.value.to_sat(), 25_000);
+    assert_eq!(own.script_pubkey, keep(1).address.script_pubkey());
+    let sats = send.sats(&home).unwrap();
+    assert_eq!(sats + 25_000 + send.sweep.fee_sats, 900_000);
+    assert!(send.sweep.fee_sats >= (2 * tx.weight().to_wu()).div_ceil(4));
+    // Read back from disk, with the same check of where everything goes.
+    drop(job);
+    let mut job = Job::resume(dir.path()).unwrap().unwrap();
+    job.keep_for_close(Some(keep(25_000)));
+    let approved = job.settle_approved(&chain).await.unwrap();
+    assert_eq!(
+        (approved[0].sats, &approved[0].fate),
+        (sats, &Fate::Confirming(0))
+    );
+    assert_eq!(job.sent().unwrap().sends, vec![sats]);
+    confirm(&chain, 6);
+    chain.outputs.lock().unwrap().push(FoundOutput {
+        outpoint: OutPoint::new(tx.compute_txid(), 1),
+        txout: own,
+        confirmations: 6,
+    });
+    let end = step(&mut job, &chain, &home).await;
+    assert!(
+        matches!(end, Leaving::Empty { kept: 25_000, .. }),
+        "{end:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_send_that_keeps_something_back_can_only_pay_the_owner_and_this_box() {
+    let home = to(HOME, 2);
+    let (_dir, chain, mut job) = no_hub(vec![wallet_coin(0, 0, 900_000, 6)]);
+    job.keep_for_close(Some(keep(25_000)));
+    let mut send = only(step(&mut job, &chain, &home).await);
+    send.kept = None;
+    assert!(job.approve_leaving(&chain, &home, send).await.is_err());
+    // The other way round: the money of the owner to this box.
+    let mut send = only(step(&mut job, &chain, &home).await);
+    let mut tx = send.sweep.tx().unwrap();
+    tx.output.swap(0, 1);
+    send.sweep.transaction = bitcoin::consensus::encode::serialize_hex(&tx);
+    assert!(job.approve_leaving(&chain, &home, send).await.is_err());
+}
+
+#[tokio::test]
+async fn a_wallet_with_less_than_the_fee_money_stays_as_it_is() {
+    let (_dir, chain, mut job) = no_hub(vec![
+        wallet_coin(0, 0, 9_000, 6),
+        wallet_coin(0, 1, 11_000, 6),
+    ]);
+    job.keep_for_close(Some(keep(25_000)));
+    let end = step(&mut job, &chain, &to(HOME, 2)).await;
+    assert!(
+        matches!(end, Leaving::Empty { kept: 20_000, .. }),
+        "{end:?}"
+    );
+    // A little more than that: what would go is not worth a transaction.
+    chain
+        .outputs
+        .lock()
+        .unwrap()
+        .push(wallet_coin(0, 2, 5_100, 6));
+    let end = step(&mut job, &chain, &to(HOME, 2)).await;
+    assert!(
+        matches!(end, Leaving::Empty { kept: 25_100, .. }),
+        "{end:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_same_address_in_capitals_is_the_same_address() {
+    let small = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+    let (_dir, chain, mut job) = no_hub(vec![wallet_coin(0, 0, 49_695, 6)]);
+    set(&chain.refuses);
+    approve_only(&mut job, &chain, &to(small, 1)).await;
+    let capitals = to(&small.to_uppercase(), 50);
+    let better = only(step(&mut job, &chain, &capitals).await);
+    let tx = better.sweep.tx().unwrap();
+    job.approve_leaving(&chain, &capitals, better)
+        .await
+        .unwrap();
+    allow(&chain.refuses);
+    waiting(&mut job, &chain, &capitals).await;
+    assert_eq!(*chain.sent.lock().unwrap(), vec![tx]);
+}
+
+#[tokio::test]
+async fn every_refused_sweep_can_get_a_higher_fee_while_another_confirms() {
+    let (dir, chain, mut job, _) = one_approved().await;
+    let keys = channel_keys();
+    job.resume_sweeps(&chain).await.unwrap();
+    set(&chain.refuses);
+    let mut refused = vec![];
+    for index in [9, 10] {
+        refused.push(another_close(&chain, index, 60_000 + index as u64, 1));
+        let offer = job
+            .late_closes(&chain, &keys, keys.scripts())
+            .await
+            .unwrap();
+        let Late::Sweep { sweep, inputs } = offer else {
+            panic!("{offer:?}")
+        };
+        job.approve(&chain, sweep, inputs).await.unwrap();
+    }
+    let higher = Plan {
+        fee_rate_sat_vb: 30,
+        ..job.plan().clone()
+    };
+    let mut job = Job::load_or_begin(dir.path(), higher, vec![]).unwrap();
+    for coin in refused {
+        let offer = job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+        let Progress::SweepPreview { sweep, inputs } = offer else {
+            panic!("{offer:?}")
+        };
+        assert_eq!(inputs[0].outpoint, coin);
+        job.approve(&chain, sweep, inputs).await.unwrap();
+    }
 }

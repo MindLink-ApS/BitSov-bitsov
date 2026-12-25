@@ -65,8 +65,8 @@ pub trait RecoveryChain: Scanner<Error = ChainError> + Send + Sync {
     }
     /// Includes mempool spends; fails closed on a changing tip or unknown prevout.
     async fn recheck(&self, outputs: &[FoundOutput]) -> Result<bool, ChainError>;
-    /// Is one of these there and unspent, but in no block (any more)?
-    async fn unconfirmed(&self, outputs: &[FoundOutput]) -> Result<bool, ChainError> {
+    /// Which of these are there and unspent, also in the mempool, and at what depth.
+    async fn unspent(&self, outputs: &[FoundOutput]) -> Result<Vec<Option<u32>>, ChainError> {
         let scripts: Vec<_> = outputs
             .iter()
             .map(|output| RecoveryScript {
@@ -76,9 +76,12 @@ pub trait RecoveryChain: Scanner<Error = ChainError> + Send + Sync {
             })
             .collect();
         let found = self.scan(&scripts).await?;
-        Ok(found.iter().any(|f| {
-            f.confirmations == 0 && outputs.iter().any(|output| output.outpoint == f.outpoint)
-        }))
+        let depth = |output: &FoundOutput| {
+            let mut found = found.iter();
+            let same = found.find(|f| f.outpoint == output.outpoint);
+            same.map(|f| f.confirmations)
+        };
+        Ok(outputs.iter().map(depth).collect())
     }
     /// Why the source would not take this transaction now, asked before the owner's
     /// consent. `None`: it would, or this source cannot say so beforehand.

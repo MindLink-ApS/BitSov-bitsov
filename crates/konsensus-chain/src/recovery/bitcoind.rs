@@ -357,15 +357,17 @@ impl RecoveryChain for BitcoindProvider {
     async fn unspent_depth(&self, output: &FoundOutput) -> Result<Option<u32>, ChainError> {
         coins::unspent_depth(output, &mut |method, params| self.rpc(method, params)).await
     }
-    async fn unconfirmed(&self, outputs: &[FoundOutput]) -> Result<bool, ChainError> {
+    async fn unspent(&self, outputs: &[FoundOutput]) -> Result<Vec<Option<u32>>, ChainError> {
+        let mut depths = Vec::new();
         for output in outputs {
             let (id, vout) = (output.outpoint.txid.to_string(), output.outpoint.vout);
             let live = self.call("gettxout", json!([id, vout, true])).await?;
-            if live["confirmations"] == 0 {
-                return Ok(true);
-            }
+            depths.push(match live.is_null() {
+                true => None,
+                false => Some(number(&live["confirmations"])?),
+            });
         }
-        Ok(false)
+        Ok(depths)
     }
     async fn recheck(&self, outputs: &[FoundOutput]) -> Result<bool, ChainError> {
         steady!(self.recheck_once(outputs))

@@ -114,8 +114,8 @@ impl WalletKeys {
     fn too_few(&self, last: [Option<u32>; 2]) -> bool {
         self.count < MOST_ADDRESSES && last.iter().flatten().any(|index| *index >= self.count / 2)
     }
-    /// Everything in `coins`, less the fee, to `to`. One output, no change.
-    fn sign_all(&self, coins: &[FoundOutput], to: &Plan) -> Result<Sweep> {
+    /// Everything in `coins`, less the fee and `kept`, to `to`. No other change.
+    fn sign_all(&self, coins: &[FoundOutput], to: &Plan, kept: Option<&TxOut>) -> Result<Sweep> {
         let secp = Secp256k1::new();
         let mut tx = Transaction {
             version: transaction::Version::TWO,
@@ -135,6 +135,7 @@ impl WalletKeys {
                 script_pubkey: to.address()?.script_pubkey(),
             }],
         };
+        tx.output.extend(kept.cloned());
         let total: u64 = coins.iter().map(|coin| coin.txout.value.to_sat()).sum();
         let fee = rate(to)?
             .fee_wu(tx.weight())
@@ -142,6 +143,7 @@ impl WalletKeys {
             .to_sat();
         let amount = total
             .checked_sub(fee)
+            .and_then(|n| n.checked_sub(kept.map_or(0, |kept| kept.value.to_sat())))
             .filter(|n| *n >= tx.output[0].script_pubkey.minimal_non_dust().to_sat())
             .ok_or(TooLittle)?;
         tx.output[0].value = Amount::from_sat(amount);
@@ -175,7 +177,7 @@ impl WalletKeys {
             transaction: bitcoin::consensus::encode::serialize_hex(&psbt.extract_tx()?),
             fee_sats: fee,
         };
-        sweep.validate(to)?;
+        journal::leaves(&sweep, to, kept)?;
         Ok(sweep)
     }
 }
@@ -321,6 +323,43 @@ pub struct Send {
     pub sweep: Sweep,
     pub inputs: Vec<FoundOutput>,
     pub channel_money: bool,
+    /// Its second output, back to this box: see [`Keep`].
+    pub kept: Option<TxOut>,
+}
+impl Send {
+    /// What arrives at the owner's address.
+    pub fn sats(&self, to: &Plan) -> Result<u64> {
+        journal::leaves(&self.sweep, to, self.kept.as_ref())
+    }
+}
+/// So much stays in the wallet of a box that is being emptied, while its Lightning
+/// store may have to send a close: that takes a coin of this wallet for the fee.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keep {
+    pub sats: u64,
+    /// Of this box, and known to that store.
+    pub address: bitcoin::Address,
+}
+/// Coins to keep, coins to send, and whether the sats to keep must come back as
+/// change. A coin much larger than needed is not held back for this.
+fn hold_back(
+    coins: Vec<FoundOutput>,
+    keep: Option<&Keep>,
+) -> (Vec<FoundOutput>, Vec<FoundOutput>, bool) {
+    let Some(sats) = keep.map(|keep| keep.sats) else {
+        return (vec![], coins, false);
+    };
+    let value = |coin: &FoundOutput| coin.txout.value.to_sat();
+    if coins.iter().map(value).sum::<u64>() <= sats {
+        return (coins, vec![], false);
+    }
+    let fits = |coin: &&FoundOutput| (sats..=sats * 2).contains(&value(coin));
+    let best = coins.iter().filter(fits).min_by_key(|coin| value(coin));
+    let Some(best) = best.map(|coin| coin.outpoint) else {
+        return (vec![], coins, true);
+    };
+    let (kept, sent) = coins.into_iter().partition(|coin| coin.outpoint == best);
+    (kept, sent, false)
 }
 #[derive(Debug)]
 pub enum Leaving {
@@ -336,11 +375,11 @@ pub enum Leaving {
         later: (usize, u64),
     },
     /// All that is left is not in a block yet.
-    Unconfirmed {
-        sats: u64,
-    },
+    Unconfirmed { sats: u64 },
     Empty {
         too_small: TooSmall,
+        /// Kept back for the fee of a close: see [`Keep`].
+        kept: u64,
     },
 }
 
@@ -367,8 +406,9 @@ impl Job {
         if let (Some(first), true) = (silent.first(), silent.len() == approved.len()) {
             return Err(format!("the chain source gave no answer about any approved transaction ({first}). It is not known whether they were sent. Run the same command again: it never sends a second one for the same coins").into());
         }
-        let open = |a: &&Approved| !matches!(a.fate, Fate::Final | Fate::Unseen);
         let refused = |a: &Approved| a.leaves_box && matches!(a.fate, Fate::Refused(_));
+        let done = |a: &&Approved| matches!(a.fate, Fate::Final | Fate::Unseen | Fate::Overtaken);
+        let open = |a: &&Approved| !done(a);
         // A sweep of the recovery spends none of these coins and does not hold
         // them back, nor does a send that no source takes. A send that is on its way
         // is followed to its end first.
@@ -409,7 +449,16 @@ impl Job {
             .into_iter()
             .partition(|coin| coin.txout.value > price);
         leave_behind(&small);
-        inputs = kept;
+        // Chosen among all of them, also those that do not fit in this transaction.
+        let (wallet, channels): (Vec<_>, Vec<_>) = kept
+            .into_iter()
+            .partition(|coin| keys.position(coin).is_some());
+        let (mut kept, sent, change) = hold_back(wallet, self.keep.as_ref());
+        let change = self.keep.as_ref().filter(|_| change).map(|keep| TxOut {
+            value: Amount::from_sat(keep.sats),
+            script_pubkey: keep.address.script_pubkey(),
+        });
+        inputs = [sent, channels].concat();
         inputs.sort_by_key(|coin| std::cmp::Reverse(coin.txout.value));
         let rest = inputs.split_off(inputs.len().min(MOST_INPUTS));
         let later = (
@@ -433,6 +482,7 @@ impl Job {
                         sweep,
                         inputs: channels,
                         channel_money: true,
+                        kept: None,
                     });
                 }
                 Err(RecoveryError::InsufficientFunds | RecoveryError::DustOutput) => {
@@ -442,20 +492,22 @@ impl Job {
             }
         }
         if !wallet.is_empty() {
-            match keys.sign_all(&wallet, to) {
+            match keys.sign_all(&wallet, to, change.as_ref()) {
                 Ok(sweep) => sends.push(Send {
                     sweep,
                     inputs: wallet,
                     channel_money: false,
+                    kept: change,
                 }),
+                Err(error) if error.is::<TooLittle>() && change.is_some() => kept = wallet,
                 Err(error) if error.is::<TooLittle>() => leave_behind(&wallet),
                 Err(error) => return Err(error),
             }
         }
         // The same coins at the rate of this run, where that is more.
         let saved = approved.iter().filter(|a| a.leaves_box).zip(self.leaving());
-        for (_, (old, fee, coins, channel_money)) in saved.filter(|(a, _)| refused(a)) {
-            if old.destination != to.destination {
+        for (_, (old, fee, coins, channel_money, kept)) in saved.filter(|(a, _)| refused(a)) {
+            if old.address()?.script_pubkey() != to.address()?.script_pubkey() {
                 continue;
             }
             let sweep = if channel_money {
@@ -467,13 +519,14 @@ impl Job {
                     })
                     .map_err(Into::into)
             } else {
-                keys.sign_all(&coins, to)
+                keys.sign_all(&coins, to, kept.as_ref())
             };
             match sweep {
                 Ok(sweep) if sweep.fee_sats > fee => sends.push(Send {
                     sweep,
                     inputs: coins,
                     channel_money,
+                    kept,
                 }),
                 Ok(_) => {}
                 Err(error) if error.is::<TooLittle>() || costs_more(error.as_ref()) => {}
@@ -497,7 +550,8 @@ impl Job {
             } else if sats > 0 {
                 Leaving::Unconfirmed { sats }
             } else {
-                Leaving::Empty { too_small }
+                let kept = kept.iter().map(|coin| coin.txout.value.to_sat()).sum();
+                Leaving::Empty { too_small, kept }
             },
             approved,
         ))
@@ -512,6 +566,7 @@ impl Job {
         send: Send,
     ) -> Result<()> {
         self.check_leaving(to)?;
+        journal::leaves(&send.sweep, to, send.kept.as_ref())?;
         self.check_consent(chain, to, &send.sweep, &send.inputs)
             .await?;
         self.save_leaving(to, send)

@@ -183,23 +183,20 @@ impl RecoveryChain for ElectrumProvider {
         })
     }
     async fn recheck(&self, outputs: &[FoundOutput]) -> Result<bool, ChainError> {
-        let outputs = outputs.to_vec();
-        steady!(async {
-            let outputs = outputs.clone();
-            self.query(move |client| {
-                let scripts: Vec<_> = outputs
-                    .iter()
-                    .map(|o| o.txout.script_pubkey.clone())
-                    .collect();
-                let live = scan(&client, &scripts)?;
-                Ok(outputs.iter().all(|o| {
-                    live.iter().any(|v| {
-                        v.outpoint == o.outpoint && v.txout == o.txout && v.confirmations > 0
-                    })
-                }))
-            })
-            .await
-        })
+        for some in outputs.chunks(AT_ONCE) {
+            let live = steady!(async {
+                let scripts: Vec<_> = some.iter().map(|o| o.txout.script_pubkey.clone()).collect();
+                self.query(move |client| scan(&client, &scripts)).await
+            })?;
+            let there = |o: &FoundOutput| {
+                let mut live = live.iter();
+                live.any(|v| v.outpoint == o.outpoint && v.txout == o.txout && v.confirmations > 0)
+            };
+            if !some.iter().all(there) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     async fn refusal(&self, tx: &Transaction, fee_sats: u64) -> Option<String> {
         let vbytes = tx.vsize() as u64;

@@ -30,6 +30,10 @@ pub(super) struct SavedSweep {
     /// spend the same coins, so one of all of them at most can arrive.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replaced: Vec<Sweep>,
+    /// One of its coins was spent by a stranger, and others were approved again in
+    /// another transaction. It is never sent after that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub given_up: bool,
 }
 impl SavedSweep {
     pub async fn settle(&self, chain: &dyn RecoveryChain) -> Result<(Option<usize>, Fate)> {
@@ -39,6 +43,7 @@ impl SavedSweep {
             &self.replaced,
             &self.inputs,
             self.was_final,
+            self.given_up,
         )
         .await
     }
@@ -70,6 +75,22 @@ struct Recovery {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     leaving: Vec<SavedLeaving>,
 }
+impl Recovery {
+    /// Before other transactions take these coins: what held them can not arrive any
+    /// more, and is not sent again. Two of them would only be in each other's way.
+    fn give_up(&mut self, coins: &[FoundOutput]) {
+        let taken = |inputs: &[FoundOutput]| {
+            let mut inputs = inputs.iter();
+            inputs.any(|i| coins.iter().any(|coin| coin.outpoint == i.outpoint))
+        };
+        for s in &mut self.sweeps {
+            s.given_up |= taken(&s.inputs);
+        }
+        for s in &mut self.leaving {
+            s.given_up |= taken(&s.inputs);
+        }
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SavedLeaving {
@@ -84,6 +105,32 @@ struct SavedLeaving {
     was_final: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     replaced: Vec<Sweep>,
+    /// Comes back to this box, to pay the fee of a close that only it can send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept: Option<bitcoin::TxOut>,
+    /// As in `SavedSweep`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    given_up: bool,
+}
+impl SavedLeaving {
+    fn sats(&self, sweep: &Sweep) -> Result<u64> {
+        leaves(sweep, &self.to, self.kept.as_ref())
+    }
+}
+/// What arrives at `to`, and nothing else goes anywhere but back to this box.
+pub(super) fn leaves(sweep: &Sweep, to: &Plan, kept: Option<&bitcoin::TxOut>) -> Result<u64> {
+    let Some(kept) = kept else {
+        return sweep.validate(to);
+    };
+    let mut outputs = sweep.tx()?.output;
+    if outputs.len() != 2
+        || outputs.pop().as_ref() != Some(kept)
+        || outputs[0].script_pubkey != to.address()?.script_pubkey()
+        || outputs[0].value.to_sat() == 0
+    {
+        return Err("a send must pay only the owner's destination and this box".into());
+    }
+    Ok(outputs[0].value.to_sat())
 }
 /// What the owner has approved so far.
 pub struct Sent {
@@ -255,6 +302,12 @@ pub struct Job {
     /// How many looks in a row found an approved sweep that is not final.
     pub(super) waiting_looks: u32,
     pub(super) unseen: Vec<String>,
+    /// Txids of every sweep that the source did not take at the last look.
+    pub(super) refused: Vec<String>,
+    /// Txids of [`Fate::Overtaken`], as last looked at, and coins that only those held.
+    overtaken: Vec<String>,
+    freed: std::collections::HashSet<OutPoint>,
+    pub(super) keep: Option<Keep>,
 }
 impl Job {
     pub fn load_or_begin(storage: &Path, plan: Plan, funding: Vec<OutPoint>) -> Result<Self> {
@@ -278,7 +331,7 @@ impl Job {
             }
             for s in &r.leaving {
                 for sweep in s.replaced.iter().chain([&s.sweep]) {
-                    sweep.validate(&s.to)?;
+                    s.sats(sweep)?;
                 }
             }
             // The end of a recovery looked at each of these, also in a release that
@@ -311,6 +364,10 @@ impl Job {
             narrow_looks: 0,
             waiting_looks: 0,
             unseen: Vec::new(),
+            refused: Vec::new(),
+            overtaken: Vec::new(),
+            freed: Default::default(),
+            keep: None,
         })
     }
     /// A recovery that was begun before, under the plan it was begun with.
@@ -333,15 +390,27 @@ impl Job {
                 &s.replaced,
                 &s.inputs,
                 s.was_final,
+                s.given_up,
+                None,
             )
         });
-        let sends = r
-            .leaving
-            .iter()
-            .map(|s| (true, &s.to, &s.sweep, &s.replaced, &s.inputs, s.was_final));
+        let sends = r.leaving.iter().map(|s| {
+            (
+                true,
+                &s.to,
+                &s.sweep,
+                &s.replaced,
+                &s.inputs,
+                s.was_final,
+                s.given_up,
+                s.kept.as_ref(),
+            )
+        });
         let mut approved: Vec<Approved> = Vec::new();
         let mut versions = Vec::new();
-        for (leaves_box, plan, sweep, replaced, inputs, was_final) in sweeps.chain(sends) {
+        for (leaves_box, plan, sweep, replaced, inputs, was_final, given_up, kept) in
+            sweeps.chain(sends)
+        {
             // Channel money swept to this box can be the coin of a later send.
             let parent = inputs
                 .iter()
@@ -349,10 +418,17 @@ impl Job {
                 .find(|id| {
                     approved.iter().any(|a| {
                         a.txid == *id
-                            && !matches!(a.fate, Fate::Final | Fate::Unseen | Fate::Confirming(1..))
+                            && !matches!(
+                                a.fate,
+                                Fate::Final
+                                    | Fate::Unseen
+                                    | Fate::Overtaken
+                                    | Fate::Confirming(1..)
+                            )
                     })
                 });
-            let settled = settle_versions(chain, sweep, replaced, inputs, was_final).await;
+            let settled =
+                settle_versions(chain, sweep, replaced, inputs, was_final, given_up).await;
             let (version, fate) = match settled {
                 Ok((None, Fate::Unseen)) => (None, parent.map_or(Fate::Unseen, Fate::WaitsFor)),
                 Ok(settled) => settled,
@@ -362,7 +438,7 @@ impl Job {
             versions.push(version);
             approved.push(Approved {
                 txid: sweep.txid()?,
-                sats: sweep.validate(plan)?,
+                sats: leaves(sweep, plan, kept)?,
                 destination: plan.destination.clone(),
                 leaves_box,
                 fate,
@@ -390,7 +466,54 @@ impl Job {
         if changed {
             self.save(next)?;
         }
+        let overtaken: Vec<_> = approved.iter().map(|a| a.fate == Fate::Overtaken).collect();
+        let (sweeps, leaving) = overtaken.split_at(r.sweeps.len());
+        self.release(sweeps, Some(leaving));
         Ok(approved)
+    }
+    /// Which coins may be offered again. `leaving`: `None` if only the sweeps were
+    /// looked at; then what the other sends hold stays held.
+    pub(super) fn release(&mut self, sweeps: &[bool], leaving: Option<&[bool]>) {
+        let r = self.recovery();
+        let mut held = std::collections::HashSet::new();
+        let mut freed = std::collections::HashSet::new();
+        let mut overtaken = Vec::new();
+        let all_held = vec![false; r.leaving.len()];
+        let sends = leaving.unwrap_or(&all_held);
+        let entries = r.sweeps.iter().map(|s| (&s.sweep, &s.inputs)).zip(sweeps);
+        let others = r.leaving.iter().map(|s| (&s.sweep, &s.inputs)).zip(sends);
+        for ((sweep, inputs), gone) in entries.chain(others) {
+            let coins = inputs.iter().map(|input| input.outpoint);
+            if *gone {
+                freed.extend(coins);
+                overtaken.extend(sweep.txid());
+            } else {
+                held.extend(coins);
+            }
+        }
+        freed.retain(|coin| !held.contains(coin));
+        self.freed = freed;
+        self.overtaken = overtaken;
+    }
+    /// Approved transactions that cannot arrive any more, as last looked at.
+    pub fn overtaken(&self) -> &[String] {
+        &self.overtaken
+    }
+    /// Coins that belong to an approved transaction: nothing else may spend them.
+    pub fn promised(&self) -> Vec<OutPoint> {
+        let r = self.recovery();
+        let sweeps = r.sweeps.iter().flat_map(|s| &s.inputs);
+        let inputs = sweeps.chain(r.leaving.iter().flat_map(|s| &s.inputs));
+        let mut coins: Vec<_> = inputs.map(|input| input.outpoint).collect();
+        coins.sort_unstable();
+        coins.dedup();
+        coins.retain(|coin| !self.freed.contains(coin));
+        coins
+    }
+    /// So much stays in the box when its money is sent out, until this is called
+    /// with `None`: see [`Keep`].
+    pub fn keep_for_close(&mut self, keep: Option<Keep>) {
+        self.keep = keep;
     }
     /// Six confirmations of this one sweep have just been seen.
     pub(super) fn mark_final(&mut self, sweep: usize, version: Option<usize>) -> Result<()> {
@@ -409,8 +532,9 @@ impl Job {
     fn spends(&self, inputs: &[FoundOutput]) -> Option<(&Plan, &Sweep, &[Sweep], bool)> {
         let r = self.recovery();
         let sweeps = r.sweeps.iter();
-        let mut sweeps = sweeps.filter(|s| same_coins(&s.inputs, inputs));
-        let mut sends = r.leaving.iter().filter(|s| same_coins(&s.inputs, inputs));
+        let mut sweeps = sweeps.filter(|s| !s.given_up && same_coins(&s.inputs, inputs));
+        let sends = r.leaving.iter();
+        let mut sends = sends.filter(|s| !s.given_up && same_coins(&s.inputs, inputs));
         let sweep = sweeps.next();
         sweep
             .map(|s| (&r.plan, &s.sweep, &s.replaced[..], s.was_final))
@@ -437,10 +561,11 @@ impl Job {
         let Some((to, old, replaced, was_final)) = self.spends(inputs) else {
             return Ok(false);
         };
-        if to.destination != plan.destination || sweep.fee_sats <= old.fee_sats {
+        let script = |plan: &Plan| plan.address().map(|a| a.script_pubkey());
+        if script(to)? != script(plan)? || sweep.fee_sats <= old.fee_sats {
             return Ok(false);
         }
-        let settled = settle_versions(chain, old, replaced, inputs, was_final).await?;
+        let settled = settle_versions(chain, old, replaced, inputs, was_final, false).await?;
         Ok(matches!(settled, (None, Fate::Refused(_))))
     }
     /// After [`Job::resume_sweeps`] on a completed recovery: sweeps whose coins are
@@ -455,7 +580,10 @@ impl Job {
     }
     /// Sends out of the box, in the order of [`Job::settle_approved`]: where each
     /// goes, its fee, its coins, and whether they are channel money.
-    pub(super) fn leaving(&self) -> Vec<(Plan, u64, Vec<FoundOutput>, bool)> {
+    #[allow(clippy::type_complexity)]
+    pub(super) fn leaving(
+        &self,
+    ) -> Vec<(Plan, u64, Vec<FoundOutput>, bool, Option<bitcoin::TxOut>)> {
         let saved = self.recovery().leaving.iter();
         saved
             .map(|s| {
@@ -464,27 +592,36 @@ impl Job {
                     s.sweep.fee_sats,
                     s.inputs.clone(),
                     s.channel_money,
+                    s.kept.clone(),
                 )
             })
             .collect()
     }
     pub(super) fn is_approved_input(&self, coin: &FoundOutput) -> bool {
         let r = self.recovery();
-        r.sweeps
-            .iter()
-            .flat_map(|s| &s.inputs)
-            .chain(r.leaving.iter().flat_map(|s| &s.inputs))
-            .any(|input| input.outpoint == coin.outpoint)
+        !self.freed.contains(&coin.outpoint)
+            && r.sweeps
+                .iter()
+                .flat_map(|s| &s.inputs)
+                .chain(r.leaving.iter().flat_map(|s| &s.inputs))
+                .any(|input| input.outpoint == coin.outpoint)
     }
     pub(super) fn save_leaving(&mut self, to: &Plan, send: Send) -> Result<()> {
         let mut next = self.journal.clone();
         let r = next.recovery.as_mut().ok_or("missing recovery")?;
-        let mut saved = r.leaving.iter_mut();
-        if let Some(saved) = saved.find(|s| same_coins(&s.inputs, &send.inputs)) {
+        let script = to.address()?.script_pubkey();
+        let same = |s: &&mut SavedLeaving| {
+            !s.given_up
+                && same_coins(&s.inputs, &send.inputs)
+                && s.kept == send.kept
+                && s.to.address().is_ok_and(|a| a.script_pubkey() == script)
+        };
+        if let Some(saved) = r.leaving.iter_mut().find(same) {
             let old = std::mem::replace(&mut saved.sweep, send.sweep);
             saved.replaced.push(old);
             return self.save(next);
         }
+        r.give_up(&send.inputs);
         r.leaving.push(SavedLeaving {
             to: to.clone(),
             sweep: send.sweep,
@@ -492,13 +629,20 @@ impl Job {
             channel_money: send.channel_money,
             was_final: false,
             replaced: vec![],
+            kept: send.kept,
+            given_up: false,
         });
         self.save(next)
     }
     /// Channel money in the approved sweeps, less their fees.
     pub fn swept_sats(&self) -> Result<u64> {
-        let sweeps = self.sweeps().iter();
-        sweeps.map(|s| s.sweep.validate(self.plan())).sum()
+        let mut sats = 0;
+        for s in self.sweeps() {
+            if !self.overtaken.contains(&s.sweep.txid()?) {
+                sats += s.sweep.validate(self.plan())?;
+            }
+        }
+        Ok(sats)
     }
     pub fn sent(&self) -> Result<Sent> {
         let r = self.recovery();
@@ -507,7 +651,7 @@ impl Job {
             sends: r
                 .leaving
                 .iter()
-                .map(|s| s.sweep.validate(&s.to))
+                .map(|s| s.sats(&s.sweep))
                 .collect::<Result<_>>()?,
         })
     }
@@ -625,16 +769,18 @@ impl Job {
             }
         }
         let mut saved = r.sweeps.iter_mut();
-        if let Some(saved) = saved.find(|s| same_coins(&s.inputs, &inputs)) {
+        if let Some(saved) = saved.find(|s| !s.given_up && same_coins(&s.inputs, &inputs)) {
             let old = std::mem::replace(&mut saved.sweep, sweep);
             saved.replaced.push(old);
             return self.save(next);
         }
+        r.give_up(&inputs);
         r.sweeps.push(SavedSweep {
             sweep,
             inputs,
             was_final: false,
             replaced: vec![],
+            given_up: false,
         });
         self.save(next)
     }
@@ -699,10 +845,10 @@ impl Job {
         Ok(Some(ids))
     }
     fn is_buried(&self, close: bitcoin::Txid) -> bool {
-        let mut sweeps = self.sweeps().iter();
-        sweeps
-            .find(|s| s.inputs.iter().any(|input| input.outpoint.txid == close))
-            .is_none_or(|sweep| sweep.was_final)
+        let sweeps = self.sweeps().iter();
+        let spends = |s: &&SavedSweep| s.inputs.iter().any(|i| i.outpoint.txid == close);
+        let mut sweeps = sweeps.filter(spends).peekable();
+        sweeps.peek().is_none() || sweeps.any(|sweep| sweep.was_final)
     }
     /// Recheck all six-confirmation receipts after the self-test, before unlocking start.
     pub async fn finish(&mut self, chain: &dyn RecoveryChain, self_test: String) -> Result<Report> {
@@ -724,10 +870,13 @@ impl Job {
             .into_iter()
             .map(|id| id.to_string())
             .collect();
+        let mut overtaken = Vec::new();
         for saved in self.sweeps() {
             let (version, fate) = saved.settle(chain).await?;
             let sweep = saved.version(version);
+            overtaken.push(fate == Fate::Overtaken);
             match fate {
+                Fate::Overtaken => continue,
                 Fate::Final => {}
                 Fate::Unseen => return Err("sweep missing".into()),
                 _ => return Err("sweep reorged; recovery remains open".into()),
@@ -744,7 +893,9 @@ impl Job {
         next.state = "done".into();
         let r = next.recovery.as_mut().ok_or("missing recovery")?;
         r.report = Some(report.clone());
-        r.sweeps.iter_mut().for_each(|s| s.was_final = true);
+        for (sweep, overtaken) in r.sweeps.iter_mut().zip(overtaken) {
+            sweep.was_final = !overtaken;
+        }
         self.save(next)?;
         Ok(report)
     }

@@ -13,7 +13,8 @@ use konsensus_recovery::{BackupIndex, FoundOutput, RecoveryError, RecoveryKeys, 
 pub use last_test::LastTest;
 use std::borrow::Cow;
 pub use wallet::{
-    onchain_money, show_restored_coins, Leaving, OnchainMoney, Send, TooSmall, RESTORED_WALLET_GAP,
+    onchain_money, show_restored_coins, Keep, Leaving, OnchainMoney, Send, TooSmall,
+    RESTORED_WALLET_GAP,
 };
 
 #[derive(Debug)]
@@ -68,6 +69,9 @@ pub enum Fate {
     /// Its coins are spent and the chain source does not show it: it arrived long
     /// ago and was spent on, or another copy of the words spent the coins.
     Unseen,
+    /// Another transaction spent one of its coins, so it cannot arrive. Others of its
+    /// coins are unspent, or were approved again since: they are offered anew.
+    Overtaken,
     /// The chain source gave no answer.
     Unknown(String),
 }
@@ -125,24 +129,28 @@ async fn settle(
             if let Ok(Some(depth)) = chain.unspent_depth(&own).await {
                 return Ok(at_depth(depth));
             }
-            if was_final && !chain.unconfirmed(inputs).await? {
+            if was_final && !chain.unspent(inputs).await?.contains(&Some(0)) {
                 return Ok(Fate::Final);
             }
             return Err(error.into());
         }
     };
-    Ok(match current {
-        Some(current) => return seen(current),
-        // A coin of it was in a block when it was approved and is not now. Asked
-        // first: whatever was final before, a sweep of this coin is not.
-        None if chain.unconfirmed(inputs).await? => Fate::WaitsFor(
-            inputs
-                .first()
-                .map(|input| input.outpoint.txid.to_string())
-                .unwrap_or_default(),
-        ),
-        None if was_final => Fate::Final,
-        None => Fate::Unseen,
+    if let Some(current) = current {
+        return seen(current);
+    }
+    let left = chain.unspent(inputs).await?;
+    // A coin of it was in a block when it was approved and is not now. Asked first:
+    // whatever was final before, a sweep of this coin is not.
+    Ok(if left.contains(&Some(0)) {
+        let mut parents = inputs.iter().map(|input| input.outpoint.txid.to_string());
+        Fate::WaitsFor(parents.next().unwrap_or_default())
+    } else if was_final {
+        Fate::Final
+    } else if left.contains(&None) && left.iter().any(Option::is_some) {
+        // If it had arrived, all of them were spent.
+        Fate::Overtaken
+    } else {
+        Fate::Unseen
     })
 }
 
@@ -155,7 +163,24 @@ async fn settle_versions(
     replaced: &[Sweep],
     inputs: &[FoundOutput],
     was_final: bool,
+    given_up: bool,
 ) -> Result<(Option<usize>, Fate)> {
+    if given_up {
+        // Only looked for, never sent: its coins belong to a later one.
+        for (version, tx) in std::iter::once((None, sweep))
+            .chain(replaced.iter().enumerate().map(|(i, s)| (Some(i), s)))
+        {
+            if let Some(depth) = depth_of(chain, &tx.tx()?).await {
+                return Ok((version, at_depth(depth)));
+            }
+        }
+        let fate = if was_final {
+            Fate::Final
+        } else {
+            Fate::Overtaken
+        };
+        return Ok((None, fate));
+    }
     let fate = settle(chain, sweep, inputs, was_final).await;
     if !matches!(fate, Ok(Fate::Final | Fate::Confirming(_))) {
         for (version, older) in replaced.iter().enumerate() {
@@ -413,21 +438,21 @@ impl Job {
         keys: &RecoveryKeys,
         progress: &Progress,
     ) -> Result<Option<(Sweep, Vec<FoundOutput>)>> {
-        let Progress::Refused { txid, .. } = progress else {
+        if !matches!(progress, Progress::Refused { .. }) {
             return Ok(None);
-        };
+        }
         for saved in self.sweeps() {
-            if saved.sweep.txid()? != *txid {
+            if saved.given_up || !self.refused.contains(&saved.sweep.txid()?) {
                 continue;
             }
-            return match self.sweep_of(keys, &saved.inputs) {
+            match self.sweep_of(keys, &saved.inputs) {
                 Ok(sweep) if sweep.fee_sats > saved.sweep.fee_sats => {
-                    Ok(Some((sweep, saved.inputs.clone())))
+                    return Ok(Some((sweep, saved.inputs.clone())))
                 }
-                Ok(_) => Ok(None),
-                Err(error) if costs_more(error.as_ref()) => Ok(None),
-                Err(error) => Err(error),
-            };
+                Ok(_) => {}
+                Err(error) if costs_more(error.as_ref()) => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(None)
     }
@@ -477,14 +502,21 @@ impl Job {
         self.check()?;
         let (mut waits, mut on_its_way) = (None, None);
         self.unseen.clear();
+        self.refused.clear();
+        let mut overtaken = Vec::new();
         // Every saved transaction is rechecked on the current chain after restart.
         for (i, saved) in self.sweeps().to_vec().iter().enumerate() {
             let (version, fate) = saved.settle(chain).await?;
             let txid = saved.version(version).txid()?;
+            overtaken.push(fate == Fate::Overtaken);
             match fate {
+                Fate::Overtaken => {}
                 Fate::Final => self.mark_final(i, version)?,
                 // The others go on meanwhile.
-                Fate::WaitsFor(parent) => waits = Some(Progress::WaitsFor { txid, parent }),
+                Fate::WaitsFor(parent) if self.refused.is_empty() => {
+                    waits = Some(Progress::WaitsFor { txid, parent })
+                }
+                Fate::WaitsFor(_) => {}
                 // The rest is not held back by a look into the past.
                 Fate::Unseen if self.done() => self.unseen.push(txid),
                 Fate::Unseen => return Err(format!(
@@ -495,7 +527,10 @@ impl Job {
                     "the approved sweep {txid} is saved, but the chain source gave no answer about it ({reason}). It is NOT known whether it was sent. Run the same command again: it looks, and never sends a second one"
                 )
                 .into()),
-                Fate::Refused(reason) => waits = Some(Progress::Refused { txid, reason }),
+                Fate::Refused(reason) => {
+                    self.refused.push(txid.clone());
+                    waits = Some(Progress::Refused { txid, reason });
+                }
                 Fate::Confirming(confirmations) if on_its_way.is_none() => {
                     on_its_way = Some(Progress::Confirming {
                         txid,
@@ -505,7 +540,12 @@ impl Job {
                 Fate::Confirming(_) => {}
             }
         }
-        let waits = on_its_way.or(waits);
+        self.release(&overtaken, None);
+        // One that is refused needs the owner; the others go on by themselves.
+        let waits = match waits {
+            Some(Progress::Refused { .. }) => waits,
+            _ => on_its_way.or(waits),
+        };
         if waits.is_none() {
             self.waiting_looks = 0;
         }
@@ -563,6 +603,7 @@ impl Job {
         inputs: Vec<FoundOutput>,
     ) -> Result<()> {
         self.check()?;
+        sweep.validate(self.plan())?;
         self.check_consent(chain, self.plan(), &sweep, &inputs)
             .await?;
         let closes = self.authenticate_closes(chain, &inputs).await?;
@@ -574,9 +615,10 @@ impl Job {
         Ok(())
     }
 
-    /// What the owner typed is exactly this transaction: these inputs, all of
-    /// their value, one address. No input was approved before, unless this pays more
-    /// for just the coins of one transaction that the chain source does not take.
+    /// What the owner typed is exactly this transaction: these inputs and all of
+    /// their value. The caller has checked where it goes. No input was approved
+    /// before, unless this pays more for just the coins of one transaction that the
+    /// chain source does not take.
     async fn check_consent(
         &self,
         chain: &dyn RecoveryChain,
@@ -584,7 +626,6 @@ impl Job {
         sweep: &Sweep,
         inputs: &[FoundOutput],
     ) -> Result<()> {
-        sweep.validate(plan)?;
         let tx = sweep.tx()?;
         if inputs.iter().any(|input| self.is_approved_input(input))
             && !self.may_replace(chain, plan, sweep, inputs).await?
@@ -605,7 +646,8 @@ impl Job {
             .iter()
             .try_fold(0u64, |n, o| n.checked_add(o.txout.value.to_sat()))
             .ok_or("input overflow")?;
-        if tx.output[0].value.to_sat().checked_add(sweep.fee_sats) != Some(total) {
+        let paid: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+        if paid.checked_add(sweep.fee_sats) != Some(total) {
             return Err("sweep fee differs from preview".into());
         }
         if !chain.recheck(inputs).await? {
@@ -661,13 +703,7 @@ pub async fn self_test(
         return Err("self-test chain synchronization incomplete".into());
     }
     if own_wallet {
-        let expected: u64 = job
-            .sweeps()
-            .iter()
-            .map(|s| s.sweep.validate(job.plan()))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .sum();
+        let expected: u64 = job.swept_sats()?;
         if node.list_balances().total_onchain_balance_sats < expected {
             return Err("self-test recovered wallet balance not yet synchronized".into());
         }

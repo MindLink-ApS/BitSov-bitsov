@@ -830,14 +830,24 @@ impl LdkProvider {
         config: LdkConfig,
         admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<Self, LightningError> {
-        Self::new_inner(config, admission, false, RESTORED_WALLET_GAP).await
+        Self::new_inner(config, admission, None, RESTORED_WALLET_GAP).await
     }
 
     /// Owner-console maintenance only. Caller holds the existing live-state
     /// process lease; keep it captured by `deny_work` until LDK has stopped.
     pub async fn new_for_move_home(
+        config: LdkConfig,
+        deny_work: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Self, LightningError> {
+        Self::new_for_leaving(config, deny_work, vec![]).await
+    }
+
+    /// The same, for a wallet whose `promised` coins belong to transactions that the
+    /// owner has approved elsewhere: the fee of a close is never paid with them.
+    pub async fn new_for_leaving(
         mut config: LdkConfig,
         deny_work: Arc<dyn Fn() -> bool + Send + Sync>,
+        promised: Vec<bitcoin::OutPoint>,
     ) -> Result<Self, LightningError> {
         config.liquidity = Default::default();
         config.lsps2_service = Default::default();
@@ -845,7 +855,7 @@ impl LdkProvider {
         config.lsp_address = None;
         config.lsp_token = None;
         config.forward_to_private_channels = false;
-        Self::new_inner(config, Some(deny_work), true, RESTORED_WALLET_GAP).await
+        Self::new_inner(config, Some(deny_work), Some(promised), RESTORED_WALLET_GAP).await
     }
 
     /// Recovery can only construct a brand-new session. No existing LDK store
@@ -886,15 +896,17 @@ impl LdkProvider {
         config.listening_address = None;
         config.lsps2_service = Default::default();
         config.forward_to_private_channels = false;
-        Self::new_inner(config, None, true, wallet_gap).await
+        Self::new_inner(config, None, Some(vec![]), wallet_gap).await
     }
 
     async fn new_inner(
         mut config: LdkConfig,
         admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-        moving_home: bool,
+        // Maintenance only, with these coins locked.
+        leaving: Option<Vec<bitcoin::OutPoint>>,
         wallet_gap: usize,
     ) -> Result<Self, LightningError> {
+        let moving_home = leaving.is_some();
         if !moving_home {
             ensure_no_move_home(&config.storage_dir)?;
             crate::recover::ensure_normal_start(&config.storage_dir)
@@ -999,6 +1011,7 @@ impl LdkProvider {
 
         let mut node_config = config.node_config(admission);
         node_config.cooperative_close_only = moving_home;
+        node_config.locked_coins = leaving.unwrap_or_default();
         // The marker of a store that `recover` made. Its first wallet scan is wide.
         node_config.restored_wallet_gap = config
             .storage_dir
