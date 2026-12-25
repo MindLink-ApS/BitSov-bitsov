@@ -246,10 +246,11 @@ close is in a block. If the hub is gone for good and you want it at once, `konse
 restore` the words into a new directory and run the command there; this box can then
 not pay for a close any more.
 
-If the box is closing and has no such coin, the transaction is not sent. The command
-then names an amount and an address of this box: send that and wait for one
-confirmation. A running command goes on by itself then; otherwise run it again. The
-address is always the wallet's first one, so a second run never asks for a second
+If the box is closing and has no such coin, the close goes out with the little fee it
+has itself, and may wait. The transaction that claims a payment after it is not sent at
+all without a coin. The command says which it is, and names an amount and an address of
+this box: send that and wait for one confirmation. A running command goes on by itself
+then; otherwise run it again. The address is always the wallet's first one, so a second run never asks for a second
 deposit. While a close is in no block, the command looks at that store again and again,
 because its fee can only be raised while it runs.
 
@@ -285,7 +286,8 @@ More than 1,000 coins do not fit in one transaction. Then the largest go first,
 and the preview names the number and sum of the others. They are offered after the
 first have arrived, or at the next run.
 
-`--fee-rate` is the rate of these sends only. Coins worth less than their own
+`--fee-rate` is the rate of these sends only. It can be at most the box's ceiling for
+on-chain fees, 300 sat/vB unless `max_onchain_fee_rate_sat_per_vb` says otherwise. Coins worth less than their own
 fee stay, and are named.
 
 Afterwards this box cannot be put back into use, and these words do not start

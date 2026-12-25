@@ -31,7 +31,7 @@ never wants to pay more than, say, 50 sets 50.
 | Penalty against a cheating peer, and claims on the peer's own commitment | **Not limited**, also with a low ceiling and when no payment is pending. They race a deadline, and a transaction that comes too late loses the channel's money. They pay from what they claim: the library starts at no more than half of it. |
 | The bump that gets our own one-sided close mined, and the claims of its payments (HTLCs) | The Lightning library chooses, as before, up to the ceiling, or to 300 when the owner's ceiling is lower. **Above that**, because the on-chain wallet pays, only as far as today's estimate supports it (at most five times the estimate) and at most half of what the claim is worth. |
 | A penalty prepared for a watchtower | The lowest of its three steps is held to the ceiling, or to 300 when the owner's ceiling is lower. The higher steps, 4 and 16 times that, are kept. When all three cost more than half of the channel, one that the channel can pay is kept when there is one: each state is prepared only once. |
-| `move-home` and `recover` sweeps | Not limited here: the owner types the rate and confirms the exact fee on the console. |
+| `move-home` and `recover` sweeps | Refused: `--fee-rate` can be at most the ceiling, and the refusal names the setting that allows more. The owner confirms the exact fee on the console. A transaction that was approved before is still sent as it is. |
 
 **When the wallet cannot pay a claim's rate.** A one-sided close and its HTLC
 claims pay their fee from the on-chain wallet, usually from the 25,000 sats kept

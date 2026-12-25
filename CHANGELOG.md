@@ -50,15 +50,19 @@ also live on the corresponding GitHub pre-release pages.
 - `konsensus recover --send-everything-to` keeps the fee money for a close that only
   this box can make: 25,000 sats, or more when fees are high or a payment in the channel
   must be claimed, until that is in a block. They come from channel money if the wallet
-  has too little. The console says before each consent how much really stays. If a payment is still under way in the channel of the last test, it names the
-  block at which this box closes the channel, and does not ask the owner to leave that
-  money. If the wallet has no coin for the fee, it names the amount and the address for
+  has too little. The console says before each consent how much really stays. If a
+  payment is still under way in the channel of the last test, it names the block at
+  which this box closes the channel, and does not ask the owner to leave that money. If
+  the wallet has no coin for the fee, it names the amount and the address for
   a deposit instead of saying that the money is on its way.
 - An approved transaction that lost a coin to another one no longer holds its other
   coins for ever. They are offered again, and once that is approved the old transaction
   is never sent. The store of the last test does not pay a fee with coins that are
   approved for a send, unless no source takes that send, and money that this store
   collects itself is not offered twice.
+- `--fee-rate` of `konsensus recover` and `konsensus move-home` is held to the box's ceiling
+  for on-chain fees, 300 sat/vB unless `max_onchain_fee_rate_sat_per_vb` is set. A move
+  that was begun with a higher rate goes on at the new one.
 - `konsensus move-home` works again on a box with `[chain] backend = "mock"`.
 - The first reading of a restored wallet on a public Esplora server waits when the
   server wants a pause, and goes on where it was.

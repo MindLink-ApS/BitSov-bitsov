@@ -111,7 +111,9 @@ When funds are spendable, it previews the **exact** destination amount, mining
 fee, and transaction ID. Type the separate `SEND … FEE … TO …` line to approve
 that sweep. There is exactly one output, to the given address; no change output.
 A changed wallet requires another preview. An address belonging to the source
-wallet is rejected. The sweep rate is the `--fee-rate` of that run (1–10000 sat/vB).
+wallet is rejected. The sweep rate is the `--fee-rate` of that run, at most the
+box's ceiling for on-chain fees (300 sat/vB unless `max_onchain_fee_rate_sat_per_vb`
+in `[lightning]` is set).
 
 Fees for channel closes and LDK's intermediate claims are ordinary Bitcoin
 mining fees; those intermediate claim outputs go to the source wallet before
