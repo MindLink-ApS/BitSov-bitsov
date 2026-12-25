@@ -268,6 +268,16 @@ fn nothing_found(node_id: &str, config: &NodeConfig) -> String {
 fn last_test_goes_on(hub_selected: bool, emptied: bool) -> bool {
     hub_selected && !emptied
 }
+/// Whether a last test begins now. Never on a box that is being emptied.
+fn last_test_begins(hub_selected: bool, begun: bool, emptied: bool) -> bool {
+    hub_selected && !begun && !emptied
+}
+/// Said when a run goes on or ends without some partners.
+fn not_reached<'a>(partners: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut partners: Vec<_> = partners.collect();
+    partners.sort_unstable();
+    (!partners.is_empty()).then(|| format!("NOT reached in this run: {}. A partner closes its channel only after it has met this box, and it is not tried again after this. If it may hold a channel, run this same command again when it is online.", partners.join(", ")))
+}
 /// Whom an empty session meets, and who is left out. Whoever it meets closes its
 /// channel with these words, also the one that the last test opened. That one goes
 /// only when its owner has left the box.
@@ -604,7 +614,10 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
     // The look at the start has seen these, or they were not sent then.
     let swept_before = job.swept_sats().map_err(anyhow::Error::msg)?;
     let owned = |job: &Job| -> Result<Option<OnchainMoney>> {
-        let swept = job.swept_sats().map_err(anyhow::Error::msg)? - swept_before;
+        let swept = job
+            .swept_sats()
+            .map_err(anyhow::Error::msg)?
+            .saturating_sub(swept_before);
         let home = args.destination.is_none();
         Ok(owned_now(owned, if home { swept } else { 0 }))
     };
@@ -658,6 +671,7 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
         anyhow::ensure!(provider.node().node_id().to_string() == job.plan().node_id, "recovered identity differs");
         let mut waited = false;
         let mut absent = std::collections::HashSet::new();
+        let mut reached = std::collections::HashSet::new();
         // Height at which a partner was last met. Its close needs a block or more.
         let mut met: Option<u32> = None;
         loop {
@@ -668,13 +682,15 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
                 if provider.node().list_peers().iter().any(|p| p.node_id == id && p.is_connected) {
                     continue;
                 }
-                let reached = tokio::task::block_in_place(|| provider.node().connect(id, address, true));
-                match reached {
+                let connected = tokio::task::block_in_place(|| provider.node().connect(id, address, true));
+                match connected {
                     Ok(()) => {
+                        absent.remove(&peer.node_id);
+                        reached.insert(&peer.node_id);
                         println!("Partner {} is reached. If it still has a channel with the old box, it closes it now.", peer.node_id);
                         met = Some(provider.node().status().current_best_block.height);
                     }
-                    Err(error) if absent.insert(&peer.node_id) => println!("Partner {} at {} is not reachable ({error}). It is tried again while this runs. A channel it still holds open cannot come home before that.", peer.node_id, peer.address),
+                    Err(error) if !reached.contains(&peer.node_id) && absent.insert(&peer.node_id) => println!("Partner {} at {} is not reachable ({error}). A channel it still holds open cannot come home before it is reached. If this run goes on, it is tried again.", peer.node_id, peer.address),
                     Err(_) => {}
                 }
             }
@@ -707,7 +723,10 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
                 {
                     println!("Nothing more is on-chain now. A partner was met less than {BLOCKS_FOR_A_CLOSE} blocks ago, and its close may still be on its way. Waiting for it.");
                 }
-                Progress::SelfTest if !hub_selected || test_hub.is_some() => {
+                Progress::SelfTest if !last_test_begins(hub_selected, test_hub.is_some(), emptied) => {
+                    if let Some(text) = not_reached(absent.iter().map(|id| id.as_str())) {
+                        println!("{text}");
+                    }
                     if let Some(text) = maybe_more_channels(&job, partners) {
                         println!("{text}");
                     }
@@ -716,6 +735,9 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
                     return Ok(false);
                 }
                 Progress::SelfTest => {
+                    if let Some(text) = not_reached(absent.iter().map(|id| id.as_str())) {
+                        println!("{text}");
+                    }
                     if let Some(text) = maybe_more_channels(&job, partners) {
                         println!("{text}");
                     }
@@ -993,6 +1015,24 @@ mod tests {
         assert!(!super::last_test_goes_on(true, true));
         assert_eq!(ids(true), ("test-hub friend".into(), None));
         assert!(super::last_test_goes_on(true, false));
+        // Nor does a last test begin on a box that its owner has left.
+        assert!(!super::last_test_begins(true, false, true));
+        assert!(!super::last_test_begins(false, false, false));
+        assert!(!super::last_test_begins(true, true, false));
+        assert!(super::last_test_begins(true, false, false));
+    }
+    #[test]
+    fn a_partner_that_was_not_reached_is_named_at_the_end() {
+        assert_eq!(super::not_reached([].into_iter()), None);
+        let text = super::not_reached(["friend", "aunt"].into_iter()).unwrap();
+        for part in [
+            "NOT reached",
+            "aunt, friend",
+            "not tried again",
+            "same command again when it is online",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
     }
     #[test]
     fn a_backup_of_archived_channels_does_not_hold_the_onchain_money() {
