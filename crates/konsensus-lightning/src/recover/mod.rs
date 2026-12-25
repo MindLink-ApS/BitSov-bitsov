@@ -432,16 +432,6 @@ impl Job {
         Ok(None)
     }
 
-    /// Whether the chain source would take this sweep now. Asked before the owner
-    /// types anything: once approved, its coins belong to exactly this transaction.
-    pub async fn refusal(
-        &self,
-        chain: &dyn RecoveryChain,
-        sweep: &Sweep,
-    ) -> Result<Option<String>> {
-        Ok(chain.refusal(&sweep.tx()?, sweep.fee_sats).await)
-    }
-
     /// Seed-only recovery scans every derived script until a pass discovers hub
     /// close outputs; later 30-second unconfirmed polls read only those outputs'
     /// scripts. Sweep previews, a vanished focus, and the post-sweep late-close
