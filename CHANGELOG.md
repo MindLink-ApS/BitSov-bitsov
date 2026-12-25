@@ -34,6 +34,12 @@ also live on the corresponding GitHub pre-release pages.
   goes on. A move that has closed and sent nothing can be taken back with
   `konsensus move-home --cancel`. See "A box that an earlier version locked" in
   `docs/operations/move-home.md`.
+- The fee rate of `konsensus recover` and `konsensus move-home` can be corrected
+  until a transaction is approved. Before, one mistyped digit in the first run
+  was fixed for ever. The chain source is asked first whether it takes the
+  transaction, and one it refuses no longer holds back money of other channels.
+- `konsensus move-home` says before a one-sided close, and while it waits, that
+  nothing is sent home for 4,038 more blocks, with the date.
 - A node with a fallback Esplora source now switches to it while it runs, not
   only at start. Before, a first source that began to limit requests or stopped
   answering left the wallet not ready until a restart, although the fallback

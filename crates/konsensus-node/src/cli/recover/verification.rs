@@ -99,6 +99,8 @@ async fn show_wallet(
     Ok(())
 }
 
+const NO_HUB: &str = "the hub of the last test does not answer. Nothing is lost. Run the same command again when it is back. If it is gone for good: `konsensus recover --confirm --send-everything-to ADDRESS` sends the on-chain money out without it";
+
 async fn verify(
     args: &RecoverArgs,
     job: &mut Job,
@@ -111,7 +113,8 @@ async fn verify(
     use konsensus_lightning::recover::Verification;
     // A persisted, recovery-created live store is used on resume. Never touch backup data.
     let node = provider.node();
-    node.connect(hub.node_id.parse()?, hub.address.parse()?, true)?;
+    node.connect(hub.node_id.parse()?, hub.address.parse()?, true)
+        .context(NO_HUB)?;
     anyhow::ensure!(
         node.node_id().to_string() == job.plan().node_id,
         "verification identity mismatch"

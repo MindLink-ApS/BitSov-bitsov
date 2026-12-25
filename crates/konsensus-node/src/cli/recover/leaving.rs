@@ -20,7 +20,7 @@ pub(super) async fn run(
     let chain = chain(&config.chain, Network::from_str(&to.network)?).await?;
     let nothing_sent = job.sent().map_err(anyhow::Error::msg)?.sends.is_empty();
     if let (Some(verification), true) = (job.verification(), nothing_sent) {
-        ensure_no_new_channel(config, storage, mnemonic, &verification.store_id).await?;
+        leave_new_channel(config, storage, mnemonic, &verification.store_id).await?;
     }
     if matches!(config.chain, ChainConfig::Esplora { .. }) {
         println!("This asks your Esplora service about at least 4000 addresses each time, one request each. It learns them, and its rate limits apply.");
@@ -28,10 +28,12 @@ pub(super) async fn run(
     println!("Looking for all on-chain money of these words, closed channels included. On a real network this usually takes some minutes, on a small computer up to half an hour.");
     let mut told = std::collections::HashMap::new();
     loop {
+        let reading = StillReading::chain();
         let (step, approved) = job
             .advance_leaving(chain.as_ref(), seed, channel_keys, &to)
             .await
             .map_err(anyhow::Error::msg)?;
+        drop(reading);
         tell(&approved, &mut told);
         match step {
             Leaving::Waiting => {}
@@ -71,7 +73,7 @@ pub(super) async fn run(
                 }
                 println!("{} A channel that a partner has not closed yet is not in these sums: to bring it home, run konsensus recover --confirm with the partners in the config and --destination {}{}.", if sent.channel_money { "Money of closed channels was sent too." } else { "No money of closed channels was found." }, job.plan().destination, if job.plan().fee_rate_sat_vb == 2 { String::new() } else { format!(" --fee-rate {}", job.plan().fee_rate_sat_vb) });
                 println!("{OWN_CLOSE}");
-                println!("Keep the words: money that arrives later, also from a channel that closes later, can be sent with this same command. This box does not start again. To use these words in a new box, restore them into a new directory.");
+                println!("Keep the words: money that arrives later, also from a channel that closes later, can be sent with this same command. This box does not start again. {NEW_BOX}");
                 return Ok(());
             }
         }
@@ -81,6 +83,9 @@ pub(super) async fn run(
         }
     }
 }
+
+/// Words alone start a box again only after recovery brought channel money home.
+const NEW_BOX: &str = "A new box needs new words: `konsensus init` in a new directory. These words cannot start one, unless a partner still holds a channel with them.";
 
 /// Said before the consent, so that the sum below is not taken for everything.
 fn comes_later((coins, sats): (usize, u64)) -> Option<String> {
@@ -111,8 +116,8 @@ fn line(a: &Approved) -> String {
 }
 
 /// The last test may have opened a channel in the new store. Its money is not
-/// on-chain, and its reserve is: then this is not the way out.
-async fn ensure_no_new_channel(
+/// on-chain: it is named, and stays behind only after a typed line.
+async fn leave_new_channel(
     config: &NodeConfig,
     storage: &Path,
     mnemonic: &str,
@@ -132,21 +137,26 @@ async fn ensure_no_new_channel(
         let node = provider.node();
         tokio::task::block_in_place(|| node.sync_wallets())?;
         let (balances, events) = node.move_home_balances()?;
-        anyhow::ensure!(
-            node.list_channels().is_empty()
-                && events == 0
-                && balances.lightning_balances.is_empty()
-                && balances.pending_balances_from_channel_closures.is_empty(),
-            "the last test of this recovery opened a channel in this box, and it holds {} sats. Finish the recovery with the hub (run recover --confirm without --send-everything-to), then leave with konsensus move-home",
-            balances.total_lightning_balance_sats
-        );
-        Ok(())
+        // Closed, and swept into the wallet in a block: the look below finds it there.
+        let nothing = node.list_channels().is_empty()
+            && events == 0
+            && balances.lightning_balances.is_empty()
+            && konsensus_lightning::move_home::all_back_in_wallet(&balances);
+        anyhow::Ok((!nothing).then_some(balances.total_lightning_balance_sats))
     }
     .await;
     let shutdown = provider.shutdown().await;
-    result?;
+    let left = result?;
     shutdown?;
+    if let Some(sats) = left {
+        println!("{}", stays_behind(sats));
+        crate::move_home_cmd::owner_confirm(&format!("LEAVE {sats} SATS IN THE CHANNEL"))?;
+    }
     Ok(())
+}
+/// The way on when the hub went away after it opened the channel of the last test.
+fn stays_behind(sats: u64) -> String {
+    format!("The last test of this recovery opened a channel in this box, and {sats} sats are in it. They are NOT part of what is sent now.\nIf the hub answers, better stop here: finish with `konsensus recover --confirm`, without --send-everything-to, then leave with konsensus move-home, which brings these sats too.\nIf the hub is gone, go on. This box does not run again and cannot close that channel. When the hub closes it, the sats come to an address of these words, and this same command finds and sends them. If the hub never closes it, they stay there.")
 }
 
 #[cfg(test)]
@@ -163,6 +173,19 @@ mod tests {
         ] {
             assert!(text.contains(part), "{text}");
         }
+    }
+    #[test]
+    fn a_channel_without_its_hub_is_named_and_does_not_hold_the_rest() {
+        let text = stays_behind(18_000);
+        for part in [
+            "18000 sats",
+            "NOT part",
+            "`konsensus recover --confirm`",
+            "same command finds",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(NEW_BOX.contains("new words") && !NEW_BOX.contains("restore"));
     }
     #[test]
     fn each_transaction_has_its_own_true_line() {

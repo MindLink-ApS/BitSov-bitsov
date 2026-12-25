@@ -5,7 +5,8 @@
 //! is deliberately absent from LightningProvider and every device/API route.
 mod ldk;
 use bitcoin::{address::NetworkUnchecked, Address, Network, Transaction};
-pub use ldk::{channel_id, parse_channel_id, LdkBackend};
+pub use ldk::{all_back_in_wallet, channel_id, parse_channel_id, LdkBackend};
+pub use ldk_node::lightning::util::sweep::PRUNE_DELAY_BLOCKS;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -73,6 +74,9 @@ pub struct Snapshot {
     pub lightning_claims: usize,
     pub pending_monitor_events: usize,
     pub pending_sweeps: usize,
+    /// Closing money that is back in this wallet stays on LDK's list for
+    /// `PRUNE_DELAY_BLOCKS`; blocks until the last one of them leaves it.
+    pub blocks_until_released: Option<u32>,
     pub anchor_reserve_sats: u64,
     pub claim_details: Vec<String>,
     pub unresolved_local_spends: usize,
@@ -91,6 +95,15 @@ impl Snapshot {
             || self.anchor_reserve_sats != 0
             || self.unresolved_local_spends != 0
             || self.unreadable_local_spends != 0
+    }
+    /// Nothing is left to happen on the chain; only LDK's list has to run out.
+    pub fn only_waits_for_release(&self) -> bool {
+        self.blocks_until_released.is_some()
+            && !Self {
+                pending_sweeps: 0,
+                ..self.clone()
+            }
+            .waiting_for_channels()
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -162,6 +175,9 @@ pub fn plain_id(id: &str) -> String {
 pub struct Job {
     path: PathBuf,
     state: State,
+    /// Force consents that the file holds as `UserChannelId(n)`: their release
+    /// could not read them back, so no close was ever asked for.
+    never_asked: BTreeSet<String>,
     poisoned: bool,
 }
 #[derive(Debug)]
@@ -193,6 +209,7 @@ impl Job {
                 sweeps: vec![],
                 close_requested: BTreeSet::new(),
             },
+            never_asked: BTreeSet::new(),
             poisoned: false,
         };
         job.persist(job.state.clone())?;
@@ -230,6 +247,11 @@ impl Job {
         for sweep in &state.sweeps {
             sweep.validate(&state.plan)?;
         }
+        let wrapped = state
+            .force_approved
+            .iter()
+            .filter(|id| plain_id(id) != **id);
+        let never_asked = wrapped.map(|id| plain_id(id)).collect();
         state.plain_ids();
         // Also repair durability after a prior interrupted/failed directory sync.
         File::open(path)?.sync_all()?;
@@ -237,6 +259,7 @@ impl Job {
         Ok(Some(Self {
             path: path.into(),
             state,
+            never_asked,
             poisoned: false,
         }))
     }
@@ -299,6 +322,7 @@ impl Job {
             .state
             .force_approved
             .iter()
+            .filter(|id| !self.never_asked.contains(*id))
             .find(|id| !snapshot.channels.iter().any(|c| c.id == **id))
         {
             return Err(format!(

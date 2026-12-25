@@ -247,7 +247,7 @@ impl Job {
             return Ok(progress);
         }
         let mut targets = self.scan_targets(scripts);
-        let mut unconfirmed = 0;
+        let mut unconfirmed: u64;
         loop {
             let mut outputs = chain.scan(&targets).await?;
             outputs.retain(|output| !self.is_approved_input(output));

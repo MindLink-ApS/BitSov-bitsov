@@ -458,6 +458,28 @@ fn an_old_locked_journal_can_be_cancelled_and_start_is_free_again() {
     }
 }
 
+/// rc10 to rc27 wrote the wrapped id and could not read it back, so no close
+/// left the box. When the partner closed meanwhile, that is not our close.
+#[test]
+fn a_partner_that_closed_meanwhile_does_not_lock_an_old_journal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(JOURNAL_FILE);
+    old_journal(&path, &[old_id(1)]);
+    let job = Job::open(&path).unwrap().unwrap();
+    job.cancel(&Fake::default()).unwrap();
+    konsensus_lightning::ldk::ensure_no_move_home(tmp.path()).unwrap();
+    // Asked for by this release: the wrapped form no longer proves anything.
+    old_journal(&path, &[old_id(1)]);
+    let mut job = Job::open(&path).unwrap().unwrap();
+    job.advance(&mut one_channel(false)).unwrap();
+    assert!(job.cancel(&Fake::default()).is_err());
+    assert!(Job::open(&path)
+        .unwrap()
+        .unwrap()
+        .cancel(&Fake::default())
+        .is_err());
+}
+
 #[test]
 fn cancel_is_refused_as_soon_as_anything_was_closed_or_sent() {
     let refused = |path: &std::path::Path, backend: &Fake| {
@@ -492,8 +514,9 @@ fn cancel_is_refused_as_soon_as_anything_was_closed_or_sent() {
     let mut closing = one_channel(true);
     closing.snapshot.channels[0].shutting_down = true;
     refused(&path, &closing);
-    // Approved for a one-sided close, and gone.
-    old_journal(&path, &[old_id(1)]);
+    // Approved for a one-sided close under a plain id, and gone. Whether an old
+    // release asked for that close is not known.
+    old_journal(&path, &[id(1)]);
     refused(&path, &Fake::default());
     // An approved send, not broadcast yet.
     std::fs::remove_file(&path).unwrap();

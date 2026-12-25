@@ -454,5 +454,21 @@ async fn an_old_locked_box_gets_out_without_its_partner() {
     let error = job.cancel(&LdkBackend { node: &a }).unwrap_err();
     assert!(error.to_string().contains("cannot be taken back"));
     println!("MOVE HOME old locked box has its money back: {home} sats");
+    let mut job = Job::load(&journal, &plan).unwrap().unwrap();
+    // The wait that the console names is the real one: not a block too few.
+    core.mine(1, &[&a]).await;
+    let snapshot = LdkBackend { node: &a }.snapshot().unwrap();
+    assert!(snapshot.only_waits_for_release(), "{snapshot:?}");
+    let left = snapshot.blocks_until_released.unwrap();
+    assert!((3_900..4_038).contains(&left), "{left}");
+    core.mine(left - 1, &[&a]).await;
+    let snapshot = LdkBackend { node: &a }.snapshot().unwrap();
+    assert_eq!(snapshot.blocks_until_released, Some(1));
+    core.mine(1, &[&a]).await;
+    assert!(matches!(
+        job.advance(&mut LdkBackend { node: &a }).unwrap(),
+        Progress::SweepPreview(_)
+    ));
+    println!("MOVE HOME release after {left} blocks, as said");
     a.stop().unwrap();
 }

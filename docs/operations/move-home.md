@@ -48,6 +48,9 @@ where it was. Never delete the journal and never go back to an older copy.
    the first one. To choose a new address, cancel (step 2) and begin again.
 4. If a partner stays away, add `--force-close` as described below.
 
+If the partner closed the channel meanwhile, step 2 still works: the locked
+releases never asked for a close. The money of that channel comes to the wallet.
+
 `--cancel` is refused once a close was asked for or a send was approved, also if
 the box lost power at that moment and cannot know whether the partner heard it.
 Then the only way is forward: run the command with `--confirm` until it reports
@@ -89,6 +92,9 @@ requirements and CSV delays. A channel disappearing from the open-channel list
 is **not** evidence its funds are available. It retains all wallet funds until
 there are no open channels, Lightning claims, pending LDK sweeps or anchor
 reserves. The journal also makes ordinary `konsensus start` refuse this store.
+
+The console says this before the `FORCE CLOSE` consent and names the blocks left
+and a date while it waits.
 
 Even after a closing output's sweep confirms, LDK may retain it as
 `AwaitingThresholdConfirmations` until `PRUNE_DELAY_BLOCKS` confirmations.

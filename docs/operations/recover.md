@@ -209,7 +209,11 @@ sums. Its money still comes home with steps 3 to 6.
 
 The command opens no old channel state: the coins are found and signed without
 Lightning. If the last test had begun, it looks whether that opened a channel in
-the *new* store, and refuses if one is there. An address of another network and
+the *new* store. If one is there it says how much is in it. With the hub, finish
+the recovery and leave with `konsensus move-home`. If the hub is gone, type
+`LEAVE … SATS IN THE CHANNEL` and the rest goes out without it; the channel's
+sats come to the words when the hub closes it, and the same command finds them.
+An address of another network and
 an address of this box are refused.
 
 Each approved transaction is sent as soon as it is approved, and has its own
@@ -234,8 +238,11 @@ first have arrived, or at the next run.
 `--fee-rate` is the rate of these sends only. Coins worth less than their own
 fee stay, and are named.
 
-Afterwards this box cannot be put back into use. To use the words again, restore
-them into a new directory.
+Afterwards this box cannot be put back into use, and these words do not start
+another one: a recovery ends only after it brought channel money home, and here
+everything is home already. Make a new box with new words (`konsensus init`).
+Only if a partner still holds a channel with these words, restore them into a
+new directory and bring that channel home first.
 
 ## Local regression drill
 

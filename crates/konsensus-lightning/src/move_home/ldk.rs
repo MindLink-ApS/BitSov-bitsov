@@ -1,4 +1,5 @@
 use super::*;
+use ldk_node::PendingSweepBalance;
 
 /// The one written form of a channel id: the plain decimal number that
 /// `--force-close`, the journal, the preview and the owner API all use.
@@ -12,6 +13,19 @@ pub fn parse_channel_id(text: &str) -> Result<ldk_node::UserChannelId> {
     Ok(crate::ldk::parse_user_channel_id(text.trim())?)
 }
 
+/// Closing money, if any, is in a block and on this wallet's own addresses.
+pub fn all_back_in_wallet(balances: &ldk_node::BalanceDetails) -> bool {
+    balances
+        .pending_balances_from_channel_closures
+        .iter()
+        .all(|b| {
+            matches!(
+                b,
+                PendingSweepBalance::AwaitingThresholdConfirmations { .. }
+            )
+        })
+}
+
 /// Only constructed by the owner-console maintenance command (or regtest).
 pub struct LdkBackend<'a> {
     pub node: &'a ldk_node::Node,
@@ -22,6 +36,22 @@ impl Backend for LdkBackend<'_> {
         let peers = self.node.list_peers();
         let closing = self.node.move_home_closing_channels();
         let (minimum, normal) = self.node.move_home_close_fee_rates();
+        let height = self.node.status().current_best_block.height;
+        let blocks_until_released = balances
+            .pending_balances_from_channel_closures
+            .iter()
+            .filter_map(|b| match b {
+                PendingSweepBalance::AwaitingThresholdConfirmations {
+                    confirmation_height,
+                    ..
+                } => Some(
+                    (confirmation_height + PRUNE_DELAY_BLOCKS)
+                        .saturating_sub(height + 1)
+                        .max(1),
+                ),
+                _ => None,
+            })
+            .max();
         let mut estimated_close_fee_min_sats = 0u64;
         let mut estimated_close_fee_max_sats = 0u64;
         for ch in self.node.list_channels().iter().filter(|ch| ch.is_outbound) {
@@ -57,6 +87,7 @@ impl Backend for LdkBackend<'_> {
             lightning_sats: balances.total_lightning_balance_sats,
             lightning_claims: balances.lightning_balances.len(),
             pending_sweeps: balances.pending_balances_from_channel_closures.len(),
+            blocks_until_released,
             anchor_reserve_sats: balances.total_anchor_channels_reserve_sats,
             claim_details: balances
                 .lightning_balances

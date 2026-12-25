@@ -4,7 +4,10 @@ use anyhow::{Context, Result};
 use clap::Args;
 use konsensus_core::traits::lightning::LightningProvider;
 use konsensus_lightning::{
-    move_home::{plain_id, Backend, Job, LdkBackend, Plan, Progress, Snapshot, JOURNAL_FILE},
+    move_home::{
+        plain_id, Backend, Job, LdkBackend, Plan, Progress, Snapshot, JOURNAL_FILE,
+        PRUNE_DELAY_BLOCKS,
+    },
     LdkConfig, LdkProvider,
 };
 use std::{
@@ -61,6 +64,32 @@ fn validate_confirmation(expected: &str, response: &str) -> Result<()> {
         "owner confirmation did not match; no action authorized"
     );
     Ok(())
+}
+/// How long a number of blocks from now takes, with a date.
+/// Rounded up: too early is worse than too late.
+fn about(blocks: u32, now: chrono::DateTime<chrono::Utc>) -> String {
+    let days = blocks.div_ceil(144);
+    let date = now + chrono::Duration::days(days.into());
+    format!(
+        "{blocks} blocks, about {days} day(s), until about {}",
+        date.format("%-d %B %Y")
+    )
+}
+/// Said before the consent: it is the longest wait, and it cannot be undone.
+fn one_sided_close_waits(now: chrono::DateTime<chrono::Utc>) -> String {
+    format!("A one-sided close cannot be undone and is slow. First the money waits out the delay of the channel. After it is back in this wallet, Lightning keeps it on a list for {}, counted from today at the earliest. Until then this box sends NOTHING home, also not the money that is in its wallet now; `konsensus start` and `--cancel` are refused. If the other box may still come back, wait for it: a close together has no such wait.", about(PRUNE_DELAY_BLOCKS, now))
+}
+fn release_line(snapshot: &Snapshot, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let blocks = snapshot.blocks_until_released?;
+    Some(format!(
+        "Money of a one-sided close is back in this wallet. Lightning keeps it on a list for {} more; until then nothing is sent home, also not the other money in this wallet. Nothing is lost. {}",
+        about(blocks, now),
+        if snapshot.only_waits_for_release() {
+            "Nothing else is open: you may stop this command with Ctrl-C and run the same one again then."
+        } else {
+            "Other closes or claims are still open: keep this command running."
+        }
+    ))
 }
 fn show_preview(plan: &Plan, snapshot: &Snapshot) -> Result<()> {
     println!(
@@ -217,7 +246,7 @@ async fn run_job(
         let job = existing.context("there is no move-home to cancel")?;
         owner_confirm("CANCEL MOVE HOME")?;
         let kept = job.cancel(&backend).map_err(anyhow::Error::msg)?;
-        println!("Move home cancelled. Nothing was closed or sent. The old journal is kept as {}. `konsensus start` works again.", kept.display());
+        println!("Move home cancelled. This box closed nothing and sent nothing. A channel that is no longer listed above was closed by the other side; its money comes to this wallet. The old journal is kept as {}. `konsensus start` works again.", kept.display());
         return Ok(());
     }
     if !args.confirm {
@@ -249,6 +278,7 @@ async fn run_job(
     if !args.force_close.is_empty() {
         let selected: BTreeSet<_> = args.force_close.iter().map(|id| plain_id(id)).collect();
         println!("Force-close spends CURRENT live state, costs more, and may lock funds for CSV/HTLC delays. Channels: {selected:?}");
+        println!("{}", one_sided_close_waits(chrono::Utc::now()));
         owner_confirm(&format!(
             "FORCE CLOSE {}",
             selected.iter().cloned().collect::<Vec<_>>().join(",")
@@ -265,6 +295,7 @@ async fn run_job(
         match progress {
             Progress::Waiting { snapshot, close_errors } => {
                 println!("Waiting for channel closes/claims (not complete): {}", serde_json::to_string(&snapshot)?);
+                if let Some(line) = release_line(&snapshot, chrono::Utc::now()) { println!("{line}"); }
                 for error in close_errors { println!("Close pending/error: {error}"); }
             }
             Progress::SweepPreview(sweep) => {
@@ -298,6 +329,32 @@ mod tests {
         assert!(validate_confirmation("MOVE HOME a", "yes").is_err());
         assert!(validate_confirmation("MOVE HOME a", "MOVE HOME a").is_ok());
         assert!(validate_confirmation("FORCE CLOSE 1", "MOVE HOME a").is_err());
+    }
+    #[test]
+    fn the_four_weeks_are_said_before_the_consent_and_while_waiting() {
+        let now = "2026-12-25T00:00:00Z".parse().unwrap();
+        let text = one_sided_close_waits(now);
+        for part in [
+            "4038 blocks",
+            "23 January 2027",
+            "NOTHING home",
+            "`--cancel` are refused",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let mut snapshot = Snapshot::default();
+        assert_eq!(release_line(&snapshot, now), None);
+        snapshot.pending_sweeps = 1;
+        snapshot.blocks_until_released = Some(150);
+        let text = release_line(&snapshot, now).unwrap();
+        assert!(
+            text.contains("150 blocks") && text.contains("27 December 2026"),
+            "{text}"
+        );
+        assert!(text.contains("you may stop"), "{text}");
+        snapshot.lightning_claims = 1;
+        let text = release_line(&snapshot, now).unwrap();
+        assert!(text.contains("keep this command running"), "{text}");
     }
     #[test]
     fn cancel_stands_alone_and_needs_no_destination() {

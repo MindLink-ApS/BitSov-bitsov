@@ -402,7 +402,7 @@ impl Job {
     }
     pub fn begin_verification(&mut self, hub: String) -> Result<()> {
         if !self.recovery().leaving.is_empty() {
-            return Err("this box is being emptied and is not put back into use; go on with --send-everything-to. To use these words again, restore them into a new directory".into());
+            return Err("this box is being emptied and is not put back into use; go on with --send-everything-to. A new box needs new words: `konsensus init` in a new directory".into());
         }
         if let Some(v) = self.verification() {
             if v.hub != hub {
