@@ -5,6 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
@@ -391,20 +392,52 @@ impl Wallet {
 	}
 
 	/// Coins a channel's funding may not spend: those our own transactions hold, and an
-	/// unconfirmed deposit from someone else. `trusted_spendable` does not count that one
-	/// either: its sender can still replace it, and a funding on top of it goes with it.
-	/// Our own unconfirmed change stays usable, as in that balance.
+	/// unconfirmed coin that someone else can still take away (see [`Self::stays_ours`]). A
+	/// funding on top of such a coin goes with it, and it is never offered again.
 	fn funding_unspendable(&self, wallet: &PersistedWallet<KVStoreWalletPersister>) -> Vec<bitcoin::OutPoint> {
+		let unconfirmed: HashMap<Txid, Arc<Transaction>> = wallet
+			.transactions()
+			.filter(|tx| tx.chain_position.is_unconfirmed())
+			.map(|tx| (tx.tx_node.txid, Arc::clone(&tx.tx_node.tx)))
+			.collect();
 		let mut unspendable = self.local_spends.lock().unwrap().unavailable();
 		unspendable.extend(
 			wallet
 				.list_unspent()
-				.filter(|coin| {
-					coin.keychain != KeychainKind::Internal && coin.chain_position.is_unconfirmed()
-				})
-				.map(|coin| coin.outpoint),
+				.map(|coin| coin.outpoint)
+				.filter(|coin| !Self::stays_ours(wallet, &unconfirmed, *coin)),
 		);
 		unspendable
+	}
+
+	/// Whether `coin` is confirmed, or change of a transaction that spends only our own
+	/// coins, each of which stays ours too. A deposit can be replaced by its sender. A
+	/// transaction with an input from outside this wallet can be replaced as well: LDK builds
+	/// the fee child of a close and the sweep of a closed channel again at a higher fee, from
+	/// the same coins.
+	fn stays_ours(
+		wallet: &PersistedWallet<KVStoreWalletPersister>,
+		unconfirmed: &HashMap<Txid, Arc<Transaction>>,
+		coin: bitcoin::OutPoint,
+	) -> bool {
+		let mut coins = vec![coin];
+		let mut seen = HashSet::new();
+		while let Some(coin) = coins.pop() {
+			let keychain = wallet
+				.tx_graph()
+				.get_txout(coin)
+				.and_then(|output| wallet.derivation_of_spk(output.script_pubkey.clone()));
+			match (keychain, unconfirmed.get(&coin.txid)) {
+				(Some(_), None) => {},
+				(Some((KeychainKind::Internal, _)), Some(parent)) => {
+					if seen.insert(coin.txid) {
+						coins.extend(parent.input.iter().map(|input| input.previous_output));
+					}
+				},
+				_ => return false,
+			}
+		}
+		true
 	}
 
 	/// The fee of a channel's funding transaction at `fee_rate`. Every funding script is a

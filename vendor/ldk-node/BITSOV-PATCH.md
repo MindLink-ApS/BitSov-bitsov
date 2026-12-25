@@ -1216,8 +1216,11 @@ held to `Config::max_fee_rate_sat_per_vb` (default 300), in one place:
   above a tenth of the amount and pin that as the cap. `Node::funding_fee_sats`
   names the fee: the PSBT is built and dropped, its change address freed. The
   check of the available funds includes it. Both builds pick the largest coins first
-  and leave out unconfirmed coins on the external keychain, which `trusted_spendable`
-  does not count either. A refused build frees its change address too.
+  and leave out unconfirmed coins that can still be replaced (`Wallet::stays_ours`): an
+  unconfirmed coin is used only when it is change of a transaction whose inputs are all
+  this wallet's own, each confirmed or such change too. That leaves out deposits, which
+  `trusted_spendable` does not count either, and the change of LDK's fee children and
+  sweeps, which it does count. A refused build frees its change address too.
 - `Wallet::send_with_fee_limit` refuses a fee above the caller's limit, or above a
   tenth of the amount, before signing (`Error::OnchainFeeAboveLimit`). A named rate
   above the ceiling needs the caller's limit. It can preview in the same way.

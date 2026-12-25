@@ -73,9 +73,13 @@ The refusal names the fee and the `max_funding_fee_sats` that accepts it; for a 
 you named it begins with `funding_fee_cap_exceeded`. That early check refuses before
 anything happens; the one that binds is made on the transaction itself. Both pick the
 largest coins first, so they give the same fee unless the wallet's coins change in
-between. Neither spends an unconfirmed deposit from someone else: the spendable balance
-does not count it, because its sender can still replace it. The box's own unconfirmed
-change is used. A channel the node opens as a liquidity service (see `docs/LSPS2-LIQUIDITY.md`) has only the
+between. Neither spends an unconfirmed coin that can still be taken away: a deposit from
+someone else (the spendable balance does not count it), the change of a transaction that
+pays the fee of a closing channel, the coins moved home from a closed channel, or the
+change of a send that spent one of these. The spendable balance counts the last three
+before they confirm, so an open can be refused for too few coins although the balance
+covers it; try again when they have confirmed. The unconfirmed change of the box's own
+opens and sends is used. A channel the node opens as a liquidity service (see `docs/LSPS2-LIQUIDITY.md`) has only the
 second check.
 It limits the **whole funding transaction fee**, including change folded into
 fees. The unsigned PSBT's absolute fee is checked before signing, reservation,
