@@ -696,13 +696,15 @@ async fn a_gift_and_an_admission_nobody_can_tell_the_end_of_end_as_unknown() {
                     }
                     if swept {
                         konsensus_api::handlers::messages::reconcile_operations(&state).await.unwrap();
-                    } else {
-                        let mut next = body.clone();
-                        next["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
-                        local_owner::send(test_router(state.clone()), &token, "POST", "/api/v1/messages/compose", next).await;
+                        let op = state.storage.get_outbox_operation(body["operation_id"].as_str().unwrap()).await.unwrap().unwrap();
+                        return json!({"error": op.last_error, "state": op.state});
                     }
-                    let op = state.storage.get_outbox_operation(body["operation_id"].as_str().unwrap()).await.unwrap().unwrap();
-                    json!({"error": op.last_error, "state": op.state})
+                    let mut next = body;
+                    next["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+                    let said = local_owner::send(test_router(state), &token, "POST", "/api/v1/messages/compose", next).await.1;
+                    // The first one is not forgotten: that would buy another admission.
+                    assert_ne!(said["reason"], "payment_invoice_used", "{said}");
+                    said
                 }
             };
             for (passed, over) in [(0, false), (2_015, false), (2_016, true)] {
