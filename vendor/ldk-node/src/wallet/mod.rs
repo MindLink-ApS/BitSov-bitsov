@@ -12,6 +12,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
+use bdk_wallet::coin_selection::LargestFirstCoinSelection;
 use bdk_wallet::descriptor::ExtendedDescriptor;
 #[allow(deprecated)]
 use bdk_wallet::SignOptions;
@@ -107,6 +108,10 @@ mod local_spends;
 mod move_home;
 pub(crate) mod persist;
 pub(crate) mod ser;
+
+/// How a channel's funding coins are picked: the same wallet always gives the same coins,
+/// so the fee checked before a peer is dialed is the fee of the transaction built later.
+const FUNDING_COINS: LargestFirstCoinSelection = LargestFirstCoinSelection;
 
 pub(crate) struct Wallet {
 	local_spends: Mutex<local_spends::LocalSpends>,
@@ -385,8 +390,10 @@ impl Wallet {
 		}
 	}
 
-	/// The exact fee of a channel's funding transaction at `fee_rate`. Every funding script is
-	/// a P2WSH, so the size does not depend on the peer.
+	/// The fee of a channel's funding transaction at `fee_rate`. Every funding script is a
+	/// P2WSH, so the size does not depend on the peer, and [`Self::create_funding_with_policy`]
+	/// picks the same coins. It differs from the fee paid later only if the wallet's coins change
+	/// before the transaction is built.
 	#[allow(deprecated)]
 	pub(crate) fn funding_fee_sats(
 		&self,
@@ -395,7 +402,7 @@ impl Wallet {
 	) -> Result<u64, Error> {
 		let mut locked_wallet = self.inner.lock().unwrap();
 		let unavailable = self.local_spends.lock().unwrap().unavailable();
-		let mut tx_builder = locked_wallet.build_tx();
+		let mut tx_builder = locked_wallet.build_tx().coin_selection(FUNDING_COINS);
 		tx_builder.unspendable(unavailable);
 		let script = ScriptBuf::new().to_p2wsh();
 		tx_builder.add_recipient(script, Amount::from_sat(amount_sats)).fee_rate(fee_rate);
@@ -415,7 +422,7 @@ impl Wallet {
 	) -> Result<Transaction, Error> {
 		let mut locked_wallet = self.inner.lock().unwrap();
 		let unavailable = self.local_spends.lock().unwrap().unavailable();
-		let mut tx_builder = locked_wallet.build_tx();
+		let mut tx_builder = locked_wallet.build_tx().coin_selection(FUNDING_COINS);
 		tx_builder.unspendable(unavailable);
 
 		tx_builder.add_recipient(output_script, amount).fee_rate(fee_rate).nlocktime(locktime);

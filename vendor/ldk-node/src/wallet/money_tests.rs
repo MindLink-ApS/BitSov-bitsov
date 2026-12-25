@@ -196,6 +196,10 @@ fn fund(wallet: &Wallet) {
 }
 
 fn fund_with(wallet: &Wallet, coin_sats: u64) {
+	fund_coins(wallet, &[coin_sats; 2]);
+}
+
+fn fund_coins(wallet: &Wallet, coins_sats: &[u64]) {
 	let address = wallet.get_new_address().unwrap();
 	let tx = Transaction {
 		version: bitcoin::transaction::Version::TWO,
@@ -206,13 +210,13 @@ fn fund_with(wallet: &Wallet, coin_sats: u64) {
 			sequence: Sequence::MAX,
 			witness: Witness::new(),
 		}],
-		output: vec![
-			TxOut {
-				value: Amount::from_sat(coin_sats),
-				script_pubkey: address.script_pubkey()
-			};
-			2
-		],
+		output: coins_sats
+			.iter()
+			.map(|sats| TxOut {
+				value: Amount::from_sat(*sats),
+				script_pubkey: address.script_pubkey(),
+			})
+			.collect(),
 	};
 	let tip = wallet.inner.lock().unwrap().latest_checkpoint();
 	let block =
@@ -2635,6 +2639,31 @@ fn funding_absolute_cap_accepts_exact_fee_and_refuses_one_sat_less() {
 	let fee = build(None).unwrap();
 	assert_eq!(build(Some(fee)), Ok(fee));
 	assert_eq!(build(Some(fee - 1)), Err(Error::FundingFeeCapExceeded));
+}
+
+/// The fee shown and checked before the peer is dialed is the fee of the transaction
+/// built afterwards, also when one coin is enough but two would do.
+#[test]
+fn the_early_funding_fee_is_the_fee_of_the_transaction_built() {
+	use crate::funding::{FundingPolicy, FundingPriority};
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund_coins(&node.wallet, &[49_000, 150_000]);
+	let rate = FeeRate::from_sat_per_kwu(2_500);
+	let shown: std::collections::BTreeSet<u64> =
+		(0..40).map(|_| node.wallet.funding_fee_sats(100_000, rate).unwrap()).collect();
+	assert_eq!(shown.len(), 1, "one wallet, one rate, one fee: {shown:?}");
+	let fee = *shown.first().unwrap();
+
+	let id = crate::funding::new_policy_channel_id();
+	let policy = FundingPolicy::new(FundingPriority::Normal, rate, Some(fee)).unwrap();
+	crate::funding::save(node.kv_store.as_ref(), id, &policy).unwrap();
+	let script = ScriptBuf::new().to_p2wsh();
+	let tx = node
+		.wallet
+		.create_channel_funding_transaction(script, Amount::from_sat(100_000), id, LockTime::ZERO)
+		.expect("the fee just shown is accepted");
+	assert_eq!(node.wallet.inner.lock().unwrap().calculate_fee(&tx).unwrap().to_sat(), fee);
 }
 
 #[test]

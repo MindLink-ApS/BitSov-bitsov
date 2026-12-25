@@ -70,7 +70,11 @@ final sat/vB: transaction rounding and dust change can affect the final fee.
 **Without it an open whose fee is above one tenth of `amount_sats` is refused**
 before the peer is dialed, and so is one whose fee is above the limit you name.
 The refusal names the fee and the `max_funding_fee_sats` that accepts it; for a limit
-you named it begins with `funding_fee_cap_exceeded`.
+you named it begins with `funding_fee_cap_exceeded`. That early check refuses before
+anything happens; the one that binds is made on the transaction itself. Both pick the
+largest coins first, so they give the same fee unless the wallet's coins change in
+between. A channel the node opens as a liquidity service (see `docs/LSPS2-LIQUIDITY.md`) has only the
+second check.
 It limits the **whole funding transaction fee**, including change folded into
 fees. The unsigned PSBT's absolute fee is checked before signing, reservation,
 or broadcast. A cap refusal terminates the unfunded opening and returns

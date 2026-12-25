@@ -1354,8 +1354,7 @@ impl Node {
 		if !*self.is_running.read().unwrap() {
 			return Err(Error::NotRunning);
 		}
-		// The rate and the fee are fixed and checked here, before any peer is dialed. They
-		// cannot change while the peer negotiates.
+		// The rate is fixed and the fee checked here, before any peer is dialed.
 		let mut funding_policy = match funding_policy {
 			Some(policy) => policy,
 			None => funding::FundingPolicy::new(
@@ -1365,8 +1364,9 @@ impl Node {
 			)?,
 		};
 		let fee_sats = self.funding_fee_sats(channel_amount_sats, &funding_policy)?;
-		// The owner's own limit or, without it, the same share as for a send. It is pinned, and
-		// checked again when the funding transaction is built: the wallet may change until then.
+		// The owner's own limit or, without it, the same share as for a send. This refuses early;
+		// the check that binds is the one on the funding transaction itself. The same coins give
+		// the same fee there, but the wallet's coins may change until then.
 		let limit_sats =
 			funding_policy.max_fee_sats.unwrap_or(channel_amount_sats / MAX_FEE_SHARE_OF_AMOUNT);
 		if fee_sats > limit_sats {
