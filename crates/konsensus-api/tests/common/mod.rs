@@ -441,12 +441,13 @@ impl Storage for MemStorage {
         let rows = self.outbox.lock().unwrap();
         Ok(rows.values().filter(|op| named(&op.payment_hash) || named(&op.admission_payment_hash)).cloned().collect())
     }
-    async fn list_sent_payment_hashes(&self, sender: &str) -> Result<Vec<String>, StorageError> {
+    async fn list_sent_payment_hashes(&self, sender: &str) -> Result<konsensus_storage::SentPayments, StorageError> {
         let operations = self.outbox.lock().unwrap();
         let named = operations.values().flat_map(|op| [op.payment_hash.clone(), op.admission_payment_hash.clone()]);
         let messages = self.messages.lock().unwrap();
         let sent = messages.values().filter(|m| m.sender.to_hex() == sender);
-        Ok(named.flatten().chain(sent.map(|m| hex::encode(m.payment_proof.payment_hash))).collect())
+        let hashes = named.flatten().chain(sent.map(|m| hex::encode(m.payment_proof.payment_hash))).collect();
+        Ok(konsensus_storage::SentPayments { hashes, ..Default::default() })
     }
     async fn sent_message_paid_with(&self, sender: &str, payment_hash: &str) -> Result<bool, StorageError> {
         let messages = self.messages.lock().unwrap();

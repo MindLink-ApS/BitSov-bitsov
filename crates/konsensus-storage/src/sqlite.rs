@@ -963,6 +963,50 @@ impl SqliteStorage {
 
 }
 
+/// What a cell holds, if anything, whether it is text or not.
+fn bytes_of(row: &sqlx::sqlite::SqliteRow, column: &str) -> Option<Vec<u8>> {
+    sqlx::Row::try_get_unchecked(row, column).ok()
+}
+
+impl SqliteStorage {
+    /// Every row of `table` that can be read, with its `place`, and the places where
+    /// none can be. For a table that cannot be read as a whole: no index is used, and
+    /// what is damaged is stepped over.
+    async fn read_around_damage(&self, table: &str, columns: &str) -> Result<(Vec<sqlx::sqlite::SqliteRow>, Vec<crate::DamagedRow>), StorageError> {
+        const MANY: i64 = 256;
+        /// Far more than one page holds.
+        const ONE_BY_ONE: i64 = 4_096;
+        let query = format!("SELECT rowid AS place, {columns} FROM {table} NOT INDEXED WHERE rowid >= ? ORDER BY rowid LIMIT ?");
+        let (mut rows, mut places) = (Vec::new(), Vec::new());
+        let (mut from, mut many, mut damaged_from) = (0_i64, MANY, None);
+        loop {
+            match sqlx::query(&query).bind(from).bind(many).fetch_all(&self.pool).await.map_err(StorageError::from) {
+                Ok(read) => {
+                    if let Some(first) = damaged_from.take() {
+                        places.push(crate::DamagedRow::place(table, first, Some(from - 1)));
+                    }
+                    let Some(last) = read.last() else { break };
+                    from = sqlx::Row::try_get::<i64, _>(last, "place")? + 1;
+                    many = MANY;
+                    rows.extend(read);
+                }
+                Err(error) if error.is_damaged_page() && many > 1 => many /= 4,
+                Err(error) if error.is_damaged_page() => {
+                    let first = *damaged_from.get_or_insert(from);
+                    let gone = from - first;
+                    let Some(next) = from.checked_add(if gone < ONE_BY_ONE { 1 } else { gone }) else {
+                        places.push(crate::DamagedRow::place(table, first, None));
+                        break;
+                    };
+                    from = next;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((rows, places))
+    }
+}
+
 #[async_trait]
 impl Storage for SqliteStorage {
     async fn record_upgrade_rows(&self, table: crate::record_upgrade::RecordTable, after: Option<&str>, limit: u32) -> Result<Vec<crate::record_upgrade::RecordRow>, StorageError> {
@@ -1173,8 +1217,20 @@ impl Storage for SqliteStorage {
         // Part of the table cannot be read. The index knows the ids; each row is then
         // read by itself, so that only those on that part are lost.
         const IDS: &str = "SELECT CAST(operation_id AS BLOB) FROM channel_open_operations WHERE operation_id >=";
-        let ids: Vec<Vec<u8>> = sqlx::query_scalar(&format!("{IDS} 'pay:' AND operation_id < 'pay;' UNION ALL {IDS} 'pay_approved:' AND operation_id < 'pay_approved;'"))
-            .fetch_all(&self.pool).await?;
+        let ids: Result<Vec<Vec<u8>>, _> = sqlx::query_scalar(&format!("{IDS} 'pay:' AND operation_id < 'pay;' UNION ALL {IDS} 'pay_approved:' AND operation_id < 'pay_approved;'"))
+            .fetch_all(&self.pool).await.map_err(StorageError::from);
+        let ids = match ids {
+            // The part that is damaged is the index, perhaps: the table is read without it.
+            Err(error) if error.is_damaged_page() => {
+                let (mut rows, places) = self.read_around_damage("channel_open_operations", COLUMNS).await?;
+                rows.retain(|row| bytes_of(row, "operation_id").is_some_and(|id| id.starts_with(b"pay:") || id.starts_with(b"pay_approved:")));
+                let mut found = crate::DirectPayments::from(rows);
+                found.rows.sort_by_key(|row| row.created_at);
+                found.unreadable.extend(places);
+                return Ok(found);
+            }
+            ids => ids?,
+        };
         let mut found = crate::DirectPayments::default();
         for id in ids {
             let row = sqlx::query(&format!("SELECT {COLUMNS} FROM channel_open_operations WHERE operation_id = CAST(? AS TEXT)"))
@@ -1198,13 +1254,37 @@ impl Storage for SqliteStorage {
         Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE payment_hash = ? OR admission_payment_hash = ?")
             .bind(payment_hash).bind(payment_hash).fetch_all(&self.pool).await?)
     }
-    async fn list_sent_payment_hashes(&self, sender: &str) -> Result<Vec<String>, StorageError> {
-        Ok(sqlx::query_scalar(
+    async fn list_sent_payment_hashes(&self, sender: &str) -> Result<crate::SentPayments, StorageError> {
+        let all = sqlx::query_scalar(
             "SELECT payment_hash FROM outbox_operations WHERE payment_hash IS NOT NULL \
              UNION SELECT admission_payment_hash FROM outbox_operations WHERE admission_payment_hash IS NOT NULL \
              UNION SELECT payment_hash FROM messages WHERE sender = ?",
         )
-        .bind(sender).fetch_all(&self.pool).await?)
+        .bind(sender).fetch_all(&self.pool).await.map_err(StorageError::from);
+        match all {
+            Err(error) if error.is_damaged_page() || error.is_damaged_row() => {}
+            all => return Ok(crate::SentPayments { hashes: all?, ..Default::default() }),
+        }
+        let mut found = crate::SentPayments::default();
+        for (table, columns) in [("outbox_operations", "payment_hash, admission_payment_hash"), ("messages", "sender, payment_hash")] {
+            let (rows, places) = self.read_around_damage(table, columns).await?;
+            found.unreadable.extend(places);
+            for row in rows {
+                let mut cells = columns.split(", ").filter_map(|column| bytes_of(&row, column));
+                if table == "messages" && cells.next().is_some_and(|from| String::from_utf8(from).is_ok_and(|from| from != sender)) {
+                    continue;
+                }
+                let hashes: Result<Vec<String>, _> = cells.map(String::from_utf8).collect();
+                match hashes {
+                    Ok(hashes) => found.hashes.extend(hashes),
+                    Err(_) => {
+                        let place = sqlx::Row::try_get(&row, "place")?;
+                        found.unreadable.push(crate::DamagedRow::place(table, place, Some(place)));
+                    }
+                }
+            }
+        }
+        Ok(found)
     }
     async fn sent_message_paid_with(&self, sender: &str, payment_hash: &str) -> Result<bool, StorageError> {
         let found: Option<String> = sqlx::query_scalar("SELECT id FROM messages WHERE payment_hash = ? AND sender = ? LIMIT 1")

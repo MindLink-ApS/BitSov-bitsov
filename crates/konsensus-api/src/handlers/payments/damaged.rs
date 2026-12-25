@@ -7,7 +7,7 @@
 //! a note takes its place, so that a repeat of that request is not a new payment. A row
 //! that cannot be moved stays where it is, with a note of its own.
 use super::once;
-use konsensus_storage::channel_open::{CHANNEL_OPEN_OPENED, NOT_TEXT};
+use konsensus_storage::channel_open::{CHANNEL_OPEN_OPENED, NOT_TEXT, PLACE};
 use konsensus_storage::{ChannelOpenOperation, Storage, StorageError};
 
 /// What is left of a damaged payment record.
@@ -33,9 +33,11 @@ pub(super) fn is_retired(row: &ChannelOpenOperation) -> bool {
     row.request_hash == RETIRED
 }
 
-/// The payment records of this box that cannot be read.
-pub async fn list(storage: &dyn Storage) -> Result<Vec<DamagedPayment>, StorageError> {
-    let damaged = once::payments_in(storage).await?.damaged;
+/// The payment records of the box `me` that cannot be read, those of its messages too.
+pub async fn list(storage: &dyn Storage, me: &str) -> Result<Vec<DamagedPayment>, StorageError> {
+    let payments = once::payments_in(storage).await?;
+    let sent = storage.list_sent_payment_hashes(me).await?;
+    let damaged = payments.waiting(sent.unreadable);
     Ok(damaged
         .into_iter()
         .map(|row| {
@@ -56,18 +58,25 @@ pub async fn list(storage: &dyn Storage) -> Result<Vec<DamagedPayment>, StorageE
 /// Stop waiting for the damaged record `operation_id`. The box then no longer knows
 /// which invoice it was of, and could pay that one again. `false` if there is no
 /// damaged record with that id: one that can be read is never retired.
-pub async fn retire(storage: &dyn Storage, operation_id: &str) -> Result<bool, StorageError> {
-    let Some(damaged) = list(storage).await?.into_iter().find(|row| row.operation_id == operation_id) else {
+pub async fn retire(storage: &dyn Storage, me: &str, operation_id: &str) -> Result<bool, StorageError> {
+    let Some(mut damaged) = list(storage, me).await?.into_iter().find(|row| row.operation_id == operation_id) else {
         return Ok(false);
     };
+    if damaged.payment_hash.is_none() {
+        // A disk can fail at one time and not at the next.
+        if let Ok(Some(row)) = storage.get_channel_open_operation(operation_id).await {
+            damaged.payment_hash = super::direct::invoice_hash(&row);
+        }
+    }
     let mut note = ChannelOpenOperation::pending(operation_id.into(), RETIRED.into(), Vec::new());
     // If the invoice can still be read it stays used.
     note.request = serde_json::json!({"retired_at": note.updated_at, "payment_hash": damaged.payment_hash}).to_string().into_bytes();
     note.state = CHANNEL_OPEN_OPENED.into();
     note.last_error = Some("the record could not be read; retired by the owner".into());
     note.created_at = damaged.created_at.unwrap_or(note.created_at);
-    // A row whose id is damaged itself cannot be found by it, and is left where it is.
-    if !operation_id.starts_with(NOT_TEXT) {
+    // A row whose id is damaged itself, or not known, cannot be found by it, and is left
+    // where it is.
+    if !operation_id.starts_with(NOT_TEXT) && !operation_id.starts_with(PLACE) {
         match storage.retire_channel_open_operation(&kept_as(&note), &note).await {
             // It lies on a part of the disk that cannot be changed either.
             Err(error) if error.is_damaged_page() => {}

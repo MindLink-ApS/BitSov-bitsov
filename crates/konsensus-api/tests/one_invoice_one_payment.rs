@@ -675,12 +675,13 @@ async fn a_payment_only_the_wallet_knew_is_not_made_again_when_it_forgets() {
 #[tokio::test(start_paused = true)]
 async fn a_gift_and_an_admission_nobody_can_tell_the_end_of_end_as_unknown() {
     let _turn = TURN.lock().await;
-    // A first try, too, if the wallet has no record of it.
-    for (first, names_failure) in [(false, true), (false, false), (true, false)] {
+    // A first try, too, if the wallet has no record of it, also one that was sent by a
+    // version that did not claim invoices.
+    for (first, names_failure, unclaimed) in [(false, true, false), (false, false, false), (true, false, false), (true, false, true)] {
         let sent = if first { 1 } else { 2 };
         // An admission is found out by the sweep, or by the next send to that contact.
         for (payer, swept) in [(Payer::Sponsor, false), (Payer::Admission, true), (Payer::Admission, false), (Payer::Message, true)] {
-            let case = format!("{payer:?}, first try: {first}, the wallet names the first failure: {names_failure}, swept: {swept}");
+            let case = format!("{payer:?}, first try: {first}, without a claim: {unclaimed}, the wallet names the first failure: {names_failure}, swept: {swept}");
             let mut box_ = Pay::new(End::Failed).await;
             let blocks = Arc::new(Blocks::default());
             box_.mac.state = Arc::new(AppState { chain: blocks.clone(), ..(*box_.mac.state).clone() });
@@ -695,6 +696,15 @@ async fn a_gift_and_an_admission_nobody_can_tell_the_end_of_end_as_unknown() {
             assert_eq!(box_.sent(), sent, "{case}");
             *box_.wallet.known.lock().unwrap() = if names_failure { failure } else { Default::default() };
             *box_.wallet.end.lock().unwrap() = End::Settled;
+            let state = if unclaimed {
+                let hash = create_test_bolt11_for(PRICE, box_.preimage, "", 60).parse::<lightning_invoice::Bolt11Invoice>().unwrap().payment_hash().to_string();
+                assert!(state.storage.delete_pending_channel_open_operation(&format!("invoice:{hash}")).await.unwrap(), "{case}");
+                let state = Arc::new(AppState { message_runtime: Default::default(), ..(*state).clone() });
+                box_.mac.state = state.clone();
+                state
+            } else {
+                state
+            };
             let ask = |state: Arc<AppState>| {
                 let (token, body) = (token.clone(), body.clone());
                 async move {

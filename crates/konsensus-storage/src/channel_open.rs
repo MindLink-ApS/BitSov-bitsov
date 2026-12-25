@@ -78,10 +78,19 @@ pub struct DirectPayments {
     pub unreadable: Vec<DamagedRow>,
 }
 
+/// The payment hashes that sent messages name, and the rows that cannot be read.
+#[derive(Debug, Default)]
+pub struct SentPayments {
+    /// One can be there more than once.
+    pub hashes: Vec<String>,
+    pub unreadable: Vec<DamagedRow>,
+}
+
 /// What can still be read of a damaged row, for its owner to know it by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DamagedRow {
-    /// As it is stored, or [`DamagedRow::name`] if that is no text.
+    /// As it is stored, [`DamagedRow::name`] if that is no text, or
+    /// [`DamagedRow::place`] if it is not known.
     pub operation_id: String,
     /// Unix milliseconds.
     pub created_at: Option<i64>,
@@ -90,8 +99,17 @@ pub struct DamagedRow {
 
 /// What the name of a row begins with whose id is no text.
 pub const NOT_TEXT: &str = "hex:";
+/// What the name of rows begins with of which only their place in a table is known.
+pub const PLACE: &str = "rows:";
 
 impl DamagedRow {
+    /// The rows of `table` from `first` on, up to and with `last`: nothing of them can
+    /// be read, not even whether there is one.
+    pub fn place(table: &str, first: i64, last: Option<i64>) -> Self {
+        let last = last.map_or("end".into(), |last| last.to_string());
+        Self { operation_id: format!("{PLACE}{table}:{first}-{last}"), created_at: None, request: None }
+    }
+
     /// How a row is named whose id is stored as `id`: one that is not text any more by
     /// its bytes, so that it can be typed.
     pub fn name(id: Vec<u8>) -> String {

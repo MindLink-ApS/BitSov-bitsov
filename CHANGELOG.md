@@ -27,7 +27,8 @@ also live on the corresponding GitHub pre-release pages.
   be readable once; one that goes bad later stops nothing. A payment record that is
   damaged before that is shown by `konsensus repair payment-records` on the box, and
   retired with `--retire <ID> --confirm`; it is not deleted. That also holds for a
-  record whose id is damaged, or that lies on a part of the disk that cannot be read.
+  record whose id is damaged, or that lies on a part of the disk that cannot be read,
+  and for sent messages there.
   A box restored from its 24 words does not have these records. The wallet refuses an invoice it knows, also after a failure: ask for a
   new one.
 - A second try of a failed invoice whose answer is lost no longer shows as on its way
@@ -35,7 +36,7 @@ also live on the corresponding GitHub pre-release pages.
   `POST /payments/pay` answers `202` with `status: "unknown"` and
   `GET /payments/{payment_hash}` says `Unknown`. The invoice is still not paid again.
   A message, an admission and a sponsor gift end the same way, also at the first try if
-  the wallet has no record of it: what a budget or the purse held for them counts as
+  the wallet has no record of it, and if an earlier version sent it: what a budget or the purse held for them counts as
   spent and is no longer held.
 - A payment that failed, or an approval that was refused before anything was sent, is
   not told the end of a later payment of the same invoice.

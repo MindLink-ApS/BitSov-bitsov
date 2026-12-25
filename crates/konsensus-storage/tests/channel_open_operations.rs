@@ -167,7 +167,7 @@ async fn payments_on_record_are_found_for_an_invoice() {
             .await
             .unwrap();
     }
-    let mut hashes = db.list_sent_payment_hashes("me").await.unwrap();
+    let mut hashes = db.list_sent_payment_hashes("me").await.unwrap().hashes;
     hashes.sort();
     hashes.dedup();
     assert_eq!(hashes, ["e", "h", "m", "x"]);

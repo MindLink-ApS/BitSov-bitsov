@@ -581,7 +581,7 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         }
         Ok(read)
     }
-    async fn list_sent_payment_hashes(&self, sender: &str) -> Result<Vec<String>, StorageError> {
+    async fn list_sent_payment_hashes(&self, sender: &str) -> Result<crate::SentPayments, StorageError> {
         self.inner.list_sent_payment_hashes(sender).await
     }
     async fn sent_message_paid_with(&self, sender: &str, payment_hash: &str) -> Result<bool, StorageError> {
