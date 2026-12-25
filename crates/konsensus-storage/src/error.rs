@@ -82,4 +82,19 @@ impl StorageError {
             _ => false,
         }
     }
+
+    /// Whether the part of the database file that holds what was asked for cannot be
+    /// read: the disk fails there, or what is there makes no sense. Other parts of the
+    /// same file can be whole.
+    pub fn is_damaged_page(&self) -> bool {
+        // SQLITE_IOERR and SQLITE_CORRUPT, whatever their extended code says.
+        let page = |code: &str| code.parse::<u32>().is_ok_and(|code| matches!(code & 0xff, 10 | 11));
+        match self {
+            Self::Database(sqlx::Error::Database(error)) => {
+                error.try_downcast_ref::<sqlx::sqlite::SqliteError>().is_some()
+                    && error.code().is_some_and(|code| page(&code))
+            }
+            _ => false,
+        }
+    }
 }

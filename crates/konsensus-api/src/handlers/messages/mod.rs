@@ -25,6 +25,7 @@ use crate::state::AppState;
 
 pub(crate) mod caps;
 mod admission_journal;
+pub(crate) use admission_journal::write_whole;
 mod compose;
 pub(crate) mod operations;
 pub use operations::reconcile_operations;

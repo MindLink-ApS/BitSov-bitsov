@@ -60,6 +60,8 @@ struct Wallet {
     refused: AtomicUsize,
     /// Says nothing of any payment.
     mute: std::sync::atomic::AtomicBool,
+    /// Takes a payment on and says so, and fails it by the next time it is asked.
+    fails_later: std::sync::atomic::AtomicBool,
     /// Done when the box gets ready to hand a payment over.
     just_before: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
@@ -113,6 +115,10 @@ impl LightningProvider for Wallet {
             known.insert(hash.clone(), (amount, end));
         }
         drop(known);
+        if self.fails_later.load(Ordering::SeqCst) {
+            self.known.lock().unwrap().insert(hash.clone(), (amount, End::Failed));
+            return Ok(Self::details(&hash, amount, End::Open));
+        }
         match end {
             End::Unknown => Err(LightningError::Connection("answer lost".into())),
             end => Ok(Self::details(&hash, amount, end)),
@@ -244,7 +250,7 @@ fn introduction(port: u16) -> IntroductionSettings {
 impl Pay {
     async fn new(end: End) -> Self {
         let mut mac = Mac::new().await;
-        let wallet = Arc::new(Wallet { end: Mutex::new(end), sent: Default::default(), known: Default::default(), guards_itself: Default::default(), paying: Default::default(), refused: Default::default(), mute: Default::default(), just_before: Default::default() });
+        let wallet = Arc::new(Wallet { end: Mutex::new(end), sent: Default::default(), known: Default::default(), guards_itself: Default::default(), paying: Default::default(), refused: Default::default(), mute: Default::default(), fails_later: Default::default(), just_before: Default::default() });
         mac.state = Arc::new(AppState {
             lightning: wallet.clone(),
             storage: Arc::new(MemStorage::new()),
@@ -669,20 +675,24 @@ async fn a_payment_only_the_wallet_knew_is_not_made_again_when_it_forgets() {
 #[tokio::test(start_paused = true)]
 async fn a_gift_and_an_admission_nobody_can_tell_the_end_of_end_as_unknown() {
     let _turn = TURN.lock().await;
-    for names_failure in [true, false] {
+    // A first try, too, if the wallet has no record of it.
+    for (first, names_failure) in [(false, true), (false, false), (true, false)] {
+        let sent = if first { 1 } else { 2 };
         // An admission is found out by the sweep, or by the next send to that contact.
-        for (payer, swept) in [(Payer::Sponsor, false), (Payer::Admission, true), (Payer::Admission, false)] {
-            let case = format!("{payer:?}, the wallet names the first failure: {names_failure}, swept: {swept}");
+        for (payer, swept) in [(Payer::Sponsor, false), (Payer::Admission, true), (Payer::Admission, false), (Payer::Message, true)] {
+            let case = format!("{payer:?}, first try: {first}, the wallet names the first failure: {names_failure}, swept: {swept}");
             let mut box_ = Pay::new(End::Failed).await;
             let blocks = Arc::new(Blocks::default());
             box_.mac.state = Arc::new(AppState { chain: blocks.clone(), ..(*box_.mac.state).clone() });
-            box_.ready(Payer::Direct).await.go().await;
+            if !first {
+                box_.ready(Payer::Direct).await.go().await;
+            }
             // A gift is not tried while the wallet names a failure.
             let failure = std::mem::take(&mut *box_.wallet.known.lock().unwrap());
             *box_.wallet.end.lock().unwrap() = End::Unknown;
             let Ready::Go(state, token, path, body, _) = box_.ready(payer).await else { panic!("{case}") };
             local_owner::send(test_router(state.clone()), &token, "POST", &path, body.clone()).await;
-            assert_eq!(box_.sent(), 2, "{case}");
+            assert_eq!(box_.sent(), sent, "{case}");
             *box_.wallet.known.lock().unwrap() = if names_failure { failure } else { Default::default() };
             *box_.wallet.end.lock().unwrap() = End::Settled;
             let ask = |state: Arc<AppState>| {
@@ -719,7 +729,7 @@ async fn a_gift_and_an_admission_nobody_can_tell_the_end_of_end_as_unknown() {
                     said["error"].as_str().unwrap_or("").contains("counts as spent")
                 };
                 assert_eq!(told, over, "{case}, {passed} blocks: {said}");
-                assert_eq!(box_.sent(), 2, "{case}, {passed} blocks: {said}");
+                assert_eq!(box_.sent(), sent, "{case}, {passed} blocks: {said}");
             }
             let used = box_.ready(Payer::Direct).await.go().await;
             assert_eq!(used["reason"], "payment_invoice_used", "{case}: {used}");
@@ -730,8 +740,33 @@ async fn a_gift_and_an_admission_nobody_can_tell_the_end_of_end_as_unknown() {
                 let said = ask(state.clone()).await;
                 assert_eq!(said[0]["state"], "funded", "{case}: {said}");
             }
-            assert_eq!(box_.sent(), 2, "{case}");
+            assert_eq!(box_.sent(), sent, "{case}");
         }
+    }
+}
+
+/// A real wallet takes an admission on first and fails it later. The first send says so
+/// at once and holds nothing back, and the next one pays a new admission.
+#[tokio::test(start_paused = true)]
+async fn an_admission_that_fails_after_it_was_sent_ends_at_once() {
+    let _turn = TURN.lock().await;
+    for second_try in [false, true] {
+        let box_ = Pay::new(End::Failed).await;
+        if second_try {
+            box_.ready(Payer::Direct).await.go().await;
+        }
+        let before = box_.sent();
+        box_.wallet.fails_later.store(true, Ordering::SeqCst);
+        let Ready::Go(state, token, path, mut body, _) = box_.ready(Payer::Admission).await else { panic!() };
+        let begun = tokio::time::Instant::now();
+        let said = local_owner::send(test_router(state.clone()), &token, "POST", &path, body.clone()).await.1;
+        let error = said["error"].as_str().unwrap();
+        assert!(begun.elapsed() < std::time::Duration::from_secs(20), "{:?}: {said}", begun.elapsed());
+        assert!(error.contains("failed") && !error.contains("reserved") && !error.contains("in flight"), "{said}");
+        assert_eq!(box_.sent(), before + 1);
+        body["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+        let said = local_owner::send(test_router(state), &token, "POST", &path, body).await.1;
+        assert_eq!(box_.sent(), before + 2, "the next send pays a new one: {said}");
     }
 }
 

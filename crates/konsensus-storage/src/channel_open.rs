@@ -81,10 +81,22 @@ pub struct DirectPayments {
 /// What can still be read of a damaged row, for its owner to know it by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DamagedRow {
+    /// As it is stored, or [`DamagedRow::name`] if that is no text.
     pub operation_id: String,
     /// Unix milliseconds.
     pub created_at: Option<i64>,
     pub request: Option<Vec<u8>>,
+}
+
+/// What the name of a row begins with whose id is no text.
+pub const NOT_TEXT: &str = "hex:";
+
+impl DamagedRow {
+    /// How a row is named whose id is stored as `id`: one that is not text any more by
+    /// its bytes, so that it can be typed.
+    pub fn name(id: Vec<u8>) -> String {
+        String::from_utf8(id).unwrap_or_else(|e| format!("{NOT_TEXT}{}", hex::encode(e.as_bytes())))
+    }
 }
 
 macro_rules! direct_payments_from_rows {
@@ -99,8 +111,7 @@ macro_rules! direct_payments_from_rows {
                         Ok(op) => found.rows.push(op),
                         Err(_) => found.unreadable.push(DamagedRow {
                             operation_id: row.try_get("operation_id").unwrap_or_else(|_| {
-                                let id: Vec<u8> = row.try_get_unchecked("operation_id").unwrap_or_default();
-                                String::from_utf8_lossy(&id).into_owned()
+                                DamagedRow::name(row.try_get_unchecked("operation_id").unwrap_or_default())
                             }),
                             created_at: row.try_get("created_at").ok(),
                             request: row.try_get("request").ok(),
