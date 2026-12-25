@@ -97,3 +97,77 @@ async fn onchain_send_without_spendable_coins_is_not_dispatched() {
     assert!(node.list_payments().is_empty());
     node.stop().unwrap();
 }
+
+/// Someone else's address of every kind on `network`.
+fn addresses(network: bitcoin::Network) -> Vec<(&'static str, String)> {
+    use bitcoin::{key::Secp256k1, secp256k1::SecretKey, Address, CompressedPublicKey, PublicKey};
+    let secp = Secp256k1::new();
+    let key = SecretKey::from_slice(&[7; 32]).unwrap().public_key(&secp);
+    let compressed = CompressedPublicKey(key);
+    vec![
+        ("segwit", Address::p2wpkh(&compressed, network).to_string()),
+        ("taproot", Address::p2tr(&secp, key.x_only_public_key().0, None, network).to_string()),
+        ("base58 p2pkh", Address::p2pkh(PublicKey::new(key), network).to_string()),
+        ("base58 p2sh", Address::p2shwpkh(&compressed, network).to_string()),
+    ]
+}
+
+/// Not started, so an address that passes every check is refused last, as
+/// "not running": nothing here can reach a wallet send.
+async fn refusal_on(network: bitcoin::Network, address: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let mut builder = ldk_node::Builder::new();
+    builder.set_network(network);
+    builder.set_storage_dir_path(dir.path().to_str().unwrap().into());
+    builder.set_entropy_seed_bytes([46; 64]);
+    let provider = LdkProvider::from_node(Arc::new(builder.build().unwrap()));
+    match provider.send_onchain(address, 1000, None).await {
+        Err(LightningError::PaymentNotDispatched(reason)) => reason,
+        other => panic!("{address} on {network}: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_address_of_another_network_is_refused_with_its_reason() {
+    use bitcoin::Network::{Bitcoin, Regtest, Signet, Testnet};
+    for (from, on) in [(Bitcoin, Signet), (Bitcoin, Regtest), (Signet, Bitcoin), (Regtest, Bitcoin)] {
+        for (kind, address) in addresses(from) {
+            let reason = refusal_on(on, &address).await;
+            assert!(reason.contains("another Bitcoin network") && reason.contains(&format!("on {on}")), "{kind} {from} on {on}: {reason}");
+        }
+    }
+    // Every kind on its own network passes the address checks.
+    for network in [Bitcoin, Signet, Regtest] {
+        for (kind, address) in addresses(network) {
+            let reason = refusal_on(network, &address).await;
+            assert!(reason.contains("not running"), "{kind} on {network}: {reason}");
+        }
+    }
+    // Between test networks only `bcrt1` differs from `tb1`. Testnet and signet
+    // share it, and base58 is the same on all of them: those cannot be told apart.
+    for (kind, address) in addresses(Regtest) {
+        let reason = refusal_on(Signet, &address).await;
+        let told_apart = !kind.starts_with("base58");
+        assert_eq!(reason.contains("another Bitcoin network"), told_apart, "{kind} regtest on signet: {reason}");
+    }
+    for (kind, address) in addresses(Testnet) {
+        let reason = refusal_on(Signet, &address).await;
+        assert!(reason.contains("not running"), "{kind} testnet on signet: {reason}");
+    }
+}
+
+#[tokio::test]
+async fn a_misspelt_address_is_refused_and_an_upper_case_one_is_read() {
+    let [segwit, taproot, base58, _] = addresses(bitcoin::Network::Signet).try_into().unwrap();
+    let last_changed = |address: &str| {
+        let last = if address.ends_with('q') { 'p' } else { 'q' };
+        format!("{}{last}", &address[..address.len() - 1])
+    };
+    let mixed_case = format!("{}{}", &segwit.1[..10], segwit.1[10..].to_uppercase());
+    for wrong in [mixed_case, last_changed(&segwit.1), last_changed(&taproot.1), last_changed(&base58.1)] {
+        let reason = refusal_on(bitcoin::Network::Signet, &wrong).await;
+        assert!(reason.contains("invalid address"), "{wrong}: {reason}");
+    }
+    let reason = refusal_on(bitcoin::Network::Signet, &segwit.1.to_uppercase()).await;
+    assert!(reason.contains("not running"), "all upper case, as in a QR code: {reason}");
+}

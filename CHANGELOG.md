@@ -132,6 +132,10 @@ also live on the corresponding GitHub pre-release pages.
   warning and a count per payment; it never lets an invalid binding, another
   connection's answer or a different payee through. The owner decides when the
   switch is removed. `GET /api/v1/membrane` adds `invoice_payee` counts.
+- `POST /api/v1/payments/send-onchain` now refuses an address of another
+  Bitcoin network with the network this node is on. The wallet already refused
+  it, but only as an invalid address. Still `not_dispatched`. Testnet and
+  signet addresses look the same, so one is accepted on the other.
 - Route paid messages over private channel hops shared by settled contacts whose Lightning keys prove their identities, with bounded search and per-contact retries.
 - Add `docs/VERIFY-A-RELEASE.md`, a step-by-step guide for someone outside the
   project to check a node release: the signature and checksums, the signed tag,

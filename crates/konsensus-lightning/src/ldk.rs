@@ -2557,10 +2557,8 @@ impl LightningProvider for LdkProvider {
         amount_sats: u64,
         fee_rate_sat_per_vb: Option<f32>,
     ) -> Result<String, LightningError> {
-        use std::str::FromStr;
-        let addr = ldk_node::bitcoin::Address::from_str(address)
-            .map_err(|e| LightningError::PaymentNotDispatched(format!("invalid address: {e}")))?
-            .assume_checked();
+        // The wallet refuses another network too, but only as "invalid address".
+        let addr = crate::onchain::destination(address, self.node.config().network)?;
         // Track L0a (2026-04-30): the previous `r as u64` cast silently
         // floored fractional rates (`0.5 → 0`), producing transactions LDK
         // accepted but the network would not propagate. The shared validator
