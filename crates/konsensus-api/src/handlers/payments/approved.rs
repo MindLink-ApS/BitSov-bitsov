@@ -137,6 +137,11 @@ fn caller(view: &ApprovalView) -> direct::Caller {
     direct::Caller::Client(view.operation.client_id.clone())
 }
 
+/// The key of an approved payment in the ledger.
+fn ledger_key(view: &ApprovalView) -> String {
+    caller(view).key(ROUTE, &view.operation.op_id)
+}
+
 /// Ends the attempt however its task ends.
 struct Attempt(Arc<PairingService>, String);
 impl Drop for Attempt {
@@ -236,14 +241,18 @@ async fn proven_outcome(
         Some(direct::Outcome::Failed) => return (Some(PaymentState::Failed), false),
         Some(direct::Outcome::Unknown(_)) | None => {}
     }
+    // The wallet was not asked: what it says of the invoice is of another payment.
+    if !payment.started {
+        return (Some(PaymentState::Failed), false);
+    }
     // No final ledger entry: the wallet may know more.
-    match ask_wallet(state, &terms.payment_hash).await {
+    match ask_wallet(state, &terms.payment_hash, &ledger_key(&view)).await {
         WalletSays::Over(d) if d.status == PaymentStatus::Settled => (Some(settled(d.amount_msat, d.fee_msat)), false),
         WalletSays::Over(_) => (Some(PaymentState::Failed), false),
         WalletSays::Open | WalletSays::Nothing => (None, false),
-        // Never asked, or refused just now before anything was sent.
+        // Refused just now before anything was sent.
         WalletSays::NotKnown => {
-            let never_sent = !payment.started || (just_tried && recorded.is_none());
+            let never_sent = just_tried && recorded.is_none();
             (never_sent.then_some(PaymentState::Failed), true)
         }
     }
@@ -322,9 +331,9 @@ enum WalletSays {
     Nothing,
 }
 
-async fn ask_wallet(state: &AppState, payment_hash: &str) -> WalletSays {
+async fn ask_wallet(state: &AppState, payment_hash: &str, key: &str) -> WalletSays {
     use konsensus_core::traits::lightning::LightningError;
-    let answer = tokio::time::timeout(WALLET_ANSWER, super::once::status_or_unclear(state, payment_hash));
+    let answer = tokio::time::timeout(WALLET_ANSWER, super::once::status_or_unclear(state, payment_hash, Some(super::once::Payer::Direct(key))));
     match answer.await {
         Ok(Ok((details, _))) if details.direction != PaymentDirection::Outgoing => WalletSays::NotKnown,
         // Nobody can tell: it ends as unknown like one the wallet has lost.
@@ -429,7 +438,7 @@ pub(crate) async fn result(state: &Arc<AppState>, payment: &ApprovedPayment) -> 
         // The ledger has no final entry; the record knows that it settled.
         _ if matches!(payment.outcome, PaymentState::Settled { .. }) => {
             body["status"] = direct::STATUS_SETTLED.into();
-            if let Some(details) = direct::terminal_outgoing(state, &hash).await {
+            if let Some(details) = direct::terminal_outgoing(state, &hash, &ledger_key(&view)).await {
                 body["preimage"] = details.preimage.unwrap_or_default().into();
             }
             (StatusCode::OK, body)

@@ -885,7 +885,7 @@ async fn reconcile(
     let hash = &snapshot.candidate.as_ref().ok_or_else(|| ApiError::Internal("candidate".into()))?.payment_hash;
     // A lookup error says nothing definitive about dispatch, even if a
     // backend happens to reuse a pre-dispatch error variant here.
-    let details = super::payments::once::status(&state, hash).await
+    let details = super::payments::once::status(&state, hash, super::payments::once::Payer::Sponsor(&intro_id)).await
         .map_err(|e| LightningError::Backend(e.to_string()));
     // Re-read under lock: another reconciliation or the original approval
     // may have completed while the backend was awaited.

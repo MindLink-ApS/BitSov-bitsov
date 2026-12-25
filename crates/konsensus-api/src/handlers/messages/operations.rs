@@ -2073,7 +2073,7 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
             }
         }
         let details = match &op.admission_payment_hash {
-            Some(hash) => once::status(state, hash).await.ok(),
+            Some(hash) => once::status(state, hash, once::Payer::Admission(None)).await.ok(),
             None => None,
         };
         if let Some(details) = details.filter(|d| {
@@ -2156,7 +2156,7 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
         _ => match &op.payment_hash {
             Some(hash) => {
                 ldk_fee_evidence = state.lightning_backend == "ldk";
-                once::status(state, hash).await.ok()
+                once::status(state, hash, once::Payer::Message).await.ok()
             },
             None => None,
         },
@@ -2297,7 +2297,7 @@ async fn resolve_pending_readmission(state: &AppState, op: &mut OutboxOperation)
             .ok_or_else(|| storage("missing operation"))?;
         return Ok(recovery(op)?.admission_pending);
     }
-    let Ok(details) = once::status(state, &hash).await else { return Ok(true) };
+    let Ok(details) = once::status(state, &hash, once::Payer::Admission(None)).await else { return Ok(true) };
     if !record_admission_outcome(state, op, &mut data, &details) {
         return Ok(true);
     }

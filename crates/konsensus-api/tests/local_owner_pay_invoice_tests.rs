@@ -1218,7 +1218,8 @@ async fn an_approved_payment_nobody_can_tell_the_end_of_ends_as_unknown() {
     let hash = op["payment"]["payment_hash"].as_str().unwrap().to_owned();
     let storage = home.mac.state.storage.clone();
     let claim = storage.get_channel_open_operation(&format!("invoice:{hash}")).await.unwrap().unwrap();
-    let holder = json!({"attempt": "stopped", "by": "message", "phase": "again_sent"}).to_string();
+    let by = String::from_utf8(claim.request.clone()).unwrap();
+    let holder = json!({"attempt": "stopped", "by": by, "phase": "again_sent"}).to_string();
     assert!(storage.record_channel_open_outcome(&claim, "pending", Some(holder.as_bytes()), None).await.unwrap());
     home.wallet.known.lock().unwrap().insert(hash, (PRICE, PaymentStatus::Failed));
     home.wallet.set(Mode::Settles);
@@ -1332,6 +1333,69 @@ async fn an_invoice_paid_without_an_answer_is_not_approved() {
     let (_, body) = home.owner_pays(&invoice, "fourth").await;
     assert_eq!(body["reason"], "payment_already_made", "{body}");
     assert_eq!(home.wallet.sent(), 2);
+}
+
+/// A payment that failed is told so also when another one of the same invoice came
+/// after it: never the end of that one, however it ended.
+#[tokio::test]
+async fn a_failed_payment_is_not_told_the_end_of_the_next_one() {
+    for next in [Mode::Settles, Mode::Held, Mode::AnswerLost] {
+        let mut home = Home::new().await;
+        let invoice = home.invoice(PRICE).await;
+        // Three tries. The first two are still open for the box when they fail.
+        let (_, op) = home.ask(&invoice, None).await;
+        home.wallet.set(Mode::Held);
+        home.owner_pays(&invoice, "first").await;
+        home.wallet.finish(PaymentStatus::Failed);
+        let (status, body) = home.mac.approve(&op).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        home.wallet.finish(PaymentStatus::Failed);
+        home.wallet.set(next);
+        home.owner_pays(&invoice, "third").await;
+        assert_eq!(home.wallet.sent(), 3);
+        if next == Mode::AnswerLost {
+            // It ends as unknown, which is not the end of the others.
+            home.wallet.known.lock().unwrap().values_mut().for_each(|known| known.1 = PaymentStatus::Failed);
+            home.tip.store(TIP + 2_016, Ordering::SeqCst);
+            assert_eq!(home.owner_pays(&invoice, "third").await.1["status"], "unknown");
+        }
+        home.restart();
+        let (status, body) = home.owner_pays(&invoice, "first").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(home.read(&op).await["status"], "failed");
+        assert_eq!(home.outcome(&op), PaymentState::Failed);
+        let third = if next == Mode::Settles { "settled" } else if next == Mode::Held { "in_flight" } else { "unknown" };
+        assert_eq!(home.owner_pays(&invoice, "third").await.1["status"], third);
+        assert_eq!(home.wallet.sent(), 3);
+    }
+}
+
+/// An approval that was refused because another payment of its invoice came first
+/// never asked the wallet: it has failed, whatever becomes of the other one.
+#[tokio::test]
+async fn an_approval_that_came_second_is_not_told_the_end_of_the_first() {
+    let home = Home::new().await;
+    home.watch();
+    let invoice = home.invoice(PRICE).await;
+    let (_, op) = home.ask(&invoice, None).await;
+    let hash = op["payment"]["payment_hash"].as_str().unwrap().to_owned();
+    home.wallet.hold.store(true, Ordering::SeqCst);
+    home.wallet.set(Mode::Held);
+    let between = async {
+        home.wallet.held.notified().await;
+        // Stands in for one that looked just before the approval was on record.
+        home.wallet.known.lock().unwrap().insert(hash.clone(), (PRICE, PaymentStatus::Failed));
+        *home.wallet.watch.lock().unwrap() = None;
+        assert_eq!(home.owner_pays(&invoice, "first").await.0, StatusCode::ACCEPTED);
+        home.wallet.go_on.notify_one();
+    };
+    let ((status, body), ()) = tokio::join!(home.mac.approve(&op), between);
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(home.wallet.sent(), 1);
+    assert_eq!(home.outcome(&op), PaymentState::Failed);
+    home.wallet.finish(PaymentStatus::Settled);
+    assert_eq!(home.read(&op).await["status"], "failed");
+    assert_eq!(home.owner_pays(&invoice, "first").await.1["status"], "settled");
 }
 
 /// Two requests for one invoice at the same moment, by two routes: one payment.

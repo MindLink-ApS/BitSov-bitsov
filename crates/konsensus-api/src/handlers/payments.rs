@@ -180,8 +180,8 @@ async fn payment_status(
     Path(hash): Path<String>,
 ) -> Result<Json<PaymentStatusResponse>, ApiError> {
     // Not "failed" while a second try of the invoice may have paid.
-    let (details, unclear) = once::status_or_unclear(&state, &hash).await.map_err(ApiError::from)?;
-    let lost = unclear && once::is_lost(&state, &hash).await;
+    let (details, unclear) = once::status_or_unclear(&state, &hash, None).await.map_err(ApiError::from)?;
+    let lost = unclear && once::is_lost(&state, &hash, None).await;
 
     let liquidity = state
         .lightning

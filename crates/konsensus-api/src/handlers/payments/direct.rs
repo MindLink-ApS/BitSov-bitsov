@@ -26,7 +26,7 @@
 //! binding, insertion time and state): a refusal that freed the id and a new
 //! request that reused it can never receive an earlier request's receipt.
 
-use super::fee_paid_msat;
+use super::{fee_paid_msat, once::Payer};
 use crate::handlers::messages::{SettlementPoll, SettlementUpdates};
 use crate::{error::ApiError, metered::Debit, state::AppState};
 use axum::{http::StatusCode, Json};
@@ -165,6 +165,10 @@ impl Caller {
             Self::Client(id) => format!("client:{id}"),
         }
     }
+    /// The ledger key of this caller's request.
+    pub(super) fn key(&self, route: &str, request_id: &str) -> String {
+        format!("{route}:{}:{request_id}", self.scope())
+    }
     /// The narrower answer for an invoice this client's own grant paid.
     fn same_grant_paid(&self, state: &AppState, payment_hash: &str) -> Option<ApiError> {
         let Self::Client(id) = self else { return None };
@@ -293,7 +297,7 @@ where
     let scope = caller.scope();
     let ident = Ident {
         route,
-        key: format!("{route}:{scope}:{request_id}"),
+        key: caller.key(route, &request_id),
         request_id,
     };
     // Saved receipts answer even while the wallet is not money-ready.
@@ -318,7 +322,7 @@ where
     // has, and claimed, before another payment can look.
     let (mut claim, mut turn) = (None, None);
     if let Some(invoice) = op.payment_hash.as_deref() {
-        match super::once::take(state, invoice, super::once::Payer::Direct(&ident.key)).await {
+        match super::once::take(state, invoice, Payer::Direct(&ident.key)).await {
             Ok((claimed, held)) => (claim, turn) = (Some(claimed), Some(held)),
             Err(refused) => {
                 // The same request, at the same moment, was first: this one is
@@ -450,7 +454,7 @@ pub(super) async fn recorded(
     let scope = caller.scope();
     let ident = Ident {
         route,
-        key: format!("{route}:{scope}:{request_id}"),
+        key: caller.key(route, request_id),
         request_id: request_id.into(),
     };
     let read = || state.storage.get_channel_open_operation(&ident.key);
@@ -516,7 +520,7 @@ async fn replay(
         (_, _) => DirectPaymentResponse::in_flight(ident, op),
     };
     if !template.payment_hash.is_empty() {
-        if let Some(details) = terminal_outgoing(state, &template.payment_hash).await {
+        if let Some(details) = terminal_outgoing(state, &template.payment_hash, &row.operation_id).await {
             return conclude(state, ident, op, &row, details, true).await;
         }
     }
@@ -542,7 +546,7 @@ async fn is_unknown(state: &AppState, row: &ChannelOpenOperation, body: &DirectP
     if body.status == STATUS_UNKNOWN {
         return true;
     }
-    if !row.operation_id.starts_with("pay:") || !super::once::is_lost(state, &body.payment_hash).await {
+    if !row.operation_id.starts_with("pay:") || !super::once::is_lost(state, &body.payment_hash, Some(Payer::Direct(&row.operation_id))).await {
         return false;
     }
     let body = DirectPaymentResponse { status: STATUS_UNKNOWN.into(), ..body.clone() };
@@ -719,13 +723,13 @@ async fn settle_briefly(
     }
 }
 
-/// The backend's final word on an outgoing payment, if it has one. An
+/// The final word on the payment under the ledger key `key`, if there is one. An
 /// incoming record under the same hash (a self-payment's invoice, or someone
 /// else paying it) is not proof that this payment settled.
-pub(super) async fn terminal_outgoing(state: &AppState, payment_hash: &str) -> Option<PaymentDetails> {
+pub(super) async fn terminal_outgoing(state: &AppState, payment_hash: &str, key: &str) -> Option<PaymentDetails> {
     let details = tokio::time::timeout(
         STATUS_READ_TIMEOUT,
-        super::once::status(state, payment_hash),
+        super::once::status(state, payment_hash, Payer::Direct(key)),
     )
     .await
     .ok()?

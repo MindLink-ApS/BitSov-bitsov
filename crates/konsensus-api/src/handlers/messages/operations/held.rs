@@ -405,7 +405,7 @@ pub(super) async fn rehold_if_unpaid(state: &AppState, op: &mut OutboxOperation)
         let unpaid = if op.settled_msat != 0 || data.admission_pending || data.envelope_ready {
             false
         } else {
-            match crate::handlers::payments::once::status(state, &hash).await {
+            match crate::handlers::payments::once::status(state, &hash, crate::handlers::payments::once::Payer::Message).await {
                 Ok(details) if details.payment_hash == hash
                     && details.amount_msat == data.expected_msat
                     && details.direction == PaymentDirection::Outgoing =>
