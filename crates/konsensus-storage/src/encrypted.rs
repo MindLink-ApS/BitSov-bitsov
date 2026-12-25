@@ -581,8 +581,8 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         }
         Ok(read)
     }
-    async fn is_payment_index_damaged(&self) -> Result<bool, StorageError> {
-        self.inner.is_payment_index_damaged().await
+    async fn payment_index(&self) -> Result<crate::LedgerIndex, StorageError> {
+        self.inner.payment_index().await
     }
     async fn try_channel_open_operation(&self, id: &str) -> Result<(), StorageError> {
         self.inner.try_channel_open_operation(id).await

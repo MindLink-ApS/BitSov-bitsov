@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use konsensus_api::handlers::payments::damaged::{self, DamagedPayment, NewInvoices};
-use konsensus_storage::Storage;
+use konsensus_storage::{LedgerIndex, Storage};
 
 pub async fn cmd_payment_records(
     config_path: &Path,
@@ -21,22 +21,36 @@ pub async fn cmd_payment_records(
 async fn payment_records(storage: &dyn Storage, me: &str, retire: Option<&str>, confirm: bool) -> Result<String> {
     let rows = damaged::list(storage, me).await.context("the payment records could not be read at all")?;
     let Some(id) = retire else {
-        let index = storage.is_payment_index_damaged().await?;
         let mut more = String::new();
-        if index {
-            more.push_str(
-                "\n\nThe index of the payment records is damaged. \
-                 Repair it before you pay more invoices: the box could overlook a record.",
-            );
+        match storage.payment_index().await? {
+            LedgerIndex::Whole => {}
+            LedgerIndex::Damaged => more.push_str(
+                "\n\nThe index of the payment records is damaged. Repair it before you pay more invoices.",
+            ),
+            LedgerIndex::Disagrees => more.push_str(
+                "\n\nThe payment records and their index do not agree, and nobody can tell which of them is \
+                 right: the box could overlook a record. Do not repair the index: that keeps only what the \
+                 records say.",
+            ),
         }
-        let refused = match damaged::new_invoices(storage).await? {
-            NewInvoices::All => "",
-            NewInvoices::Some => " Some invoices cannot be paid until the database is repaired.",
-            NewInvoices::None => " No invoice can be paid until the database is repaired.",
+        let some = "\n\nNew payment records cannot be written everywhere, because the database is damaged where \
+                    they go. Some invoices cannot be paid until the database is repaired.";
+        let tried = match damaged::new_invoices(storage).await {
+            Ok(NewInvoices::All) => damaged::write_down(storage).await.map(|()| ""),
+            Ok(NewInvoices::Some) => Ok(some),
+            Ok(NewInvoices::None) => Ok(
+                "\n\nNew payment records cannot be written, because the database is damaged where they go. \
+                 No invoice can be paid until the database is repaired.",
+            ),
+            Err(error) => Err(error),
         };
-        if !refused.is_empty() {
-            more.push_str("\n\nNew payment records cannot be written everywhere, because the database is damaged where they go.");
-            more.push_str(refused);
+        match tried {
+            Ok(said) => more.push_str(said),
+            Err(error) if error.is_corrupt_page() => more.push_str(some),
+            Err(error) => more.push_str(&format!(
+                "\n\nNew payment records cannot be written now. While that is so, no invoice can be paid. \
+                 Look at the disk first. The reason: {error}"
+            )),
         }
         if !more.is_empty() {
             more.push_str("\n\ndocs/v2/OWNER-APPROVALS.md says what can be done.");
@@ -151,19 +165,72 @@ mod tests {
     }
 
     /// The index over the records is damaged and the records are whole: that is said,
-    /// with where to read how it is repaired. Also where the database does not notice
-    /// it by itself.
+    /// with where to read how it is repaired.
     #[tokio::test]
     async fn a_damaged_index_is_named() {
-        let unseen = |page: &mut [u8]| {
+        let shown = shown_after(10, |page| page[..100].fill(0)).await;
+        for words in ["The index", "is damaged", "OWNER-APPROVALS.md"] {
+            assert!(shown.contains(words), "{words}: {shown}");
+        }
+    }
+
+    /// An id that is changed in the index or in its row, which the database does not
+    /// notice: nobody can tell which of them is right, and the repair keeps the row.
+    #[tokio::test]
+    async fn an_index_that_says_something_else_is_not_to_be_repaired() {
+        let change = |page: &mut [u8]| {
             let at = page.windows(11).position(|w| w == b"invoice:one").unwrap();
             page[at + 10] ^= 1;
         };
-        for shown in [shown_after(10, |page| page[..100].fill(0)).await, shown_after(10, unseen).await] {
-            for words in ["The index", "is damaged", "OWNER-APPROVALS.md"] {
-                assert!(shown.contains(words), "{words}: {shown}");
+        for kind in [10, 13] {
+            let shown = shown_after(kind, change).await;
+            for words in ["do not agree", "Do not repair", "OWNER-APPROVALS.md"] {
+                assert!(shown.contains(words), "{kind}: {words}: {shown}");
             }
         }
+    }
+
+    /// Everything can be read, and nothing can be written any more.
+    #[tokio::test]
+    async fn a_disk_that_takes_no_writes_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("box.db");
+        let storage = SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+        let op = ChannelOpenOperation::pending("invoice:one".into(), String::new(), Vec::new());
+        assert!(storage.insert_channel_open_operation(&op).await.unwrap());
+        for _ in 0..2 {
+            assert_eq!(payment_records(&storage, "me", None, false).await.unwrap(), "Every payment record can be read.");
+        }
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channel_open_operations").fetch_one(storage.pool()).await.unwrap();
+        assert_eq!(rows, 1);
+        stop_writes(&path);
+        let shown = payment_records(&storage, "me", None, false).await.unwrap();
+        for words in ["New payment records cannot be written", "no invoice can be paid", "OWNER-APPROVALS.md"] {
+            assert!(shown.contains(words), "{words}: {shown}");
+        }
+    }
+
+    /// From now on the disk refuses every write to the database at `path`, as one does that
+    /// went read-only under a running box: what is open can still be read.
+    fn stop_writes(path: &std::path::Path) {
+        use std::os::fd::{AsRawFd as _, BorrowedFd};
+        use std::os::unix::fs::MetadataExt as _;
+        let log = std::fs::File::open(format!("{}-wal", path.display())).unwrap();
+        let is = log.metadata().map(|m| (m.dev(), m.ino())).unwrap();
+        let mut stopped = 0;
+        for fd in (0..4_096).filter(|fd| *fd != log.as_raw_fd()) {
+            // SAFETY: only looked at, and one that is not open is an error.
+            if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+                continue;
+            }
+            let Ok(open) = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned() else { continue };
+            if std::fs::File::from(open).metadata().is_ok_and(|m| (m.dev(), m.ino()) == is) {
+                // SAFETY: both are open, and this file belongs to this test alone.
+                assert!(unsafe { libc::dup2(log.as_raw_fd(), fd) } >= 0);
+                stopped += 1;
+            }
+        }
+        assert!(stopped > 0);
     }
 
     /// The rows that are there can lie elsewhere: what is said is that none can be

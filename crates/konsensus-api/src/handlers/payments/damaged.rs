@@ -34,11 +34,13 @@ pub enum NewInvoices {
     None,
 }
 
-/// Tried with ids from all over the range of payment hashes. Nothing is written.
+/// Tried with ids from all over the range of payment hashes, none of which a payment can
+/// have. Nothing is written, so a disk that takes no writes is not noticed: see
+/// [`write_down`].
 pub async fn new_invoices(storage: &dyn Storage) -> Result<NewInvoices, StorageError> {
     let mut refused = 0;
     for first in ["0", "4", "8", "c"] {
-        match storage.try_channel_open_operation(&once::claim_key(&format!("{first:0<64}"))).await {
+        match storage.try_channel_open_operation(&once::claim_key(&format!("{first:0<64}~"))).await {
             Err(error) if error.is_damaged_page() => refused += 1,
             tried => tried?,
         }
@@ -48,6 +50,14 @@ pub async fn new_invoices(storage: &dyn Storage) -> Result<NewInvoices, StorageE
         4 => NewInvoices::None,
         _ => NewInvoices::Some,
     })
+}
+
+/// Write a row down that stands for no payment, and delete it again.
+pub async fn write_down(storage: &dyn Storage) -> Result<(), StorageError> {
+    let row = ChannelOpenOperation::pending("try:payment-records".into(), String::new(), Vec::new());
+    // One is there if an earlier try was stopped: deleting it is a write too.
+    storage.insert_channel_open_operation(&row).await?;
+    storage.delete_pending_channel_open_operation(&row.operation_id).await.map(drop)
 }
 
 const RETIRED: &str = "retired";
