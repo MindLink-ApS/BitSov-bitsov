@@ -77,12 +77,30 @@ struct Greedy {
     arrived: Mutex<Vec<MessageId>>,
     /// Both ends' sessions while they are strangers: the entry fee opens one.
     stranger: Mutex<Option<[Arc<SessionManager>; 2]>>,
+    /// Every invoice asked of it, admission or message.
+    invoices: AtomicU64,
+    /// Our session with it is gone once it gets the frame named here.
+    drop_session: Mutex<Option<(DropAt, Arc<SessionManager>)>>,
+}
+
+/// The frame a session goes away with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DropAt {
+    PriceQuery,
+    Invoice,
 }
 
 impl Greedy {
     fn reconnect(&self) {
         *self.generation.lock().unwrap() = Instant::now();
         self.admitted.lock().unwrap().clear();
+    }
+
+    async fn lose_session(&self, to: &NodeId, at: DropAt) {
+        let lost = self.drop_session.lock().unwrap().take_if(|(when, _)| *when == at);
+        if let Some((_, sessions)) = lost {
+            assert!(sessions.remove_session(to).await, "a session to lose at {at:?}");
+        }
     }
 }
 
@@ -142,6 +160,7 @@ impl MessageTransport for Greedy {
     async fn send_raw_frame(&self, to: &NodeId, bytes: &[u8]) -> Result<(), TransportError> {
         let (request_id, purpose, amount_msat) = match Frame::from_bytes(bytes).unwrap() {
             Frame::PriceQuery { kind } => {
+                self.lose_session(to, DropAt::PriceQuery).await;
                 let listed = self.listed_msat.load(Ordering::SeqCst);
                 self.prices.update_kind_price(*to, kind, listed, TIP).await;
                 return Ok(());
@@ -155,6 +174,8 @@ impl MessageTransport for Greedy {
             Frame::RequestInvoice { request_id, purpose, amount_msat } => (request_id, purpose, amount_msat),
             _ => return Ok(()),
         };
+        self.invoices.fetch_add(1, Ordering::SeqCst);
+        self.lose_session(to, DropAt::Invoice).await;
         let admission = purpose.starts_with("konsensus:admission");
         let refusal = if admission {
             None
@@ -240,6 +261,8 @@ async fn net_with(admission_msat: u64, stranger: bool) -> Net {
         lose_proof: AtomicBool::new(false),
         arrived: Mutex::default(),
         stranger: Mutex::new(strangers),
+        invoices: AtomicU64::new(0),
+        drop_session: Mutex::new(None),
     });
     let mutable = Arc::get_mut(&mut state).unwrap();
     mutable.transport = greedy.clone();
@@ -249,8 +272,12 @@ async fn net_with(admission_msat: u64, stranger: bool) -> Net {
 
 impl Net {
     async fn post(&self, uri: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+        self.request("POST", uri, body).await
+    }
+
+    async fn request(&self, method: &str, uri: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
         let request = Request::builder()
-            .method("POST")
+            .method(method)
             .uri(uri)
             .header("authorization", common::auth_header(&self.state))
             .header("content-type", "application/json")
@@ -581,6 +608,119 @@ async fn porch_traffic_buys_no_entry_fee_before_it_is_paid() {
                 assert_eq!(net.spent().await, 0, "kind {kind}, stranger {stranger}, {cap:?}: {body}");
                 assert_eq!((status, &body["reason"]), (409, &reason.into()), "kind {kind}, {cap:?}: {body}");
             }
+        }
+    }
+}
+
+/// A call block to a node there is no session with is refused before anything is
+/// asked or paid, whatever total it names: a call never pays a first contact.
+#[tokio::test]
+async fn a_capped_call_block_without_a_session_is_refused_before_any_payment() {
+    for cap in [None, Some(BOUND_MSAT), Some(1_000_000)] {
+        let net = net_with(40_000, true).await;
+        let block = plaintext_of(&net, KIND_CALL_BLOCK).await;
+        let id = new_id();
+        let caps = serde_json::json!({ "max_total_msat": cap });
+        let (status, body) = net.compose(&id, KIND_CALL_BLOCK, &block, caps).await;
+        assert_eq!((status, &body["reason"]), (400, &"call_needs_contact".into()), "{cap:?}: {body}");
+        assert_eq!(net.greedy.invoices.load(Ordering::SeqCst), 0, "{cap:?}: no invoice is asked: {body}");
+        assert!(net.payer.list_payments(10).await.unwrap().is_empty(), "{cap:?}: nothing is paid: {body}");
+        assert!(net.greedy.arrived.lock().unwrap().is_empty(), "{cap:?}: {body}");
+        let op = net.state.storage.get_outbox_operation(&id).await.unwrap().expect("journaled");
+        assert_eq!((op.settled_msat, op.payment_hash, op.admission_payment_hash), (0, None, None), "{cap:?}: {body}");
+    }
+}
+
+/// The session goes away while the block is being sent: the block costs its own
+/// price or nothing, never an entry fee.
+#[tokio::test]
+async fn a_call_block_whose_session_drops_mid_send_buys_no_entry_fee() {
+    for (at, is_admitted, invoices, spent, status) in [
+        // Before it is encrypted: nothing is asked.
+        (DropAt::PriceQuery, true, 0, 0, 400),
+        (DropAt::PriceQuery, false, 0, 0, 400),
+        // As its invoice is asked: refused where the connection is not admitted.
+        (DropAt::Invoice, false, 1, 0, 409),
+        (DropAt::Invoice, true, 1, LISTED_MSAT, 200),
+    ] {
+        for cap in [None, Some(BOUND_MSAT)] {
+            let net = if is_admitted { admitted(40_000).await } else { net(40_000).await };
+            let block = plaintext_of(&net, KIND_CALL_BLOCK).await;
+            *net.greedy.drop_session.lock().unwrap() = Some((at, net.state.session_manager.clone()));
+            let caps = serde_json::json!({ "max_total_msat": cap });
+            let (code, body) = net.compose(&new_id(), KIND_CALL_BLOCK, &block, caps).await;
+            let case = format!("{at:?}, admitted {is_admitted}, {cap:?}: {body}");
+            assert!(net.greedy.drop_session.lock().unwrap().is_none(), "the session was lost, {case}");
+            assert!(!net.state.session_manager.has_session(&net.greedy.peer).await, "{case}");
+            assert_eq!(net.spent().await, spent, "{case}");
+            assert_eq!((code, net.greedy.invoices.load(Ordering::SeqCst)), (status, invoices), "{case}");
+        }
+    }
+}
+
+/// One total covers an event for all its attendees. What is left after each falls by
+/// the entry fee, the message and the routing ceilings of both: 12,000 here, not 7,000.
+#[tokio::test]
+async fn the_total_of_a_calendar_event_counts_entry_fees_and_their_routing_ceilings() {
+    let one = LISTED_MSAT + 1_000 + 2 * FEE_MSAT;
+    let message = LISTED_MSAT + FEE_MSAT;
+    // Which attendees are admitted already (the others ask an entry fee), the total,
+    // how many are paid, and what is spent.
+    let cases: [(&[bool], u64, usize, u64); 7] = [
+        // 5,000 is left after the first, and a message is 6,000.
+        (&[false, true], 17_000, 1, 2_000),
+        (&[false, true], one + message - 1, 1, 2_000),
+        (&[false, true], one + message, 2, 3_000),
+        (&[false, false], 2 * one - 1, 1, 2_000),
+        (&[false, false], 2 * one, 2, 4_000),
+        (&[false, false, true], 2 * one + message - 1, 2, 4_000),
+        (&[false, false, true], 2 * one + message, 3, 5_000),
+    ];
+    for method in ["POST", "PUT"] {
+        for (admitted, cap, paid, spent) in cases {
+            let net = net(1_000).await;
+            net.greedy.quoted_msat.store(LISTED_MSAT, Ordering::SeqCst);
+            let mut attendees = vec![net.greedy.peer];
+            for words in [
+                "legal winner thank year wave sausage worth useful legal winner thank yellow",
+                "letter advice cage absurd amount doctor acoustic avoid letter advice cage above",
+            ] {
+                attendees.push(common::setup_e2ee_session_with_mnemonic(&net.state.session_manager, words).await);
+            }
+            attendees.truncate(admitted.len());
+            for (attendee, _) in attendees.iter().zip(admitted).filter(|(_, admitted)| **admitted) {
+                net.greedy.admitted.lock().unwrap().insert(*attendee);
+            }
+            let names: Vec<_> = attendees.iter().map(NodeId::to_hex).collect();
+            let (uri, body) = if method == "POST" {
+                ("/api/v1/calendar/events", serde_json::json!({
+                    "title": "Standup", "start": 1_700_000_000_000_u64, "end": 1_700_003_600_000_u64,
+                    "tz": "UTC", "attendees": names, "max_total_msat": cap,
+                }))
+            } else {
+                net.state.storage.store_calendar_event(&konsensus_storage::calendar::CalendarEventRecord {
+                    id: "standup".into(), message_id: None, organizer: net.greedy.ours.to_hex(),
+                    title: "Standup".into(), description: None,
+                    start_ms: 1_700_000_000_000, end_ms: 1_700_003_600_000, tz: "UTC".into(), location: None,
+                    attendees_json: serde_json::to_string(&names).unwrap(), recurrence_json: None,
+                    color: None, created_at: String::new(), parent_id: None,
+                }).await.unwrap();
+                ("/api/v1/calendar/events/standup", serde_json::json!({ "title": "Later", "max_total_msat": cap }))
+            };
+            let (status, body) = net.request(method, uri, body).await;
+            let case = format!("{method}, admitted {admitted:?}, {cap}: {body}");
+            assert_eq!(status, 200, "{case}");
+            assert_eq!(net.spent().await, spent, "{case}");
+            assert_eq!(body["amount_msat"], spent, "{case}");
+            assert_eq!(body["delivered_to"].as_array().unwrap().len(), paid, "{case}");
+            assert_eq!(net.greedy.arrived.lock().unwrap().len(), paid, "{case}");
+            assert_eq!(body["failures"].as_array().unwrap().len(), attendees.len() - paid, "{case}");
+            for failure in body["failures"].as_array().unwrap() {
+                assert_eq!((&failure["payment"], &failure["amount_msat"]), (&"refused".into(), &0.into()), "{case}");
+            }
+            // What was authorized, routing ceilings included, stays within the total.
+            let ceilings = body["max_routing_fee_msat"].as_u64().unwrap();
+            assert!(spent + ceilings <= cap, "{case}");
         }
     }
 }
