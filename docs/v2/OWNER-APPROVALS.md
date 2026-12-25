@@ -766,16 +766,17 @@ Admissions and gifts are kept in files: `admission-attempts/<contact>` and
 `sponsor/kits.json` in the data folder. They have to be readable once, at the first
 payment with this version. From then on the box knows the invoices they name from its
 database, and a file that goes bad later stops nothing. If one is damaged before that
-and cannot be repaired, move it out of its folder: the box then goes on, and no longer
-knows the invoices that file named.
+and cannot be repaired, keep a copy and move that one file out of its folder: the box
+then goes on. Do this last: the file is the only record of the invoices it names, and
+the box could pay one of them again.
 
 If the box stops after it wrote the hash down and before it is sure that the wallet
 was asked, that invoice stays refused with `payment_invoice_used`, although nothing
 may have been sent: ask the recipient for a new one. The hash is given back only when
 it is proven that nothing was sent or that the payment failed.
 
-A box restored from its 24 words starts without these records. It does not know which
-invoices the lost box paid.
+A box restored from its 24 words starts without these records, and its wallet without
+the memory of its payments. Nothing knows which invoices the lost box paid.
 
 **One total for the box.** Per ten minutes, day and week, settled payments,
 messages and calls count together, over all pairings, against the box's spend

@@ -77,8 +77,9 @@ fn unreadable(what: &'static str) -> impl Fn(&dyn std::fmt::Display) -> ApiError
         tracing::warn!(what, %error, "no invoice is paid: a record of earlier payments cannot be read");
         let way_out = match what {
             ADMISSIONS | GIFTS => {
-                " If it cannot be repaired, move that file out of its folder to go on: the box then \
-                 no longer knows the invoices it names."
+                " Only if it cannot be repaired: keep a copy, and move that one file out of its \
+                 folder to go on. It is the only record of the invoices it names, and the box could \
+                 then pay one of them again."
             }
             _ => "",
         };

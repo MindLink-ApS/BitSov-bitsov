@@ -399,7 +399,7 @@ async fn an_unreadable_record_stops_payments_until_it_can_be_read() {
         for body in [body, sent] {
             assert_eq!(body["reason"], "payment_records_unreadable", "{body}");
             let error = body["error"].as_str().unwrap();
-            for words in ["cannot read", said, "Nothing was sent", "a restart is not needed", "move that file out of its folder"] {
+            for words in ["cannot read", said, "Nothing was sent", "a restart is not needed", "Only if it cannot be repaired: keep a copy", "the only record", "pay one of them again"] {
                 assert!(error.contains(words), "{words}: {error}");
             }
         }
