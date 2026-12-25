@@ -390,17 +390,6 @@ impl Operation {
         }
         Ok(op)
     }
-    /// What earlier tries of this operation paid for re-admission, all-in.
-    pub(crate) async fn readmission_spent(&self) -> Result<u64, ApiError> {
-        let op = self.load().await?;
-        let data = recovery(&op)?;
-        // Summed per payment, at the fee ceiling each was authorized under
-        // where its fee is unknown. Rows from before that sum are estimated.
-        if data.readmission_spent_msat > 0 && data.readmission_spent_msat >= op.readmission_msat.max(0) as u64 {
-            return Ok(data.readmission_spent_msat);
-        }
-        Ok(held::readmission_spent(&self.state, &op, &data))
-    }
     pub(crate) async fn resend(&self) -> Result<bool, ApiError> {
         let op = self.load().await?;
         if op.state == "acked" {
@@ -971,7 +960,7 @@ async fn call_payment_failed(state: &AppState, id: &str, error: Option<&ApiError
             ApiError::Reasoned { reason, .. } if *reason == super::caps::CALL_DIRECT_CHANNEL_LOST
                 || *reason == super::caps::CALL_ABOVE_PAYMENT_LIMIT => true,
             ApiError::Operation { source, .. } | ApiError::RoutingFee { source, .. }
-                | ApiError::Reasoned { source, .. } => price_changed(source),
+                | ApiError::Reasoned { source, .. } | ApiError::AlreadyPaid { source, .. } => price_changed(source),
             ApiError::BudgetExceeded(crate::spend_budget::BudgetRefusal::CallPriceChanged) => true,
             _ => false,
         }
@@ -990,7 +979,7 @@ fn unpaid_hangup_ended(error: &ApiError) -> bool {
         ApiError::Reasoned { reason, .. }
             if *reason == super::caps::CALL_ENDED || *reason == super::caps::CALL_HANGUP_UNANSWERED => true,
         ApiError::Operation { source, .. } | ApiError::RoutingFee { source, .. }
-            | ApiError::Reasoned { source, .. } => unpaid_hangup_ended(source),
+            | ApiError::Reasoned { source, .. } | ApiError::AlreadyPaid { source, .. } => unpaid_hangup_ended(source),
         _ => false,
     }
 }
@@ -998,7 +987,7 @@ fn unpaid_hangup_ended(error: &ApiError) -> bool {
 fn call_price_changed(error: &ApiError) -> bool {
     match error {
         ApiError::Operation { source, .. } | ApiError::RoutingFee { source, .. }
-            | ApiError::Reasoned { source, .. } => call_price_changed(source),
+            | ApiError::Reasoned { source, .. } | ApiError::AlreadyPaid { source, .. } => call_price_changed(source),
         ApiError::BudgetExceeded(crate::spend_budget::BudgetRefusal::CallPriceChanged) => true,
         _ => false,
     }
@@ -1140,6 +1129,10 @@ async fn compose_locked(
     // links and fee evidence now belong to that execution, not the old receipt.
     op.recovery_compacted = false;
     let mut data = recovery(&op)?;
+    // A retry never gets fresh money: its cap, or the default bound without
+    // one, covers what earlier tries paid too.
+    let paid_before = spent_all_in(&state, &op, &data,
+        data.spend_limits.as_ref().and_then(|limits| limits.max_routing_fee_msat));
     if req.kind == konsensus_core::kind::KIND_CALL_BLOCK {
         let signal = konsensus_core::payloads::call::CallSignal::parse(req.kind, &req.plaintext)
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
@@ -1170,7 +1163,7 @@ async fn compose_locked(
     let after_cap = req.readmit_after_cap;
     let readmit_auth = auth.clone();
     let result =
-        super::compose::compose_peer(auth, state.clone(), req, references, operation.clone(), policy).await;
+        super::compose::compose_peer(auth, state.clone(), req, references, operation.clone(), policy, paid_before).await;
     match result {
         Ok(result) => {
             let response = wait_response(&state, &id, wait, result.0.delivered).await?;
@@ -1274,9 +1267,12 @@ fn recovery_spend_left(state: &AppState, op: &OutboxOperation, data: &Recovery) 
 fn spent_all_in(state: &AppState, op: &OutboxOperation, data: &Recovery, max_routing_fee_msat: Option<u64>) -> u64 {
     let ceiling = |principal: u64| state.lightning.routing_fee_policy().ceiling(principal, max_routing_fee_msat);
     let message = u64::try_from(op.settled_msat).unwrap_or(u64::MAX);
-    let message_fee = data.settlement.as_ref()
-        .and_then(|details| crate::handlers::payments::fee_paid_msat(&state.lightning_backend, details))
-        .unwrap_or(data.fee_ceiling_msat);
+    // The ceiling of a message that was only drafted was never spent.
+    let message_fee = if message == 0 { 0 } else {
+        data.settlement.as_ref()
+            .and_then(|details| crate::handlers::payments::fee_paid_msat(&state.lightning_backend, details))
+            .unwrap_or(data.fee_ceiling_msat)
+    };
     let admission_fee = if data.admission_msat == 0 { 0 } else {
         data.admission_fee_paid_msat.unwrap_or_else(|| ceiling(data.admission_msat))
     };
@@ -1284,13 +1280,23 @@ fn spent_all_in(state: &AppState, op: &OutboxOperation, data: &Recovery, max_rou
         .saturating_add(message_fee)
         .saturating_add(data.admission_msat)
         .saturating_add(admission_fee)
-        .saturating_add(held::readmission_spent(state, op, data))
-        // A re-admission still in flight counts at its most: amount and ceiling.
-        .saturating_add(if data.admission_pending && data.admission_is_readmission {
+        .saturating_add(readmission_spent(state, op, data))
+        // An admission still in flight counts at its most: amount and ceiling.
+        .saturating_add(if data.admission_pending {
             data.admission_expected_msat.saturating_add(data.admission_fee_ceiling_msat)
         } else {
             0
         })
+}
+
+/// What this operation paid for re-admission, all-in: summed per payment, at the
+/// fee ceiling each was authorized under where its fee is unknown. Rows from
+/// before that sum are estimated.
+fn readmission_spent(state: &AppState, op: &OutboxOperation, data: &Recovery) -> u64 {
+    if data.readmission_spent_msat > 0 && data.readmission_spent_msat >= op.readmission_msat.max(0) as u64 {
+        return data.readmission_spent_msat;
+    }
+    held::readmission_spent(state, op, data)
 }
 
 /// Past the per-contact limit, only the owner's own session asking for it

@@ -1170,8 +1170,9 @@ async fn readmit_connection(
         Some(cap) if cap < message_all_in => true,
         _ => false,
     };
+    let paid_before_msat = charge.paid_before_msat.saturating_add(already_spent_all_in);
     if refuse_capped {
-        return Err(ApiError::PriceCapExceeded(format!(
+        return Err(super::caps::over_cap_after(paid_before_msat, None, format!(
             "{peer_id} requires admission again on a new connection, and the confirmed cap \
              cannot cover a quoted re-admission for this send; no invoice was paid. \
              Ask for the admission quote and send again under an all-in cap that fits \
@@ -1199,7 +1200,9 @@ async fn readmit_connection(
             super::admission_journal::clear(state, peer_id)?;
             lock_admission_ledger(state).quotes.remove(peer_id);
         }
-        let mut attempt = FirstContactCharge { operation: charge.operation.clone(), ..Default::default() };
+        let mut attempt = FirstContactCharge {
+            operation: charge.operation.clone(), paid_before_msat, ..Default::default()
+        };
         let mut readmit = Readmit {
             parent: debit, reserved: None, fee_ceiling: &readmission.fee_ceiling_msat,
             reprice_message: kind == Some(konsensus_core::kind::KIND_CHAT) && !readmission.message_paid,
@@ -1296,9 +1299,10 @@ async fn readmit_then_pay(
     }
     // Any caller cap bounds the message after every admission this call paid.
     if let Some(cap) = readmission.caller_cap {
-        let left = cap.saturating_sub(charge.settled_msat.saturating_add(charge.fee_ceiling_msat));
+        let spent = charge.settled_msat.saturating_add(charge.fee_ceiling_msat);
+        let left = cap.saturating_sub(spent);
         if message_all_in > left {
-            return Err(ApiError::PriceCapExceeded(format!(
+            return Err(super::caps::over_cap_after(charge.paid_before_msat.saturating_add(spent), Some(message_all_in), format!(
                 "{peer_id} prices this message at {amount_msat} msat, {message_all_in} msat all-in with \
                  its routing fee, more than the {left} msat this send may still cost after \
                  admission; nothing more was paid. Send it again with a max_total_msat that fits."
@@ -2948,6 +2952,9 @@ pub(crate) struct FirstContactCharge {
     current_dispatch: bool,
     /// Reconciled prior payment, never attributed to this call's grant/debit.
     prior_settled_msat: u64,
+    /// What earlier tries of this operation paid, all-in. The caps this charge
+    /// is held to are already less by it; it is named when one refuses.
+    paid_before_msat: u64,
 }
 impl FirstContactCharge {
     /// A charge whose admission bookkeeping is journaled on `operation`.
@@ -3922,19 +3929,25 @@ async fn first_contact_admission_at(
         message_all_in,
         cap.or(Some(ADMISSION_MAX_MSAT)),
     ) {
-        if readmit.is_none() { return Err(error); }
+        let needed = admission_all_in.saturating_add(message_all_in);
+        if readmit.is_none() {
+            if charge.paid_before_msat == 0 { return Err(error); }
+            return Err(super::caps::over_cap_after(charge.paid_before_msat, Some(needed), format!(
+                "{peer_id} asks {needed} msat for admission and this message with routing fees, more than \
+                 the {} msat this send may still cost; no invoice was paid.", cap.unwrap_or(ADMISSION_MAX_MSAT))));
+        }
         // Nothing was paid. Keep this very quote, bound to the generation that
         // obtained it: the owner's quote read shows it, and a send under a cap
         // that fits pays exactly this invoice without asking the target again.
         state.transport.reconnect_for(peer_id,
             Duration::from_secs(expires_at_unix.saturating_sub(now_unix()))).await;
         cache_quote(state, *peer_id, request_id, response, expires_at_unix, quote_generation);
-        return Err(ApiError::PriceCapExceeded(format!(
+        return Err(super::caps::over_cap_after(charge.paid_before_msat, Some(needed), format!(
             "{peer_id} asks {admission_msat} msat for admission again plus {message_price} msat \
              for this message, {} msat all-in with routing fees, more than the {} msat this \
              send may still cost; no invoice was paid. Ask for the admission quote and send \
              them one message with a max_total_msat that fits.",
-            admission_all_in.saturating_add(message_all_in), cap.unwrap_or(ADMISSION_MAX_MSAT),
+            needed, cap.unwrap_or(ADMISSION_MAX_MSAT),
         )).with_reason(READMISSION_REQUIRED));
     }
     // A zero routing ceiling pinned for a direct channel holds only if that
@@ -4755,7 +4768,7 @@ pub(super) async fn compose_message_with_policy(
 pub(super) async fn compose_peer(
     auth: MeteredSpend, state: Arc<AppState>, mut req: ComposeRequest,
     references: Vec<MessageId>, operation: super::operations::Operation,
-    policy: ComposePolicy,
+    policy: ComposePolicy, paid_before: u64,
 ) -> Result<Json<ComposeResponse>, ApiError> {
     let policy = if req.kind == konsensus_core::kind::KIND_PAGE_REQUEST {
         ComposePolicy { allow_initial_admission: false, allow_readmission: false }
@@ -4781,7 +4794,9 @@ pub(super) async fn compose_peer(
         if crate::session_setup::pending(&state, &peer_id).await {
             return Err(crate::session_setup::refusal());
         }
-        let mut admission = FirstContactCharge { operation: Some(operation.clone()), ..Default::default() };
+        let mut admission = FirstContactCharge {
+            operation: Some(operation.clone()), paid_before_msat: paid_before, ..Default::default()
+        };
         let recipient = Recipient::Node(peer_id);
         // An answer or a decline to a call this node is ringing for, sent to a
         // caller that accepts it free (`[calls] call_reply_free_v1` on both
@@ -4849,6 +4864,10 @@ pub(super) async fn compose_peer(
             let recipient_cap = *per.get(&peer_id.to_hex()).ok_or_else(|| ApiError::PriceCapExceeded("recipient cap missing".into()))?;
             cap = Some(cap.map_or(recipient_cap, |total| total.min(recipient_cap)));
         }
+        // The caps cover the whole operation: from here on `cap` is what they
+        // leave after what earlier tries paid (`paid_before`).
+        let asked_cap = cap;
+        cap = cap.map(|total| total.saturating_sub(paid_before));
         // A room never pays a first contact, even if the session went away
         // since the check above.
         if first_contact && room.is_some() {
@@ -4978,7 +4997,7 @@ pub(super) async fn compose_peer(
                         // The offer is its own payment: within the caller's
                         // cap for it or, without one, the per-block ceiling,
                         // and within the owner's per-payment limit.
-                        let offer = super::caps::check_payment(&state, price_msat, req.max_routing_fee_msat, cap)?;
+                        let offer = super::caps::check_payment_after(&state, price_msat, req.max_routing_fee_msat, asked_cap, paid_before)?;
                         let limit = owner_max.into_iter().chain(cap.is_none().then_some(ceiling)).min();
                         if let Some(max_msat) = limit.filter(|max| offer > *max) {
                             return Err(ApiError::BudgetExceeded(crate::spend_budget::BudgetRefusal::PerCall { max_msat }));
@@ -5034,14 +5053,14 @@ pub(super) async fn compose_peer(
             cap = Some(cap.map_or(confirmed.max_total_msat, |asked| asked.min(confirmed.max_total_msat)));
         }
         // The owner's key without a cap: what is left of the default bound for
-        // this recipient, after any re-admission an earlier try of this same
-        // operation already paid.
+        // this recipient, after everything earlier tries of this same operation
+        // paid.
         let default_bound = !auth.is_metered() && !first_contact && cap.is_none();
-        let readmission_spent = if default_bound { operation.readmission_spent().await? } else { 0 };
         let default_left = default_bound
-            .then(|| super::caps::UNCAPPED_RECIPIENT_MAX_MSAT.saturating_sub(readmission_spent));
-        // Saved on the operation: its recovery may re-admit within this total.
-        let first_contact_cap = confirmation.as_ref().and(cap);
+            .then(|| super::caps::UNCAPPED_RECIPIENT_MAX_MSAT.saturating_sub(paid_before));
+        // Saved on the operation: its recovery may re-admit within this total,
+        // which counts what earlier tries paid.
+        let first_contact_cap = confirmation.as_ref().and(cap).map(|left| left.saturating_add(paid_before));
         if !first_contact {
             // An unknown price is checked against the caps once the quote
             // states it, before anything is paid (`readmit_connection`).
@@ -5049,10 +5068,11 @@ pub(super) async fn compose_peer(
                 // A grant has its own limits. A call's consent fields bound its minutes,
                 // not this payment, so the owner's key is held here for calls as well.
                 if auth.is_metered() {
-                    super::caps::check_payment(&state, price_msat, req.max_routing_fee_msat, cap)?;
+                    super::caps::check_payment_after(
+                        &state, price_msat, req.max_routing_fee_msat, asked_cap, paid_before)?;
                 } else {
                     super::caps::check_owner_payment_after(
-                        &state, price_msat, req.max_routing_fee_msat, cap, readmission_spent)?;
+                        &state, price_msat, req.max_routing_fee_msat, asked_cap, paid_before)?;
                 }
             }
         } else if cap.is_none() {

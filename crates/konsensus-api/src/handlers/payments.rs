@@ -698,7 +698,8 @@ pub(crate) fn audit_paired_payment<T>(
     while let Some(
         ApiError::RoutingFee { source, .. }
         | ApiError::Operation { source, .. }
-        | ApiError::Reasoned { source, .. },
+        | ApiError::Reasoned { source, .. }
+        | ApiError::AlreadyPaid { source, .. },
     ) = error
     {
         error = Some(source);

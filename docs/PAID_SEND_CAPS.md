@@ -30,8 +30,11 @@ the most a first contact may cost. A higher price is refused unpaid with
 the whole action, also the admission their node may ask again after a reconnect:
 when the listed price fits but price, admission and both routing ceilings together
 do not, nothing is paid and the refusal (`readmission_required`) names the amounts.
-A retry with the same `operation_id` gets no second bound: a re-admission an earlier
-try paid counts. In a room the bound holds for each member. It holds for call signals too: an owner-key offer or
+A retry with the same `operation_id` never gets fresh money: its `max_total_msat`, or
+the bound without one, covers everything earlier tries paid too, each admission with its
+fee (the ceiling where the wallet does not report the fee). Such a refusal carries
+`already_paid_msat` and, when known, `required_msat`: the total cap that covers both.
+In a room the bound holds for each member. It holds for call signals too: an owner-key offer or
 call block without `max_total_msat` is refused above it, also when the offer's
 consent fields (`max_block_msat` and the others) are given, because those bound the
 call's minutes and not the payment being made. Budget grants keep their own limits.
@@ -102,7 +105,8 @@ was paid). A capped refusal is 409 `price_cap_exceeded` with
 quote stays cached for the same connection, and
 `POST /messages/first-contact/quote` returns it (admission, message, both fee
 ceilings, `total_msat`). The client shows it and sends the same `operation_id`
-again with `max_total_msat` = that total; the node pays exactly that invoice.
+again with `max_total_msat` = that total, plus `already_paid_msat` when the refusal
+names one; the node pays exactly that invoice.
 Whatever branch the re-admission took (a fresh quote, or resuming an admission
 an earlier call paid or left in flight, or a connection already admitted), the
 message price it carries is checked again before the message is paid: its
