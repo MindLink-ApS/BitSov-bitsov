@@ -144,6 +144,7 @@ use gossip::GossipSource;
 use graph::NetworkGraph;
 pub use io::utils::generate_entropy_mnemonic;
 use io::utils::write_node_metrics;
+use lightning::chain::channelmonitor::ChannelMonitor;
 use lightning::chain::BestBlock;
 use lightning::events::bump_transaction::Input;
 use lightning::impl_writeable_tlv_based;
@@ -153,6 +154,7 @@ use lightning::ln::channelmanager::PaymentId;
 use lightning::ln::funding::SpliceContribution;
 use lightning::ln::msgs::SocketAddress;
 use lightning::routing::gossip::NodeAlias;
+use lightning::sign::InMemorySigner;
 use lightning::util::persist::KVStoreSync;
 use lightning_background_processor::process_events_async;
 use liquidity::{LSPS1Liquidity, LiquiditySource};
@@ -228,26 +230,46 @@ pub use wallet::{FirstScanPosition, LocalSpendReservation, RestoredCoin};
 /// Its commitment has a fee from long ago; a coin of this wallet pays the rest.
 #[derive(Clone, Debug)]
 pub struct OwnCloses {
-	/// Height at which this node closes a channel by itself, because a payment in it
-	/// has run out by then. `None`: no payment is under way.
+	/// Height at which this node closes an open channel by itself, because of a payment
+	/// in it. `None`: there is none for which it would.
 	pub at_height: Option<u32>,
-	/// Funding outputs of all channels, also closed ones.
-	pub fundings: Vec<(lightning::ln::types::ChannelId, bitcoin::OutPoint, bitcoin::TxOut)>,
-	/// The fee of one close now.
+	/// Outputs that this node must spend with a transaction of its own that needs a coin
+	/// of this wallet: the funding of a channel without a close in a block, and payments
+	/// of its own commitment, with the height at which the partner can take one instead.
+	pub waits: Vec<(lightning::ln::types::ChannelId, bitcoin::OutPoint, bitcoin::TxOut, Option<u32>)>,
+	/// The fee of all of that now.
 	pub fee_sats: u64,
 	/// The same, and never less than the usual reserve.
 	pub keep_sats: u64,
 	/// Confirmed coins of this wallet that can pay it, without the locked ones.
 	pub fee_coins_sats: u64,
+	/// Sats that somebody sends to this wallet, in no block yet.
+	pub arriving_sats: u64,
+}
+/// Money that this node itself claims, for a console that sends the wallet's coins and
+/// closed channel money with keys of its own. Two transactions for one output would
+/// only be in each other's way.
+#[derive(Clone, Debug, Default)]
+pub struct OwnClaims {
+	/// Channels that are open, or closed and not settled here: where the partner's close
+	/// pays this node, and the funding output.
+	pub channels: Vec<(bitcoin::ScriptBuf, bitcoin::OutPoint, bitcoin::TxOut)>,
+	/// Outputs of closed channels that this node is spending now.
+	pub outputs: Vec<bitcoin::OutPoint>,
+}
+fn funding_of(monitor: &ChannelMonitor<InMemorySigner>) -> (bitcoin::OutPoint, bitcoin::TxOut) {
+	let txout = bitcoin::TxOut {
+		value: Amount::from_sat(monitor.get_funding_value_satoshis()),
+		script_pubkey: monitor.get_funding_script(),
+	};
+	(monitor.get_funding_txo().into_bitcoin_outpoint(), txout)
 }
 /// A commitment without payments that are worth an output, its child with two
 /// inputs and change, and a margin.
 const OWN_CLOSE_WEIGHT: u64 = 2_400;
-/// LDK closes this many blocks after a payment that this node sent has run out.
-const BLOCKS_AFTER_EXPIRY: u32 = 3;
-/// And so many before one runs out that it has received and not claimed yet.
-const BLOCKS_BEFORE_EXPIRY: u32 =
-	lightning::chain::channelmonitor::HTLC_FAIL_BACK_BUFFER - BLOCKS_AFTER_EXPIRY;
+/// One payment that is worth an output: that output, the transaction that claims it
+/// with a coin and change, and a margin.
+const OWN_CLAIM_WEIGHT: u64 = 1_600;
 
 impl Node {
 	/// Current LDK cooperative-close fee estimates (minimum, normal), in sat/vB.
@@ -2169,40 +2191,78 @@ impl Node {
 	pub fn move_home_own_closes(&self) -> Result<OwnCloses, Error> {
 		use lightning::chain::chaininterface::ConfirmationTarget as Target;
 		let channels = self.channel_manager.list_channels();
-		let sent = channels
-			.iter()
-			.flat_map(|c| &c.pending_outbound_htlcs)
-			.map(|htlc| htlc.cltv_expiry.saturating_add(BLOCKS_AFTER_EXPIRY));
-		// One that this node could claim closes the channel earlier.
-		let received = channels
-			.iter()
-			.flat_map(|c| &c.pending_inbound_htlcs)
-			.map(|htlc| htlc.cltv_expiry.saturating_sub(BLOCKS_BEFORE_EXPIRY));
-		let at_height = sent.chain(received).min();
-		let mut fundings = Vec::new();
+		let rate = self.fee_estimator.estimate_fee_rate(Target::UrgentOnChainSweep.into());
+		let reserve =
+			self.config.anchor_channels_config.as_ref().map_or(0, |c| c.per_channel_reserve_sats);
+		let mut at_height: Option<u32> = None;
+		let mut waits = Vec::new();
+		let (mut fee_sats, mut keep_sats) = (0, 0);
 		for id in self.chain_monitor.list_monitors() {
 			let monitor =
 				self.chain_monitor.get_monitor(id).map_err(|_| Error::WalletOperationFailed)?;
-			fundings.push((
-				id,
-				monitor.get_funding_txo().into_bitcoin_outpoint(),
-				bitcoin::TxOut {
-					value: Amount::from_sat(monitor.get_funding_value_satoshis()),
-					script_pubkey: monitor.get_funding_script(),
-				},
-			));
+			let own = monitor.own_close();
+			if channels.iter().any(|c| c.channel_id == id) {
+				at_height = [at_height, own.at_height].into_iter().flatten().min();
+			}
+			let mut weight = own.claims as u64 * OWN_CLAIM_WEIGHT;
+			if !own.in_a_block {
+				weight += OWN_CLOSE_WEIGHT;
+				let (outpoint, txout) = funding_of(&monitor);
+				waits.push((id, outpoint, txout, None));
+			}
+			waits.extend(own.waiting_claims.into_iter().map(|(o, t, until)| (id, o, t, until)));
+			if weight > 0 {
+				let fee = (rate * bitcoin::Weight::from_wu(weight)).to_sat();
+				fee_sats += fee;
+				keep_sats += fee.max(reserve);
+			}
 		}
-		let rate = self.fee_estimator.estimate_fee_rate(Target::UrgentOnChainSweep.into());
-		let fee = rate * bitcoin::Weight::from_wu(OWN_CLOSE_WEIGHT);
-		let reserve =
-			self.config.anchor_channels_config.as_ref().map_or(0, |c| c.per_channel_reserve_sats);
 		Ok(OwnCloses {
 			at_height,
-			fundings,
-			fee_sats: fee.to_sat(),
-			keep_sats: fee.to_sat().max(reserve),
+			waits,
+			fee_sats,
+			keep_sats,
 			fee_coins_sats: self.wallet.fee_coins_sats()?,
+			arriving_sats: self.wallet.arriving_sats(),
 		})
+	}
+
+	/// See [`OwnClaims`].
+	pub fn move_home_own_claims(&self) -> Result<OwnClaims, Error> {
+		let open = self.channel_manager.list_channels();
+		let mut claims = OwnClaims::default();
+		for id in self.chain_monitor.list_monitors() {
+			let monitor =
+				self.chain_monitor.get_monitor(id).map_err(|_| Error::WalletOperationFailed)?;
+			if open.iter().any(|c| c.channel_id == id)
+				|| monitor.has_pending_events()
+				|| !monitor.get_claimable_balances().is_empty()
+			{
+				let (outpoint, txout) = funding_of(&monitor);
+				claims.channels.push((monitor.own_close().partner_pays_to, outpoint, txout));
+			}
+		}
+		for output in self.output_sweeper.tracked_spendable_outputs() {
+			let in_a_block = matches!(
+				output.status,
+				lightning::util::sweep::OutputSpendStatus::PendingThresholdConfirmations { .. }
+			);
+			if !in_a_block {
+				let outpoint = output.descriptor.spendable_outpoint();
+				claims.outputs.push(outpoint.into_bitcoin_outpoint());
+			}
+		}
+		Ok(claims)
+	}
+
+	/// Transactions known to this wallet that spend one of `coins`.
+	pub fn move_home_spends(&self, coins: &[bitcoin::OutPoint]) -> Vec<(bitcoin::OutPoint, bitcoin::Txid)> {
+		self.wallet.spends_of(coins)
+	}
+
+	/// So many receive and change addresses this wallet has given out. It watches those.
+	pub fn move_home_addresses(&self) -> [u32; 2] {
+		self.wallet.addresses_given_out()
 	}
 
 	/// Retrieves all payments that match the given predicate.

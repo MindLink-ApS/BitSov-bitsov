@@ -23,6 +23,11 @@ Local changes (plus rustfmt on these files):
 - `chain/channelmonitor.rs`: read-only `get_funding_value_satoshis()`, next to the
   existing outpoint and script, so that a console can ask a chain source whether the
   funding output is spent. Not serialized.
+- `chain/channelmonitor.rs`: read-only `own_close()` returns `OwnClose`: the height at
+  which `should_broadcast_holder_commitment_txn` would close the channel, whether a
+  close is in a block, how many payments of this node's own commitment need a
+  transaction with a wallet coin, those outputs that wait for one now, and the script on
+  which the partner's close pays this node. Nothing is changed or serialized.
 - `ln/shutdown_tests.rs`: stalled negotiation still times out normally, but stays
   open without broadcast under the explicit-consent policy.
 - `chain/chainmonitor.rs`: pending event visibility through queueing, processing,

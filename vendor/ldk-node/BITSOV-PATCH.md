@@ -1222,13 +1222,22 @@ transaction made outside this store. `Wallet::list_confirmed_utxos_for_claim` le
 them out, so no fee bump of a close takes one.
 
 `Node::move_home_own_closes` (read only) returns `OwnCloses`: the height at which this
-node closes a channel by itself because of a payment in it, the funding outputs of all
-monitors, the fee of one close at the current urgent rate, the amount to keep for it
-(never below the anchor reserve), and the confirmed coins that could pay it. LDK sends
-an anchor commitment with a low fee only together with such a coin; without one it
-sends nothing.
+node closes an open channel by itself because of a payment in it, the outputs that it
+must spend with a wallet coin for the fee (the funding of a channel without a close in a
+block, and payments in its own commitment), the fee of all that at the current urgent
+rate, the amount to keep for it (never below the anchor reserve), the confirmed coins
+that could pay it, and what is on its way to the wallet. LDK sends an anchor commitment
+with a low fee, and claims a payment in it, only together with such a coin; without one
+it sends nothing.
+
+`Node::move_home_own_claims` (read only) returns `OwnClaims`: outputs that this node
+collects itself, so that a console with the same keys leaves them alone.
+`Node::move_home_spends` says which transactions of this wallet spend given coins, and
+`Node::move_home_addresses` how many addresses it has given out.
 
 Files: `config.rs`, `lib.rs`, `wallet/mod.rs`, `wallet/money_tests.rs`. It needs
-`ChannelMonitor::get_funding_value_satoshis` in the vendored `lightning` crate.
+`ChannelMonitor::{get_funding_value_satoshis, own_close}` in the vendored `lightning`
+crate.
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib a_promised_coin
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib a_console_learns

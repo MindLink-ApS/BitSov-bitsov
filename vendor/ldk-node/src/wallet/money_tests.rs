@@ -475,6 +475,39 @@ fn a_promised_coin_never_pays_the_fee_of_a_close() {
 }
 
 #[test]
+fn a_console_learns_what_this_wallet_spent_and_what_is_on_its_way() {
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	assert_eq!(node.move_home_addresses(), [0, 0]);
+	fund(&node.wallet);
+	let coins: Vec<_> = node.wallet.list_confirmed_utxos_inner().unwrap();
+	let coins: Vec<_> = coins.iter().map(|coin| coin.outpoint).collect();
+	assert_eq!(node.move_home_spends(&coins), []);
+	assert_eq!(node.move_home_own_closes().unwrap().arriving_sats, 0);
+	let spend = funding(&node.wallet, 2);
+	let deposit = Transaction {
+		output: vec![TxOut {
+			value: Amount::from_sat(25_000),
+			script_pubkey: node.first_onchain_address().unwrap().script_pubkey(),
+		}],
+		input: vec![TxIn {
+			previous_output: OutPoint { txid: Txid::from_byte_array([43; 32]), vout: 0 },
+			..Default::default()
+		}],
+		..spend.clone()
+	};
+	let now = local_spends::now();
+	node.wallet
+		.apply_mempool_txs(vec![(spend.clone(), now), (deposit, now)], vec![])
+		.unwrap();
+	let coin = spend.input[0].previous_output;
+	assert_eq!(node.move_home_spends(&coins), [(coin, spend.compute_txid())]);
+	// Not the change of its own spend, which is in no block either.
+	assert_eq!(node.move_home_own_closes().unwrap().arriving_sats, 25_000);
+	assert_eq!(node.move_home_addresses(), [1, 1]);
+}
+
+#[test]
 fn pending_close_fee_inputs_remain_available_for_rbf_only() {
 	let dir = tempfile::tempdir().unwrap();
 	let node = node(dir.path());

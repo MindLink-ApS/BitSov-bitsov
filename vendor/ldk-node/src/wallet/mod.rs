@@ -1181,6 +1181,34 @@ impl Wallet {
 		Ok(coins.iter().map(|coin| coin.output.value.to_sat()).sum())
 	}
 
+	/// On its way to a receive address, in no block yet. Change is not counted: it was
+	/// this wallet's before.
+	pub(crate) fn arriving_sats(&self) -> u64 {
+		let wallet = self.inner.lock().unwrap();
+		wallet
+			.list_unspent()
+			.filter(|u| u.keychain == KeychainKind::External && !u.chain_position.is_confirmed())
+			.map(|u| u.txout.value.to_sat())
+			.sum()
+	}
+
+	/// Without transactions that another one has replaced.
+	pub(crate) fn spends_of(&self, coins: &[bitcoin::OutPoint]) -> Vec<(bitcoin::OutPoint, Txid)> {
+		let wallet = self.inner.lock().unwrap();
+		let spends = wallet.transactions().flat_map(|known| {
+			let txid = known.tx_node.txid;
+			let inputs = known.tx_node.tx.input.iter().map(|input| input.previous_output);
+			inputs.map(move |coin| (coin, txid)).collect::<Vec<_>>()
+		});
+		spends.filter(|(coin, _)| coins.contains(coin)).collect()
+	}
+
+	pub(crate) fn addresses_given_out(&self) -> [u32; 2] {
+		let wallet = self.inner.lock().unwrap();
+		[KeychainKind::External, KeychainKind::Internal]
+			.map(|keychain| wallet.derivation_index(keychain).map_or(0, |index| index + 1))
+	}
+
 	fn list_confirmed_utxos_inner(&self) -> Result<Vec<Utxo>, ()> {
 		self.list_confirmed_utxos_for_claim(None, false)
 	}
