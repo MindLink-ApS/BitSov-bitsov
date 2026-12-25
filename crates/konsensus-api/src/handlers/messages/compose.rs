@@ -2602,6 +2602,7 @@ async fn await_admission_settlement(
     peer_id: &NodeId,
     updates: SettlementUpdates,
     initial: PaymentDetails,
+    resumed: bool,
 ) -> Result<PaymentDetails, ApiError> {
     let validate = |details: &PaymentDetails| -> Result<(), ApiError> {
         match lock_admission_ledger(state).prior_admission(peer_id, Instant::now()) {
@@ -2636,9 +2637,15 @@ async fn await_admission_settlement(
     loop {
         poll.wait().await;
 
-        // Not asked directly: a resumed admission may never have had an answer, and
-        // the wallet then names the failure of an earlier payment of its invoice.
-        let details = match once::status(state, &initial.payment_hash, once::Payer::Admission(None)).await {
+        // A resumed admission may never have had an answer, and the wallet then names
+        // the failure of an earlier payment of its invoice. About one that was sent
+        // just now the wallet has answered: what it says is of it.
+        let answer = if resumed {
+            once::status(state, &initial.payment_hash, once::Payer::Admission(None)).await
+        } else {
+            state.lightning.get_payment_status(&initial.payment_hash).await.map(once::Told::Is)
+        };
+        let details = match answer {
             Ok(once::Told::Is(details)) => details,
             // The next send ends it (`admission_over`).
             Ok(once::Told::Unknown) => {
@@ -3684,7 +3691,7 @@ async fn first_contact_admission_at(
                 memo: Some("konsensus admission retry".into()),
                 fee_msat: None,
             };
-            let settled = await_admission_settlement(state, peer_id, updates, initial).await?;
+            let settled = await_admission_settlement(state, peer_id, updates, initial, true).await?;
             charge.prior_settled_msat = settled.amount_msat;
             charge.reserved_msat = 0;
             deliver_settled_admission(state, peer_id, settled).await?;
@@ -3713,7 +3720,7 @@ async fn first_contact_admission_at(
                         amount_msat,
                     );
                     let settled =
-                        await_admission_settlement(state, peer_id, updates, details).await?;
+                        await_admission_settlement(state, peer_id, updates, details, true).await?;
                     charge.prior_settled_msat = settled.amount_msat;
                     charge.reserved_msat = 0;
                     deliver_settled_admission(state, peer_id, settled).await?;
@@ -3744,7 +3751,7 @@ async fn first_contact_admission_at(
                         fee_msat: None,
                     };
                     let settled =
-                        await_admission_settlement(state, peer_id, updates, initial).await?;
+                        await_admission_settlement(state, peer_id, updates, initial, true).await?;
                     charge.prior_settled_msat = settled.amount_msat;
                     charge.reserved_msat = 0;
                     deliver_settled_admission(state, peer_id, settled).await?;
@@ -4190,7 +4197,7 @@ async fn first_contact_admission_at(
             "admission backend returned mismatched payment details".into(),
         ));
     }
-    let settled = await_admission_settlement(state, peer_id, updates, details).await?;
+    let settled = await_admission_settlement(state, peer_id, updates, details, false).await?;
     if settled.payment_hash != bolt11_payment_hash
         || settled.amount_msat != admission_msat
         || settled.direction != PaymentDirection::Outgoing
