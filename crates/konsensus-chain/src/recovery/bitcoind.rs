@@ -378,7 +378,15 @@ impl RecoveryChain for BitcoindProvider {
     async fn broadcast(&self, tx: &Transaction) -> Result<(), ChainError> {
         let raw = bitcoin::consensus::encode::serialize_hex(tx);
         let answer = self.rpc("sendrawtransaction", json!([raw])).await?;
-        taken(answer, tx.compute_txid())
+        match taken(answer, tx.compute_txid()) {
+            // The number alone does not say that it is the fee.
+            Err(ChainError::Backend(said)) => Err(ChainError::Backend(
+                self.refusal(tx, 0)
+                    .await
+                    .map_or(said, |reason| format!("Bitcoin Core said no: {reason}")),
+            )),
+            answer => answer,
+        }
     }
 }
 /// Core's answer to the question whether it would take a transaction.

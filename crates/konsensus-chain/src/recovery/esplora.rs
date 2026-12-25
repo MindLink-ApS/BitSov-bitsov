@@ -33,7 +33,7 @@ impl EsploraProvider {
     /// Waits while the servers want no more requests, and goes on where it was: a
     /// scan is thousands of questions, and beginning again would end the same way.
     async fn recovery_text(&self, path: &str) -> Result<String, ChainError> {
-        let mut waited = Duration::ZERO;
+        let (mut waited, mut asked_again) = (Duration::ZERO, 0);
         loop {
             let error = match self.get_text(path).await {
                 Err(error @ ChainError::NotAvailable(_)) => error,
@@ -45,6 +45,11 @@ impl EsploraProvider {
                     tokio::time::sleep(delay + Duration::from_millis(100)).await;
                 }
                 Some(_) => return Err(ChainError::NotAvailable("this Esplora server limits the number of requests and has not answered for half an hour. Use a Bitcoin Core or an Electrum server, or run the same command again later".into())),
+                // The pause is over, and another reader is just asking.
+                None if self.limited() && asked_again < 10 => {
+                    asked_again += 1;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
                 None => return Err(error),
             }
         }
@@ -212,9 +217,22 @@ impl RecoveryChain for EsploraProvider {
         }))
     }
     async fn broadcast(&self, tx: &Transaction) -> Result<(), ChainError> {
-        let result = self
-            .recovery_broadcast(&bitcoin::consensus::encode::serialize_hex(tx))
-            .await?;
+        let raw = bitcoin::consensus::encode::serialize_hex(tx);
+        let mut waited = Duration::ZERO;
+        let result = loop {
+            match self.recovery_broadcast(&raw).await {
+                // Not looked at. That is no refusal of the transaction: ask again.
+                Err(ChainError::NotAvailable(reason)) if reason == crate::esplora::TOO_MANY => {
+                    if waited >= MOST_WAITING {
+                        return Err(ChainError::Connection(reason));
+                    }
+                    let delay = self.cooldown().unwrap_or(Duration::from_secs(1));
+                    waited += delay;
+                    tokio::time::sleep(delay + Duration::from_millis(100)).await;
+                }
+                answer => break answer?,
+            }
+        };
         if result != crate::bearer::KNOWN && result.trim() != tx.compute_txid().to_string() {
             return Err(invalid());
         }

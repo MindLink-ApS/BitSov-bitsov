@@ -175,6 +175,9 @@ struct EsploraTxStatus {
     block_height: Option<u64>,
 }
 
+/// The answer to a broadcast that was not even looked at.
+pub(crate) const TOO_MANY: &str = "the server has had too many requests";
+
 impl EsploraProvider {
     /// Create a new Esplora provider with the given configuration.
     ///
@@ -323,7 +326,7 @@ impl EsploraProvider {
             .await
             .map_err(|error| match error {
                 esplora_client::Error::HttpResponse { status: 429, .. } => {
-                    ChainError::Backend("the server has had too many requests".into())
+                    ChainError::NotAvailable(TOO_MANY.into())
                 }
                 _ => {
                     self.lost_connection(index);
@@ -340,10 +343,14 @@ impl EsploraProvider {
         if !status.is_success() {
             // The text is read here and never kept or logged.
             let text = crate::network::read_limited_text(response, 1024).await;
-            return if text.is_ok_and(|text| crate::bearer::says_known(&text)) {
+            let text = text.unwrap_or_default();
+            return if crate::bearer::says_known(&text) {
                 Ok(crate::bearer::KNOWN.into())
             } else {
-                Err(ChainError::Backend("recovery broadcast rejected".into()))
+                Err(ChainError::Backend(format!(
+                    "this Esplora server said no: {}",
+                    crate::bearer::why_refused(&text)
+                )))
             };
         }
         response.text().await.map_err(|_| {
@@ -365,6 +372,13 @@ impl EsploraProvider {
     pub(crate) fn cooldown(&self) -> Option<std::time::Duration> {
         let delays = self.endpoints.iter().map(|(_, limiter)| limiter.retry_delay());
         delays.filter(|delay| !delay.is_zero()).min()
+    }
+
+    /// A server has had too many requests, also while another reader of this
+    /// program asks whether that is over.
+    pub(crate) fn limited(&self) -> bool {
+        let mut limiters = self.endpoints.iter().map(|(_, limiter)| limiter);
+        limiters.any(|limiter| limiter.failure().is_some())
     }
 
     async fn get_parsed<T>(

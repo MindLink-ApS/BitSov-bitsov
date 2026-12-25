@@ -28,6 +28,10 @@ fn says_missing(error: &serde_json::Value) -> bool {
         .iter()
         .any(|words| text.contains(words))
 }
+/// Questions sent to the server together. A box asks about 2,000 scripts and more:
+/// too much at once for the limits of some servers, and for the time of one answer.
+const AT_ONCE: usize = 500;
+
 fn scan(client: &Client, scripts: &[ScriptBuf]) -> Result<Vec<FoundOutput>, ChainError> {
     let tip = client.block_headers_subscribe().map_err(failure)?;
     let lists = client
@@ -73,10 +77,18 @@ impl Scanner for ElectrumProvider {
     type Error = ChainError;
     async fn scan(&self, scripts: &[RecoveryScript]) -> Result<Vec<FoundOutput>, ChainError> {
         let scripts: Vec<_> = scripts.iter().map(|s| s.script_pubkey.clone()).collect();
-        steady!(async {
-            let scripts = scripts.clone();
-            self.query(move |client| scan(&client, &scripts)).await
-        })
+        let mut found = Vec::new();
+        for some in scripts.chunks(AT_ONCE) {
+            // A new block repeats this part only. Every coin is looked at again
+            // before anything is approved.
+            found.extend(steady!(async {
+                let some = some.to_vec();
+                self.query(move |client| scan(&client, &some)).await
+            })?);
+        }
+        found.sort_by_key(|o: &FoundOutput| o.outpoint);
+        found.dedup_by_key(|o| o.outpoint);
+        Ok(found)
     }
 }
 #[async_trait]
@@ -192,7 +204,13 @@ impl RecoveryChain for ElectrumProvider {
     async fn refusal(&self, tx: &Transaction, fee_sats: u64) -> Option<String> {
         let vbytes = tx.vsize() as u64;
         let least = self
-            .query(|client| client.relay_fee().map_err(failure))
+            .query(|client| {
+                let least = client.relay_fee().map_err(failure)?;
+                // What its full mempool takes now. Not every server can say it.
+                let now = client.raw_call("mempool.get_info", vec![]).ok();
+                let now = now.and_then(|info| info["mempoolminfee"].as_f64());
+                Ok(now.map_or(least, |now| now.max(least)))
+            })
             .await
             .ok()?;
         too_low(fee_sats, vbytes, least)
@@ -204,11 +222,14 @@ impl RecoveryChain for ElectrumProvider {
                 Ok(txid) => txid,
                 Err(electrum_client::Error::Protocol(error)) => {
                     // The text is read here and never kept or logged.
-                    let text = error["message"].as_str().or(error.as_str());
-                    if text.is_some_and(crate::bearer::says_known) {
+                    let text = error["message"].as_str().or(error.as_str()).unwrap_or("");
+                    if crate::bearer::says_known(text) {
                         return Ok(());
                     }
-                    return Err(ChainError::Backend("Electrum broadcast rejected".into()));
+                    return Err(ChainError::Backend(format!(
+                        "this Electrum server said no: {}",
+                        crate::bearer::why_refused(text)
+                    )));
                 }
                 // It did not say no. The transaction may have gone out.
                 Err(_) => {

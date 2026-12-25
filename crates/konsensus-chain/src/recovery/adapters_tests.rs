@@ -8,7 +8,7 @@ use konsensus_core::traits::chain::TrustLevel;
 use konsensus_recovery::RecoveryKeys;
 use serde_json::{json, Value};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     Arc,
 };
 
@@ -346,10 +346,11 @@ async fn an_esplora_server_that_already_has_the_transaction_has_taken_it() {
         *reply.lock().unwrap() = (400, text);
         match chain.broadcast(&tx).await {
             Ok(()) => assert!(taken, "{text}"),
-            Err(error) => assert!(
-                !taken && matches!(error, ChainError::Backend(_)),
-                "{text}: {error}"
-            ),
+            Err(error) => {
+                let known = error.to_string().contains("fee is too low");
+                assert_eq!(known, text == FEE_TOO_LOW, "{text}: {error}");
+                assert!(!taken && matches!(error, ChainError::Backend(_)));
+            }
         }
     }
     // A gateway that gave up says nothing about the transaction.
@@ -481,6 +482,11 @@ async fn esplora_waits_when_it_is_asked_too_much_and_goes_on_where_it_was() {
     *limited.limit.lock().unwrap() = Some(0);
     assert!(chain.get_text("/blocks/tip/hash").await.is_err());
     chain.broadcast(&tx).await.unwrap();
+    // One that the server did not look at was not refused: it is sent again.
+    *limited.limit.lock().unwrap() = Some(0);
+    chain.broadcast(&tx).await.unwrap();
+    let asked = limited.asked.lock().unwrap().clone();
+    assert_eq!(asked.iter().filter(|p| *p == "/tx").count(), 2);
     task.abort();
 }
 
@@ -491,7 +497,7 @@ async fn electrum_reads_again_when_a_block_arrives_and_knows_what_is_missing() {
     let txid = tx.compute_txid();
     let raw = bitcoin::consensus::encode::serialize_hex(&tx);
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest).header;
-    let tips = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let tips = Arc::new(AtomicU32::new(0));
     let missing = Arc::new(std::sync::Mutex::new(Value::Null));
     let (counted, answer) = (tips.clone(), missing.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -521,6 +527,8 @@ async fn electrum_reads_again_when_a_block_arrives_and_knows_what_is_missing() {
                             reply["result"] =
                                 json!([{"tx_hash":txid,"tx_pos":0,"height":19,"value":55_000}]);
                         }
+                        "blockchain.relayfee" => reply["result"] = json!(0.00001),
+                        "mempool.get_info" => reply["result"] = json!({"mempoolminfee":0.00005}),
                         "blockchain.scripthash.get_history" => {
                             reply["result"] = json!([{"tx_hash":txid,"height":19}]);
                         }
@@ -542,6 +550,12 @@ async fn electrum_reads_again_when_a_block_arrives_and_knows_what_is_missing() {
     .unwrap();
     let found = chain.scan(&keys.scripts()[..1]).await.unwrap();
     assert_eq!(found[0].confirmations, 5);
+    // What the server passes on, and what its full mempool takes now.
+    let fee = |sats| chain.refusal(&tx, sats);
+    let vbytes = tx.vsize() as u64;
+    assert_eq!(fee(5 * vbytes).await, None);
+    let reason = fee(4 * vbytes).await.unwrap();
+    assert!(reason.contains("5.0 sat/vB"), "{reason}");
     tips.store(0, Ordering::SeqCst);
     let found = chain.transaction(txid).await.unwrap().unwrap();
     assert_eq!(found.confirmations, 5);
@@ -570,4 +584,52 @@ fn a_fee_that_is_too_low_now_is_known_before_the_consent() {
     // 0.00005 bitcoin for 1,000 vbytes is 5 sat/vB.
     assert!(too_low(220, 110, 0.00005).unwrap().contains("5.0 sat/vB"));
     assert_eq!(too_low(550, 110, 0.00005), None);
+}
+
+/// Counts how many questions wait for an answer at the same time.
+#[tokio::test]
+async fn electrum_is_not_asked_about_thousands_of_addresses_at_once() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (keys, _) = fixture();
+    let header = bitcoin::consensus::encode::serialize_hex(
+        &bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest).header,
+    );
+    let (parts, all) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    let (most, counted) = (parts.clone(), all.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (header, most, counted) = (header.clone(), most.clone(), counted.clone());
+            tokio::spawn(async move {
+                let (read, mut write) = socket.into_split();
+                let mut lines = tokio::io::BufReader::new(read).lines();
+                let mut now = 0;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let result = if request["method"] == "blockchain.headers.subscribe" {
+                        now = 0;
+                        json!({"height":20,"hex":header})
+                    } else {
+                        now += 1;
+                        most.fetch_max(now, Ordering::SeqCst);
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        json!([])
+                    };
+                    let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+                    let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+                }
+            });
+        }
+    });
+    let chain = ElectrumProvider::new(ElectrumConfig {
+        server_url: format!("tcp://{address}"),
+        operator: ElectrumOperator::Own,
+    })
+    .unwrap();
+    assert!(chain.scan(keys.scripts()).await.unwrap().is_empty());
+    assert_eq!(all.load(Ordering::SeqCst), keys.scripts().len() as u32);
+    assert!(parts.load(Ordering::SeqCst) <= 500, "{parts:?}");
+    server.abort();
 }

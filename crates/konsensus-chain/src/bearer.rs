@@ -339,6 +339,18 @@ pub(crate) fn says_known(text: &str) -> bool {
     .iter()
     .any(|reason| text.contains(reason))
 }
+/// Why a source did not take a transaction, in words of this program. Its own text
+/// is read here and never kept or logged.
+pub(crate) fn why_refused(text: &str) -> &'static str {
+    let says = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    if says(&["fee not met", "insufficient fee", "insufficient priority"]) {
+        "the fee is too low for this server now"
+    } else if says(&["missingorspent", "missing-inputs", "Missing inputs"]) {
+        "a coin of it is spent or not known there"
+    } else {
+        "it gave a reason that is not known here"
+    }
+}
 /// What a broadcast answers here instead of such a refusal.
 pub(crate) const KNOWN: &str = "txn-already-known";
 
