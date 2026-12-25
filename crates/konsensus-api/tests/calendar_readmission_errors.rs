@@ -46,7 +46,13 @@ impl MessageTransport for ReadmitTransport {
             return Ok(());
         }
         assert_eq!(*peer, self.peer);
-        assert_eq!(env.ciphertext, b"konsensus:admission:v1");
+        if env.ciphertext != b"konsensus:admission:v1" {
+            assert!(
+                self.admitted.load(Ordering::SeqCst),
+                "the message only after its admission"
+            );
+            return Ok(());
+        }
         self.proofs.fetch_add(1, Ordering::SeqCst);
         self.admitted.store(true, Ordering::SeqCst);
         Ok(())
@@ -548,5 +554,133 @@ async fn calendar_unresolved_readmission_reports_the_admission_not_the_event_pri
         assert_eq!(failure["settled_admission_msat"], 0, "{action}: {json}");
         assert_eq!(json["amount_msat"], 0, "{action}: nothing known to have moved: {json}");
         assert!(db.get_messages_for_recipient(&Recipient::Node(peer), 10, None).await.unwrap().is_empty(), "{action}: the event was not sent");
+    }
+}
+
+/// The organizer reconnected and asks admission again before it takes a calendar message.
+/// The cap an owner names covers both, and for several attendees the whole action.
+#[tokio::test]
+async fn a_calendar_cap_covers_the_admission_and_every_attendee() {
+    // All-in: a 1,000 msat price and its 5,000 msat fee ceiling; the admission the same.
+    const ONE: u64 = 6_000;
+    // (method and path, cap, how many of the two are asked, principal that moved, refusal)
+    for (action, cap, moved, refusal) in [
+        ("rsvp", ONE, 0, Some("409")),
+        ("rsvp", 2 * ONE, 2_000, None),
+        ("create", 2 * ONE, 2_000, Some("the last attendee")),
+        ("update", 2 * ONE, 2_000, Some("the last attendee")),
+        ("create", 3 * ONE, 3_000, None),
+        ("update", 3 * ONE, 3_000, None),
+    ] {
+        let case = format!("{action} with {cap} msat");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sender.sqlite");
+        let db = Arc::new(SqliteStorage::open(path.to_str().unwrap()).await.unwrap());
+        let ledger = dir.path().join("payments.sqlite");
+        let payer = Arc::new(SharedMockProvider::new(&ledger, "payer", 10_000).unwrap());
+        let payee = Arc::new(SharedMockProvider::new(&ledger, "payee", 0).unwrap());
+        let mut state = common::test_state_with_lightning(payer.clone());
+        let (_, identity) = NodeIdentity::generate().unwrap();
+        let (_, other) = NodeIdentity::generate().unwrap();
+        let (peer, last) = (*identity.node_id(), *other.node_id());
+        let transport = Arc::new(ReadmitTransport {
+            peer,
+            earlier_peer: last,
+            payee,
+            pending: state.invoice_requests.clone(),
+            admitted: AtomicBool::new(false),
+            proofs: AtomicUsize::new(0),
+            refusals: AtomicUsize::new(0),
+            admission_msat: std::sync::Mutex::new(Vec::new()),
+        });
+        let mutable = Arc::get_mut(&mut state).unwrap();
+        mutable.storage = db.clone();
+        mutable.transport = transport.clone();
+        mutable.pricing = Arc::new(konsensus_pricing::StaticPricingEngine::new(
+            konsensus_pricing::StaticPricingConfig {
+                calendar_msat: 1000,
+                ..Default::default()
+            },
+        ));
+        for identity in [identity, other] {
+            let node = *identity.node_id();
+            let target = konsensus_crypto::SessionManager::new(Arc::new(identity));
+            state
+                .session_manager
+                .initiate_session(&node, &target.prekey_bundle().await)
+                .await
+                .unwrap();
+            common::contact_price_table(&state, node).await;
+        }
+        // The one that asks admission comes first and uses up the cap.
+        let attendees = vec![peer.to_hex(), last.to_hex()];
+        db.store_calendar_event(&konsensus_storage::CalendarEventRecord {
+            id: "event".into(),
+            message_id: None,
+            organizer: state.identity.node_id().to_hex(),
+            title: "before".into(),
+            description: None,
+            start_ms: 1000,
+            end_ms: 2000,
+            tz: "UTC".into(),
+            location: None,
+            attendees_json: serde_json::to_string(&attendees).unwrap(),
+            recurrence_json: None,
+            color: None,
+            created_at: String::new(),
+            parent_id: None,
+        })
+        .await
+        .unwrap();
+        let (method, uri, body) = match action {
+            "update" => (
+                "PUT",
+                "/api/v1/calendar/events/event",
+                serde_json::json!({"title": "after", "max_total_msat": cap}),
+            ),
+            "rsvp" => (
+                "POST",
+                "/api/v1/calendar/events/event/rsvp",
+                serde_json::json!({
+                    "organizer": peer.to_hex(), "response": "accepted", "max_total_msat": cap,
+                }),
+            ),
+            _ => (
+                "POST",
+                "/api/v1/calendar/events",
+                serde_json::json!({
+                    "title": "capped", "start": 1000, "end": 2000, "attendees": attendees,
+                    "max_total_msat": cap,
+                }),
+            ),
+        };
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", common::auth_header(&state))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = common::test_router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let spent = 10_000 - payer.get_balance_msat().await.unwrap();
+        assert_eq!(spent, moved, "{case}: {status} {json}");
+        match refusal {
+            Some("409") => assert_eq!(status, StatusCode::CONFLICT, "{case}: {json}"),
+            Some(_) => {
+                assert_eq!(status, StatusCode::OK, "{case}: {json}");
+                let failed = serde_json::json!([last.to_hex()]);
+                assert_eq!(json["failed_for"], failed, "{case}: {json}");
+                assert_eq!(json["failures"][0]["payment"], "refused", "{case}: {json}");
+            }
+            None => assert_eq!(status, StatusCode::OK, "{case}: {json}"),
+        }
     }
 }

@@ -407,6 +407,22 @@ impl LightningProvider for GuardedLightning {
             .send_onchain(address, amount_sats, fee_rate_sat_per_vb)
             .await
     }
+    async fn send_onchain_with_options(
+        &self,
+        address: &str,
+        amount_sats: u64,
+        options: OnchainSendOptions,
+    ) -> Result<OnchainSend, LightningError> {
+        self.inner
+            .send_onchain_with_options(address, amount_sats, options)
+            .await
+    }
+    fn local_spend_diagnostics(&self) -> LocalSpendDiagnostics {
+        self.inner.local_spend_diagnostics()
+    }
+    async fn release_local_spend(&self, txid: &str) -> Result<(), LightningError> {
+        self.inner.release_local_spend(txid).await
+    }
     async fn open_channel(
         &self,
         peer_pubkey: &str,

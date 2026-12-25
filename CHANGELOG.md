@@ -5,6 +5,68 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- **Change for scripts:** `POST /api/v1/payments/send-onchain` now requires
+  `request_id`, and `POST /api/v1/payments/open-channel` requires `operation_id`
+  (both a UUIDv4 you repeat on every retry). Without it the answer is `400` and
+  nothing is sent or opened. Before, a retry after a lost answer sent the money,
+  or opened a channel, a second time. A send whose outcome is unknown answers `202`
+  `outcome_uncertain` under its id, not `502`. Previews (`dry_run`) take no id.
+- An on-chain fee the box chooses itself now has a ceiling, 300 sat/vB unless
+  `[lightning] max_onchain_fee_rate_sat_per_vb` says otherwise. Before, a chain
+  server that reported 5,000 sat/vB was believed. Sends and channel opens above it
+  are refused with the rate, the fee in sats and what to do, and so is an estimate
+  that is too old. Sweeps of closed channels are offered at the ceiling. Penalties
+  and other claims on the peer's commitment race a deadline and are not limited. An
+  older binary refuses a config that has the new key. See `docs/ops/onchain-fees.md`.
+- One absurd fee estimate no longer keeps our side of a one-sided close from the
+  chain. Before, the box went on asking for that rate for as long as the close was
+  open, the wallet's reserve could not pay it, and nothing was sent. Now the wallet
+  pays what its coins can, follows today's estimate again, and spends at most half
+  of what a claim is worth when the rate is above the ceiling.
+- The coins of a closed channel wait for a lower fee when moving them would cost
+  more than one tenth of them at more than 5 sat/vB. `local_spends.closed_channel_sweep`
+  in `GET /api/v1/status` says so.
+- A box on its own Bitcoin Core reads the fees again also when no block comes for ten
+  minutes, so they do not grow too old to send or open a channel with.
+- **Change for scripts:** an on-chain send whose fee is above one tenth of the amount
+  is refused unless the owner accepts it with the new `max_fee_sats`. A named rate
+  above the ceiling needs `max_fee_sats` too. A channel open is held to the same
+  tenth, with `max_funding_fee_sats`. `dry_run: true` shows the exact fee of a send
+  or an open without doing it. The answer to a send holds `fee_sats` and
+  `fee_rate_sat_per_vb`, and a plain channel open now reports `funding_fee` too,
+  with the exact `fee_sats`. A payment row for an on-chain transaction names its
+  txid in `memo`.
+- **Change for scripts:** calendar invites, updates and RSVPs no longer pay
+  whatever the other node asks. They take `max_total_msat` like messages do;
+  without it at most 100,000 msat per person is paid. The same bound now holds for
+  messages, room messages, files and call signals sent with the owner's key and no
+  cap. It covers the admission a node may ask again after a reconnect too. A retry
+  of one message (the same `operation_id`) never gets fresh money: the bound, or the
+  `max_total_msat` it names, covers what earlier tries paid, and the refusal names that
+  (`already_paid_msat`) and the total needed (`required_msat`). A message sent without
+  a cap that is paid when its contact asks for admission again now gets it within the
+  same bound; before, it stayed paid and not delivered. Whatever is paid to deliver a
+  message that is already paid is held to the cap of the request that paid it, not to
+  the first one's. Porch traffic, a call block and a free call reply never buy admission.
+  Before, a node could get an entry fee for a read that was already paid. A paid
+  message is sent again for free on a connection that is admitted already, also when it
+  may buy nothing. A node that asks more than
+  100,000 msat for admission is refused with `409 price_cap_exceeded`
+  (`admission_above_limit`), not `502`, and a room's outcome row says what a member
+  asked. See `docs/PAID_SEND_CAPS.md`.
+- A channel open whose fee is above the `max_funding_fee_sats` you named is refused
+  before the peer is dialed. Before, the peer was dialed first.
+- A channel is no longer funded from an unconfirmed coin that can still be replaced: a
+  deposit from someone else, the change of a closing channel's fee transaction or the
+  coins of a closed channel. The spendable balance counts the last two before they
+  confirm. See `docs/ops/funding-fees.md`.
+- Only the organizer's own node can send or change a calendar event. Before, any node
+  that knew an event's id could replace its attendee list, and the organizer's next
+  update paid the new names. Such a message is refused with `calendar_not_organizer`.
+- An attendee named twice in an invite is sent and paid one copy, not two.
+- `local_spends` in `GET /api/v1/status` and `POST
+  /api/v1/payments/release-local-spend` work in the running node. Before, the
+  list was always empty and the release always failed.
 - A node with a fallback Esplora source now switches to it while it runs, not
   only at start. Before, a first source that began to limit requests or stopped
   answering left the wallet not ready until a restart, although the fallback

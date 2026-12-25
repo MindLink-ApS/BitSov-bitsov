@@ -1540,6 +1540,19 @@ async fn decrypt_and_process(
         }
         _ => None,
     };
+    // An event's attendee list is who its organizer's next update pays, so only the
+    // organizer's own node may write it: not under another node's name, and not over an
+    // event that another node, this one included, organizes.
+    if let Some(CalendarInbound::Event(event)) = &calendar {
+        let stored = storage.get_calendar_event(&event.event_id).await.map_err(|e| {
+            error!(sender = %sender, msg_id = %envelope.id, error = %e, "calendar event not read; envelope withheld for the sweep");
+            InboundRefusal::NotCommitted
+        })?;
+        let sender = sender.to_hex();
+        if event.organizer != sender || stored.is_some_and(|stored| stored.organizer != sender) {
+            return Err(InboundRefusal::Calendar(CalendarPayloadError::NotOrganizer));
+        }
+    }
 
     // Cache decrypted plaintext (encrypted at rest) for API access. A paid
     // message this node cannot keep is not delivered. A committed call block

@@ -670,6 +670,16 @@ impl LightningProvider for RecoveringLightning {
         p.send_onchain(address, amount_sats, fee_rate_sat_per_vb)
             .await
     }
+    async fn send_onchain_with_options(
+        &self,
+        address: &str,
+        amount_sats: u64,
+        options: konsensus_core::traits::lightning::OnchainSendOptions,
+    ) -> Result<konsensus_core::traits::lightning::OnchainSend, LightningError> {
+        self.backend()?
+            .send_onchain_with_options(address, amount_sats, options)
+            .await
+    }
     async fn open_channel(
         &self,
         peer_pubkey: &str,

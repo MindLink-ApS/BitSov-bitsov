@@ -195,6 +195,7 @@ pub async fn handle_peer_lightning_info(
         priority,
         // Use the already-budgeted fee buffer as a hard transaction fee cap.
         max_funding_fee_sats: Some(funding_fee_buffer_sats(max_fee_rate)),
+        ..Default::default()
     });
     let current_fee_rate = if let Some(options) = &funding_options {
         let quote = lightning.funding_fee_quote(options.clone()).await?;

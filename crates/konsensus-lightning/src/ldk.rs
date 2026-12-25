@@ -55,6 +55,9 @@ pub struct LdkConfig {
     pub forward_to_private_channels: bool,
     /// Breach window (blocks) we ask peers to accept on new channels; `None` keeps LDK's 144.
     pub our_to_self_delay_blocks: Option<u16>,
+    /// The most this node pays per vbyte when it chooses an on-chain fee itself;
+    /// `None` keeps [`DEFAULT_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB`].
+    pub max_onchain_fee_rate_sat_per_vb: Option<u64>,
     /// Shared per-file diagnostic log limits.
     pub logging: konsensus_core::logging::LoggingConfig,
     /// Own Bitcoin Core overrides Esplora, including probes and fallback.
@@ -112,6 +115,10 @@ impl std::fmt::Debug for LdkConfig {
                 &self.forward_to_private_channels,
             )
             .field("our_to_self_delay_blocks", &self.our_to_self_delay_blocks)
+            .field(
+                "max_onchain_fee_rate_sat_per_vb",
+                &self.max_onchain_fee_rate_sat_per_vb,
+            )
             .field("logging", &self.logging)
             .field("bitcoind", &self.bitcoind)
             .field("electrum", &self.electrum)
@@ -176,10 +183,30 @@ impl LdkConfig {
             )),
             accept_forwards_to_priv_channels: self.forward_to_private_channels,
             our_to_self_delay: self.our_to_self_delay_blocks,
+            max_fee_rate_sat_per_vb: self
+                .max_onchain_fee_rate_sat_per_vb
+                .unwrap_or(DEFAULT_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB),
             work_admission: admission.map(ldk_node::config::WorkAdmissionCheck::new),
             default_channel_config: Some(crate::forwarding_fees::default_channel_config()),
             ..Default::default()
         }
+    }
+}
+
+/// The ceiling on an on-chain fee rate this node chooses itself, unless the owner
+/// sets `lightning.max_onchain_fee_rate_sat_per_vb`.
+pub use ldk_node::DEFAULT_MAX_FEE_RATE_SAT_PER_VB as DEFAULT_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB;
+
+/// Validate before starting any network work; `None` keeps the default.
+pub fn validate_max_onchain_fee_rate(sat_per_vb: Option<u64>) -> Result<(), LightningError> {
+    let highest = konsensus_core::fee_rate::MAX_FEE_RATE_SAT_PER_VB as u64;
+    match sat_per_vb {
+        Some(rate) if !(1..=highest).contains(&rate) => {
+            Err(LightningError::InvalidStartupConfig(format!(
+                "lightning.max_onchain_fee_rate_sat_per_vb must be between 1 and {highest} sat/vB, got {rate}"
+            )))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -903,6 +930,7 @@ impl LdkProvider {
         let mnemonic_phrase = Zeroizing::new(std::mem::take(&mut config.mnemonic));
         let esplora_sync_config = config.esplora_sync_intervals.to_sync_config()?;
         validate_our_to_self_delay(config.our_to_self_delay_blocks)?;
+        validate_max_onchain_fee_rate(config.max_onchain_fee_rate_sat_per_vb)?;
         let sync_intervals = if config.bitcoind.is_some() || config.electrum.is_some() {
             BackgroundSyncConfig::default()
         } else {
@@ -2557,6 +2585,29 @@ impl LightningProvider for LdkProvider {
         amount_sats: u64,
         fee_rate_sat_per_vb: Option<f32>,
     ) -> Result<String, LightningError> {
+        let options = konsensus_core::traits::lightning::OnchainSendOptions {
+            fee_rate_sat_per_vb,
+            ..Default::default()
+        };
+        let sent = self
+            .send_onchain_with_options(address, amount_sats, options)
+            .await?;
+        let txid = sent
+            .txid
+            .ok_or_else(|| LightningError::Backend("send returned no transaction id".into()))?;
+        if sent.visible {
+            Ok(txid)
+        } else {
+            Err(LightningError::BroadcastUnconfirmed { txid })
+        }
+    }
+
+    async fn send_onchain_with_options(
+        &self,
+        address: &str,
+        amount_sats: u64,
+        options: konsensus_core::traits::lightning::OnchainSendOptions,
+    ) -> Result<konsensus_core::traits::lightning::OnchainSend, LightningError> {
         use std::str::FromStr;
         let addr = ldk_node::bitcoin::Address::from_str(address)
             .map_err(|e| LightningError::PaymentNotDispatched(format!("invalid address: {e}")))?
@@ -2565,7 +2616,8 @@ impl LightningProvider for LdkProvider {
         // floored fractional rates (`0.5 → 0`), producing transactions LDK
         // accepted but the network would not propagate. The shared validator
         // rejects NaN/Inf, enforces a 1.0–10_000.0 sat/vB band, and ceil-rounds.
-        let fee_rate = fee_rate_sat_per_vb
+        let fee_rate = options
+            .fee_rate_sat_per_vb
             .map(|r| {
                 let rate_u64 = validate_fee_rate_sat_per_vb(r)
                     .map_err(|e| LightningError::PaymentNotDispatched(e.to_string()))?;
@@ -2581,25 +2633,43 @@ impl LightningProvider for LdkProvider {
         self.onchain_operations
             .run(async move {
                 let sender = node.clone();
-                let txid = tokio::task::spawn_blocking(move || {
-                    sender
-                        .onchain_payment()
-                        .send_to_address(&addr, amount_sats, fee_rate)
+                let sent = tokio::task::spawn_blocking(move || {
+                    sender.onchain_payment().send_to_address_with_fee_limit(
+                        &addr,
+                        amount_sats,
+                        fee_rate,
+                        options.max_fee_sats,
+                        options.preview,
+                    )
                 })
                 .await
                 .map_err(|e| LightningError::Backend(format!("send_onchain worker failed: {e}")))?
                 .map_err(classify_onchain_send_error)?;
+                let mut result = konsensus_core::traits::lightning::OnchainSend {
+                    txid: sent.txid.map(|txid| txid.to_string()),
+                    visible: false,
+                    fee_sats: Some(sent.fee_sats),
+                    fee_rate_sat_per_vb: Some(sent.fee_rate.to_sat_per_kwu() as f64 / 250.0),
+                    allowed_fee_sats: Some(sent.allowed_fee_sats),
+                };
+                let Some(txid) = sent.txid else {
+                    return Ok(result);
+                };
                 // Vendored Wallet records and persists this spend before returning.
                 // Chain acceptance is separate evidence, checked against the selected source.
-                let txid_string = txid.to_string();
-                crate::onchain::verify_broadcast(&txid_string, |id| chain.tx_visible(id)).await?;
+                let id = txid.to_string();
+                let seen = crate::onchain::verify_broadcast(&id, |id| chain.tx_visible(id)).await;
+                if seen.is_err() {
+                    return Ok(result);
+                }
                 node.transaction_broadcast_verified(txid).map_err(|e| {
                     LightningError::Backend(format!(
                         "transaction {txid} accepted but wallet reservation update failed: {e}"
                     ))
                 })?;
-                tracing::info!(%txid, amount_sats, "on-chain send verified");
-                Ok(txid_string)
+                tracing::info!(%txid, amount_sats, fee_sats = sent.fee_sats, "on-chain send verified");
+                result.visible = true;
+                Ok(result)
             })
             .await
     }
@@ -2641,7 +2711,11 @@ impl LightningProvider for LdkProvider {
             let channel_id = tokio::task::spawn_blocking(move || open_ldk_channel(
                 opener.as_ref(), &peer_pubkey, &peer_addr, amount_sats, announce, fee_rate_sat_per_vb,
             )).await.map_err(|e| LightningError::Backend(format!("open_channel worker failed: {e}")))??;
-            finish_ldk_channel_open(channel_id, |pending_id| {
+            let mut result = finish_ldk_channel_open(channel_id, |pending_id| {
+                if let Some(reason) = node.channel_funding_failure(pending_id)
+                    .map_err(|e| LightningError::Backend(format!("funding outcome unavailable: {e}")))? {
+                    return Err(LightningError::PaymentNotDispatched(reason));
+                }
                 let channel = node.list_channels().into_iter()
                     .find(|ch| ch.user_channel_id == pending_id)
                     .ok_or_else(|| LightningError::Backend(format!(
@@ -2661,7 +2735,9 @@ impl LightningProvider for LdkProvider {
                 }
                 Ok(visible)
                 }
-            }).await
+            }).await?;
+            result.funding_fee = paid_funding_fee(&node, &result);
+            Ok(result)
         }).await
     }
 
@@ -2669,9 +2745,16 @@ impl LightningProvider for LdkProvider {
         &self,
         options: konsensus_core::traits::lightning::FundingOptions,
     ) -> Result<konsensus_core::traits::lightning::FundingFeeEstimate, LightningError> {
-        Ok(funding_estimate(&select_funding_policy(
-            &self.node, options,
-        )?))
+        let amount_sats = options.preview_amount_sats;
+        let policy = select_funding_policy(&self.node, options)?;
+        let mut quote = funding_estimate(&policy);
+        if let Some(amount_sats) = amount_sats {
+            quote.fee_sats = self.node.funding_fee_sats(amount_sats, &policy).ok();
+            quote
+                .max_funding_fee_sats
+                .get_or_insert(amount_sats / ldk_node::MAX_FEE_SHARE_OF_AMOUNT);
+        }
+        Ok(quote)
     }
 
     async fn open_channel_with_funding(
@@ -2690,7 +2773,6 @@ impl LightningProvider for LdkProvider {
         self.onchain_operations.run(async move {
             validate_channel_announcement(node.as_ref(), announce)?;
             let policy = select_funding_policy(&node, options)?;
-            let estimate = funding_estimate(&policy);
             let opener = node.clone();
             let channel_id = tokio::task::spawn_blocking(move || open_ldk_channel_with_policy(
                 opener.as_ref(), &peer_pubkey, &peer_addr, amount_sats, announce, Some(policy), push_msat,
@@ -2720,7 +2802,7 @@ impl LightningProvider for LdkProvider {
                 Ok(visible)
                 }
             }).await?;
-            result.funding_fee = Some(estimate);
+            result.funding_fee = paid_funding_fee(&node, &result);
             Ok(result)
         }).await
     }
@@ -2739,6 +2821,7 @@ impl LightningProvider for LdkProvider {
                     last_seen_at: r.last_seen_at,
                 })
                 .collect(),
+            closed_channel_sweep: self.node.closed_channel_sweep_note(),
         }
     }
 
@@ -3577,7 +3660,11 @@ fn convert_payment_details(details: &ldk_node::payment::PaymentDetails) -> Payme
         status: convert_status(details.status),
         direction: convert_direction(details.direction),
         timestamp: details.latest_update_timestamp,
-        memo: None,
+        // An on-chain row has no payment hash: name the transaction instead.
+        memo: match &details.kind {
+            LdkPaymentKind::Onchain { txid, .. } => Some(format!("on-chain transaction {txid}")),
+            _ => None,
+        },
         fee_msat: details.fee_paid_msat,
     }
 }
@@ -4102,11 +4189,21 @@ fn learn_invoice_route_hints(
 /// (OnchainTxSigningFailed / OnchainTxCreationFailed) and records the spend
 /// (PersistenceFailed, rolled back before any broadcast). Only then does it hand
 /// the transaction to the broadcaster, which cannot fail, and return Ok(txid).
-/// These errors therefore prove nothing was sent. Any other variant stays
+/// A missing or old estimate, a rate above the ceiling and a fee above the limit are
+/// refused before signing. These errors therefore prove nothing was sent. Any other variant stays
 /// ambiguous so a future vendor change cannot turn a sent spend into a refusal.
 fn classify_onchain_send_error(error: ldk_node::NodeError) -> LightningError {
     use ldk_node::NodeError::*;
     match error {
+        FeerateEstimationUpdateFailed => LightningError::PaymentNotDispatched(format!(
+            "{NO_FRESH_FEE_ESTIMATE} You can also name a rate with fee_rate_sat_per_vb."
+        )),
+        FeeRateAboveCeiling { .. } => LightningError::PaymentNotDispatched(format!(
+            "{error} Send later, name a rate with fee_rate_sat_per_vb, or raise lightning.max_onchain_fee_rate_sat_per_vb."
+        )),
+        OnchainFeeAboveLimit { fee_sats, .. } => LightningError::PaymentNotDispatched(format!(
+            "{error} Send later, or accept this fee with max_fee_sats = {fee_sats}."
+        )),
         NotRunning
         | InvalidAddress
         | InsufficientFunds
@@ -4352,6 +4449,7 @@ fn open_ldk_channel_with_policy(
     };
 
     // Open channel (connect + open in one call)
+    let named_limit = policy.as_ref().is_some_and(|p| p.max_fee_sats().is_some());
     let user_channel_id = if let Some(policy) = policy {
         node.open_with_funding_policy(
             node_pubkey,
@@ -4370,6 +4468,23 @@ fn open_ldk_channel_with_policy(
         // vendor/ldk-node/src/lib.rs: Node::open_channel_inner checks is_running
         // before connecting, checking funds, or calling create_channel.
         ldk_node::NodeError::NotRunning => {
+            LightningError::PaymentNotDispatched(format!("open_channel failed: {e}"))
+        }
+        // The caller's own limit: the same stable reason as when the funding
+        // transaction is built, so a caller need not match on prose.
+        ldk_node::NodeError::OnchainFeeAboveLimit { fee_sats, .. } if named_limit => {
+            LightningError::PaymentNotDispatched(format!(
+                "{}: {e} Open the channel later, or accept this fee with max_funding_fee_sats = {fee_sats}.",
+                konsensus_core::traits::lightning::FUNDING_FEE_CAP_EXCEEDED
+            ))
+        }
+        // vendor/ldk-node/src/lib.rs: open_channel_inner chooses and checks the
+        // funding rate before it dials the peer.
+        ldk_node::NodeError::FeerateEstimationUpdateFailed
+        | ldk_node::NodeError::FeeRateAboveCeiling { .. }
+        | ldk_node::NodeError::OnchainFeeAboveLimit { .. } => funding_rate_refusal(e),
+        // Building that transaction to know its fee, also before the dial.
+        ldk_node::NodeError::OnchainTxCreationFailed => {
             LightningError::PaymentNotDispatched(format!("open_channel failed: {e}"))
         }
         // vendor/ldk-node/src/lib.rs: open_channel_inner calls
@@ -4415,9 +4530,41 @@ fn select_funding_policy(
     node: &LdkNode,
     options: konsensus_core::traits::lightning::FundingOptions,
 ) -> Result<ldk_node::funding::FundingPolicy, LightningError> {
-    node.funding_fee_quote(ldk_funding_priority(options.priority), options.max_funding_fee_sats).map_err(|error| LightningError::PaymentNotDispatched(format!(
-        "funding estimate unavailable or invalid (fresh LDK estimate and valid fee cap required): {error}"
-    )))
+    node.funding_fee_quote(ldk_funding_priority(options.priority), options.max_funding_fee_sats).map_err(|error| match error {
+        ldk_node::NodeError::FeeRateAboveCeiling { .. } => funding_rate_refusal(error),
+        _ => LightningError::PaymentNotDispatched(format!(
+            "funding estimate unavailable or invalid (fresh LDK estimate and valid fee cap required): {error}"
+        )),
+    })
+}
+
+const NO_FRESH_FEE_ESTIMATE: &str = "The chain source has given no fresh fee estimate, so nothing was signed. Try again when it answers.";
+
+/// The box chose the funding rate and may not pay it, or not that much. Nothing was dialed or signed.
+fn funding_rate_refusal(error: ldk_node::NodeError) -> LightningError {
+    LightningError::PaymentNotDispatched(match error {
+        ldk_node::NodeError::FeerateEstimationUpdateFailed => NO_FRESH_FEE_ESTIMATE.into(),
+        ldk_node::NodeError::OnchainFeeAboveLimit { fee_sats, .. } => format!(
+            "{error} Open the channel later, make it larger, or accept this fee with max_funding_fee_sats = {fee_sats}."
+        ),
+        _ => format!(
+            "{error} Open the channel later, or raise lightning.max_onchain_fee_rate_sat_per_vb."
+        ),
+    })
+}
+
+/// The pinned rate and the exact fee of a channel this node funded.
+fn paid_funding_fee(
+    node: &LdkNode,
+    result: &konsensus_core::traits::lightning::ChannelOpenResult,
+) -> Option<konsensus_core::traits::lightning::FundingFeeEstimate> {
+    let id = parse_user_channel_id(result.user_channel_id.as_deref()?).ok()?;
+    let mut fee = funding_estimate(&node.channel_funding_policy(id).ok()??);
+    fee.fee_sats = result
+        .funding_txid
+        .as_deref()
+        .and_then(|txid| node.onchain_transaction_fee_sats(txid.parse().ok()?));
+    Some(fee)
 }
 
 fn funding_estimate(
@@ -4437,6 +4584,7 @@ fn funding_estimate(
         expected_confirmation_minutes: blocks * 10,
         estimated_fee_rate_sat_per_vb: policy.estimated_fee_rate_sat_per_kwu() as f64 / 250.0,
         max_funding_fee_sats: policy.max_fee_sats(),
+        fee_sats: None,
     }
 }
 

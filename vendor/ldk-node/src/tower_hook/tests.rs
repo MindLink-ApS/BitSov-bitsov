@@ -1287,11 +1287,14 @@ fn fee_ladder_caps_floor_dust_and_overflow() {
             .len(),
         1
     );
-    assert!(form_candidate(id, &commitment, &script, 1_000_000).is_none());
-    assert!(
-        form_candidate(id, &commitment, &script, 1 << 30).is_none(),
-        "multipliers must not wrap to zero fees"
-    );
+    // An estimate no penalty can pay (4,000 sat/vB and more) still leaves one: this state
+    // is prepared only once. The multipliers never wrap to zero fees.
+    for absurd in [1_000_000, 1 << 30, u32::MAX] {
+        let kept = form_candidate(id, &commitment, &script, absurd).expect("one penalty is kept");
+        assert_eq!(kept.ladder.len(), 1, "{absurd}");
+        let fee = kept.value - kept.ladder[0].output[0].value.to_sat();
+        assert!((kept.value / 8..=kept.value / 2).contains(&fee), "{fee} of {}", kept.value);
+    }
     let dust_monitor = nodes[0]
         .chain_monitor
         .chain_monitor
@@ -1441,7 +1444,7 @@ fn crash_with_tower_ahead_of_durable_monitor_does_not_block_new_states() {
 }
 
 #[test]
-fn production_tower_fee_uses_unadjusted_one_block_estimate() {
+fn production_tower_fee_uses_unadjusted_one_block_estimate_up_to_the_ceiling() {
     use crate::fee_estimator::{apply_post_estimation_adjustments, OnchainFeeEstimator};
     let estimator = OnchainFeeEstimator::new(60);
     let target = lightning::chain::chaininterface::ConfirmationTarget::MaximumFeeEstimate.into();
@@ -1451,7 +1454,7 @@ fn production_tower_fee_uses_unadjusted_one_block_estimate() {
             bitcoin::FeeRate::from_sat_per_kwu(raw as u64),
         );
         estimator.set_test_fee_rate_cache([(target, padded)].into_iter().collect());
-        assert_eq!(estimator.tower_justice_rate(), raw);
+        assert_eq!(estimator.tower_justice_rate(), raw.min(300 * 250));
     }
 }
 

@@ -23,7 +23,27 @@ amounts. Concurrent pricing updates cannot increase the dispatched amount.
 An invoice response must still match the exact amount requested. Cap refusal
 returns HTTP 409 with `{"code":"price_cap_exceeded","error":"…"}` and no
 invoice or payment dispatch. Existing errors retain their numeric HTTP code.
-Omitting total/recipient caps leaves principal uncapped; the routing policy still applies.
+
+Without a cap, the owner's key pays one recipient at most 100,000 msat all-in,
+the most a first contact may cost. A higher price is refused unpaid with
+`reason: total_cap_required`; send `max_total_msat` to accept it. The bound covers
+the whole action, also the admission their node may ask again after a reconnect:
+when the listed price fits but price, admission and both routing ceilings together
+do not, nothing is paid and the refusal (`readmission_required`) names the amounts.
+A retry with the same `operation_id` never gets fresh money: its `max_total_msat`, or
+the bound without one, covers everything earlier tries paid too, each admission with its
+fee (the ceiling where the wallet does not report the fee). Such a refusal carries
+`already_paid_msat` and, when known, `required_msat`: the total cap that covers both.
+In a room the bound holds for each member. It holds for call signals too: an owner-key offer or
+call block without `max_total_msat` is refused above it, also when the offer's
+consent fields (`max_block_msat` and the others) are given, because those bound the
+call's minutes and not the payment being made. Budget grants keep their own limits.
+
+Calendar invites, updates and RSVPs take the same optional `max_total_msat`. It
+covers the whole action: every attendee's price, routing fees and any admission.
+When the prices do not fit, the action is refused before the event is stored or
+anyone is paid. Without it the 100,000 msat bound holds for each attendee, and an
+attendee who asks more is listed in `failed_for`, unpaid.
 
 A paid send to a contact is priced by that contact, never by this node's own
 tariff: a payment below the contact's price is refused by its gate, and a
@@ -67,9 +87,25 @@ and both fee ceilings fit that same caller cap (and any grant); the all-in
 amount is reserved before dispatch. Rooms, files, and other non-chat kinds keep
 refusing a capped reconnect before any quote (`caller_cap = Some(0)`). A chat
 call with `Some(0)` or a cap below the message all-in also refuses before
-asking. No quote, or a quote that does not fit, is refused before payment. An
-uncapped authorized request may reserve and pay that additional all-in
-admission under existing G1 admission authority.
+asking. No quote, or a quote that does not fit, is refused before payment. Without
+a cap the owner's key pays re-admission for every kind within the 100,000 msat
+bound above, and a paired caller within its grant. A message that is already paid when
+its contact asks for admission again is held to the caps of the request that paid it
+(`max_total_msat` less everything paid, and its `max_routing_fee_msat`) or, when that
+request had the owner's key and named none, to the same bound. An earlier try's caps, or
+those of a request sent after the payment, change nothing. A first contact the owner
+confirmed for a paired app stays within the confirmed total. If admission does not fit,
+the message stays paid and not delivered, and `paid_not_delivered` names the cap; on a
+connection that is already admitted it is sent again for free, whoever sent it. A
+paired caller whose request named no cap buys nothing more there. Porch traffic (kinds
+500, 501 and 510) and a call block never buy admission, before or after they are paid,
+and neither does a call answer or decline that went out free.
+
+One admission never costs more than 100,000 msat, whatever cap is named. A node
+that asks more is refused with 409 `price_cap_exceeded`,
+`reason: admission_above_limit`, and nothing is paid. In a room that member's row is
+`refused` and its `reason` names the amounts. A message held for a contact stays held
+until its deadline, as the contact may lower it.
 
 The node advertises this as `quoted_readmission_v1`. The quote is bound to the
 connection generation that asked for it: captured before the request, required
@@ -80,7 +116,8 @@ was paid). A capped refusal is 409 `price_cap_exceeded` with
 quote stays cached for the same connection, and
 `POST /messages/first-contact/quote` returns it (admission, message, both fee
 ceilings, `total_msat`). The client shows it and sends the same `operation_id`
-again with `max_total_msat` = that total; the node pays exactly that invoice.
+again with `max_total_msat` = that total, plus `already_paid_msat` when the refusal
+names one; the node pays exactly that invoice.
 Whatever branch the re-admission took (a fresh quote, or resuming an admission
 an earlier call paid or left in flight, or a connection already admitted), the
 message price it carries is checked again before the message is paid: its

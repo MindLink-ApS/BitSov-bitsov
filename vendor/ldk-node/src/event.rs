@@ -1834,10 +1834,10 @@ where
 				// LDK regenerates unresolved bump events after restart. Runtime
 				// tracks this non-cancellable task through orderly shutdown.
 				let handler = Arc::clone(&self.bump_tx_event_handler);
-				let gate = Arc::clone(&self.wallet.operation_lock);
+				let wallet = Arc::clone(&self.wallet);
 				self.runtime.spawn_background_task(async move {
-					let _guard = gate.lock().await;
-					handler.handle_event(&bte).await;
+					let _guard = wallet.operation_lock.lock().await;
+					crate::wallet::bump::run(&wallet, &handler, bte).await;
 				});
 			},
 			LdkEvent::OnionMessageIntercepted { peer_node_id, message } => {

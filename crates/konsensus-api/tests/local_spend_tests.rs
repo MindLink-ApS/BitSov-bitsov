@@ -54,6 +54,7 @@ impl LightningProvider for Wallet {
         LocalSpendDiagnostics {
             unreadable_rows: 2,
             reservations: self.0.lock().unwrap().clone(),
+            closed_channel_sweep: Some("waits for a lower fee".into()),
         }
     }
     async fn release_local_spend(&self, txid: &str) -> Result<(), LightningError> {
@@ -89,7 +90,7 @@ async fn pending_visibility_is_http_success_with_channel_and_txid() {
                 .header("authorization", auth)
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    r#"{"peer_pubkey":"peer","peer_addr":"unused","amount_sats":50000}"#,
+                    r#"{"peer_pubkey":"peer","peer_addr":"unused","amount_sats":50000,"operation_id":"6f1c9a52-6c8e-4c1e-9f3b-2d6a0e7b5c41"}"#,
                 ))
                 .unwrap(),
         )
@@ -120,6 +121,10 @@ async fn owner_release_and_status_diagnostics() {
     let body = json(resp).await;
     assert_eq!(body["local_spends"]["unreadable_rows"], 2);
     assert_eq!(body["local_spends"]["reservations"][0]["created_at"], 123);
+    assert_eq!(
+        body["local_spends"]["closed_channel_sweep"],
+        "waits for a lower fee"
+    );
     let resp = app
         .clone()
         .oneshot(

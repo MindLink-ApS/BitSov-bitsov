@@ -132,7 +132,9 @@ for a kind-400 offer, in msat:
 
 All limits are inclusive: equality succeeds if the ordinary grant, liquidity,
 and call checks pass. Each field may be omitted independently; an absent or
-null field adds no consent limit, preserving previous clients' behavior. Zero
+null field adds no consent limit, preserving previous clients' behavior. Every
+payment of an owner-key call, the offer and each block, is still held to 100,000
+msat unless it carries `max_total_msat` (see `docs/PAID_SEND_CAPS.md`). Zero
 is a real ceiling. The checks also apply to owner-authenticated offers when
 supplied, although those calls do not create a paired-app hold. Other kinds
 do not use these offer fields.

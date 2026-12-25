@@ -149,6 +149,7 @@ fn ldk_config_construction() {
         tower: Default::default(),
         forward_to_private_channels: false,
         our_to_self_delay_blocks: None,
+        max_onchain_fee_rate_sat_per_vb: None,
         lsps2_service: Default::default(),
         channel_peers: None,
         channel_capacity_limits: Default::default(),
@@ -222,6 +223,11 @@ fn ldk_config_construction() {
         config.our_to_self_delay_blocks = Some(delay);
         assert_eq!(config.node_config(None).our_to_self_delay, Some(delay));
     }
+    // The owner's fee ceiling reaches the wallet; without one the default does.
+    config.max_onchain_fee_rate_sat_per_vb = None;
+    assert_eq!(config.node_config(None).max_fee_rate_sat_per_vb, 300);
+    config.max_onchain_fee_rate_sat_per_vb = Some(50);
+    assert_eq!(config.node_config(None).max_fee_rate_sat_per_vb, 50);
 }
 
 #[test]
@@ -315,6 +321,7 @@ async fn invalid_mnemonic_errors() {
         tower: Default::default(),
         forward_to_private_channels: false,
         our_to_self_delay_blocks: None,
+        max_onchain_fee_rate_sat_per_vb: None,
         lsps2_service: Default::default(),
         channel_peers: None,
         channel_capacity_limits: Default::default(),
@@ -350,6 +357,7 @@ async fn out_of_range_our_to_self_delay_refuses_startup() {
         tower: Default::default(),
         forward_to_private_channels: false,
         our_to_self_delay_blocks: Some(143),
+        max_onchain_fee_rate_sat_per_vb: None,
         lsps2_service: Default::default(),
         channel_peers: None,
         channel_capacity_limits: Default::default(),
@@ -414,6 +422,7 @@ async fn hub_only_allowlist_parses_hub_keys_and_refuses_the_hub_service() {
         tower: Default::default(),
         forward_to_private_channels: false,
         our_to_self_delay_blocks: None,
+        max_onchain_fee_rate_sat_per_vb: None,
         lsps2_service: crate::lsps2_service::Lsps2ServiceConfig {
             enabled: true,
             require_token: Some("pilot".into()),
@@ -589,6 +598,29 @@ fn convert_bolt11_payment_details() {
     assert_eq!(result.status, PaymentStatus::Settled);
     assert_eq!(result.timestamp, 1_700_000_000);
     assert!(result.memo.is_none());
+}
+
+/// After a crash the owner finds a send by its transaction: an on-chain row has no
+/// payment hash.
+#[test]
+fn convert_onchain_payment_details_names_the_transaction() {
+    let txid: bitcoin::Txid = "cd".repeat(32).parse().unwrap();
+    let result = convert_payment_details(&ldk_node::payment::PaymentDetails {
+        id: ldk_node::lightning::ln::channelmanager::PaymentId([22u8; 32]),
+        kind: LdkPaymentKind::Onchain {
+            txid,
+            status: ldk_node::payment::ConfirmationStatus::Unconfirmed,
+        },
+        amount_msat: Some(50_000_000),
+        fee_paid_msat: Some(705_000),
+        direction: ldk_node::payment::PaymentDirection::Outbound,
+        status: LdkPaymentStatus::Pending,
+        latest_update_timestamp: 1_700_000_000,
+        recorded_before_send: false,
+    });
+    let memo = format!("on-chain transaction {txid}");
+    assert_eq!(result.memo.as_deref(), Some(memo.as_str()));
+    assert_eq!(result.fee_msat, Some(705_000));
 }
 
 #[test]
@@ -1759,9 +1791,9 @@ fn offline_safety_checkpoint_never_uses_partial_best_block() {
 #[path = "ldk_late_failure.rs"]
 mod late_failure;
 
-#[test]
-fn channel_push_reaches_opener_with_and_without_funding_policy() {
-    // Obtain the opaque policy through the real estimator; its fields are private.
+/// A funding policy with a named fee limit of 1,000 sats, from the real estimator:
+/// its fields are private.
+fn policy_with_a_named_limit() -> ldk_node::funding::FundingPolicy {
     let mut server = mockito::Server::new();
     let _fees = server
         .mock("GET", "/fee-estimates")
@@ -1774,10 +1806,52 @@ fn channel_push_reaches_opener_with_and_without_funding_policy() {
     builder.set_chain_source_esplora(server.url(), None);
     let estimator = builder.build().unwrap();
     estimator.start().unwrap();
-    let funding_policy = estimator
+    let policy = estimator
         .funding_fee_quote(ldk_node::funding::FundingPriority::Economy, Some(1000))
         .unwrap();
     estimator.stop().unwrap();
+    policy
+}
+
+/// The starter hub ends a request on this reason, so a limit the caller named is
+/// refused with it, also before the dial. A larger channel would not help there.
+#[test]
+fn a_fee_above_a_named_limit_is_refused_with_the_reason_the_hub_reads() {
+    let mut node = MockChannelOpener::new();
+    node.expect_has_node_alias().return_const(true);
+    node.expect_has_listening_addresses().return_const(true);
+    node.expect_open_with_funding_policy()
+        .times(1)
+        .returning(|_, _, _, _, _, _| {
+            Err(ldk_node::NodeError::OnchainFeeAboveLimit {
+                fee_sats: 1_530,
+                sat_per_vb: 10,
+                limit_sats: 1_000,
+            })
+        });
+    let result = open_ldk_channel_with_policy(
+        &node,
+        CHANNEL_PEER,
+        "127.0.0.1:9735",
+        100_000,
+        false,
+        Some(policy_with_a_named_limit()),
+        None,
+    );
+    let Err(LightningError::PaymentNotDispatched(reason)) = &result else {
+        panic!("{result:?}")
+    };
+    assert!(
+        reason.starts_with("funding_fee_cap_exceeded: The miner fee would be 1530 sats"),
+        "{reason}"
+    );
+    assert!(reason.contains("max_funding_fee_sats = 1530"), "{reason}");
+    assert!(!reason.contains("make it larger"), "{reason}");
+}
+
+#[test]
+fn channel_push_reaches_opener_with_and_without_funding_policy() {
+    let funding_policy = policy_with_a_named_limit();
     for announce in [false, true] {
         for use_policy in [false, true] {
             let mut node = MockChannelOpener::new();
@@ -1934,6 +2008,12 @@ fn channel_open_pre_dispatch_refusals_release_the_operation() {
         E::ChannelCreationFailed,
         E::ChannelCapacityExceeded,
         E::TotalChannelCapacityExceeded,
+        E::OnchainTxCreationFailed,
+        E::OnchainFeeAboveLimit {
+            fee_sats: 45_800,
+            sat_per_vb: 299,
+            limit_sats: 5_000,
+        },
     ] {
         for announce in [false, true] {
             let mut node = MockChannelOpener::new();
@@ -1961,6 +2041,23 @@ fn channel_open_pre_dispatch_refusals_release_the_operation() {
                 "{error:?}: {result:?}"
             );
         }
+    }
+}
+
+#[test]
+fn a_channel_fee_above_a_tenth_is_refused_with_the_way_to_accept_it() {
+    let error = ldk_node::NodeError::OnchainFeeAboveLimit {
+        fee_sats: 45_800,
+        sat_per_vb: 299,
+        limit_sats: 5_000,
+    };
+    let words = super::funding_rate_refusal(error).to_string();
+    for part in [
+        "45800 sats (299 sat/vB)",
+        "5000 sats allowed",
+        "max_funding_fee_sats = 45800",
+    ] {
+        assert!(words.contains(part), "{words}");
     }
 }
 
@@ -2514,6 +2611,7 @@ async fn slow_answer_is_kept_while_another_esplora_endpoint_is_silent() {
         tower: Default::default(),
         forward_to_private_channels: false,
         our_to_self_delay_blocks: None,
+        max_onchain_fee_rate_sat_per_vb: None,
         lsps2_service: Default::default(),
         channel_peers: None,
         channel_capacity_limits: Default::default(),

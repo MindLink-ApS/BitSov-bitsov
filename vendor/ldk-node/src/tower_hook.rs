@@ -450,8 +450,7 @@ fn form_candidate(
     let value = trusted.built_transaction().transaction.output[index]
         .value
         .to_sat();
-    let base = feerate.max(253);
-    let ladder: Vec<_> = [1, 4, 16]
+    let steps = |base: u32| -> Vec<_> { [1, 4, 16]
         .into_iter()
         .filter_map(|multiplier| {
             // LDK accepts u64 but internally casts the rate to u32. Never wrap a tier.
@@ -464,7 +463,15 @@ fn form_candidate(
                 && output.value >= destination.minimal_non_dust())
             .then_some(tx)
         })
-        .collect();
+        .collect() };
+    // This state is prepared only once. When the estimate costs more than half of the
+    // output, keep the highest penalty the output can pay instead of none.
+    let mut base = feerate.max(253);
+    let mut ladder = steps(base);
+    while ladder.is_empty() && base > 253 {
+        base = (base / 2).max(253);
+        ladder = steps(base);
+    }
     if ladder.is_empty() {
         return None;
     }

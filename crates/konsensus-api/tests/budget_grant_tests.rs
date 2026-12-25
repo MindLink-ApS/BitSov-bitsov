@@ -1120,7 +1120,7 @@ async fn unmetered_money_routes_refuse_a_paired_grant() {
         .call(
             "POST",
             "/api/v1/payments/send-onchain",
-            Some(json!({"address": "bcrt1qx", "amount_sats": 1000})),
+            Some(json!({"address": "bcrt1qx", "amount_sats": 1000, "request_id": "6f1c9a52-6c8e-4c1e-9f3b-2d6a0e7b5c41"})),
             Some(owner.trim_start_matches("Bearer ")),
         )
         .await;
@@ -2572,11 +2572,12 @@ async fn direct_send_onchain_and_channel_refusals_preserve_not_dispatched() {
     for (route, request) in [
         (
             "send-onchain",
-            json!({"address": "bcrt1-test", "amount_sats": 1000}),
+            json!({"address": "bcrt1-test", "amount_sats": 1000, "request_id": "6f1c9a52-6c8e-4c1e-9f3b-2d6a0e7b5c41"}),
         ),
         (
             "open-channel",
-            json!({"peer_pubkey": PEER_LN, "peer_addr": "127.0.0.1:9735", "amount_sats": 1000}),
+            json!({"peer_pubkey": PEER_LN, "peer_addr": "127.0.0.1:9735", "amount_sats": 1000,
+                "operation_id": "6f1c9a52-6c8e-4c1e-9f3b-2d6a0e7b5c41"}),
         ),
         ("close-channel", json!({"channel_id": "test-channel"})),
     ] {
