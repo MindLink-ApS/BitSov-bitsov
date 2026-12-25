@@ -34,7 +34,7 @@ pub struct Plan {
 pub fn check_fee_rate(sat_per_vb: u64, ceiling: Option<u64>) -> Result<()> {
     let ceiling = ceiling.unwrap_or(ldk_node::DEFAULT_MAX_FEE_RATE_SAT_PER_VB);
     if sat_per_vb > ceiling {
-        return Err(format!("--fee-rate {sat_per_vb} is above this node's ceiling of {ceiling} sat/vB for on-chain fees. Nothing was sent. If you really want to pay so much, set max_onchain_fee_rate_sat_per_vb = {sat_per_vb} under [lightning] in the config, and run this again").into());
+        return Err(format!("--fee-rate {sat_per_vb} is above this node's ceiling of {ceiling} sat/vB for on-chain fees. Nothing was sent. Take --fee-rate {ceiling} or a lower one. If you really want to pay so much, set max_onchain_fee_rate_sat_per_vb = {sat_per_vb} under [lightning] in the config, and run this again").into());
     }
     Ok(())
 }
@@ -160,6 +160,8 @@ pub trait Backend {
     /// Record and enqueue EXACTLY this previously approved transaction, idempotently.
     fn broadcast(&mut self, sweep: &Sweep, plan: &Plan) -> Result<()>;
     fn confirmations(&self, sweep: &Sweep) -> Result<u32>;
+    /// Another transaction that spends a coin of this sweep, and its confirmations.
+    fn overtaken(&self, sweep: &Sweep) -> Result<Option<(String, u32)>>;
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -209,6 +211,14 @@ pub enum Progress {
     SweepPreview(Sweep),
     Confirming {
         txid: String,
+        confirmations: u32,
+    },
+    /// `by` spends a coin of the approved sweep `txid`, which can not arrive while that
+    /// stands. The sweep is not sent now. After six confirmations it never is again, and
+    /// what is left is offered anew.
+    Overtaken {
+        txid: String,
+        by: String,
         confirmations: u32,
     },
     Complete,
@@ -303,6 +313,19 @@ impl Job {
             .iter()
             .map(|sweep| Ok((sweep.txid()?, backend.confirmations(sweep)?)))
             .collect()
+    }
+    /// Approved sweeps that another transaction made impossible, that one, and its
+    /// confirmations.
+    pub fn overtaken(&self, backend: &impl Backend) -> Result<Vec<(String, String, u32)>> {
+        let mut found = Vec::new();
+        for sweep in &self.state.sweeps {
+            if backend.confirmations(sweep)? == 0 {
+                if let Some((by, confirmations)) = backend.overtaken(sweep)? {
+                    found.push((sweep.txid()?, by, confirmations));
+                }
+            }
+        }
+        Ok(found)
     }
     fn persist(&mut self, next: State) -> Result<()> {
         if self.poisoned {
@@ -399,7 +422,10 @@ impl Job {
             return Err("channel claims or reserves still pending".into());
         }
         if let Some(previous) = self.state.sweeps.last() {
-            if backend.confirmations(previous)? < FINAL_CONFIRMATIONS {
+            let gone = backend.overtaken(previous)?;
+            if backend.confirmations(previous)? < FINAL_CONFIRMATIONS
+                && gone.is_none_or(|(_, n)| n < FINAL_CONFIRMATIONS)
+            {
                 return Err("previous sweep is not final".into());
             }
         }
@@ -421,6 +447,18 @@ impl Job {
             let confirmations = backend.confirmations(sweep)?;
             if confirmations < FINAL_CONFIRMATIONS {
                 if confirmations == 0 {
+                    // Another copy of the words can have sent these coins. As deep as
+                    // any other end here, that is one too.
+                    if let Some((by, confirmations)) = backend.overtaken(sweep)? {
+                        if confirmations >= FINAL_CONFIRMATIONS {
+                            continue;
+                        }
+                        return Ok(Progress::Overtaken {
+                            txid: sweep.txid()?,
+                            by,
+                            confirmations,
+                        });
+                    }
                     backend.broadcast(sweep, &self.state.plan)?;
                 }
                 return Ok(Progress::Confirming {

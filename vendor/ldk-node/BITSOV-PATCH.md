@@ -1236,7 +1236,9 @@ with its own low fee only, and a payment in it is not claimed.
 
 `Node::move_home_own_claims` (read only) returns `OwnClaims`: outputs that this node
 collects itself, so that a console with the same keys leaves them alone.
-`Node::move_home_spends` says which transactions
+`Node::move_home_overtaken` names another transaction in the wallet's view of the chain
+that spends a coin of a given one, with its confirmations: `replay_move_home` still
+refuses then, and the console decides. `Node::move_home_spends` says which transactions
 of this wallet spend given coins, and
 `Node::move_home_addresses` how many addresses it has given out.
 

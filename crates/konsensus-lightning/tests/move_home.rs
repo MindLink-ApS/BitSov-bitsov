@@ -21,6 +21,8 @@ struct Fake {
     closes: std::cell::RefCell<Vec<(String, bool)>>,
     sent: Vec<Sweep>,
     confirmations: u32,
+    /// Confirmations of another transaction with a coin of the first sweep.
+    overtaken: Option<u32>,
     close_fails: bool,
     closing: std::cell::RefCell<BTreeSet<String>>,
 }
@@ -63,6 +65,9 @@ impl Backend for Fake {
     }
     fn confirmations(&self, _: &Sweep) -> Result<u32> {
         Ok(self.confirmations)
+    }
+    fn overtaken(&self, _: &Sweep) -> Result<Option<(String, u32)>> {
+        Ok(self.overtaken.map(|n| ("other".into(), n)))
     }
 }
 fn plan() -> Plan {
@@ -129,6 +134,47 @@ fn restart_replays_same_transaction_and_never_redirects() {
     let mut other = plan();
     other.node_id = "other".into();
     assert!(Job::load(&path, &other).is_err());
+}
+#[test]
+fn a_sweep_that_another_transaction_overtook_is_not_sent_and_ends() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut job = Job::begin(&tmp.path().join(JOURNAL_FILE), plan()).unwrap();
+    let mut backend = Fake::default();
+    backend.snapshot.onchain_sats = 10000;
+    let Progress::SweepPreview(sweep) = job.advance(&mut backend).unwrap() else {
+        panic!()
+    };
+    job.approve_sweep(&sweep, &backend).unwrap();
+    job.advance(&mut backend).unwrap();
+    assert_eq!(backend.sent.len(), 1);
+    for depth in [0, 5] {
+        backend.overtaken = Some(depth);
+        let progress = job.advance(&mut backend).unwrap();
+        assert!(
+            matches!(&progress, Progress::Overtaken { by, confirmations, .. }
+                if by == "other" && *confirmations == depth),
+            "{progress:?}"
+        );
+        // A reorganisation can still bring it back: no other send yet.
+        assert!(job.approve_sweep(&sweep, &backend).is_err());
+    }
+    // That other one is gone again. The same transaction goes on.
+    backend.overtaken = None;
+    job.advance(&mut backend).unwrap();
+    assert_eq!(backend.sent, [sweep.clone(), sweep.clone()]);
+    backend.overtaken = Some(6);
+    // What is left is offered, with its own consent.
+    assert!(matches!(
+        job.advance(&mut backend).unwrap(),
+        Progress::SweepPreview(_)
+    ));
+    job.approve_sweep(&sweep, &backend).unwrap();
+    backend.snapshot.onchain_sats = 0;
+    assert!(matches!(
+        job.advance(&mut backend).unwrap(),
+        Progress::Complete
+    ));
+    assert_eq!(backend.sent.len(), 2);
 }
 #[test]
 fn pending_claims_and_reserves_prevent_sweep() {
@@ -588,6 +634,9 @@ fn a_crash_while_a_close_is_being_requested_leaves_no_way_to_cancel() {
         }
         fn confirmations(&self, sweep: &Sweep) -> Result<u32> {
             self.0.confirmations(sweep)
+        }
+        fn overtaken(&self, sweep: &Sweep) -> Result<Option<(String, u32)>> {
+            self.0.overtaken(sweep)
         }
     }
     let tmp = tempfile::tempdir().unwrap();

@@ -167,14 +167,20 @@ as it can say. If it refuses an approved one, the console says so and why. The c
 tries it again and does not change its fee. To pay more for the same coins, restore the
 words into a **new** directory and run `konsensus recover --confirm
 --send-everything-to ADDRESS --fee-rate N` there. All channels are closed by then, so
-no partner is needed, and only one of the two transactions can arrive.
-If a sweep input is missing or spent by a conflicting/replacement transaction,
-replay stops with the sweep ID and an error instead of reporting zero confirmations
-forever. Keep the journal and live store, synchronize the chain view, and investigate
-the sweep and its input transactions. Resume only after resolving the cause; this
-command does not automatically replace the approved sweep or clear its reservation.
+no partner is needed, and only one of the two transactions can arrive. Run move-home
+again when the other one has 6 confirmations.
+
+If another transaction has spent a coin of an approved sweep, that sweep can not arrive.
+The command names both and does not send the sweep while the other one stands. When that
+has 6 confirmations, the sweep is given up for good: anything left is offered with a new
+amount and a new line to type, and the move ends. If you did not send the other
+transaction, somebody else has these words. Do not use them again.
+If a sweep input is missing from this wallet and no such transaction is known, replay
+stops with the sweep ID and an error. Keep the journal and live store, synchronize the
+chain view, and investigate. The command never replaces an approved sweep by itself.
 Completion requires a successful chain sync, no remaining channels/claims/sweeps/
-wallet balance, and at least six confirmations for every migration sweep.
+wallet balance, and at least six confirmations for every migration sweep, or for the
+transaction that spent its coins.
 
 If the backend is offline, fees exceed available funds/dust, a previous unrelated
 local spend remains reserved, or journal persistence fails, the operation stops

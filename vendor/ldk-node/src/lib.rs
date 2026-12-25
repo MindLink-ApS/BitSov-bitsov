@@ -375,6 +375,12 @@ impl Node {
 		self.wallet.move_home_confirmations(txid)
 	}
 
+	/// Another transaction that spends a coin of `tx`, and its confirmations: while it
+	/// stands, `tx` can never arrive. `None`: this wallet knows of none.
+	pub fn move_home_overtaken(&self, tx: &bitcoin::Transaction) -> Option<(bitcoin::Txid, u32)> {
+		self.wallet.move_home_overtaken(tx)
+	}
+
 	/// Shared gate for owner on-chain operations and asynchronous close fee bumps.
 	/// Callers retain it through funding/chain verification. LDK funding events must
 	/// not acquire it again: they complete the operation already holding the gate.

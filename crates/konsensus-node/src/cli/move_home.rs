@@ -91,7 +91,10 @@ fn rate_of(sweep: &konsensus_lightning::move_home::Sweep) -> Result<u64> {
 }
 /// The approved send is in no block, and the chain source was asked to take it.
 fn not_taken(txid: &str, reason: &str, plan: &Plan, rate: u64) -> String {
-    format!("Sweep {txid} is approved and saved, but NOT sent: the chain source did not take it ({reason}). It is tried again while this runs, and at every later run. If its fee is too low for now, that can last until fees fall. Nothing is lost. To pay more for the same coins: `konsensus restore` the words into a NEW directory, and there run `konsensus recover --confirm --send-everything-to {} --fee-rate N` with N above {}. That needs no partner. All channels of this box are closed, so nothing else changes, and only one of the two transactions can ever arrive.", plan.destination, rate)
+    format!("Sweep {txid} is approved and saved, but NOT sent: the chain source did not take it ({reason}). It is tried again while this runs, and at every later run. If its fee is too low for now, that can last until fees fall. Nothing is lost. To pay more for the same coins: `konsensus restore` the words into a NEW directory, and there run `konsensus recover --confirm --send-everything-to {} --fee-rate N` with N above {}. That needs no partner, and only one of the two transactions can ever arrive. When the other one has 6 confirmations, run this same command again: it sees that, and this move ends.", plan.destination, rate)
+}
+fn overtaken(txid: &str, by: &str, confirmations: u32) -> String {
+    format!("Sweep {txid} can not arrive: transaction {by} has spent its coins, {}/6 confirmations. This box does not send it while that stands. If you sent {by} yourself from another directory with the same words, the money is where you sent it. If you did not, somebody else has these words: do not use them again.", confirmations.min(6))
 }
 /// How long a number of blocks from now takes, with a date.
 /// Rounded up: too early is worse than too late.
@@ -152,7 +155,10 @@ pub(super) fn within_the_ceiling(lightning: &LightningConfig, fee_rate: u64) -> 
 
 pub async fn run(args: MoveHomeArgs) -> Result<()> {
     let config = NodeConfig::load(&args.config)?;
-    within_the_ceiling(&config.lightning, args.fee_rate)?;
+    // A move that is taken back sends nothing, so its rate is nobody's.
+    if !args.cancel {
+        within_the_ceiling(&config.lightning, args.fee_rate)?;
+    }
     let LightningConfig::Ldk {
         network,
         esplora_url,
@@ -323,6 +329,9 @@ async fn run_job(
         for (txid, confirmations) in job.sweep_status(&backend).map_err(anyhow::Error::msg)? {
             println!("Saved sweep {txid}: {confirmations}/6 confirmations (zero is queued/unconfirmed/unknown).");
         }
+        for (txid, by, n) in job.overtaken(&backend).map_err(anyhow::Error::msg)? {
+            println!("{}", overtaken(&txid, &by, n));
+        }
     }
     if args.cancel {
         let job = existing.context("there is no move-home to cancel")?;
@@ -428,8 +437,16 @@ async fn run_job(
                     }
                 }
             }
+            Progress::Overtaken {
+                txid,
+                by,
+                confirmations,
+            } => println!("{}", overtaken(&txid, &by, confirmations)),
             Progress::Complete => {
-                println!("Move home complete in the current synced chain view: no channels, claims, pending sweeps or wallet balance; all migration sweeps have at least 6 confirmations. Retain the seed and live store for reorgs/late payments. Normal startup remains locked.");
+                for (txid, by, n) in job.overtaken(&backend).map_err(anyhow::Error::msg)? {
+                    println!("{}", overtaken(&txid, &by, n));
+                }
+                println!("Move home complete in the current synced chain view: no channels, claims, pending sweeps or wallet balance; every migration sweep, or the transaction that spent its coins, has at least 6 confirmations. Retain the seed and live store for reorgs/late payments. Normal startup remains locked.");
                 return Ok(());
             }
         }
@@ -500,7 +517,8 @@ mod tests {
         assert!(error.contains("ceiling of 300 sat/vB"), "{error}");
         let own = config("max_onchain_fee_rate_sat_per_vb = 20");
         assert!(within_the_ceiling(&own, 20).is_ok());
-        assert!(within_the_ceiling(&own, 21).is_err());
+        let error = within_the_ceiling(&own, 21).unwrap_err().to_string();
+        assert!(error.contains("--fee-rate 20"), "the way on: {error}");
     }
     #[test]
     fn a_send_that_nobody_takes_is_said_with_the_way_on() {
@@ -520,7 +538,12 @@ mod tests {
             "NEW directory",
             "--send-everything-to mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
             "above 5",
+            "this move ends",
         ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let text = overtaken("ab12", "cd34", 2);
+        for part in ["ab12 can not arrive", "cd34", "2/6", "somebody else has"] {
             assert!(text.contains(part), "{part}: {text}");
         }
     }

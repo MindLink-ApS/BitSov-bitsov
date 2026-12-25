@@ -3121,6 +3121,8 @@ fn move_home_replay_refuses_conflicted_or_replaced_inputs() {
 			}
 			let mut replacement = tx.clone();
 			replacement.output[0].value -= Amount::from_sat(1000);
+			let replacement_id = replacement.compute_txid();
+			assert_eq!(node.move_home_overtaken(&tx), None);
 			let mut tx_update = bdk_chain::TxUpdate::default();
 			let tip = node.wallet.inner.lock().unwrap().latest_checkpoint();
 			let block = bdk_chain::BlockId {
@@ -3149,6 +3151,8 @@ fn move_home_replay_refuses_conflicted_or_replaced_inputs() {
 				})
 				.unwrap();
 			assert_eq!(node.wallet.move_home_confirmations(tx.compute_txid()), 0);
+			let other = node.move_home_overtaken(&tx);
+			assert_eq!(other, Some((replacement_id, u32::from(confirmed))));
 			let before = node.local_spend_reservations();
 			assert_eq!(
 				node.wallet.replay_move_home(&tx, &destination, fee),

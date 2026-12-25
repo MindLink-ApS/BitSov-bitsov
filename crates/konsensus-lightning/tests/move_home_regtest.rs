@@ -388,7 +388,9 @@ async fn close_current_channel_restart_and_send_only_home() {
             Progress::Confirming { confirmations, .. } => {
                 println!("pass {pass}: {confirmations}/6")
             }
-            Progress::Complete => println!("pass {pass}: complete"),
+            Progress::Overtaken { .. } | Progress::Complete => {
+                println!("pass {pass}: {progress:?}")
+            }
         }
         let saved: Value = serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
         closed_by_us |= saved["cooperative_attempted"] == json!([id]);
@@ -412,6 +414,7 @@ async fn close_current_channel_restart_and_send_only_home() {
                 swept = true;
             }
             Progress::Confirming { .. } => {}
+            Progress::Overtaken { .. } => panic!("nobody else spends these coins"),
             Progress::Waiting { .. } => {
                 let (balances, _) = a.move_home_balances().unwrap();
                 if balances
@@ -767,11 +770,17 @@ async fn a_payment_runs_out(keeps: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a local bitcoind binary; force-closes a real regtest channel"]
 async fn a_received_payment_is_claimed_with_a_kept_coin_or_a_deposit() {
-    for keeps in [true, false] {
-        a_received_payment(keeps).await;
+    for kept in [Kept::Enough, Kept::Little, Kept::Nothing] {
+        a_received_payment(kept).await;
     }
 }
-async fn a_received_payment(keeps: bool) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kept {
+    Enough,
+    Little,
+    Nothing,
+}
+async fn a_received_payment(keeps: Kept) {
     use bitcoin::hashes::{sha256, Hash};
     use konsensus_lightning::recover::{self, Keep, LastTest, Leaving};
     use ldk_node::lightning_types::payment::{PaymentHash, PaymentPreimage};
@@ -854,9 +863,13 @@ async fn a_received_payment(keeps: bool) {
     let journal = tempfile::tempdir().unwrap();
     recover::initialize(journal.path()).unwrap();
     let mut job = recover::Job::load_or_begin(journal.path(), to.clone(), vec![]).unwrap();
-    // An older release kept enough for a close without a payment in it.
-    let sats = if keeps { left.fee_sats } else { 25_000 };
-    job.keep_for_close(Some(Keep { sats, address }));
+    let sats = match keeps {
+        Kept::Enough => left.fee_sats,
+        // An older release kept enough for a close without a payment in it.
+        Kept::Little => 25_000,
+        Kept::Nothing => 0,
+    };
+    job.keep_for_close((sats > 0).then_some(Keep { sats, address }));
     let keys = konsensus_recovery::RecoveryKeys::from_ldk_seed(&[9; 32]).unwrap();
     for _ in 0..8 {
         let (step, _) = job
@@ -882,18 +895,30 @@ async fn a_received_payment(keeps: bool) {
     let a = node_on(rpc, a_dir.path(), [1; 64], a_port);
     a.sync_wallets().unwrap();
     let mut deposited = false;
+    let mut without_coin = 0;
     let mut looks = 0;
     let blocks = loop {
         looks += 1;
         let left = LastTest::of(&a, &chain).await.unwrap();
         println!("RECEIVED kept {sats}, look {looks}: {left:?}");
         assert!(looks < 14, "the payment is not claimed: {left:?}");
+        if left.no_fee_coin || left.low_fee {
+            // Then the hub can take it. LDK closes 36 blocks before that.
+            assert_eq!(left.claim_before, Some(closes_at + 36), "{left:?}");
+            without_coin += 1;
+        }
         if left.no_fee_coin && !deposited {
             // What the console names, to the address that it names.
             deposited = true;
             let deposit = a.first_onchain_address().unwrap().to_string();
             let btc = left.fee_sats as f64 / 1e8;
             core.rpc("sendtoaddress", json!([deposit, btc])).await;
+            // Core does not tell the wallet the fee of somebody else's transaction.
+            a.sync_wallets().unwrap();
+            let left = LastTest::of(&a, &chain).await.unwrap();
+            assert_eq!(left.arriving_sats, 0, "{left:?}");
+            assert_eq!(left.doubtful_sats, left.fee_sats, "{left:?}");
+            assert_eq!(left.claim_before, Some(closes_at + 36), "{left:?}");
         }
         if let (Some(blocks), false) = (left.blocks, left.busy) {
             break blocks;
@@ -902,7 +927,8 @@ async fn a_received_payment(keeps: bool) {
         // What did not go out with the block is tried again every half minute.
         tokio::time::sleep(Duration::from_secs(6)).await;
     };
-    assert_eq!(deposited, !keeps);
+    assert_eq!(deposited, keeps != Kept::Enough);
+    assert_eq!(without_coin > 0, keeps != Kept::Enough);
     core.mine(blocks, &[&a]).await;
     let mut looks = 0;
     while !LastTest::of(&a, &chain).await.unwrap().is_nothing() {
@@ -912,11 +938,131 @@ async fn a_received_payment(keeps: bool) {
         core.mine(1, &[&a]).await;
     }
     let home = a.list_balances().total_onchain_balance_sats;
-    println!("RECEIVED HOME {home} sats, kept enough: {keeps}");
+    println!("RECEIVED HOME {home} sats, kept: {keeps:?}");
     assert!(home > 470_000, "{home}");
     a.stop().unwrap();
     proxy.abort();
 }
 fn recover_plan(node: &ldk_node::Node, address: &str) -> Plan {
     Plan::new(node.node_id().to_string(), "regtest", address, 2, None).unwrap()
+}
+
+/// Another copy of the words, or a second recovery, sends the coins of an approved
+/// sweep home first. That sweep can never arrive, and the move ends all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local bitcoind binary; closes a real regtest channel"]
+async fn a_sweep_that_another_transaction_overtook_does_not_lock_the_box() {
+    use konsensus_lightning::recover::LastTest;
+    let Pair {
+        core,
+        a,
+        b,
+        a_dir,
+        b_dir,
+        b_port,
+        ..
+    } = pair().await;
+    let chain = core.source();
+    // B has nothing in the 500,000 sats of A's channel. Whatever a source says, the fee
+    // of its close is not measured by A's money.
+    b.stop().unwrap();
+    drop(b);
+    let (rpc, proxy) = high_fees(&core, 5_000).await;
+    let b = node_on(rpc, b_dir.path(), [2; 64], b_port);
+    b.sync_wallets().unwrap();
+    let left = LastTest::of(&b, &chain).await.unwrap();
+    assert_eq!(
+        left.fee_sats, 180_000,
+        "600 vbytes at the ceiling: {left:?}"
+    );
+    b.stop().unwrap();
+    drop(b);
+    proxy.abort();
+    let b = node(&core, b_dir.path(), [2; 64], b_port);
+
+    // A has no coin, and both close. That is no transaction that waits for a fee of A.
+    let away = core.rpc("getnewaddress", json!([])).await;
+    let away: bitcoin::Address<_> = away.as_str().unwrap().parse().unwrap();
+    a.onchain_payment()
+        .send_all_to_address(&away.assume_checked(), false, None)
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    core.mine(7, &[&a, &b]).await;
+    assert_eq!(a.list_balances().total_onchain_balance_sats, 0);
+    let address = format!("127.0.0.1:{b_port}").parse().unwrap();
+    let channel = a.list_channels().remove(0);
+    let _ = a.connect(channel.counterparty_node_id, address, true);
+    for _ in 0..50 {
+        if a.list_channels()[0].is_usable {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    a.close_channel(&channel.user_channel_id, channel.counterparty_node_id)
+        .unwrap();
+    for _ in 0..50 {
+        let pool = core.rpc("getrawmempool", json!([])).await;
+        if !pool.as_array().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    a.sync_wallets().unwrap();
+    let left = LastTest::of(&a, &chain).await.unwrap();
+    println!("CLOSED TOGETHER {left:?}");
+    assert!(
+        left.open_sats == 0 && left.closed_sats > 490_000,
+        "{left:?}"
+    );
+    assert!(!left.low_fee && !left.no_fee_coin, "{left:?}");
+
+    let home = core.rpc("getnewaddress", json!([])).await;
+    let home = home.as_str().unwrap();
+    let plan = Plan::new(a.node_id().to_string(), "regtest", home, 2, None).unwrap();
+    let faster = Plan::new(a.node_id().to_string(), "regtest", home, 20, None).unwrap();
+    let mut backend = LdkBackend { node: &a };
+    for _ in 0..20 {
+        core.mine(1, &[&a, &b]).await;
+        if !backend.snapshot().unwrap().waiting_for_channels() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let mut job = Job::begin(&a_dir.path().join(JOURNAL_FILE), plan).unwrap();
+    let Progress::SweepPreview(sweep) = job.advance(&mut backend).unwrap() else {
+        panic!("{:?}", backend.snapshot().unwrap())
+    };
+    let other = backend.prepare_sweep(&faster).unwrap();
+    job.approve_sweep(&sweep, &backend).unwrap();
+    assert!(matches!(
+        job.advance(&mut backend).unwrap(),
+        Progress::Confirming { .. }
+    ));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let sent = core
+        .rpc("sendrawtransaction", json!([other.transaction]))
+        .await;
+    assert_eq!(sent.as_str().unwrap(), other.txid().unwrap());
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        a.sync_wallets().unwrap();
+        match job.advance(&mut backend) {
+            Ok(Progress::Complete) => break,
+            Ok(progress) => seen.push(format!("{progress:?}")),
+            Err(error) => panic!("locked for good: {error}. Before: {seen:?}"),
+        }
+        core.mine(1, &[&a]).await;
+    }
+    println!("OVERTAKEN {seen:#?}");
+    assert_eq!(seen.len(), 6, "not before six confirmations: {seen:?}");
+    assert!(seen[5].contains("Overtaken") && seen[5].contains("confirmations: 5"));
+    let gone = job.overtaken(&backend).unwrap();
+    let ids = (sweep.txid().unwrap(), other.txid().unwrap());
+    assert_eq!(gone, [(ids.0, ids.1, 6)]);
+    assert!(matches!(
+        job.advance(&mut backend).unwrap(),
+        Progress::Complete
+    ));
+    a.stop().unwrap();
+    b.stop().unwrap();
 }

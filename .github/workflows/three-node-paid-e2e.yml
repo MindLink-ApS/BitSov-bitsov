@@ -266,7 +266,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/regress/move_home_regtest.sh 2>&1 | tee move-home-regtest.log
-          grep -q '^test result: ok\. 5 passed;' move-home-regtest.log
+          grep -q '^test result: ok\. 6 passed;' move-home-regtest.log
       - name: A restored wallet finds its coins on Electrum and Esplora
         # Also after a red step above: nothing else here asks a real Electrum server.
         if: ${{ !cancelled() }}

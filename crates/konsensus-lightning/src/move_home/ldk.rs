@@ -154,4 +154,8 @@ impl Backend for LdkBackend<'_> {
             .node
             .move_home_confirmations(sweep.tx()?.compute_txid()))
     }
+    fn overtaken(&self, sweep: &Sweep) -> Result<Option<(String, u32)>> {
+        let other = self.node.move_home_overtaken(&sweep.tx()?);
+        Ok(other.map(|(txid, confirmations)| (txid.to_string(), confirmations)))
+    }
 }

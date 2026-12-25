@@ -43,6 +43,9 @@ also live on the corresponding GitHub pre-release pages.
 - `konsensus move-home` says before a one-sided close, and while it waits, that
   nothing is sent home for 4,038 more blocks, with the date. A consent to such a close
   that a release up to v0.3.0-rc27 saved and never carried out is asked for again.
+- `konsensus move-home` ends when another transaction has sent the coins of an approved
+  sweep, for example a recovery of the same words with a higher fee. Before, it stopped
+  with an error at every run.
 - `konsensus recover --send-everything-to` never leaves behind money of a channel that
   the box closed itself: only this box can claim it. It says when that money is free,
   and every later run collects it. A partner's open channel can be brought home after
