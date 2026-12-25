@@ -241,6 +241,9 @@ pub struct Config {
 	/// longer. A node reveals an address at each request, so far more than 20 in a
 	/// row can be unused. `None` for every other wallet; no effect with bitcoind.
 	pub restored_wallet_gap: Option<usize>,
+	/// BitSov: coins of this wallet that its owner has promised to a transaction this
+	/// store knows nothing about. A fee bump never takes one of them.
+	pub locked_coins: Vec<bitcoin::OutPoint>,
 }
 
 impl Config {
@@ -300,6 +303,7 @@ impl Default for Config {
 			node_alias: None,
 			default_channel_config: None,
 			restored_wallet_gap: None,
+			locked_coins: Vec::new(),
 		}
 	}
 }

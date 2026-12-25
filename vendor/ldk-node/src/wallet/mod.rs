@@ -1173,6 +1173,14 @@ impl Wallet {
 			.collect::<Result<Vec<_>, ()>>()
 	}
 
+	/// What a fee bump could be paid with now.
+	pub(crate) fn fee_coins_sats(&self) -> Result<u64, Error> {
+		let coins = self
+			.list_confirmed_utxos_for_claim(None, true)
+			.map_err(|_| Error::WalletOperationFailed)?;
+		Ok(coins.iter().map(|coin| coin.output.value.to_sat()).sum())
+	}
+
 	fn list_confirmed_utxos_inner(&self) -> Result<Vec<Utxo>, ()> {
 		self.list_confirmed_utxos_for_claim(None, false)
 	}
@@ -1195,6 +1203,7 @@ impl Wallet {
 		drop(local);
 		let unspent_confirmed_utxos = locked_wallet.list_output().filter(|u| {
 			confirmed_txs.contains(&u.outpoint.txid)
+				&& !self.config.locked_coins.contains(&u.outpoint)
 				&& ((!u.is_spent && !unavailable.contains(&u.outpoint))
 					|| bump_inputs.contains(&u.outpoint))
 		});

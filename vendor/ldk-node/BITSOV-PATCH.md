@@ -1214,3 +1214,21 @@ Files: `payment/outbound.rs` (new), `payment/{bolt11,spontaneous,store,mod}.rs`,
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_record_first
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib data_store
+
+## A console that empties the wallet of a node with a channel
+
+`Config::locked_coins` (default empty): coins that the owner has promised to a
+transaction made outside this store. `Wallet::list_confirmed_utxos_for_claim` leaves
+them out, so no fee bump of a close takes one.
+
+`Node::move_home_own_closes` (read only) returns `OwnCloses`: the height at which this
+node closes a channel by itself because of a payment in it, the funding outputs of all
+monitors, the fee of one close at the current urgent rate, the amount to keep for it
+(never below the anchor reserve), and the confirmed coins that could pay it. LDK sends
+an anchor commitment with a low fee only together with such a coin; without one it
+sends nothing.
+
+Files: `config.rs`, `lib.rs`, `wallet/mod.rs`, `wallet/money_tests.rs`. It needs
+`ChannelMonitor::get_funding_value_satoshis` in the vendored `lightning` crate.
+
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib a_promised_coin

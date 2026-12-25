@@ -2137,6 +2137,11 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 		self.inner.lock().unwrap().get_funding_script()
 	}
 
+	/// BitSov: the value of the funding output, in satoshis.
+	pub fn get_funding_value_satoshis(&self) -> u64 {
+		self.inner.lock().unwrap().funding.channel_parameters.channel_value_satoshis
+	}
+
 	/// Gets the channel_id of the channel this ChannelMonitor is monitoring for.
 	pub fn channel_id(&self) -> ChannelId {
 		self.inner.lock().unwrap().channel_id()

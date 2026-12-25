@@ -224,6 +224,31 @@ pub struct Node {
 
 pub use wallet::{FirstScanPosition, LocalSpendReservation, RestoredCoin};
 
+/// What a one-sided close by this node needs, for a console that empties its wallet.
+/// Its commitment has a fee from long ago; a coin of this wallet pays the rest.
+#[derive(Clone, Debug)]
+pub struct OwnCloses {
+	/// Height at which this node closes a channel by itself, because a payment in it
+	/// has run out by then. `None`: no payment is under way.
+	pub at_height: Option<u32>,
+	/// Funding outputs of all channels, also closed ones.
+	pub fundings: Vec<(lightning::ln::types::ChannelId, bitcoin::OutPoint, bitcoin::TxOut)>,
+	/// The fee of one close now.
+	pub fee_sats: u64,
+	/// The same, and never less than the usual reserve.
+	pub keep_sats: u64,
+	/// Confirmed coins of this wallet that can pay it, without the locked ones.
+	pub fee_coins_sats: u64,
+}
+/// A commitment without payments that are worth an output, its child with two
+/// inputs and change, and a margin.
+const OWN_CLOSE_WEIGHT: u64 = 2_400;
+/// LDK closes this many blocks after a payment that this node sent has run out.
+const BLOCKS_AFTER_EXPIRY: u32 = 3;
+/// And so many before one runs out that it has received and not claimed yet.
+const BLOCKS_BEFORE_EXPIRY: u32 =
+	lightning::chain::channelmonitor::HTLC_FAIL_BACK_BUFFER - BLOCKS_AFTER_EXPIRY;
+
 impl Node {
 	/// Current LDK cooperative-close fee estimates (minimum, normal), in sat/vB.
 	/// Negotiation and the per-channel force-close avoidance allowance still apply.
@@ -2138,6 +2163,46 @@ impl Node {
 		balances.spendable_onchain_balance_sats = spendable;
 		balances.total_anchor_channels_reserve_sats = reserve;
 		Ok((balances, pending_monitor_events))
+	}
+
+	/// See [`OwnCloses`].
+	pub fn move_home_own_closes(&self) -> Result<OwnCloses, Error> {
+		use lightning::chain::chaininterface::ConfirmationTarget as Target;
+		let channels = self.channel_manager.list_channels();
+		let sent = channels
+			.iter()
+			.flat_map(|c| &c.pending_outbound_htlcs)
+			.map(|htlc| htlc.cltv_expiry.saturating_add(BLOCKS_AFTER_EXPIRY));
+		// One that this node could claim closes the channel earlier.
+		let received = channels
+			.iter()
+			.flat_map(|c| &c.pending_inbound_htlcs)
+			.map(|htlc| htlc.cltv_expiry.saturating_sub(BLOCKS_BEFORE_EXPIRY));
+		let at_height = sent.chain(received).min();
+		let mut fundings = Vec::new();
+		for id in self.chain_monitor.list_monitors() {
+			let monitor =
+				self.chain_monitor.get_monitor(id).map_err(|_| Error::WalletOperationFailed)?;
+			fundings.push((
+				id,
+				monitor.get_funding_txo().into_bitcoin_outpoint(),
+				bitcoin::TxOut {
+					value: Amount::from_sat(monitor.get_funding_value_satoshis()),
+					script_pubkey: monitor.get_funding_script(),
+				},
+			));
+		}
+		let rate = self.fee_estimator.estimate_fee_rate(Target::UrgentOnChainSweep.into());
+		let fee = rate * bitcoin::Weight::from_wu(OWN_CLOSE_WEIGHT);
+		let reserve =
+			self.config.anchor_channels_config.as_ref().map_or(0, |c| c.per_channel_reserve_sats);
+		Ok(OwnCloses {
+			at_height,
+			fundings,
+			fee_sats: fee.to_sat(),
+			keep_sats: fee.to_sat().max(reserve),
+			fee_coins_sats: self.wallet.fee_coins_sats()?,
+		})
 	}
 
 	/// Retrieves all payments that match the given predicate.

@@ -447,6 +447,34 @@ fn stale_close_fee_coin_selection_cannot_sign_over_a_funding_spend() {
 }
 
 #[test]
+fn a_promised_coin_never_pays_the_fee_of_a_close() {
+	let dir = tempfile::tempdir().unwrap();
+	let coins = {
+		let node = node(dir.path());
+		fund(&node.wallet);
+		node.wallet.list_confirmed_utxos_inner().unwrap()
+	};
+	assert_eq!(coins.len(), 2);
+	let promised = coins[0].outpoint;
+	let mut builder = crate::Builder::from_config(crate::config::Config {
+		locked_coins: vec![promised],
+		..Default::default()
+	});
+	builder.set_network(bitcoin::Network::Regtest);
+	builder.set_entropy_seed_bytes([73; 64]);
+	builder.set_storage_dir_path(dir.path().to_str().unwrap().into());
+	let node = builder.build_with_fs_store().unwrap();
+	for free in [
+		node.wallet.list_confirmed_utxos_inner().unwrap(),
+		node.wallet.list_confirmed_utxos_for_claim(None, true).unwrap(),
+	] {
+		assert_eq!(free.len(), 1);
+		assert_ne!(free[0].outpoint, promised);
+	}
+	assert_eq!(node.move_home_own_closes().unwrap().fee_coins_sats, 150_000);
+}
+
+#[test]
 fn pending_close_fee_inputs_remain_available_for_rbf_only() {
 	let dir = tempfile::tempdir().unwrap();
 	let node = node(dir.path());
