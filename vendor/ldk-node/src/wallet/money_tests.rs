@@ -2622,6 +2622,11 @@ fn funding_absolute_cap_accepts_exact_fee_and_refuses_one_sat_less() {
 				.unwrap();
 		crate::funding::save(node.kv_store.as_ref(), id, &policy).unwrap();
 		let script = node.wallet.get_new_address().unwrap().script_pubkey();
+		let next_change = || {
+			let mut wallet = node.wallet.inner.lock().unwrap();
+			wallet.next_unused_address(KeychainKind::Internal).index
+		};
+		let free_change = next_change();
 		let result = node.wallet.create_channel_funding_transaction(
 			script,
 			Amount::from_sat(80_000),
@@ -2632,6 +2637,8 @@ fn funding_absolute_cap_accepts_exact_fee_and_refuses_one_sat_less() {
 			Ok(tx) => Ok(node.wallet.inner.lock().unwrap().calculate_fee(&tx).unwrap().to_sat()),
 			Err(error) => {
 				assert!(node.wallet.local_spends.lock().unwrap().reservations().is_empty());
+				// A restore finds change by a gap, so a refused build may not use one up.
+				assert_eq!(next_change(), free_change, "its change address is free again");
 				Err(error)
 			}
 		}

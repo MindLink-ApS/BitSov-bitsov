@@ -444,7 +444,7 @@ impl Wallet {
 
 		tx_builder.add_recipient(output_script, amount).fee_rate(fee_rate).nlocktime(locktime);
 
-		let mut psbt = match tx_builder.finish() {
+		let psbt = match tx_builder.finish() {
 			Ok(psbt) => {
 				log_trace!(self.logger, "Created funding PSBT: {:?}", psbt);
 				psbt
@@ -455,6 +455,26 @@ impl Wallet {
 			}
 		};
 
+		// A refusal gives the change address back, as `funding_fee_sats` does.
+		let unsigned_tx = psbt.unsigned_tx.clone();
+		let tx = match self.sign_funding(&mut locked_wallet, psbt, max_fee_sats) {
+			Ok(tx) => tx,
+			Err(error) => {
+				locked_wallet.cancel_tx(&unsigned_tx);
+				return Err(error);
+			}
+		};
+		self.record_outgoing_transaction(&mut locked_wallet, &tx, local_spends::SpendKind::Funding)?;
+		Ok(tx)
+	}
+
+	#[allow(deprecated)]
+	fn sign_funding(
+		&self,
+		wallet: &mut PersistedWallet<KVStoreWalletPersister>,
+		mut psbt: Psbt,
+		max_fee_sats: Option<u64>,
+	) -> Result<Transaction, Error> {
 		// Include dust/change folded into fees. Check the actual absolute PSBT fee
 		// BEFORE signing, input reservation, or any transaction can escape.
 		let fee = psbt.fee().map_err(|_| Error::OnchainTxCreationFailed)?.to_sat();
@@ -462,7 +482,7 @@ impl Wallet {
 			return Err(Error::FundingFeeCapExceeded);
 		}
 
-		match locked_wallet.sign(&mut psbt, SignOptions::default()) {
+		match wallet.sign(&mut psbt, SignOptions::default()) {
 			Ok(finalized) => {
 				if !finalized {
 					return Err(Error::OnchainTxCreationFailed);
@@ -474,12 +494,10 @@ impl Wallet {
 			}
 		}
 
-		let tx = psbt.extract_tx().map_err(|e| {
+		psbt.extract_tx().map_err(|e| {
 			log_error!(self.logger, "Failed to extract transaction: {}", e);
-			e
-		})?;
-		self.record_outgoing_transaction(&mut locked_wallet, &tx, local_spends::SpendKind::Funding)?;
-		Ok(tx)
+			e.into()
+		})
 	}
 
 	/// Register our signed spend before another builder can select its inputs. BDK's

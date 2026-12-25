@@ -1217,7 +1217,7 @@ held to `Config::max_fee_rate_sat_per_vb` (default 300), in one place:
   names the fee: the PSBT is built and dropped, its change address freed. The
   check of the available funds includes it. Both builds pick the largest coins first
   and leave out unconfirmed coins on the external keychain, which `trusted_spendable`
-  does not count either.
+  does not count either. A refused build frees its change address too.
 - `Wallet::send_with_fee_limit` refuses a fee above the caller's limit, or above a
   tenth of the amount, before signing (`Error::OnchainFeeAboveLimit`). A named rate
   above the ceiling needs the caller's limit. It can preview in the same way.
