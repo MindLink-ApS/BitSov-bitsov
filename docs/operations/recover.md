@@ -238,12 +238,23 @@ looked at in every run:
 
 Only a coin of this box can pay the fee of a close that this box itself makes. So
 while that can still happen, the command keeps 25,000 sats here, or more when fees
-are high, and says so: one coin of about that size, or change of the send. They go
-out with the same command once the close is in a block. If the hub is gone for good
-and you want them at once, `konsensus restore` the words into a new directory and run
-the command there; this box can then not pay for a close any more. If the box is
-closing and has no such coin, the close is not sent. The command then names an amount
-and an address of this box: send that, wait for one confirmation, run it again.
+are high or payments in the channel must be claimed: one coin of one to two times that
+size, or change of the send, also of a send of channel money. It says before each line
+that you type how much really stays, and if that is too little, the amount, the address
+and the last block for a deposit. What stays goes out with the same command once the
+close is in a block. If the hub is gone for good and you want it at once, `konsensus
+restore` the words into a new directory and run the command there; this box can then
+not pay for a close any more.
+
+If the box is closing and has no such coin, the transaction is not sent. The command
+then names an amount and an address of this box: send that and wait for one
+confirmation. A running command goes on by itself then; otherwise run it again. The
+address is always the wallet's first one, so a second run never asks for a second
+deposit. While a close is in no block, the command looks at that store again and again,
+because its fee can only be raised while it runs.
+
+If the hub closes the channel while the command runs, the store collects that money
+itself and the command sends it out after that, with a line of its own to type.
 
 An address of another network and an address of this box are refused.
 
@@ -252,8 +263,11 @@ line: arrived, on its way, not sent and why, or not known. If the chain source
 refuses one, for example because its fee is too low for now, the other is still
 followed to its end, and the refused one is tried again. Coins that another copy
 of the words has spent are reported as such and never counted as arrived. If only
-some coins of an approved transaction were spent by another one, it can not arrive
-any more. The command says so, never sends it again, and offers the other coins anew.
+some coins of an approved transaction were spent by another one, or if this box itself
+paid for its close with one, it can not arrive as long as that other one stands. The
+command says so and offers what is left anew. Once you approve that, the old one is
+never sent again. A send that the chain source refuses does not lock its coins against
+the fee of a close, which cannot wait.
 
 Interrupted at any point, the same command sends the same transactions again,
 never new ones for the same coins, also if another address or fee rate is given
