@@ -26,6 +26,30 @@ pub(super) fn kept_as(row: &ChannelOpenOperation) -> String {
     format!("retired:{}:{}", chrono::Utc::now().timestamp_micros(), row.operation_id)
 }
 
+/// How many new invoices the box can write down, and so pay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewInvoices {
+    All,
+    Some,
+    None,
+}
+
+/// Tried with ids from all over the range of payment hashes. Nothing is written.
+pub async fn new_invoices(storage: &dyn Storage) -> Result<NewInvoices, StorageError> {
+    let mut refused = 0;
+    for first in ["0", "4", "8", "c"] {
+        match storage.try_channel_open_operation(&once::claim_key(&format!("{first:0<64}"))).await {
+            Err(error) if error.is_damaged_page() => refused += 1,
+            tried => tried?,
+        }
+    }
+    Ok(match refused {
+        0 => NewInvoices::All,
+        4 => NewInvoices::None,
+        _ => NewInvoices::Some,
+    })
+}
+
 const RETIRED: &str = "retired";
 
 /// Whether `row` stands where the owner retired one.

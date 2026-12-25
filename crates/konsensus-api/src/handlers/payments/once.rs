@@ -28,6 +28,7 @@
 //!
 //! One database serves one box: that two payments do not take over a claim at the
 //! same moment is held in memory.
+use super::damaged::NewInvoices;
 use super::{approved, direct};
 use crate::error::ApiError;
 use crate::pairing::approved_payment::{ALREADY_MADE, INVOICE_USED, UNRESOLVED};
@@ -123,7 +124,7 @@ fn bytes(hash: &str) -> Option<[u8; 32]> {
     hex::decode(hash).ok()?.try_into().ok()
 }
 
-fn claim_key(hash: &str) -> String {
+pub(super) fn claim_key(hash: &str) -> String {
     format!("invoice:{}", hash.to_ascii_lowercase())
 }
 
@@ -370,11 +371,11 @@ pub(super) async fn take<'a>(state: &'a AppState, hash: &str, payer: Payer<'_>) 
             state.storage.insert_channel_open_operation(&new).await
         }
     };
-    // No row of it, and none can be written there: only this invoice has to wait.
-    if claimed.map_err(|e| if e.is_damaged_page() { unreadable_claim(hash)(e) } else { unreadable(LEDGER)(&e) })? {
-        return Ok((claim, turn));
+    match claimed {
+        Ok(true) => Ok((claim, turn)),
+        Ok(false) => Err(refused(Sent::Open, false)),
+        Err(error) => Err(no_record(state, hash, error).await),
     }
-    Err(refused(Sent::Open, false))
 }
 
 /// How a payment stands.
@@ -505,17 +506,25 @@ pub(super) async fn is_claimed_by_another(state: &AppState, hash: &str, payer: P
     claim.is_ok_and(|claim| claim.is_some_and(|(_, holder)| holder.by != payer.name() && holder.by != DAMAGED))
 }
 
-/// The record of this one invoice cannot be read, and could not be replaced.
-fn unreadable_claim(hash: &str) -> impl Fn(StorageError) -> ApiError + '_ {
-    move |error| {
-        tracing::warn!(row = %claim_key(hash), %error, "an invoice is not paid: its record cannot be read");
-        ApiError::Conflict(format!(
-            "This box cannot read or write its record of this one invoice, because its database is damaged \
-             there. Nothing was sent. Other invoices can still be paid; the recipient can make a new one. \
-             The reason: {error}"
-        ))
-        .with_reason(RECORDS_UNREADABLE)
+/// The refusal of an invoice whose record can be neither read nor written. A new
+/// invoice is advised only if the box could write that one down.
+async fn no_record(state: &AppState, hash: &str, error: StorageError) -> ApiError {
+    if !error.is_damaged_row() && !error.is_damaged_page() {
+        return unreadable(LEDGER)(&error);
     }
+    let others = match super::damaged::new_invoices(state.storage.as_ref()).await {
+        Ok(NewInvoices::All) => "Other invoices can still be paid; the recipient can make a new one.",
+        Ok(NewInvoices::Some) => "A new invoice can be refused too until the database is repaired.",
+        Ok(NewInvoices::None) => "No invoice can be paid until the database is repaired, so a new one does not help.",
+        Err(error) => return unreadable(LEDGER)(&error),
+    };
+    tracing::warn!(row = %claim_key(hash), %error, others, "an invoice is not paid: its record can be neither read nor written");
+    ApiError::Conflict(format!(
+        "This box cannot read or write its record of this invoice, because its database is damaged there. \
+         Nothing was sent. {others} On the box, `konsensus repair payment-records` shows its owner what is \
+         damaged, and docs/v2/OWNER-APPROVALS.md says what can be done. The reason: {error}"
+    ))
+    .with_reason(RECORDS_UNREADABLE)
 }
 
 /// [`status`], and whether nobody can tell any more how the last payment ended:
@@ -693,7 +702,10 @@ async fn look(state: &AppState, hash: &str, payer: Payer<'_>, approvals_asked: b
         found.extend(state.pairing.as_ref().and_then(|service| service.approved_sent(hash)));
     }
     let owner = matches!(payer, Payer::Direct(key) if key.starts_with("pay:owner:"));
-    let (claim, holder) = read_claim(state, hash).await.map_err(unreadable_claim(hash))?.unzip();
+    let (claim, holder) = match read_claim(state, hash).await {
+        Ok(found) => found.unzip(),
+        Err(error) => return Err(no_record(state, hash, error).await),
+    };
     // An approval on record is an earlier payment too.
     let again = claim.is_some() || !found.is_empty() || is_old(state, hash, owner).await?;
     let mut open_rows = Vec::new();

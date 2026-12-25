@@ -29,6 +29,8 @@ also live on the corresponding GitHub pre-release pages.
   retired with `--retire <ID> --confirm`; it is not deleted. That also holds for a
   record whose id is damaged, or that lies on a part of the disk that cannot be read,
   and for sent messages there.
+  The command also names a damaged index, and says whether new records can be written. If
+  they cannot, the refusal says so and does not advise a new invoice.
   A box restored from its 24 words does not have these records. The wallet refuses an invoice it knows, also after a failure: ask for a
   new one.
 - A second try of a failed invoice whose answer is lost no longer shows as on its way
