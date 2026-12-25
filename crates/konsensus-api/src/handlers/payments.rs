@@ -700,7 +700,8 @@ pub(crate) fn audit_paired_payment<T>(
     while let Some(
         ApiError::RoutingFee { source, .. }
         | ApiError::Operation { source, .. }
-        | ApiError::Reasoned { source, .. },
+        | ApiError::Reasoned { source, .. }
+        | ApiError::AlreadyPaid { source, .. },
     ) = error
     {
         error = Some(source);
@@ -767,6 +768,7 @@ pub struct OpenChannelRequest {
     #[serde(default)]
     pub dry_run: bool,
     /// Hard absolute funding fee cap, checked before signing; unsupported backends refuse.
+    /// Without it a fee above one tenth of `amount_sats` is refused.
     #[serde(default)]
     pub max_funding_fee_sats: Option<u64>,
 
@@ -788,8 +790,8 @@ pub struct OpenChannelRequest {
     /// Must be finite and within 1–10,000 sat/vB if provided.
     #[serde(default)]
     pub fee_rate_sat_per_vb: Option<f32>,
-    /// Optional idempotency key (UUIDv4), as for message compose (#331).
-    /// Recorded before dispatch: a retry with the same id and parameters
+    /// Idempotency key (UUIDv4), as for message compose (#331). Required to
+    /// open; refused with `dry_run`. Recorded before dispatch: a retry with the same id and parameters
     /// returns the recorded channel or status and never opens again; the same
     /// id with different parameters is `409 operation_mismatch`.
     #[serde(default)]
@@ -993,7 +995,14 @@ async fn open_channel(
     _user: ScopedAuth<Spend>,
     Json(req): Json<OpenChannelRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    if req.operation_id.is_some() && !req.dry_run {
+    if req.operation_id.is_none() && !req.dry_run {
+        return Err(ApiError::BadRequest(
+            "operation_id is required: make a UUIDv4 for this channel and repeat it unchanged on \
+             every retry, so one channel is opened; nothing was opened"
+                .into(),
+        ));
+    }
+    if !req.dry_run {
         // Dropping a JoinHandle detaches the task. Keep insertion, dispatch AND
         // outcome recording together so an HTTP disconnect cannot strand a row
         // while LDK's blocking opener continues moving money.
@@ -1080,6 +1089,7 @@ async fn run_channel_open(
     let options = konsensus_core::traits::lightning::FundingOptions {
         priority: req.funding_priority.unwrap_or_default(),
         max_funding_fee_sats: req.max_funding_fee_sats,
+        preview_amount_sats: req.dry_run.then_some(req.amount_sats),
     };
     if req.dry_run {
         let quote = state
@@ -1270,17 +1280,25 @@ async fn close_channel(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendOnchainRequest {
-    /// Optional client UUIDv4. Reuse it only with the same address, amount and fee rate.
-    /// Missing IDs remain supported for legacy clients, without retry protection.
+    /// Client UUIDv4, required to send and refused with `dry_run`. Reuse it only with
+    /// the same address, amount, fee rate and fee limit.
     #[serde(default)]
     pub request_id: Option<String>,
     pub address: String,
     pub amount_sats: u64,
     /// Optional fee rate override in sat/vB.
-    /// If omitted, the backend selects a rate from its fee estimator.
+    /// If omitted, the backend selects a rate from its fee estimator and refuses
+    /// one above its ceiling (`lightning.max_onchain_fee_rate_sat_per_vb`).
     /// Must be > 0 if provided.
     #[serde(default)]
     pub fee_rate_sat_per_vb: Option<f32>,
+    /// The most this send may pay in miner fees. Without it a fee above one tenth
+    /// of the amount is refused.
+    #[serde(default)]
+    pub max_fee_sats: Option<u64>,
+    /// Report the exact fee without signing, reserving or broadcasting.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 async fn send_onchain(

@@ -154,6 +154,7 @@ use lightning::ln::funding::SpliceContribution;
 use lightning::ln::msgs::SocketAddress;
 use lightning::routing::gossip::NodeAlias;
 use lightning::util::persist::KVStoreSync;
+use lightning::util::sweep::OutputSpendStatus;
 use lightning_background_processor::process_events_async;
 use liquidity::{LSPS1Liquidity, LiquiditySource};
 use logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
@@ -164,7 +165,6 @@ use payment::{
 	UnifiedQrPayment,
 };
 use peer_store::{PeerInfo, PeerStore};
-use rand::Rng;
 use runtime::Runtime;
 use types::{
 	Broadcaster, BumpTransactionEventHandler, ChainMonitor, ChannelManager, Graph, KeysManager,
@@ -222,7 +222,8 @@ pub struct Node {
 	async_payments_role: Option<AsyncPaymentsRole>,
 }
 
-pub use wallet::LocalSpendReservation;
+pub use fee_estimator::DEFAULT_MAX_FEE_RATE_SAT_PER_VB;
+pub use wallet::{LocalSpendReservation, OnchainSend, MAX_FEE_SHARE_OF_AMOUNT};
 
 impl Node {
 	/// Current LDK cooperative-close fee estimates (minimum, normal), in sat/vB.
@@ -1353,6 +1354,29 @@ impl Node {
 		if !*self.is_running.read().unwrap() {
 			return Err(Error::NotRunning);
 		}
+		// The rate is fixed and the fee checked here, before any peer is dialed.
+		let mut funding_policy = match funding_policy {
+			Some(policy) => policy,
+			None => funding::FundingPolicy::new(
+				funding::FundingPriority::Normal,
+				self.fee_estimator.wallet_rate(ConfirmationTarget::ChannelFunding)?,
+				None,
+			)?,
+		};
+		let fee_sats = self.funding_fee_sats(channel_amount_sats, &funding_policy)?;
+		// The owner's own limit or, without it, the same share as for a send. This refuses early;
+		// the check that binds is the one on the funding transaction itself. The same coins give
+		// the same fee there, but the wallet's coins may change until then.
+		let limit_sats =
+			funding_policy.max_fee_sats.unwrap_or(channel_amount_sats / MAX_FEE_SHARE_OF_AMOUNT);
+		if fee_sats > limit_sats {
+			return Err(Error::OnchainFeeAboveLimit {
+				fee_sats,
+				sat_per_vb: funding_policy.estimated_fee_rate_sat_per_kwu().div_ceil(250),
+				limit_sats,
+			});
+		}
+		funding_policy.max_fee_sats = Some(limit_sats);
 
 		let peer_info = PeerInfo { node_id, address };
 
@@ -1367,7 +1391,10 @@ impl Node {
 		})?;
 
 		// Check funds availability after connection (includes anchor reserve calculation)
-		self.check_sufficient_funds_for_channel(channel_amount_sats, &node_id)?;
+		self.check_sufficient_funds_for_channel(
+			channel_amount_sats.saturating_add(fee_sats),
+			&node_id,
+		)?;
 
 		let mut user_config = default_user_config(&self.config);
 		user_config.channel_handshake_config.announce_for_forwarding = announce_for_forwarding;
@@ -1400,13 +1427,8 @@ impl Node {
 			)?;
 		}
 		let push_msat = push_to_counterparty_msat.unwrap_or(0);
-		let user_channel_id: u128 = if let Some(policy) = funding_policy {
-			let id = funding::new_policy_channel_id();
-			funding::save(self.kv_store.as_ref(), id, &policy)?;
-			id
-		} else {
-			rand::rng().random()
-		};
+		let user_channel_id = funding::new_policy_channel_id();
+		funding::save(self.kv_store.as_ref(), user_channel_id, &funding_policy)?;
 
 		match self.channel_manager.create_channel(
 			peer_info.node_id,
@@ -1447,6 +1469,37 @@ impl Node {
 	) -> Result<funding::FundingPolicy, Error> {
 		let rate = self.fee_estimator.funding_rate(priority.target())?;
 		funding::FundingPolicy::new(priority, rate, max_fee_sats)
+	}
+
+	/// The exact miner fee of opening a channel of `amount_sats` with the wallet's coins as
+	/// they are now. Nothing is signed or reserved.
+	pub fn funding_fee_sats(
+		&self,
+		amount_sats: u64,
+		policy: &funding::FundingPolicy,
+	) -> Result<u64, Error> {
+		self.wallet.funding_fee_sats(amount_sats, policy.fee_rate)
+	}
+
+	/// Why the coins of a closed channel are not in the wallet yet, when a fee holds them.
+	pub fn closed_channel_sweep_note(&self) -> Option<String> {
+		let waiting = self.output_sweeper.tracked_spendable_outputs().iter().any(|output| {
+			!matches!(output.status, OutputSpendStatus::PendingThresholdConfirmations { .. })
+		});
+		self.fee_estimator.sweep_note().filter(|_| waiting)
+	}
+
+	/// The rate and cap pinned when this node opened the channel.
+	pub fn channel_funding_policy(
+		&self,
+		id: UserChannelId,
+	) -> Result<Option<funding::FundingPolicy>, Error> {
+		funding::load(self.kv_store.as_ref(), id.0)
+	}
+
+	/// The miner fee of a transaction the wallet built, or knows with all its inputs.
+	pub fn onchain_transaction_fee_sats(&self, txid: bitcoin::Txid) -> Option<u64> {
+		self.wallet.transaction_fee_sats(txid)
 	}
 
 	/// Construction failure for a policy-bearing channel; no funding tx was dispatched.
@@ -1667,7 +1720,7 @@ impl Node {
 				script_pubkey: make_funding_redeemscript(&dummy_pubkey, &dummy_pubkey).to_p2wsh(),
 			};
 
-			let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+			let fee_rate = self.fee_estimator.wallet_rate(ConfirmationTarget::ChannelFunding)?;
 
 			let inputs = self
 				.wallet
@@ -1775,7 +1828,7 @@ impl Node {
 				}],
 			};
 
-			let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+			let fee_rate = self.fee_estimator.wallet_rate(ConfirmationTarget::ChannelFunding)?;
 			let funding_feerate_per_kw: u32 = match fee_rate.to_sat_per_kwu().try_into() {
 				Ok(fee_rate) => fee_rate,
 				Err(_) => {

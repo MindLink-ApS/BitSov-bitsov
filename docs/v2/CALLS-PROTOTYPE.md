@@ -245,7 +245,8 @@ With it on, two replies to a ringing call cost nothing:
   envelope carries amount 0, a fresh preimage that only keeps its replay keys
   unique, and one reference derived from the call id. It is journaled and
   resent like any other signal, so a double tap or a lost receipt still
-  sends one reply; it is never retried as a paid one. Once both nodes offer
+  sends one reply; it is never retried as a paid one, and never buys admission
+  when the caller refuses it for that. Once both nodes offer
   the free reply, a call that cannot be read, or is no longer ringing when the
   reply is judged or right before it goes out, refuses the reply unsent; it is
   never paid instead. The paid path stays only for compatibility: the switch

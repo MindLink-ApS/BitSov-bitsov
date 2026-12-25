@@ -5,6 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
@@ -12,6 +13,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
+use bdk_wallet::coin_selection::LargestFirstCoinSelection;
 use bdk_wallet::descriptor::ExtendedDescriptor;
 #[allow(deprecated)]
 use bdk_wallet::SignOptions;
@@ -50,7 +52,7 @@ pub use local_spends::LocalSpendReservation;
 use persist::KVStoreWalletPersister;
 
 use crate::config::Config;
-use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
+use crate::fee_estimator::{ConfirmationTarget, OnchainFeeEstimator};
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
 use crate::payment::store::ConfirmationStatus;
 use crate::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
@@ -79,6 +81,23 @@ enum Abandoner {
 	Rollback,
 }
 
+/// Without the owner's own limit, a send or a channel open pays at most one tenth of its
+/// amount in fees.
+pub const MAX_FEE_SHARE_OF_AMOUNT: u64 = 10;
+
+/// What an on-chain send cost, or would cost.
+#[derive(Clone, Copy, Debug)]
+pub struct OnchainSend {
+    /// The transaction handed to the broadcaster; `None` for a preview.
+    pub txid: Option<Txid>,
+    /// The exact miner fee.
+    pub fee_sats: u64,
+    /// The rate the transaction was built at.
+    pub fee_rate: FeeRate,
+    /// The most this send may pay: the owner's limit, or the share of the amount.
+    pub allowed_fee_sats: u64,
+}
+
 pub(crate) enum OnchainSendAmount {
 	ExactRetainingReserve { amount_sats: u64, cur_anchor_reserve_sats: u64 },
 	AllRetainingReserve { cur_anchor_reserve_sats: u64 },
@@ -91,9 +110,14 @@ mod move_home;
 pub(crate) mod persist;
 pub(crate) mod ser;
 
+/// How a channel's funding coins are picked: the same wallet always gives the same coins,
+/// so the fee checked before a peer is dialed is the fee of the transaction built later.
+const FUNDING_COINS: LargestFirstCoinSelection = LargestFirstCoinSelection;
+
 pub(crate) struct Wallet {
 	local_spends: Mutex<local_spends::LocalSpends>,
 	pub(crate) operation_lock: Arc<tokio::sync::Mutex<()>>,
+	bump_selection: Mutex<bump::BumpSelection>,
 	// A BDK on-chain wallet.
 	inner: Mutex<PersistedWallet<KVStoreWalletPersister>>,
 	persister: Mutex<KVStoreWalletPersister>,
@@ -135,6 +159,7 @@ impl Wallet {
 			logger,
 			local_spends: Mutex::new(local_spends),
 			operation_lock: Arc::new(tokio::sync::Mutex::new(())),
+			bump_selection: Mutex::new(bump::BumpSelection::default()),
 		};
 		for (txid, quiet_at) in deadlines {
 			wallet.broadcaster.arm_local_spend(txid, quiet_at);
@@ -314,7 +339,7 @@ impl Wallet {
 		confirmation_target: ConfirmationTarget,
 		locktime: LockTime,
 	) -> Result<Transaction, Error> {
-		let fee_rate = self.fee_estimator.estimate_fee_rate(confirmation_target);
+		let fee_rate = self.fee_estimator.wallet_rate(confirmation_target)?;
 		self.create_funding_with_policy(output_script, amount, fee_rate, None, locktime)
 	}
 
@@ -366,6 +391,76 @@ impl Wallet {
 		}
 	}
 
+	/// Coins a channel's funding may not spend: those our own transactions hold, and an
+	/// unconfirmed coin that someone else can still take away (see [`Self::stays_ours`]). A
+	/// funding on top of such a coin goes with it, and it is never offered again.
+	fn funding_unspendable(&self, wallet: &PersistedWallet<KVStoreWalletPersister>) -> Vec<bitcoin::OutPoint> {
+		let unconfirmed: HashMap<Txid, Arc<Transaction>> = wallet
+			.transactions()
+			.filter(|tx| tx.chain_position.is_unconfirmed())
+			.map(|tx| (tx.tx_node.txid, Arc::clone(&tx.tx_node.tx)))
+			.collect();
+		let mut unspendable = self.local_spends.lock().unwrap().unavailable();
+		unspendable.extend(
+			wallet
+				.list_unspent()
+				.map(|coin| coin.outpoint)
+				.filter(|coin| !Self::stays_ours(wallet, &unconfirmed, *coin)),
+		);
+		unspendable
+	}
+
+	/// Whether `coin` is confirmed, or change of a transaction that spends only our own
+	/// coins, each of which stays ours too. A deposit can be replaced by its sender. A
+	/// transaction with an input from outside this wallet can be replaced as well: LDK builds
+	/// the fee child of a close and the sweep of a closed channel again at a higher fee, from
+	/// the same coins.
+	fn stays_ours(
+		wallet: &PersistedWallet<KVStoreWalletPersister>,
+		unconfirmed: &HashMap<Txid, Arc<Transaction>>,
+		coin: bitcoin::OutPoint,
+	) -> bool {
+		let mut coins = vec![coin];
+		let mut seen = HashSet::new();
+		while let Some(coin) = coins.pop() {
+			let keychain = wallet
+				.tx_graph()
+				.get_txout(coin)
+				.and_then(|output| wallet.derivation_of_spk(output.script_pubkey.clone()));
+			match (keychain, unconfirmed.get(&coin.txid)) {
+				(Some(_), None) => {},
+				(Some((KeychainKind::Internal, _)), Some(parent)) => {
+					if seen.insert(coin.txid) {
+						coins.extend(parent.input.iter().map(|input| input.previous_output));
+					}
+				},
+				_ => return false,
+			}
+		}
+		true
+	}
+
+	/// The fee of a channel's funding transaction at `fee_rate`. Every funding script is a
+	/// P2WSH, so the size does not depend on the peer, and [`Self::create_funding_with_policy`]
+	/// picks the same coins. It differs from the fee paid later only if the wallet's coins change
+	/// before the transaction is built.
+	#[allow(deprecated)]
+	pub(crate) fn funding_fee_sats(
+		&self,
+		amount_sats: u64,
+		fee_rate: FeeRate,
+	) -> Result<u64, Error> {
+		let mut locked_wallet = self.inner.lock().unwrap();
+		let unspendable = self.funding_unspendable(&locked_wallet);
+		let mut tx_builder = locked_wallet.build_tx().coin_selection(FUNDING_COINS);
+		tx_builder.unspendable(unspendable);
+		let script = ScriptBuf::new().to_p2wsh();
+		tx_builder.add_recipient(script, Amount::from_sat(amount_sats)).fee_rate(fee_rate);
+		let psbt = tx_builder.finish()?;
+		locked_wallet.cancel_tx(&psbt.unsigned_tx);
+		Ok(psbt.fee().map_err(|_| Error::OnchainTxCreationFailed)?.to_sat())
+	}
+
 	#[allow(deprecated)]
 	fn create_funding_with_policy(
 		&self,
@@ -376,13 +471,13 @@ impl Wallet {
 		locktime: LockTime,
 	) -> Result<Transaction, Error> {
 		let mut locked_wallet = self.inner.lock().unwrap();
-		let unavailable = self.local_spends.lock().unwrap().unavailable();
-		let mut tx_builder = locked_wallet.build_tx();
-		tx_builder.unspendable(unavailable);
+		let unspendable = self.funding_unspendable(&locked_wallet);
+		let mut tx_builder = locked_wallet.build_tx().coin_selection(FUNDING_COINS);
+		tx_builder.unspendable(unspendable);
 
 		tx_builder.add_recipient(output_script, amount).fee_rate(fee_rate).nlocktime(locktime);
 
-		let mut psbt = match tx_builder.finish() {
+		let psbt = match tx_builder.finish() {
 			Ok(psbt) => {
 				log_trace!(self.logger, "Created funding PSBT: {:?}", psbt);
 				psbt
@@ -393,6 +488,26 @@ impl Wallet {
 			}
 		};
 
+		// A refusal gives the change address back, as `funding_fee_sats` does.
+		let unsigned_tx = psbt.unsigned_tx.clone();
+		let tx = match self.sign_funding(&mut locked_wallet, psbt, max_fee_sats) {
+			Ok(tx) => tx,
+			Err(error) => {
+				locked_wallet.cancel_tx(&unsigned_tx);
+				return Err(error);
+			}
+		};
+		self.record_outgoing_transaction(&mut locked_wallet, &tx, local_spends::SpendKind::Funding)?;
+		Ok(tx)
+	}
+
+	#[allow(deprecated)]
+	fn sign_funding(
+		&self,
+		wallet: &mut PersistedWallet<KVStoreWalletPersister>,
+		mut psbt: Psbt,
+		max_fee_sats: Option<u64>,
+	) -> Result<Transaction, Error> {
 		// Include dust/change folded into fees. Check the actual absolute PSBT fee
 		// BEFORE signing, input reservation, or any transaction can escape.
 		let fee = psbt.fee().map_err(|_| Error::OnchainTxCreationFailed)?.to_sat();
@@ -400,7 +515,7 @@ impl Wallet {
 			return Err(Error::FundingFeeCapExceeded);
 		}
 
-		match locked_wallet.sign(&mut psbt, SignOptions::default()) {
+		match wallet.sign(&mut psbt, SignOptions::default()) {
 			Ok(finalized) => {
 				if !finalized {
 					return Err(Error::OnchainTxCreationFailed);
@@ -412,12 +527,10 @@ impl Wallet {
 			}
 		}
 
-		let tx = psbt.extract_tx().map_err(|e| {
+		psbt.extract_tx().map_err(|e| {
 			log_error!(self.logger, "Failed to extract transaction: {}", e);
-			e
-		})?;
-		self.record_outgoing_transaction(&mut locked_wallet, &tx, local_spends::SpendKind::Funding)?;
-		Ok(tx)
+			e.into()
+		})
 	}
 
 	/// Register our signed spend before another builder can select its inputs. BDK's
@@ -884,21 +997,45 @@ impl Wallet {
 			.map_err(|_| Error::InvalidAddress)
 	}
 
-	#[allow(deprecated)]
 	pub(crate) fn send_to_address(
 		&self,
 		address: &bitcoin::Address,
 		send_amount: OnchainSendAmount,
 		fee_rate: Option<FeeRate>,
 	) -> Result<Txid, Error> {
+		self.send_with_fee_limit(address, send_amount, fee_rate, None, false)?
+			.txid
+			.ok_or(Error::WalletOperationFailed)
+	}
+
+	/// The miner fee of a transaction this wallet knows with all its inputs.
+	pub(crate) fn transaction_fee_sats(&self, txid: Txid) -> Option<u64> {
+		let wallet = self.inner.lock().unwrap();
+		let tx = wallet.get_tx(txid)?.tx_node.tx;
+		wallet.calculate_fee(&tx).ok().map(|fee| fee.to_sat())
+	}
+
+	/// Send with the fee held to `max_fee_sats` or, without it, to one tenth of the
+	/// amount. `preview` builds the same transaction, reports its fee and signs,
+	/// reserves and broadcasts nothing.
+	#[allow(deprecated)]
+	pub(crate) fn send_with_fee_limit(
+		&self,
+		address: &bitcoin::Address,
+		send_amount: OnchainSendAmount,
+		fee_rate: Option<FeeRate>,
+		max_fee_sats: Option<u64>,
+		preview: bool,
+	) -> Result<OnchainSend, Error> {
 		self.parse_and_validate_address(&address)?;
 
 		// Use the set fee_rate or default to fee estimation.
-		let confirmation_target = ConfirmationTarget::OnchainPayment;
-		let fee_rate =
-			fee_rate.unwrap_or_else(|| self.fee_estimator.estimate_fee_rate(confirmation_target));
+		let fee_rate = match fee_rate {
+			Some(rate) => rate,
+			None => self.fee_estimator.wallet_rate(ConfirmationTarget::OnchainPayment)?,
+		};
 
-		let tx = {
+		let (tx, fee_sats, allowed_fee_sats) = {
 			let mut locked_wallet = self.inner.lock().unwrap();
 
 			// Prepare the tx_builder. We properly check the reserve requirements (again) further down.
@@ -1052,6 +1189,37 @@ impl Wallet {
 				_ => {}
 			}
 
+			let fee_sats = psbt.fee().map_err(|_| Error::OnchainTxCreationFailed)?.to_sat();
+			let script = address.script_pubkey();
+			let sent_sats: u64 = psbt
+				.unsigned_tx
+				.output
+				.iter()
+				.filter(|out| out.script_pubkey == script)
+				.map(|out| out.value.to_sat())
+				.sum();
+			// A named rate above the ceiling is a mistake until the owner names the fee too:
+			// on a large amount one tenth would not stop it.
+			let limit_sats = if self.fee_estimator.is_above_ceiling(fee_rate) {
+				0
+			} else {
+				sent_sats / MAX_FEE_SHARE_OF_AMOUNT
+			};
+			let allowed_fee_sats = max_fee_sats.unwrap_or(limit_sats);
+			// A preview shows a fee that a send would refuse only for its share.
+			if fee_sats > allowed_fee_sats && !(preview && max_fee_sats.is_none()) {
+				locked_wallet.cancel_tx(&psbt.unsigned_tx);
+				return Err(Error::OnchainFeeAboveLimit {
+					fee_sats,
+					sat_per_vb: fee_rate.to_sat_per_kwu().div_ceil(250),
+					limit_sats: allowed_fee_sats,
+				});
+			}
+			if preview {
+				locked_wallet.cancel_tx(&psbt.unsigned_tx);
+				return Ok(OnchainSend { txid: None, fee_sats, fee_rate, allowed_fee_sats });
+			}
+
 			match locked_wallet.sign(&mut psbt, SignOptions::default()) {
 				Ok(finalized) => {
 					if !finalized {
@@ -1073,7 +1241,7 @@ impl Wallet {
 				&tx,
 				local_spends::SpendKind::Onchain,
 			)?;
-			tx
+			(tx, fee_sats, allowed_fee_sats)
 		};
 
 		let txid = tx.compute_txid();
@@ -1109,7 +1277,7 @@ impl Wallet {
 			}
 		}
 
-		Ok(txid)
+		Ok(OnchainSend { txid: Some(txid), fee_sats, fee_rate, allowed_fee_sats })
 	}
 
 	pub(crate) fn select_confirmed_utxos(
@@ -1533,6 +1701,7 @@ impl NodeSigner for WalletKeysManager {
 
 impl OutputSpender for WalletKeysManager {
 	/// See [`KeysManager::spend_spendable_outputs`] for documentation on this method.
+	/// Only the output sweeper calls it, and tries again after an error.
 	fn spend_spendable_outputs(
 		&self,
 		descriptors: &[&SpendableOutputDescriptor],
@@ -1542,14 +1711,40 @@ impl OutputSpender for WalletKeysManager {
 		locktime: Option<LockTime>,
 		secp_ctx: &Secp256k1<All>,
 	) -> Result<Transaction, ()> {
-		self.inner.spend_spendable_outputs(
+		let tx = self.inner.spend_spendable_outputs(
 			descriptors,
 			outputs,
 			change_destination_script,
 			feerate_sat_per_1000_weight,
 			locktime,
 			secp_ctx,
-		)
+		);
+		let value_sats: u64 = descriptors
+			.iter()
+			.map(|descriptor| match descriptor {
+				SpendableOutputDescriptor::StaticOutput { output, .. } => output.value.to_sat(),
+				SpendableOutputDescriptor::DelayedPaymentOutput(d) => d.output.value.to_sat(),
+				SpendableOutputDescriptor::StaticPaymentOutput(d) => d.output.value.to_sat(),
+			})
+			.sum();
+		// No transaction at all: the fee would take everything.
+		let swept_sats = tx.as_ref().map_or(0, |tx| {
+			tx.output.iter().map(|output| output.value.to_sat()).sum()
+		});
+		let fee_sats = value_sats.saturating_sub(swept_sats);
+		let fine = self.wallet.fee_estimator.sweep_may_pay(
+			value_sats,
+			fee_sats,
+			feerate_sat_per_1000_weight,
+		);
+		if fine && tx.is_err() {
+			log_error!(self.logger, "Failed to build the sweep of a closed channel's coins.");
+		}
+		// An owner who is moving the node waits for these coins: do not hold them.
+		if !fine && !self.wallet.config.cooperative_close_only {
+			return Err(());
+		}
+		tx
 	}
 }
 

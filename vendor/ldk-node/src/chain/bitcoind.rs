@@ -342,16 +342,23 @@ impl BitcoindChainSource {
 							);
 							return;
 						}
-						_ = self.poll_and_update_listeners(
-							Arc::clone(&onchain_wallet),
-							Arc::clone(&channel_manager),
-							Arc::clone(&chain_monitor),
-							Arc::clone(&output_sweeper)
-						) => {}
+						_ = async {
+							let _ = self.poll_and_update_listeners(
+								Arc::clone(&onchain_wallet),
+								Arc::clone(&channel_manager),
+								Arc::clone(&chain_monitor),
+								Arc::clone(&output_sweeper)
+							).await;
+							keep_sweepers_place(&output_sweeper).await;
+						} => {}
 					}
 				}
 				_ = fee_rate_update_interval.tick() => {
-					if last_best_block_hash != Some(channel_manager.current_best_block().block_hash) {
+					// Blocks can be more than half an hour apart. The estimates must not grow
+					// too old to use while Bitcoin Core answers.
+					if last_best_block_hash != Some(channel_manager.current_best_block().block_hash)
+						|| self.fee_estimator.refresh_due()
+					{
 						tokio::select! {
 							biased;
 							_ = stop_sync_receiver.changed() => {
@@ -1551,6 +1558,125 @@ impl std::fmt::Display for HttpError {
 	fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
 		let contents = String::from_utf8_lossy(&self.contents);
 		write!(f, "status_code: {}, contents: {}", self.status_code, contents)
+	}
+}
+
+/// A sweep that waits for a lower fee does not save how far the sweeper has read the chain, and
+/// a restart would read every block since again, which a pruned Bitcoin Core cannot answer.
+/// Naming an output it already tracks changes nothing but saves that. Called between blocks
+/// only, so the output is not pruned meanwhile.
+pub(crate) async fn keep_sweepers_place(sweeper: &Sweeper) {
+	if let Some(output) = sweeper.tracked_spendable_outputs().pop() {
+		let _ = sweeper
+			.track_spendable_outputs(vec![output.descriptor], output.channel_id, false, None)
+			.await;
+	}
+}
+
+#[cfg(test)]
+mod bitsov_fee_refresh_tests {
+	use std::io::{BufRead, BufReader, Read, Write};
+	use std::net::{TcpListener, TcpStream};
+	use std::time::Duration;
+
+	use bitcoin::constants::genesis_block;
+	use bitcoin::Network;
+	use serde_json::json;
+
+	use crate::fee_estimator::ConfirmationTarget;
+
+	/// A Bitcoin Core on regtest whose tip stays the genesis block, and whose estimate is
+	/// 8 sat/vB for every target.
+	fn core_without_new_blocks() -> u16 {
+		fn answer(method: &str) -> serde_json::Value {
+			let genesis = genesis_block(Network::Regtest);
+			let hash = genesis.block_hash().to_string();
+			match method {
+				"getblockchaininfo" => json!({"chain": "regtest", "blocks": 0, "bestblockhash": hash}),
+				"getblockheader" => json!({
+					"version": 1, "merkleroot": genesis.header.merkle_root.to_string(),
+					"time": genesis.header.time, "nonce": genesis.header.nonce, "height": 0,
+					"bits": format!("{:08x}", genesis.header.bits.to_consensus()),
+					"chainwork": format!("{:064x}", 2),
+				}),
+				"estimatesmartfee" => json!({"feerate": 0.00008}),
+				"getmempoolinfo" => json!({"mempoolminfee": 0.00001}),
+				"getrawmempool" => json!([]),
+				_ => serde_json::Value::Null,
+			}
+		}
+		fn serve(stream: TcpStream) -> Option<()> {
+			let mut reader = BufReader::new(stream.try_clone().ok()?);
+			let mut writer = stream;
+			loop {
+				let mut length = 0;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).ok()? == 0 {
+						return None;
+					}
+					let line = line.trim_end().to_ascii_lowercase();
+					if line.is_empty() {
+						break;
+					}
+					if let Some(value) = line.strip_prefix("content-length:") {
+						length = value.trim().parse().ok()?;
+					}
+				}
+				let mut body = vec![0; length];
+				reader.read_exact(&mut body).ok()?;
+				let request: serde_json::Value = serde_json::from_slice(&body).ok()?;
+				let result = answer(request["method"].as_str()?);
+				let body = json!({"result": result, "error": null, "id": request["id"]}).to_string();
+				write!(writer, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body)
+					.ok()?;
+			}
+		}
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let port = listener.local_addr().unwrap().port();
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				std::thread::spawn(move || serve(stream));
+			}
+		});
+		port
+	}
+
+	/// Blocks are often more than 20 minutes apart. Bitcoin Core still answers, so its
+	/// estimate must not grow too old to send or open a channel with.
+	#[test]
+	fn estimates_are_read_again_when_no_block_comes() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut builder = crate::Builder::new();
+		builder.set_network(Network::Regtest);
+		builder.set_storage_dir_path(dir.path().to_str().unwrap().into());
+		builder.set_listening_addresses(vec![]).unwrap();
+		builder.set_chain_source_bitcoind_rpc(
+			"127.0.0.1".into(),
+			core_without_new_blocks(),
+			"user".into(),
+			"unused".into(),
+		);
+		let node = builder.build().unwrap();
+		node.start().unwrap();
+		let rates = || {
+			[ConfirmationTarget::OnchainPayment, ConfirmationTarget::ChannelFunding]
+				.map(|target| node.fee_estimator.wallet_rate(target).map(|r| r.to_sat_per_kwu()))
+		};
+		let fresh_within = |secs: u64| {
+			(0..secs * 10).any(|_| {
+				std::thread::sleep(Duration::from_millis(100));
+				rates() == [Ok(2_000), Ok(2_000)]
+			})
+		};
+		assert!(fresh_within(20), "the first estimate: {:?}", rates());
+		// Past the first poll, which reads the fees once more in any case.
+		std::thread::sleep(Duration::from_secs(5));
+		node.fee_estimator.age_estimates(Duration::from_secs(25 * 60));
+		let fresh = fresh_within(20);
+		let last = rates();
+		node.stop().unwrap();
+		assert!(fresh, "25 minutes without a block: {last:?}");
 	}
 }
 

@@ -79,6 +79,7 @@ pub async fn run(args: MoveHomeArgs) -> Result<()> {
         credentials_file,
         rgs_url,
         listening_address,
+        max_onchain_fee_rate_sat_per_vb,
         ..
     } = &config.lightning
     else {
@@ -154,6 +155,7 @@ pub async fn run(args: MoveHomeArgs) -> Result<()> {
         listening_address: listening_address.clone(),
         forward_to_private_channels: false,
         our_to_self_delay_blocks: None,
+        max_onchain_fee_rate_sat_per_vb: *max_onchain_fee_rate_sat_per_vb,
     };
     // Refuse a changed plan BEFORE constructing LDK, including reconnects.
     let seed = zeroize::Zeroizing::new(konsensus_lightning::scb_restore::derive_ldk_entropy_seed(

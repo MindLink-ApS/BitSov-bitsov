@@ -90,8 +90,14 @@ async fn invoice_refusal_leaves_an_older_unknown_operation_held() {
 #[tokio::test]
 async fn channel_and_onchain_validation_is_not_dispatched_but_backend_errors_are_502() {
     for (route, request) in [
-        ("open-channel", json!({"peer_pubkey":PEER_LN,"peer_addr":"127.0.0.1:9735","amount_sats":10000})),
-        ("send-onchain", json!({"address":"bcrt1test","amount_sats":1000})),
+        (
+            "open-channel",
+            json!({"peer_pubkey":PEER_LN,"peer_addr":"127.0.0.1:9735","amount_sats":10000,"operation_id":"6f1c9a52-6c8e-4c1e-9f3b-2d6a0e7b5c41"}),
+        ),
+        (
+            "send-onchain",
+            json!({"address":"bcrt1test","amount_sats":1000,"request_id":"6f1c9a52-6c8e-4c1e-9f3b-2d6a0e7b5c41"}),
+        ),
     ] {
         let fx = fixture().await;
         let owner = auth_header(&fx.state);
@@ -107,7 +113,12 @@ async fn channel_and_onchain_validation_is_not_dispatched_but_backend_errors_are
         }
         fx.wallet.set(UNKNOWN);
         let (status, body) = fx.call("POST", &path, Some(request), Some(owner)).await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY, "{route}: {body}");
+        // A send whose outcome is unknown says so under its id; a retry never sends.
+        let unknown = match route {
+            "send-onchain" => StatusCode::ACCEPTED,
+            _ => StatusCode::BAD_GATEWAY,
+        };
+        assert_eq!(status, unknown, "{route}: {body}");
         assert_ne!(body["code"], "not_dispatched");
         assert_eq!(fx.wallet.money(), 1);
     }

@@ -779,6 +779,10 @@ pub enum LightningConfig {
         /// docs/operations/home-node.md. Existing channels keep their negotiated value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         our_to_self_delay_blocks: Option<u16>,
+        /// The most this node pays per vbyte when it chooses an on-chain fee itself
+        /// (1..=10000 sat/vB; default 300). See docs/ops/funding-fees.md.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_onchain_fee_rate_sat_per_vb: Option<u64>,
         /// Listening address for Lightning P2P (e.g., "0.0.0.0:9735").
         #[serde(default)]
         listening_address: Option<String>,
@@ -873,6 +877,7 @@ impl std::fmt::Debug for LightningConfig {
                 lsp_token: _,
                 forward_to_private_channels,
                 our_to_self_delay_blocks,
+                max_onchain_fee_rate_sat_per_vb,
                 listening_address,
                 advertised_address,
             } => f
@@ -920,6 +925,10 @@ impl std::fmt::Debug for LightningConfig {
                 .field("lsp_token", &"<redacted>")
                 .field("forward_to_private_channels", forward_to_private_channels)
                 .field("our_to_self_delay_blocks", our_to_self_delay_blocks)
+                .field(
+                    "max_onchain_fee_rate_sat_per_vb",
+                    max_onchain_fee_rate_sat_per_vb,
+                )
                 .field("listening_address", listening_address)
                 .field("advertised_address", advertised_address)
                 .finish(),
@@ -2281,11 +2290,15 @@ impl NodeConfig {
             lsps2_service,
             liquidity,
             our_to_self_delay_blocks,
+            max_onchain_fee_rate_sat_per_vb,
             ..
         } = &self.lightning
         {
             lsps2_service.to_ldk(liquidity.enabled)?;
             konsensus_lightning::ldk::validate_our_to_self_delay(*our_to_self_delay_blocks)?;
+            konsensus_lightning::ldk::validate_max_onchain_fee_rate(
+                *max_onchain_fee_rate_sat_per_vb,
+            )?;
         }
         self.lightning.esplora_sync_intervals().to_sync_config()?;
         self.sponsor.policy().map_err(|e| anyhow::anyhow!(e))?;
@@ -2747,6 +2760,7 @@ impl NodeConfig {
                         lsps2_service: Default::default(),
                         forward_to_private_channels: false,
                         our_to_self_delay_blocks: None,
+                        max_onchain_fee_rate_sat_per_vb: None,
                         listening_address: Some("0.0.0.0:9735".to_string()),
                         advertised_address: None,
                     },

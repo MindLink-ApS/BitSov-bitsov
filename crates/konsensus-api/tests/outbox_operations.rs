@@ -106,11 +106,15 @@ async fn paid_web_request_reply_row_is_committed_and_restored_on_resend() {
         .initiate_session(&peer, &target.prekey_bundle().await)
         .await
         .unwrap();
-    state.peer_ln_pubkeys.lock().await.insert(
-        peer,
-        konsensus_api::state::PeerLightningKey::Verified(format!("02{}", "ab".repeat(32))),
-    );
-    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state));
+    let transport = Arc::new(common::ConnectedStubTransport::answering(vec![peer], &state)
+        // Porch traffic is paid by invoice only: the contact's admission check comes first.
+        .with_invoice_responder(move |_, amount| {
+            let payee = konsensus_lightning::MockLightningProvider::new();
+            let invoice = futures::executor::block_on(payee.create_invoice(amount, "manifest", 3_600)).unwrap();
+            Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None, recipient: peer, bolt11: invoice.bolt11, payment_hash: invoice.payment_hash,
+            })
+        }));
     let mutable = Arc::get_mut(&mut state).unwrap();
     mutable.storage = db.clone();
     mutable.transport = transport;
@@ -129,8 +133,9 @@ async fn paid_web_request_reply_row_is_committed_and_restored_on_resend() {
         .unwrap()
     };
     let response = app.clone().oneshot(request()).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let status = response.status();
     let body = json(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let hash: [u8; 32] = hex::decode(body["payment_hash"].as_str().unwrap())
         .unwrap()
         .try_into()
