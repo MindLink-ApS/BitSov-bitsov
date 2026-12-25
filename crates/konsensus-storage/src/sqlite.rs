@@ -1184,7 +1184,15 @@ impl Storage for SqliteStorage {
             .execute(&self.pool).await?.rows_affected() == 1)
     }
     async fn get_channel_open_operation(&self, id: &str) -> Result<Option<crate::ChannelOpenOperation>, StorageError> {
-        Ok(sqlx::query_as("SELECT operation_id, request_hash, state, request, result, last_error, created_at, updated_at FROM channel_open_operations WHERE operation_id = ?").bind(id).fetch_optional(&self.pool).await?)
+        const ROW: &str = "SELECT operation_id, request_hash, state, request, result, last_error, created_at, updated_at FROM channel_open_operations";
+        let read = |query: String| async move {
+            sqlx::query_as(&query).bind(id).fetch_optional(&self.pool).await.map_err(StorageError::from)
+        };
+        match read(format!("{ROW} WHERE operation_id = ?")).await {
+            // The index is damaged, perhaps, and the row is whole, or there is none.
+            Err(error) if error.is_damaged_page() => read(format!("{ROW} NOT INDEXED WHERE operation_id = ?")).await,
+            read => read,
+        }
     }
     async fn resolve_channel_open_operation(&self, id: &str, state: &str, result: Option<&[u8]>, last_error: Option<&str>) -> Result<bool, StorageError> {
         Ok(sqlx::query("UPDATE channel_open_operations SET state = ?, result = ?, last_error = ?, updated_at = ? WHERE operation_id = ? AND state = 'pending'")
@@ -1199,11 +1207,18 @@ impl Storage for SqliteStorage {
         if expected.state == crate::channel_open::CHANNEL_OPEN_OPENED {
             return Ok(false);
         }
-        let changed = sqlx::query("UPDATE channel_open_operations SET state = ?, result = ?, last_error = ?, updated_at = ? WHERE operation_id = ? AND request_hash = ? AND created_at = ? AND state = ?")
-            .bind(state).bind(result).bind(last_error).bind(chrono::Utc::now().timestamp_millis())
-            .bind(&expected.operation_id).bind(&expected.request_hash).bind(expected.created_at).bind(&expected.state)
-            .execute(&self.pool).await?.rows_affected();
-        Ok(changed == 1)
+        let write = |table: &'static str| async move {
+            sqlx::query(&format!("UPDATE {table} SET state = ?, result = ?, last_error = ?, updated_at = ? WHERE operation_id = ? AND request_hash = ? AND created_at = ? AND state = ?"))
+                .bind(state).bind(result).bind(last_error).bind(chrono::Utc::now().timestamp_millis())
+                .bind(&expected.operation_id).bind(&expected.request_hash).bind(expected.created_at).bind(&expected.state)
+                .execute(&self.pool).await.map_err(StorageError::from)
+        };
+        let written = match write("channel_open_operations").await {
+            // None of this is in the index, which can be what is damaged.
+            Err(error) if error.is_damaged_page() => write("channel_open_operations NOT INDEXED").await,
+            written => written,
+        };
+        Ok(written?.rows_affected() == 1)
     }
     async fn list_direct_payment_operations(&self) -> Result<crate::DirectPayments, StorageError> {
         const PAYMENTS: &str = "(operation_id >= 'pay:' AND operation_id < 'pay;') OR (operation_id >= 'pay_approved:' AND operation_id < 'pay_approved;')";
@@ -1253,6 +1268,16 @@ impl Storage for SqliteStorage {
     async fn list_outbox_operations_by_payment(&self, payment_hash: &str) -> Result<Vec<crate::OutboxOperation>, StorageError> {
         Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE payment_hash = ? OR admission_payment_hash = ?")
             .bind(payment_hash).bind(payment_hash).fetch_all(&self.pool).await?)
+    }
+    async fn is_payment_index_damaged(&self) -> Result<bool, StorageError> {
+        let read: Result<i64, _> = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM channel_open_operations INDEXED BY sqlite_autoindex_channel_open_operations_1 WHERE operation_id >= ''",
+        )
+        .fetch_one(&self.pool).await.map_err(StorageError::from);
+        match read {
+            Err(error) if error.is_damaged_page() => Ok(true),
+            read => read.map(|_| false),
+        }
     }
     async fn list_sent_payment_hashes(&self, sender: &str) -> Result<crate::SentPayments, StorageError> {
         let all = sqlx::query_scalar(

@@ -21,14 +21,20 @@ pub async fn cmd_payment_records(
 async fn payment_records(storage: &dyn Storage, me: &str, retire: Option<&str>, confirm: bool) -> Result<String> {
     let rows = damaged::list(storage, me).await.context("the payment records could not be read at all")?;
     let Some(id) = retire else {
+        let index = if storage.is_payment_index_damaged().await? {
+            "\n\nThe index of the payment records is damaged. They are read without it, but an invoice \
+             whose record belongs on that part is refused. docs/v2/OWNER-APPROVALS.md says how to repair it."
+        } else {
+            ""
+        };
         if rows.is_empty() {
-            return Ok("Every payment record can be read.".into());
+            return Ok(format!("Every payment record can be read.{index}"));
         }
         let shown: Vec<_> = rows.iter().map(describe).collect();
         return Ok(format!(
             "{} payment record(s) cannot be read:\n\n{}\n\nAsk each recipient whether they were paid. \
              A record that cannot be repaired can be retired:\n  \
-             konsensus repair payment-records --retire <ID> --confirm",
+             konsensus repair payment-records --retire <ID> --confirm{index}",
             rows.len(),
             shown.join("\n\n")
         ));
@@ -109,5 +115,30 @@ mod tests {
         let done = payment_records(&storage, "me", Some("hex:7061793aff62"), true).await.unwrap();
         assert!(done.contains("Every other payment record can be read"), "{done}");
         assert_eq!(payment_records(&storage, "me", None, false).await.unwrap(), "Every payment record can be read.");
+    }
+
+    /// The index over the records is damaged and the records are whole: that is said,
+    /// with where to read how it is repaired.
+    #[tokio::test]
+    async fn a_damaged_index_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("box.db");
+        let storage = SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+        let op = ChannelOpenOperation::pending("invoice:one".into(), String::new(), Vec::new());
+        assert!(storage.insert_channel_open_operation(&op).await.unwrap());
+        assert_eq!(payment_records(&storage, "me", None, false).await.unwrap(), "Every payment record can be read.");
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(storage.pool()).await.unwrap();
+        storage.pool().close().await;
+        let mut bytes = std::fs::read(&path).unwrap();
+        // 10 is a page of an index.
+        let page = bytes.chunks_mut(4_096).find(|page| page[0] == 10 && page.windows(11).any(|w| w == b"invoice:one"));
+        page.unwrap()[..100].fill(0);
+        std::fs::write(&path, bytes).unwrap();
+
+        let storage = SqliteStorage::open(path.to_str().unwrap()).await.unwrap();
+        let shown = payment_records(&storage, "me", None, false).await.unwrap();
+        for words in ["The index", "is damaged", "OWNER-APPROVALS.md"] {
+            assert!(shown.contains(words), "{words}: {shown}");
+        }
     }
 }

@@ -370,7 +370,8 @@ pub(super) async fn take<'a>(state: &'a AppState, hash: &str, payer: Payer<'_>) 
             state.storage.insert_channel_open_operation(&new).await
         }
     };
-    if claimed.map_err(|e| unreadable(LEDGER)(&e))? {
+    // No row of it, and none can be written there: only this invoice has to wait.
+    if claimed.map_err(|e| if e.is_damaged_page() { unreadable_claim(hash)(e) } else { unreadable(LEDGER)(&e) })? {
         return Ok((claim, turn));
     }
     Err(refused(Sent::Open, false))
@@ -437,10 +438,10 @@ const DAMAGED: &str = "damaged";
 
 /// The claim of `hash`, and who holds it.
 ///
-/// One that cannot be read is put aside, and one takes its place that says the
-/// least: somebody asked the wallet to pay, and nobody knows the answer. So this
-/// invoice is not paid again, what the wallet knows of it is still told, and it ends
-/// by the blocks like any other whose answer is lost.
+/// One that cannot be read gets another in its place that says the least: somebody
+/// asked the wallet to pay, and nobody knows the answer. So this invoice is not paid
+/// again. That it arrived is still told; a failure is not, because it can be the one of
+/// an earlier try. It ends by the blocks like any other whose answer is lost.
 async fn read_claim(state: &AppState, hash: &str) -> Result<Option<(ChannelOpenOperation, Holder)>, StorageError> {
     let key = claim_key(hash);
     let found = match get_row(state, &key).await {
@@ -461,28 +462,26 @@ async fn read_claim(state: &AppState, hash: &str) -> Result<Option<(ChannelOpenO
         height: None,
         failed: Vec::new(),
     };
-    // Where it stands when the damaged one cannot be moved out of its place.
-    let beside = format!("{BESIDE}{key}");
-    if on_page {
-        if let Some(claim) = state.storage.get_channel_open_operation(&beside).await? {
-            return Holder::of(&claim).map(|holder| Some((claim, holder)));
-        }
-    }
     let mut claim = ChannelOpenOperation::pending(key, String::new(), holder.by.clone().into_bytes());
     claim.result = Some(serde_json::to_vec(&holder).map_err(|e| StorageError::Serialization(e.to_string()))?);
     tracing::warn!(row = %claim.operation_id, %error, "the record of one invoice cannot be read; that invoice is not paid again");
-    let placed = match state.storage.retire_channel_open_operation(&super::damaged::kept_as(&claim), &claim).await {
-        Err(error) if error.is_damaged_page() => {
-            claim.operation_id = beside;
-            state.storage.insert_channel_open_operation(&claim).await?
-        }
-        moved => moved?,
-    };
-    if placed { Ok(Some((claim, holder))) } else { Err(error) }
+    if !on_page {
+        let moved = state.storage.retire_channel_open_operation(&super::damaged::kept_as(&claim), &claim).await?;
+        return if moved { Ok(Some((claim, holder))) } else { Err(error) };
+    }
+    // The disk may read it again: it stays where it is, and counts again from then on.
+    claim.operation_id = format!("{BESIDE}{}", claim.operation_id);
+    if state.storage.insert_channel_open_operation(&claim).await? {
+        return Ok(Some((claim, holder)));
+    }
+    match state.storage.get_channel_open_operation(&claim.operation_id).await? {
+        Some(claim) => Holder::of(&claim).map(|holder| Some((claim, holder))),
+        None => Err(error),
+    }
 }
 
 /// What the id of a claim begins with that stands for one on a part of the disk that
-/// can be neither read nor written.
+/// cannot be read.
 const BESIDE: &str = "beside:";
 
 /// A row of the ledger, asked for again if the disk fails at it: only what stays so is
@@ -511,8 +510,8 @@ fn unreadable_claim(hash: &str) -> impl Fn(StorageError) -> ApiError + '_ {
     move |error| {
         tracing::warn!(row = %claim_key(hash), %error, "an invoice is not paid: its record cannot be read");
         ApiError::Conflict(format!(
-            "This box cannot read its record of this one invoice, so it does not know whether it was paid \
-             before. Nothing was sent. Other invoices are paid; the recipient can make a new one. \
+            "This box cannot read or write its record of this one invoice, because its database is damaged \
+             there. Nothing was sent. Other invoices can still be paid; the recipient can make a new one. \
              The reason: {error}"
         ))
         .with_reason(RECORDS_UNREADABLE)
