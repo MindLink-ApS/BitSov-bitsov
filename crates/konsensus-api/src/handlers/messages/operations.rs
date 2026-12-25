@@ -28,8 +28,9 @@ use std::{
 
 pub(crate) mod held;
 
-/// The caller's caps at the first send of an operation, kept for every later
-/// spend on it (a retry's request may carry other caps: they are ignored).
+/// The caller's caps of the try that paid (or may still pay) an operation, kept
+/// for every later spend on it. A request made after it is paid may carry other
+/// caps: they change nothing.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct SpendLimits {
     /// All-in ceiling: every payment of this operation plus its fee.
@@ -38,7 +39,7 @@ struct SpendLimits {
     max_recipient_msat: Option<u64>,
     /// Routing-fee ceiling per payment (None: the node's policy).
     max_routing_fee_msat: Option<u64>,
-    /// The first send was a confirmed first contact: it consumed the owner's
+    /// A try was a confirmed first contact: it consumed the owner's
     /// one-time approval for this recipient, whose total is `max_total_msat`.
     /// A recovery re-admission is inside that approved act (never a new
     /// approval's). Saved by the node, never read from a request.
@@ -47,6 +48,21 @@ struct SpendLimits {
 }
 
 impl SpendLimits {
+    /// The caps of a new try, which is the consent it pays under. An approved
+    /// first contact stays within the total the owner approved for it.
+    fn of_try(before: Option<&Self>, req: &ComposeRequest, peer: &NodeId) -> Self {
+        let mut limits = Self::of(req, peer);
+        if let Some(approved) = before.filter(|limits| limits.confirmed_first_contact) {
+            limits.confirmed_first_contact = true;
+            limits.max_total_msat = limits.max_total_msat.into_iter().chain(approved.max_total_msat).min();
+        }
+        limits
+    }
+    /// The cap of an operation, all-in, over everything it pays. `None` when
+    /// neither a total nor one for the recipient was named.
+    fn cap(&self) -> Option<u64> {
+        self.max_total_msat.into_iter().chain(self.max_recipient_msat).min()
+    }
     fn of(req: &ComposeRequest, peer: &NodeId) -> Self {
         Self {
             max_total_msat: req.max_total_msat,
@@ -122,9 +138,9 @@ struct Recovery {
     /// back unless it dispatched.
     #[serde(default)]
     readmission_attempt: Option<ReadmissionAttempt>,
-    /// The caps the first send was made under. Every later spend recovering
-    /// this envelope is held to them; an operation without them spends
-    /// nothing more.
+    /// The caps of the last try that could pay: the one that paid, once the
+    /// message is paid. Every later spend recovering this envelope is held to
+    /// them; an operation without them spends nothing more.
     #[serde(default)]
     spend_limits: Option<SpendLimits>,
     /// The send may not buy admission again (`ComposePolicy::may_readmit`), so
@@ -402,7 +418,7 @@ impl Operation {
         resend(&self.state, &op, None).await
     }
     /// `first_contact_cap`: the send consumed the owner's first-contact
-    /// approval and is held to this total; saved with the first send's caps.
+    /// approval and is held to this total; saved with this try's caps.
     pub(crate) async fn attach_debit(&self, debit: &Debit, first_contact_cap: Option<u64>) -> Result<(), ApiError> {
         let mut op = self.load().await?;
         let mut data = recovery(&op)?;
@@ -1137,6 +1153,10 @@ async fn compose_locked(
     // one, covers what earlier tries paid too.
     let paid_before = spent_all_in(&state, &op, &data,
         data.spend_limits.as_ref().and_then(|limits| limits.max_routing_fee_msat));
+    // This try's caps are the consent it pays under, so its recovery is held to
+    // them: never to an earlier try's larger or smaller ones, nor to the bound
+    // for a send without a cap when this one names a cap.
+    data.spend_limits = Some(SpendLimits::of_try(data.spend_limits.as_ref(), &req, &peer));
     if req.kind == konsensus_core::kind::KIND_CALL_BLOCK {
         let signal = konsensus_core::payloads::call::CallSignal::parse(req.kind, &req.plaintext)
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
@@ -1247,24 +1267,30 @@ pub(crate) const MAX_UNPRODUCTIVE_READMISSIONS: u8 = 2;
 pub(crate) const MAX_PEER_READMISSIONS_PER_HOUR: usize = 3;
 const HOUR_MS: u64 = 60 * 60 * 1000;
 
-/// What a recovery spend on this paid envelope may still use: the all-in cap
-/// of the first send minus everything this operation already paid (message,
-/// admission and re-admissions, each with its fee, the ceiling where the
-/// actual fee is unknown), and that send's routing-fee ceiling. A first send
-/// of the owner's key (`owner`) without a cap has the default bound, as before
-/// the message was paid. `None` when no cap was saved, or a budget grant's
-/// first send had none: nothing more is spent.
-fn recovery_spend_left(state: &AppState, op: &OutboxOperation, data: &Recovery, owner: bool) -> Option<(u64, Option<u64>)> {
-    let limits = data.spend_limits.clone().or_else(|| data.held.as_ref().map(|terms| SpendLimits {
+/// The caps a recovery spend on this operation is held to: the paying try's, or
+/// those a held message was consented under.
+fn recovery_limits(data: &Recovery) -> Option<SpendLimits> {
+    data.spend_limits.clone().or_else(|| data.held.as_ref().map(|terms| SpendLimits {
         max_total_msat: Some(terms.max_total_msat),
         max_recipient_msat: terms.max_recipient_msat,
         max_routing_fee_msat: terms.max_routing_fee_msat,
         confirmed_first_contact: false,
-    }))?;
-    let cap = match (limits.max_total_msat, limits.max_recipient_msat) {
-        (None, None) if owner && data.caller.is_none() => super::caps::UNCAPPED_RECIPIENT_MAX_MSAT,
-        (None, None) => return None,
-        (total, recipient) => total.unwrap_or(u64::MAX).min(recipient.unwrap_or(u64::MAX)),
+    }))
+}
+
+/// What a recovery spend on this paid envelope may still use: the all-in cap
+/// of the try that paid minus everything this operation already paid (message,
+/// admission and re-admissions, each with its fee, the ceiling where the
+/// actual fee is unknown), and that try's routing-fee ceiling. A try of the
+/// owner's key (`owner`) without a cap has the default bound, as before the
+/// message was paid. `None` when no cap was saved, or a budget grant's try had
+/// none: nothing more is spent.
+fn recovery_spend_left(state: &AppState, op: &OutboxOperation, data: &Recovery, owner: bool) -> Option<(u64, Option<u64>)> {
+    let limits = recovery_limits(data)?;
+    let cap = match limits.cap() {
+        None if owner && data.caller.is_none() => super::caps::UNCAPPED_RECIPIENT_MAX_MSAT,
+        None => return None,
+        Some(cap) => cap,
     };
     Some((cap.saturating_sub(spent_all_in(state, op, data, limits.max_routing_fee_msat)), limits.max_routing_fee_msat))
 }
@@ -1275,11 +1301,12 @@ fn recovery_spend_left(state: &AppState, op: &OutboxOperation, data: &Recovery, 
 fn spent_all_in(state: &AppState, op: &OutboxOperation, data: &Recovery, max_routing_fee_msat: Option<u64>) -> u64 {
     let ceiling = |principal: u64| state.lightning.routing_fee_policy().ceiling(principal, max_routing_fee_msat);
     let message = u64::try_from(op.settled_msat).unwrap_or(u64::MAX);
-    // The ceiling of a message that was only drafted was never spent.
+    // The ceiling of a message that was only drafted was never spent. The saved one
+    // holds that of an admission paid with the message too, which counts below.
     let message_fee = if message == 0 { 0 } else {
         data.settlement.as_ref()
             .and_then(|details| crate::handlers::payments::fee_paid_msat(&state.lightning_backend, details))
-            .unwrap_or(data.fee_ceiling_msat)
+            .unwrap_or_else(|| data.fee_ceiling_msat.min(ceiling(message)))
     };
     let admission_fee = if data.admission_msat == 0 { 0 } else {
         data.admission_fee_paid_msat.unwrap_or_else(|| ceiling(data.admission_msat))
@@ -1527,9 +1554,9 @@ pub(crate) async fn readmit_and_resend(
     {
         return Ok(Json(response(&state.lightning_backend, &op, false)?));
     }
-    // Every recovery spend is held to the caps of the first send, never a
-    // retry's: what they leave after everything this operation already paid,
-    // and their routing-fee ceiling.
+    // Every recovery spend is held to the caps of the try that paid, never to
+    // those of a request made since: what they leave after everything this
+    // operation already paid, and their routing-fee ceiling.
     let Some((cap_left, fee_limit)) = recovery_spend_left(state, &op, &data, !auth.is_metered()) else {
         return paid_not_delivered(state, op, "no confirmed cap for paying admission again").await;
     };
@@ -1563,17 +1590,17 @@ pub(crate) async fn readmit_and_resend(
     rollback.attempt = None;
     if let Err(error) = admission {
         encode(&mut op, &data)?;
-        // The caps saved at the first send cannot cover admission again, and
+        // The caps the message was paid under cannot cover admission again, and
         // they never grow: waiting would never deliver it. Paid, not delivered.
         if matches!(&error, ApiError::Reasoned { reason, .. } if *reason == super::compose::READMISSION_REQUIRED)
             && !bought
         {
-            let uncapped = data.spend_limits.as_ref()
-                .is_some_and(|limits| limits.max_total_msat.is_none() && limits.max_recipient_msat.is_none());
-            return paid_not_delivered(state, op, if uncapped {
-                "admission again does not fit the 100000 msat paid without max_total_msat"
-            } else {
-                "admission again does not fit the confirmed cap"
+            return paid_not_delivered(state, op, &match recovery_limits(&data).and_then(|limits| limits.cap()) {
+                Some(cap) => format!("admission again does not fit the confirmed cap of {cap} msat"),
+                None => format!(
+                    "admission again does not fit the {} msat paid without max_total_msat",
+                    super::caps::UNCAPPED_RECIPIENT_MAX_MSAT,
+                ),
             }).await;
         }
         op.last_error = Some(crate::invoice_refusal::ADMISSION_REQUIRED.into());

@@ -550,3 +550,74 @@ async fn a_paid_porch_read_or_call_block_never_buys_an_entry_fee() {
         }
     }
 }
+
+/// The first try names no cap and pays nothing. The retry that pays names 30,000
+/// for everything, and its recovery is held to that, not to the bound of a send
+/// without a cap. Its routing ceiling holds there too.
+#[tokio::test]
+async fn the_recovery_of_a_paid_message_is_held_to_the_cap_of_the_try_that_paid() {
+    for (routing, admission, fits) in [
+        (None, 19_000, true),
+        (None, 19_001, false),
+        (None, 40_000, false),
+        (Some(0), 29_000, true),
+        (Some(0), 29_001, false),
+    ] {
+        let net = admitted(admission).await;
+        let operation_id = new_id();
+        *net.greedy.refuse_next.lock().unwrap() = Some("busy");
+        let (_, body) = net.chat(&operation_id, None).await;
+        assert_eq!((net.spent().await, &body["state"]), (0, &"released".into()), "{body}");
+
+        net.greedy.refuse_paid.store(1, Ordering::SeqCst);
+        let caps = serde_json::json!({ "max_total_msat": 30_000, "max_routing_fee_msat": routing });
+        let (status, body) = net.chat_under(&operation_id, caps).await;
+        assert_eq!(status, 200, "{body}");
+        if fits {
+            assert_eq!(net.spent().await, LISTED_MSAT + admission, "{routing:?} {admission}: {body}");
+            net.assert_resent(&body);
+        } else {
+            assert_eq!(net.spent().await, LISTED_MSAT, "nothing above 30000, {routing:?} {admission}: {body}");
+            net.assert_paid_not_delivered(&body, "cap of 30000 msat").await;
+        }
+    }
+}
+
+/// The other way round: the retry names the larger total the refusal asked for, so
+/// a message it paid is not left undelivered on the bound of the first try.
+#[tokio::test]
+async fn a_message_paid_under_the_larger_cap_of_a_retry_is_delivered() {
+    // Two entry fees and the message are 176,000 with their routing ceilings, and
+    // the third entry fee is 85,000.
+    for (cap, fits) in [(261_000, true), (260_999, false)] {
+        let net = net(80_000).await;
+        let operation_id = new_id();
+        *net.greedy.refuse_next.lock().unwrap() = Some("busy");
+        let (_, body) = net.chat(&operation_id, None).await;
+        assert_eq!(net.spent().await, 80_000, "{body}");
+
+        net.greedy.reconnect();
+        net.greedy.refuse_paid.store(1, Ordering::SeqCst);
+        let (status, body) = net.chat(&operation_id, Some(cap)).await;
+        assert_eq!(status, 200, "{body}");
+        if fits {
+            net.assert_resent(&body);
+            assert_eq!(net.spent().await, 241_000, "{body}");
+        } else {
+            assert_eq!(net.spent().await, 161_000, "{body}");
+            net.assert_paid_not_delivered(&body, "cap of 260999 msat").await;
+        }
+    }
+}
+
+/// A connection that is admitted already costs nothing, also when the cap the
+/// message was paid under is used up.
+#[tokio::test]
+async fn a_paid_message_is_sent_again_on_an_admitted_connection_for_free() {
+    let net = admitted(40_000).await;
+    net.greedy.refuse_paid.store(1, Ordering::SeqCst);
+    net.greedy.admit_after_refusal.store(true, Ordering::SeqCst);
+    let (status, body) = net.chat(&new_id(), Some(LISTED_MSAT + FEE_MSAT)).await;
+    assert_eq!((status, net.spent().await), (200, LISTED_MSAT), "{body}");
+    net.assert_resent(&body);
+}

@@ -90,9 +90,15 @@ call with `Some(0)` or a cap below the message all-in also refuses before
 asking. No quote, or a quote that does not fit, is refused before payment. Without
 a cap the owner's key pays re-admission for every kind within the 100,000 msat
 bound above, and a paired caller within its grant. A message that is already paid when
-its contact asks for admission again is held to the first send's caps or, when the
-owner's key named none, to the same bound; if admission does not fit, it stays paid and
-not delivered. A paired caller whose first send named no cap buys nothing more there.
+its contact asks for admission again is held to the caps of the request that paid it
+(`max_total_msat` less everything paid, and its `max_routing_fee_msat`) or, when that
+request had the owner's key and named none, to the same bound. An earlier try's caps, or
+those of a request sent after the payment, change nothing. A first contact the owner
+confirmed for a paired app stays within the confirmed total. If admission does not fit,
+the message stays paid and not delivered, and `paid_not_delivered` names the cap; on a
+connection that is already admitted it is sent again for free. A paired caller whose
+request named no cap buys nothing more there. A porch read and a call block never buy
+admission, before or after they are paid.
 
 One admission never costs more than 100,000 msat, whatever cap is named. A node
 that asks more is refused with 409 `price_cap_exceeded`,

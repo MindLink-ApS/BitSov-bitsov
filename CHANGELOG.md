@@ -45,7 +45,10 @@ also live on the corresponding GitHub pre-release pages.
   `max_total_msat` it names, covers what earlier tries paid, and the refusal names that
   (`already_paid_msat`) and the total needed (`required_msat`). A message sent without
   a cap that is paid when its contact asks for admission again now gets it within the
-  same bound; before, it stayed paid and not delivered. A node that asks more than
+  same bound; before, it stayed paid and not delivered. Whatever is paid to deliver a
+  message that is already paid is held to the cap of the request that paid it, not to
+  the first one's. A porch read or a call block never buys admission. Before, a node
+  could get an entry fee for a read that was already paid. A node that asks more than
   100,000 msat for admission is refused with `409 price_cap_exceeded`
   (`admission_above_limit`), not `502`, and a room's outcome row says what a member
   asked. See `docs/PAID_SEND_CAPS.md`.

@@ -1181,15 +1181,17 @@ async fn readmit_connection(
         _ => false,
     };
     let paid_before_msat = charge.paid_before_msat.saturating_add(already_spent_all_in);
-    if refuse_capped {
-        return Err(super::caps::over_cap_after(paid_before_msat, None, format!(
-            "{peer_id} requires admission again on a new connection, and the confirmed cap \
-             cannot cover a quoted re-admission for this send; no invoice was paid. \
-             Ask for the admission quote and send again under an all-in cap that fits \
-             admission plus the message (single-recipient chat only)."
-        )).with_reason(READMISSION_REQUIRED));
+    let cap_refusal = || super::caps::over_cap_after(paid_before_msat, None, format!(
+        "{peer_id} requires admission again on a new connection, and the confirmed cap \
+         cannot cover a quoted re-admission for this send; no invoice was paid. \
+         Ask for the admission quote and send again under an all-in cap that fits \
+         admission plus the message (single-recipient chat only)."
+    )).with_reason(READMISSION_REQUIRED);
+    if !refuse_capped {
+        debit.readmission_allowed(&peer_key, readmission.basis)?;
+    } else if !readmission.message_paid {
+        return Err(cap_refusal());
     }
-    debit.readmission_allowed(&peer_key, readmission.basis)?;
     tracing::info!(
         peer = %peer_id,
         "recipient requires admission — checking payment on the current connection"
@@ -1204,6 +1206,11 @@ async fn readmit_connection(
     let paid_on_live = state.transport.admission_paid_on_connection(peer_id).await;
     let coverage = lock_admission_ledger(state).settled_coverage(peer_id, connected_since, paid_on_live, Instant::now());
     let covered = coverage == SettledCoverage::Covered;
+    // A paid message is resent on an admitted connection at no cost, also when
+    // its cap is used up. It buys nothing on any other.
+    if !covered && refuse_capped {
+        return Err(cap_refusal());
+    }
     if !covered {
         if coverage == SettledCoverage::Consumed {
             reconcile_admission_budget(state, peer_id, debit.reservation().as_ref()).await?;
@@ -1358,7 +1365,7 @@ pub(crate) async fn readmit_for_paid_envelope(
     basis: crate::pairing::ReadmissionBasis,
 ) -> Result<u64, ApiError> {
     let peer_key = peer_id.to_hex();
-    // Held to the first send's caps (`cap_left_msat`: what they leave after
+    // Held to the caps of the try that paid (`cap_left_msat`: what they leave after
     // everything this operation paid) and its routing-fee ceiling.
     let debit = auth
         .debit_operation(state, vec![Charge { recipient: peer_key.clone(), amount_msat: 0 }], None, Some(cap_left_msat), &operation)?
