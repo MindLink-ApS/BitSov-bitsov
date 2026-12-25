@@ -666,3 +666,18 @@ async fn a_first_contact_retry_is_told_what_is_already_paid() {
     let (status, body) = net.chat(&operation_id, Some(91_000)).await;
     assert_eq!((status, net.spent().await), (200, 81_000), "{body}");
 }
+
+/// A cap named on the retry of a call offer covers the entry fee paid before.
+#[tokio::test]
+async fn a_cap_named_on_a_call_retry_covers_what_is_already_paid() {
+    let net = net(80_000).await;
+    let operation_id = new_id();
+    *net.greedy.refuse_next.lock().unwrap() = Some("busy");
+    let (_, body) = net.call(&operation_id, None).await;
+    assert_eq!(net.spent().await, 80_000, "{body}");
+    let (status, body) = net.call(&operation_id, Some(90_999)).await;
+    assert_eq!((status, net.spent().await), (409, 80_000), "{body}");
+    assert_eq!((&body["already_paid_msat"], &body["required_msat"]), (&85_000.into(), &91_000.into()), "{body}");
+    let (status, body) = net.call(&operation_id, Some(91_000)).await;
+    assert_eq!((status, net.spent().await), (200, 81_000), "{body}");
+}

@@ -581,6 +581,26 @@ async fn an_unbudgeted_recovery_that_was_not_a_first_contact_is_refused() {
     assert!(approval_open(&p), "the approval is untouched");
 }
 
+/// A cap a paired app names on a retry covers the admission paid before it.
+#[tokio::test]
+async fn a_cap_named_on_a_paired_retry_covers_what_is_already_paid() {
+    for (cap, status, spent) in [(1_999, StatusCode::CONFLICT, 1_000), (2_000, StatusCode::OK, 2_000)] {
+        let p = Probe::new(true).await.on_disk().await;
+        p.contact.price.store(1_000, Ordering::SeqCst);
+        p.contact.flap_on_proof.store(true, Ordering::SeqCst);
+        let mut body = chat(&p, Some(10_000));
+        body["max_routing_fee_msat"] = json!(0);
+        let (_, sent) = p.fx.call("POST", "/api/v1/messages/compose", Some(body.clone()), Some(&p.token)).await;
+        assert_eq!(p.spent().await, 1_000, "admission only: {sent}");
+        body["max_total_msat"] = json!(cap);
+        let (code, sent) = p.fx.call("POST", "/api/v1/messages/compose", Some(body), Some(&p.token)).await;
+        assert_eq!((code, p.spent().await), (status, spent), "{cap}: {sent}");
+        if status == StatusCode::CONFLICT {
+            assert_eq!((&sent["already_paid_msat"], &sent["required_msat"]), (&json!(1_000), &json!(2_000)), "{sent}");
+        }
+    }
+}
+
 /// The total the owner confirms for a first contact covers the admission an earlier
 /// try paid, also when the app names no cap of its own on the retry.
 #[tokio::test]
