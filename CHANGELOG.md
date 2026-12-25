@@ -47,15 +47,19 @@ also live on the corresponding GitHub pre-release pages.
   a cap that is paid when its contact asks for admission again now gets it within the
   same bound; before, it stayed paid and not delivered. Whatever is paid to deliver a
   message that is already paid is held to the cap of the request that paid it, not to
-  the first one's. A porch read or a call block never buys admission. Before, a node
-  could get an entry fee for a read that was already paid. A node that asks more than
+  the first one's. Porch traffic, a call block and a free call reply never buy admission.
+  Before, a node could get an entry fee for a read that was already paid. A paid
+  message is sent again for free on a connection that is admitted already, also when it
+  may buy nothing. A node that asks more than
   100,000 msat for admission is refused with `409 price_cap_exceeded`
   (`admission_above_limit`), not `502`, and a room's outcome row says what a member
   asked. See `docs/PAID_SEND_CAPS.md`.
 - A channel open whose fee is above the `max_funding_fee_sats` you named is refused
   before the peer is dialed. Before, the peer was dialed first.
-- A channel is no longer funded from an unconfirmed deposit that someone else sent, as
-  its sender can still replace it. The spendable balance never counted it.
+- A channel is no longer funded from an unconfirmed coin that can still be replaced: a
+  deposit from someone else, the change of a closing channel's fee transaction or the
+  coins of a closed channel. The spendable balance counts the last two before they
+  confirm. See `docs/ops/funding-fees.md`.
 - Only the organizer's own node can send or change a calendar event. Before, any node
   that knew an event's id could replace its attendee list, and the organizer's next
   update paid the new names. Such a message is refused with `calendar_not_organizer`.
