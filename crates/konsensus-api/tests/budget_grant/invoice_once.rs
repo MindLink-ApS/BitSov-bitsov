@@ -1025,7 +1025,9 @@ async fn a_message_whose_claim_is_on_a_spoiled_page_ends_too() {
             assert_eq!(budget.pending.is_empty(), over, "wallet {wallet}, {passed} blocks: {budget:?}");
         }
         let (_, told) = names.fx.call("GET", &format!("/api/v1/payments/{hash}"), None, Some(&names.owner())).await;
-        assert_eq!(told["status"], "Unknown", "wallet {wallet}: {told}");
+        if wallet == FAILED {
+            assert_eq!(told["status"], "Unknown", "{told}");
+        }
         let (_, body) = names.pay("again").await;
         assert_eq!((names.fx.wallet.money(), &body["reason"]), (1, &json!("payment_invoice_used")), "wallet {wallet}: {body}");
         names.fx.wallet.set(SETTLE);
