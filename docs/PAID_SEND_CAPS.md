@@ -97,7 +97,8 @@ not delivered. A paired caller whose first send named no cap buys nothing more t
 One admission never costs more than 100,000 msat, whatever cap is named. A node
 that asks more is refused with 409 `price_cap_exceeded`,
 `reason: admission_above_limit`, and nothing is paid. In a room that member's row is
-`refused` and its `reason` names the amounts.
+`refused` and its `reason` names the amounts. A message held for a contact stays held
+until its deadline, as the contact may lower it.
 
 The node advertises this as `quoted_readmission_v1`. The quote is bound to the
 connection generation that asked for it: captured before the request, required
