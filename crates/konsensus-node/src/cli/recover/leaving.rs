@@ -367,6 +367,14 @@ fn not_finished(left: &Left) -> Option<String> {
         }
         return Some(format!("{what} Send {} sats to {}, an address of this box, wait for one confirmation, and run this same command again: it sends that transaction, collects the sats and sends out what is left of your coin too.{before} {KEEP_DIRECTORY}", keep.sats, keep.address));
     }
+    if let (true, Some(keep)) = (test.low_fee, &left.keep) {
+        let what = format!("This box closed the channel of the last test. The transaction for that is sent, but with a low fee, because no coin of this box is free and large enough to add more. {sats} sats wait for it.");
+        return Some(if test.arriving_sats > 0 {
+            format!("{what} {} sats for it are on their way to this box, so do not send more. After one confirmation this same command raises the fee. {KEEP_DIRECTORY}", test.arriving_sats)
+        } else {
+            format!("{what} It can go into a block as it is: run this same command again later. If that takes too long, send {} sats to {}, an address of this box, wait for one confirmation, and run this same command again: it raises the fee, collects the sats and sends out what is left of your coin too. {KEEP_DIRECTORY}", keep.sats, keep.address)
+        });
+    }
     let free = match test.blocks {
         Some(blocks) => format!("They are free in {}. Run this same command again then", about(blocks, left.at)),
         None => "The transaction for that is in no block yet, and this box can raise its fee only while this command runs. Run it again soon".into(),
@@ -385,7 +393,7 @@ fn for_the_fee(stays: u64, left: &Left) -> Option<String> {
     let here = (stays > 0)
         .then(|| format!("{stays} sats of yours stay in this box on purpose: {WHY_KEPT}"));
     // Said with the deposit it takes, in `not_finished`.
-    if stays >= keep.sats || left.test.no_fee_coin {
+    if stays >= keep.sats || left.test.no_fee_coin || left.test.low_fee {
         return here;
     }
     let here = here.unwrap_or_else(|| format!("NOTHING stays in this box for a fee: {WHY_KEPT}"));
@@ -513,6 +521,33 @@ mod tests {
             ],
         );
         assert!(!text.contains("on their way"), "{text}");
+    }
+    #[test]
+    fn a_close_with_a_low_fee_names_what_speeds_it_up() {
+        let test = LastTest {
+            closed_sats: 18_000,
+            busy: true,
+            fee_sats: 25_000,
+            low_fee: true,
+            ..Default::default()
+        };
+        let text = not_finished(&left(test)).unwrap();
+        has(
+            &text,
+            &[
+                "is sent, but with a low fee",
+                "send 25000 sats to bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+                "one confirmation",
+            ],
+        );
+        let coming = LastTest {
+            arriving_sats: 25_000,
+            ..test
+        };
+        let text = not_finished(&left(coming)).unwrap();
+        has(&text, &["25000 sats for it are on their way"]);
+        assert!(!text.contains("send 25000"), "{text}");
+        assert!(look_again(&Leaving::Waiting, &test, 0, &mut (0, 0)));
     }
     #[test]
     fn a_payment_that_waits_for_a_fee_has_its_last_block() {

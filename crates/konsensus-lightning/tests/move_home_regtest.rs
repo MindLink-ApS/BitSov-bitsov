@@ -102,8 +102,15 @@ impl Core {
     async fn mine(&self, n: u32, nodes: &[&ldk_node::Node]) {
         let address = self.rpc("getnewaddress", json!([])).await;
         self.rpc("generatetoaddress", json!([n, address])).await;
+        let tip = self.rpc("getblockcount", json!([])).await;
         for node in nodes {
-            tokio::task::block_in_place(|| node.sync_wallets()).unwrap();
+            // It can answer with a look of its own that began before the last block.
+            for _ in 0..20 {
+                tokio::task::block_in_place(|| node.sync_wallets()).unwrap();
+                if Some(node.status().current_best_block.height.into()) == tip.as_u64() {
+                    break;
+                }
+            }
             drain_events(node);
         }
     }
@@ -327,7 +334,7 @@ async fn close_current_channel_restart_and_send_only_home() {
         .as_str()
         .unwrap()
         .to_owned();
-    let plan = Plan::new(a.node_id().to_string(), "regtest", &destination, 2).unwrap();
+    let plan = Plan::new(a.node_id().to_string(), "regtest", &destination, 2, None).unwrap();
     let journal = a_dir.path().join(JOURNAL_FILE);
     let mut job = Job::begin(&journal, plan.clone()).unwrap();
     let id = channel_id(a.list_channels()[0].user_channel_id);
@@ -469,7 +476,7 @@ async fn an_old_locked_box_gets_out_without_its_partner() {
     drop(b);
     let destination = core.rpc("getnewaddress", json!([])).await;
     let destination = destination.as_str().unwrap();
-    let plan = Plan::new(a.node_id().to_string(), "regtest", destination, 2).unwrap();
+    let plan = Plan::new(a.node_id().to_string(), "regtest", destination, 2, None).unwrap();
     let journal = a_dir.path().join(JOURNAL_FILE);
     let old = json!({
         "version": 1, "plan": plan, "cooperative_attempted": [], "sweeps": [],
@@ -695,22 +702,38 @@ async fn a_payment_runs_out(keeps: bool) {
         left.open_sats == 0 && left.closed_sats > 490_000 && left.busy,
         "{left:?}"
     );
-    assert_eq!(left.no_fee_coin, !keeps, "{left:?}");
+    assert_eq!(
+        (left.low_fee, left.no_fee_coin),
+        (!keeps, false),
+        "{left:?}"
+    );
     let pool = core.rpc("getrawmempool", json!([])).await;
-    // The commitment and its child, or nothing at all.
-    let sent = if keeps { 2 } else { 0 };
-    assert_eq!(pool.as_array().unwrap().len(), sent, "{pool}");
+    // The commitment and its child. Without a coin the child has the anchor's few sats
+    // only.
+    let mut fees = 0;
+    for txid in pool.as_array().unwrap() {
+        let entry = core.rpc("getmempoolentry", json!([txid])).await;
+        let fee = (entry["fees"]["base"].as_f64().unwrap() * 1e8).round() as i64;
+        fees += fee;
+        if !keeps {
+            // No miner takes it like that.
+            let less = json!([txid, 0, -fee]);
+            core.rpc("prioritisetransaction", less).await;
+        }
+    }
+    println!("OWN CLOSE fees {fees}, kept coin: {keeps}, {pool}");
+    assert_eq!(fees > 2_000, keeps, "{fees}: {pool}");
     if !keeps {
-        // More blocks change nothing. The deposit that the console names does.
+        // The deposit that the console names helps.
         core.mine(8, &[&a]).await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         let left = LastTest::of(&a, &chain).await.unwrap();
-        assert!(left.no_fee_coin && left.closed_sats > 490_000, "{left:?}");
+        assert!(left.low_fee && left.closed_sats > 490_000, "{left:?}");
         let deposit = a.first_onchain_address().unwrap().to_string();
         let btc = left.fee_sats as f64 / 1e8;
         core.rpc("sendtoaddress", json!([deposit, btc])).await;
         core.mine(1, &[&a]).await;
-        assert!(!LastTest::of(&a, &chain).await.unwrap().no_fee_coin);
+        assert!(!LastTest::of(&a, &chain).await.unwrap().low_fee);
     }
     let mut looks = 0;
     let blocks = loop {
@@ -895,5 +918,5 @@ async fn a_received_payment(keeps: bool) {
     proxy.abort();
 }
 fn recover_plan(node: &ldk_node::Node, address: &str) -> Plan {
-    Plan::new(node.node_id().to_string(), "regtest", address, 2).unwrap()
+    Plan::new(node.node_id().to_string(), "regtest", address, 2, None).unwrap()
 }

@@ -36,6 +36,9 @@ pub struct LastTest {
     /// A close of this box, or the claim of a payment in it, is NOT sent, because the
     /// wallet has no such coin.
     pub no_fee_coin: bool,
+    /// It is sent, and in no block yet, with less than the fee that is usual now: the
+    /// wallet has no coin to add more.
+    pub low_fee: bool,
     /// Height at which the hub can take a payment that such a claim is for.
     pub claim_before: Option<u32>,
     /// A coin that is enough for the fee is on its way to this wallet, in no block yet.
@@ -95,15 +98,21 @@ impl LastTest {
             if open.contains(&id) || !claims.contains(&id) {
                 continue;
             }
-            // Its close, or its claim, is on its way as soon as that output is spent.
+            // Its close, or its claim, is on its way as soon as that output is spent. A
+            // close goes out without a coin too, with the little fee that it has itself.
             let output = [funding(outpoint, txout)];
             if chain.unspent(&output).await?.iter().any(Option::is_some) {
                 left.no_fee_coin = true;
                 let known = [left.claim_before, before];
                 left.claim_before = known.into_iter().flatten().min();
+            } else {
+                left.low_fee = true;
             }
         }
-        if left.no_fee_coin && own.fee_coins_sats + own.arriving_sats >= own.fee_sats {
+        left.low_fee &= !left.no_fee_coin;
+        if (left.no_fee_coin || left.low_fee)
+            && own.fee_coins_sats + own.arriving_sats >= own.fee_sats
+        {
             left.arriving_sats = own.arriving_sats;
         }
         Ok(left)
