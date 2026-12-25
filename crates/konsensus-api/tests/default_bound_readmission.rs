@@ -180,7 +180,9 @@ async fn net_with(admission_msat: u64, stranger: bool) -> Net {
         refuse_next: Mutex::new(None),
         stranger: Mutex::new(strangers),
     });
-    Arc::get_mut(&mut state).unwrap().transport = greedy.clone();
+    let mutable = Arc::get_mut(&mut state).unwrap();
+    mutable.transport = greedy.clone();
+    mutable.storage = Arc::new(konsensus_storage::SqliteStorage::in_memory().await.unwrap());
     Net { state, greedy, payer, _dir: dir }
 }
 
@@ -422,4 +424,36 @@ async fn a_price_raised_before_a_retry_is_held_to_what_is_left() {
     list(1_000).await;
     let (status, body) = net.chat(&operation_id, None).await;
     assert_eq!((status, net.spent().await), (200, 90_000), "{body}");
+}
+
+/// Paid, then refused for admission because the connection changed before it
+/// arrived. Without a cap the entry fee is bought within the same bound.
+#[tokio::test]
+async fn a_paid_message_refused_for_admission_is_delivered_within_the_bound() {
+    // The message is 6,000 with its routing ceiling.
+    let most = BOUND_MSAT - LISTED_MSAT - 2 * FEE_MSAT;
+    for (admission, fits) in [(most, true), (most + 1, false)] {
+        let net = net(admission).await;
+        net.greedy.admitted.lock().unwrap().insert(net.greedy.peer);
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        let (status, body) = net.chat(&operation_id, None).await;
+        assert_eq!((status, net.spent().await), (200, LISTED_MSAT), "{body}");
+
+        net.greedy.reconnect();
+        let mut operation = net.state.storage.get_outbox_operation(&operation_id).await.unwrap().unwrap();
+        operation.state = "rejected_retryable".into();
+        operation.last_error = Some(invoice_refusal::ADMISSION_REQUIRED.into());
+        assert!(net.state.storage.update_outbox_operation(&operation).await.unwrap());
+
+        let (status, body) = net.chat(&operation_id, None).await;
+        assert_eq!(status, 200, "{body}");
+        if fits {
+            assert_ne!(body["state"], "failed_paid", "{body}");
+            assert_eq!(net.spent().await, LISTED_MSAT + admission, "admission only: {body}");
+        } else {
+            assert_eq!(body["state"], "failed_paid", "{body}");
+            assert!(body["paid_not_delivered"].as_str().unwrap().contains("100000 msat"), "{body}");
+            assert_eq!(net.spent().await, LISTED_MSAT, "nothing beyond the bound: {body}");
+        }
+    }
 }

@@ -1245,9 +1245,11 @@ const HOUR_MS: u64 = 60 * 60 * 1000;
 /// What a recovery spend on this paid envelope may still use: the all-in cap
 /// of the first send minus everything this operation already paid (message,
 /// admission and re-admissions, each with its fee, the ceiling where the
-/// actual fee is unknown), and that send's routing-fee ceiling. `None` when
-/// no cap was saved or the first send had none: nothing more is spent.
-fn recovery_spend_left(state: &AppState, op: &OutboxOperation, data: &Recovery) -> Option<(u64, Option<u64>)> {
+/// actual fee is unknown), and that send's routing-fee ceiling. A first send
+/// of the owner's key (`owner`) without a cap has the default bound, as before
+/// the message was paid. `None` when no cap was saved, or a budget grant's
+/// first send had none: nothing more is spent.
+fn recovery_spend_left(state: &AppState, op: &OutboxOperation, data: &Recovery, owner: bool) -> Option<(u64, Option<u64>)> {
     let limits = data.spend_limits.clone().or_else(|| data.held.as_ref().map(|terms| SpendLimits {
         max_total_msat: Some(terms.max_total_msat),
         max_recipient_msat: terms.max_recipient_msat,
@@ -1255,6 +1257,7 @@ fn recovery_spend_left(state: &AppState, op: &OutboxOperation, data: &Recovery) 
         confirmed_first_contact: false,
     }))?;
     let cap = match (limits.max_total_msat, limits.max_recipient_msat) {
+        (None, None) if owner && data.caller.is_none() => super::caps::UNCAPPED_RECIPIENT_MAX_MSAT,
         (None, None) => return None,
         (total, recipient) => total.unwrap_or(u64::MAX).min(recipient.unwrap_or(u64::MAX)),
     };
@@ -1517,8 +1520,8 @@ pub(crate) async fn readmit_and_resend(
     }
     // Every recovery spend is held to the caps of the first send, never a
     // retry's: what they leave after everything this operation already paid,
-    // and their routing-fee ceiling. Without saved caps nothing more is spent.
-    let Some((cap_left, fee_limit)) = recovery_spend_left(state, &op, &data) else {
+    // and their routing-fee ceiling.
+    let Some((cap_left, fee_limit)) = recovery_spend_left(state, &op, &data, !auth.is_metered()) else {
         return paid_not_delivered(state, op, "no confirmed cap for paying admission again").await;
     };
     // Count the attempt before anything is paid, so a crash never re-buys;
@@ -1556,7 +1559,13 @@ pub(crate) async fn readmit_and_resend(
         if matches!(&error, ApiError::Reasoned { reason, .. } if *reason == super::compose::READMISSION_REQUIRED)
             && !bought
         {
-            return paid_not_delivered(state, op, "admission again does not fit the confirmed cap").await;
+            let uncapped = data.spend_limits.as_ref()
+                .is_some_and(|limits| limits.max_total_msat.is_none() && limits.max_recipient_msat.is_none());
+            return paid_not_delivered(state, op, if uncapped {
+                "admission again does not fit the 100000 msat paid without max_total_msat"
+            } else {
+                "admission again does not fit the confirmed cap"
+            }).await;
         }
         op.last_error = Some(crate::invoice_refusal::ADMISSION_REQUIRED.into());
         save(state, &mut op).await?;

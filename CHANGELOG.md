@@ -43,9 +43,12 @@ also live on the corresponding GitHub pre-release pages.
   cap. It covers the admission a node may ask again after a reconnect too. A retry
   of one message (the same `operation_id`) never gets fresh money: the bound, or the
   `max_total_msat` it names, covers what earlier tries paid, and the refusal names that
-  (`already_paid_msat`) and the total needed (`required_msat`). A node that asks more than 100,000 msat for admission
-  is refused with `409 price_cap_exceeded` (`admission_above_limit`), not `502`, and
-  a room's outcome row says what a member asked. See `docs/PAID_SEND_CAPS.md`.
+  (`already_paid_msat`) and the total needed (`required_msat`). A message sent without
+  a cap that is paid when its contact asks for admission again now gets it within the
+  same bound; before, it stayed paid and not delivered. A node that asks more than
+  100,000 msat for admission is refused with `409 price_cap_exceeded`
+  (`admission_above_limit`), not `502`, and a room's outcome row says what a member
+  asked. See `docs/PAID_SEND_CAPS.md`.
 - A channel open whose fee is above the `max_funding_fee_sats` you named is refused
   before the peer is dialed. Before, the peer was dialed first.
 - Only the organizer's own node can send or change a calendar event. Before, any node
