@@ -67,7 +67,7 @@ fn validate_confirmation(expected: &str, response: &str) -> Result<()> {
 }
 /// How long a number of blocks from now takes, with a date.
 /// Rounded up: too early is worse than too late.
-fn about(blocks: u32, now: chrono::DateTime<chrono::Utc>) -> String {
+pub(super) fn about(blocks: u32, now: chrono::DateTime<chrono::Utc>) -> String {
     let days = blocks.div_ceil(144);
     let date = now + chrono::Duration::days(days.into());
     format!(

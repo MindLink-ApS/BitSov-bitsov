@@ -472,3 +472,67 @@ async fn an_old_locked_box_gets_out_without_its_partner() {
     println!("MOVE HOME release after {left} blocks, as said");
     a.stop().unwrap();
 }
+
+/// The last test of a recovery opened a channel, and this box closed it one-sided.
+/// Leaving that box runs its store again each time until the money is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local bitcoind binary; force-closes a real regtest channel"]
+async fn money_of_a_channel_this_box_closed_comes_home_on_a_later_run() {
+    use konsensus_lightning::recover::LastTest;
+    let Pair {
+        core,
+        a,
+        b,
+        a_dir,
+        b_dir: _b_dir,
+        a_port,
+        ..
+    } = pair().await;
+    let open = LastTest::of(&a).unwrap();
+    assert!(
+        open.open_sats > 490_000 && open.closed_sats == 0,
+        "{open:?}"
+    );
+    b.stop().unwrap();
+    drop(b);
+    let before = a.list_balances().total_onchain_balance_sats;
+    let id = a.list_channels()[0].user_channel_id;
+    let hub = a.list_channels()[0].counterparty_node_id;
+    a.close_channel_for_move_home(&id, hub, true).unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let left = LastTest::of(&a).unwrap();
+    assert!(
+        left.open_sats == 0 && left.closed_sats > 490_000,
+        "{left:?}"
+    );
+    assert!(left.busy, "its close is in no block: {left:?}");
+    core.mine(1, &[&a]).await;
+    let left = LastTest::of(&a).unwrap();
+    assert!(!left.busy && left.closed_sats > 490_000, "{left:?}");
+    let blocks = left.blocks.unwrap();
+    println!(
+        "OWN CLOSE {} sats free in {blocks} blocks",
+        left.closed_sats
+    );
+    // This run ends here. The box is off while the delay runs out.
+    a.stop().unwrap();
+    drop(a);
+    core.mine(blocks - 2, &[]).await;
+    let a = node(&core, a_dir.path(), [1; 64], a_port);
+    a.sync_wallets().unwrap();
+    let left = LastTest::of(&a).unwrap();
+    assert_eq!((left.busy, left.blocks), (false, Some(2)), "not too early");
+    // The later run: claimed, and in the wallet after a block.
+    core.mine(2, &[&a]).await;
+    let mut looks = 0;
+    while !LastTest::of(&a).unwrap().is_nothing() {
+        looks += 1;
+        assert!(looks < 20, "{:?}", LastTest::of(&a).unwrap());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        core.mine(1, &[&a]).await;
+    }
+    let home = a.list_balances().total_onchain_balance_sats;
+    assert!(home > before + 480_000, "{before} then {home}");
+    println!("OWN CLOSE HOME {} sats after {looks} looks", home - before);
+    a.stop().unwrap();
+}

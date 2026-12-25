@@ -1,5 +1,6 @@
 //! Seed-only owner-console recovery. Backups are immutable public indexes only.
 mod journal;
+mod last_test;
 mod wallet;
 use crate::move_home::{Plan, Result, Sweep, FINAL_CONFIRMATIONS};
 use bitcoin::{FeeRate, OutPoint};
@@ -7,6 +8,7 @@ pub use journal::{
     ensure_normal_start, ensure_recovery_root, ensure_verification_store, initialize, status, Job,
     JournalState, Report, Status, Verification,
 };
+pub use last_test::LastTest;
 use konsensus_chain::recovery::{ChainTransaction, RecoveryChain};
 use konsensus_recovery::{BackupIndex, FoundOutput, RecoveryError, RecoveryKeys, RecoveryScript};
 use std::borrow::Cow;
