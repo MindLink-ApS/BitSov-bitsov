@@ -2636,17 +2636,22 @@ async fn await_admission_settlement(
     loop {
         poll.wait().await;
 
-        // Asked directly: the wallet has answered about this admission, so what
-        // it says is of it (`once::status` is for all others).
-        let details = state
-            .lightning
-            .get_payment_status(&initial.payment_hash)
-            .await
-            .map_err(|e| {
-                ApiError::Lightning(format!(
+        // Not asked directly: a resumed admission may never have had an answer, and
+        // the wallet then names the failure of an earlier payment of its invoice.
+        let details = match once::status(state, &initial.payment_hash, once::Payer::Admission(None)).await {
+            Ok(once::Told::Is(details)) => details,
+            // The next send ends it (`admission_over`).
+            Ok(once::Told::Unknown) => {
+                return Err(ApiError::PaymentUnresolved(
+                    "nobody can tell any more whether the admission payment arrived; send again".into(),
+                ));
+            }
+            Err(e) => {
+                return Err(ApiError::Lightning(format!(
                     "admission invoice: failed to poll payment status: {e}"
-                ))
-            })?;
+                )));
+            }
+        };
 
         validate(&details)?;
         match details.status {
@@ -3499,6 +3504,23 @@ async fn reconcile_admission_budget(
     Ok(())
 }
 
+/// An admission that is over and nobody can tell how. It may have been paid, so it
+/// counts as spent. No proof of it will ever come: the next send pays a new one.
+fn admission_over(state: &AppState, peer_id: &NodeId, payment_hash: &str, charge: &mut FirstContactCharge) -> Result<ApiError, ApiError> {
+    if let Some(attempt) = super::admission_journal::load(state, peer_id)? {
+        if let (Some(service), Some(original)) = (&state.pairing, &attempt.original_reservation) {
+            service.resolve_spend_long_over(original).map_err(|e| ApiError::Internal(e.to_string()))?;
+        }
+    }
+    super::admission_journal::clear(state, peer_id)?;
+    charge.reserved_msat = 0;
+    lock_admission_ledger(state).clear_tracked(peer_id, payment_hash);
+    Ok(ApiError::Lightning(format!(
+        "nobody can tell any more whether an earlier admission payment to {peer_id} arrived; it \
+         counts as spent. Nothing was paid now. Send again to pay a new admission"
+    )))
+}
+
 /// Recover payment evidence before deciding whether the current connection is
 /// covered. In particular, a restarted sender must classify its settled journal
 /// against the new connection before deciding to resend a proof. Uncertain
@@ -3643,6 +3665,9 @@ async fn first_contact_admission_at(
             amount_msat,
         } => {
             charge.reserved_msat = amount_msat;
+            if let Ok(once::Told::Unknown) = once::status(state, &payment_hash, once::Payer::Admission(None)).await {
+                return Err(admission_over(state, peer_id, &payment_hash, charge)?);
+            }
             tracing::info!(
                 peer = %peer_id,
                 %payment_hash,
@@ -3680,22 +3705,7 @@ async fn first_contact_admission_at(
             );
             let updates = SettlementUpdates::subscribe(state.lightning.as_ref());
             match once::status(state, &payment_hash, once::Payer::Admission(None)).await {
-                Ok(once::Told::Unknown) => {
-                    // It may have been paid, so it counts as spent. No proof of it
-                    // will ever come, so the next send pays a new admission.
-                    if let Some(attempt) = super::admission_journal::load(state, peer_id)? {
-                        if let (Some(service), Some(original)) = (&state.pairing, &attempt.original_reservation) {
-                            service.resolve_spend_long_over(original).map_err(|e| ApiError::Internal(e.to_string()))?;
-                        }
-                    }
-                    super::admission_journal::clear(state, peer_id)?;
-                    charge.reserved_msat = 0;
-                    lock_admission_ledger(state).clear_tracked(peer_id, &payment_hash);
-                    return Err(ApiError::Lightning(format!(
-                        "nobody can tell any more whether an earlier admission payment to {peer_id} arrived; it \
-                         counts as spent. Nothing was paid now. Send again to pay a new admission"
-                    )));
-                }
+                Ok(once::Told::Unknown) => return Err(admission_over(state, peer_id, &payment_hash, charge)?),
                 Ok(once::Told::Is(details)) if details.status == PaymentStatus::Settled => {
                     lock_admission_ledger(state).promote_to_inflight(
                         *peer_id,
