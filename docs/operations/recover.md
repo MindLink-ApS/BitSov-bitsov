@@ -76,7 +76,9 @@ between move-home, recover, and rebind-instance in
 
 Interruption or any error retains the journal. Resume the same command with the
 same seed, network, destination and backup. The fee rate may be another one until a
-sweep is approved. Once verification begins,
+sweep is approved. If the chain source refuses an approved one, run the command again
+with a higher rate: it offers the same coins to the same address, with a new line to
+type, and only one of the two transactions can ever arrive. Once verification begins,
 retain that **new live store**, including `RECOVERY_STORE`; do not replace it with
 a snapshot. Failed self-test payments require typed retry consent. No API token,
 paired device, piped input or `--yes` flag can authorize recovery.
@@ -144,7 +146,10 @@ by a release that looked past 20 only: then once, at the first sync after the
 update. While it runs, `recover` says every minute how far it is. An amount
 smaller than the one said at the start is never shown as the truth: `recover`
 reads all addresses once more, and stops there and says so if some is still
-missing.
+missing. When a public Esplora server wants a pause, `recover` waits and goes on where
+it was, for up to twelve hours. Stopped with Ctrl-C, the reading begins again. A
+Bitcoin Core or an Electrum server of your own is much faster, and
+`--send-everything-to` does not need this reading.
 
 Whatever the source, `recover --confirm` begins by saying how much on-chain
 money the words own, before anything about channels.
@@ -205,16 +210,29 @@ konsensus recover --config NEW_DIRECTORY/konsensus.toml \
 4. Leave it running until it has 6 confirmations and says how much is left.
 
 A channel that a partner has not closed yet is not on-chain and is not in these
-sums. Its money still comes home with steps 3 to 6.
+sums. To bring it home, run `konsensus recover --confirm` with that partner in the
+config, without `--send-everything-to`. It meets the partners with an empty session,
+and they close. This also works after money was sent out, and after the last test
+began. If the hub of that test is gone and nothing was sent out yet, first set
+`enabled = false` in `[lightning.liquidity]`: then the other partners are met, and
+the hub of the test is left out, so that its channel stays. Then send the money out
+as above.
 
 The command opens no old channel state: the coins are found and signed without
-Lightning. If the last test had begun, it looks whether that opened a channel in
-the *new* store. If one is there it says how much is in it. With the hub, finish
-the recovery and leave with `konsensus move-home`. If the hub is gone, type
-`LEAVE … SATS IN THE CHANNEL` and the rest goes out without it; the channel's
-sats come to the words when the hub closes it, and the same command finds them.
-An address of another network and
-an address of this box are refused.
+Lightning. If the last test opened a channel in the *new* store, that store is
+looked at in every run:
+
+- **Still open.** It says how much is in it. With the hub, finish the recovery and
+  leave with `konsensus move-home`. If the hub is gone, type `LEAVE … SATS IN THE
+  CHANNEL` and the rest goes out without it. The sats come to the words when the hub
+  closes it, and the same command finds them. If the hub never does, they stay.
+- **Closed.** This box closes a channel by itself if the hub stays away while a
+  payment is under way. That money can be claimed with this store only, not with the
+  words. The command never asks you to leave it. It says how many blocks are left,
+  with a date, and sends the other money meanwhile. Run the same command again then,
+  and **keep the directory until it has said that this money was sent too**.
+
+An address of another network and an address of this box are refused.
 
 Each approved transaction is sent as soon as it is approved, and has its own
 line: arrived, on its way, not sent and why, or not known. If the chain source
@@ -225,12 +243,15 @@ of the words has spent are reported as such and never counted as arrived.
 Interrupted at any point, the same command sends the same transactions again,
 never new ones for the same coins, also if another address or fee rate is given
 the second time: the approved ones go first. The fee rate is fixed once
-approved. If fees rise and a transaction waits, nothing is lost; run the command
-again later, or raise the fee from the receiving wallet (child pays for parent),
-which works once a node holds the transaction. While none does, the words in a new
-directory can send the same coins at a higher rate. Before you type anything,
-Bitcoin Core is asked whether it would take the transaction, and an Electrum server
-for its lowest rate; if not, nothing is approved. An Esplora server cannot be asked.
+approved, with one exception. If the chain source refuses an approved transaction,
+nothing is lost, and other money is not held back. Run the command again later, or
+with the same address and a higher `--fee-rate`: then it offers the same coins with a
+higher fee and a new line to type. Both versions spend the same coins, so only one can
+ever arrive, and the command follows whichever does. Once a node holds the
+transaction, raise the fee from the receiving wallet instead (child pays for parent).
+Before you type anything, Bitcoin Core is asked whether it would take the transaction,
+and an Electrum server for its lowest rate; if not, nothing is approved. An Esplora
+server cannot be asked, and says no only afterwards.
 More than 1,000 coins do not fit in one transaction. Then the largest go first,
 and the preview names the number and sum of the others. They are offered after the
 first have arrived, or at the next run.

@@ -46,7 +46,9 @@ where it was. Never delete the journal and never go back to an older copy.
    with the same destination. It now closes the channels. If you no
    longer know them, any other destination is refused with a message that names
    the first one. To choose a new address, cancel (step 2) and begin again.
-4. If a partner stays away, add `--force-close` as described below.
+4. If a partner stays away, add `--force-close` as described below, also if you had
+   done so with the earlier version. That old consent was never carried out and does
+   not count any more: nobody had been told how long such a close takes.
 
 If the partner closed the channel meanwhile, step 2 still works: the locked
 releases never asked for a close. The money of that channel comes to the wallet.
@@ -94,7 +96,8 @@ there are no open channels, Lightning claims, pending LDK sweeps or anchor
 reserves. The journal also makes ordinary `konsensus start` refuse this store.
 
 The console says this before the `FORCE CLOSE` consent and names the blocks left
-and a date while it waits.
+and a date while it waits. The date counts the delay of the channel too. While the money
+of one close is still in no block, the console says to keep the command running.
 
 Even after a closing output's sweep confirms, LDK may retain it as
 `AwaitingThresholdConfirmations` until `PRUNE_DELAY_BLOCKS` confirmations.
@@ -157,6 +160,12 @@ Signed sweep bytes and consent are fsynced before any broadcast. On a crash or
 unknown broadcast result, resume rebroadcasts **that same transaction**, never
 a replacement send to a different address. Zero confirmations means locally
 queued, mempool/unconfirmed, or unknown; it is not a claim of chain acceptance.
+Before the `SEND` line the chain source is asked whether it takes the transaction, as far
+as it can say. If it refuses an approved one, the console says so and why. The command
+tries it again and does not change its fee. To pay more for the same coins, restore the
+words into a **new** directory and run `konsensus recover --confirm
+--send-everything-to ADDRESS --fee-rate N` there. All channels are closed by then, so
+no partner is needed, and only one of the two transactions can arrive.
 If a sweep input is missing or spent by a conflicting/replacement transaction,
 replay stops with the sweep ID and an error instead of reporting zero confirmations
 forever. Keep the journal and live store, synchronize the chain view, and investigate

@@ -37,9 +37,18 @@ also live on the corresponding GitHub pre-release pages.
 - The fee rate of `konsensus recover` and `konsensus move-home` can be corrected
   until a transaction is approved. Before, one mistyped digit in the first run
   was fixed for ever. The chain source is asked first whether it takes the
-  transaction, and one it refuses no longer holds back money of other channels.
+  transaction. In `recover` one that it refuses no longer holds back other money, and
+  can be offered again with a higher fee: the same coins, the same address, a new
+  consent. In `move-home` the console says that it was refused, and the way on.
 - `konsensus move-home` says before a one-sided close, and while it waits, that
-  nothing is sent home for 4,038 more blocks, with the date.
+  nothing is sent home for 4,038 more blocks, with the date. A consent to such a close
+  that a release up to v0.3.0-rc27 saved and never carried out is asked for again.
+- `konsensus recover --send-everything-to` never leaves behind money of a channel that
+  the box closed itself: only this box can claim it. It says when that money is free,
+  and every later run collects it. A partner's open channel can be brought home after
+  the last test began.
+- The first reading of a restored wallet on a public Esplora server waits when the
+  server wants a pause, and goes on where it was.
 - A node with a fallback Esplora source now switches to it while it runs, not
   only at start. Before, a first source that began to limit requests or stopped
   answering left the wallet not ready until a restart, although the fallback
