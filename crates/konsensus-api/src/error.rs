@@ -47,6 +47,10 @@ pub enum ApiError {
     /// must not parse the English message. Status and `code` are unchanged.
     #[error("{source}")]
     Reasoned { source: Box<ApiError>, reason: &'static str },
+    /// `source`'s response plus what earlier tries of the same operation already
+    /// paid, all-in, and the total cap that covers those and this try.
+    #[error("{source}")]
+    AlreadyPaid { source: Box<ApiError>, already_paid_msat: u64, required_msat: Option<u64> },
     /// The backend positively refused the operation before any dispatch.
     #[error("not dispatched: {0}")]
     NotDispatched(String),
@@ -181,7 +185,7 @@ impl ApiError {
     /// yet; under any routing-fee or operation wrapper.
     pub(crate) fn is_session_refusal(&self) -> bool {
         match self {
-            Self::RoutingFee { source, .. } | Self::Operation { source, .. } => source.is_session_refusal(),
+            Self::RoutingFee { source, .. } | Self::AlreadyPaid { source, .. } | Self::Operation { source, .. } => source.is_session_refusal(),
             Self::Reasoned { source, reason } => (*reason == SESSION_HANDOVER
                 && matches!(source.without_reason(), Self::NotDispatched(_))) || source.is_session_refusal(),
             _ => false,
@@ -192,15 +196,16 @@ impl ApiError {
     /// `PaymentProofUnavailable` (settled), or anything else (not paid).
     pub(crate) fn payment_state(&self) -> &Self {
         match self {
-            Self::RoutingFee { source, .. } | Self::Reasoned { source, .. } | Self::Operation { source, .. } => {
+            Self::RoutingFee { source, .. } | Self::Reasoned { source, .. }
+            | Self::AlreadyPaid { source, .. } | Self::Operation { source, .. } => {
                 source.payment_state()
             }
             other => other,
         }
     }
-    /// The error a `reason` was added to.
+    /// The error a `reason`, or what was already paid, was added to.
     pub(crate) fn without_reason(&self) -> &Self {
-        match self { Self::Reasoned { source, .. } => source.without_reason(), other => other }
+        match self { Self::Reasoned { source, .. } | Self::AlreadyPaid { source, .. } => source.without_reason(), other => other }
     }
     pub(crate) fn response_parts(&self) -> (StatusCode, serde_json::Value) {
         if let Self::Operation { source, operation_id, state, payment_hash, retry_allowed, settled_msat, paid } = self {
@@ -236,6 +241,12 @@ impl ApiError {
         if let Self::RoutingFee { source, max_routing_fee_msat } = self {
             let (status, mut body) = source.response_parts();
             body["max_routing_fee_msat"] = (*max_routing_fee_msat).into();
+            return (status, body);
+        }
+        if let Self::AlreadyPaid { source, already_paid_msat, required_msat } = self {
+            let (status, mut body) = source.response_parts();
+            body["already_paid_msat"] = (*already_paid_msat).into();
+            if let Some(required) = required_msat { body["required_msat"] = (*required).into(); }
             return (status, body);
         }
         if let Self::Reasoned { source, reason } = self {
@@ -340,6 +351,7 @@ impl ApiError {
             | ApiError::PeerNotReady { .. }
             | ApiError::RoutingFee { .. }
             | ApiError::Reasoned { .. }
+            | ApiError::AlreadyPaid { .. }
             | ApiError::NotDispatched(_)
             | ApiError::PriceCapExceeded(_)
             | ApiError::BudgetExceeded(_)

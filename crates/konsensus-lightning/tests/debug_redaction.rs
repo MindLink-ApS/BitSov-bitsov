@@ -101,6 +101,7 @@ fn ldk_debug_redacts_seed_passphrase_and_token() {
         tower: Default::default(),
         forward_to_private_channels: false,
         our_to_self_delay_blocks: Some(2016),
+        max_onchain_fee_rate_sat_per_vb: None,
         logging: Default::default(),
         bitcoind: None,
         electrum: None,

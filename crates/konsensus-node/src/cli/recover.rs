@@ -109,6 +109,7 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
         credentials_file,
         rgs_url,
         liquidity,
+        max_onchain_fee_rate_sat_per_vb,
         ..
     } = &config.lightning
     else {
@@ -269,6 +270,7 @@ pub async fn run(args: RecoverArgs) -> Result<()> {
         listening_address: None,
         forward_to_private_channels: false,
         our_to_self_delay_blocks: None,
+        max_onchain_fee_rate_sat_per_vb: *max_onchain_fee_rate_sat_per_vb,
     };
     let mut verification_config = ldk_config.clone();
     verification_config.storage_dir = storage;

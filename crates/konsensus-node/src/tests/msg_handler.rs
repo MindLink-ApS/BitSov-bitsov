@@ -297,6 +297,13 @@ impl Storage for TestStorage {
     async fn get_message_plaintext(&self, id: &MessageId) -> Result<Option<Vec<u8>>, StorageError> {
         Ok(self.plaintexts.lock().unwrap().get(&id.to_hex()).cloned())
     }
+    async fn get_calendar_event(
+        &self,
+        id: &str,
+    ) -> Result<Option<konsensus_storage::CalendarEventRecord>, StorageError> {
+        let events = self.calendar_events.lock().unwrap();
+        Ok(events.iter().rfind(|event| event.id == id).cloned())
+    }
     async fn store_calendar_event(
         &self,
         record: &konsensus_storage::CalendarEventRecord,
@@ -4482,12 +4489,24 @@ async fn deliver_to_bob(
     Arc<TestStorage>,
     konsensus_core::UkmEnvelope,
 ) {
+    let storage = Arc::new(TestStorage::new());
+    let (result, envelope) = deliver_to_bobs_storage(&storage, kind, plaintext).await;
+    (result, storage, envelope)
+}
+
+async fn deliver_to_bobs_storage(
+    storage: &Arc<TestStorage>,
+    kind: u16,
+    plaintext: &[u8],
+) -> (
+    Result<Option<String>, InboundRefusal>,
+    konsensus_core::UkmEnvelope,
+) {
     let alice = alice_identity();
     let bob = bob_identity();
     let bob_mgr = SessionManager::new(Arc::clone(&bob));
     let alice_mgr = SessionManager::new(Arc::clone(&alice));
     let plaintext_cipher = PlaintextCacheCipher::new(bob.aes_key());
-    let storage = Arc::new(TestStorage::new());
     let audit = make_audit_log();
     let transport = make_transport(&bob);
     establish_sessions(&alice_mgr, &bob_mgr, &alice, &bob).await;
@@ -4496,7 +4515,7 @@ async fn deliver_to_bob(
     let ciphertext = konsensus_crypto::ratchet_message_to_bytes(&ratchet_msg);
     let envelope = make_envelope(alice.as_ref(), *bob.node_id(), kind, ciphertext);
     let sender = *alice.node_id();
-    let storage_dyn: Arc<dyn Storage> = Arc::clone(&storage) as _;
+    let storage_dyn: Arc<dyn Storage> = Arc::clone(storage) as _;
     // The receive loop holds calendar kinds before paid acceptance and accepts
     // them under that hold; the admission commit requires both and consumes
     // the hold.
@@ -4529,7 +4548,7 @@ async fn deliver_to_bob(
         None,
     )
     .await;
-    (result, storage, envelope)
+    (result, envelope)
 }
 
 fn calendar_json(description: &str, attendees: usize, recurrence: serde_json::Value) -> Vec<u8> {
@@ -4549,7 +4568,7 @@ fn calendar_json_id(
         "start_ms": 1_700_000_000_000u64,
         "end_ms": 1_700_003_600_000u64,
         "tz": "UTC",
-        "organizer": "ab".repeat(32),
+        "organizer": alice_identity().node_id().to_hex(),
         "attendees": vec!["cd".repeat(32); attendees],
         "recurrence": recurrence,
     }))
@@ -4579,6 +4598,63 @@ async fn calendar_event_within_caps_is_stored() {
         stored.message_id.as_deref(),
         Some(envelope.id.to_hex().as_str())
     );
+}
+
+/// The attendee list of a stored event is who a later update pays. Only the event's own
+/// organizer may write it, and nobody may name another node as the organizer.
+#[tokio::test]
+async fn a_peer_cannot_write_the_event_of_another_organizer() {
+    use konsensus_core::kind::{KIND_CALENDAR_EVENT, KIND_CALENDAR_UPDATE};
+    use konsensus_core::payloads::calendar::CalendarPayloadError;
+    let (alice, bob) = (
+        alice_identity().node_id().to_hex(),
+        bob_identity().node_id().to_hex(),
+    );
+    let storage = Arc::new(TestStorage::new());
+    let bobs = konsensus_storage::CalendarEventRecord {
+        id: "evt-bob".into(),
+        message_id: None,
+        organizer: bob.clone(),
+        title: "Bob's".into(),
+        description: None,
+        start_ms: 1,
+        end_ms: 2,
+        tz: "UTC".into(),
+        location: None,
+        attendees_json: format!("[\"{alice}\"]"),
+        recurrence_json: None,
+        color: None,
+        created_at: String::new(),
+        parent_id: None,
+    };
+    storage.store_calendar_event(&bobs).await.unwrap();
+    let from_alice = |id: &str, organizer: &str| {
+        let json = calendar_json_id(id, "", 3, serde_json::Value::Null);
+        let json = String::from_utf8(json).unwrap();
+        json.replace(&alice, organizer).into_bytes()
+    };
+    for kind in [KIND_CALENDAR_UPDATE, KIND_CALENDAR_EVENT] {
+        for (id, organizer) in [("evt-bob", &bob), ("evt-bob", &alice), ("evt-new", &bob)] {
+            let payload = from_alice(id, organizer);
+            let (result, envelope) = deliver_to_bobs_storage(&storage, kind, &payload).await;
+            let case = format!("kind {kind}, {id}, organizer {organizer}");
+            let kept = storage.calendar_events.lock().unwrap().clone();
+            assert_eq!(kept.len(), 1, "{case}: {:?}", kept.last());
+            assert_eq!(
+                result,
+                Err(InboundRefusal::Calendar(CalendarPayloadError::NotOrganizer)),
+                "{case}"
+            );
+            assert!(!storage.has_plaintext(&envelope.id), "{case}");
+        }
+    }
+    // Her own event, and her change to it, are taken.
+    for kind in [KIND_CALENDAR_EVENT, KIND_CALENDAR_UPDATE] {
+        let payload = from_alice("evt-alice", &alice);
+        let (result, _) = deliver_to_bobs_storage(&storage, kind, &payload).await;
+        assert!(result.is_ok(), "kind {kind}: {result:?}");
+    }
+    assert_eq!(storage.calendar_event_count(), 3);
 }
 
 /// A payload over the byte cap is refused before the plaintext cache and

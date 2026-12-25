@@ -159,6 +159,7 @@ impl StarterChannel {
                 FundingOptions {
                     priority: FundingPriority::Economy,
                     max_funding_fee_sats: Some(2_000),
+                    ..Default::default()
                 },
                 Some(10_000_000),
             ),

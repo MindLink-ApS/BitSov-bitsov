@@ -27,7 +27,10 @@ use konsensus_storage::{CalendarEventRecord, RsvpRecord};
 
 use crate::audit::events;
 use crate::error::ApiError;
-use crate::handlers::messages::{create_payment_proof_reporting_settled, create_payment_proof_with_fee_report, FailedPaymentMoved};
+use crate::handlers::messages::{
+    caps, create_payment_proof_reporting_settled, create_payment_proof_with_fee_report,
+    FailedPaymentMoved,
+};
 use crate::state::AppState;
 
 const MAX_CALENDAR_LIST_RECURRING_MASTERS: usize = 512;
@@ -161,6 +164,10 @@ pub struct CreateEventRequest {
     pub attendees: Vec<String>,
     pub recurrence: Option<ApiRRule>,
     pub color: Option<String>,
+    /// The most this whole action may pay, all-in (prices, routing fees and any
+    /// admission). Without it each attendee may cost at most 100,000 msat.
+    #[serde(default)]
+    pub max_total_msat: Option<u64>,
 }
 
 fn default_tz() -> String {
@@ -179,6 +186,10 @@ pub struct UpdateEventRequest {
     pub location: Option<String>,
     pub recurrence: Option<ApiRRule>,
     pub color: Option<String>,
+    /// The most this whole action may pay, all-in (prices, routing fees and any
+    /// admission). Without it each attendee may cost at most 100,000 msat.
+    #[serde(default)]
+    pub max_total_msat: Option<u64>,
 }
 
 /// Request body for `POST /api/v1/calendar/events/:id/rsvp`.
@@ -190,6 +201,10 @@ pub struct CreateRsvpRequest {
     pub comment: Option<String>,
     /// Organizer node ID (hex) — needed to route the RSVP back.
     pub organizer: String,
+    /// The most the RSVP may cost, all-in (price, routing fee and any admission).
+    /// Without it at most 100,000 msat.
+    #[serde(default)]
+    pub max_total_msat: Option<u64>,
 }
 
 /// Event data in API responses.
@@ -342,6 +357,68 @@ async fn require_session(sessions: &konsensus_crypto::SessionManager, peer: &Nod
         return Err(AttendeeFailure::refused(peer, format!("not encrypted: {}", crate::session_setup::refusal())));
     }
     Err(AttendeeFailure::refused(peer, format!("not encrypted: {}", konsensus_crypto::SessionError::NoSession(*peer))))
+}
+
+/// An attendee's price: only on a session held now, and only as the attendee's
+/// own node gives it.
+async fn attendee_price(
+    state: &AppState,
+    peer: &NodeId,
+    kind: u16,
+) -> Result<u64, AttendeeFailure> {
+    require_session(&state.session_manager, peer).await?;
+    super::messages::session_peer_price(state, peer, kind)
+        .await
+        .map_err(|error| AttendeeFailure::refused(peer, error.to_string()))
+}
+
+/// [`attendee_price`], refused above what is left of the action's cap.
+async fn attendee_price_within(
+    state: &AppState,
+    peer: &NodeId,
+    kind: u16,
+    cap_left: Option<u64>,
+) -> Result<u64, AttendeeFailure> {
+    let price = attendee_price(state, peer, kind).await?;
+    caps::check_owner_payment(state, price, None, cap_left)
+        .map_err(|error| AttendeeFailure::refused(peer, error.to_string()))?;
+    Ok(price)
+}
+
+/// What one attendee may cost, with any admission their node asks for first.
+fn recipient_cap(cap_left: Option<u64>) -> u64 {
+    cap_left.unwrap_or(caps::UNCAPPED_RECIPIENT_MAX_MSAT)
+}
+
+/// Each attendee once, in order: a name given twice must not be paid twice.
+fn once_each(mut peers: Vec<NodeId>) -> Vec<NodeId> {
+    let mut seen = std::collections::HashSet::new();
+    peers.retain(|peer| seen.insert(*peer));
+    peers
+}
+
+/// Refuse the whole action before it is stored or anyone is paid when the
+/// attendees together ask more than its cap. An attendee without a price is not
+/// paid; the fan-out reports it.
+async fn check_fanout_total(
+    state: &AppState,
+    peers: &[NodeId],
+    kind: u16,
+    cap: Option<u64>,
+) -> Result<(), ApiError> {
+    if cap.is_none() {
+        return Ok(());
+    }
+    let mut total = 0u64;
+    for price in
+        futures::future::join_all(peers.iter().map(|peer| attendee_price(state, peer, kind)))
+            .await
+            .into_iter()
+            .flatten()
+    {
+        total = total.saturating_add(caps::all_in(state, price, None)?);
+    }
+    caps::check(total, cap)
 }
 
 /// Response for create / update operations.
@@ -613,6 +690,7 @@ async fn create_event(
                 .map_err(|e| ApiError::BadRequest(format!("invalid attendee node ID '{a}': {e}")))
         })
         .collect::<Result<_, _>>()?;
+    let peer_ids = once_each(peer_ids);
 
     // Build wire recurrence
     let wire_rrule = req.recurrence.as_ref().map(|r| WireRRule {
@@ -643,6 +721,7 @@ async fn create_event(
 
     // Before the event is stored and before the first attendee is paid.
     crate::session_setup::wait_for_all(&state, &peer_ids, crate::session_setup::SEND_WAIT).await;
+    check_fanout_total(&state, &peer_ids, KIND_CALENDAR_EVENT, req.max_total_msat).await?;
 
     let attendees_json = serde_json::to_string(&req.attendees)
         .map_err(|e| ApiError::Internal(format!("attendees serialization: {e}")))?;
@@ -683,6 +762,7 @@ async fn create_event(
     let mut failed_for = Vec::new();
     let mut failures: Vec<AttendeeFailure> = Vec::new();
     let mut total_msat: u64 = 0;
+    let mut cap_left = req.max_total_msat;
     let mut last_message_id: Option<String> = None;
 
     for peer_id in &peer_ids {
@@ -712,18 +792,14 @@ async fn create_event(
         // at 0 and left to the encrypt below: a session made in between
         // would then carry an unpaid envelope the recipient refuses, while
         // the response listed it as sent.
-        if let Err(failure) = require_session(&state.session_manager, peer_id).await {
-            tracing::warn!(peer = %peer_id, "attendee invite has no session, skipping");
-            failed_for.push(peer_id.to_hex());
-            failures.push(failure);
-            continue;
-        }
-        let price_msat = match super::messages::session_peer_price(&state, peer_id, KIND_CALENDAR_EVENT).await {
+        //
+        // A price above what is left of the cap fails the attendee the same way.
+        let price_msat = match attendee_price_within(&state, peer_id, KIND_CALENDAR_EVENT, cap_left).await {
             Ok(price) => price,
-            Err(error) => {
-                tracing::warn!(peer = %peer_id, %error, "attendee not priced, skipping");
+            Err(failure) => {
+                tracing::warn!(peer = %peer_id, reason = %failure.reason, "attendee not priced, skipping");
                 failed_for.push(peer_id.to_hex());
-                failures.push(AttendeeFailure::refused(peer_id, error.to_string()));
+                failures.push(failure);
                 continue;
             }
         };
@@ -744,7 +820,7 @@ async fn create_event(
         };
         let ciphertext = ratchet_message_to_bytes(&ratchet_msg);
 
-        let paid = create_payment_proof_reporting_settled(&state, price_msat, peer_id).await;
+        let paid = create_payment_proof_reporting_settled(&state, price_msat, peer_id, recipient_cap(cap_left)).await;
         let fee_ceiling = match &paid {
             Ok((_, fee, _)) => *fee,
             Err((ApiError::RoutingFee { max_routing_fee_msat, .. }, _)) => *max_routing_fee_msat,
@@ -759,12 +835,17 @@ async fn create_event(
             Err((error, moved)) => {
                 tracing::warn!(peer = %peer_id, %error, "attendee not paid, skipping");
                 let failure = AttendeeFailure::from_payment_error(peer_id, price_msat, moved, &error);
+                if failure.payment != "refused" {
+                    let maybe_moved = failure.amount_msat.saturating_add(failure.settled_admission_msat);
+                    cap_left = cap_left.map(|left| left.saturating_sub(maybe_moved.saturating_add(fee_ceiling)));
+                }
                 total_msat = total_msat.saturating_add(failure.settled_total_msat());
                 failed_for.push(peer_id.to_hex());
                 failures.push(failure);
                 continue;
             }
         };
+        cap_left = cap_left.map(|left| left.saturating_sub(settled_msat.saturating_add(fee_ceiling)));
         let proof = konsensus_core::PaymentProof::new(payment_hash, preimage, amount_msat);
 
         let sender = *state.identity.node_id();
@@ -941,6 +1022,13 @@ async fn update_event(
     .validate()
     .map_err(calendar_cap_rejected)?;
 
+    let peer_ids: Vec<NodeId> = attendees
+        .iter()
+        .filter_map(|a| NodeId::from_hex(a).ok())
+        .collect();
+    let peer_ids = once_each(peer_ids);
+    check_fanout_total(&state, &peer_ids, KIND_CALENDAR_UPDATE, req.max_total_msat).await?;
+
     let updated = CalendarEventRecord {
         id: existing.id.clone(),
         message_id: existing.message_id.clone(),
@@ -964,11 +1052,6 @@ async fn update_event(
         .map_err(|e| ApiError::Storage(e.to_string()))?;
 
     // Send update
-    let peer_ids: Vec<NodeId> = attendees
-        .iter()
-        .filter_map(|a| NodeId::from_hex(a).ok())
-        .collect();
-
     let mut max_routing_fee_msat: u64 = 0;
     let result = async {
     let mut delivered_to = Vec::new();
@@ -976,6 +1059,7 @@ async fn update_event(
     let mut failed_for = Vec::new();
     let mut failures: Vec<AttendeeFailure> = Vec::new();
     let mut total_msat: u64 = 0;
+    let mut cap_left = req.max_total_msat;
     let mut last_message_id: Option<String> = None;
 
     for peer_id in &peer_ids {
@@ -1005,18 +1089,14 @@ async fn update_event(
         // at 0 and left to the encrypt below: a session made in between
         // would then carry an unpaid envelope the recipient refuses, while
         // the response listed it as sent.
-        if let Err(failure) = require_session(&state.session_manager, peer_id).await {
-            tracing::warn!(peer = %peer_id, "attendee update has no session, skipping");
-            failed_for.push(peer_id.to_hex());
-            failures.push(failure);
-            continue;
-        }
-        let price_msat = match super::messages::session_peer_price(&state, peer_id, KIND_CALENDAR_UPDATE).await {
+        //
+        // A price above what is left of the cap fails the attendee the same way.
+        let price_msat = match attendee_price_within(&state, peer_id, KIND_CALENDAR_UPDATE, cap_left).await {
             Ok(price) => price,
-            Err(error) => {
-                tracing::warn!(peer = %peer_id, %error, "attendee not priced, skipping");
+            Err(failure) => {
+                tracing::warn!(peer = %peer_id, reason = %failure.reason, "attendee not priced, skipping");
                 failed_for.push(peer_id.to_hex());
-                failures.push(AttendeeFailure::refused(peer_id, error.to_string()));
+                failures.push(failure);
                 continue;
             }
         };
@@ -1033,7 +1113,7 @@ async fn update_event(
         };
         let ciphertext = ratchet_message_to_bytes(&ratchet_msg);
 
-        let paid = create_payment_proof_reporting_settled(&state, price_msat, peer_id).await;
+        let paid = create_payment_proof_reporting_settled(&state, price_msat, peer_id, recipient_cap(cap_left)).await;
         let fee_ceiling = match &paid {
             Ok((_, fee, _)) => *fee,
             Err((ApiError::RoutingFee { max_routing_fee_msat, .. }, _)) => *max_routing_fee_msat,
@@ -1048,12 +1128,17 @@ async fn update_event(
             Err((error, moved)) => {
                 tracing::warn!(peer = %peer_id, %error, "attendee not paid, skipping");
                 let failure = AttendeeFailure::from_payment_error(peer_id, price_msat, moved, &error);
+                if failure.payment != "refused" {
+                    let maybe_moved = failure.amount_msat.saturating_add(failure.settled_admission_msat);
+                    cap_left = cap_left.map(|left| left.saturating_sub(maybe_moved.saturating_add(fee_ceiling)));
+                }
                 total_msat = total_msat.saturating_add(failure.settled_total_msat());
                 failed_for.push(peer_id.to_hex());
                 failures.push(failure);
                 continue;
             }
         };
+        cap_left = cap_left.map(|left| left.saturating_sub(settled_msat.saturating_add(fee_ceiling)));
         let proof = konsensus_core::PaymentProof::new(payment_hash, preimage, amount_msat);
 
         let sender = *state.identity.node_id();
@@ -1188,6 +1273,7 @@ async fn create_rsvp(
     crate::session_setup::wait(&state, &organizer_id, crate::session_setup::SEND_WAIT).await?;
     // The organizer's price, asked before the ratchet advances.
     let price_msat = super::messages::session_peer_price(&state, &organizer_id, KIND_RSVP).await?;
+    caps::check_owner_payment(&state, price_msat, None, req.max_total_msat)?;
 
     // E2EE encrypt
     let ratchet_msg = state
@@ -1202,7 +1288,13 @@ async fn create_rsvp(
     let ciphertext = ratchet_message_to_bytes(&ratchet_msg);
 
     let ((payment_hash, preimage, amount_msat), max_routing_fee_msat, settled_msat) =
-        create_payment_proof_with_fee_report(&state, price_msat, &organizer_id).await?;
+        create_payment_proof_with_fee_report(
+            &state,
+            price_msat,
+            &organizer_id,
+            recipient_cap(req.max_total_msat),
+        )
+        .await?;
     let result = async {
     let proof = konsensus_core::PaymentProof::new(payment_hash, preimage, amount_msat);
 

@@ -31,6 +31,7 @@ fn estimate(options: FundingOptions) -> FundingFeeEstimate {
         expected_confirmation_minutes: blocks * 10,
         estimated_fee_rate_sat_per_vb: rate,
         max_funding_fee_sats: options.max_funding_fee_sats,
+        fee_sats: None,
     }
 }
 #[async_trait]
@@ -115,6 +116,9 @@ async fn call_scoped(
     body.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
+    if body["dry_run"] != true && body.get("operation_id").is_none() {
+        body["operation_id"] = uuid::Uuid::new_v4().to_string().into();
+    }
     let response = test_router(state)
         .oneshot(
             Request::builder()

@@ -64,6 +64,12 @@ pub const KIND_PAGE_REQUEST: u16 = 500;
 pub const KIND_PAGE_RESPONSE: u16 = 501;
 /// Web manifest — server advertises available pages and pricing.
 pub const KIND_WEB_MANIFEST: u16 = 510;
+
+/// Whether `kind` is porch traffic: a page or manifest request, or its reply.
+#[must_use]
+pub const fn is_porch_kind(kind: u16) -> bool {
+    matches!(kind, KIND_PAGE_REQUEST | KIND_PAGE_RESPONSE | KIND_WEB_MANIFEST)
+}
 /// Peer endorsement list — a node vouches for a set of peers it trusts.
 pub const KIND_PEER_ENDORSE: u16 = 520;
 /// Content announcement — a node advertises newly published content to subscribers.

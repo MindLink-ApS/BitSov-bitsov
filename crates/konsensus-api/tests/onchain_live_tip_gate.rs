@@ -83,6 +83,7 @@ impl LightningProvider for Wallet {
             expected_confirmation_minutes: 120,
             estimated_fee_rate_sat_per_vb: 6.0,
             max_funding_fee_sats: options.max_funding_fee_sats,
+            fee_sats: None,
         })
     }
     async fn open_channel_with_status(
@@ -173,12 +174,8 @@ fn open_body(extra: Value) -> Value {
     body
 }
 
-fn send_body(request_id: Option<&str>) -> Value {
-    let mut body = json!({"address": ADDRESS, "amount_sats": 10_000, "fee_rate_sat_per_vb": 5.0});
-    if let Some(id) = request_id {
-        body["request_id"] = json!(id);
-    }
-    body
+fn send_body(request_id: &str) -> Value {
+    json!({"request_id": request_id, "address": ADDRESS, "amount_sats": 10_000, "fee_rate_sat_per_vb": 5.0})
 }
 
 const OPEN: &str = "/api/v1/payments/open-channel";
@@ -192,8 +189,7 @@ fn down_chains() -> Vec<Arc<TipDownChain>> {
 async fn channel_open_without_a_live_tip_is_refused_before_the_wallet() {
     for chain in down_chains() {
         for extra in [
-            json!({}),
-            json!({"funding_priority": "fast"}),
+            json!({"operation_id": OP, "funding_priority": "fast"}),
             json!({"operation_id": OP}),
             json!({"operation_id": OP, "push_sats": 1000}),
         ] {
@@ -243,22 +239,20 @@ async fn channel_open_preview_does_not_need_the_tip() {
 #[tokio::test]
 async fn onchain_send_without_a_live_tip_is_refused_before_the_wallet() {
     for chain in down_chains() {
-        for request_id in [None, Some(SEND_ID)] {
-            let node = node(chain.clone()).await;
-            let reads = chain.reads();
-            let (status, body) = post(&node, SEND, send_body(request_id)).await;
-            assert_chain_not_ready(status.as_u16(), &body);
-            assert!(chain.reads() > reads, "the tip was read");
-            assert_eq!(node.wallet.money_calls(), 0, "no send dispatched");
-            assert!(
-                node.storage
-                    .get_channel_open_operation(&format!("send-onchain:{SEND_ID}"))
-                    .await
-                    .unwrap()
-                    .is_none(),
-                "no operation row"
-            );
-        }
+        let node = node(chain.clone()).await;
+        let reads = chain.reads();
+        let (status, body) = post(&node, SEND, send_body(SEND_ID)).await;
+        assert_chain_not_ready(status.as_u16(), &body);
+        assert!(chain.reads() > reads, "the tip was read");
+        assert_eq!(node.wallet.money_calls(), 0, "no send dispatched");
+        assert!(
+            node.storage
+                .get_channel_open_operation(&format!("send-onchain:{SEND_ID}"))
+                .await
+                .unwrap()
+                .is_none(),
+            "no operation row"
+        );
     }
 }
 
@@ -266,10 +260,10 @@ async fn onchain_send_without_a_live_tip_is_refused_before_the_wallet() {
 async fn refused_send_with_request_id_can_retry_once_the_tip_returns() {
     let chain = Arc::new(TipDownChain::down());
     let node = node(chain.clone()).await;
-    let (status, body) = post(&node, SEND, send_body(Some(SEND_ID))).await;
+    let (status, body) = post(&node, SEND, send_body(SEND_ID)).await;
     assert_chain_not_ready(status.as_u16(), &body);
     chain.ok_reads.store(usize::MAX, Ordering::SeqCst);
-    let (status, body) = post(&node, SEND, send_body(Some(SEND_ID))).await;
+    let (status, body) = post(&node, SEND, send_body(SEND_ID)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(node.wallet.sends.load(Ordering::SeqCst), 1);
 }
@@ -277,12 +271,15 @@ async fn refused_send_with_request_id_can_retry_once_the_tip_returns() {
 #[tokio::test]
 async fn healthy_tip_still_opens_and_sends() {
     let node = node(Arc::new(StubChain)).await;
-    for extra in [json!({}), json!({"operation_id": OP})] {
+    for extra in [
+        json!({"operation_id": SEND_ID}),
+        json!({"operation_id": OP}),
+    ] {
         let (status, body) = post(&node, OPEN, open_body(extra)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
     assert_eq!(node.wallet.opens.load(Ordering::SeqCst), 2);
-    for request_id in [None, Some(SEND_ID)] {
+    for request_id in [OP, SEND_ID] {
         let (status, body) = post(&node, SEND, send_body(request_id)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }

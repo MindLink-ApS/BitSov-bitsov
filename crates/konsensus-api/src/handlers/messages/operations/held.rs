@@ -436,11 +436,15 @@ pub(super) async fn rehold_if_unpaid(state: &AppState, op: &mut OutboxOperation)
     Ok(true)
 }
 
-/// A refusal on the consented caps, made before anything was dispatched.
+/// A refusal on the consented caps, made before anything was dispatched. An
+/// entry fee above what this node ever pays is not one: the contact may lower it
+/// before the deadline, so the message stays held.
 fn cap_refusal(error: &ApiError) -> bool {
     match error {
+        ApiError::Reasoned { reason, .. } if *reason == super::super::compose::ADMISSION_ABOVE_LIMIT => false,
         ApiError::PriceCapExceeded(_) => true,
-        ApiError::Reasoned { source, .. } | ApiError::RoutingFee { source, .. } => cap_refusal(source),
+        ApiError::Reasoned { source, .. } | ApiError::RoutingFee { source, .. }
+            | ApiError::AlreadyPaid { source, .. } => cap_refusal(source),
         _ => false,
     }
 }

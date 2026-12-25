@@ -6161,6 +6161,7 @@ async fn calendar_refusals_are_terminal_and_never_deliver_later() {
         CalendarPayloadError::RecurrenceInvalid("interval must be at least 1"),
         CalendarPayloadError::TimestampOutOfRange { field: "until" },
         CalendarPayloadError::Malformed,
+        CalendarPayloadError::NotOrganizer,
     ];
     assert_eq!(refusals.len(), CalendarPayloadError::CODES.len());
     let mut reasons: Vec<String> = refusals
