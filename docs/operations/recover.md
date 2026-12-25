@@ -226,11 +226,24 @@ looked at in every run:
   leave with `konsensus move-home`. If the hub is gone, type `LEAVE … SATS IN THE
   CHANNEL` and the rest goes out without it. The sats come to the words when the hub
   closes it, and the same command finds them. If the hub never does, they stay.
+- **Still open, with a payment under way.** Then this box closes the channel itself
+  when the payment has run out, usually within about a day, but only while it runs.
+  The command names the block and the date and does not ask you to leave that money.
+  Run it again then.
 - **Closed.** This box closes a channel by itself if the hub stays away while a
   payment is under way. That money can be claimed with this store only, not with the
   words. The command never asks you to leave it. It says how many blocks are left,
   with a date, and sends the other money meanwhile. Run the same command again then,
   and **keep the directory until it has said that this money was sent too**.
+
+Only a coin of this box can pay the fee of a close that this box itself makes. So
+while that can still happen, the command keeps 25,000 sats here, or more when fees
+are high, and says so: one coin of about that size, or change of the send. They go
+out with the same command once the close is in a block. If the hub is gone for good
+and you want them at once, `konsensus restore` the words into a new directory and run
+the command there; this box can then not pay for a close any more. If the box is
+closing and has no such coin, the close is not sent. The command then names an amount
+and an address of this box: send that, wait for one confirmation, run it again.
 
 An address of another network and an address of this box are refused.
 
@@ -238,7 +251,9 @@ Each approved transaction is sent as soon as it is approved, and has its own
 line: arrived, on its way, not sent and why, or not known. If the chain source
 refuses one, for example because its fee is too low for now, the other is still
 followed to its end, and the refused one is tried again. Coins that another copy
-of the words has spent are reported as such and never counted as arrived.
+of the words has spent are reported as such and never counted as arrived. If only
+some coins of an approved transaction were spent by another one, it can not arrive
+any more. The command says so, never sends it again, and offers the other coins anew.
 
 Interrupted at any point, the same command sends the same transactions again,
 never new ones for the same coins, also if another address or fee rate is given
@@ -262,8 +277,9 @@ fee stay, and are named.
 Afterwards this box cannot be put back into use, and these words do not start
 another one: a recovery ends only after it brought channel money home, and here
 everything is home already. Make a new box with new words (`konsensus init`).
-Only if a partner still holds a channel with these words, restore them into a
-new directory and bring that channel home first.
+If a partner still holds a channel with these words, bring it home from this same
+directory: `konsensus recover --confirm` with that partner in the config, while the
+partner is online. A partner that was not reached is named at the end of the run.
 
 ## Local regression drill
 

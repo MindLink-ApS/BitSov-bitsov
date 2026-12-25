@@ -47,6 +47,16 @@ also live on the corresponding GitHub pre-release pages.
   the box closed itself: only this box can claim it. It says when that money is free,
   and every later run collects it. A partner's open channel can be brought home after
   the last test began.
+- `konsensus recover --send-everything-to` keeps the fee money for a close that only
+  this box can make: 25,000 sats, or more when fees are high, until that close is in a
+  block. If a payment is still under way in the channel of the last test, it names the
+  block at which this box closes the channel, and does not ask the owner to leave that
+  money. If the wallet has no coin for the fee, it names the amount and the address for
+  a deposit instead of saying that the money is on its way.
+- An approved transaction that lost a coin to another one no longer holds its other
+  coins for ever. They are offered again, and the old transaction is never sent. The
+  store of the last test does not pay a fee with coins that are approved for a send.
+- `konsensus move-home` works again on a box with `[chain] backend = "mock"`.
 - The first reading of a restored wallet on a public Esplora server waits when the
   server wants a pause, and goes on where it was.
 - A node with a fallback Esplora source now switches to it while it runs, not
