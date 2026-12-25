@@ -20,6 +20,7 @@ use crate::freshness::DataFreshness;
 use crate::state::AppState;
 
 pub(crate) mod approved;
+pub mod damaged;
 pub(crate) mod direct;
 pub(crate) mod once;
 mod onchain;

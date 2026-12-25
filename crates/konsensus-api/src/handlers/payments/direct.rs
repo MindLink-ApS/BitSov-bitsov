@@ -727,13 +727,11 @@ async fn settle_briefly(
 /// incoming record under the same hash (a self-payment's invoice, or someone
 /// else paying it) is not proof that this payment settled.
 pub(super) async fn terminal_outgoing(state: &AppState, payment_hash: &str, key: &str) -> Option<PaymentDetails> {
-    let details = tokio::time::timeout(
+    let told = tokio::time::timeout(
         STATUS_READ_TIMEOUT,
         super::once::status(state, payment_hash, Payer::Direct(key)),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    );
+    let Ok(Ok(super::once::Told::Is(details))) = told.await else { return None };
     (details.direction == PaymentDirection::Outgoing && is_terminal(&details)).then_some(details)
 }
 

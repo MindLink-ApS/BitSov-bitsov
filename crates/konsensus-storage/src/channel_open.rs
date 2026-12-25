@@ -71,9 +71,46 @@ macro_rules! channel_open_from_row {
 channel_open_from_row!(sqlx::sqlite::SqliteRow);
 channel_open_from_row!(sqlx::postgres::PgRow);
 
-/// The invoice payments on record, and the ids of those that cannot be read.
+/// The invoice payments on record, and those that cannot be read.
 #[derive(Debug, Default)]
 pub struct DirectPayments {
     pub rows: Vec<ChannelOpenOperation>,
-    pub unreadable: Vec<String>,
+    pub unreadable: Vec<DamagedRow>,
 }
+
+/// What can still be read of a damaged row, for its owner to know it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamagedRow {
+    pub operation_id: String,
+    /// Unix milliseconds.
+    pub created_at: Option<i64>,
+    pub request: Option<Vec<u8>>,
+}
+
+macro_rules! direct_payments_from_rows {
+    ($row:ty) => {
+        impl From<Vec<$row>> for DirectPayments {
+            /// Row by row: a damaged cell spoils its own row and no other.
+            fn from(rows: Vec<$row>) -> Self {
+                use sqlx::{FromRow, Row};
+                let mut found = Self::default();
+                for row in rows {
+                    match ChannelOpenOperation::from_row(&row) {
+                        Ok(op) => found.rows.push(op),
+                        Err(_) => found.unreadable.push(DamagedRow {
+                            operation_id: row.try_get("operation_id").unwrap_or_else(|_| {
+                                let id: Vec<u8> = row.try_get_unchecked("operation_id").unwrap_or_default();
+                                String::from_utf8_lossy(&id).into_owned()
+                            }),
+                            created_at: row.try_get("created_at").ok(),
+                            request: row.try_get("request").ok(),
+                        }),
+                    }
+                }
+                found
+            }
+        }
+    };
+}
+direct_payments_from_rows!(sqlx::sqlite::SqliteRow);
+direct_payments_from_rows!(sqlx::postgres::PgRow);

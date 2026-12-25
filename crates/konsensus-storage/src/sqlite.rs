@@ -1162,9 +1162,9 @@ impl Storage for SqliteStorage {
         Ok(changed == 1)
     }
     async fn list_direct_payment_operations(&self) -> Result<crate::DirectPayments, StorageError> {
-        let rows = sqlx::query_as("SELECT operation_id, request_hash, state, request, result, last_error, created_at, updated_at FROM channel_open_operations WHERE (operation_id >= 'pay:' AND operation_id < 'pay;') OR (operation_id >= 'pay_approved:' AND operation_id < 'pay_approved;') ORDER BY created_at")
+        let rows = sqlx::query("SELECT operation_id, request_hash, state, request, result, last_error, created_at, updated_at FROM channel_open_operations WHERE (operation_id >= 'pay:' AND operation_id < 'pay;') OR (operation_id >= 'pay_approved:' AND operation_id < 'pay_approved;') ORDER BY created_at")
             .fetch_all(&self.pool).await?;
-        Ok(crate::DirectPayments { rows, unreadable: Vec::new() })
+        Ok(rows.into())
     }
     async fn list_outbox_operations_by_payment(&self, payment_hash: &str) -> Result<Vec<crate::OutboxOperation>, StorageError> {
         Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE payment_hash = ? OR admission_payment_hash = ?")
@@ -1182,6 +1182,22 @@ impl Storage for SqliteStorage {
         let found: Option<String> = sqlx::query_scalar("SELECT id FROM messages WHERE payment_hash = ? AND sender = ? LIMIT 1")
             .bind(payment_hash).bind(sender).fetch_optional(&self.pool).await?;
         Ok(found.is_some())
+    }
+    async fn retire_channel_open_operation(&self, kept_as: &str, tombstone: &crate::ChannelOpenOperation) -> Result<bool, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let moved = sqlx::query("UPDATE channel_open_operations SET operation_id = ?, state = CASE WHEN state IN ('pending', 'uncertain', 'opened') THEN state ELSE 'uncertain' END WHERE operation_id = ?")
+            .bind(kept_as).bind(&tombstone.operation_id)
+            .execute(&mut *tx).await?.rows_affected();
+        if moved != 1 {
+            return Ok(false);
+        }
+        sqlx::query("INSERT INTO channel_open_operations (operation_id, request_hash, state, request, result, last_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(&tombstone.operation_id).bind(&tombstone.request_hash).bind(&tombstone.state)
+            .bind(&tombstone.request).bind(&tombstone.result).bind(&tombstone.last_error)
+            .bind(tombstone.created_at).bind(tombstone.updated_at)
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
     }
     async fn delete_pending_channel_open_operation(&self, id: &str) -> Result<bool, StorageError> {
         Ok(sqlx::query("DELETE FROM channel_open_operations WHERE operation_id = ? AND state = 'pending'")

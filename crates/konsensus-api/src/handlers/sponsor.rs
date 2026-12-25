@@ -105,7 +105,8 @@ pub enum KitState {
     Funded,
     /// Definitively not paid. The kit is closed (single use).
     Failed,
-    /// The provider could not say. The reservation stays until reconciled.
+    /// The provider could not say. The reservation stays until reconciled, or until
+    /// nobody can tell any more: then the gift counts as spent, and the kit is closed.
     Unknown,
     /// The sponsor cancelled before dispatch.
     Cancelled,
@@ -159,7 +160,9 @@ impl Kit {
     fn open(&self, now: u64) -> bool {
         match self.state {
             KitState::Offered | KitState::Candidate => self.expires_at > now,
-            KitState::Paying | KitState::Unknown => true,
+            KitState::Paying => true,
+            // Nothing is held any more once nobody can tell how it ended.
+            KitState::Unknown => self.reserved_msat > 0,
             KitState::Funded => self.reserved_msat > 0,
             _ => false,
         }
@@ -173,7 +176,10 @@ impl Kit {
     /// What this kit holds against the purse.
     fn charge(&self, now: u64) -> u64 {
         match self.state {
-            KitState::Paying | KitState::Unknown => self.reserved_msat,
+            KitState::Paying => self.reserved_msat,
+            KitState::Unknown if self.reserved_msat > 0 => self.reserved_msat,
+            KitState::Unknown if self.settled_at.is_some_and(|at| at.saturating_add(DAY_SECS) > now) =>
+                self.gift_msat.saturating_add(self.fee_msat),
             // An unknown fee keeps the complete approved maximum held until
             // its definitive outcome, regardless of elapsed time.
             KitState::Funded if self.reserved_msat > 0 => self.reserved_msat,
@@ -708,6 +714,20 @@ pub(crate) async fn approve_owner(
     if let Some(claim) = &mut claim {
         paid_before = claim.hand_over(&state).await.err();
     }
+    // The box could not look, which says nothing of this invoice: the candidate waits
+    // for another approval, as if there had been none.
+    if let Some(error) = paid_before.take_if(|error| !super::payments::once::is_used(error)) {
+        if let Some(claim) = &mut claim {
+            claim.release(&state).await;
+        }
+        debit.released(&candidate.newcomer_ln);
+        with_ledger(&state, |ledger, _now| {
+            let kit = ledger.kit_mut(&body.intro_id)?;
+            (kit.state, kit.approved_at, kit.reserved_msat, kit.grant_reservation) = (KitState::Candidate, None, 0, None);
+            Ok(())
+        }).await?;
+        return Err(error);
+    }
     let looked_up = state.lightning.get_payment_status(&candidate.payment_hash).await;
     let known = looked_up.is_ok();
     let preflight = match looked_up {
@@ -826,12 +846,30 @@ fn record_outcome(kit: &mut Kit, result: &Result<PaymentDetails, LightningError>
     }
 }
 
+/// The gift is over and nobody can tell how: it may have been paid. The kit is closed,
+/// and what it held counts as spent for the day.
+fn end_as_unknown(kit: &mut Kit, now: u64) {
+    if matches!(kit.state, KitState::Paying | KitState::Unknown) && kit.reserved_msat > 0 {
+        kit.state = KitState::Unknown;
+        kit.reserved_msat = 0;
+        kit.settled_at = Some(now);
+    }
+}
+
 /// Retain this reference even after resolution. Pairing resolution is durable
 /// and idempotent; retrying a terminal kit repairs a failed grant-store write.
 fn resolve_grant(state: &AppState, kit: &Kit) {
     let actual = match kit.state {
         KitState::Funded if kit.reserved_msat == 0 => kit.paid_msat.saturating_add(kit.fee_paid_msat),
         KitState::Failed => 0,
+        KitState::Unknown if kit.reserved_msat == 0 => {
+            if let (Some(service), Some(reservation)) = (&state.pairing, &kit.grant_reservation) {
+                if let Err(error) = service.resolve_spend_long_over(reservation) {
+                    tracing::warn!(kit = %kit.intro_id, %error, "a gift nobody can tell the end of is still held");
+                }
+            }
+            return;
+        }
         _ => return,
     };
     if let (Some(service), Some(reservation), Some(candidate)) =
@@ -885,13 +923,17 @@ async fn reconcile(
     let hash = &snapshot.candidate.as_ref().ok_or_else(|| ApiError::Internal("candidate".into()))?.payment_hash;
     // A lookup error says nothing definitive about dispatch, even if a
     // backend happens to reuse a pre-dispatch error variant here.
-    let details = super::payments::once::status(&state, hash, super::payments::once::Payer::Sponsor(&intro_id)).await
+    let told = super::payments::once::status(&state, hash, super::payments::once::Payer::Sponsor(&intro_id)).await
         .map_err(|e| LightningError::Backend(e.to_string()));
     // Re-read under lock: another reconciliation or the original approval
     // may have completed while the backend was awaited.
     let outcome = with_ledger(&state, |ledger, now| {
         let kit = ledger.kit_mut(&intro_id)?;
-        record_outcome(kit, &details, now, false);
+        match told {
+            Ok(super::payments::once::Told::Unknown) => end_as_unknown(kit, now),
+            Ok(super::payments::once::Told::Is(details)) => record_outcome(kit, &Ok(details), now, false),
+            Err(error) => record_outcome(kit, &Err(error), now, false),
+        }
         Ok(kit.clone())
     }).await?;
     resolve_grant(&state, &outcome);

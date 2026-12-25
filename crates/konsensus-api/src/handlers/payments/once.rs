@@ -23,7 +23,8 @@
 //! request under the same id is not asked here: it answers from its record. A
 //! record that cannot be read refuses every payment until it can be: nobody
 //! knows what it says. For what is older than the claims that ends once all of
-//! it was read (`before_claims`).
+//! it was read (`before_claims`), and the owner can end it (`super::damaged`). A
+//! claim that cannot be read holds back its own invoice only ([`read_claim`]).
 //!
 //! One database serves one box: that two payments do not take over a claim at the
 //! same moment is held in memory.
@@ -33,8 +34,9 @@ use crate::pairing::approved_payment::{ALREADY_MADE, INVOICE_USED, UNRESOLVED};
 use crate::state::AppState;
 use konsensus_core::traits::lightning::{LightningError, PaymentDetails, PaymentDirection, PaymentStatus};
 use konsensus_storage::channel_open::CHANNEL_OPEN_PENDING;
-use konsensus_storage::ChannelOpenOperation;
+use konsensus_storage::{ChannelOpenOperation, DamagedRow, StorageError};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -93,13 +95,19 @@ fn unreadable(what: &'static str) -> impl Fn(&dyn std::fmt::Display) -> ApiError
                  folder to go on. It is the only record of the invoices it names, and the box could \
                  then pay one of them again."
             }
-            ROWS => " Restore the database from a backup. docs/v2/OWNER-APPROVALS.md says what is left without one.",
-            _ => "",
+            ROWS => {
+                " On the box, `konsensus repair payment-records` shows its owner each of them, and retires \
+                 one that cannot be repaired. docs/v2/OWNER-APPROVALS.md says what that costs."
+            }
+            _ => {
+                " If it stays so after a restart, the database itself is damaged: \
+                 docs/v2/OWNER-APPROVALS.md says what is left to do."
+            }
         };
         ApiError::Conflict(format!(
             "This box cannot read {what}, so it does not know whether this invoice was paid before. \
              Nothing was sent. It pays no invoice until it can read it, and tries again at the next \
-             payment; a restart is not needed.{way_out} The reason: {error}"
+             payment.{way_out} The reason: {error}"
         ))
         .with_reason(RECORDS_UNREADABLE)
     }
@@ -133,8 +141,21 @@ enum Phase {
     AgainSent,
     /// The wallet has answered about this payment: what it says now is of it.
     Answered,
+    /// The wallet has not answered about it and never will: it was as
+    /// [`Self::AgainSent`] until it could no longer be on its way ([`is_lost`]).
+    Lost,
     /// Proven that nothing was sent.
     Over,
+    /// Nothing was sent, because the wallet already held a payment of this invoice
+    /// that had not failed. Whose that is the box does not know.
+    WalletHasOne,
+}
+
+impl Phase {
+    /// Whether a failure the wallet names can be the one of an earlier payment.
+    fn no_answer(self) -> bool {
+        matches!(self, Self::AgainSent | Self::Lost)
+    }
 }
 
 /// Who holds a claim, and how far they are. Kept with the claim.
@@ -159,12 +180,12 @@ impl Holder {
         self.by != payer.name() && self.failed.iter().any(|by| by == payer.name())
     }
 
-    fn of(claim: &ChannelOpenOperation) -> Result<Self, ApiError> {
+    fn of(claim: &ChannelOpenOperation) -> Result<Self, StorageError> {
         let Some(kept) = claim.result.as_deref() else {
             let by = String::from_utf8_lossy(&claim.request).into_owned();
             return Ok(Self { attempt: String::new(), by, phase: Phase::First, height: None, failed: Vec::new() });
         };
-        serde_json::from_slice(kept).map_err(|e| unreadable(LEDGER)(&e))
+        serde_json::from_slice(kept).map_err(|e| StorageError::Serialization(e.to_string()))
     }
 }
 
@@ -240,12 +261,25 @@ impl Claim {
 
     /// Nothing was sent. If the wallet was asked it can have written down a failure
     /// all the same, so the next payment of the invoice is a second one. If it was
-    /// not, what it says of the next one is of that one.
+    /// not, or it knows of none, what it says of the next one is of that one.
     pub(crate) async fn refused(&mut self, state: &AppState) {
         if self.never_asked() {
             return self.release(state).await;
         }
-        if let Err(error) = self.write(state, Phase::Over).await {
+        let known = tokio::time::timeout(direct::STATUS_READ_TIMEOUT, state.lightning.get_payment_status(&self.hash));
+        let phase = match known.await {
+            Ok(Err(LightningError::PaymentNotFound(_))) if self.holder.phase == Phase::First => {
+                return self.release(state).await;
+            }
+            Ok(Ok(d))
+                if d.direction == PaymentDirection::Outgoing
+                    && !matches!(d.status, PaymentStatus::Failed | PaymentStatus::Expired) =>
+            {
+                Phase::WalletHasOne
+            }
+            _ => Phase::Over,
+        };
+        if let Err(error) = self.write(state, phase).await {
             tracing::warn!(%error, "an invoice that was not paid stays claimed");
         }
     }
@@ -275,7 +309,7 @@ impl Claim {
     }
 
     /// Only while the claim is still this payment's.
-    async fn write(&mut self, state: &AppState, phase: Phase) -> Result<bool, konsensus_storage::StorageError> {
+    async fn write(&mut self, state: &AppState, phase: Phase) -> Result<bool, StorageError> {
         let _turn = state.message_runtime.invoice_claims.lock().await;
         let Some(claim) = state.storage.get_channel_open_operation(&claim_key(&self.hash)).await? else {
             return Ok(false);
@@ -302,8 +336,8 @@ impl Claim {
 }
 
 /// Change who holds a claim in one write: it is never gone in between.
-async fn keep(state: &AppState, claim: &ChannelOpenOperation, holder: &Holder) -> Result<bool, konsensus_storage::StorageError> {
-    let kept = serde_json::to_vec(holder).map_err(|e| konsensus_storage::StorageError::Serialization(e.to_string()))?;
+async fn keep(state: &AppState, claim: &ChannelOpenOperation, holder: &Holder) -> Result<bool, StorageError> {
+    let kept = serde_json::to_vec(holder).map_err(|e| StorageError::Serialization(e.to_string()))?;
     state.storage.record_channel_open_outcome(claim, CHANNEL_OPEN_PENDING, Some(&kept), None).await
 }
 
@@ -342,11 +376,85 @@ pub(super) async fn take<'a>(state: &'a AppState, hash: &str, payer: Payer<'_>) 
     Err(refused(Sent::Open, false))
 }
 
+/// How a payment stands.
+pub(crate) enum Told {
+    Is(PaymentDetails),
+    /// Over, and nobody can tell any more how it ended ([`is_lost`]). It may have
+    /// been paid: whoever holds money for it counts that as spent. Were the wallet
+    /// to learn of it after all, it is told as settled from then on.
+    Unknown,
+}
+
 /// What the wallet says of a payment of `hash`, for whoever keeps a record of it.
 /// A failure that can be the one of an earlier payment is not told as this one's,
 /// and what became of a later payment is not told to one that failed before it.
-pub(crate) async fn status(state: &AppState, hash: &str, payer: Payer<'_>) -> Result<PaymentDetails, LightningError> {
-    status_or_unclear(state, hash, Some(payer)).await.map(|(details, _)| details)
+pub(crate) async fn status(state: &AppState, hash: &str, payer: Payer<'_>) -> Result<Told, LightningError> {
+    let answer = status_or_unclear(state, hash, Some(payer)).await;
+    let unclear = match &answer {
+        Ok((_, unclear)) => *unclear,
+        Err(error) => matches!(error, LightningError::PaymentNotFound(_)),
+    };
+    if unclear && is_lost(state, hash, Some(payer)).await {
+        return Ok(Told::Unknown);
+    }
+    answer.map(|(details, _)| Told::Is(details))
+}
+
+/// Whose a claim is when its note cannot be read.
+const DAMAGED: &str = "damaged";
+
+/// The claim of `hash`, and who holds it.
+///
+/// One that cannot be read is put aside, and one takes its place that says the
+/// least: somebody asked the wallet to pay, and nobody knows the answer. So this
+/// invoice is not paid again, what the wallet knows of it is still told, and it ends
+/// by the blocks like any other whose answer is lost.
+async fn read_claim(state: &AppState, hash: &str) -> Result<Option<(ChannelOpenOperation, Holder)>, StorageError> {
+    let key = claim_key(hash);
+    let found = match state.storage.get_channel_open_operation(&key).await {
+        Ok(None) => return Ok(None),
+        Ok(Some(claim)) => Holder::of(&claim).map(|holder| (claim, holder)),
+        Err(error) => Err(error),
+    };
+    let error = match found {
+        Ok(found) => return Ok(Some(found)),
+        Err(error) if error.is_damaged_row() => error,
+        Err(error) => return Err(error),
+    };
+    let holder = Holder {
+        attempt: DAMAGED.into(),
+        by: DAMAGED.into(),
+        phase: Phase::AgainSent,
+        height: None,
+        failed: Vec::new(),
+    };
+    let mut claim = ChannelOpenOperation::pending(key, String::new(), holder.by.clone().into_bytes());
+    claim.result = Some(serde_json::to_vec(&holder).map_err(|e| StorageError::Serialization(e.to_string()))?);
+    tracing::warn!(row = %claim.operation_id, %error, "the record of one invoice cannot be read; that invoice is not paid again");
+    if state.storage.retire_channel_open_operation(&super::damaged::kept_as(&claim), &claim).await? {
+        return Ok(Some((claim, holder)));
+    }
+    Err(error)
+}
+
+/// Whether a payment of `hash` by somebody else than `payer` holds the claim, as far
+/// as its note says whose it is.
+pub(super) async fn is_claimed_by_another(state: &AppState, hash: &str, payer: Payer<'_>) -> bool {
+    let claim = read_claim(state, hash).await;
+    claim.is_ok_and(|claim| claim.is_some_and(|(_, holder)| holder.by != payer.name() && holder.by != DAMAGED))
+}
+
+/// The record of this one invoice cannot be read, and could not be replaced.
+fn unreadable_claim(hash: &str) -> impl Fn(StorageError) -> ApiError + '_ {
+    move |error| {
+        tracing::warn!(row = %claim_key(hash), %error, "an invoice is not paid: its record cannot be read");
+        ApiError::Conflict(format!(
+            "This box cannot read its record of this one invoice, so it does not know whether it was paid \
+             before. Nothing was sent. Other invoices are paid; the recipient can make a new one. \
+             The reason: {error}"
+        ))
+        .with_reason(RECORDS_UNREADABLE)
+    }
 }
 
 /// [`status`], and whether nobody can tell any more how the last payment ended:
@@ -355,9 +463,12 @@ pub(crate) async fn status(state: &AppState, hash: &str, payer: Payer<'_>) -> Re
 pub(crate) async fn status_or_unclear(state: &AppState, hash: &str, payer: Option<Payer<'_>>) -> Result<(PaymentDetails, bool), LightningError> {
     // Read first: a payment that was answered before the wallet is asked is the
     // one the wallet speaks of.
-    let claim = state.storage.get_channel_open_operation(&claim_key(hash)).await
-        .map_err(|e| LightningError::Backend(format!("payment records unavailable: {e}")))?;
-    let holder = claim.as_ref().map(Holder::of).transpose().map_err(|e| LightningError::Backend(e.to_string()))?;
+    let claim = read_claim(state, hash).await;
+    if let Err(error) = &claim {
+        tracing::warn!(row = %claim_key(hash), %error, "the record of an invoice cannot be read; the wallet is asked all the same");
+    }
+    let cannot_read = claim.is_err();
+    let holder = claim.ok().flatten().map(|(_, holder)| holder);
     let answer = state.lightning.get_payment_status(hash).await;
     if payer.is_some_and(|payer| holder.as_ref().is_some_and(|holder| holder.has_failed(payer))) {
         return Ok((failed(hash, answer.ok()), false));
@@ -370,10 +481,14 @@ pub(crate) async fn status_or_unclear(state: &AppState, hash: &str, payer: Optio
         if let Some(holder) = holder {
             let running = under_way(&state.message_runtime).contains(&holder.attempt);
             // While it is under way a wallet can write a failure and try on.
-            if holder.phase == Phase::AgainSent || running {
+            if holder.phase.no_answer() || running {
                 details.status = PaymentStatus::InFlight;
                 unclear = !running;
             }
+        } else if cannot_read {
+            // Of this payment or of the one before it: nobody can tell.
+            details.status = PaymentStatus::InFlight;
+            unclear = true;
         }
     }
     Ok((details, unclear))
@@ -397,22 +512,25 @@ fn failed(hash: &str, later: Option<PaymentDetails>) -> PaymentDetails {
 /// Whether the last payment of `hash` is a second try whose answer is lost and
 /// which is over all the same: nobody can tell any more how it ended, by the rule
 /// and the blocks an approved payment ends by. The invoice stays used. Never for a
-/// `payer` who failed before that try.
+/// `payer` who failed before that try. Written down when it is first found: from then
+/// on it takes no block to know it.
 pub(crate) async fn is_lost(state: &AppState, hash: &str, payer: Option<Payer<'_>>) -> bool {
     let Some((claim, holder)) = lost_answer(state, hash).await else { return false };
     if payer.is_some_and(|payer| holder.has_failed(payer)) {
         return false;
     }
+    let known_better = |answer: &Result<PaymentDetails, LightningError>| {
+        answer.as_ref().is_ok_and(|d| {
+            d.direction == PaymentDirection::Outgoing && !matches!(d.status, PaymentStatus::Failed | PaymentStatus::Expired)
+        })
+    };
+    if holder.phase == Phase::Lost {
+        return !known_better(&state.lightning.get_payment_status(hash).await);
+    }
     let Some(height) = approved::height(state).await else { return false };
     let Some(sent_height) = holder.height else {
-        // It counts from now. Nobody changes the claim meanwhile.
-        let _turn = state.message_runtime.invoice_claims.lock().await;
-        let unchanged = lost_answer(state, hash).await.is_some_and(|(_, now)| now.attempt == holder.attempt);
-        if unchanged {
-            if let Err(error) = keep(state, &claim, &Holder { height: Some(height), ..holder }).await {
-                tracing::warn!(%error, "block height of a payment not written");
-            }
-        }
+        // It counts from now.
+        note(state, hash, &claim, Holder { height: Some(height), ..holder }).await;
         return false;
     };
     if !approved::is_over(state, sent_height, height).await {
@@ -420,18 +538,33 @@ pub(crate) async fn is_lost(state: &AppState, hash: &str, payer: Option<Payer<'_
     }
     // Only a payment the wallet does not speak of. It is asked last, now that
     // nothing can change any more.
-    match state.lightning.get_payment_status(hash).await {
+    let lost = match state.lightning.get_payment_status(hash).await {
         Ok(d) => d.direction == PaymentDirection::Outgoing && matches!(d.status, PaymentStatus::Failed | PaymentStatus::Expired),
         Err(error) => matches!(error, LightningError::PaymentNotFound(_)),
+    };
+    if lost {
+        note(state, hash, &claim, Holder { phase: Phase::Lost, ..holder }).await;
+    }
+    lost
+}
+
+/// Write down what was learned about a payment whose answer is lost, if its claim
+/// is still what it was. Not written: found again.
+async fn note(state: &AppState, hash: &str, claim: &ChannelOpenOperation, holder: Holder) {
+    // Nobody changes the claim meanwhile.
+    let _turn = state.message_runtime.invoice_claims.lock().await;
+    if lost_answer(state, hash).await.is_some_and(|(_, now)| now.attempt == holder.attempt && now.phase == Phase::AgainSent) {
+        if let Err(error) = keep(state, claim, &holder).await {
+            tracing::warn!(%error, "what became of an invoice is not written down yet");
+        }
     }
 }
 
 /// The claim of a second try that was handed over, is not under way any more and
 /// has no answer.
 async fn lost_answer(state: &AppState, hash: &str) -> Option<(ChannelOpenOperation, Holder)> {
-    let claim = state.storage.get_channel_open_operation(&claim_key(hash)).await.ok()??;
-    let holder = Holder::of(&claim).ok()?;
-    let lost = holder.phase == Phase::AgainSent && !under_way(&state.message_runtime).contains(&holder.attempt);
+    let (claim, holder) = read_claim(state, hash).await.ok()??;
+    let lost = holder.phase.no_answer() && !under_way(&state.message_runtime).contains(&holder.attempt);
     lost.then_some((claim, holder))
 }
 
@@ -457,7 +590,7 @@ pub(crate) async fn take_for_message(state: &AppState, hash: &str, payer: Payer<
 /// Read what the box paid before, ahead of a payment that is about to be written
 /// among those records itself: it is no earlier one.
 pub(crate) async fn read_records(state: &AppState) -> Result<(), ApiError> {
-    read_old(state).await.map(drop)
+    read_old(state, false).await.map(drop)
 }
 
 pub(crate) fn not_sent(error: ApiError) -> ApiError {
@@ -487,15 +620,17 @@ async fn look(state: &AppState, hash: &str, payer: Payer<'_>, approvals_asked: b
     if !approving {
         found.extend(state.pairing.as_ref().and_then(|service| service.approved_sent(hash)));
     }
-    let claim = state.storage.get_channel_open_operation(&claim_key(hash)).await.map_err(|e| unreadable(LEDGER)(&e))?;
-    let holder = claim.as_ref().map(Holder::of).transpose()?;
+    let owner = matches!(payer, Payer::Direct(key) if key.starts_with("pay:owner:"));
+    let (claim, holder) = read_claim(state, hash).await.map_err(unreadable_claim(hash))?.unzip();
     // An approval on record is an earlier payment too.
-    let again = claim.is_some() || !found.is_empty() || is_old(state, hash).await?;
+    let again = claim.is_some() || !found.is_empty() || is_old(state, hash, owner).await?;
     let mut open_rows = Vec::new();
     if again {
-        found.extend(records(state, hash, payer, holder.as_ref(), &mut open_rows).await?);
+        found.extend(records(state, hash, payer, holder.as_ref(), &mut open_rows).await);
     }
-    if found.contains(&Sent::Settled) {
+    let phase = holder.as_ref().map(|holder| holder.phase);
+    // One that nobody can tell the end of is on record as spent, which is not paid.
+    if found.contains(&Sent::Settled) && phase != Some(Phase::Lost) {
         return Err(refused(Sent::Settled, false));
     }
     // Wherever this ends well, everyone who tried before is proven to have failed.
@@ -505,7 +640,6 @@ async fn look(state: &AppState, hash: &str, payer: Payer<'_>, approvals_asked: b
     failed.sort();
     failed.dedup();
     let before = Before { claim, again, failed };
-    let phase = holder.as_ref().map(|holder| holder.phase);
     if holder.is_some_and(|holder| under_way(&state.message_runtime).contains(&holder.attempt)) {
         return Err(refused(Sent::Open, true));
     }
@@ -516,7 +650,7 @@ async fn look(state: &AppState, hash: &str, payer: Payer<'_>, approvals_asked: b
     match answer {
         Ok(Ok(d)) if d.direction == PaymentDirection::Outgoing => match d.status {
             // Of this payment or of the one before it: nobody can tell.
-            PaymentStatus::Failed | PaymentStatus::Expired if phase == Some(Phase::AgainSent) => {
+            PaymentStatus::Failed | PaymentStatus::Expired if phase.is_some_and(Phase::no_answer) => {
                 Err(refused(Sent::Open, false))
             }
             // Proven: it may be tried again.
@@ -549,87 +683,157 @@ fn refused(sent: Sent, on_its_way: bool) -> ApiError {
     ApiError::Conflict(text.into()).with_reason(reason)
 }
 
+/// Whether `error` says that the invoice was paid before, or may have been: asking
+/// again will not help.
+pub(crate) fn is_used(error: &ApiError) -> bool {
+    matches!(error, ApiError::Reasoned { reason, .. } if *reason == ALREADY_MADE || *reason == INVOICE_USED)
+}
+
 /// Whether `hash` is on a record that was there before this run first asked.
-async fn is_old(state: &AppState, hash: &str) -> Result<bool, ApiError> {
-    let old = read_old(state).await?;
+async fn is_old(state: &AppState, hash: &str, owner: bool) -> Result<bool, ApiError> {
+    let old = read_old(state, owner).await?;
     Ok(bytes(hash).is_some_and(|hash| old.as_ref().is_some_and(|old| old.contains(&hash))))
 }
 
 /// Read what was on record before, if this run has not yet. Nothing is kept of a
-/// reading that failed: the next payment reads again.
-async fn read_old(state: &AppState) -> Result<tokio::sync::MutexGuard<'_, Option<OldHashes>>, ApiError> {
+/// reading that failed: the next payment reads again. Only the `owner` is told which
+/// rows are damaged: their names say which app paid, and under what id.
+async fn read_old(state: &AppState, owner: bool) -> Result<tokio::sync::MutexGuard<'_, Option<OldHashes>>, ApiError> {
     let mut old = state.message_runtime.old_payment_hashes.lock().await;
     if old.is_none() {
-        let mut read = OldHashes::new();
-        let me = state.identity.node_id().to_hex();
-        read.extend(state.storage.list_sent_payment_hashes(&me).await.map_err(|e| unreadable(MESSAGES)(&e))?.iter().filter_map(|h| bytes(h)));
-        read.extend(before_claims(state).await?.iter().filter_map(|h| bytes(h)));
-        *old = Some(read);
+        *old = Some(before_claims(state, owner).await?.iter().filter_map(|h| bytes(h)).collect());
     }
     Ok(old)
 }
 
-/// The one row that says that every earlier record was read, and which invoices
-/// they named.
-const ALL_READ: &str = "invoices:read-from-before";
+/// The row that says that every earlier record was read, and which invoices they
+/// named. Kept twice, so that no single damaged cell loses it.
+const ALL_READ: [&str; 2] = ["invoices:read-from-before", "invoices:read-from-before:copy"];
 
-/// The invoices that earlier payments name in the ledger, and admissions and gifts
-/// in their files.
+/// Those rows as they are.
+struct AllRead {
+    /// What they say, if one of them can be read.
+    hashes: Option<Vec<String>>,
+    /// Those that are not there, and those that are damaged.
+    missing: Vec<&'static str>,
+    damaged: Vec<&'static str>,
+}
+
+fn digest(request: &[u8]) -> String {
+    hex::encode(Sha256::digest(request))
+}
+
+async fn all_read(state: &AppState) -> Result<AllRead, ApiError> {
+    let mut found = AllRead { hashes: None, missing: Vec::new(), damaged: Vec::new() };
+    let mut failed = None;
+    for id in ALL_READ {
+        match state.storage.get_channel_open_operation(id).await {
+            Ok(None) => found.missing.push(id),
+            Ok(Some(row)) => {
+                // Unsealed stores do not notice a changed byte themselves.
+                let whole = row.request_hash.is_empty() || row.request_hash == digest(&row.request);
+                match serde_json::from_slice(&row.request) {
+                    Ok(hashes) if whole => found.hashes = Some(hashes),
+                    _ => found.damaged.push(id),
+                }
+            }
+            Err(error) if error.is_damaged_row() => found.damaged.push(id),
+            Err(error) => failed = Some(error),
+        }
+    }
+    match failed {
+        // The other one may be there: it is not known that nothing was written.
+        Some(error) if found.hashes.is_none() => Err(unreadable(LEDGER)(&error)),
+        _ => Ok(found),
+    }
+}
+
+/// Write down what every earlier record named, in the rows that do not say it.
+async fn write_all_read(state: &AppState, hashes: &[String], rows: &AllRead) -> Result<(), StorageError> {
+    let request = serde_json::to_vec(hashes).map_err(|e| StorageError::Serialization(e.to_string()))?;
+    let row = |id: &str| ChannelOpenOperation::pending(id.into(), digest(&request), request.clone());
+    for id in &rows.damaged {
+        tracing::warn!(row = %id, "the list of the invoices paid before cannot be read, and is written again");
+        let row = row(id);
+        state.storage.retire_channel_open_operation(&super::damaged::kept_as(&row), &row).await?;
+    }
+    for id in &rows.missing {
+        state.storage.insert_channel_open_operation(&row(id)).await?;
+    }
+    Ok(())
+}
+
+/// The invoices that earlier payments name in the ledger and in the messages, and
+/// admissions and gifts in their files.
 ///
 /// From the first time all of them could be read, every payment has a claim of its
 /// own, and what was there before is written down here. So a row or a file that
 /// cannot be read later stops nobody: only one that never could be. It may be the
-/// one, so until then no invoice is paid.
-async fn before_claims(state: &AppState) -> Result<Vec<String>, ApiError> {
-    let kept = state.storage.get_channel_open_operation(ALL_READ).await.map_err(|e| unreadable(LEDGER)(&e))?;
-    let mut hashes: Vec<String> = match &kept {
-        Some(kept) => serde_json::from_slice(&kept.request).map_err(|e| unreadable(LEDGER)(&e))?,
-        None => Vec::new(),
-    };
-    let payments = named_by_payments(state).await?;
-    hashes.extend(payments.hashes.into_iter().map(|(hash, _)| hash));
-    if !payments.damaged.is_empty() {
-        let damaged = payments.damaged.join(", ");
-        if kept.is_none() {
-            return Err(unreadable(ROWS)(&damaged));
+/// one, so until then no invoice is paid, unless the owner retires it
+/// (`super::damaged`). Were the list itself lost, it is made again from the records.
+async fn before_claims(state: &AppState, owner: bool) -> Result<Vec<String>, ApiError> {
+    let rows = all_read(state).await?;
+    let kept = rows.hashes.is_some();
+    let mut hashes = rows.hashes.clone().unwrap_or_default();
+    match named_by_payments(state).await {
+        Ok(payments) => {
+            hashes.extend(payments.hashes.into_iter().map(|(hash, _)| hash));
+            let ids: Vec<_> = payments.damaged.iter().map(|row| row.operation_id.as_str()).collect();
+            if !ids.is_empty() {
+                tracing::warn!(rows = %ids.join(", "), kept, "payment records cannot be read");
+                if !kept {
+                    let named = if owner && ids.len() <= 3 { ids.join(", ") } else { format!("{} damaged", ids.len()) };
+                    return Err(unreadable(ROWS)(&named));
+                }
+            }
         }
-        tracing::warn!(rows = %damaged, "payment records cannot be read; the invoices they named are known");
+        Err(error) if kept => tracing::warn!(%error, "payment records cannot be read; the invoices they named are known"),
+        Err(error) => return Err(unreadable(LEDGER)(&error)),
     }
-    let files = [
-        (ADMISSIONS, crate::handlers::messages::journaled_admissions(state)),
-        (GIFTS, crate::handlers::sponsor::gift_hashes(state)),
+    let me = state.identity.node_id().to_hex();
+    let others = [
+        (MESSAGES, state.storage.list_sent_payment_hashes(&me).await.map_err(|e| e.to_string())),
+        (ADMISSIONS, crate::handlers::messages::journaled_admissions(state).map_err(|e| e.to_string())),
+        (GIFTS, crate::handlers::sponsor::gift_hashes(state).map_err(|e| e.to_string())),
     ];
-    for (what, read) in files {
+    for (what, read) in others {
         match read {
             Ok(read) => hashes.extend(read),
-            Err(error) if kept.is_some() => tracing::warn!(what, %error, "a file cannot be read; the invoices it named are known"),
+            Err(error) if kept => tracing::warn!(what, %error, "a record cannot be read; the invoices it named are known"),
             Err(error) => return Err(unreadable(what)(&error)),
         }
     }
-    if kept.is_none() {
-        let request = serde_json::to_vec(&hashes).map_err(|e| unreadable(LEDGER)(&e))?;
-        let row = ChannelOpenOperation::pending(ALL_READ.into(), String::new(), request);
-        if let Err(error) = state.storage.insert_channel_open_operation(&row).await {
-            tracing::warn!(%error, "not written down that every record was read; read again after the next start");
-        }
+    hashes.sort();
+    hashes.dedup();
+    if let Err(error) = write_all_read(state, rows.hashes.as_deref().unwrap_or(&hashes), &rows).await {
+        tracing::warn!(%error, "not written down that every record was read; tried again after the next start");
     }
     Ok(hashes)
 }
 
 /// The invoice payments in the ledger: the invoice each names, with its row, and
-/// the ids of the damaged rows, which name none.
-struct Payments {
+/// the damaged rows, which name none.
+pub(super) struct Payments {
     hashes: Vec<(String, ChannelOpenOperation)>,
-    damaged: Vec<String>,
+    pub(super) damaged: Vec<DamagedRow>,
 }
 
-async fn named_by_payments(state: &AppState) -> Result<Payments, ApiError> {
-    let found = state.storage.list_direct_payment_operations().await.map_err(|e| unreadable(LEDGER)(&e))?;
+async fn named_by_payments(state: &AppState) -> Result<Payments, StorageError> {
+    payments_in(state.storage.as_ref()).await
+}
+
+pub(super) async fn payments_in(storage: &dyn konsensus_storage::Storage) -> Result<Payments, StorageError> {
+    let found = storage.list_direct_payment_operations().await?;
     let mut payments = Payments { hashes: Vec::new(), damaged: found.unreadable };
     for row in found.rows {
         match direct::invoice_hash(&row).filter(|hash| bytes(hash).is_some()) {
             Some(hash) => payments.hashes.push((hash, row)),
-            None => payments.damaged.push(row.operation_id),
+            None if super::damaged::is_retired(&row) => {}
+            None => payments.damaged.push(DamagedRow {
+                operation_id: row.operation_id,
+                created_at: Some(row.created_at),
+                request: Some(row.request),
+            }),
         }
     }
     Ok(payments)
@@ -643,19 +847,29 @@ async fn records(
     payer: Payer<'_>,
     holder: Option<&Holder>,
     open_rows: &mut Vec<String>,
-) -> Result<Vec<Sent>, ApiError> {
+) -> Vec<Sent> {
     let mut found = Vec::new();
     if let Some(Holder { by: claimed_by, phase, .. }) = holder {
         if matches!(phase, Phase::Again | Phase::Over) {
             // Nothing was sent: its payer has let go of it, or the box stopped
             // before. What was sent before it is on record elsewhere.
+        } else if *phase == Phase::WalletHasOne {
+            found.push(Sent::Open);
         } else if direct::is_key(claimed_by) {
             // Its row is written after the claim and before the wallet is asked:
             // it knows better, and without one nothing was sent.
-            let row = state.storage.get_channel_open_operation(claimed_by).await.map_err(|e| unreadable(LEDGER)(&e))?;
-            // The id can have been used again since, for another invoice.
-            let of_this = |row: &&ChannelOpenOperation| direct::invoice_hash(row).is_none_or(|named| named == hash);
-            found.extend(row.as_ref().filter(of_this).and_then(direct::sent));
+            match state.storage.get_channel_open_operation(claimed_by).await {
+                // The id can have been used again since, for another invoice.
+                Ok(row) => found.extend(
+                    row.filter(|row| direct::invoice_hash(row).is_none_or(|named| named == hash))
+                        .as_ref()
+                        .and_then(direct::sent),
+                ),
+                Err(error) => {
+                    tracing::warn!(row = %claimed_by, %error, "a payment record cannot be read; the wallet is asked");
+                    found.push(Sent::Open);
+                }
+            }
         } else {
             found.push(Sent::Open);
         }
@@ -664,7 +878,23 @@ async fn records(
         Payer::Direct(key) => key,
         _ => "",
     };
-    let payments = named_by_payments(state).await?;
+    // An invoice without a claim is only known from before, and a record that cannot
+    // be read may be the one that names it. One with a claim was looked for in all of
+    // them when it was claimed, and its claim says what became of it since.
+    let unread = |what: &str, error: &dyn std::fmt::Display| {
+        tracing::warn!(what, %error, "a record cannot be read while an invoice is looked for");
+        holder.is_none().then_some(Sent::Open)
+    };
+    let payments = match named_by_payments(state).await {
+        Ok(payments) => payments,
+        Err(error) => {
+            found.extend(unread(LEDGER, &error));
+            Payments { hashes: Vec::new(), damaged: Vec::new() }
+        }
+    };
+    for row in payments.damaged.iter().filter(|row| row.operation_id != own) {
+        found.extend(unread(ROWS, &row.operation_id));
+    }
     for (named, row) in &payments.hashes {
         if row.operation_id != own && named == hash {
             let sent = direct::sent(row);
@@ -674,27 +904,25 @@ async fn records(
             found.extend(sent);
         }
     }
-    // This invoice is on record. A row that cannot be read may be the one.
-    if payments.damaged.iter().any(|id| id != own) {
-        found.push(Sent::Open);
-    }
     let kit = match payer {
         Payer::Sponsor(id) => Some(id),
         _ => None,
     };
-    // This invoice is on record. If a file cannot be read it may be the one.
     match crate::handlers::sponsor::sent(state, hash, kit) {
         Ok(sent) => found.extend(sent),
-        Err(_) => found.push(Sent::Open),
+        Err(error) => found.extend(unread(GIFTS, &error)),
     }
     let admitting = match payer {
         Payer::Admission(operation) => operation,
         _ => None,
     };
-    found.extend(crate::handlers::messages::sent_invoice(state, hash, admitting).await.map_err(|e| unreadable(MESSAGES)(&e))?);
+    match crate::handlers::messages::sent_invoice(state, hash, admitting).await {
+        Ok(sent) => found.extend(sent),
+        Err(error) => found.extend(unread(MESSAGES, &error)),
+    }
     match crate::handlers::messages::sent_admission(state, hash) {
         Ok(sent) => found.extend(sent),
-        Err(_) => found.push(Sent::Open),
+        Err(error) => found.extend(unread(ADMISSIONS, &error)),
     }
-    Ok(found)
+    found
 }

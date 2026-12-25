@@ -11,6 +11,23 @@ enum Wallets {
 }
 const EITHER: [Wallets; 2] = [Wallets::Knows, Wallets::Forgot];
 
+/// The rows that list the invoices from before there were claims.
+const LIST: [&str; 2] = ["invoices:read-from-before", "invoices:read-from-before:copy"];
+
+/// A sealed store, as a box has one, and a way past the seal.
+async fn sealed() -> (Arc<dyn konsensus_storage::Storage>, sqlx::SqlitePool) {
+    let sqlite = konsensus_storage::SqliteStorage::in_memory().await.unwrap();
+    let pool = sqlite.pool().clone();
+    (Arc::new(konsensus_storage::EncryptedStorage::new(sqlite, &[7; 32])), pool)
+}
+
+async fn damage(pool: &sqlx::SqlitePool, id: &str, field: &str) {
+    let value = if field == "last_error" { "CAST(X'FF' AS TEXT)" } else { "X'00'" };
+    let changed = sqlx::query(&format!("UPDATE channel_open_operations SET {field} = {value} WHERE operation_id = ?"))
+        .bind(id).execute(pool).await.unwrap().rows_affected();
+    assert_eq!(changed, 1, "{id}");
+}
+
 struct Names {
     fx: Fx,
     /// The invoice every contact asks for from now on, once there is one.
@@ -88,6 +105,13 @@ impl Names {
             self.fx.state.storage.delete_pending_channel_open_operation(&key).await.unwrap();
         }
         self.fx.state = Arc::new(AppState { message_runtime: Default::default(), ..(*self.fx.state).clone() });
+    }
+
+    /// As a box that never read all of its records.
+    async fn forget_the_list(&self) {
+        for row in LIST {
+            self.fx.state.storage.delete_pending_channel_open_operation(row).await.unwrap();
+        }
     }
 
     async fn refused(&self, to: &NodeId, reason: &str, said: &str) {
@@ -399,7 +423,7 @@ async fn an_unreadable_record_stops_payments_until_it_can_be_read() {
         for body in [body, sent] {
             assert_eq!(body["reason"], "payment_records_unreadable", "{body}");
             let error = body["error"].as_str().unwrap();
-            for words in ["cannot read", said, "Nothing was sent", "a restart is not needed", "Only if it cannot be repaired: keep a copy", "the only record", "pay one of them again"] {
+            for words in ["cannot read", said, "Nothing was sent", "Only if it cannot be repaired: keep a copy", "the only record", "pay one of them again"] {
                 assert!(error.contains(words), "{words}: {error}");
             }
         }
@@ -424,13 +448,13 @@ async fn a_damaged_payment_row_is_never_passed_over() {
         (SETTLE, "request", false),
         (SETTLE, "result", false),
         (UNKNOWN, "request", false),
+        (SETTLE, "last_error", false),
         (SETTLE, "request", true),
         (UNKNOWN, "request", true),
+        (SETTLE, "last_error", true),
     ] {
         let case = format!("wallet {wallet}, {field} damaged, every row read before: {read_before}");
-        let sqlite = konsensus_storage::SqliteStorage::in_memory().await.unwrap();
-        let store = Arc::new(konsensus_storage::EncryptedStorage::new(sqlite, &[7; 32]));
-        let pool = store.inner().pool().clone();
+        let (store, pool) = sealed().await;
         let mut names = Names::on(store).await;
         names.fx.wallet.set(wallet);
         names.next_invoice();
@@ -439,47 +463,218 @@ async fn a_damaged_payment_row_is_never_passed_over() {
         names.fx.wallet.set(SETTLE);
         let first = names.invoice.lock().unwrap().clone();
         names.start_again(false).await;
-        names.fx.state.storage.delete_pending_channel_open_operation("invoices:read-from-before").await.unwrap();
+        names.forget_the_list().await;
         if read_before {
             names.next_invoice();
             assert_eq!(names.message(&id()).await.0, StatusCode::OK, "{case}");
             names.start_again(true).await;
         }
         let sent = names.fx.wallet.money();
-        let whole: Vec<u8> = sqlx::query_scalar(&format!("SELECT {field} FROM channel_open_operations WHERE operation_id = ?"))
-            .bind(ROW).fetch_one(&pool).await.unwrap();
-        let write = |value: Vec<u8>| {
-            let pool = pool.clone();
-            async move {
-                sqlx::query(&format!("UPDATE channel_open_operations SET {field} = ? WHERE operation_id = ?"))
-                    .bind(value).bind(ROW).execute(&pool).await.unwrap()
-            }
-        };
-        write(vec![0]).await;
+        let whole: Option<Vec<u8>> =
+            sqlx::query_scalar(&format!("SELECT CAST({field} AS BLOB) FROM channel_open_operations WHERE operation_id = ?"))
+                .bind(ROW).fetch_one(&pool).await.unwrap();
+        damage(&pool, ROW, field).await;
 
         *names.invoice.lock().unwrap() = first.clone();
         let reason = if read_before { "payment_invoice_used" } else { "payment_records_unreadable" };
-        for body in [names.pay("again").await.1, names.message(&id()).await.1] {
+        for (owner, body) in [(true, names.pay("again").await.1), (false, names.message(&id()).await.1)] {
             assert_eq!(names.fx.wallet.money(), sent, "{case}: paid again: {body}");
             assert_eq!(body["reason"], reason, "{case}: {body}");
-            assert!(read_before || body["error"].as_str().unwrap().contains(ROW), "{case}: {body}");
+            if !read_before {
+                // Its id says which app paid and under what name: for the owner only.
+                let error = body["error"].as_str().unwrap();
+                assert_eq!(error.contains(ROW), owner, "{case}: {error}");
+                assert!(error.contains("`konsensus repair payment-records`") && !error.contains("backup"), "{case}: {error}");
+            }
         }
         names.next_invoice();
         let (status, body) = names.message(&id()).await;
         if read_before {
             assert_eq!(status, StatusCode::OK, "{case}: another invoice: {body}");
+            // One that the wallet did not take on is tried again: the damaged row says
+            // nothing of an invoice that has a claim.
+            names.next_invoice();
+            names.fx.wallet.set(NOT_DISPATCHED);
+            assert_ne!(names.pay("no-route").await.0, StatusCode::OK);
+            names.fx.wallet.set(SETTLE);
+            let (status, body) = names.pay("no-route-again").await;
+            assert_eq!(status, StatusCode::OK, "{case}: tried again: {body}");
             continue;
         }
         assert_eq!(body["reason"], reason, "{case}: any may be the one: {body}");
         assert_eq!(names.fx.wallet.money(), sent, "{case}");
         // Repaired, without a restart.
-        write(whole).await;
+        sqlx::query(&format!("UPDATE channel_open_operations SET {field} = ? WHERE operation_id = ?"))
+            .bind(whole).bind(ROW).execute(&pool).await.unwrap();
         assert_eq!(names.message(&id()).await.0, StatusCode::OK, "{case}");
         *names.invoice.lock().unwrap() = first;
         let (status, body) = names.pay("again").await;
         assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
         assert_eq!(names.fx.wallet.money(), sent + 1, "{case}");
     }
+}
+
+/// A damaged row that nobody can repair does not stop the box for good: its owner is
+/// shown what is left of it and retires it. That request is still not paid again, and
+/// its invoice stays used if the row still says which it was.
+#[tokio::test]
+async fn a_damaged_payment_row_can_be_retired_by_the_owner() {
+    use konsensus_api::handlers::payments::damaged;
+    const ROW: &str = "pay:owner:by-hand";
+    for field in ["result", "request"] {
+        let (store, pool) = sealed().await;
+        let mut names = Names::on(store).await;
+        names.next_invoice();
+        names.pay("by-hand").await;
+        names.fx.wallet.outgoing.lock().unwrap().clear();
+        let first = names.invoice.lock().unwrap().clone();
+        let hash = names.hash();
+        names.start_again(false).await;
+        names.forget_the_list().await;
+        damage(&pool, ROW, field).await;
+        names.next_invoice();
+        assert_eq!(names.pay("next").await.1["reason"], "payment_records_unreadable", "{field}");
+
+        let storage = names.fx.state.storage.clone();
+        let rows = damaged::list(storage.as_ref()).await.unwrap();
+        let [row] = rows.as_slice() else { panic!("{field}: {rows:?}") };
+        assert_eq!((row.operation_id.as_str(), row.created_at.is_some()), (ROW, true), "{field}");
+        let left = (field == "result").then_some((1_000, hash));
+        assert_eq!(row.amount_msat.zip(row.payment_hash.clone()), left, "{field}");
+        assert!(!damaged::retire(storage.as_ref(), "pay:owner:none").await.unwrap());
+        assert!(damaged::retire(storage.as_ref(), ROW).await.unwrap(), "{field}");
+        assert!(!damaged::retire(storage.as_ref(), ROW).await.unwrap(), "{field}: it is not damaged any more");
+        let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channel_open_operations WHERE operation_id LIKE 'retired:%:pay:owner:by-hand'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(kept, 1, "{field}: nothing is deleted");
+
+        // Without a restart.
+        let (status, body) = names.pay("next").await;
+        assert_eq!((status, names.fx.wallet.money()), (StatusCode::OK, 2), "{field}: {body}");
+        *names.invoice.lock().unwrap() = first;
+        let (status, body) = names.pay("by-hand").await;
+        assert_eq!((status, names.fx.wallet.money()), (StatusCode::CONFLICT, 2), "{field}: the same request: {body}");
+        if field == "result" {
+            assert_eq!(names.pay("again").await.1["reason"], "payment_invoice_used", "{field}");
+            assert_eq!(names.fx.wallet.money(), 2);
+        }
+    }
+}
+
+/// The list of the invoices from before is kept twice. One of them damaged stops
+/// nothing, and with both gone it is made again from the records themselves; only then
+/// does a damaged record stop the box once more, until the owner retires it.
+#[tokio::test]
+async fn a_damaged_list_of_earlier_invoices_is_written_again() {
+    for (damaged, row_too) in [(&LIST[..1], false), (&LIST[1..], false), (&LIST[..], false), (&LIST[..], true)] {
+        for field in ["request", "last_error"] {
+            let case = format!("{damaged:?} {field}, a payment record too: {row_too}");
+            let (store, pool) = sealed().await;
+            let mut names = Names::on(store).await;
+            for request in ["by-hand", "other"] {
+                names.fx.wallet.set(UNKNOWN);
+                names.next_invoice();
+                names.pay(request).await;
+                names.start_again(false).await;
+            }
+            let old = names.invoice.lock().unwrap().clone();
+            names.forget_the_list().await;
+            names.fx.wallet.outgoing.lock().unwrap().clear();
+            names.fx.wallet.set(SETTLE);
+            names.next_invoice();
+            assert_eq!(names.message(&id()).await.0, StatusCode::OK, "{case}: every record was read here");
+            for row in damaged {
+                damage(&pool, row, field).await;
+            }
+            if row_too {
+                damage(&pool, "pay:owner:by-hand", field).await;
+            }
+            names.start_again(true).await;
+            names.next_invoice();
+            let sent = names.fx.wallet.money();
+            if row_too {
+                let (_, body) = names.pay("next").await;
+                assert_eq!(body["reason"], "payment_records_unreadable", "{case}: {body}");
+                assert!(body["error"].as_str().unwrap().contains("pay:owner:by-hand"), "{case}: {body}");
+                let storage = names.fx.state.storage.clone();
+                assert!(konsensus_api::handlers::payments::damaged::retire(storage.as_ref(), "pay:owner:by-hand").await.unwrap());
+            }
+            let (status, body) = names.pay("next").await;
+            assert_eq!((status, names.fx.wallet.money()), (StatusCode::OK, sent + 1), "{case}: {body}");
+            for row in LIST {
+                let row = names.fx.state.storage.get_channel_open_operation(row).await.unwrap().unwrap();
+                let hashes: Vec<String> = serde_json::from_slice(&row.request).unwrap();
+                assert!(hashes.len() >= 2, "{case}: {hashes:?}");
+            }
+            *names.invoice.lock().unwrap() = old;
+            assert_eq!(names.pay("again").await.1["reason"], "payment_invoice_used", "{case}");
+            assert_eq!(names.fx.wallet.money(), sent + 1, "{case}");
+        }
+    }
+}
+
+/// The note of one paid invoice is damaged in the store. What the wallet knows of it
+/// is still told, it is not paid again, and no other invoice waits for it.
+#[tokio::test]
+async fn a_damaged_claim_is_put_aside_and_kept() {
+    for field in ["result", "last_error"] {
+        let (store, pool) = sealed().await;
+        let mut names = Names::on(store).await;
+        names.next_invoice();
+        assert_eq!(names.pay("by-hand").await.0, StatusCode::OK);
+        let (hash, first) = (names.hash(), names.invoice.lock().unwrap().clone());
+        damage(&pool, &format!("invoice:{hash}"), field).await;
+        names.start_again(true).await;
+        let (status, body) = names.fx.call("GET", &format!("/api/v1/payments/{hash}"), None, Some(&names.owner())).await;
+        assert_eq!((status, &body["status"]), (StatusCode::OK, &json!("Settled")), "{field}: {body}");
+        assert_eq!(names.pay("again").await.1["reason"], "payment_already_made", "{field}");
+        names.fx.wallet.outgoing.lock().unwrap().clear();
+        assert_eq!(names.pay("again").await.1["reason"], "payment_already_made", "{field}: its own row says so");
+        names.next_invoice();
+        assert_eq!(names.message(&id()).await.0, StatusCode::OK, "{field}: another invoice");
+        assert_eq!(names.fx.wallet.money(), 2, "{field}: {first:?}");
+        let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channel_open_operations WHERE operation_id LIKE 'retired:%'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(kept, 1, "{field}");
+    }
+}
+
+/// A paired app's message is the second try of an invoice, and its answer is lost. By
+/// the blocks it ends too: its budget counts all of it as spent and holds nothing any
+/// more. If the wallet learns of it after all, the message goes out.
+#[tokio::test]
+async fn a_message_nobody_can_tell_the_end_of_frees_its_budget() {
+    let mut names = Names::new().await;
+    let blocks = Arc::new(Blocks::default());
+    names.fx.state = Arc::new(AppState { chain: blocks.clone(), ..(*names.fx.state).clone() });
+    let token = names.fx.grant(None, GrantTerms::new(100_000)).await;
+    names.next_invoice();
+    names.fx.wallet.set(FAILED);
+    names.pay("by-hand").await;
+    names.fx.wallet.set(UNKNOWN);
+    let operation = id();
+    let body = json!({"recipient": names.fx.peer.to_hex(), "kind": 0, "plaintext": "hello", "operation_id": operation, "max_total_msat": 9_000, "wait_ack_ms": 0});
+    let (_, sent) = names.fx.call("POST", "/api/v1/messages/compose", Some(body), Some(&token)).await;
+    assert_eq!(names.fx.wallet.money(), 2, "{sent}");
+    // The wallet names the first failure from now on.
+    names.fx.wallet.set(FAILED);
+    for (passed, over) in [(0, false), (2_015, false), (2_016, true), (2_017, true)] {
+        blocks.0.store(passed, Ordering::SeqCst);
+        konsensus_api::handlers::messages::reconcile_operations(&names.fx.state).await.unwrap();
+        let op = names.fx.state.storage.get_outbox_operation(&operation).await.unwrap().unwrap();
+        assert_eq!(op.state, "payment_unknown", "{passed} blocks");
+        assert_eq!(op.last_error.as_deref().is_some_and(|e| e.contains("counts as spent")), over, "{passed} blocks: {op:?}");
+        let budget = names.fx.service.reload_from_disk().unwrap().grants[0].budget.clone().unwrap();
+        assert_eq!(budget.pending.is_empty(), over, "{passed} blocks: {budget:?}");
+        assert_eq!(budget.used_msat, 1_000, "{passed} blocks");
+    }
+    names.fx.wallet.set(SETTLE);
+    names.fx.wallet.recover_preimage.store(true, Ordering::SeqCst);
+    konsensus_api::handlers::messages::reconcile_operations(&names.fx.state).await.unwrap();
+    let op = names.fx.state.storage.get_outbox_operation(&operation).await.unwrap().unwrap();
+    assert_ne!(op.state, "payment_unknown", "{op:?}");
+    assert_eq!(names.fx.service.reload_from_disk().unwrap().grants[0].budget.clone().unwrap().used_msat, 1_000);
+    assert_eq!(names.fx.wallet.money(), 2);
 }
 
 /// Once all files could be read, every admission and gift has a claim, and what the
@@ -496,7 +691,7 @@ async fn a_file_that_goes_bad_later_stops_no_payment() {
         assert_eq!(names.fx.wallet.money(), 1);
         let (admitted, admission) = (names.hash(), names.invoice.lock().unwrap().clone());
         names.start_again(false).await;
-        names.fx.state.storage.delete_pending_channel_open_operation("invoices:read-from-before").await.unwrap();
+        names.forget_the_list().await;
         names.fx.wallet.outgoing.lock().unwrap().clear();
         names.fx.wallet.set(SETTLE);
         names.connect(names.fx.peer);

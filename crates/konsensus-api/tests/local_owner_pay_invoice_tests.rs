@@ -1230,6 +1230,35 @@ async fn an_approved_payment_nobody_can_tell_the_end_of_ends_as_unknown() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// The box's own note of an invoice is damaged. The wallet is asked all the same: a
+/// payment that settled is told as settled, and one that is said to have failed, which
+/// may be an earlier one, ends as unknown by the blocks instead of holding back every
+/// approval for good. No other invoice waits for it.
+#[tokio::test]
+async fn a_damaged_note_of_an_invoice_holds_back_that_invoice_only() {
+    for (end, told) in [(PaymentStatus::Settled, "settled"), (PaymentStatus::Failed, "unknown")] {
+        let mut home = Home::new().await;
+        home.wallet.set(Mode::Held);
+        let (op, ..) = home.pay(PRICE, 0).await;
+        let hash = op["payment"]["payment_hash"].as_str().unwrap().to_owned();
+        let storage = home.mac.state.storage.clone();
+        let claim = storage.get_channel_open_operation(&format!("invoice:{hash}")).await.unwrap().unwrap();
+        assert!(storage.record_channel_open_outcome(&claim, "pending", Some(b"half"), None).await.unwrap());
+        home.restart();
+        home.still_open(&op, "on its way").await;
+        home.wallet.finish(end);
+        home.wallet.set(Mode::Settles);
+        if told == "unknown" {
+            home.still_open(&op, "not said to have failed").await;
+            home.tip.store(TIP + 2_016, Ordering::SeqCst);
+        }
+        assert_eq!(home.read(&op).await["status"], told);
+        let (_, status, body) = home.pay(1_000, 0).await;
+        assert_eq!(status, StatusCode::OK, "{told}: another invoice: {body}");
+        assert_eq!(home.wallet.sent(), 2);
+    }
+}
+
 /// The same for `/payments/pay`: a second try of a failed invoice whose answer is
 /// lost ends as unknown by the blocks, for whoever repeats the request or asks by
 /// the hash. The invoice stays used, and a late settlement is still told.
@@ -1288,6 +1317,7 @@ async fn a_second_try_nobody_can_tell_the_end_of_ends_as_unknown() {
         home.restart();
         home.tip.store(0, Ordering::SeqCst);
         assert_eq!(home.owner_pays(&invoice, "second").await.1["status"], "unknown");
+        assert_eq!(shown(&home.mac.state, home.owner()).await, said("Unknown"), "whoever asks by the hash too");
         home.owner_refused(&invoice, "third", "payment_invoice_used").await;
         assert_eq!(home.wallet.sent(), 2);
         // The first one failed, and still says so.

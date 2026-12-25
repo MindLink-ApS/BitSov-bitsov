@@ -559,6 +559,10 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
     async fn list_direct_payment_operations(&self) -> Result<crate::DirectPayments, StorageError> {
         let stored = self.inner.list_direct_payment_operations().await?;
         let mut read = crate::DirectPayments { unreadable: stored.unreadable, ..Default::default() };
+        for damaged in &mut read.unreadable {
+            let request = damaged.request.take();
+            damaged.request = request.and_then(|r| self.decrypt("channel_open_operations", "request", &damaged.operation_id, &r).ok());
+        }
         for mut op in stored.rows {
             let field = |name, value: &[u8]| self.decrypt("channel_open_operations", name, &op.operation_id, value);
             let request = field("request", &op.request);
@@ -568,7 +572,11 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
                     (op.request, op.result) = (request, result);
                     read.rows.push(op);
                 }
-                _ => read.unreadable.push(op.operation_id),
+                (request, _) => read.unreadable.push(crate::DamagedRow {
+                    operation_id: op.operation_id,
+                    created_at: Some(op.created_at),
+                    request: request.ok(),
+                }),
             }
         }
         Ok(read)
@@ -592,6 +600,13 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
             }
         }
         Ok(rows)
+    }
+    async fn retire_channel_open_operation(&self, kept_as: &str, tombstone: &crate::ChannelOpenOperation) -> Result<bool, StorageError> {
+        let id = &tombstone.operation_id;
+        let mut encrypted = tombstone.clone();
+        encrypted.request = self.encrypt("channel_open_operations", "request", id, &tombstone.request)?;
+        encrypted.result = tombstone.result.as_deref().map(|r| self.encrypt("channel_open_operations", "result", id, r)).transpose()?;
+        self.inner.retire_channel_open_operation(kept_as, &encrypted).await
     }
     async fn delete_pending_channel_open_operation(&self, id: &str) -> Result<bool, StorageError> {
         self.inner.delete_pending_channel_open_operation(id).await

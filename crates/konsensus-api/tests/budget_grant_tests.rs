@@ -243,7 +243,8 @@ impl LightningProvider for Wallet {
             .and_then(|i| i.amount_milli_satoshis())
             .unwrap_or(0);
         let invoice = bolt11.parse::<lightning_invoice::Bolt11Invoice>().ok();
-        if let Some(invoice) = &invoice {
+        // What it did not take on it does not know.
+        if let Some(invoice) = invoice.as_ref().filter(|_| self.mode.load(Ordering::SeqCst) != NOT_DISPATCHED) {
             self.outgoing
                 .lock()
                 .unwrap()

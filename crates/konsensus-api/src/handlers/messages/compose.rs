@@ -3476,7 +3476,14 @@ async fn reconcile_admission_budget(
     let Some(attempt) = super::admission_journal::load(state, peer)? else { return Ok(()); };
     let Some(original) = &attempt.original_reservation else { return Ok(()); };
     if Some(original) == current || attempt.message_may_have_dispatched { return Ok(()); }
-    let Ok(details) = once::status(state, &attempt.payment_hash, once::Payer::Admission(None)).await else { return Ok(()); };
+    let details = match once::status(state, &attempt.payment_hash, once::Payer::Admission(None)).await {
+        Ok(once::Told::Is(details)) => details,
+        Ok(once::Told::Unknown) => {
+            if let Some(service) = &state.pairing { service.resolve_spend_long_over(original).map_err(|e| ApiError::Internal(e.to_string()))?; }
+            return Ok(());
+        }
+        Err(_) => return Ok(()),
+    };
     if details.payment_hash != attempt.payment_hash || details.amount_msat != attempt.amount_msat
         || details.direction != PaymentDirection::Outgoing { return Ok(()); }
     let actual = match details.status {
@@ -3673,7 +3680,23 @@ async fn first_contact_admission_at(
             );
             let updates = SettlementUpdates::subscribe(state.lightning.as_ref());
             match once::status(state, &payment_hash, once::Payer::Admission(None)).await {
-                Ok(details) if details.status == PaymentStatus::Settled => {
+                Ok(once::Told::Unknown) => {
+                    // It may have been paid, so it counts as spent. No proof of it
+                    // will ever come, so the next send pays a new admission.
+                    if let Some(attempt) = super::admission_journal::load(state, peer_id)? {
+                        if let (Some(service), Some(original)) = (&state.pairing, &attempt.original_reservation) {
+                            service.resolve_spend_long_over(original).map_err(|e| ApiError::Internal(e.to_string()))?;
+                        }
+                    }
+                    super::admission_journal::clear(state, peer_id)?;
+                    charge.reserved_msat = 0;
+                    lock_admission_ledger(state).clear_tracked(peer_id, &payment_hash);
+                    return Err(ApiError::Lightning(format!(
+                        "nobody can tell any more whether an earlier admission payment to {peer_id} arrived; it \
+                         counts as spent. Nothing was paid now. Send again to pay a new admission"
+                    )));
+                }
+                Ok(once::Told::Is(details)) if details.status == PaymentStatus::Settled => {
                     lock_admission_ledger(state).promote_to_inflight(
                         *peer_id,
                         payment_hash.clone(),
@@ -3686,7 +3709,7 @@ async fn first_contact_admission_at(
                     deliver_settled_admission(state, peer_id, settled).await?;
                     return Ok(());
                 }
-                Ok(details)
+                Ok(once::Told::Is(details))
                     if matches!(
                         details.status,
                         PaymentStatus::Pending | PaymentStatus::InFlight
@@ -3717,7 +3740,7 @@ async fn first_contact_admission_at(
                     deliver_settled_admission(state, peer_id, settled).await?;
                     return Ok(());
                 }
-                Ok(details) => {
+                Ok(once::Told::Is(details)) => {
                     if details.payment_hash != payment_hash
                         || details.amount_msat != amount_msat
                         || details.direction != PaymentDirection::Outgoing
