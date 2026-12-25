@@ -207,6 +207,10 @@ struct Recovery {
     /// Reporting only; independent of per-attempt budget fee reconciliation.
     #[serde(default)]
     admission_fee_paid_msat: Option<u64>,
+    /// Every settled first-contact admission, all-in, summed per payment as
+    /// `readmission_spent_msat` is.
+    #[serde(default)]
+    admission_spent_msat: u64,
     /// Reporting only; old records with re-admission have unknown fees.
     #[serde(default)]
     readmission_fee_paid_msat: Option<u64>,
@@ -1309,13 +1313,9 @@ fn spent_all_in(state: &AppState, op: &OutboxOperation, data: &Recovery, max_rou
             .and_then(|details| crate::handlers::payments::fee_paid_msat(&state.lightning_backend, details))
             .unwrap_or_else(|| data.fee_ceiling_msat.min(ceiling(message)))
     };
-    let admission_fee = if data.admission_msat == 0 { 0 } else {
-        data.admission_fee_paid_msat.unwrap_or_else(|| ceiling(data.admission_msat))
-    };
     message
         .saturating_add(message_fee)
-        .saturating_add(data.admission_msat)
-        .saturating_add(admission_fee)
+        .saturating_add(admission_spent(state, data, max_routing_fee_msat))
         .saturating_add(readmission_spent(state, op, data))
         // An admission still in flight counts at its most: amount and ceiling.
         .saturating_add(if data.admission_pending {
@@ -1323,6 +1323,16 @@ fn spent_all_in(state: &AppState, op: &OutboxOperation, data: &Recovery, max_rou
         } else {
             0
         })
+}
+
+/// What this operation paid for first-contact admission, all-in, as
+/// [`readmission_spent`].
+fn admission_spent(state: &AppState, data: &Recovery, max_routing_fee_msat: Option<u64>) -> u64 {
+    if data.admission_spent_msat >= data.admission_msat {
+        return data.admission_spent_msat;
+    }
+    data.admission_msat.saturating_add(data.admission_fee_paid_msat.unwrap_or_else(||
+        state.lightning.routing_fee_policy().ceiling(data.admission_msat, max_routing_fee_msat)))
 }
 
 /// What this operation paid for re-admission, all-in: summed per payment, at the
@@ -2330,6 +2340,9 @@ fn record_admission_outcome(state: &AppState, op: &mut OutboxOperation, data: &m
         }
     } else {
         if principal > 0 {
+            data.admission_spent_msat = admission_spent(state, data, None)
+                .saturating_add(principal)
+                .saturating_add(crate::handlers::payments::fee_paid_msat(backend, details).unwrap_or(data.admission_fee_ceiling_msat));
             let prior = if data.admission_msat == 0 { Some(0) } else { data.admission_fee_paid_msat };
             data.admission_fee_paid_msat = prior.and_then(|a| crate::handlers::payments::fee_paid_msat(backend, details).and_then(|b| a.checked_add(b)));
         }

@@ -622,6 +622,23 @@ async fn a_paid_message_is_sent_again_on_an_admitted_connection_for_free() {
     net.assert_resent(&body);
 }
 
+/// The routing fee of an earlier entry fee counts at the ceiling it was paid
+/// under, also after a retry that names a lower one.
+#[tokio::test]
+async fn a_lower_routing_ceiling_on_a_retry_does_not_lower_what_is_already_paid() {
+    let net = net_with(80_000, true).await;
+    let operation_id = new_id();
+    *net.greedy.refuse_next.lock().unwrap() = Some("busy");
+    let (_, body) = net.chat(&operation_id, Some(100_000)).await;
+    assert_eq!(net.spent().await, 80_000, "{body}");
+    for attempt in 1..=2 {
+        let caps = serde_json::json!({ "max_total_msat": 85_999, "max_routing_fee_msat": 0 });
+        let (status, body) = net.chat_under(&operation_id, caps).await;
+        assert_eq!((status, net.spent().await), (409, 80_000), "retry {attempt}: {body}");
+        assert_eq!((&body["already_paid_msat"], &body["required_msat"]), (&85_000.into(), &86_000.into()), "{body}");
+    }
+}
+
 /// The entry fee of a first contact is paid, but its proof does not get there, so
 /// no session opens. The retry's refusals say what is paid and what is needed.
 #[tokio::test]
