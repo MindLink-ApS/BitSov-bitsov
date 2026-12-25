@@ -8,9 +8,9 @@ pub use journal::{
     ensure_normal_start, ensure_recovery_root, ensure_verification_store, initialize, status, Job,
     JournalState, Report, Status, Verification,
 };
-pub use last_test::LastTest;
 use konsensus_chain::recovery::{ChainTransaction, RecoveryChain};
 use konsensus_recovery::{BackupIndex, FoundOutput, RecoveryError, RecoveryKeys, RecoveryScript};
+pub use last_test::LastTest;
 use std::borrow::Cow;
 pub use wallet::{
     onchain_money, show_restored_coins, Leaving, OnchainMoney, Send, TooSmall, RESTORED_WALLET_GAP,
@@ -72,6 +72,19 @@ pub enum Fate {
     Unknown(String),
 }
 
+fn at_depth(depth: u32) -> Fate {
+    match depth {
+        FINAL_CONFIRMATIONS.. => Fate::Final,
+        depth => Fate::Confirming(depth),
+    }
+}
+fn first_output(tx: &bitcoin::Transaction) -> FoundOutput {
+    FoundOutput {
+        outpoint: OutPoint::new(tx.compute_txid(), 0),
+        txout: tx.output[0].clone(),
+        confirmations: 0,
+    }
+}
 /// Broadcasts exactly this transaction while its inputs are unspent; nothing
 /// else here ever spends them. `was_final`: it had six confirmations before.
 async fn settle(
@@ -82,15 +95,7 @@ async fn settle(
 ) -> Result<Fate> {
     use konsensus_core::traits::chain::ChainError;
     let tx = sweep.tx()?;
-    let own = FoundOutput {
-        outpoint: OutPoint::new(tx.compute_txid(), 0),
-        txout: tx.output[0].clone(),
-        confirmations: 0,
-    };
-    let at_depth = |depth| match depth {
-        FINAL_CONFIRMATIONS.. => Fate::Final,
-        depth => Fate::Confirming(depth),
-    };
+    let own = first_output(&tx);
     let seen = |current: ChainTransaction| -> Result<Fate> {
         match current {
             current if current.transaction != tx => {
@@ -139,6 +144,35 @@ async fn settle(
         None if was_final => Fate::Final,
         None => Fate::Unseen,
     })
+}
+
+/// As [`settle`], for a transaction that took the place of `replaced`: the same
+/// coins at a higher fee, because no source had taken them. One of all of them at
+/// most can arrive, and that can still be an older one. The number says which.
+async fn settle_versions(
+    chain: &dyn RecoveryChain,
+    sweep: &Sweep,
+    replaced: &[Sweep],
+    inputs: &[FoundOutput],
+    was_final: bool,
+) -> Result<(Option<usize>, Fate)> {
+    let fate = settle(chain, sweep, inputs, was_final).await;
+    if !matches!(fate, Ok(Fate::Final | Fate::Confirming(_))) {
+        for (version, older) in replaced.iter().enumerate() {
+            if let Some(depth) = depth_of(chain, &older.tx()?).await {
+                return Ok((Some(version), at_depth(depth)));
+            }
+        }
+    }
+    Ok((None, fate?))
+}
+/// Confirmations of exactly this transaction, if the source shows it.
+async fn depth_of(chain: &dyn RecoveryChain, tx: &bitcoin::Transaction) -> Option<u32> {
+    let own = first_output(tx);
+    match chain.transaction_of(&own).await {
+        Ok(Some(found)) if found.transaction == *tx => Some(found.confirmations),
+        _ => chain.unspent_depth(&own).await.ok().flatten(),
+    }
 }
 
 /// A transaction the owner has approved, and where it is now.
@@ -237,6 +271,9 @@ impl Job {
             return Ok(Progress::Complete);
         }
         if let Some(progress) = self.resume_sweeps(chain).await? {
+            if let Some((sweep, inputs)) = self.pay_more(keys, &progress)? {
+                return Ok(Progress::SweepPreview { sweep, inputs });
+            }
             // It can wait for a long time, perhaps for ever. What other partners
             // have closed is offered meanwhile, as soon as it is in a block.
             if self.look_meanwhile(&progress) {
@@ -369,6 +406,32 @@ impl Job {
         (self.waiting_looks - u32::from(!sent)).is_multiple_of(NARROW_LOOKS + 1)
     }
 
+    /// The refused sweep again: the same coins to the same address, at the fee rate
+    /// of this run. `None`: nothing was refused, or that would not pay more.
+    pub fn pay_more(
+        &self,
+        keys: &RecoveryKeys,
+        progress: &Progress,
+    ) -> Result<Option<(Sweep, Vec<FoundOutput>)>> {
+        let Progress::Refused { txid, .. } = progress else {
+            return Ok(None);
+        };
+        for saved in self.sweeps() {
+            if saved.sweep.txid()? != *txid {
+                continue;
+            }
+            return match self.sweep_of(keys, &saved.inputs) {
+                Ok(sweep) if sweep.fee_sats > saved.sweep.fee_sats => {
+                    Ok(Some((sweep, saved.inputs.clone())))
+                }
+                Ok(_) => Ok(None),
+                Err(error) if costs_more(error.as_ref()) => Ok(None),
+                Err(error) => Err(error),
+            };
+        }
+        Ok(None)
+    }
+
     /// Whether the chain source would take this sweep now. Asked before the owner
     /// types anything: once approved, its coins belong to exactly this transaction.
     pub async fn refusal(
@@ -426,9 +489,10 @@ impl Job {
         self.unseen.clear();
         // Every saved transaction is rechecked on the current chain after restart.
         for (i, saved) in self.sweeps().to_vec().iter().enumerate() {
-            let txid = saved.sweep.txid()?;
-            match settle(chain, &saved.sweep, &saved.inputs, saved.was_final).await? {
-                Fate::Final => self.mark_final(i)?,
+            let (version, fate) = saved.settle(chain).await?;
+            let txid = saved.version(version).txid()?;
+            match fate {
+                Fate::Final => self.mark_final(i, version)?,
                 // The others go on meanwhile.
                 Fate::WaitsFor(parent) => waits = Some(Progress::WaitsFor { txid, parent }),
                 // The rest is not held back by a look into the past.
@@ -521,7 +585,8 @@ impl Job {
     }
 
     /// What the owner typed is exactly this transaction: these inputs, all of
-    /// their value, one address. No input was ever approved before.
+    /// their value, one address. No input was approved before, unless this pays more
+    /// for just the coins of one transaction that the chain source does not take.
     async fn check_consent(
         &self,
         chain: &dyn RecoveryChain,
@@ -531,7 +596,9 @@ impl Job {
     ) -> Result<()> {
         sweep.validate(plan)?;
         let tx = sweep.tx()?;
-        if inputs.iter().any(|input| self.is_approved_input(input)) {
+        if inputs.iter().any(|input| self.is_approved_input(input))
+            && !self.may_replace(chain, plan, sweep, inputs).await?
+        {
             return Err("sweep input already authorized; resume the saved transaction".into());
         }
         if inputs.is_empty()

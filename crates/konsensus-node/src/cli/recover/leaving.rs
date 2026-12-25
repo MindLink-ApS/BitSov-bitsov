@@ -43,6 +43,7 @@ pub(super) async fn run(
     }
     println!("Looking for all on-chain money of these words, closed channels included. On a real network this usually takes some minutes, on a small computer up to half an hour.");
     let mut told = std::collections::HashMap::new();
+    let mut passes = 0;
     loop {
         let reading = StillReading::chain();
         let (step, approved) = job
@@ -52,7 +53,12 @@ pub(super) async fn run(
         drop(reading);
         tell(&approved, &mut told);
         match step {
-            Leaving::Waiting => {}
+            Leaving::Waiting => {
+                if passes % SAY_AGAIN == 0 {
+                    println!("{}", waits_for(&approved));
+                }
+                passes += 1;
+            }
             Leaving::Unconfirmed { sats } => println!("{sats} sats are on their way to this box and not in a block yet. Waiting for them."),
             Leaving::Preview { sends, too_small, later } => {
                 if let Some(text) = comes_later(later) {
@@ -63,6 +69,9 @@ pub(super) async fn run(
                     let fee = send.sweep.fee_sats;
                     let total = amount + fee;
                     let txid = send.sweep.txid().map_err(anyhow::Error::msg)?;
+                    if let Some(text) = instead(&job, &send.inputs)? {
+                        println!("{text}");
+                    }
                     println!("{} here: {total} sats in {} coin(s) on {}.\nYou receive {amount} sats at {}.\nFee {fee} sats, {:.1} % of it, at {} sat/vB.\nTransaction {txid}", if send.channel_money { "Money of closed channels" } else { "On-chain money" }, send.inputs.len(), to.network, to.destination, fee as f64 * 100.0 / total as f64, to.fee_rate_sat_vb);
                     ensure_taken(&job, chain.as_ref(), &send.sweep).await?;
                     crate::move_home_cmd::owner_confirm(&format!("SEND {amount} FEE {fee} TO {}", to.destination))
@@ -111,6 +120,20 @@ fn comes_later((coins, sats): (usize, u64)) -> Option<String> {
     (coins > 0).then(|| format!("This is NOT everything yet. Only the 1,000 largest coins go now, because a larger transaction is not passed on. {sats} sats in {coins} more coin(s) stay here for now. They are offered after these have arrived; if you stop before that, run the same command again."))
 }
 
+/// A pass takes half a minute or more: about every ten minutes.
+const SAY_AGAIN: u32 = 20;
+fn waits_for(approved: &[Approved]) -> String {
+    let open = approved
+        .iter()
+        .filter(|a| !matches!(a.fate, Fate::Final | Fate::Unseen));
+    let ids: Vec<_> = open.map(|a| a.txid.as_str()).collect();
+    format!(
+        "Waiting for {} approved transaction(s) to have 6 confirmations: {}. You may stop with Ctrl-C and run the same command again.",
+        ids.len(),
+        ids.join(", ")
+    )
+}
+
 /// One true line for each approved transaction, again when it changes.
 fn tell(approved: &[Approved], told: &mut std::collections::HashMap<String, Fate>) {
     for a in approved {
@@ -128,7 +151,7 @@ fn line(a: &Approved) -> String {
         Fate::Final => format!("{what}: arrived, 6 confirmations or more."),
         Fate::Confirming(n) => format!("{what}: sent, {n}/6 confirmations."),
         Fate::WaitsFor(id) => format!("{what}: approved and saved, NOT sent yet. It spends money of transaction {id}, which is in no block now. It is sent as soon as that is in a block."),
-        Fate::Refused(reason) => format!("{what}: approved and saved, NOT sent: the chain source did not take it ({reason}). It is tried again every 30 seconds while this runs, and when you run this again. If its fee is too low for now, that can last until fees fall. Its coins are untouched. {PAY_MORE}."),
+        Fate::Refused(reason) => format!("{what}: approved and saved, NOT sent: the chain source did not take it ({reason}). It is tried again every 30 seconds while this runs, and when you run this again. If its fee is too low for now, that can last until fees fall. Its coins are untouched, and it does not hold back other money. {}.", if a.leaves_box { PAY_MORE } else { "To pay more, run `konsensus recover --confirm` as before, without --send-everything-to, with a higher --fee-rate" }),
         Fate::Unseen => format!("{what}: its coins are spent, but this chain source does not show the transaction. Either it arrived long ago and was spent on from there, or another copy of these words spent the coins. Look in the wallet at that address. It is never sent a second time. If another copy spent only some of the coins, the others can be sent after restoring the words into a new directory."),
         Fate::Unknown(reason) => format!("{what}: approved and saved, but the chain source gave no answer about it ({reason}). It is NOT known whether it was sent. It is asked again."),
     }
@@ -281,6 +304,16 @@ mod tests {
             assert_eq!(text.contains("NOT sent"), !sent, "{text}");
             assert!(!text.contains("othing else"), "{text}");
         }
+        assert!(say(Fate::Refused("fee".into())).contains("higher --fee-rate"));
+        let open = [Fate::Final, Fate::Confirming(2)].map(|fate| Approved {
+            txid: format!("{fate:?}"),
+            sats: 1,
+            destination: String::new(),
+            leaves_box: true,
+            fate,
+        });
+        let text = waits_for(&open);
+        assert!(text.contains("1 approved transaction(s)") && text.contains("Confirming(2)"));
         assert!(say(Fate::Unknown("timeout".into())).contains("NOT known"));
         assert!(say(Fate::Unseen).contains("another copy of these words"));
     }

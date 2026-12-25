@@ -26,6 +26,35 @@ pub(super) struct SavedSweep {
     /// when its output is spent on, and that is then no reason for doubt.
     #[serde(default)]
     pub was_final: bool,
+    /// Older versions with a lower fee, approved and never taken by a source. They
+    /// spend the same coins, so one of all of them at most can arrive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced: Vec<Sweep>,
+}
+impl SavedSweep {
+    pub async fn settle(&self, chain: &dyn RecoveryChain) -> Result<(Option<usize>, Fate)> {
+        settle_versions(
+            chain,
+            &self.sweep,
+            &self.replaced,
+            &self.inputs,
+            self.was_final,
+        )
+        .await
+    }
+    /// `None`: the newest.
+    pub fn version(&self, version: Option<usize>) -> &Sweep {
+        version.map_or(&self.sweep, |i| &self.replaced[i])
+    }
+}
+/// The older version that arrived is the one that counts from now on.
+fn arrived(sweep: &mut Sweep, replaced: &mut [Sweep], version: Option<usize>) {
+    if let Some(i) = version {
+        std::mem::swap(sweep, &mut replaced[i]);
+    }
+}
+fn same_coins(a: &[FoundOutput], b: &[FoundOutput]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.outpoint == b.outpoint)
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +82,8 @@ struct SavedLeaving {
     /// As in `SavedSweep`.
     #[serde(default)]
     was_final: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replaced: Vec<Sweep>,
 }
 /// What the owner has approved so far.
 pub struct Sent {
@@ -241,10 +272,14 @@ impl Job {
                 .into());
             }
             for s in &r.sweeps {
-                s.sweep.validate(&plan)?;
+                for sweep in s.replaced.iter().chain([&s.sweep]) {
+                    sweep.validate(&plan)?;
+                }
             }
             for s in &r.leaving {
-                s.sweep.validate(&s.to)?;
+                for sweep in s.replaced.iter().chain([&s.sweep]) {
+                    sweep.validate(&s.to)?;
+                }
             }
             // The end of a recovery looked at each of these, also in a release that
             // did not write it here.
@@ -290,16 +325,23 @@ impl Job {
     pub async fn settle_approved(&mut self, chain: &dyn RecoveryChain) -> Result<Vec<Approved>> {
         self.check()?;
         let r = self.recovery().clone();
-        let sweeps = r
-            .sweeps
-            .iter()
-            .map(|s| (false, &r.plan, &s.sweep, &s.inputs, s.was_final));
+        let sweeps = r.sweeps.iter().map(|s| {
+            (
+                false,
+                &r.plan,
+                &s.sweep,
+                &s.replaced,
+                &s.inputs,
+                s.was_final,
+            )
+        });
         let sends = r
             .leaving
             .iter()
-            .map(|s| (true, &s.to, &s.sweep, &s.inputs, s.was_final));
+            .map(|s| (true, &s.to, &s.sweep, &s.replaced, &s.inputs, s.was_final));
         let mut approved: Vec<Approved> = Vec::new();
-        for (leaves_box, plan, sweep, inputs, was_final) in sweeps.chain(sends) {
+        let mut versions = Vec::new();
+        for (leaves_box, plan, sweep, replaced, inputs, was_final) in sweeps.chain(sends) {
             // Channel money swept to this box can be the coin of a later send.
             let parent = inputs
                 .iter()
@@ -310,11 +352,14 @@ impl Job {
                             && !matches!(a.fate, Fate::Final | Fate::Unseen | Fate::Confirming(1..))
                     })
                 });
-            let fate = match settle(chain, sweep, inputs, was_final).await {
-                Ok(Fate::Unseen) => parent.map_or(Fate::Unseen, Fate::WaitsFor),
-                Ok(fate) => fate,
-                Err(error) => Fate::Unknown(error.to_string()),
+            let settled = settle_versions(chain, sweep, replaced, inputs, was_final).await;
+            let (version, fate) = match settled {
+                Ok((None, Fate::Unseen)) => (None, parent.map_or(Fate::Unseen, Fate::WaitsFor)),
+                Ok(settled) => settled,
+                Err(error) => (None, Fate::Unknown(error.to_string())),
             };
+            let sweep = version.map_or(sweep, |i| &replaced[i]);
+            versions.push(version);
             approved.push(Approved {
                 txid: sweep.txid()?,
                 sats: sweep.validate(plan)?,
@@ -326,15 +371,21 @@ impl Job {
         let last = |i: usize| approved[i].fate == Fate::Final;
         let mut next = self.journal.clone();
         let saved = next.recovery.as_mut().ok_or("missing recovery")?;
-        let flags = saved
+        let sweeps = saved
             .sweeps
             .iter_mut()
-            .map(|s| &mut s.was_final)
-            .chain(saved.leaving.iter_mut().map(|s| &mut s.was_final));
+            .map(|s| (&mut s.was_final, &mut s.sweep, &mut s.replaced));
+        let sends = saved
+            .leaving
+            .iter_mut()
+            .map(|s| (&mut s.was_final, &mut s.sweep, &mut s.replaced));
         let mut changed = false;
-        for (i, flag) in flags.enumerate() {
-            changed |= last(i) && !*flag;
-            *flag |= last(i);
+        for (i, (flag, sweep, replaced)) in sweeps.chain(sends).enumerate() {
+            if last(i) {
+                changed |= !*flag || versions[i].is_some();
+                *flag = true;
+                arrived(sweep, replaced, versions[i]);
+            }
         }
         if changed {
             self.save(next)?;
@@ -342,14 +393,55 @@ impl Job {
         Ok(approved)
     }
     /// Six confirmations of this one sweep have just been seen.
-    pub(super) fn mark_final(&mut self, sweep: usize) -> Result<()> {
-        if self.sweeps()[sweep].was_final {
+    pub(super) fn mark_final(&mut self, sweep: usize, version: Option<usize>) -> Result<()> {
+        if self.sweeps()[sweep].was_final && version.is_none() {
             return Ok(());
         }
         let mut next = self.journal.clone();
         let r = next.recovery.as_mut().ok_or("missing recovery")?;
-        r.sweeps[sweep].was_final = true;
+        let saved = &mut r.sweeps[sweep];
+        saved.was_final = true;
+        arrived(&mut saved.sweep, &mut saved.replaced, version);
         self.save(next)
+    }
+    /// The approved transaction that spends exactly these coins, with its plan and
+    /// its older versions.
+    fn spends(&self, inputs: &[FoundOutput]) -> Option<(&Plan, &Sweep, &[Sweep], bool)> {
+        let r = self.recovery();
+        let sweeps = r.sweeps.iter();
+        let mut sweeps = sweeps.filter(|s| same_coins(&s.inputs, inputs));
+        let mut sends = r.leaving.iter().filter(|s| same_coins(&s.inputs, inputs));
+        let sweep = sweeps.next();
+        sweep
+            .map(|s| (&r.plan, &s.sweep, &s.replaced[..], s.was_final))
+            .or_else(|| {
+                let s = sends.next()?;
+                Some((&s.to, &s.sweep, &s.replaced[..], s.was_final))
+            })
+    }
+    /// What a preview of these coins would take the place of.
+    pub fn instead_of(&self, inputs: &[FoundOutput]) -> Result<Option<String>> {
+        self.spends(inputs)
+            .map(|(_, sweep, _, _)| sweep.txid())
+            .transpose()
+    }
+    /// Only while the source refuses all versions so far, for a higher fee, and to
+    /// the same address.
+    pub(super) async fn may_replace(
+        &self,
+        chain: &dyn RecoveryChain,
+        plan: &Plan,
+        sweep: &Sweep,
+        inputs: &[FoundOutput],
+    ) -> Result<bool> {
+        let Some((to, old, replaced, was_final)) = self.spends(inputs) else {
+            return Ok(false);
+        };
+        if to.destination != plan.destination || sweep.fee_sats <= old.fee_sats {
+            return Ok(false);
+        }
+        let settled = settle_versions(chain, old, replaced, inputs, was_final).await?;
+        Ok(matches!(settled, (None, Fate::Refused(_))))
     }
     /// After [`Job::resume_sweeps`] on a completed recovery: sweeps whose coins are
     /// spent and that the chain source does not show. They arrived long ago and were
@@ -360,6 +452,21 @@ impl Job {
     /// Without a backup index nobody can say how many channels there were.
     pub fn knows_all_channels(&self) -> bool {
         !self.funding().is_empty()
+    }
+    /// Sends out of the box, in the order of [`Job::settle_approved`]: where each
+    /// goes, its fee, its coins, and whether they are channel money.
+    pub(super) fn leaving(&self) -> Vec<(Plan, u64, Vec<FoundOutput>, bool)> {
+        let saved = self.recovery().leaving.iter();
+        saved
+            .map(|s| {
+                (
+                    s.to.clone(),
+                    s.sweep.fee_sats,
+                    s.inputs.clone(),
+                    s.channel_money,
+                )
+            })
+            .collect()
     }
     pub(super) fn is_approved_input(&self, coin: &FoundOutput) -> bool {
         let r = self.recovery();
@@ -372,12 +479,19 @@ impl Job {
     pub(super) fn save_leaving(&mut self, to: &Plan, send: Send) -> Result<()> {
         let mut next = self.journal.clone();
         let r = next.recovery.as_mut().ok_or("missing recovery")?;
+        let mut saved = r.leaving.iter_mut();
+        if let Some(saved) = saved.find(|s| same_coins(&s.inputs, &send.inputs)) {
+            let old = std::mem::replace(&mut saved.sweep, send.sweep);
+            saved.replaced.push(old);
+            return self.save(next);
+        }
         r.leaving.push(SavedLeaving {
             to: to.clone(),
             sweep: send.sweep,
             inputs: send.inputs,
             channel_money: send.channel_money,
             was_final: false,
+            replaced: vec![],
         });
         self.save(next)
     }
@@ -510,10 +624,17 @@ impl Job {
                 r.closes.push(close);
             }
         }
+        let mut saved = r.sweeps.iter_mut();
+        if let Some(saved) = saved.find(|s| same_coins(&s.inputs, &inputs)) {
+            let old = std::mem::replace(&mut saved.sweep, sweep);
+            saved.replaced.push(old);
+            return self.save(next);
+        }
         r.sweeps.push(SavedSweep {
             sweep,
             inputs,
             was_final: false,
+            replaced: vec![],
         });
         self.save(next)
     }
@@ -604,14 +725,15 @@ impl Job {
             .map(|id| id.to_string())
             .collect();
         for saved in self.sweeps() {
-            let tx = saved.sweep.tx()?;
-            match settle(chain, &saved.sweep, &saved.inputs, saved.was_final).await? {
+            let (version, fate) = saved.settle(chain).await?;
+            let sweep = saved.version(version);
+            match fate {
                 Fate::Final => {}
                 Fate::Unseen => return Err("sweep missing".into()),
                 _ => return Err("sweep reorged; recovery remains open".into()),
             }
-            report.sweep_txids.push(tx.compute_txid().to_string());
-            report.recovered_sats += saved.sweep.validate(self.plan())?;
+            report.sweep_txids.push(sweep.txid()?);
+            report.recovered_sats += sweep.validate(self.plan())?;
             report
                 .closing_txids
                 .extend(saved.inputs.iter().map(|o| o.outpoint.txid.to_string()));

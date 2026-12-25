@@ -368,12 +368,18 @@ impl Job {
             return Err(format!("the chain source gave no answer about any approved transaction ({first}). It is not known whether they were sent. Run the same command again: it never sends a second one for the same coins").into());
         }
         let open = |a: &&Approved| !matches!(a.fate, Fate::Final | Fate::Unseen);
+        let refused = |a: &Approved| a.leaves_box && matches!(a.fate, Fate::Refused(_));
         // A sweep of the recovery spends none of these coins and does not hold
-        // them back. A send out of the box is followed to its end first.
-        let channel_money = approved.iter().filter(open).any(|a| !a.leaves_box);
-        if approved.iter().filter(open).any(|a| a.leaves_box) {
+        // them back, nor does a send that no source takes. A send that is on its way
+        // is followed to its end first.
+        if approved
+            .iter()
+            .filter(open)
+            .any(|a| a.leaves_box && !refused(a))
+        {
             return Ok((Leaving::Waiting, approved));
         }
+        let waits = approved.iter().any(|a| open(&a));
         let mut keys = WalletKeys::new(seed, network, FIRST_ADDRESSES)?;
         let coins = loop {
             let scripts = [&keys.scripts[..], channel_keys.scripts()].concat();
@@ -446,6 +452,34 @@ impl Job {
                 Err(error) => return Err(error),
             }
         }
+        // The same coins at the rate of this run, where that is more.
+        let saved = approved.iter().filter(|a| a.leaves_box).zip(self.leaving());
+        for (_, (old, fee, coins, channel_money)) in saved.filter(|(a, _)| refused(a)) {
+            if old.destination != to.destination {
+                continue;
+            }
+            let sweep = if channel_money {
+                channel_keys
+                    .build_sweep(&coins, to.address()?.script_pubkey(), rate(to)?)
+                    .map(|signed| Sweep {
+                        transaction: bitcoin::consensus::encode::serialize_hex(&signed.transaction),
+                        fee_sats: signed.fee.to_sat(),
+                    })
+                    .map_err(Into::into)
+            } else {
+                keys.sign_all(&coins, to)
+            };
+            match sweep {
+                Ok(sweep) if sweep.fee_sats > fee => sends.push(Send {
+                    sweep,
+                    inputs: coins,
+                    channel_money,
+                }),
+                Ok(_) => {}
+                Err(error) if error.is::<TooLittle>() || costs_more(error.as_ref()) => {}
+                Err(error) => return Err(error),
+            }
+        }
         if !sends.is_empty() {
             return Ok((
                 Leaving::Preview {
@@ -458,7 +492,7 @@ impl Job {
         }
         let sats = waiting.iter().map(|coin| coin.txout.value.to_sat()).sum();
         Ok((
-            if channel_money {
+            if waits {
                 Leaving::Waiting
             } else if sats > 0 {
                 Leaving::Unconfirmed { sats }

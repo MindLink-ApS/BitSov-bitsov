@@ -1031,6 +1031,14 @@ async fn leaving_works_after_a_hub_test_that_never_came_and_then_ends_it() {
     assert!(job.begin_verification("hub".into()).is_err());
     let mut job = Job::resume(dir.path()).unwrap().unwrap();
     assert!(job.begin_verification("hub".into()).is_err());
+    // A partner that closes only now: its money still comes home.
+    confirm(&chain, 6);
+    let late = another_close(&chain, 9, 60_000, 1);
+    let Progress::SweepPreview { sweep, inputs } = offered(&mut job, &chain).await else {
+        panic!("preview")
+    };
+    assert_eq!(inputs[0].outpoint, late);
+    job.approve(&chain, sweep, inputs).await.unwrap();
 }
 
 #[tokio::test]
@@ -2103,4 +2111,155 @@ async fn a_fee_rate_typed_by_mistake_can_be_corrected_until_it_is_approved() {
     let sent = chain.sent.lock().unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].output[0].value.to_sat() + fees[1], 90_000);
+}
+
+fn allow(flag: &std::sync::atomic::AtomicBool) {
+    flag.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+/// A send of one coin that the chain source refuses, and what is offered at 50 sat/vB.
+async fn refused_and_offered() -> (tempfile::TempDir, Chain, Job, Send, Transaction) {
+    let (dir, chain, mut job) = no_hub(vec![wallet_coin(0, 700, 49_695, 6)]);
+    let send = only(step(&mut job, &chain, &to(HOME, 1)).await);
+    let first = send.sweep.tx().unwrap();
+    job.approve_leaving(&chain, &to(HOME, 1), send)
+        .await
+        .unwrap();
+    set(&chain.refuses);
+    // At the same rate there is nothing to offer, and to another address nothing goes.
+    waiting(&mut job, &chain, &to(HOME, 1)).await;
+    waiting(&mut job, &chain, &to(OTHER, 50)).await;
+    let better = only(step(&mut job, &chain, &to(HOME, 50)).await);
+    let tx = better.sweep.tx().unwrap();
+    assert_eq!(tx.input[0].previous_output, first.input[0].previous_output);
+    assert_eq!(tx.output[0].script_pubkey, first.output[0].script_pubkey);
+    (dir, chain, job, better, first)
+}
+
+#[tokio::test]
+async fn a_refused_send_can_get_a_higher_fee_and_only_one_of_the_two_goes() {
+    let (dir, chain, mut job, better, _) = refused_and_offered().await;
+    let home = to(HOME, 50);
+    let (tx, sats) = (
+        better.sweep.tx().unwrap(),
+        better.sweep.validate(&home).unwrap(),
+    );
+    assert_eq!(sats + better.sweep.fee_sats, 49_695);
+    job.approve_leaving(&chain, &home, better).await.unwrap();
+    allow(&chain.refuses);
+    drop(job); // A power cut between the consent and the broadcast.
+    let mut job = Job::resume(dir.path()).unwrap().unwrap();
+    assert_eq!(
+        waiting(&mut job, &chain, &home).await,
+        vec![Fate::Confirming(0)]
+    );
+    assert_eq!(*chain.sent.lock().unwrap(), vec![tx]);
+    assert_eq!(job.sent().unwrap().sends, vec![sats]);
+}
+
+#[tokio::test]
+async fn the_older_of_two_versions_can_still_be_the_one_that_arrives() {
+    let (dir, chain, mut job, better, first) = refused_and_offered().await;
+    let home = to(HOME, 50);
+    job.approve_leaving(&chain, &home, better).await.unwrap();
+    // Some node had kept the first one, and a miner took it.
+    allow(&chain.refuses);
+    chain.broadcast(&first).await.unwrap();
+    for depth in [0, 1, 6, 6] {
+        confirm(&chain, depth);
+        let mut job = Job::resume(dir.path()).unwrap().unwrap();
+        let approved = job.settle_approved(&chain).await.unwrap();
+        assert_eq!(approved.len(), 1);
+        assert_eq!(approved[0].txid, first.compute_txid().to_string());
+        assert_eq!(approved[0].sats, first.output[0].value.to_sat());
+        let expected = if depth == 6 {
+            Fate::Final
+        } else {
+            Fate::Confirming(depth)
+        };
+        assert_eq!(approved[0].fate, expected);
+    }
+    let job = Job::resume(dir.path()).unwrap().unwrap();
+    assert_eq!(
+        job.sent().unwrap().sends,
+        vec![first.output[0].value.to_sat()]
+    );
+    assert_eq!(chain.sent.lock().unwrap().len(), 1, "never the second too");
+}
+
+#[tokio::test]
+async fn a_send_that_was_taken_during_the_question_is_not_replaced() {
+    let (_dir, chain, mut job, better, first) = refused_and_offered().await;
+    allow(&chain.refuses);
+    let home = to(HOME, 50);
+    assert!(job.approve_leaving(&chain, &home, better).await.is_err());
+    assert_eq!(*chain.sent.lock().unwrap(), vec![first]);
+}
+
+#[tokio::test]
+async fn a_refused_send_does_not_hold_back_money_that_comes_later() {
+    let (_dir, chain, mut job, _, _) = refused_and_offered().await;
+    let coin = wallet_coin(0, 8, 70_000, 1);
+    chain.outputs.lock().unwrap().push(coin.clone());
+    let send = only(step(&mut job, &chain, &to(HOME, 1)).await);
+    assert_eq!(send.inputs, vec![coin]);
+}
+
+#[tokio::test]
+async fn a_refused_sweep_can_get_a_higher_fee_also_on_a_box_in_use() {
+    let (dir, keys, chain, plan) = fixture();
+    let mut job = Job::load_or_begin(dir.path(), plan.clone(), vec![]).unwrap();
+    let progress = job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+    let Progress::SweepPreview { sweep, inputs } = progress else {
+        panic!("{progress:?}")
+    };
+    job.approve(&chain, sweep, inputs).await.unwrap();
+    set(&chain.refuses);
+    assert!(matches!(
+        job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
+        Progress::Refused { .. }
+    ));
+    let higher = Plan {
+        fee_rate_sat_vb: 20,
+        ..plan
+    };
+    let mut job = Job::load_or_begin(dir.path(), higher.clone(), vec![]).unwrap();
+    let progress = job.advance(&chain, &keys, keys.scripts()).await.unwrap();
+    let Progress::SweepPreview { sweep, inputs } = progress else {
+        panic!("{progress:?}")
+    };
+    let better = sweep.tx().unwrap();
+    job.approve(&chain, sweep, inputs).await.unwrap();
+    allow(&chain.refuses);
+    assert!(matches!(
+        job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
+        Progress::Confirming { .. }
+    ));
+    assert_eq!(*chain.sent.lock().unwrap(), vec![better]);
+    confirm(&chain, 6);
+    assert!(matches!(
+        job.advance(&chain, &keys, keys.scripts()).await.unwrap(),
+        Progress::SelfTest
+    ));
+    // Later, with the box in use, the same for a late close.
+    job.finish(&chain, "tested".into()).await.unwrap();
+    let late = another_close(&chain, 9, 60_000, 1);
+    let found = job
+        .late_closes(&chain, &keys, keys.scripts())
+        .await
+        .unwrap();
+    let Late::Sweep { sweep, inputs } = found else {
+        panic!("{found:?}")
+    };
+    job.approve(&chain, sweep, inputs).await.unwrap();
+    set(&chain.refuses);
+    let highest = Plan {
+        fee_rate_sat_vb: 40,
+        ..higher
+    };
+    let mut job = Job::load_or_begin(dir.path(), highest, vec![]).unwrap();
+    assert!(job.done());
+    let progress = job.resume_sweeps(&chain).await.unwrap().unwrap();
+    let (sweep, inputs) = job.pay_more(&keys, &progress).unwrap().unwrap();
+    assert_eq!(inputs[0].outpoint, late);
+    job.approve(&chain, sweep, inputs).await.unwrap();
 }

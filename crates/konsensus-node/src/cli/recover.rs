@@ -205,7 +205,13 @@ fn sweep_unseen(txid: &str) -> String {
     format!("Sweep {txid}: its coins are spent, but this chain source does not show it. Either it arrived long ago and was spent on from there, or another copy of these words spent the coins. It is never sent a second time, and does not hold back what comes now.")
 }
 /// The way on when an approved transaction is in no mempool and does not get there.
-const PAY_MORE: &str = "To pay more for the same coins, restore the words into a new directory and use a higher --fee-rate there: that works while no node holds this transaction";
+const PAY_MORE: &str = "To pay more, run this same command again with a higher --fee-rate: it offers the same coins to the same address, with a line of its own to type. Only one of the two transactions can ever arrive";
+
+/// Said before the consent to pay more.
+fn instead(job: &Job, inputs: &[konsensus_recovery::FoundOutput]) -> Result<Option<String>> {
+    let old = job.instead_of(inputs).map_err(anyhow::Error::msg)?;
+    Ok(old.map(|txid| format!("This takes the place of transaction {txid}, which was approved before and which the chain source does not take. The same coins, the same address, a higher fee. Only one of the two can ever arrive.")))
+}
 
 /// Where an approved sweep is.
 fn sweep_line(progress: &Progress) -> String {
@@ -301,6 +307,14 @@ async fn collect_late(
             }
         }
         let waits = progress.is_some();
+        if let Some(progress) = &progress {
+            let more = job.pay_more(keys, progress).map_err(anyhow::Error::msg)?;
+            if let Some((sweep, inputs)) = more {
+                println!("{}", sweep_line(progress));
+                approve_sweep(job, chain, sweep, inputs).await?;
+                continue;
+            }
+        }
         let look = progress.as_ref().is_none_or(|progress| {
             println!("{}", sweep_line(progress));
             job.look_meanwhile(progress)
@@ -344,6 +358,9 @@ async fn approve_sweep(
     inputs: Vec<konsensus_recovery::FoundOutput>,
 ) -> Result<()> {
     let amount = sweep.validate(job.plan()).map_err(anyhow::Error::msg)?;
+    if let Some(text) = instead(job, &inputs)? {
+        println!("{text}");
+    }
     println!(
         "Sweep {}: {amount} sats, fee {} sats, one output to {}",
         sweep.txid().map_err(anyhow::Error::msg)?,
@@ -906,11 +923,14 @@ mod tests {
             "ab12",
             "NOT sent",
             "RPC -26",
-            "new directory",
+            "same command",
             "higher --fee-rate",
+            "Only one of the two",
         ] {
             assert!(text.contains(part), "{text}");
         }
+        // In a new directory, an empty box would make live channels close.
+        assert!(!text.contains("directory"), "{text}");
     }
     #[test]
     fn nothing_found_is_not_said_of_a_close_on_its_way() {
