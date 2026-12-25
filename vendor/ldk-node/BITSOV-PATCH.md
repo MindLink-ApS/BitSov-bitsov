@@ -1226,9 +1226,10 @@ node closes an open channel by itself because of a payment in it, the outputs th
 must spend with a wallet coin for the fee (the funding of a channel without a close in a
 block, and payments in its own commitment), the fee of all that at the current urgent
 rate, the amount to keep for it (never below the anchor reserve), the confirmed coins
-that could pay it, and what is on its way to the wallet. LDK sends an anchor commitment
-with a low fee, and claims a payment in it, only together with such a coin; without one
-it sends nothing.
+that could pay it, and what is on its way to the wallet. The fee follows
+`OnchainFeeEstimator::bump_rate`, as the bump itself does, so an absurd estimate does
+not ask for more than the bump would pay. Without such a coin a commitment goes out
+with its own low fee only, and a payment in it is not claimed.
 
 `Node::move_home_own_claims` (read only) returns `OwnClaims`: outputs that this node
 collects itself, so that a console with the same keys leaves them alone.
@@ -1241,6 +1242,7 @@ crate.
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib a_promised_coin
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib a_console_learns
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib the_fee_kept_for
 
 ## Fee ceiling
 

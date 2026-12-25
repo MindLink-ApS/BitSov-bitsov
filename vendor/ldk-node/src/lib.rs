@@ -2267,7 +2267,7 @@ impl Node {
 			}
 			waits.extend(own.waiting_claims.into_iter().map(|(o, t, until)| (id, o, t, until)));
 			if weight > 0 {
-				let fee = (rate * bitcoin::Weight::from_wu(weight)).to_sat();
+				let fee = self.own_close_fee(rate, weight, monitor.get_funding_value_satoshis());
 				fee_sats += fee;
 				keep_sats += fee.max(reserve);
 			}
@@ -2280,6 +2280,13 @@ impl Node {
 			fee_coins_sats: self.wallet.fee_coins_sats()?,
 			arriving_sats: self.wallet.arriving_sats(),
 		})
+	}
+
+	/// What `wallet::bump` pays at most for a claim of `value_sats` at this rate.
+	fn own_close_fee(&self, rate: bitcoin::FeeRate, weight: u64, value_sats: u64) -> u64 {
+		let asked = u32::try_from(rate.to_sat_per_kwu()).unwrap_or(u32::MAX);
+		let rate = self.fee_estimator.bump_rate(asked, value_sats, weight);
+		(bitcoin::FeeRate::from_sat_per_kwu(rate.into()) * bitcoin::Weight::from_wu(weight)).to_sat()
 	}
 
 	/// See [`OwnClaims`].

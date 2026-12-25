@@ -3802,6 +3802,22 @@ async fn a_rate_the_coins_cannot_pay_never_holds_an_htlc_claim_back() {
     }
 }
 
+/// The money that a console keeps for a close is what the close would take, and not more
+/// because of an absurd estimate. 600 vbytes at the ceiling of 300 are 180,000 sats.
+#[test]
+fn the_fee_kept_for_a_close_follows_what_the_close_pays() {
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	for (today, value, kept) in
+		[(10, 500_000, 6_000), (5_000, 100_000, 180_000), (5_000, 500_000, 249_999)]
+	{
+		let rate = FeeRate::from_sat_per_kwu(today * 250);
+		let urgent = lightning::chain::chaininterface::ConfirmationTarget::UrgentOnChainSweep;
+		node.fee_estimator.set_test_fee_rate_cache([(urgent.into(), rate)].into());
+		assert_eq!(node.own_close_fee(rate, 2_400, value), kept, "{today} sat/vB");
+	}
+}
+
 /// The wallet could pay 5,000 sat/vB, about two million sats, to get 100,000 back. Above the
 /// ceiling it pays at most half of that, here less than the ceiling comes to: so the ceiling.
 #[tokio::test]
