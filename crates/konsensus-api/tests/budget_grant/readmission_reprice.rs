@@ -24,6 +24,8 @@ struct Contact {
     generation: std::sync::Mutex<Instant>,
     paid: AtomicBool,
     flap_on_proof: AtomicBool,
+    /// An admission proof got here.
+    proof_landed: AtomicBool,
     /// Admission price and quoted message price, msat.
     price: AtomicU64,
 }
@@ -40,6 +42,7 @@ impl MessageTransport for Contact {
     async fn send(&self, _: &NodeId, envelope: &UkmEnvelope) -> Result<(), TransportError> {
         if envelope.ciphertext == b"konsensus:admission:v1" {
             self.paid.store(true, Ordering::SeqCst);
+            self.proof_landed.store(true, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -183,7 +186,7 @@ impl Probe {
     }
 
     /// A stranger: no session yet, so the first send is a first contact. It
-    /// opens the session once its wallet has been paid, as a target does.
+    /// opens the session once the admission proof got there, as a target does.
     async fn stranger(grant: GrantTerms) -> Self {
         Self::build(Some(grant), false, false).await
     }
@@ -197,18 +200,6 @@ impl Probe {
         let peer = *identity.node_id();
         // An existing contact: the E2EE session survives every reconnect.
         let theirs = konsensus_crypto::SessionManager::new(Arc::new(identity));
-        if existing_contact {
-            let init = fx.state.session_manager.initiate_session(&peer, &theirs.prekey_bundle().await).await.unwrap();
-            theirs.accept_session(fx.state.identity.node_id(), &init).await.unwrap();
-        } else {
-            let (sessions, paid) = (fx.state.session_manager.clone(), payee.clone());
-            tokio::spawn(async move {
-                while paid.get_balance_msat().await.unwrap() == 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                }
-                sessions.initiate_session(&peer, &theirs.prekey_bundle().await).await.unwrap();
-            });
-        }
         let contact = Arc::new(Contact {
             peer,
             requests: fx.state.invoice_requests.clone(),
@@ -216,8 +207,21 @@ impl Probe {
             generation: std::sync::Mutex::new(Instant::now()),
             paid: AtomicBool::new(false),
             flap_on_proof: AtomicBool::new(false),
+            proof_landed: AtomicBool::new(false),
             price: AtomicU64::new(2_000),
         });
+        if existing_contact {
+            let init = fx.state.session_manager.initiate_session(&peer, &theirs.prekey_bundle().await).await.unwrap();
+            theirs.accept_session(fx.state.identity.node_id(), &init).await.unwrap();
+        } else {
+            let (sessions, target) = (fx.state.session_manager.clone(), contact.clone());
+            tokio::spawn(async move {
+                while !target.proof_landed.load(Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                sessions.initiate_session(&peer, &theirs.prekey_bundle().await).await.unwrap();
+            });
+        }
         let wallet = Arc::new(LosingWallet {
             inner: payer.clone(), lose_next: AtomicBool::new(false),
             direct_to: Default::default(), direct_capacity: AtomicU64::new(0),
@@ -575,4 +579,46 @@ async fn an_unbudgeted_recovery_that_was_not_a_first_contact_is_refused() {
     assert_eq!(p.spent().await, 1_000, "nothing more paid: {body}");
     assert_eq!(p.fx.used(), used, "the grant is not charged");
     assert!(approval_open(&p), "the approval is untouched");
+}
+
+/// The total the owner confirms for a first contact covers the admission an earlier
+/// try paid, also when the app names no cap of its own on the retry.
+#[tokio::test]
+async fn a_first_contact_confirmed_again_covers_what_is_already_paid() {
+    for (confirmed, status, spent) in [(3_999, StatusCode::CONFLICT, 2_000), (4_000, StatusCode::OK, 4_000)] {
+        let p = Probe::stranger(GrantTerms::new(100_000).recipient(&someone_else(), 50_000)).await.on_disk().await;
+        let peer = p.contact.peer.to_hex();
+        let confirm = |total| p.fx.owner_confirm(&peer, total);
+        assert_eq!(confirm(4_000).await.0, StatusCode::OK);
+        p.contact.flap_on_proof.store(true, Ordering::SeqCst);
+        let mut body = chat(&p, None);
+        body["max_routing_fee_msat"] = json!(0);
+        let (_, sent) = p.fx.call("POST", "/api/v1/messages/compose", Some(body.clone()), Some(&p.token)).await;
+        assert_eq!(p.spent().await, 2_000, "admission only: {sent}");
+
+        assert_eq!(confirm(confirmed).await.0, StatusCode::OK);
+        let (code, sent) = p.fx.call("POST", "/api/v1/messages/compose", Some(body), Some(&p.token)).await;
+        assert_eq!((code, p.spent().await), (status, spent), "{confirmed}: {sent}");
+    }
+}
+
+/// The recovery of a message paid under a second confirmation is held to that one,
+/// not to a smaller one an earlier try used.
+#[tokio::test]
+async fn a_recovery_is_held_to_the_confirmation_that_paid() {
+    for (confirmed, spent) in [(6_000, 6_000), (5_999, 4_000)] {
+        let p = Probe::stranger(GrantTerms::new(100_000).recipient(&someone_else(), 50_000)).await.on_disk().await;
+        let peer = p.contact.peer.to_hex();
+        assert_eq!(p.fx.owner_confirm(&peer, 4_000).await.0, StatusCode::OK);
+        p.contact.flap_on_proof.store(true, Ordering::SeqCst);
+        let mut body = chat(&p, None);
+        body["max_routing_fee_msat"] = json!(0);
+        let (_, sent) = p.fx.call("POST", "/api/v1/messages/compose", Some(body.clone()), Some(&p.token)).await;
+        assert_eq!(p.spent().await, 2_000, "admission only: {sent}");
+
+        assert_eq!(p.fx.owner_confirm(&peer, confirmed).await.0, StatusCode::OK);
+        assert_eq!(paid_then_refused_for_admission(&p, &body).await, 2_000);
+        let (_, sent) = p.fx.call("POST", "/api/v1/messages/compose", Some(body), Some(&p.token)).await;
+        assert_eq!(p.spent().await, spent, "{confirmed}: {sent}");
+    }
 }

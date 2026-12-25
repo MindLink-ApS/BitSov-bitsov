@@ -418,13 +418,14 @@ impl Operation {
         resend(&self.state, &op, None).await
     }
     /// `first_contact_cap`: the send consumed the owner's first-contact
-    /// approval and is held to this total; saved with this try's caps.
+    /// approval and is held to this total, which covers earlier tries
+    /// too; saved with this try's caps.
     pub(crate) async fn attach_debit(&self, debit: &Debit, first_contact_cap: Option<u64>) -> Result<(), ApiError> {
         let mut op = self.load().await?;
         let mut data = recovery(&op)?;
         if let (Some(cap), Some(limits)) = (first_contact_cap, data.spend_limits.as_mut()) {
             limits.confirmed_first_contact = true;
-            limits.max_total_msat = Some(limits.max_total_msat.map_or(cap, |asked| asked.min(cap)));
+            limits.max_total_msat = Some(cap);
         }
         data.reservation = debit.reservation();
         data.budget_admission_msat = 0;

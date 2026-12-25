@@ -5066,18 +5066,20 @@ pub(super) async fn compose_peer(
         // consumed here), which bounds the cap. The owner's own key is not
         // metered (the #80 caps still apply).
         let confirmation = if first_contact { auth.take_first_contact(&state, &peer_id.to_hex())? } else { None };
-        if let Some(confirmed) = &confirmation {
-            cap = Some(cap.map_or(confirmed.max_total_msat, |asked| asked.min(confirmed.max_total_msat)));
+        // As any cap, the confirmed total covers what earlier tries paid, whether
+        // the request names one of its own or not.
+        let approved = confirmation.as_ref()
+            .map(|confirmed| asked_cap.map_or(confirmed.max_total_msat, |asked| asked.min(confirmed.max_total_msat)));
+        if let Some(total) = approved {
+            cap = Some(total.saturating_sub(paid_before));
         }
+        let asked_cap = approved.or(asked_cap);
         // The owner's key without a cap: what is left of the default bound for
         // this recipient, after everything earlier tries of this same operation
         // paid.
         let default_bound = !auth.is_metered() && !first_contact && cap.is_none();
         let default_left = default_bound
             .then(|| super::caps::UNCAPPED_RECIPIENT_MAX_MSAT.saturating_sub(paid_before));
-        // Saved on the operation: its recovery may re-admit within this total,
-        // which counts what earlier tries paid.
-        let first_contact_cap = confirmation.as_ref().and(cap).map(|left| left.saturating_add(paid_before));
         if !first_contact {
             // An unknown price is checked against the caps once the quote
             // states it, before anything is paid (`readmit_connection`).
@@ -5146,7 +5148,7 @@ pub(super) async fn compose_peer(
         } else if req.kind == konsensus_core::kind::KIND_CALL_INVITE && auth.is_metered() {
             debit.for_call_offer(peer_id, req.plaintext.clone())
         } else { debit };
-        if let Err(error) = operation.attach_debit(&debit, first_contact_cap).await {
+        if let Err(error) = operation.attach_debit(&debit, approved).await {
             // No payment/invoice future has been polled under this debit.
             debit.released(&peer_key);
             return Err(error);
