@@ -292,7 +292,7 @@ impl PairingFile {
 
     /// What payments and calls that are not finished hold: it is taken from the
     /// day and the week for as long as they are not.
-    fn unfinished(&self) -> u64 {
+    pub(super) fn unfinished(&self) -> u64 {
         let budgets = self.grants.iter().filter_map(|g| g.budget.as_ref()).map(super::spend_view::held_msat);
         let approved = self
             .approved_payments
