@@ -601,6 +601,35 @@ pub enum RepairCommand {
         #[arg(long)]
         confirm: bool,
     },
+    /// Show the payment records that cannot be read, and retire one of them.
+    ///
+    /// Until every record of earlier payments could be read once, one that cannot
+    /// stops all invoice payments: it may say that the invoice was paid before.
+    /// Without `--retire` this only shows them. A retired record is kept under
+    /// another id, and the box goes on without it. It works with the node running
+    /// or stopped.
+    PaymentRecords {
+        /// Path to the node config (same `-c` as `konsensus start`).
+        #[arg(short, long, default_value = "konsensus.toml")]
+        config: PathBuf,
+
+        /// The id of the damaged record to retire, as it is shown.
+        #[arg(long, value_name = "ID")]
+        retire: Option<String>,
+
+        /// Required to retire: the box forgets which invoice it was, and could pay
+        /// that invoice again.
+        #[arg(long, requires = "retire")]
+        confirm: bool,
+
+        /// Read the password of an encrypted recovery phrase from an owner-only file (chmod 600).
+        #[arg(long, conflicts_with = "password_fd")]
+        password_file: Option<PathBuf>,
+
+        /// Read that password once to EOF from an inherited descriptor (0 = stdin).
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(i32).range(0..))]
+        password_fd: Option<i32>,
+    },
 }
 
 #[derive(Subcommand)]
