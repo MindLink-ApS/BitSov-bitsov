@@ -1336,13 +1336,14 @@ impl Storage for PostgresStorage {
         Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE payment_hash = $1 OR admission_payment_hash = $1")
             .bind(payment_hash).fetch_all(&self.pool).await?)
     }
-    async fn list_sent_payment_hashes(&self, sender: &str) -> Result<Vec<String>, StorageError> {
-        Ok(sqlx::query_scalar(
+    async fn list_sent_payment_hashes(&self, sender: &str) -> Result<crate::SentPayments, StorageError> {
+        let hashes = sqlx::query_scalar(
             "SELECT payment_hash FROM outbox_operations WHERE payment_hash IS NOT NULL \
              UNION SELECT admission_payment_hash FROM outbox_operations WHERE admission_payment_hash IS NOT NULL \
              UNION SELECT payment_hash FROM messages WHERE sender = $1",
         )
-        .bind(sender).fetch_all(&self.pool).await?)
+        .bind(sender).fetch_all(&self.pool).await?;
+        Ok(crate::SentPayments { hashes, ..Default::default() })
     }
     async fn sent_message_paid_with(&self, sender: &str, payment_hash: &str) -> Result<bool, StorageError> {
         let found: Option<String> = sqlx::query_scalar("SELECT id FROM messages WHERE payment_hash = $1 AND sender = $2 LIMIT 1")

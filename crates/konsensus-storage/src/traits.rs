@@ -406,9 +406,9 @@ pub trait Storage: Send + Sync {
         Ok(Vec::new())
     }
     /// Every payment hash a message operation names, and every one `sender` paid
-    /// a stored message with. May name one more than once.
-    async fn list_sent_payment_hashes(&self, _sender: &str) -> Result<Vec<String>, StorageError> {
-        Ok(Vec::new())
+    /// a stored message with. Rows that cannot be read are named, not left out.
+    async fn list_sent_payment_hashes(&self, _sender: &str) -> Result<crate::SentPayments, StorageError> {
+        Ok(crate::SentPayments::default())
     }
     /// Whether `sender` paid a stored message with `payment_hash`.
     async fn sent_message_paid_with(&self, _sender: &str, _payment_hash: &str) -> Result<bool, StorageError> {

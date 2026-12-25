@@ -296,7 +296,7 @@ pub mod outbox;
 pub use outbox::OutboxOperation;
 
 pub mod channel_open;
-pub use channel_open::{ChannelOpenOperation, DamagedRow, DirectPayments};
+pub use channel_open::{ChannelOpenOperation, DamagedRow, DirectPayments, SentPayments};
 
 /// Column values of the outstanding-reply row a paid web request (kind 500/510)
 /// commits with its envelope.

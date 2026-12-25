@@ -14,12 +14,12 @@ pub async fn cmd_payment_records(
 ) -> Result<()> {
     let (config, identity) = crate::whitelist_cmd::open_identity(config_path, mnemonic_password)?;
     let storage = crate::whitelist_cmd::open_storage(&config, &identity).await?;
-    println!("{}", payment_records(storage.as_ref(), retire, confirm).await?);
+    println!("{}", payment_records(storage.as_ref(), &identity.node_id().to_hex(), retire, confirm).await?);
     Ok(())
 }
 
-async fn payment_records(storage: &dyn Storage, retire: Option<&str>, confirm: bool) -> Result<String> {
-    let rows = damaged::list(storage).await.context("the payment records could not be read at all")?;
+async fn payment_records(storage: &dyn Storage, me: &str, retire: Option<&str>, confirm: bool) -> Result<String> {
+    let rows = damaged::list(storage, me).await.context("the payment records could not be read at all")?;
     let Some(id) = retire else {
         if rows.is_empty() {
             return Ok("Every payment record can be read.".into());
@@ -43,8 +43,8 @@ async fn payment_records(storage: &dyn Storage, retire: Option<&str>, confirm: b
             describe(row)
         );
     }
-    anyhow::ensure!(damaged::retire(storage, id).await?, "the record is gone. Nothing was changed");
-    let left = damaged::list(storage).await?.len();
+    anyhow::ensure!(damaged::retire(storage, me, id).await?, "the record is gone. Nothing was changed");
+    let left = damaged::list(storage, me).await?.len();
     Ok(format!(
         "Retired: {id}. Nothing of it is deleted. {}",
         if left == 0 { "Every other payment record can be read.".into() } else { format!("{left} more cannot be read.") }
@@ -79,35 +79,35 @@ mod tests {
             op.created_at = 1_766_000_000_000;
             assert!(storage.insert_channel_open_operation(&op).await.unwrap());
         }
-        assert_eq!(payment_records(&storage, None, false).await.unwrap(), "Every payment record can be read.");
+        assert_eq!(payment_records(&storage, "me", None, false).await.unwrap(), "Every payment record can be read.");
         sqlx::query("UPDATE channel_open_operations SET last_error = CAST(X'FF' AS TEXT) WHERE operation_id = 'pay:owner:bad'")
             .execute(storage.pool()).await.unwrap();
 
-        let shown = payment_records(&storage, None, false).await.unwrap();
+        let shown = payment_records(&storage, "me", None, false).await.unwrap();
         for words in ["1 payment record(s)", "pay:owner:bad", "2025-12-17 19:33 UTC", &"ab".repeat(32), "--retire <ID> --confirm"] {
             assert!(shown.contains(words), "{words}: {shown}");
         }
         assert!(!shown.contains("pay:owner:good"), "{shown}");
 
-        let asked = payment_records(&storage, Some("pay:owner:bad"), false).await.unwrap_err().to_string();
+        let asked = payment_records(&storage, "me", Some("pay:owner:bad"), false).await.unwrap_err().to_string();
         assert!(asked.contains("--confirm") && asked.contains("second time"), "{asked}");
-        assert_eq!(damaged::list(&storage).await.unwrap().len(), 1, "nothing is done unconfirmed");
+        assert_eq!(damaged::list(&storage, "me").await.unwrap().len(), 1, "nothing is done unconfirmed");
         for id in ["pay:owner:good", "pay:owner:none"] {
-            assert!(payment_records(&storage, Some(id), true).await.is_err(), "{id}");
+            assert!(payment_records(&storage, "me", Some(id), true).await.is_err(), "{id}");
         }
         assert_eq!(storage.get_channel_open_operation("pay:owner:good").await.unwrap().unwrap().request_hash, "digest");
 
-        let done = payment_records(&storage, Some("pay:owner:bad"), true).await.unwrap();
+        let done = payment_records(&storage, "me", Some("pay:owner:bad"), true).await.unwrap();
         assert!(done.contains("Every other payment record can be read"), "{done}");
-        assert_eq!(payment_records(&storage, None, false).await.unwrap(), "Every payment record can be read.");
+        assert_eq!(payment_records(&storage, "me", None, false).await.unwrap(), "Every payment record can be read.");
 
         // The id itself is damaged: it is shown so that it can be typed.
         sqlx::query("UPDATE channel_open_operations SET operation_id = CAST(X'7061793aff62' AS TEXT) WHERE operation_id = 'pay:owner:good'")
             .execute(storage.pool()).await.unwrap();
-        let shown = payment_records(&storage, None, false).await.unwrap();
+        let shown = payment_records(&storage, "me", None, false).await.unwrap();
         assert!(shown.contains("hex:7061793aff62") && shown.contains(&"ab".repeat(32)), "{shown}");
-        let done = payment_records(&storage, Some("hex:7061793aff62"), true).await.unwrap();
+        let done = payment_records(&storage, "me", Some("hex:7061793aff62"), true).await.unwrap();
         assert!(done.contains("Every other payment record can be read"), "{done}");
-        assert_eq!(payment_records(&storage, None, false).await.unwrap(), "Every payment record can be read.");
+        assert_eq!(payment_records(&storage, "me", None, false).await.unwrap(), "Every payment record can be read.");
     }
 }

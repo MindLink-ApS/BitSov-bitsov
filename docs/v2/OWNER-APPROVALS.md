@@ -763,7 +763,8 @@ wallet can go on naming the first failure, so the invoice is not tried a third t
 ask for a new one. That second try ends as `unknown` by the same blocks as an approved
 payment above, for a message, an admission and a sponsor gift too, and the invoice stays
 used. So does the first try of a message, an admission or a gift whose answer was lost, if
-the wallet has no record of it. What was held for it then counts as spent, and nothing is
+the wallet has no record of it; for one that an earlier version sent, the blocks count
+from the first time this version asks. What was held for it then counts as spent, and nothing is
 held any more. If the wallet learns after all that it arrived, that is told. A repeat
 under the same `request_id`, also at the same moment, is
 told what became of that one payment.
@@ -781,8 +782,8 @@ and cannot be repaired, keep a copy and move that one file out of its folder: th
 then goes on. Do this last: the file is the only record of the invoices it names, and
 the box could pay one of them again.
 
-The same holds for a damaged row of the payment ledger: until every row could be read
-once, a row that cannot be read stops all invoice payments. The answer to the owner's own
+The same holds for a damaged row of the payment ledger or of the sent messages: until
+every row could be read once, a row that cannot be read stops all invoice payments. The answer to the owner's own
 key names up to three such rows; an app is told how many there are. On the box, with the
 node running or stopped, its owner sees what is left of each (id, date, amount, payment
 hash) with
@@ -801,9 +802,12 @@ The box goes on at the next payment. Nothing is deleted: the damaged row stays i
 database under an id that begins with `retired:`, and a note takes its place, so a repeat
 of that request is refused and not paid again. A row whose id is damaged is shown under
 `hex:` and the bytes of that id; it stays where it is, as does a row on a part of the disk
-that cannot be written, and the note says that it is retired. If the payment hash could
+that cannot be written, and the note says that it is retired. If not even the ids on a
+bad part can be read, its place is named, such as `rows:messages:120-139`: retiring that
+means that the box goes on without whatever stood there. If the payment hash could
 still be read, the invoice stays used. If not, the box no longer knows which invoice it
-was and could pay it again. A row that can be read is never retired. Do not put an old copy of the
+was and could pay it again; an earlier invoice that no record settles is then refused
+unless the wallet says that its payment failed. A row that can be read is never retired. Do not put an old copy of the
 database back: it does not know what the box has paid since.
 
 The list of the invoices from before is kept twice, in the database and in the file
@@ -813,8 +817,14 @@ only that invoice is held back. What the wallet knows of it is still told, and i
 nothing the payment ends as `unknown` by the blocks. If the database does not answer at
 all, no payment is made; if that stays so after a restart, the database file itself is
 damaged and there is no repair for it here. If only a part of it cannot be read, the box
-goes by the rest: rows there are damaged rows as above. Only if the part that new rows go
-to is damaged is every payment refused until the database is repaired.
+goes by the rest: rows there are damaged rows as above, and a note of one invoice that
+can be neither read nor moved gets another beside it. If the index is damaged and the
+rows are whole, all of them are still read; new rows that belong on the bad part of the
+index are refused. To repair that, stop the node, keep a copy of the database, and run
+`sqlite3 <database> "VACUUM INTO 'new.db'"`. Only if that ends without an error does
+`new.db` hold everything and can take the place of the database (move the `-wal` and
+`-shm` files beside the old one away with it). If the part of a table that new rows go to
+is damaged, every payment is refused until the database is repaired.
 
 If the box stops after it wrote the hash down and before it is sure that the wallet
 was asked, that invoice stays refused with `payment_invoice_used`, although nothing
