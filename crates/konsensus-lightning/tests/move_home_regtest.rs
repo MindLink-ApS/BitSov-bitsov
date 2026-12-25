@@ -428,6 +428,11 @@ async fn an_old_locked_box_gets_out_without_its_partner() {
     std::fs::write(&journal, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
     assert!(konsensus_lightning::ldk::ensure_no_move_home(a_dir.path()).is_err());
     let mut job = Job::load(&journal, &plan).unwrap().unwrap();
+    // The old consent did nothing, and does nothing now. It is typed again.
+    let id = channel_id(a.list_channels()[0].user_channel_id);
+    assert!(job.lapsed_force_consents().contains(&id));
+    job.approve_force(&[id].into(), &LdkBackend { node: &a })
+        .unwrap();
     // Up to the money being back in the box's own wallet. The wait for LDK's
     // pruning after that and the send home are the other test's.
     let mut home = 0;

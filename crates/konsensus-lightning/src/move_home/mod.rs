@@ -5,7 +5,7 @@
 //! is deliberately absent from LightningProvider and every device/API route.
 mod ldk;
 use bitcoin::{address::NetworkUnchecked, Address, Network, Transaction};
-pub use ldk::{all_back_in_wallet, channel_id, parse_channel_id, LdkBackend};
+pub use ldk::{channel_id, parse_channel_id, LdkBackend};
 pub use ldk_node::lightning::util::sweep::PRUNE_DELAY_BLOCKS;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -64,6 +64,8 @@ pub struct Channel {
     pub peer: String,
     pub connected: bool,
     pub shutting_down: bool,
+    /// Blocks that our own money waits after a one-sided close by this box.
+    pub close_delay_blocks: Option<u16>,
 }
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Snapshot {
@@ -77,6 +79,8 @@ pub struct Snapshot {
     /// Closing money that is back in this wallet stays on LDK's list for
     /// `PRUNE_DELAY_BLOCKS`; blocks until the last one of them leaves it.
     pub blocks_until_released: Option<u32>,
+    /// How many of `pending_sweeps` are in no block yet: no end can be named for them.
+    pub unconfirmed_sweeps: usize,
     pub anchor_reserve_sats: u64,
     pub claim_details: Vec<String>,
     pub unresolved_local_spends: usize,
@@ -99,6 +103,7 @@ impl Snapshot {
     /// Nothing is left to happen on the chain; only LDK's list has to run out.
     pub fn only_waits_for_release(&self) -> bool {
         self.blocks_until_released.is_some()
+            && self.unconfirmed_sweeps == 0
             && !Self {
                 pending_sweeps: 0,
                 ..self.clone()
@@ -176,8 +181,9 @@ pub struct Job {
     path: PathBuf,
     state: State,
     /// Force consents that the file holds as `UserChannelId(n)`: their release
-    /// could not read them back, so no close was ever asked for.
-    never_asked: BTreeSet<String>,
+    /// could not read them back, so no close was ever asked for. They were typed
+    /// long ago, before anybody was told how long such a close takes: asked again.
+    lapsed: BTreeSet<String>,
     poisoned: bool,
 }
 #[derive(Debug)]
@@ -209,7 +215,7 @@ impl Job {
                 sweeps: vec![],
                 close_requested: BTreeSet::new(),
             },
-            never_asked: BTreeSet::new(),
+            lapsed: BTreeSet::new(),
             poisoned: false,
         };
         job.persist(job.state.clone())?;
@@ -247,11 +253,11 @@ impl Job {
         for sweep in &state.sweeps {
             sweep.validate(&state.plan)?;
         }
-        let wrapped = state
-            .force_approved
-            .iter()
-            .filter(|id| plain_id(id) != **id);
-        let never_asked = wrapped.map(|id| plain_id(id)).collect();
+        let (kept, wrapped): (BTreeSet<_>, BTreeSet<_>) = std::mem::take(&mut state.force_approved)
+            .into_iter()
+            .partition(|id| plain_id(id) == *id);
+        let lapsed = wrapped.iter().map(|id| plain_id(id)).collect();
+        state.force_approved = kept;
         state.plain_ids();
         // Also repair durability after a prior interrupted/failed directory sync.
         File::open(path)?.sync_all()?;
@@ -259,12 +265,22 @@ impl Job {
         Ok(Some(Self {
             path: path.into(),
             state,
-            never_asked,
+            lapsed,
             poisoned: false,
         }))
     }
     pub fn plan(&self) -> &Plan {
         &self.state.plan
+    }
+    /// Channels whose one-sided close an earlier release approved and never asked
+    /// for. Nothing is done with that until the owner gives the consent again.
+    pub fn lapsed_force_consents(&self) -> &BTreeSet<String> {
+        &self.lapsed
+    }
+    /// The approved sweep with this id.
+    pub fn sweep(&self, txid: &str) -> Option<&Sweep> {
+        let mut sweeps = self.state.sweeps.iter();
+        sweeps.find(|sweep| sweep.txid().is_ok_and(|id| id == txid))
     }
     /// Read-only status; never rebroadcasts or requests closes.
     pub fn sweep_status(&self, backend: &impl Backend) -> Result<Vec<(String, u32)>> {
@@ -322,7 +338,6 @@ impl Job {
             .state
             .force_approved
             .iter()
-            .filter(|id| !self.never_asked.contains(*id))
             .find(|id| !snapshot.channels.iter().any(|c| c.id == **id))
         {
             return Err(format!(
@@ -359,8 +374,10 @@ impl Job {
             }
         }
         let mut next = self.state.clone();
-        next.force_approved.extend(selected);
-        self.persist(next)
+        next.force_approved.extend(selected.iter().cloned());
+        self.persist(next)?;
+        self.lapsed.retain(|id| !selected.contains(id));
+        Ok(())
     }
     pub fn approve_sweep(&mut self, sweep: &Sweep, backend: &impl Backend) -> Result<()> {
         sweep.validate(&self.state.plan)?;

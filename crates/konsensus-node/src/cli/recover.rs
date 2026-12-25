@@ -55,7 +55,10 @@ pub struct RecoverArgs {
 /// The sweep's chain source, checked like a node start: another network
 /// refuses recovery; one that has not answered yet serves nothing until it
 /// answers on `network`.
-async fn chain(config: &ChainConfig, network: Network) -> Result<Box<dyn RecoveryChain>> {
+pub(super) async fn chain(
+    config: &ChainConfig,
+    network: Network,
+) -> Result<Box<dyn RecoveryChain>> {
     use crate::node::verify_chain_network;
     Ok(match config {
         ChainConfig::Bitcoind(rpc) => {
@@ -223,17 +226,13 @@ fn sweep_line(progress: &Progress) -> String {
     }
 }
 /// Nothing is approved that could not go out: the coins would belong to it.
-async fn ensure_taken(
-    job: &Job,
+pub(super) async fn ensure_taken(
     chain: &dyn RecoveryChain,
     sweep: &konsensus_lightning::move_home::Sweep,
 ) -> Result<()> {
-    if let Some(reason) = job
-        .refusal(chain, sweep)
-        .await
-        .map_err(anyhow::Error::msg)?
-    {
-        anyhow::bail!("the chain source would not take this transaction now: {reason}. Its fee is {} sats. Nothing was approved or sent. Run the same command again with a higher --fee-rate, or later", sweep.fee_sats);
+    let tx = sweep.tx().map_err(anyhow::Error::msg)?;
+    if let Some(reason) = chain.refusal(&tx, sweep.fee_sats).await {
+        anyhow::bail!("the chain source would not take this transaction now: {reason}. Its fee is {} sats. Nothing was approved or sent now. Run the same command again with a higher --fee-rate, or later", sweep.fee_sats);
     }
     Ok(())
 }
@@ -367,7 +366,7 @@ async fn approve_sweep(
         sweep.fee_sats,
         job.plan().destination
     );
-    ensure_taken(job, chain, &sweep).await?;
+    ensure_taken(chain, &sweep).await?;
     crate::move_home_cmd::owner_confirm(&format!(
         "SEND {amount} FEE {} TO {}",
         sweep.fee_sats,

@@ -45,6 +45,12 @@ pub(super) async fn run(
     let mut told = std::collections::HashMap::new();
     let mut passes = 0;
     loop {
+        // First what is approved: this sends, and the reading after it does not.
+        let approved = job
+            .settle_approved(chain.as_ref())
+            .await
+            .map_err(anyhow::Error::msg)?;
+        tell(&approved, &mut told);
         let reading = StillReading::chain();
         let (step, approved) = job
             .advance_leaving(chain.as_ref(), seed, channel_keys, &to)
@@ -73,7 +79,7 @@ pub(super) async fn run(
                         println!("{text}");
                     }
                     println!("{} here: {total} sats in {} coin(s) on {}.\nYou receive {amount} sats at {}.\nFee {fee} sats, {:.1} % of it, at {} sat/vB.\nTransaction {txid}", if send.channel_money { "Money of closed channels" } else { "On-chain money" }, send.inputs.len(), to.network, to.destination, fee as f64 * 100.0 / total as f64, to.fee_rate_sat_vb);
-                    ensure_taken(&job, chain.as_ref(), &send.sweep).await?;
+                    ensure_taken(chain.as_ref(), &send.sweep).await?;
                     crate::move_home_cmd::owner_confirm(&format!("SEND {amount} FEE {fee} TO {}", to.destination))
                         .with_context(|| format!("transaction {txid} was not approved and is not sent. What you approved before stays approved; run the same command again to follow it"))?;
                     job.approve_leaving(chain.as_ref(), &to, send).await.map_err(|e| anyhow::anyhow!("transaction {txid} was not sent now: {e}. What you approved before stays approved. Run the same command again: it says where each one is"))?;
@@ -97,6 +103,9 @@ pub(super) async fn run(
                     println!("{}", nothing_found(&job.plan().node_id, config));
                 }
                 println!("{} A channel that a partner has not closed yet is not in these sums: to bring it home, run konsensus recover --confirm with the partners in the config and --destination {}{}.", if sent.channel_money { "Money of closed channels was sent too." } else { "No money of closed channels was found." }, job.plan().destination, if job.plan().fee_rate_sat_vb == 2 { String::new() } else { format!(" --fee-rate {}", job.plan().fee_rate_sat_vb) });
+                if job.verification().is_some() && sent.sends.is_empty() {
+                    println!("{HUB_FIRST_OFF}");
+                }
                 println!("{OWN_CLOSE}");
                 if let Some(text) = closed_by_this_box(&last_test, chrono::Utc::now()) {
                     println!("This is NOT finished. {text}");
@@ -111,6 +120,9 @@ pub(super) async fn run(
         }
     }
 }
+
+/// While the hub of the last test is selected, that test comes before the partners.
+const HUB_FIRST_OFF: &str = "If the hub of the last test is gone, first set `enabled = false` in [lightning.liquidity] of the config. Then the other partners are met.";
 
 /// Words alone start a box again only after recovery brought channel money home.
 const NEW_BOX: &str = "A new box needs new words: `konsensus init` in a new directory. These words cannot start one, unless a partner still holds a channel with them.";

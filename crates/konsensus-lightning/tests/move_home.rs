@@ -414,12 +414,28 @@ fn one_channel(connected: bool) -> Fake {
 }
 
 #[test]
-fn an_old_locked_journal_goes_on_and_keeps_its_force_consent() {
+fn a_force_consent_that_an_old_release_never_carried_out_is_asked_again() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join(JOURNAL_FILE);
     old_journal(&path, &[old_id(1)]);
+    // The partner is back: they close together, without the long wait.
+    let mut backend = one_channel(true);
+    let mut job = Job::load(&path, &plan()).unwrap().unwrap();
+    assert_eq!(job.lapsed_force_consents(), &BTreeSet::from([id(1)]));
+    job.advance(&mut backend).unwrap();
+    assert_eq!(*backend.closes.borrow(), vec![(id(1), false)]);
+    // Nor does it come back to life once this release has written the journal.
+    let mut job = Job::load(&path, &plan()).unwrap().unwrap();
+    assert!(job.lapsed_force_consents().is_empty());
+    job.advance(&mut backend).unwrap();
+    assert_eq!(*backend.closes.borrow(), vec![(id(1), false)]);
+    // Typed again, with the warning of this release, it counts.
+    old_journal(&path, &[old_id(1)]);
     let mut backend = one_channel(false);
     let mut job = Job::load(&path, &plan()).unwrap().unwrap();
+    job.approve_force(&BTreeSet::from([id(1)]), &backend)
+        .unwrap();
+    assert!(job.lapsed_force_consents().is_empty());
     job.advance(&mut backend).unwrap();
     assert_eq!(*backend.closes.borrow(), vec![(id(1), true)]);
 }
@@ -471,6 +487,8 @@ fn a_partner_that_closed_meanwhile_does_not_lock_an_old_journal() {
     // Asked for by this release: the wrapped form no longer proves anything.
     old_journal(&path, &[old_id(1)]);
     let mut job = Job::open(&path).unwrap().unwrap();
+    job.approve_force(&BTreeSet::from([id(1)]), &one_channel(false))
+        .unwrap();
     job.advance(&mut one_channel(false)).unwrap();
     assert!(job.cancel(&Fake::default()).is_err());
     assert!(Job::open(&path)

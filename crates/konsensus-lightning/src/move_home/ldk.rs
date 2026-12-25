@@ -13,17 +13,12 @@ pub fn parse_channel_id(text: &str) -> Result<ldk_node::UserChannelId> {
     Ok(crate::ldk::parse_user_channel_id(text.trim())?)
 }
 
-/// Closing money, if any, is in a block and on this wallet's own addresses.
-pub fn all_back_in_wallet(balances: &ldk_node::BalanceDetails) -> bool {
-    balances
-        .pending_balances_from_channel_closures
-        .iter()
-        .all(|b| {
-            matches!(
-                b,
-                PendingSweepBalance::AwaitingThresholdConfirmations { .. }
-            )
-        })
+/// This closing money is in a block and on one of this wallet's own addresses.
+fn back_in_wallet(sweep: &PendingSweepBalance) -> bool {
+    matches!(
+        sweep,
+        PendingSweepBalance::AwaitingThresholdConfirmations { .. }
+    )
 }
 
 /// Only constructed by the owner-console maintenance command (or regtest).
@@ -77,6 +72,7 @@ impl Backend for LdkBackend<'_> {
                     id: channel_id(ch.user_channel_id),
                     peer: ch.counterparty_node_id.to_string(),
                     shutting_down: closing.contains(&ch.user_channel_id),
+                    close_delay_blocks: ch.force_close_spend_delay,
                     connected: peers
                         .iter()
                         .any(|p| p.node_id == ch.counterparty_node_id && p.is_connected),
@@ -88,6 +84,11 @@ impl Backend for LdkBackend<'_> {
             lightning_claims: balances.lightning_balances.len(),
             pending_sweeps: balances.pending_balances_from_channel_closures.len(),
             blocks_until_released,
+            unconfirmed_sweeps: balances
+                .pending_balances_from_channel_closures
+                .iter()
+                .filter(|sweep| !back_in_wallet(sweep))
+                .count(),
             anchor_reserve_sats: balances.total_anchor_channels_reserve_sats,
             claim_details: balances
                 .lightning_balances

@@ -2,10 +2,11 @@
 use crate::config::{ChainConfig, LightningConfig, NodeConfig};
 use anyhow::{Context, Result};
 use clap::Args;
+use konsensus_chain::recovery::RecoveryChain;
 use konsensus_core::traits::lightning::LightningProvider;
 use konsensus_lightning::{
     move_home::{
-        plain_id, Backend, Job, LdkBackend, Plan, Progress, Snapshot, JOURNAL_FILE,
+        plain_id, Backend, Job, LdkBackend, Plan, Progress, Snapshot, Sweep, JOURNAL_FILE,
         PRUNE_DELAY_BLOCKS,
     },
     LdkConfig, LdkProvider,
@@ -65,6 +66,10 @@ fn validate_confirmation(expected: &str, response: &str) -> Result<()> {
     );
     Ok(())
 }
+/// The approved send is in no block, and the chain source was asked to take it.
+fn not_taken(txid: &str, reason: &str, plan: &Plan) -> String {
+    format!("Sweep {txid} is approved and saved, but NOT sent: the chain source did not take it ({reason}). It is tried again while this runs, and at every later run. If its fee is too low for now, that can last until fees fall. Nothing is lost. To pay more for the same coins: `konsensus restore` the words into a NEW directory, and there run `konsensus recover --confirm --send-everything-to {} --fee-rate N` with N above {}. That needs no partner. All channels of this box are closed, so nothing else changes, and only one of the two transactions can ever arrive.", plan.destination, plan.fee_rate_sat_vb)
+}
 /// How long a number of blocks from now takes, with a date.
 /// Rounded up: too early is worse than too late.
 pub(super) fn about(blocks: u32, now: chrono::DateTime<chrono::Utc>) -> String {
@@ -76,8 +81,13 @@ pub(super) fn about(blocks: u32, now: chrono::DateTime<chrono::Utc>) -> String {
     )
 }
 /// Said before the consent: it is the longest wait, and it cannot be undone.
-fn one_sided_close_waits(now: chrono::DateTime<chrono::Utc>) -> String {
-    format!("A one-sided close cannot be undone and is slow. First the money waits out the delay of the channel. After it is back in this wallet, Lightning keeps it on a list for {}, counted from today at the earliest. Until then this box sends NOTHING home, also not the money that is in its wallet now; `konsensus start` and `--cancel` are refused. If the other box may still come back, wait for it: a close together has no such wait.", about(PRUNE_DELAY_BLOCKS, now))
+/// `delay`: the longest of the channels that would close.
+fn one_sided_close_waits(delay: Option<u16>, now: chrono::DateTime<chrono::Utc>) -> String {
+    let first = delay.map_or("the delay of the channel".into(), |blocks| {
+        format!("the delay of the channel, {blocks} blocks")
+    });
+    let all = PRUNE_DELAY_BLOCKS + u32::from(delay.unwrap_or(0));
+    format!("A one-sided close cannot be undone and is slow. First the money waits out {first}. After it is back in this wallet, Lightning keeps it on a list for {PRUNE_DELAY_BLOCKS} more. Together at least {}. Until then this box sends NOTHING home, also not the money that is in its wallet now; `konsensus start` and `--cancel` are refused. If the other box may still come back, wait for it: a close together has no such wait.", about(all, now))
 }
 fn release_line(snapshot: &Snapshot, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
     let blocks = snapshot.blocks_until_released?;
@@ -86,6 +96,8 @@ fn release_line(snapshot: &Snapshot, now: chrono::DateTime<chrono::Utc>) -> Opti
         about(blocks, now),
         if snapshot.only_waits_for_release() {
             "Nothing else is open: you may stop this command with Ctrl-C and run the same one again then."
+        } else if snapshot.unconfirmed_sweeps > 0 {
+            "Money of another close is in no block yet, and has the same wait after that: keep this command running."
         } else {
             "Other closes or claims are still open: keep this command running."
         }
@@ -215,16 +227,35 @@ pub async fn run(args: MoveHomeArgs) -> Result<()> {
         let _lease = &lease;
         false
     });
+    // Asked before a consent, and what became of an approved send.
+    let chain = if args.confirm {
+        Some(crate::recover_cmd::chain(&config.chain, network.parse()?).await?)
+    } else {
+        None
+    };
     let provider = LdkProvider::new_for_move_home(ldk_config, deny_work).await?;
-    let result = run_job(&args, &provider, plan, journal, existing).await;
+    let result = run_job(&args, &provider, chain.as_deref(), plan, journal, existing).await;
     let shutdown = provider.shutdown().await;
     result?;
     shutdown?;
     Ok(())
 }
+/// Sends this approved transaction once more, and says why the source does not take
+/// it. `None`: it did, or gave no clear answer.
+async fn refused(chain: &dyn RecoveryChain, sweep: &Sweep) -> Result<Option<String>> {
+    use konsensus_core::traits::chain::ChainError;
+    let tx = sweep.tx().map_err(anyhow::Error::msg)?;
+    let Err(ChainError::Backend(reason)) = chain.broadcast(&tx).await else {
+        return Ok(None);
+    };
+    // One that is in a block or a mempool already is refused by some sources too.
+    let shown = chain.transaction(tx.compute_txid()).await;
+    Ok((!matches!(shown, Ok(Some(_)))).then_some(reason))
+}
 async fn run_job(
     args: &MoveHomeArgs,
     provider: &LdkProvider,
+    chain: Option<&dyn RecoveryChain>,
     plan: Plan,
     journal: PathBuf,
     existing: Option<Job>,
@@ -275,10 +306,17 @@ async fn run_job(
         Some(job) => job,
         None => Job::begin(&journal, plan).map_err(anyhow::Error::msg)?,
     };
+    let lapsed = job.lapsed_force_consents();
+    if !lapsed.is_empty() {
+        println!("An earlier version saved a consent to close one-sided and never carried it out: {lapsed:?}. It does not count any more. This now closes together with the other box as soon as that is connected. If it will not come back, add --force-close and --confirm-force-close; what that means is said before you type it.");
+    }
     if !args.force_close.is_empty() {
         let selected: BTreeSet<_> = args.force_close.iter().map(|id| plain_id(id)).collect();
         println!("Force-close spends CURRENT live state, costs more, and may lock funds for CSV/HTLC delays. Channels: {selected:?}");
-        println!("{}", one_sided_close_waits(chrono::Utc::now()));
+        let channels = backend.snapshot().map_err(anyhow::Error::msg)?.channels;
+        let delays = channels.iter().filter(|c| selected.contains(&c.id));
+        let delay = delays.filter_map(|c| c.close_delay_blocks).max();
+        println!("{}", one_sided_close_waits(delay, chrono::Utc::now()));
         owner_confirm(&format!(
             "FORCE CLOSE {}",
             selected.iter().cloned().collect::<Vec<_>>().join(",")
@@ -293,19 +331,52 @@ async fn run_job(
         let guard = lock.lock().await;
         let progress = job.advance(&mut backend).map_err(anyhow::Error::msg)?;
         match progress {
-            Progress::Waiting { snapshot, close_errors } => {
-                println!("Waiting for channel closes/claims (not complete): {}", serde_json::to_string(&snapshot)?);
-                if let Some(line) = release_line(&snapshot, chrono::Utc::now()) { println!("{line}"); }
-                for error in close_errors { println!("Close pending/error: {error}"); }
+            Progress::Waiting {
+                snapshot,
+                close_errors,
+            } => {
+                println!(
+                    "Waiting for channel closes/claims (not complete): {}",
+                    serde_json::to_string(&snapshot)?
+                );
+                if let Some(line) = release_line(&snapshot, chrono::Utc::now()) {
+                    println!("{line}");
+                }
+                for error in close_errors {
+                    println!("Close pending/error: {error}");
+                }
             }
             Progress::SweepPreview(sweep) => {
                 let amount = sweep.validate(job.plan()).map_err(anyhow::Error::msg)?;
-                println!("Sweep preview: {amount} sats to {}, fee {} sats; txid {}. No change output.", job.plan().destination, sweep.fee_sats, sweep.txid().map_err(anyhow::Error::msg)?);
-                owner_confirm(&format!("SEND {amount} FEE {} TO {}", sweep.fee_sats, job.plan().destination))?;
-                job.approve_sweep(&sweep, &backend).map_err(anyhow::Error::msg)?;
+                println!(
+                    "Sweep preview: {amount} sats to {}, fee {} sats; txid {}. No change output.",
+                    job.plan().destination,
+                    sweep.fee_sats,
+                    sweep.txid().map_err(anyhow::Error::msg)?
+                );
+                if let Some(chain) = chain {
+                    crate::recover_cmd::ensure_taken(chain, &sweep).await?;
+                }
+                owner_confirm(&format!(
+                    "SEND {amount} FEE {} TO {}",
+                    sweep.fee_sats,
+                    job.plan().destination
+                ))?;
+                job.approve_sweep(&sweep, &backend)
+                    .map_err(anyhow::Error::msg)?;
                 println!("Sweep consent saved. Broadcast/confirmation is still pending.");
             }
-            Progress::Confirming { txid, confirmations } => println!("Sweep {txid}: {confirmations}/6 confirmations. Zero means queued, unconfirmed or unknown; broadcast acceptance is not assumed."),
+            Progress::Confirming {
+                txid,
+                confirmations,
+            } => {
+                println!("Sweep {txid}: {confirmations}/6 confirmations. Zero means queued, unconfirmed or unknown; broadcast acceptance is not assumed.");
+                if let (0, Some(chain), Some(sweep)) = (confirmations, chain, job.sweep(&txid)) {
+                    if let Some(reason) = refused(chain, sweep).await? {
+                        println!("{}", not_taken(&txid, &reason, job.plan()));
+                    }
+                }
+            }
             Progress::Complete => {
                 println!("Move home complete in the current synced chain view: no channels, claims, pending sweeps or wallet balance; all migration sweeps have at least 6 confirmations. Retain the seed and live store for reorgs/late payments. Normal startup remains locked.");
                 return Ok(());
@@ -333,10 +404,12 @@ mod tests {
     #[test]
     fn the_four_weeks_are_said_before_the_consent_and_while_waiting() {
         let now = "2026-12-25T00:00:00Z".parse().unwrap();
-        let text = one_sided_close_waits(now);
+        let text = one_sided_close_waits(Some(2016), now);
         for part in [
-            "4038 blocks",
-            "23 January 2027",
+            "channel, 2016 blocks",
+            "4038 more",
+            "6054 blocks",
+            "6 February 2027",
             "NOTHING home",
             "`--cancel` are refused",
         ] {
@@ -352,9 +425,39 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("you may stop"), "{text}");
+        // A second close whose money is in no block yet has its whole wait ahead.
+        snapshot.pending_sweeps = 2;
+        snapshot.unconfirmed_sweeps = 1;
+        let text = release_line(&snapshot, now).unwrap();
+        assert!(
+            text.contains("another close") && !text.contains("you may stop"),
+            "{text}"
+        );
+        snapshot.unconfirmed_sweeps = 0;
         snapshot.lightning_claims = 1;
         let text = release_line(&snapshot, now).unwrap();
         assert!(text.contains("keep this command running"), "{text}");
+    }
+    #[test]
+    fn a_send_that_nobody_takes_is_said_with_the_way_on() {
+        let plan = Plan::new(
+            "node".into(),
+            "regtest",
+            "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
+            2,
+        )
+        .unwrap();
+        let text = not_taken("ab12", "min relay fee not met", &plan);
+        for part in [
+            "ab12",
+            "NOT sent",
+            "min relay fee not met",
+            "NEW directory",
+            "--send-everything-to mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
+            "above 2",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
     }
     #[test]
     fn cancel_stands_alone_and_needs_no_destination() {
