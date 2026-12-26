@@ -78,6 +78,18 @@ pub struct MessageRuntime {
     pub(crate) session_waits: Mutex<HashMap<NodeId, usize>>,
     /// The one block height read the status polls share.
     pub(crate) shown_height: crate::shown_height::ShownHeight,
+    /// When the blocks an open approved payment waits for were made.
+    pub(crate) block_times: crate::block_times::BlockTimes,
+    /// Held while approved payments are looked up one after the other: the
+    /// operation whose turn was last.
+    pub(crate) payment_look_ups: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// Held while an invoice is looked for in the box's records and claimed, so
+    /// two payments of one invoice cannot both pass (`payments::once`).
+    pub(crate) invoice_claims: tokio::sync::Mutex<()>,
+    /// The payments of invoices this run is making now, by the id of their claim.
+    pub(crate) invoices_under_way: Mutex<std::collections::HashSet<String>>,
+    /// The payment hashes on record when this run first paid an invoice.
+    pub(crate) old_payment_hashes: tokio::sync::Mutex<Option<crate::handlers::payments::once::OldHashes>>,
 }
 
 /// Shared state for the API server.

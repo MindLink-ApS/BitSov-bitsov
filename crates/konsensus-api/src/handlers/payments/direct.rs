@@ -26,7 +26,7 @@
 //! binding, insertion time and state): a refusal that freed the id and a new
 //! request that reused it can never receive an earlier request's receipt.
 
-use super::fee_paid_msat;
+use super::{fee_paid_msat, once::Payer};
 use crate::handlers::messages::{SettlementPoll, SettlementUpdates};
 use crate::{error::ApiError, metered::Debit, state::AppState};
 use axum::{http::StatusCode, Json};
@@ -60,7 +60,12 @@ const SETTLE_WAIT: Duration = Duration::from_secs(3);
 
 /// Bound on one backend status read, so a stalled provider still yields a
 /// timely answer (`202 in_flight`) instead of hanging the request.
-const STATUS_READ_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const STATUS_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Of a payment that is over and whose outcome nobody can tell any more.
+pub(super) const STATUS_UNKNOWN: &str = "unknown";
+
+const UNKNOWN_MESSAGE: &str = "Nobody can tell any more whether this payment arrived: its answer was lost, and it can no longer be on its way. Ask the recipient. Nothing is dispatched again, under this request_id or another; the recipient can make a new invoice.";
 
 const IN_FLIGHT_MESSAGE: &str = "Not settled yet. Repeat this request with the same request_id to learn the outcome, or poll GET /api/v1/payments/{payment_hash}. Nothing is dispatched again under this request_id.";
 
@@ -69,7 +74,8 @@ const IN_FLIGHT_MESSAGE: &str = "Not settled yet. Repeat this request with the s
 /// `replayed` are additions.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DirectPaymentResponse {
-    /// `settled` or `in_flight` (a failure is an error response).
+    /// `settled`, `in_flight`, or `unknown` when nobody can tell any more (a
+    /// failure is an error response).
     pub status: String,
     /// The client's idempotency key, echoed.
     pub request_id: String,
@@ -107,6 +113,42 @@ enum Receipt {
     },
 }
 
+/// The payment hash an invoice payment's row names, if it can be read.
+pub(super) fn invoice_hash(row: &ChannelOpenOperation) -> Option<String> {
+    let request: Value = serde_json::from_slice(&row.request).ok()?;
+    if let Some(hash) = request["payment_hash"].as_str() {
+        return Some(hash.to_owned());
+    }
+    let invoice: lightning_invoice::Bolt11Invoice = request["bolt11"].as_str()?.parse().ok()?;
+    Some(invoice.payment_hash().to_string())
+}
+
+/// The amount of the invoice that a row is of.
+pub(super) fn invoice_amount(row: &ChannelOpenOperation) -> Option<u64> {
+    let request: Value = serde_json::from_slice(&row.request).ok()?;
+    let invoice: lightning_invoice::Bolt11Invoice = request["bolt11"].as_str()?.parse().ok()?;
+    invoice.amount_milli_satoshis()
+}
+
+/// Whether `id` is the key of an invoice payment in this ledger.
+pub(super) fn is_key(id: &str) -> bool {
+    id.starts_with("pay:") || id.starts_with("pay_approved:")
+}
+
+/// What a row says of its payment, or `None` if it is final and failed. A row
+/// that cannot be read may have been paid.
+pub(super) fn sent(row: &ChannelOpenOperation) -> Option<super::once::Sent> {
+    use super::once::Sent;
+    if row.state != CHANNEL_OPEN_OPENED {
+        return Some(Sent::Open);
+    }
+    match row.result.as_deref().map(serde_json::from_slice::<Receipt>) {
+        Some(Ok(Receipt::Failed { .. })) => None,
+        Some(Ok(Receipt::Settled(_))) => Some(Sent::Settled),
+        _ => Some(Sent::Open),
+    }
+}
+
 /// Who a `request_id` belongs to. Part of the ledger key, so operations of
 /// different callers never collide, and part of the request binding.
 pub(super) enum Caller {
@@ -129,6 +171,16 @@ impl Caller {
             Self::Owner => "owner".into(),
             Self::Client(id) => format!("client:{id}"),
         }
+    }
+    /// The ledger key of this caller's request.
+    pub(super) fn key(&self, route: &str, request_id: &str) -> String {
+        format!("{route}:{}:{request_id}", self.scope())
+    }
+    /// The narrower answer for an invoice this client's own grant paid.
+    fn same_grant_paid(&self, state: &AppState, payment_hash: &str) -> Option<ApiError> {
+        let Self::Client(id) = self else { return None };
+        let paid = state.pairing.as_ref()?.grant_paid_invoice(id, payment_hash);
+        paid.then_some(ApiError::BudgetExceeded(crate::spend_budget::BudgetRefusal::DuplicatePayment))
     }
 }
 
@@ -252,7 +304,7 @@ where
     let scope = caller.scope();
     let ident = Ident {
         route,
-        key: format!("{route}:{scope}:{request_id}"),
+        key: caller.key(route, &request_id),
         request_id,
     };
     // Saved receipts answer even while the wallet is not money-ready.
@@ -273,6 +325,22 @@ where
         return replay(state, row, &ident, &op, &hash).await;
     }
     let pending = ChannelOpenOperation::pending(ident.key.clone(), hash.clone(), request);
+    // One invoice is paid once, whoever asks: looked for in every record the box
+    // has, and claimed, before another payment can look.
+    let (mut claim, mut turn) = (None, None);
+    if let Some(invoice) = op.payment_hash.as_deref() {
+        match super::once::take(state, invoice, Payer::Direct(&ident.key)).await {
+            Ok((claimed, held)) => (claim, turn) = (Some(claimed), Some(held)),
+            Err(refused) => {
+                // The same request, at the same moment, was first: this one is
+                // told what becomes of that one, not that there is another.
+                if let Some(row) = state.storage.get_channel_open_operation(&ident.key).await.map_err(storage)? {
+                    return replay(state, row, &ident, &op, &hash).await;
+                }
+                return Err(caller.same_grant_paid(state, invoice).unwrap_or(refused).with_routing_fee(op.max_routing_fee_msat));
+            }
+        }
+    }
     if !state
         .storage
         .insert_channel_open_operation(&pending)
@@ -285,27 +353,50 @@ where
             .await
             .map_err(storage)?
             .ok_or_else(|| storage("missing operation after duplicate insert"))?;
+        drop(turn);
+        if let Some(claim) = &mut claim {
+            claim.release(state).await;
+        }
         return replay(state, row, &ident, &op, &hash).await;
     }
+    drop(turn);
     let cap = op.max_routing_fee_msat;
     // Only the durable insert winner reaches the budget and the backend. A
     // refusal before dispatch frees the id; anything after may have paid.
     let debit = match debit(&op) {
         Ok(debit) => debit,
         Err(error) => {
-            release(state, &ident.key).await;
+            release(state, &ident.key, claim.as_mut()).await;
             return Err(error.with_routing_fee(cap));
         }
     };
+    if let Some(claim) = &mut claim {
+        if let Err(error) = claim.hand_over(state).await {
+            debit.as_ref().unwrap_or(&Debit::unmetered()).released(&op.recipient);
+            release(state, &ident.key, Some(claim)).await;
+            return Err(error.with_routing_fee(cap));
+        }
+    }
     let unmetered = Debit::unmetered();
     let guard = debit.as_ref().unwrap_or(&unmetered);
     // Subscribed before dispatch so a hint emitted during the call is kept.
     let updates = SettlementUpdates::subscribe(state.lightning.as_ref());
-    match guard.dispatch(send(&op)).await {
+    let (asked, wallet) = (claim.as_mut().map(super::once::Claim::asking), send(&op));
+    let sent = guard.dispatch(async move {
+        if let Some(asked) = asked {
+            asked.now();
+        }
+        wallet.await
+    })
+    .await;
+    if let (Some(claim), Ok(answer @ Ok(_))) = (&mut claim, &sent) {
+        claim.answered(state, answer).await;
+    }
+    match sent {
         Err(error @ ApiError::BudgetExceeded(_)) => {
             // Authority was lost before the backend was polled: nothing moved.
             guard.released(&op.recipient);
-            release(state, &ident.key).await;
+            release(state, &ident.key, claim.as_mut()).await;
             Err(error.with_routing_fee(cap))
         }
         Err(error) => {
@@ -322,7 +413,10 @@ where
         }
         Ok(Err(error @ (LightningError::PaymentNotDispatched(_) | LightningError::NotReady))) => {
             guard.released(&op.recipient);
-            release(state, &ident.key).await;
+            if let Some(claim) = &mut claim {
+                claim.refused(state).await;
+            }
+            release(state, &ident.key, None).await;
             Err(ApiError::from(error).with_routing_fee(cap))
         }
         Ok(Err(error)) => {
@@ -367,7 +461,7 @@ pub(super) async fn recorded(
     let scope = caller.scope();
     let ident = Ident {
         route,
-        key: format!("{route}:{scope}:{request_id}"),
+        key: caller.key(route, request_id),
         request_id: request_id.into(),
     };
     let read = || state.storage.get_channel_open_operation(&ident.key);
@@ -433,18 +527,41 @@ async fn replay(
         (_, _) => DirectPaymentResponse::in_flight(ident, op),
     };
     if !template.payment_hash.is_empty() {
-        if let Some(details) = terminal_outgoing(state, &template.payment_hash).await {
+        if let Some(details) = terminal_outgoing(state, &template.payment_hash, &row.operation_id).await {
             return conclude(state, ident, op, &row, details, true).await;
         }
     }
     let mut body = template;
-    body.status = STATUS_IN_FLIGHT.into();
-    body.message = Some(IN_FLIGHT_MESSAGE.into());
+    if is_unknown(state, &row, &body).await {
+        body.status = STATUS_UNKNOWN.into();
+        body.message = Some(UNKNOWN_MESSAGE.into());
+    } else {
+        body.status = STATUS_IN_FLIGHT.into();
+        body.message = Some(IN_FLIGHT_MESSAGE.into());
+    }
     let mut value = view(body, true)?;
     if let Some(error) = row.last_error {
         value["last_error"] = error.into();
     }
     Ok((StatusCode::ACCEPTED, Json(value)))
+}
+
+/// Whether nobody can tell any more how `row`'s payment ended, written down when
+/// that is first known. The row is not final: a settlement the wallet learns of
+/// after all is still told. An approval has a record of its own for this.
+async fn is_unknown(state: &AppState, row: &ChannelOpenOperation, body: &DirectPaymentResponse) -> bool {
+    if body.status == STATUS_UNKNOWN {
+        return true;
+    }
+    if !row.operation_id.starts_with("pay:") || !super::once::is_lost(state, &body.payment_hash, Some(Payer::Direct(&row.operation_id))).await {
+        return false;
+    }
+    let body = DirectPaymentResponse { status: STATUS_UNKNOWN.into(), ..body.clone() };
+    // An earlier version reads it as in flight. Not written: found again.
+    if let Ok(receipt) = serde_json::to_vec(&Receipt::InFlight(body)) {
+        write(state, row, CHANNEL_OPEN_UNCERTAIN, Some(&receipt), row.last_error.as_deref()).await;
+    }
+    true
 }
 
 /// Report `details` and record it against `expected`: the row this request
@@ -597,6 +714,8 @@ async fn settle_briefly(
             .max(Duration::from_millis(50));
         if let Ok(Ok(details)) = tokio::time::timeout(
             remaining,
+            // Asked directly: the wallet has answered about this payment, so
+            // what it says is of it (`once::status` is for all others).
             state.lightning.get_payment_status(&latest.payment_hash),
         )
         .await
@@ -611,23 +730,25 @@ async fn settle_briefly(
     }
 }
 
-/// The backend's final word on an outgoing payment, if it has one. An
+/// The final word on the payment under the ledger key `key`, if there is one. An
 /// incoming record under the same hash (a self-payment's invoice, or someone
 /// else paying it) is not proof that this payment settled.
-pub(super) async fn terminal_outgoing(state: &AppState, payment_hash: &str) -> Option<PaymentDetails> {
-    let details = tokio::time::timeout(
+pub(super) async fn terminal_outgoing(state: &AppState, payment_hash: &str, key: &str) -> Option<PaymentDetails> {
+    let told = tokio::time::timeout(
         STATUS_READ_TIMEOUT,
-        state.lightning.get_payment_status(payment_hash),
-    )
-    .await
-    .ok()?
-    .ok()?;
+        super::once::status(state, payment_hash, Payer::Direct(key)),
+    );
+    let Ok(Ok(super::once::Told::Is(details))) = told.await else { return None };
     (details.direction == PaymentDirection::Outgoing && is_terminal(&details)).then_some(details)
 }
 
 /// Free an id after a proven non-dispatch. Not retried: after an ambiguous
 /// acknowledgement another request may already own a new pending row.
-async fn release(state: &AppState, key: &str) {
+async fn release(state: &AppState, key: &str, claim: Option<&mut super::once::Claim>) {
+    // First: while the row stands nobody else can have claimed the invoice.
+    if let Some(claim) = claim {
+        claim.release(state).await;
+    }
     if let Err(error) = state
         .storage
         .delete_pending_channel_open_operation(key)

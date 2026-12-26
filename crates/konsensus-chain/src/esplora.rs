@@ -404,6 +404,10 @@ impl EsploraProvider {
             // so even a blackholed primary leaves time to try every fallback.
             let timeout = if path == "/blocks/tip/height" {
                 std::time::Duration::from_secs(4) / self.endpoints.len() as u32
+            } else if path.starts_with("/block") {
+                // A header takes two of these. As for the newest one, a first
+                // server that hangs must leave its caller time for the next.
+                TIP_LOOKUP_TIMEOUT.min(std::time::Duration::from_secs(self.config.timeout_secs))
             } else {
                 std::time::Duration::from_secs(self.config.timeout_secs)
             };

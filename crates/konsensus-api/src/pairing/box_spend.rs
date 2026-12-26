@@ -12,6 +12,7 @@
 //!   here as spent.
 //!
 //! Moving a held amount from one budget to its successor changes neither.
+use super::allowance::ALLOWANCE_GRANTED_BY;
 use super::{PairingFile, SpendGrant};
 use crate::spend_budget::GrantBudget;
 use serde::{Deserialize, Serialize};
@@ -125,7 +126,8 @@ impl PairingFile {
     }
 
     /// A store from before this record existed: take over what its weekly
-    /// budgets have written down about windows that ended.
+    /// budgets have written down about windows that ended, and the recent
+    /// reservations its breakers remember.
     pub(super) fn seed_box_spend(&mut self) {
         if !self.box_spend.is_empty() {
             return;
@@ -140,6 +142,34 @@ impl PairingFile {
                 }
             }
         }
+        // The windows of one weekly budget hand their history on, so the same
+        // reservation can stand in several of them: per pairing and second the
+        // largest counts. Every other budget has a history of its own.
+        let mut handed_on = BTreeMap::<(&str, i64), u64>::new();
+        let mut recent = Vec::new();
+        let histories = self.allowances.iter().filter_map(|(client, allowance)| {
+            Some((client.as_str(), &allowance.carried_breakers.as_ref()?.state))
+        });
+        let windows = self.grants.iter().filter_map(|grant| {
+            let own = grant.granted_by == ALLOWANCE_GRANTED_BY;
+            own.then_some((grant.client_id.as_str(), &grant.budget.as_ref()?.breaker_state))
+        });
+        for (client, history) in histories.chain(windows) {
+            for (at, msat) in history.reservations() {
+                let most = handed_on.entry((client, at)).or_default();
+                *most = msat.max(*most);
+            }
+        }
+        for ((client, at), msat) in handed_on {
+            recent.push(Recent { id: format!("before:{client}:{at}"), at, msat });
+        }
+        for grant in self.grants.iter().filter(|g| g.granted_by != ALLOWANCE_GRANTED_BY) {
+            for (at, msat) in grant.budget.iter().flat_map(|b| b.breaker_state.reservations()) {
+                recent.push(Recent { id: format!("before:{}:{at}", grant.op_id), at, msat });
+            }
+        }
+        recent.retain(|r| r.msat > 0);
+        self.box_spend.recent = recent;
     }
 
     /// What messages and calls cost after `from`, with all that is still held.
@@ -253,6 +283,31 @@ mod tests {
         file.grants.remove(0);
         file.note_box_spend(NOW);
         assert_eq!(day(&file, NOW), 3_000);
+    }
+
+    /// A store from before this record: its breakers' history is taken over
+    /// with its own times. A window starts from the last one's history, so the
+    /// same reservation can stand there twice; it counts once.
+    #[test]
+    fn an_older_store_brings_its_recent_reservations() {
+        let mut file = PairingFile { grants: vec![grant("old"), grant("new"), grant("other")], ..Default::default() };
+        let reserve = |file: &mut PairingFile, n: usize, msat: u64, at: i64| {
+            let charge = Charge { recipient: "peer".into(), amount_msat: msat };
+            file.grants[n].budget.as_mut().unwrap().reserve_at(&[charge], at).unwrap();
+        };
+        for n in [0, 1] {
+            file.grants[n].granted_by = crate::pairing::allowance::ALLOWANCE_GRANTED_BY.into();
+        }
+        reserve(&mut file, 0, 700, NOW - 500);
+        let history = file.grants[0].budget.as_ref().unwrap().breaker_state.clone();
+        file.grants[1].budget.as_mut().unwrap().breaker_state = history;
+        reserve(&mut file, 1, 200, NOW - 100);
+        reserve(&mut file, 2, 50, NOW - 100);
+        file.seed_box_spend();
+        assert_eq!(file.box_spend.reserved_since(NOW - TEN_MINUTES), 950);
+        assert_eq!(file.box_spend.reserved_since(NOW - 200), 250, "with their own times");
+        file.seed_box_spend();
+        assert_eq!(file.box_spend.reserved_since(NOW - TEN_MINUTES), 950, "once");
     }
 
     #[test]

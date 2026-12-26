@@ -70,6 +70,9 @@ pub struct MemStorage {
     pub outbox_dispatch_gate: Mutex<Option<Arc<PeerWriteGate>>>,
     pub call_offer_dispatch_gate: Mutex<Option<Arc<PeerWriteGate>>>,
     pub fail_call_get_for: Mutex<Option<String>>,
+    /// What the next reads of an invoice's claim fail with, one after the other, and the
+    /// next writes of one that stands for it.
+    pub fail_claim_gets: Mutex<Vec<StorageError>>,
     pub fail_call_put_for: Mutex<Option<String>>,
     /// The next write of this call lands, but reports a failure (a lost acknowledgement).
     pub lose_call_put_ack_for: Mutex<Option<String>>,
@@ -138,6 +141,7 @@ impl MemStorage {
             outbox_dispatch_gate: Mutex::new(None),
             call_offer_dispatch_gate: Mutex::new(None),
             fail_call_get_for: Mutex::new(None),
+            fail_claim_gets: Mutex::new(Vec::new()),
             fail_call_put_for: Mutex::new(None),
             lose_call_put_ack_for: Mutex::new(None),
             outbox_read_hook: Mutex::new(None),
@@ -362,6 +366,11 @@ impl Storage for MemStorage {
         &self,
         op: &konsensus_storage::ChannelOpenOperation,
     ) -> Result<bool, StorageError> {
+        if op.operation_id.starts_with("beside:") {
+            if let Some(error) = self.fail_claim_gets.lock().unwrap().pop() {
+                return Err(error);
+            }
+        }
         let mut rows = self.operations.lock().unwrap();
         if rows.contains_key(&op.operation_id) {
             return Ok(false);
@@ -373,6 +382,11 @@ impl Storage for MemStorage {
         &self,
         id: &str,
     ) -> Result<Option<konsensus_storage::ChannelOpenOperation>, StorageError> {
+        if id.starts_with("invoice:") {
+            if let Some(error) = self.fail_claim_gets.lock().unwrap().pop() {
+                return Err(error);
+            }
+        }
         Ok(self.operations.lock().unwrap().get(id).cloned())
     }
     async fn resolve_channel_open_operation(
@@ -418,6 +432,42 @@ impl Storage for MemStorage {
         op.last_error = last_error.map(str::to_owned);
         op.updated_at = chrono::Utc::now().timestamp_millis();
         Ok(true)
+    }
+    async fn retire_channel_open_operation(&self, kept_as: &str, tombstone: &konsensus_storage::ChannelOpenOperation) -> Result<bool, StorageError> {
+        let mut rows = self.operations.lock().unwrap();
+        let Some(mut old) = rows.remove(&tombstone.operation_id) else { return Ok(false) };
+        old.operation_id = kept_as.into();
+        rows.insert(kept_as.into(), old);
+        rows.insert(tombstone.operation_id.clone(), tombstone.clone());
+        Ok(true)
+    }
+    async fn list_direct_payment_operations(&self) -> Result<konsensus_storage::DirectPayments, StorageError> {
+        let rows = self.operations.lock().unwrap();
+        let direct = |id: &str| id.starts_with("pay:") || id.starts_with("pay_approved:");
+        let rows = rows.values().filter(|op| direct(&op.operation_id)).cloned().collect();
+        Ok(konsensus_storage::DirectPayments { rows, ..Default::default() })
+    }
+    async fn list_outbox_operations_by_payment(
+        &self,
+        payment_hash: &str,
+    ) -> Result<Vec<konsensus_storage::OutboxOperation>, StorageError> {
+        let named = |hash: &Option<String>| hash.as_deref() == Some(payment_hash);
+        let rows = self.outbox.lock().unwrap();
+        Ok(rows.values().filter(|op| named(&op.payment_hash) || named(&op.admission_payment_hash)).cloned().collect())
+    }
+    async fn list_sent_payment_hashes(&self, sender: &str) -> Result<konsensus_storage::SentPayments, StorageError> {
+        let operations = self.outbox.lock().unwrap();
+        let named = operations.values().flat_map(|op| [op.payment_hash.clone(), op.admission_payment_hash.clone()]);
+        let messages = self.messages.lock().unwrap();
+        let sent = messages.values().filter(|m| m.sender.to_hex() == sender);
+        let hashes = named.flatten().chain(sent.map(|m| hex::encode(m.payment_proof.payment_hash))).collect();
+        Ok(konsensus_storage::SentPayments { hashes, ..Default::default() })
+    }
+    async fn sent_message_paid_with(&self, sender: &str, payment_hash: &str) -> Result<bool, StorageError> {
+        let messages = self.messages.lock().unwrap();
+        Ok(messages
+            .values()
+            .any(|m| m.sender.to_hex() == sender && hex::encode(m.payment_proof.payment_hash) == payment_hash))
     }
     async fn delete_pending_channel_open_operation(&self, id: &str) -> Result<bool, StorageError> {
         let mut rows = self.operations.lock().unwrap();
@@ -1216,7 +1266,10 @@ impl LightningProvider for StubLightning {
             payment_hash: invoice
                 .as_ref()
                 .map_or("bb".repeat(32), |i| i.payment_hash().to_string()),
-            preimage: Some("cc".repeat(32)),
+            preimage: invoice
+                .as_ref()
+                .and_then(|i| preimage_of(&i.payment_hash().to_string()))
+                .or_else(|| Some("cc".repeat(32))),
             amount_msat: invoice
                 .and_then(|i| i.amount_milli_satoshis())
                 .unwrap_or(1000),
@@ -1383,6 +1436,34 @@ impl ChainProvider for StubChain {
         Ok(true)
     }
 
+    async fn is_synced(&self) -> bool {
+        true
+    }
+}
+
+/// A chain that has grown by so many blocks since a payment, made far enough apart
+/// that their number decides.
+#[derive(Default)]
+pub struct Blocks(pub std::sync::atomic::AtomicU64);
+
+#[async_trait]
+impl ChainProvider for Blocks {
+    fn trust_level(&self) -> TrustLevel {
+        TrustLevel::FullValidation
+    }
+    async fn get_block_height(&self) -> Result<u64, ChainError> {
+        Ok(850_000 + self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    async fn get_block_header(&self, height: u64) -> Result<BlockHeader, ChainError> {
+        let timestamp = 1_700_000_000 + (height - 850_000) * 700;
+        Ok(BlockHeader { height, hash: format!("{height:064x}"), timestamp, bits: 0 })
+    }
+    async fn estimate_fee(&self, _: u32) -> Result<FeeEstimate, ChainError> {
+        Err(ChainError::Connection("not here".into()))
+    }
+    async fn is_tx_confirmed(&self, _: &str, _: u32) -> Result<bool, ChainError> {
+        Err(ChainError::Connection("not here".into()))
+    }
     async fn is_synced(&self) -> bool {
         true
     }
@@ -2254,23 +2335,41 @@ impl MessageTransport for ConnectedStubTransport {
 /// Create a valid BOLT11 invoice string for test purposes.
 ///
 /// Uses the lightning-invoice InvoiceBuilder with a deterministic key.
+/// An invoice of its own each time, as every wallet makes them.
 pub fn create_test_bolt11(amount_msat: u64) -> String {
-    create_test_bolt11_with_hash(amount_msat, [0xcc; 32])
+    create_test_bolt11_with_hash(amount_msat, rand::random())
+}
+
+/// The preimages of the invoices made here, by payment hash.
+static PREIMAGES: std::sync::Mutex<std::collections::BTreeMap<String, [u8; 32]>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The preimage of an invoice made here, hex, as a wallet learns it by paying.
+pub fn preimage_of(payment_hash: &str) -> Option<String> {
+    PREIMAGES.lock().unwrap().get(payment_hash).map(hex::encode)
 }
 
 pub fn create_test_bolt11_with_hash(amount_msat: u64, hash_seed: [u8; 32]) -> String {
+    create_test_bolt11_for(amount_msat, hash_seed, "konsensus test", 3_600)
+}
+
+/// `description` and lifetime as the payee chooses them: an admission binds its
+/// request id and lives less than a minute.
+pub fn create_test_bolt11_for(amount_msat: u64, hash_seed: [u8; 32], description: &str, expiry_secs: u64) -> String {
     use bitcoin::hashes::{sha256, Hash};
     use lightning_invoice::{Currency, InvoiceBuilder};
 
     let payment_hash = sha256::Hash::hash(&hash_seed);
+    PREIMAGES.lock().unwrap().insert(payment_hash.to_string(), hash_seed);
     let payment_secret = lightning_invoice::PaymentSecret([42u8; 32]);
 
     let invoice = InvoiceBuilder::new(Currency::BitcoinTestnet)
-        .description("konsensus test".into())
+        .description(description.into())
         .payment_hash(payment_hash)
         .payment_secret(payment_secret)
         .current_timestamp()
         .min_final_cltv_expiry_delta(18)
+        .expiry_time(std::time::Duration::from_secs(expiry_secs))
         .amount_milli_satoshis(amount_msat)
         .build_signed(|hash| {
             let secp = secp256k1::Secp256k1::new();

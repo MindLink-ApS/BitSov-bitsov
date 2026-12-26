@@ -384,6 +384,45 @@ pub trait Storage: Send + Sync {
     ) -> Result<bool, StorageError> {
         Err(StorageError::Unsupported("channel open operations".into()))
     }
+    /// Put `tombstone` in the place of the row with its id, whatever state that is
+    /// in, and keep the row as it is under the id `kept_as`. Both in one write.
+    /// `false` if there is no such row.
+    async fn retire_channel_open_operation(
+        &self,
+        _kept_as: &str,
+        _tombstone: &crate::ChannelOpenOperation,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported("channel open operations".into()))
+    }
+    /// Every direct payment of an invoice on record (`pay:` and `pay_approved:`
+    /// ids), whatever became of it. Never pruned. A damaged one is named, not left
+    /// out: it may be the payment that is looked for.
+    async fn list_direct_payment_operations(&self) -> Result<crate::DirectPayments, StorageError> {
+        Ok(crate::DirectPayments::default())
+    }
+    /// How the index over the ids of this ledger is. Reads the whole ledger.
+    async fn payment_index(&self) -> Result<crate::LedgerIndex, StorageError> {
+        Ok(crate::LedgerIndex::Whole)
+    }
+    /// Whether this ledger has room for a row with this id. None is written, so this
+    /// does not say whether the disk takes it.
+    async fn try_channel_open_operation(&self, _id: &str) -> Result<(), StorageError> {
+        Ok(())
+    }
+    /// Message operations that name `payment_hash` as their own payment or as
+    /// their admission's.
+    async fn list_outbox_operations_by_payment(&self, _payment_hash: &str) -> Result<Vec<crate::OutboxOperation>, StorageError> {
+        Ok(Vec::new())
+    }
+    /// Every payment hash a message operation names, and every one `sender` paid
+    /// a stored message with. Rows that cannot be read are named, not left out.
+    async fn list_sent_payment_hashes(&self, _sender: &str) -> Result<crate::SentPayments, StorageError> {
+        Ok(crate::SentPayments::default())
+    }
+    /// Whether `sender` paid a stored message with `payment_hash`.
+    async fn sent_message_paid_with(&self, _sender: &str, _payment_hash: &str) -> Result<bool, StorageError> {
+        Ok(false)
+    }
     /// Remove a `pending` record after a proven non-dispatch, so the same id
     /// may be retried. Resolved records are never removed.
     async fn delete_pending_channel_open_operation(&self, _id: &str) -> Result<bool, StorageError> {

@@ -98,6 +98,10 @@ indexed channel is resolved only from an authenticated, six-confirmation funding
 spend, never from the absence of a recoverable output. Authenticated closing
 transaction IDs are journaled and rechecked on resume, including long pauses.
 
+After a restore from the recovery words, neither the box's own record of the invoices
+it paid nor the wallet's memory of its payments exists: do not pay an invoice again that
+the lost box may have paid.
+
 Recovery relies on an honest reachable hub. In-flight HTLCs and legacy v1 payment
 keys are not recovered. No-backup scanning cannot prove how many old channels
 exist; retain the seed for late closes. The host-binding fence detects restored

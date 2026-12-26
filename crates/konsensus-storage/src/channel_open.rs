@@ -70,3 +70,104 @@ macro_rules! channel_open_from_row {
 }
 channel_open_from_row!(sqlx::sqlite::SqliteRow);
 channel_open_from_row!(sqlx::postgres::PgRow);
+
+/// The invoice payments on record, and those that cannot be read.
+#[derive(Debug, Default)]
+pub struct DirectPayments {
+    pub rows: Vec<ChannelOpenOperation>,
+    pub unreadable: Vec<DamagedRow>,
+    /// Rows whose id begins like nothing the box writes itself: channels opened under an
+    /// id of the caller's own, and payments whose id is damaged at its start.
+    pub others: Vec<ChannelOpenOperation>,
+}
+
+/// What the ids begin with that the box itself gives, in the order of the index. Each ends
+/// with a colon, and what follows it is before the same with a semicolon.
+pub(crate) const KINDS: [&str; 9] =
+    ["beside:", "invoice:", "invoices:", "keysend:", "pay:", "pay_approved:", "retired:", "send-onchain:", "try:"];
+
+/// The condition for [`DirectPayments::others`]: the gaps between the kinds, so that no
+/// row of a kind is read for it.
+pub(crate) fn other_ids() -> String {
+    let after = |kind: &str| kind.replace(':', ";");
+    let mut gaps = vec![format!("operation_id < '{}'", KINDS[0])];
+    gaps.extend(KINDS.windows(2).map(|two| format!("(operation_id >= '{}' AND operation_id < '{}')", after(two[0]), two[1])));
+    gaps.push(format!("operation_id >= '{}'", after(KINDS[KINDS.len() - 1])));
+    gaps.join(" OR ")
+}
+
+/// The payment hashes that sent messages name, and the rows that cannot be read.
+#[derive(Debug, Default)]
+pub struct SentPayments {
+    /// One can be there more than once.
+    pub hashes: Vec<String>,
+    pub unreadable: Vec<DamagedRow>,
+}
+
+/// What can still be read of a damaged row, for its owner to know it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamagedRow {
+    /// As it is stored, [`DamagedRow::name`] if that is no text, or
+    /// [`DamagedRow::place`] if it is not known.
+    pub operation_id: String,
+    /// Unix milliseconds.
+    pub created_at: Option<i64>,
+    pub request: Option<Vec<u8>>,
+}
+
+/// What the name of a row begins with whose id is no text.
+pub const NOT_TEXT: &str = "hex:";
+/// What the name of rows begins with of which only their place in a table is known.
+pub const PLACE: &str = "rows:";
+
+/// How the index over the ids of the ledger stands to its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerIndex {
+    Whole,
+    /// The rows can be read without it.
+    Damaged,
+    /// Both can be read, and they do not name the same ids. Either can be wrong.
+    Disagrees,
+}
+
+impl DamagedRow {
+    /// The rows of `table` from `first` on, up to and with `last`: nothing of them can
+    /// be read, not even whether there is one.
+    pub fn place(table: &str, first: i64, last: Option<i64>) -> Self {
+        let last = last.map_or("end".into(), |last| last.to_string());
+        Self { operation_id: format!("{PLACE}{table}:{first}-{last}"), created_at: None, request: None }
+    }
+
+    /// How a row is named whose id is stored as `id`: one that is not text any more by
+    /// its bytes, so that it can be typed.
+    pub fn name(id: Vec<u8>) -> String {
+        String::from_utf8(id).unwrap_or_else(|e| format!("{NOT_TEXT}{}", hex::encode(e.as_bytes())))
+    }
+}
+
+macro_rules! direct_payments_from_rows {
+    ($row:ty) => {
+        impl From<Vec<$row>> for DirectPayments {
+            /// Row by row: a damaged cell spoils its own row and no other.
+            fn from(rows: Vec<$row>) -> Self {
+                use sqlx::{FromRow, Row};
+                let mut found = Self::default();
+                for row in rows {
+                    match ChannelOpenOperation::from_row(&row) {
+                        Ok(op) => found.rows.push(op),
+                        Err(_) => found.unreadable.push(DamagedRow {
+                            operation_id: row.try_get("operation_id").unwrap_or_else(|_| {
+                                DamagedRow::name(row.try_get_unchecked("operation_id").unwrap_or_default())
+                            }),
+                            created_at: row.try_get("created_at").ok(),
+                            request: row.try_get("request").ok(),
+                        }),
+                    }
+                }
+                found
+            }
+        }
+    };
+}
+direct_payments_from_rows!(sqlx::sqlite::SqliteRow);
+direct_payments_from_rows!(sqlx::postgres::PgRow);

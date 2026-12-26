@@ -198,7 +198,7 @@ async fn review_fixture(
                 payee_binding: None,
                 recipient: peer,
                 bolt11: if reply {
-                    create_test_bolt11(amount)
+                    create_test_bolt11_with_hash(amount, [0xcc; 32])
                 } else {
                     "invalid invoice".into()
                 },
@@ -339,7 +339,7 @@ async fn room_reserves_unknown_member_alongside_safe_fallback_within_total_cap()
                 Some(konsensus_api::state::InvoiceResponseData {
                 payee_binding: None,
                 recipient: second,
-                    bolt11: create_test_bolt11(amount),
+                    bolt11: create_test_bolt11_with_hash(amount, [0xcc; 32]),
                     payment_hash: "c2f480d4dda9f4522b9f6d590011636d904accfe59f12f9d66a0221c2558e3a2".into(),
                 })
             }),

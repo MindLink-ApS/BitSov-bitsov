@@ -105,7 +105,8 @@ pub enum KitState {
     Funded,
     /// Definitively not paid. The kit is closed (single use).
     Failed,
-    /// The provider could not say. The reservation stays until reconciled.
+    /// The provider could not say. The reservation stays until reconciled, or until
+    /// nobody can tell any more: then the gift counts as spent, and the kit is closed.
     Unknown,
     /// The sponsor cancelled before dispatch.
     Cancelled,
@@ -159,7 +160,9 @@ impl Kit {
     fn open(&self, now: u64) -> bool {
         match self.state {
             KitState::Offered | KitState::Candidate => self.expires_at > now,
-            KitState::Paying | KitState::Unknown => true,
+            KitState::Paying => true,
+            // Nothing is held any more once nobody can tell how it ended.
+            KitState::Unknown => self.reserved_msat > 0,
             KitState::Funded => self.reserved_msat > 0,
             _ => false,
         }
@@ -173,7 +176,10 @@ impl Kit {
     /// What this kit holds against the purse.
     fn charge(&self, now: u64) -> u64 {
         match self.state {
-            KitState::Paying | KitState::Unknown => self.reserved_msat,
+            KitState::Paying => self.reserved_msat,
+            KitState::Unknown if self.reserved_msat > 0 => self.reserved_msat,
+            KitState::Unknown if self.settled_at.is_some_and(|at| at.saturating_add(DAY_SECS) > now) =>
+                self.gift_msat.saturating_add(self.fee_msat),
             // An unknown fee keeps the complete approved maximum held until
             // its definitive outcome, regardless of elapsed time.
             KitState::Funded if self.reserved_msat > 0 => self.reserved_msat,
@@ -337,6 +343,33 @@ fn save(dir: &Path, ledger: &Ledger) -> Result<(), ApiError> {
     }
     crate::pairing::fsync_dir(dir).map_err(io)?;
     Ok(())
+}
+
+/// The payment hash of every gift that may have been sent.
+pub(crate) fn gift_hashes(state: &AppState) -> Result<Vec<String>, ApiError> {
+    let Some(dir) = state.data_dir.as_ref().map(|dir| dir.join("sponsor")) else { return Ok(Vec::new()) };
+    let sent = |kit: &Kit| matches!(kit.state, KitState::Paying | KitState::Unknown | KitState::Funded | KitState::Failed);
+    Ok(load(&dir)?.kits.into_iter().filter(sent).filter_map(|kit| kit.candidate.map(|c| c.payment_hash)).collect())
+}
+
+/// What the kits say of a gift paid with `payment_hash` that has not failed,
+/// leaving out the kit `own`.
+pub(crate) fn sent(state: &AppState, payment_hash: &str, own: Option<&str>) -> Result<Option<super::payments::once::Sent>, ApiError> {
+    use super::payments::once::Sent;
+    let Some(dir) = state.data_dir.as_ref().map(|dir| dir.join("sponsor")) else { return Ok(None) };
+    let ledger = load(&dir)?;
+    let mut sent = ledger
+        .kits
+        .iter()
+        .filter(|kit| own != Some(kit.intro_id.as_str()))
+        .filter(|kit| kit.candidate.as_ref().is_some_and(|c| c.payment_hash == payment_hash))
+        .filter_map(|kit| match kit.state {
+            KitState::Funded => Some(Sent::Settled),
+            KitState::Paying | KitState::Unknown => Some(Sent::Open),
+            KitState::Offered | KitState::Candidate | KitState::Failed | KitState::Cancelled | KitState::Expired => None,
+        });
+    let first = sent.next();
+    Ok(if sent.any(|s| s == Sent::Settled) { Some(Sent::Settled) } else { first })
 }
 
 /// Advance time durably before a caller can observe expiry, even if its
@@ -603,6 +636,8 @@ pub(crate) async fn approve_owner(
     if auth.is_metered() {
         return Err(ApiError::Conflict("sponsor_owner_approval_required".into()));
     }
+    // What the box paid before is read before this gift is written there too.
+    super::payments::once::read_records(&state).await?;
     let (candidate, fee_msat, deadline, debit, _active_dispatch) = {
         // One transaction validates the owner intent and consumes the kit
         // with its purse reservation. No await separates approval and claim.
@@ -669,16 +704,57 @@ pub(crate) async fn approve_owner(
     // timestamps). Sponsor gifts only dispatch fresh invoices. Persist the
     // proof before calling the backend so failure reconciliation survives a
     // process restart. Lookup errors other than absence fail before dispatch.
-    let preflight = match state.lightning.get_payment_status(&candidate.payment_hash).await {
+    let paid_before = super::payments::once::claim(
+        &state, &candidate.payment_hash, super::payments::once::Payer::Sponsor(&body.intro_id),
+    ).await;
+    let (mut claim, mut paid_before) = match paid_before {
+        Ok(claim) => (Some(claim), None),
+        Err(refused) => (None, Some(refused)),
+    };
+    if let Some(claim) = &mut claim {
+        paid_before = claim.hand_over(&state).await.err();
+    }
+    // The box could not look, which says nothing of this invoice: the candidate waits
+    // for another approval, as if there had been none.
+    if let Some(error) = paid_before.take_if(|error| !super::payments::once::is_used(error)) {
+        waits_again(&state, &body.intro_id).await?;
+        debit.released(&candidate.newcomer_ln);
+        if let Some(claim) = &mut claim {
+            claim.release(&state).await;
+        }
+        return Err(error);
+    }
+    let looked_up = state.lightning.get_payment_status(&candidate.payment_hash).await;
+    let known = looked_up.is_ok();
+    let preflight = match looked_up {
+        _ if paid_before.is_some() => Err(LightningError::PaymentNotDispatched(
+            paid_before.map(|e| e.to_string()).unwrap_or_default(),
+        )),
         Err(LightningError::PaymentNotFound(_)) => {
-            with_ledger(&state, |ledger, _now| {
+            let marked = with_ledger(&state, |ledger, _now| {
                 ledger.kit_mut(&body.intro_id)?.fresh_payment_hash = true;
                 Ok(())
-            }).await?;
+            }).await;
+            if let Err(error) = marked {
+                // If this cannot be written either, the gift stands as being paid, and
+                // so its invoice stays claimed.
+                waits_again(&state, &body.intro_id).await?;
+                debit.released(&candidate.newcomer_ln);
+                if let Some(claim) = &mut claim {
+                    claim.release(&state).await;
+                }
+                return Err(error);
+            }
             Ok(())
         }
         Ok(_) => Err(LightningError::PaymentNotDispatched("sponsor invoice already has a payment record; request a fresh invoice".into())),
         Err(e) => Err(LightningError::PaymentNotDispatched(format!("cannot establish a fresh sponsor invoice: {e}"))),
+    };
+    // A wallet that already has a record of the invoice can go on naming that one:
+    // then this claim stays as if the wallet had been asked.
+    let asked = match &mut claim {
+        Some(claim) if !known => Some(claim.asking()),
+        _ => None,
     };
     let result = debit.dispatch(async {
         preflight?;
@@ -687,6 +763,9 @@ pub(crate) async fn approve_owner(
         if now >= deadline {
             return Err(LightningError::PaymentNotDispatched("sponsor request expired before dispatch".into()));
         }
+        if let Some(asked) = asked {
+            asked.now();
+        }
         state.lightning.pay_invoice_with_fee_limit(&candidate.bolt11, fee_msat).await
     }).await;
     let paid = match result {
@@ -694,6 +773,9 @@ pub(crate) async fn approve_owner(
         Err(ApiError::BudgetExceeded(e)) => Err(LightningError::PaymentNotDispatched(e.to_string())),
         Err(e) => Err(LightningError::Backend(e.to_string())),
     };
+    if let Some(claim) = &mut claim {
+        claim.answered(&state, &paid).await;
+    }
     let outcome = with_ledger(&state, |ledger, now| {
         let kit = ledger.kit_mut(&body.intro_id)?;
         record_outcome(kit, &paid, now, true);
@@ -720,6 +802,18 @@ pub(crate) async fn approve_owner(
         fee_paid_msat: outcome.fee_paid_msat,
         payment_hash: candidate.payment_hash,
     }))
+}
+
+/// Nothing was sent: the candidate waits for another approval. Its invoice is let go
+/// only after this. While the kit stands as being paid, a payment of the invoice by
+/// anybody else would count as the gift.
+async fn waits_again(state: &AppState, intro_id: &str) -> Result<(), ApiError> {
+    with_ledger(state, |ledger, _now| {
+        let kit = ledger.kit_mut(intro_id)?;
+        (kit.state, kit.approved_at, kit.reserved_msat, kit.grant_reservation) = (KitState::Candidate, None, 0, None);
+        kit.fresh_payment_hash = false;
+        Ok(())
+    }).await
 }
 
 /// Only the outgoing record for the exact approved operation may release a
@@ -764,12 +858,30 @@ fn record_outcome(kit: &mut Kit, result: &Result<PaymentDetails, LightningError>
     }
 }
 
+/// The gift is over and nobody can tell how: it may have been paid. The kit is closed,
+/// and what it held counts as spent for the day.
+fn end_as_unknown(kit: &mut Kit, now: u64) {
+    if matches!(kit.state, KitState::Paying | KitState::Unknown) && kit.reserved_msat > 0 {
+        kit.state = KitState::Unknown;
+        kit.reserved_msat = 0;
+        kit.settled_at = Some(now);
+    }
+}
+
 /// Retain this reference even after resolution. Pairing resolution is durable
 /// and idempotent; retrying a terminal kit repairs a failed grant-store write.
 fn resolve_grant(state: &AppState, kit: &Kit) {
     let actual = match kit.state {
         KitState::Funded if kit.reserved_msat == 0 => kit.paid_msat.saturating_add(kit.fee_paid_msat),
         KitState::Failed => 0,
+        KitState::Unknown if kit.reserved_msat == 0 => {
+            if let (Some(service), Some(reservation)) = (&state.pairing, &kit.grant_reservation) {
+                if let Err(error) = service.resolve_spend_long_over(reservation) {
+                    tracing::warn!(kit = %kit.intro_id, %error, "a gift nobody can tell the end of is still held");
+                }
+            }
+            return;
+        }
         _ => return,
     };
     if let (Some(service), Some(reservation), Some(candidate)) =
@@ -823,13 +935,17 @@ async fn reconcile(
     let hash = &snapshot.candidate.as_ref().ok_or_else(|| ApiError::Internal("candidate".into()))?.payment_hash;
     // A lookup error says nothing definitive about dispatch, even if a
     // backend happens to reuse a pre-dispatch error variant here.
-    let details = state.lightning.get_payment_status(hash).await
+    let told = super::payments::once::status(&state, hash, super::payments::once::Payer::Sponsor(&intro_id)).await
         .map_err(|e| LightningError::Backend(e.to_string()));
     // Re-read under lock: another reconciliation or the original approval
     // may have completed while the backend was awaited.
     let outcome = with_ledger(&state, |ledger, now| {
         let kit = ledger.kit_mut(&intro_id)?;
-        record_outcome(kit, &details, now, false);
+        match told {
+            Ok(super::payments::once::Told::Unknown) => end_as_unknown(kit, now),
+            Ok(super::payments::once::Told::Is(details)) => record_outcome(kit, &Ok(details), now, false),
+            Err(error) => record_outcome(kit, &Err(error), now, false),
+        }
         Ok(kit.clone())
     }).await?;
     resolve_grant(&state, &outcome);

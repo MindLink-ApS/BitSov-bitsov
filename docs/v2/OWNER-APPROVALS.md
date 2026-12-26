@@ -707,8 +707,8 @@ Asking is refused, before anything is signed, with:
 | HTTP | `reason` |
 |---|---|
 | 400 | `payment_invoice_invalid`, `payment_no_amount`, `payment_invoice_expired`, `payment_own_invoice`, `payment_wrong_network` |
-| 409 | `payment_unresolved`: an earlier payment has no final outcome yet; `open_op_id` names it if it is yours, `unknown_from` (Unix seconds) is the earliest it can end as unknown |
-| 409 | `payment_invoice_used`: the wallet tried this invoice before; ask for a new one |
+| 409 | `payment_unresolved`: an earlier payment has no final outcome yet; `open_op_id` names it if it is yours, `unknown_from` (Unix seconds) is about when it can end as unknown, at ten minutes for each block to come, or `null` while the block height or a block's time is not known within a second |
+| 409 | `payment_invoice_used`: this invoice was tried before; ask for a new one. Also said of an invoice whose payment ended as `unknown`: it may have been paid, so ask the recipient first |
 | 409 | `payment_already_made`: this invoice was paid |
 | 409 | `payment_limit_per_payment`, `payment_limit_10_minutes`, `payment_limit_daily`, `payment_limit_weekly` |
 
@@ -729,11 +729,126 @@ that it never was.
 
 If the node stopped after that mark and the wallet does not know the payment, the
 node reports `in_flight` and does not guess. It ends such a payment as
-`status: unknown` once the wallet is ready, still does not know it, and the
-invoice expired more than 14 days ago: a payment can be held for about a week
-after that and count for another. Nothing is sent again, and new payments work
-from then on. `unknown` is not `failed`: the recipient can tell whether the money
-arrived.
+`status: unknown` once the wallet is ready, still does not know it, 2,016 blocks
+have passed since the wallet was asked, and the newest block was made at least
+eight days after the one 1,008 blocks after that moment. A payment can be held
+for at most 1,008 blocks and would then count for a week; the eighth day covers
+how far a block's timestamp may be off, and that block is read once more before
+the wait ends. Blocks and their timestamps decide, never the box's clock; without
+them the node waits. Nothing is sent again, and new
+payments work from then on. If the wallet learns of it after all, the outcome is
+corrected and counts for the limits. `unknown` is not `failed`: the recipient can tell whether the money
+arrived. An invoice can live longer than these blocks take, so it is not approved
+a second time: the record is kept for as long as the invoice can be paid, and at
+least 30 days.
+
+**One invoice, one payment, by any route.** Before the box hands an invoice to the
+wallet it writes down the payment hash, once, and it looks for the hash in all its
+own records: approved payments, `POST /payments/pay`, messages and admissions, and
+sponsor gifts. The rule is the same for every one of them. One that was
+settled, is on its way or ended without an answer is not paid again, whoever asks,
+the owner's own key included: HTTP 409 `payment_already_made`,
+`payment_unresolved` or `payment_invoice_used`. The recipient can make a new
+invoice. A payment that is proven to have failed may be tried again, as far as the
+wallet takes the same invoice twice. The built-in wallet does not: it refuses a hash
+it knows, and nothing is paid. If the answer to that second try is lost, the
+wallet can go on naming the first failure, so the invoice is not tried a third time:
+ask for a new one. That second try ends as `unknown` by the same blocks as an approved
+payment above, for a message, an admission and a sponsor gift too, and the invoice stays
+used. So does the first try of a message, an admission or a gift whose answer was lost, if
+the wallet has no record of it; for one that an earlier version sent, the blocks count
+from the first time this version asks. What was held for it then counts as spent, and nothing is
+held any more. If the wallet learns after all that it arrived, that is told. A repeat
+under the same `request_id`, also at the same moment, is
+told what became of that one payment.
+
+If one of these records cannot be read, no invoice is paid, not by a message
+either: it may be the one that says so. The answer is `payment_records_unreadable`
+and names the record. The box reads it again at the next payment, so nothing has to
+be restarted once it can be read.
+
+Admissions and gifts are kept in files: `admission-attempts/<contact>` and
+`sponsor/kits.json` in the data folder. They have to be readable once, at the first
+payment with this version. From then on the box knows the invoices they name from its
+database, and a file that goes bad later stops nothing. If one is damaged before that
+and cannot be repaired, keep a copy and move that one file out of its folder: the box
+then goes on. Do this last: the file is the only record of the invoices it names, and
+the box could pay one of them again.
+
+The same holds for a damaged row of the payment ledger or of the sent messages: until
+every row could be read once, a row that cannot be read stops all invoice payments. The answer to the owner's own
+key names up to three such rows; an app is told how many there are. On the box, with the
+node running or stopped, its owner sees what is left of each (id, date, amount, payment
+hash) with
+
+```sh
+konsensus repair payment-records --config /path/to/konsensus.toml
+```
+
+Ask the recipient whether that payment arrived. Then retire the row:
+
+```sh
+konsensus repair payment-records --config /path/to/konsensus.toml --retire <ID> --confirm
+```
+
+The box goes on at the next payment. Nothing is deleted: the damaged row stays in the
+database under an id that begins with `retired:`, and a note takes its place, so a repeat
+of that request is refused and not paid again. A row whose id is damaged is shown under
+`hex:` and the bytes of that id, or as the id reads now if it is still text; it stays where it is, as does a row on a part of the disk
+that cannot be written, and the note says that it is retired. If not even the ids on a
+bad part can be read, its place is named, such as `rows:messages:120-139`: retiring that
+means that the box goes on without whatever stood there. If the payment hash could
+still be read, the invoice stays used. If not, the box no longer knows which invoice it
+was and could pay it again; an earlier invoice that no record settles is then refused
+unless the wallet says that its payment failed. A row that can be read is never retired. Do not put an old copy of the
+database back: it does not know what the box has paid since.
+
+The list of the invoices from before is kept twice, in the database and in the file
+`invoices-read-from-before.json` in the data folder, and is made again from the records if
+both are damaged. If the note of one invoice (`invoice:<payment hash>`) is damaged,
+only that invoice is held back. That its payment is on its way or arrived is still told. A
+failure is not, because it can be the one of an earlier try: like a payment the wallet
+knows nothing of, it is held, ends as `unknown` by the blocks and then counts as spent. If the database does not answer at
+all, no payment is made; if that stays so after a restart, the database file itself is
+damaged and there is no repair for it here. If only a part of it cannot be read, the box
+goes by the rest: rows there are damaged rows as above, and a note of one invoice that
+cannot be read there gets another beside it, which counts for as long as that is so. If
+the index is damaged and the rows are whole, all of them are still read; new rows that
+belong on the bad part of the index are refused. On a box with few payments that is every
+new one. `konsensus repair payment-records` names a damaged index, and says whether new rows
+can be written: it writes one that stands for no payment and deletes it again. If it says
+that the records and their index do not agree, do not repair it: one of the two names an
+invoice wrongly, nobody can tell which, and the repair keeps only what the rows say. Keep the
+database as it is. If only the index is damaged, stop the node, keep a copy of the database, and write the rows into a new file. No
+file with the name `new.db` may be there before:
+
+```sh
+sqlite3 <database> .dump | sqlite3 -bail new.db
+sqlite3 new.db "PRAGMA integrity_check"
+for t in channel_open_operations outbox_operations messages; do
+  sqlite3 <database> "SELECT COUNT(*) FROM $t NOT INDEXED"
+  sqlite3 new.db "SELECT COUNT(*) FROM $t"
+done
+```
+
+Only if no command shows an error, the check says `ok` and both counts of each table are the
+same may `new.db` take the place of the database, with the same owner and permissions; move
+the `-wal` and `-shm` files of the old one away with it. If anything differs, do not use
+it: a record that is missing is an invoice the box could pay again. That is also so if rows
+are damaged too; `new.db` is then empty.
+
+If the part of the table that new rows go to is damaged, every payment is refused, and
+there is no repair here that keeps every record. Keep the database as it is. If the disk
+takes no writes, every payment is refused too: that is the disk's fault, and the database can
+be whole.
+
+If the box stops after it wrote the hash down and before it is sure that the wallet
+was asked, that invoice stays refused with `payment_invoice_used`, although nothing
+may have been sent: ask the recipient for a new one. The hash is given back only when
+it is proven that nothing was sent or that the payment failed.
+
+A box restored from its 24 words starts without these records, and its wallet without
+the memory of its payments. Nothing knows which invoices the lost box paid.
 
 **One total for the box.** Per ten minutes, day and week, settled payments,
 messages and calls count together, over all pairings, against the box's spend
