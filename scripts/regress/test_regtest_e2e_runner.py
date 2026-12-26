@@ -168,7 +168,7 @@ class RecoveryRunnerSelection(unittest.TestCase):
                 for required in ("test", "--offline", "--locked", "konsensus-lightning", "recover_regtest"):
                     self.assertIn(required, args)
                 self.assertEqual("--no-run" in args, missing)
-                self.assertEqual("--ignored" in args, not missing)
+                self.assertEqual("--include-ignored" in args, not missing)
                 if not missing:
                     self.assertIn("recover_force_closed_channel_from_seed_after_data_loss", args)
                     self.assertIn("--test-threads=1", args)
