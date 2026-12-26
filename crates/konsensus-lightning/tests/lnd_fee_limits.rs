@@ -44,6 +44,8 @@ async fn existing_or_unverifiable_invoice_never_posts_and_terminal_failure_stays
     let _track = server.mock("GET", mockito::Matcher::Any).with_status(404).with_body(r#"{"code":5}"#).expect(1).create_async().await;
     let post = server.mock("POST", "/v2/router/send").with_status(200).with_body(r#"{"result":{"status":"FAILED","payment_hash":"aa","value_msat":"1000"}}"#).expect(1).create_async().await;
     let invoice = konsensus_lightning::MockLightningProvider::new().create_invoice(1000, "route failure", 3600).await.unwrap();
+    // Text it cannot read is not sent, and says so.
+    assert!(matches!(provider.pay_invoice_with_fee_limit(&format!("{}\n", invoice.bolt11), 5000).await, Err(LightningError::PaymentNotDispatched(_))));
     assert_eq!(provider.pay_invoice_with_fee_limit(&invoice.bolt11, 5000).await.unwrap().status, PaymentStatus::Failed);
     assert!(matches!(provider.pay_invoice_with_fee_limit(&invoice.bolt11, 10000).await, Err(LightningError::PaymentNotDispatched(_))));
     post.assert_async().await;

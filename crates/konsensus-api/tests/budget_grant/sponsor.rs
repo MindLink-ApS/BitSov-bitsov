@@ -282,3 +282,57 @@ async fn sponsor_non_dispatch_releases_only_the_approved_kit() {
         assert!(offer["link"].is_string(), "{offer}");
     }
 }
+
+/// A gift and a payment by hand of one invoice, the first without an answer and
+/// forgotten by the wallet: the second is refused, whichever comes first.
+#[tokio::test]
+async fn a_gifts_invoice_is_paid_once_by_whatever_route() {
+    for gift_first in [true, false] {
+        let (fx, _, cand) = kit(30_000).await;
+        let kits = std::fs::read(fx.state.data_dir.as_ref().unwrap().join("sponsor/kits.json")).unwrap();
+        let kits: Value = serde_json::from_slice(&kits).unwrap();
+        let bolt11 = kits["kits"][0]["candidate"]["bolt11"].as_str().unwrap().to_owned();
+        let by_hand = || async {
+            let owner = auth_header(&fx.state);
+            let body = json!({"request_id": "by-hand", "bolt11": bolt11});
+            fx.call("POST", "/api/v1/payments/pay", Some(body), Some(owner.trim_start_matches("Bearer "))).await
+        };
+        fx.wallet.set(UNKNOWN);
+        if gift_first {
+            owner_approve(&fx, &cand).await;
+        } else {
+            by_hand().await;
+        }
+        assert_eq!(fx.wallet.money(), 1, "gift first: {gift_first}");
+        fx.wallet.outgoing.lock().unwrap().clear();
+        fx.wallet.set(SETTLE);
+        if gift_first {
+            let (status, body) = by_hand().await;
+            assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("payment_invoice_used")), "{body}");
+        } else {
+            let (_, body) = owner_approve(&fx, &cand).await;
+            assert_ne!(body["state"], "funded", "{body}");
+        }
+        assert_eq!(fx.wallet.money(), 1, "gift first: {gift_first}");
+    }
+}
+
+/// The purse cannot be written after the invoice was claimed. While the gift stands as
+/// being paid, nobody else gets its invoice: that payment would count as the gift.
+#[tokio::test]
+async fn a_gift_that_stays_open_keeps_its_invoice() {
+    let (fx, _, cand) = kit(30_000).await;
+    let dir = fx.state.data_dir.as_ref().unwrap().join("sponsor");
+    let kits: Value = serde_json::from_slice(&std::fs::read(dir.join("kits.json")).unwrap()).unwrap();
+    let bolt11 = kits["kits"][0]["candidate"]["bolt11"].as_str().unwrap().to_owned();
+    let in_the_way = dir.join("kits.json.tmp");
+    *fx.wallet.on_status.lock().unwrap() = Some(in_the_way.clone());
+    let (status, body) = owner_approve(&fx, &cand).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    std::fs::remove_dir(&in_the_way).unwrap();
+    *fx.wallet.on_status.lock().unwrap() = None;
+    let owner = auth_header(&fx.state);
+    let body = json!({"request_id": "by-hand", "bolt11": bolt11});
+    let (status, body) = fx.call("POST", "/api/v1/payments/pay", Some(body), Some(owner.trim_start_matches("Bearer "))).await;
+    assert_eq!((status, fx.wallet.money()), (StatusCode::CONFLICT, 0), "{body}");
+}

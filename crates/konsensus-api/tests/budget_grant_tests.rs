@@ -76,6 +76,10 @@ struct Wallet {
     invoices: AtomicUsize,
     /// Principal that actually left (settled or unknown after dispatch).
     left_msat: AtomicU64,
+    /// The wallet does not answer what became of a payment.
+    status_fails: AtomicBool,
+    /// Made when the wallet is asked for a payment.
+    on_status: std::sync::Mutex<Option<std::path::PathBuf>>,
 }
 
 impl Wallet {
@@ -231,12 +235,8 @@ impl LightningProvider for Wallet {
         let mut paid = self.pay_invoice(bolt11).await?;
         paid.payment_hash = invoice.payment_hash().to_string();
         if paid.preimage.is_some() {
-            // Invoice fixtures use these preimages; keysend has its own proof.
-            paid.preimage = [0xcc, 0xdd].into_iter().find_map(|byte| {
-                let preimage = [byte; 32];
-                (hex::encode(<sha2::Sha256 as sha2::Digest>::digest(preimage))
-                    == paid.payment_hash).then(|| hex::encode(preimage))
-            });
+            // Keysend has its own proof.
+            paid.preimage = preimage_of(&paid.payment_hash);
         }
         Ok(paid)
     }
@@ -247,7 +247,8 @@ impl LightningProvider for Wallet {
             .and_then(|i| i.amount_milli_satoshis())
             .unwrap_or(0);
         let invoice = bolt11.parse::<lightning_invoice::Bolt11Invoice>().ok();
-        if let Some(invoice) = &invoice {
+        // What it did not take on it does not know.
+        if let Some(invoice) = invoice.as_ref().filter(|_| self.mode.load(Ordering::SeqCst) != NOT_DISPATCHED) {
             self.outgoing
                 .lock()
                 .unwrap()
@@ -256,11 +257,17 @@ impl LightningProvider for Wallet {
         self.outcome(amount).await
     }
     async fn get_payment_status(&self, hash: &str) -> Result<PaymentDetails, LightningError> {
+        if self.status_fails.load(Ordering::SeqCst) {
+            return Err(LightningError::Connection("no answer".into()));
+        }
+        if let Some(dir) = self.on_status.lock().unwrap().as_ref() {
+            let _ = std::fs::create_dir(dir);
+        }
         let amount = self.outgoing.lock().unwrap().get(hash).copied();
         if let Some(amount_msat) = amount {
             return Ok(PaymentDetails {
                 payment_hash: hash.into(),
-                preimage: self.recover_preimage.load(Ordering::SeqCst).then(|| "cc".repeat(32)),
+                preimage: self.recover_preimage.load(Ordering::SeqCst).then(|| preimage_of(hash)).flatten(),
                 amount_msat,
                 status: match self.mode.load(Ordering::SeqCst) {
                     FAILED => PaymentStatus::Failed,
@@ -1409,6 +1416,8 @@ fn concurrent_reservations_on_the_ledger_are_atomic() {
     assert_eq!(fx.used(), 10_000);
 }
 
+#[path = "budget_grant/invoice_once.rs"]
+mod invoice_once;
 #[path = "budget_grant/lifecycle.rs"]
 mod lifecycle;
 
@@ -1707,6 +1716,48 @@ async fn all_in_invoice_reserves_fee_before_dispatch_and_settles_actual_fee() {
     assert_eq!(status, StatusCode::OK, "{receipt}");
     assert_eq!(receipt["max_routing_fee_msat"], 1000);
     assert_eq!(fx.used(), 1400);
+}
+
+/// An invoice without an answer, paid under one budget: not under the next one,
+/// not with a message whose recipient names the same invoice. Nothing is reserved
+/// for what is refused.
+#[tokio::test]
+async fn an_invoice_without_an_answer_is_paid_by_no_later_grant_and_no_message() {
+    let mut fx = fixture().await;
+    let peer = fx.peer;
+    let requests = fx.state.invoice_requests.clone();
+    Arc::get_mut(&mut fx.state).unwrap().transport = Arc::new(
+        ConnectedStubTransport::new(vec![peer], requests).with_invoice_responder(move |_, amount| {
+            let bolt11 = create_test_bolt11_with_hash(amount, [0xcc; 32]);
+            let invoice: lightning_invoice::Bolt11Invoice = bolt11.parse().unwrap();
+            Some(konsensus_api::state::InvoiceResponseData {
+                payee_binding: None,
+                payment_hash: invoice.payment_hash().to_string(),
+                recipient: peer,
+                bolt11,
+            })
+        }),
+    );
+    fx.state.peer_ln_pubkeys.lock().await.clear();
+    let pay = |id: &str| json!({"request_id": id, "bolt11": create_test_bolt11_with_hash(1_000, [0xcc; 32]), "max_routing_fee_msat": 0});
+    let token = fx.grant(None, GrantTerms::new(20_000)).await;
+    fx.wallet.set(UNKNOWN);
+    fx.call("POST", "/api/v1/payments/pay", Some(pay("first")), Some(&token)).await;
+    assert_eq!(fx.wallet.money(), 1);
+    fx.wallet.set(SETTLE);
+    fx.wallet.outgoing.lock().unwrap().clear();
+    // The same budget says so as before, the next one for its own reason.
+    let (_, body) = fx.call("POST", "/api/v1/payments/pay", Some(pay("again")), Some(&token)).await;
+    assert_eq!(body["reason"], "duplicate_payment", "{body}");
+    let token = fx.grant(None, GrantTerms::new(20_000)).await;
+    let used = fx.service.grant_view_for(&fx.client_id).unwrap().used_msat;
+    let (status, body) = fx.call("POST", "/api/v1/payments/pay", Some(pay("next")), Some(&token)).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("payment_invoice_used")), "{body}");
+    let (status, body) = fx.compose(&token).await;
+    assert!(!status.is_success(), "{body}");
+    assert!(body.to_string().contains("may have been paid already"), "{body}");
+    assert_eq!(fx.wallet.money(), 1, "sent once");
+    assert_eq!(fx.service.grant_view_for(&fx.client_id).unwrap().used_msat, used);
 }
 
 #[tokio::test]

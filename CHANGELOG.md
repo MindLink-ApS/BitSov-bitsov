@@ -5,6 +5,50 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- Looking up what became of approved payments no longer holds up message recovery
+  or a new payment when there are many of them and the wallet answers slowly: at
+  most 20 seconds at a time, one after the other, and each gets its turn.
+- An approved payment the wallet does not know now also waits until eight days
+  have passed, by the timestamps of the blocks, after the last block in which it
+  could settle. The 2,016 blocks alone could be over sooner when blocks come fast,
+  while such a payment still counted for the week. `unknown_from` says the later
+  moment.
+- An invoice the box has paid, is paying, or may have paid (an earlier payment
+  ended without an answer) is not paid again by any route: an approval on an owner
+  device, `POST /payments/pay` with a paired app or the owner's own key, a message,
+  an admission or a sponsor gift. HTTP 409 with `payment_already_made`,
+  `payment_unresolved` or `payment_invoice_used` (a message: 400 `not_dispatched`
+  with the same `reason`). Ask the recipient; they can make a new invoice. The box
+  writes down each invoice before it pays it and looks for it by its hash, so an
+  invoice it never saw costs the same however many payments there are. No migration.
+  If a record of earlier payments cannot be read, no invoice is paid until it can be
+  (`payment_records_unreadable`, naming the record and the way out); no restart is
+  needed. The files of admissions and gifts and the rows of the payment ledger have to
+  be readable once; one that goes bad later stops nothing. A payment record that is
+  damaged before that is shown by `konsensus repair payment-records` on the box, and
+  retired with `--retire <ID> --confirm`; it is not deleted. That also holds for a
+  record whose id is damaged, or that lies on a part of the disk that cannot be read,
+  and for sent messages there.
+  The command also names a damaged index, and writes and deletes a row to say whether new
+  records can be written. If they cannot, or the disk fails, the refusal says so and does
+  not advise a new invoice. If the record of the invoice itself cannot be read, what the
+  other records and the wallet know of it is told first, and otherwise that it may be paid.
+  A box restored from its 24 words does not have these records. The wallet refuses an invoice it knows, also after a failure: ask for a
+  new one.
+- A second try of a failed invoice whose answer is lost no longer shows as on its way
+  for ever. After 2,016 blocks, by the same rule as an approved payment,
+  `POST /payments/pay` answers `202` with `status: "unknown"` and
+  `GET /payments/{payment_hash}` says `Unknown`. The invoice is still not paid again.
+  A message, an admission and a sponsor gift end the same way, also at the first try if
+  the wallet has no record of it, and if an earlier version sent it: what a budget or the purse held for them counts as
+  spent and is no longer held.
+- A payment that failed, or an approval that was refused before anything was sent, is
+  not told the end of a later payment of the same invoice.
+- A gift that could not be paid because the box could not read its records can be
+  approved again.
+- `POST /payments/pay` gives the wallet the invoice it has read. With a space or a
+  line break around it the wallet could not read it, and the invoice was kept as one
+  that may have been paid.
 - **Change for scripts:** `POST /api/v1/payments/send-onchain` now requires
   `request_id`, and `POST /api/v1/payments/open-channel` requires `operation_id`
   (both a UUIDv4 you repeat on every retry). Without it the answer is `400` and
@@ -346,6 +390,13 @@ also live on the corresponding GitHub pre-release pages.
   10. An older node refuses to start with it and asks to upgrade, instead of
   forgetting open and paid invoices. Boxes that never approved a payment keep
   version 9 (see `docs/v2/OWNER-APPROVALS.md`).
+- An approved payment the wallet does not know ends as `unknown` after 2,016
+  blocks, no longer after 14 days by the clock, which could jump while the
+  payment was still on its way. If it settles after all, it counts for the box's
+  limits without being asked about. A slow answer from the wallet that a payment
+  is over is taken as its outcome. The device that approved a payment can read
+  what became of it, not only the one that asked. The first start on an older
+  store takes over the reservations of the last ten minutes.
 - That same app can create, accept and cancel invites
   (`owner_device_approval_local_invites_v1`), so two people who each run a box
   from their own computer can add each other. `POST /pair/approval-request`

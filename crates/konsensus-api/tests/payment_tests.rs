@@ -1513,7 +1513,7 @@ async fn payments_pay_returns_preimage_and_hash() {
         .header("authorization", &auth)
         .header("content-type", "application/json")
         .body(Body::from(
-            serde_json::json!({ "request_id": "pay-proof-1", "bolt11": create_test_bolt11(1000) }).to_string(),
+            serde_json::json!({ "request_id": "pay-proof-1", "bolt11": create_test_bolt11_with_hash(1000, [0xcc; 32]) }).to_string(),
         ))
         .unwrap();
 

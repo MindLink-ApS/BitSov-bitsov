@@ -13,14 +13,18 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use konsensus_core::fee_rate::validate_fee_rate_sat_per_vb;
-use konsensus_core::traits::lightning::{LightningError, WalletBalanceBreakdown};
+use konsensus_core::traits::lightning::{
+    LightningError, PaymentDetails, PaymentDirection, PaymentStatus, WalletBalanceBreakdown,
+};
 
 use crate::error::ApiError;
 use crate::freshness::DataFreshness;
 use crate::state::AppState;
 
 pub(crate) mod approved;
+pub mod damaged;
 pub(crate) mod direct;
+pub(crate) mod once;
 mod onchain;
 
 pub use direct::DirectPaymentResponse;
@@ -178,11 +182,27 @@ async fn payment_status(
     State(state): State<Arc<AppState>>,
     Path(hash): Path<String>,
 ) -> Result<Json<PaymentStatusResponse>, ApiError> {
-    let details = state
-        .lightning
-        .get_payment_status(&hash)
-        .await
-        .map_err(ApiError::from)?;
+    // Not "failed" while a second try of the invoice may have paid.
+    let (details, unclear) = match once::status_or_unclear(&state, &hash, None).await {
+        // The wallet has forgotten it. The box may know that it was sent.
+        Err(LightningError::PaymentNotFound(asked)) => {
+            let known = once::forgotten(&state, &hash).await.ok_or(LightningError::PaymentNotFound(asked))?;
+            let status = if known.settled { PaymentStatus::Settled } else { PaymentStatus::InFlight };
+            let details = PaymentDetails {
+                payment_hash: hash.clone(),
+                preimage: None,
+                amount_msat: known.amount_msat,
+                status,
+                direction: PaymentDirection::Outgoing,
+                timestamp: 0,
+                memo: None,
+                fee_msat: None,
+            };
+            (details, !known.settled)
+        }
+        answer => answer.map_err(ApiError::from)?,
+    };
+    let lost = unclear && once::is_lost(&state, &hash, None).await;
 
     let liquidity = state
         .lightning
@@ -193,7 +213,8 @@ async fn payment_status(
         fee_paid_msat: fee_paid_msat(&state.lightning_backend, &details),
         liquidity,
         payment_hash: details.payment_hash,
-        status: format!("{:?}", details.status),
+        // Over, and nobody can tell how: see `direct::STATUS_UNKNOWN`.
+        status: if lost { "Unknown".into() } else { format!("{:?}", details.status) },
         amount_msat: details.amount_msat,
         direction: format!("{:?}", details.direction),
     }))
@@ -289,6 +310,7 @@ async fn run_pay_invoice(
     req: PayInvoiceRequest,
     request_id: String,
 ) -> direct::Response {
+    // One text for everything: what is read here is what the wallet is given.
     let bolt11 = req.bolt11.trim().to_ascii_lowercase();
     let metered_id = request_id.clone();
     direct::run(
@@ -352,7 +374,7 @@ async fn run_pay_invoice(
         |op| {
             state
                 .lightning
-                .pay_invoice_with_fee_limit(&req.bolt11, op.max_routing_fee_msat)
+                .pay_invoice_with_fee_limit(&bolt11, op.max_routing_fee_msat)
         },
     )
     .await

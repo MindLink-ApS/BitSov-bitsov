@@ -556,6 +556,78 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         let result = result.map(|r| self.encrypt("channel_open_operations", "result", &expected.operation_id, r)).transpose()?;
         self.inner.record_channel_open_outcome(expected, state, result.as_deref(), last_error).await
     }
+    async fn list_direct_payment_operations(&self) -> Result<crate::DirectPayments, StorageError> {
+        let stored = self.inner.list_direct_payment_operations().await?;
+        let mut read = crate::DirectPayments { unreadable: stored.unreadable, ..Default::default() };
+        for damaged in &mut read.unreadable {
+            let request = damaged.request.take();
+            damaged.request = request.and_then(|r| self.decrypt("channel_open_operations", "request", &damaged.operation_id, &r).ok());
+        }
+        for mut op in stored.others {
+            match self.decrypt("channel_open_operations", "request", &op.operation_id, &op.request) {
+                Ok(request) => {
+                    op.request = request;
+                    read.others.push(op);
+                }
+                // Sealed under another id, perhaps a payment's.
+                Err(_) => read.unreadable.push(crate::DamagedRow {
+                    operation_id: op.operation_id,
+                    created_at: Some(op.created_at),
+                    request: None,
+                }),
+            }
+        }
+        for mut op in stored.rows {
+            let field = |name, value: &[u8]| self.decrypt("channel_open_operations", name, &op.operation_id, value);
+            let request = field("request", &op.request);
+            let result = op.result.as_deref().map(|r| field("result", r)).transpose();
+            match (request, result) {
+                (Ok(request), Ok(result)) => {
+                    (op.request, op.result) = (request, result);
+                    read.rows.push(op);
+                }
+                (request, _) => read.unreadable.push(crate::DamagedRow {
+                    operation_id: op.operation_id,
+                    created_at: Some(op.created_at),
+                    request: request.ok(),
+                }),
+            }
+        }
+        Ok(read)
+    }
+    async fn payment_index(&self) -> Result<crate::LedgerIndex, StorageError> {
+        self.inner.payment_index().await
+    }
+    async fn try_channel_open_operation(&self, id: &str) -> Result<(), StorageError> {
+        self.inner.try_channel_open_operation(id).await
+    }
+    async fn list_sent_payment_hashes(&self, sender: &str) -> Result<crate::SentPayments, StorageError> {
+        self.inner.list_sent_payment_hashes(sender).await
+    }
+    async fn sent_message_paid_with(&self, sender: &str, payment_hash: &str) -> Result<bool, StorageError> {
+        self.inner.sent_message_paid_with(sender, payment_hash).await
+    }
+    async fn list_outbox_operations_by_payment(&self, payment_hash: &str) -> Result<Vec<crate::OutboxOperation>, StorageError> {
+        let mut rows = self.inner.list_outbox_operations_by_payment(payment_hash).await?;
+        for op in &mut rows {
+            if !op.recovery.is_empty() {
+                match self.decrypt("outbox_operations", "recovery", &op.operation_id, &op.recovery) {
+                    Ok(recovery) => op.recovery = recovery,
+                    // Left as it is stored, which reads as damaged. An empty one
+                    // would read as a row that has nothing pending.
+                    Err(error) => tracing::warn!(operation_id = %op.operation_id, %error, "the state of a message cannot be read"),
+                }
+            }
+        }
+        Ok(rows)
+    }
+    async fn retire_channel_open_operation(&self, kept_as: &str, tombstone: &crate::ChannelOpenOperation) -> Result<bool, StorageError> {
+        let id = &tombstone.operation_id;
+        let mut encrypted = tombstone.clone();
+        encrypted.request = self.encrypt("channel_open_operations", "request", id, &tombstone.request)?;
+        encrypted.result = tombstone.result.as_deref().map(|r| self.encrypt("channel_open_operations", "result", id, r)).transpose()?;
+        self.inner.retire_channel_open_operation(kept_as, &encrypted).await
+    }
     async fn delete_pending_channel_open_operation(&self, id: &str) -> Result<bool, StorageError> {
         self.inner.delete_pending_channel_open_operation(id).await
     }

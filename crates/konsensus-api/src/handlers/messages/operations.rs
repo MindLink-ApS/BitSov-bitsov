@@ -2,6 +2,7 @@
 //! except a held message (deliver when reachable) whose recipient is back: that
 //! is paid once, at the re-quoted price and within the sender's caps.
 use super::compose::{ComposeRequest, ComposeResponse};
+use crate::handlers::payments::once;
 use crate::{
     error::ApiError,
     metered::{Debit, MeteredSpend},
@@ -2160,8 +2161,12 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
                 return Ok(());
             }
         }
-        let details = match &op.admission_payment_hash {
-            Some(hash) => state.lightning.get_payment_status(hash).await.ok(),
+        let details = match op.admission_payment_hash.clone() {
+            Some(hash) => match once::status(state, &hash, once::Payer::Admission(None)).await {
+                Ok(once::Told::Is(details)) => Some(details),
+                Ok(once::Told::Unknown) => Some(end_admission_as_unknown(state, op, &data, hash)),
+                Err(_) => None,
+            },
             None => None,
         };
         if let Some(details) = details.filter(|d| {
@@ -2244,7 +2249,15 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
         _ => match &op.payment_hash {
             Some(hash) => {
                 ldk_fee_evidence = state.lightning_backend == "ldk";
-                state.lightning.get_payment_status(hash).await.ok()
+                match once::status(state, hash, once::Payer::Message).await {
+                    Ok(once::Told::Is(details)) => Some(details),
+                    // It stays unknown, and is never paid again.
+                    Ok(once::Told::Unknown) => {
+                        end_as_unknown(state, op, false);
+                        None
+                    }
+                    Err(_) => None,
+                }
             },
             None => None,
         },
@@ -2325,6 +2338,40 @@ async fn reconcile(state: &AppState, op: &mut OutboxOperation) -> Result<(), Api
     }
     Ok(())
 }
+/// What an operation says of a payment that is over and nobody can tell how.
+const NOBODY_CAN_TELL: &str = "nobody can tell any more whether this payment arrived; it counts as spent";
+
+/// The payment of `op`'s message, or of its re-admission, is over and nobody can tell
+/// how ([`once::Told::Unknown`]). It may have been paid: the budget that holds money
+/// for it counts all of that as spent.
+fn end_as_unknown(state: &AppState, op: &mut OutboxOperation, readmission: bool) {
+    op.last_error = Some(NOBODY_CAN_TELL.into());
+    let Some(service) = &state.pairing else { return };
+    for (link, reservation) in service.pending_operation_reservations() {
+        if link.operation_id == op.operation_id && link.readmission == readmission {
+            if let Err(error) = service.resolve_spend_long_over(&reservation) {
+                tracing::warn!(operation_id = %op.operation_id, %error, "a payment nobody can tell the end of is still held; tried again");
+            }
+        }
+    }
+}
+
+/// [`end_as_unknown`] for an admission, and what is recorded for it: a payment at the
+/// most it could cost. No proof of it exists, so the next send pays a new one.
+fn end_admission_as_unknown(state: &AppState, op: &mut OutboxOperation, data: &Recovery, payment_hash: String) -> PaymentDetails {
+    end_as_unknown(state, op, data.admission_is_readmission);
+    PaymentDetails {
+        payment_hash,
+        preimage: None,
+        amount_msat: data.admission_expected_msat,
+        status: PaymentStatus::Settled,
+        direction: PaymentDirection::Outgoing,
+        timestamp: 0,
+        memo: None,
+        fee_msat: Some(data.admission_fee_ceiling_msat),
+    }
+}
+
 /// Add one settled re-admission to the per-payment spend: its actual fee when
 /// the backend reports it, else the ceiling authorized for that payment.
 /// The one recorder of an admission payment's outcome on its operation,
@@ -2388,7 +2435,11 @@ async fn resolve_pending_readmission(state: &AppState, op: &mut OutboxOperation)
             .ok_or_else(|| storage("missing operation"))?;
         return Ok(recovery(op)?.admission_pending);
     }
-    let Ok(details) = state.lightning.get_payment_status(&hash).await else { return Ok(true) };
+    let details = match once::status(state, &hash, once::Payer::Admission(None)).await {
+        Ok(once::Told::Is(details)) => details,
+        Ok(once::Told::Unknown) => end_admission_as_unknown(state, op, &data, hash),
+        Err(_) => return Ok(true),
+    };
     if !record_admission_outcome(state, op, &mut data, &details) {
         return Ok(true);
     }
@@ -2475,6 +2526,50 @@ async fn drain_resolutions(state: &AppState, op: &mut OutboxOperation) -> Result
 }
 
 type LinkedReservation = (crate::spend_budget::OperationReservationLink, Reservation);
+
+/// What messages and their operations say of payments of `payment_hash` that have
+/// not failed. `admitting` has just named it for an admission it is about to send.
+pub(crate) async fn sent_invoice(
+    state: &AppState,
+    payment_hash: &str,
+    admitting: Option<&str>,
+) -> Result<Vec<crate::handlers::payments::once::Sent>, ApiError> {
+    use crate::handlers::payments::once::Sent;
+    let mut sent = Vec::new();
+    for op in state.storage.list_outbox_operations_by_payment(payment_hash).await.map_err(storage)? {
+        if op.payment_hash.as_deref() == Some(payment_hash) {
+            // Cleared again when nothing was sent.
+            sent.push(if op.settled_msat > 0 { Sent::Settled } else { Sent::Open });
+        }
+        if op.admission_payment_hash.as_deref() == Some(payment_hash) {
+            // Named before the admission is sent, and kept when it is not.
+            let data = recovery(&op).ok();
+            let settled = op.settled_msat > 0
+                || op.readmission_msat > 0
+                || data.as_ref().is_some_and(|data| data.admission_msat > 0);
+            if settled {
+                sent.push(Sent::Settled);
+            } else if admitting != Some(op.operation_id.as_str()) && data.is_none_or(|data| data.admission_pending) {
+                sent.push(Sent::Open);
+            }
+        }
+    }
+    let me = state.identity.node_id().to_hex();
+    if state.storage.sent_message_paid_with(&me, payment_hash).await.map_err(storage)? {
+        sent.push(Sent::Settled);
+    }
+    Ok(sent)
+}
+
+/// What the admission journal says of payments of `payment_hash`.
+pub(crate) fn sent_admission(state: &AppState, payment_hash: &str) -> Result<Vec<crate::handlers::payments::once::Sent>, ApiError> {
+    super::admission_journal::sent(state, payment_hash)
+}
+
+/// The payment hash of every admission in the journal.
+pub(crate) fn journaled_admissions(state: &AppState) -> Result<Vec<String>, ApiError> {
+    super::admission_journal::hashes(state)
+}
 
 /// Run at startup and periodically. It only queries payment status and repairs
 /// delivery state; neither grants nor invoice/keysend dispatch are recreated.

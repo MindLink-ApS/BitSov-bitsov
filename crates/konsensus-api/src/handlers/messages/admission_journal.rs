@@ -67,6 +67,55 @@ pub(super) fn load(state: &AppState, peer: &NodeId) -> Result<Option<Attempt>, A
         Err(e) => Err(error(e)),
     }
 }
+/// What the journal says of admissions paid with `payment_hash`, to anybody. A
+/// file that cannot be read is an error: it may be the one.
+pub(super) fn sent(state: &AppState, payment_hash: &str) -> Result<Vec<crate::handlers::payments::once::Sent>, ApiError> {
+    use crate::handlers::payments::once::Sent;
+    let sent = |a: &Attempt| if a.settled_at_unix.is_some() { Sent::Settled } else { Sent::Open };
+    let attempts = directory(state).map_or(Ok(Vec::new()), |dir| dispatched_in(&dir))?;
+    Ok(attempts.iter().filter(|a| a.payment_hash == payment_hash).map(sent).collect())
+}
+
+/// The payment hash of every admission on record that was sent.
+pub(super) fn hashes(state: &AppState) -> Result<Vec<String>, ApiError> {
+    let attempts = directory(state).map_or(Ok(Vec::new()), |dir| dispatched_in(&dir))?;
+    Ok(attempts.into_iter().map(|a| a.payment_hash).collect())
+}
+
+/// The file is named after the peer: the owner can see which one it is.
+fn named(file: &fs::DirEntry, e: &dyn std::fmt::Display) -> ApiError {
+    error(format!("{}: {e}", file.file_name().to_string_lossy()))
+}
+
+/// Every attempt that was dispatched, those behind the latest one too.
+fn dispatched_in(dir: &Path) -> Result<Vec<Attempt>, ApiError> {
+    let files = match fs::read_dir(dir) {
+        Ok(files) => files,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(error(e)),
+    };
+    let mut attempts = Vec::new();
+    for file in files {
+        let file = file.map_err(error)?;
+        // Unfinished writes start with a dot; the finished ones are peers.
+        if file.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let bytes = match fs::read(file.path()) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(named(&file, &e)),
+        };
+        let mut attempt = Some(serde_json::from_slice::<Attempt>(&bytes).map_err(|e| named(&file, &e))?);
+        while let Some(mut a) = attempt {
+            attempt = a.previous_attempt.take().map(|a| *a);
+            if a.dispatch_started {
+                attempts.push(a);
+            }
+        }
+    }
+    Ok(attempts)
+}
 fn sync_dir(dir: &Path) -> Result<(), ApiError> {
     // `Path::new("konsensus.toml").parent()` is the empty path. Opening it
     // fails with os error 2; treat it as the current directory.
@@ -92,6 +141,11 @@ fn save_in(dir: &Path, peer: &NodeId, attempt: &Attempt) -> Result<(), ApiError>
     if let Some(parent) = dir.parent() {
         sync_dir(parent)?;
     }
+    write_whole(dir, &peer.to_hex(), &serde_json::to_vec(attempt).map_err(error)?)
+}
+
+/// Put `bytes` in the place of the file `name` in `dir`: all of them or none.
+pub(crate) fn write_whole(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), ApiError> {
     let tmp = dir.join(format!(".{}", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut options = OpenOptions::new();
@@ -102,10 +156,9 @@ fn save_in(dir: &Path, peer: &NodeId, attempt: &Attempt) -> Result<(), ApiError>
             options.mode(0o600);
         }
         let mut file = options.open(&tmp).map_err(error)?;
-        file.write_all(&serde_json::to_vec(attempt).map_err(error)?)
-            .map_err(error)?;
+        file.write_all(bytes).map_err(error)?;
         file.sync_all().map_err(error)?;
-        fs::rename(&tmp, dir.join(peer.to_hex())).map_err(error)?;
+        fs::rename(&tmp, dir.join(name)).map_err(error)?;
         sync_dir(dir)
     })();
     if result.is_err() {
@@ -186,6 +239,26 @@ mod relative_config_tests {
             readmission: None,
             proof_delivered: false,
         }
+    }
+
+    /// Admissions that were sent are found, an earlier one behind the latest too;
+    /// one that never was is not, and a file that cannot be read is no "nothing
+    /// found".
+    #[test]
+    fn sent_admissions_are_found_in_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("admission-attempts");
+        let found = || dispatched_in(&journal).map(|all| all.into_iter().map(|a| a.payment_hash).collect::<Vec<_>>());
+        assert!(found().unwrap().is_empty());
+        let peer = |n: u8| NodeId::from_hex(&hex::encode([n; 32])).unwrap();
+        save_in(&journal, &peer(1), &sample_attempt()).unwrap();
+        assert!(found().unwrap().is_empty(), "not sent");
+        let open = Attempt { dispatch_started: true, ..sample_attempt() };
+        let later = Attempt { payment_hash: "cd".repeat(32), previous_attempt: Some(Box::new(open)), ..sample_attempt() };
+        save_in(&journal, &peer(2), &later).unwrap();
+        assert_eq!(found().unwrap(), ["ab".repeat(32)]);
+        std::fs::write(journal.join(peer(3).to_hex()), b"half").unwrap();
+        assert!(found().is_err());
     }
 
     #[test]

@@ -71,3 +71,40 @@ pub enum StorageError {
         max_known: i32,
     },
 }
+
+impl StorageError {
+    /// Whether the row was found and what it holds cannot be read, as opposed to a
+    /// database that did not answer.
+    pub fn is_damaged_row(&self) -> bool {
+        match self {
+            Self::Encryption(_) | Self::Serialization(_) | Self::Conversion(_) => true,
+            Self::Database(error) => matches!(error, sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_)),
+            _ => false,
+        }
+    }
+
+    /// Whether the part of the database file that holds what was asked for cannot be
+    /// read: the disk fails there, or what is there makes no sense. Other parts of the
+    /// same file can be whole.
+    pub fn is_damaged_page(&self) -> bool {
+        // SQLITE_IOERR and SQLITE_CORRUPT.
+        matches!(self.sqlite_code(), Some(10 | 11))
+    }
+
+    /// Whether what is there makes no sense, and the disk itself did not fail. Of a disk
+    /// that fails, nobody knows what it still takes.
+    pub fn is_corrupt_page(&self) -> bool {
+        self.sqlite_code() == Some(11)
+    }
+
+    /// The primary code, without what the extended one adds.
+    fn sqlite_code(&self) -> Option<u32> {
+        match self {
+            Self::Database(sqlx::Error::Database(error)) => {
+                error.try_downcast_ref::<sqlx::sqlite::SqliteError>()?;
+                error.code()?.parse::<u32>().ok().map(|code| code & 0xff)
+            }
+            _ => None,
+        }
+    }
+}

@@ -123,3 +123,24 @@ async fn channel_and_onchain_validation_is_not_dispatched_but_backend_errors_are
         assert_eq!(fx.wallet.money(), 1);
     }
 }
+
+/// A message without an answer names its invoice: that invoice is not paid by
+/// hand either, once the wallet has forgotten it.
+#[tokio::test]
+async fn an_invoice_a_message_may_have_paid_is_not_paid_by_hand() {
+    let fx = invoice_fixture().await;
+    let token = fx.grant(None, GrantTerms::new(4000)).await;
+    fx.wallet.set(UNKNOWN);
+    let (status, body) = fx.compose(&token).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let sent = std::mem::take(&mut *fx.wallet.outgoing.lock().unwrap());
+    let preimage = hex::decode(preimage_of(sent.keys().next().unwrap()).unwrap()).unwrap();
+    fx.wallet.set(SETTLE);
+    let owner = auth_header(&fx.state);
+    let owner = owner.trim_start_matches("Bearer ");
+    let invoice = create_test_bolt11_with_hash(1_000, preimage.try_into().unwrap());
+    let body = json!({"request_id": "by-hand", "bolt11": invoice});
+    let (status, body) = fx.call("POST", "/api/v1/payments/pay", Some(body), Some(owner)).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("payment_invoice_used")), "{body}");
+    assert_eq!(fx.wallet.money(), 1);
+}

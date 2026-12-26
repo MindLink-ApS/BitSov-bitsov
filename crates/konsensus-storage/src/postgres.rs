@@ -1327,6 +1327,52 @@ impl Storage for PostgresStorage {
             .execute(&self.pool).await?.rows_affected();
         Ok(changed == 1)
     }
+    async fn list_direct_payment_operations(&self) -> Result<crate::DirectPayments, StorageError> {
+        let rows = sqlx::query("SELECT operation_id, request_hash, state, request, result, last_error, created_at, updated_at FROM channel_open_operations WHERE substr(operation_id, 1, 4) = 'pay:' OR substr(operation_id, 1, 13) = 'pay_approved:' ORDER BY created_at")
+            .fetch_all(&self.pool).await?;
+        let mut found = crate::DirectPayments::from(rows);
+        let kinds: Vec<String> = crate::channel_open::KINDS.iter().map(|kind| (*kind).to_owned()).collect();
+        let others = sqlx::query("SELECT operation_id, request_hash, state, request, result, last_error, created_at, updated_at FROM channel_open_operations WHERE NOT EXISTS (SELECT 1 FROM unnest($1::text[]) AS kind WHERE substr(operation_id, 1, length(kind)) = kind)")
+            .bind(kinds).fetch_all(&self.pool).await?;
+        let others = crate::DirectPayments::from(others);
+        found.others = others.rows;
+        found.unreadable.extend(others.unreadable);
+        Ok(found)
+    }
+    async fn list_outbox_operations_by_payment(&self, payment_hash: &str) -> Result<Vec<crate::OutboxOperation>, StorageError> {
+        Ok(sqlx::query_as("SELECT operation_id, recipient, kind, request_hash, state, payment_hash, admission_payment_hash, message_id, settled_msat, readmission_msat, created_at, updated_at, last_sent_at, attempts, last_error, version, recovery, accounting_pending, recovery_compacted, held_until FROM outbox_operations WHERE payment_hash = $1 OR admission_payment_hash = $1")
+            .bind(payment_hash).fetch_all(&self.pool).await?)
+    }
+    async fn list_sent_payment_hashes(&self, sender: &str) -> Result<crate::SentPayments, StorageError> {
+        let hashes = sqlx::query_scalar(
+            "SELECT payment_hash FROM outbox_operations WHERE payment_hash IS NOT NULL \
+             UNION SELECT admission_payment_hash FROM outbox_operations WHERE admission_payment_hash IS NOT NULL \
+             UNION SELECT payment_hash FROM messages WHERE sender = $1",
+        )
+        .bind(sender).fetch_all(&self.pool).await?;
+        Ok(crate::SentPayments { hashes, ..Default::default() })
+    }
+    async fn sent_message_paid_with(&self, sender: &str, payment_hash: &str) -> Result<bool, StorageError> {
+        let found: Option<String> = sqlx::query_scalar("SELECT id FROM messages WHERE payment_hash = $1 AND sender = $2 LIMIT 1")
+            .bind(payment_hash).bind(sender).fetch_optional(&self.pool).await?;
+        Ok(found.is_some())
+    }
+    async fn retire_channel_open_operation(&self, kept_as: &str, tombstone: &crate::ChannelOpenOperation) -> Result<bool, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let moved = sqlx::query("UPDATE channel_open_operations SET operation_id = $1, state = CASE WHEN state IN ('pending', 'uncertain', 'opened') THEN state ELSE 'uncertain' END WHERE operation_id = $2")
+            .bind(kept_as).bind(&tombstone.operation_id)
+            .execute(&mut *tx).await?.rows_affected();
+        if moved != 1 {
+            return Ok(false);
+        }
+        sqlx::query("INSERT INTO channel_open_operations (operation_id, request_hash, state, request, result, last_error, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+            .bind(&tombstone.operation_id).bind(&tombstone.request_hash).bind(&tombstone.state)
+            .bind(&tombstone.request).bind(&tombstone.result).bind(&tombstone.last_error)
+            .bind(tombstone.created_at).bind(tombstone.updated_at)
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
     async fn delete_pending_channel_open_operation(&self, id: &str) -> Result<bool, StorageError> {
         Ok(sqlx::query("DELETE FROM channel_open_operations WHERE operation_id = $1 AND state = 'pending'")
             .bind(id)
