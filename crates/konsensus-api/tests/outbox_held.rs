@@ -543,14 +543,24 @@ async fn expiry_moves_held_to_expired_unpaid() {
     assert_eq!(held["state"], "held");
     sqlx::query("UPDATE outbox_operations SET held_until = 1 WHERE operation_id = ?")
         .bind(&op).execute(fx.db.pool()).await.unwrap();
-    fx.connect();
-    fx.price(2_000).await;
     fx.sweep().await;
     let (_, view) = fx.view(&op).await;
     assert_eq!(view["state"], "expired_unpaid", "{view}");
     assert_eq!(view["retry_allowed"], false);
     assert_eq!(fx.payments().await, 0);
     assert!(fx.sent().is_empty());
+    // Reconnecting after expiry must not revive the unpaid operation.
+    fx.connect();
+    fx.price(2_000).await;
+    for _ in 0..2 {
+        fx.sweep().await;
+        let (_, view) = fx.view(&op).await;
+        assert_eq!(view["state"], "expired_unpaid", "{view}");
+        assert_eq!(view["retry_allowed"], false);
+        assert!(view["payment_hash"].is_null(), "{view}");
+        assert_eq!(fx.payments().await, 0);
+        assert!(fx.sent().is_empty());
+    }
     let (status, _) = fx.compose(&op, "too late", true, 50_000).await;
     assert_eq!(status, StatusCode::CONFLICT, "an expired id cannot be revived");
     assert_eq!(fx.payments().await, 0);
