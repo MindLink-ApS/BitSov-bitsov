@@ -1,7 +1,7 @@
 # Restore paths
 
-> **Warning:** `konsensus move-home` cannot close an open channel in v0.3.0-rc10 up to now, and the node then
-> refuses to start. Read the [warning](move-home.md) before you use it.
+> **Note:** `konsensus move-home` cannot close an open channel in v0.3.0-rc10 up to and including v0.3.0-rc27.
+> Use a later release; see [move-home](move-home.md).
 
 Three owner-console commands move or recover a node. They are not substitutes.
 Static channel backup import (`konsensus scb restore`) always refuses, including
@@ -39,8 +39,9 @@ confirm. It does not import a backup and it does not repair a lost disk.
 It passes `ensure_no_recovery` through `ensure_bound`. An open recovery journal
 refuses the command. It does not pass `ensure_no_move_home`: this command owns
 `ldk/move-home.json`, and normal startup keeps refusing while that journal
-exists. It does not pass `ensure_fresh_root`. It requires
-`ldk/ldk_node_data.sqlite` on the original live store.
+exists. A move that has closed and sent nothing can be taken back with
+`konsensus move-home --cancel` ([steps](move-home.md)). It does not pass
+`ensure_fresh_root`. It requires `ldk/ldk_node_data.sqlite` on the original live store.
 
 ## Lost or wiped disk: recover
 

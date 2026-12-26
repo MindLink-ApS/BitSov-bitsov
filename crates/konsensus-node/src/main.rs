@@ -897,6 +897,7 @@ fn cmd_restore(
     }
     println!();
     if embedded_recovery {
+        println!("If the old box had a passphrase besides its words, write the same one into [identity] passphrase of this config before you go on: without it the words open another, empty wallet.");
         println!(
             "Run: konsensus recover -c {} (preview), then --confirm on the owner console",
             config_path.display()

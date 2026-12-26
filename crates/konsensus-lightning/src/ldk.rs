@@ -34,6 +34,7 @@ use tracing::{debug, error, info, instrument, warn};
 use zeroize::Zeroizing;
 
 use crate::liquidity::{JitBackend, LiquidityClient, LiquidityConfig};
+use crate::recover::RESTORED_WALLET_GAP;
 use konsensus_core::traits::liquidity::{LiquidityInfo, LiquidityQuote, LiquidityReceipt};
 
 use crate::scb_export::write_monitor_store_scb;
@@ -856,14 +857,24 @@ impl LdkProvider {
         config: LdkConfig,
         admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<Self, LightningError> {
-        Self::new_inner(config, admission, false).await
+        Self::new_inner(config, admission, None, RESTORED_WALLET_GAP).await
     }
 
     /// Owner-console maintenance only. Caller holds the existing live-state
     /// process lease; keep it captured by `deny_work` until LDK has stopped.
     pub async fn new_for_move_home(
+        config: LdkConfig,
+        deny_work: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Self, LightningError> {
+        Self::new_for_leaving(config, deny_work, vec![]).await
+    }
+
+    /// The same, for a wallet whose `promised` coins belong to transactions that the
+    /// owner has approved elsewhere: the fee of a close is never paid with them.
+    pub async fn new_for_leaving(
         mut config: LdkConfig,
         deny_work: Arc<dyn Fn() -> bool + Send + Sync>,
+        promised: Vec<bitcoin::OutPoint>,
     ) -> Result<Self, LightningError> {
         config.liquidity = Default::default();
         config.lsps2_service = Default::default();
@@ -871,7 +882,7 @@ impl LdkProvider {
         config.lsp_address = None;
         config.lsp_token = None;
         config.forward_to_private_channels = false;
-        Self::new_inner(config, Some(deny_work), true).await
+        Self::new_inner(config, Some(deny_work), Some(promised), RESTORED_WALLET_GAP).await
     }
 
     /// Recovery can only construct a brand-new session. No existing LDK store
@@ -894,9 +905,12 @@ impl LdkProvider {
 
     /// Post-sweep verification in the journal-designated new canonical store.
     /// No API/listener is started; only the configured LSPS2 hub can open channels.
+    /// `wallet_gap`: the wallet's first scan on Electrum or Esplora goes on past so
+    /// many unused addresses. A store that was scanned with fewer is scanned again.
     pub async fn new_for_recovery_verification(
         mut config: LdkConfig,
         store_id: &str,
+        wallet_gap: usize,
     ) -> Result<Self, LightningError> {
         crate::recover::ensure_verification_store(&config.storage_dir, store_id)
             .map_err(|e| LightningError::InvalidStartupConfig(e.to_string()))?;
@@ -909,14 +923,17 @@ impl LdkProvider {
         config.listening_address = None;
         config.lsps2_service = Default::default();
         config.forward_to_private_channels = false;
-        Self::new_inner(config, None, true).await
+        Self::new_inner(config, None, Some(vec![]), wallet_gap).await
     }
 
     async fn new_inner(
         mut config: LdkConfig,
         admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-        moving_home: bool,
+        // Maintenance only, with these coins locked.
+        leaving: Option<Vec<bitcoin::OutPoint>>,
+        wallet_gap: usize,
     ) -> Result<Self, LightningError> {
+        let moving_home = leaving.is_some();
         if !moving_home {
             ensure_no_move_home(&config.storage_dir)?;
             crate::recover::ensure_normal_start(&config.storage_dir)
@@ -1022,6 +1039,13 @@ impl LdkProvider {
 
         let mut node_config = config.node_config(admission);
         node_config.cooperative_close_only = moving_home;
+        node_config.locked_coins = leaving.unwrap_or_default();
+        // The marker of a store that `recover` made. Its first wallet scan is wide.
+        node_config.restored_wallet_gap = config
+            .storage_dir
+            .join("RECOVERY_STORE")
+            .is_file()
+            .then_some(wallet_gap);
         node_config.channel_peer_allowlist = channel_peer_allowlist;
         let tower = crate::tower::client::ClientCore::open(
             &config.tower,
@@ -2859,7 +2883,8 @@ impl LightningProvider for LdkProvider {
                         .map(|ch| ch.counterparty_node_id)
                         .ok_or_else(|| {
                             LightningError::Backend(format!(
-                                "channel not found for user_channel_id {user_channel_id}"
+                                "channel not found for user_channel_id {}",
+                                user_channel_id.0
                             ))
                         })?;
                     if force {
@@ -4389,7 +4414,9 @@ where
 }
 
 // Compatibility for clients holding IDs returned before decimal serialization.
-fn parse_user_channel_id(channel_id: &str) -> Result<ldk_node::UserChannelId, LightningError> {
+pub(crate) fn parse_user_channel_id(
+    channel_id: &str,
+) -> Result<ldk_node::UserChannelId, LightningError> {
     channel_id
         .strip_prefix("UserChannelId(")
         .and_then(|s| s.strip_suffix(')'))
@@ -4658,7 +4685,7 @@ pub fn ensure_no_move_home(storage_dir: &std::path::Path) -> Result<(), Lightnin
         .map_err(|e| LightningError::InvalidStartupConfig(e.to_string()))?
     {
         return Err(LightningError::InvalidStartupConfig(
-            "move-home migration journal exists; resume `konsensus move-home` with the original destination. Do not delete the journal or restore historical state.".into()));
+            "move-home migration journal exists; resume `konsensus move-home` with the original destination, or, if it has closed and sent nothing, take it back with `konsensus move-home --cancel`. Do not delete the journal or restore historical state.".into()));
     }
     Ok(())
 }

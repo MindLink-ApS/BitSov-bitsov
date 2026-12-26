@@ -186,19 +186,26 @@ async fn seed_only_recovery_bounds_unconfirmed_polls_and_rescans_before_preview(
         "regtest",
         "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
         2,
+        None,
     )
     .unwrap();
     let mut job = Job::load_or_begin(dir.path(), plan.clone(), vec![]).unwrap();
 
     let (progress, first) = pass(&mut job, &chain, &keys, &requests).await;
-    assert!(matches!(progress, Progress::WaitingForHub), "{progress:?}");
+    assert!(
+        matches!(progress, Progress::Unconfirmed { .. }),
+        "{progress:?}"
+    );
     assert!(
         first >= FULL_PASS_MINIMUM,
         "first pass read {first} requests"
     );
 
     let (progress, polled) = pass(&mut job, &chain, &keys, &requests).await;
-    assert!(matches!(progress, Progress::WaitingForHub), "{progress:?}");
+    assert!(
+        matches!(progress, Progress::Unconfirmed { .. }),
+        "{progress:?}"
+    );
     assert!(
         polled <= NARROWED_PASS_MAXIMUM,
         "unconfirmed-close poll read {polled} requests"

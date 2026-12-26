@@ -86,6 +86,14 @@ pub(crate) const WALLET_SYNC_INTERVAL_MINIMUM_SECS: u64 = 10;
 // The timeout after which we abort a wallet syncing operation.
 pub(crate) const BDK_WALLET_SYNC_TIMEOUT_SECS: u64 = 20;
 
+// The same for the one wide scan of a restored wallet: thousands of requests on Esplora.
+// For each 1,000 addresses of the gap.
+pub(crate) const RESTORED_WALLET_SCAN_TIMEOUT_SECS: u64 = 30 * 60;
+
+// The same when the owner's console waits for nothing else: a public server lets some
+// hundred requests through and then none for minutes, again and again.
+pub(crate) const PATIENT_WALLET_SCAN_TIMEOUT_SECS: u64 = 12 * 60 * 60;
+
 // The timeout after which we abort a wallet syncing operation.
 pub(crate) const LDK_WALLET_SYNC_TIMEOUT_SECS: u64 = 10;
 
@@ -231,6 +239,33 @@ pub struct Config {
 	/// accepted inbound channels and outbound opens without a config. `None`
 	/// keeps LDK's default.
 	pub default_channel_config: Option<ChannelConfig>,
+	/// BitSov: the wallet is restored from its words. Its first scan on Electrum or
+	/// Esplora looks past this many unused addresses instead of 20, and may take
+	/// longer. A node reveals an address at each request, so far more than 20 in a
+	/// row can be unused. `None` for every other wallet; no effect with bitcoind.
+	pub restored_wallet_gap: Option<usize>,
+	/// BitSov: coins of this wallet that its owner has promised to a transaction this
+	/// store knows nothing about. A fee bump never takes one of them.
+	pub locked_coins: Vec<bitcoin::OutPoint>,
+}
+
+impl Config {
+	/// Whether the first scan waits while a source takes no more requests, and goes on
+	/// where it was. Not on a running node, whose channels need the same sync loop.
+	pub(crate) fn patient_scan(&self) -> bool {
+		self.restored_wallet_gap.is_some() && self.cooperative_close_only
+	}
+	/// Unused addresses in a row that end the first scan, and its time limit.
+	pub(crate) fn first_scan(&self) -> (usize, u64) {
+		match self.restored_wallet_gap {
+			Some(gap) if self.patient_scan() => (gap, PATIENT_WALLET_SCAN_TIMEOUT_SECS),
+			Some(gap) => {
+				let thousands = (gap as u64).div_ceil(1000).max(1);
+				(gap, thousands * RESTORED_WALLET_SCAN_TIMEOUT_SECS)
+			},
+			None => (BDK_CLIENT_STOP_GAP, BDK_WALLET_SYNC_TIMEOUT_SECS),
+		}
+	}
 }
 
 /// Host-local admission callback. Must be quick, synchronous and non-panicking.
@@ -271,6 +306,8 @@ impl Default for Config {
 			route_parameters: None,
 			node_alias: None,
 			default_channel_config: None,
+			restored_wallet_gap: None,
+			locked_coins: Vec::new(),
 		}
 	}
 }

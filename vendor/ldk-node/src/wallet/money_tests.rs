@@ -456,6 +456,95 @@ fn stale_close_fee_coin_selection_cannot_sign_over_a_funding_spend() {
 }
 
 #[test]
+fn a_promised_coin_never_pays_the_fee_of_a_close() {
+	let dir = tempfile::tempdir().unwrap();
+	let coins = {
+		let node = node(dir.path());
+		fund(&node.wallet);
+		node.wallet.list_confirmed_utxos_inner().unwrap()
+	};
+	assert_eq!(coins.len(), 2);
+	let promised = coins[0].outpoint;
+	let mut builder = crate::Builder::from_config(crate::config::Config {
+		locked_coins: vec![promised],
+		..Default::default()
+	});
+	builder.set_network(bitcoin::Network::Regtest);
+	builder.set_entropy_seed_bytes([73; 64]);
+	builder.set_storage_dir_path(dir.path().to_str().unwrap().into());
+	let node = builder.build_with_fs_store().unwrap();
+	for free in [
+		node.wallet.list_confirmed_utxos_inner().unwrap(),
+		node.wallet.list_confirmed_utxos_for_claim(None, true).unwrap(),
+	] {
+		assert_eq!(free.len(), 1);
+		assert_ne!(free[0].outpoint, promised);
+	}
+	assert_eq!(node.move_home_own_closes().unwrap().fee_coins_sats, 150_000);
+}
+
+#[test]
+fn a_console_learns_what_this_wallet_spent_and_what_is_on_its_way() {
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	assert_eq!(node.move_home_addresses(), [0, 0]);
+	fund(&node.wallet);
+	let coins: Vec<_> = node.wallet.list_confirmed_utxos_inner().unwrap();
+	let coins: Vec<_> = coins.iter().map(|coin| coin.outpoint).collect();
+	assert_eq!(node.move_home_spends(&coins), []);
+	assert_eq!(node.move_home_own_closes().unwrap().arriving_sats, 0);
+	let spend = funding(&node.wallet, 2);
+	let deposit = Transaction {
+		output: vec![TxOut {
+			value: Amount::from_sat(25_000),
+			script_pubkey: node.first_onchain_address().unwrap().script_pubkey(),
+		}],
+		input: vec![TxIn {
+			previous_output: OutPoint { txid: Txid::from_byte_array([43; 32]), vout: 0 },
+			..Default::default()
+		}],
+		..spend.clone()
+	};
+	let now = local_spends::now();
+	node.wallet
+		.apply_mempool_txs(vec![(spend.clone(), now), (deposit, now)], vec![])
+		.unwrap();
+	let coin = spend.input[0].previous_output;
+	assert_eq!(node.move_home_spends(&coins), [(coin, spend.compute_txid())]);
+	assert_eq!(node.move_home_addresses(), [1, 1]);
+}
+
+/// A console that waits for a coin must not wait for one that may come too late.
+#[test]
+fn only_a_coin_with_the_fee_of_today_is_on_its_way() {
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	fund(&node.wallet);
+	let urgent = lightning::chain::chaininterface::ConfirmationTarget::UrgentOnChainSweep;
+	let today = FeeRate::from_sat_per_kwu(12 * 250);
+	node.fee_estimator.set_test_fee_rate_cache([(urgent.into(), today)].into());
+	let coins = node.wallet.list_confirmed_utxos_inner().unwrap();
+	let to_itself = |input: OutPoint, sats: u64| Transaction {
+		version: bitcoin::transaction::Version::TWO,
+		lock_time: LockTime::ZERO,
+		input: vec![TxIn { previous_output: input, ..Default::default() }],
+		output: vec![TxOut {
+			value: Amount::from_sat(sats),
+			script_pubkey: node.first_onchain_address().unwrap().script_pubkey(),
+		}],
+	};
+	let now = local_spends::now();
+	// What an own send at 2 sat/vB brings back, and one whose fee this wallet cannot know.
+	let slow = to_itself(coins[0].outpoint, 149_800);
+	let unknown = to_itself(OutPoint { txid: Txid::from_byte_array([44; 32]), vout: 0 }, 30_000);
+	node.wallet.apply_mempool_txs(vec![(slow, now), (unknown, now)], vec![]).unwrap();
+	assert_eq!(node.move_home_own_closes().unwrap().arriving_sats, 0);
+	let fast = to_itself(coins[1].outpoint, 140_000);
+	node.wallet.apply_mempool_txs(vec![(fast, now)], vec![]).unwrap();
+	assert_eq!(node.move_home_own_closes().unwrap().arriving_sats, 140_000);
+}
+
+#[test]
 fn pending_close_fee_inputs_remain_available_for_rbf_only() {
 	let dir = tempfile::tempdir().unwrap();
 	let node = node(dir.path());
@@ -3032,6 +3121,8 @@ fn move_home_replay_refuses_conflicted_or_replaced_inputs() {
 			}
 			let mut replacement = tx.clone();
 			replacement.output[0].value -= Amount::from_sat(1000);
+			let replacement_id = replacement.compute_txid();
+			assert_eq!(node.move_home_overtaken(&tx), None);
 			let mut tx_update = bdk_chain::TxUpdate::default();
 			let tip = node.wallet.inner.lock().unwrap().latest_checkpoint();
 			let block = bdk_chain::BlockId {
@@ -3060,6 +3151,8 @@ fn move_home_replay_refuses_conflicted_or_replaced_inputs() {
 				})
 				.unwrap();
 			assert_eq!(node.wallet.move_home_confirmations(tx.compute_txid()), 0);
+			let other = node.move_home_overtaken(&tx);
+			assert_eq!(other, Some((replacement_id, u32::from(confirmed))));
 			let before = node.local_spend_reservations();
 			assert_eq!(
 				node.wallet.replay_move_home(&tx, &destination, fee),
@@ -3075,6 +3168,95 @@ fn move_home_replay_refuses_conflicted_or_replaced_inputs() {
 			);
 		}
 	}
+}
+
+/// A restored wallet on a chain that is long past its coins, as with bitcoind:
+/// the only checkpoint above genesis is the tip of the day.
+fn restored_tip(wallet: &super::Wallet, height: u32) {
+	let mut inner = wallet.inner.lock().unwrap();
+	let block = bdk_chain::BlockId { height, hash: block_hash(height) };
+	let chain = Some(inner.latest_checkpoint().insert(block));
+	inner.apply_update(Update { chain, ..Default::default() }).unwrap();
+}
+fn block_hash(height: u32) -> bitcoin::BlockHash {
+	bitcoin::BlockHash::from_byte_array([height as u8; 32])
+}
+fn restored_coin(wallet: &super::Wallet, index: u32, height: u32, sats: u64) -> RestoredCoin {
+	let script_pubkey = wallet
+		.inner
+		.lock()
+		.unwrap()
+		.peek_address(KeychainKind::External, index)
+		.address
+		.script_pubkey();
+	RestoredCoin {
+		transaction: Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::from_consensus(height),
+			input: vec![TxIn {
+				previous_output: OutPoint { txid: Txid::from_byte_array([42; 32]), vout: index },
+				..Default::default()
+			}],
+			output: vec![TxOut { value: Amount::from_sat(sats), script_pubkey }],
+		},
+		height,
+		block_hash: block_hash(height),
+		block_time: 1,
+	}
+}
+
+#[test]
+fn restored_coins_are_shown_whatever_their_age_and_stay_after_a_restart() {
+	let dir = tempfile::tempdir().unwrap();
+	{
+		let node = node(dir.path());
+		restored_tip(&node.wallet, 200);
+		assert_eq!(node.list_balances().total_onchain_balance_sats, 0);
+		// Index 60 is far past the addresses a fresh wallet watches by itself.
+		let mut coins = vec![
+			restored_coin(&node.wallet, 0, 7, 100_000),
+			restored_coin(&node.wallet, 60, 190, 40_000),
+			restored_coin(&node.wallet, 61, 201, 9_000),
+		];
+		assert_eq!(node.import_restored_coins(&coins, [Some(61), None]).unwrap(), 200);
+		assert_eq!(
+			node.list_balances().total_onchain_balance_sats,
+			140_000,
+			"block sync brings what is above the tip, not the import"
+		);
+		assert_eq!(node.wallet.current_best_block().height, 200, "the tip stays");
+		assert_eq!(node.wallet.current_best_block().block_hash, block_hash(200));
+		// A second run, or one after a crash, changes nothing.
+		assert_eq!(node.import_restored_coins(&coins, [Some(61), None]).unwrap(), 200);
+		assert_eq!(node.list_balances().total_onchain_balance_sats, 140_000);
+		// A coin that a block the wallet passed unaware has spent: with the
+		// spending transaction it goes, without it the wallet would keep it.
+		let gone = restored_coin(&node.wallet, 5, 180, 70_000);
+		node.import_restored_coins(&[gone.clone()], [Some(61), None]).unwrap();
+		assert_eq!(node.list_balances().total_onchain_balance_sats, 210_000);
+		let mut spender = restored_coin(&node.wallet, 6, 195, 1);
+		spender.transaction.input[0].previous_output =
+			OutPoint { txid: gone.transaction.compute_txid(), vout: 0 };
+		spender.transaction.output[0].script_pubkey = move_home_destination().script_pubkey();
+		node.import_restored_coins(&[spender], [Some(61), None]).unwrap();
+		assert_eq!(node.list_balances().total_onchain_balance_sats, 140_000);
+		// Emptied or not, an address up to there is not given out again.
+		let next = node.onchain_payment().new_address().unwrap();
+		let wallet = node.wallet.inner.lock().unwrap();
+		assert_eq!(next, wallet.peek_address(KeychainKind::External, 62).address);
+		drop(wallet);
+		// A block the wallet knows differently: refuse, never lose the tip.
+		coins[1].block_hash = block_hash(1);
+		assert!(node.import_restored_coins(&coins[1..2], [None, None]).is_err());
+		assert_eq!(node.wallet.current_best_block().height, 200);
+	}
+	let node = node(dir.path());
+	assert_eq!(node.list_balances().total_onchain_balance_sats, 140_000);
+	let (tx, fee) = node
+		.wallet
+		.prepare_move_home(&move_home_destination(), FeeRate::from_sat_per_vb(2).unwrap())
+		.unwrap();
+	assert_eq!(tx.output[0].value.to_sat() + fee, 140_000, "and they can be spent");
 }
 
 /// The chain source says `sat_per_vb` for the two targets this wallet pays at.
@@ -3650,6 +3832,22 @@ async fn a_rate_the_coins_cannot_pay_never_holds_an_htlc_claim_back() {
         }
         assert_eq!(sent, expected, "{count} claims at {rate} per kWU");
     }
+}
+
+/// The money that a console keeps for a close is what the close would take, and not more
+/// because of an absurd estimate. 600 vbytes at the ceiling of 300 are 180,000 sats.
+#[test]
+fn the_fee_kept_for_a_close_follows_what_the_close_pays() {
+	let dir = tempfile::tempdir().unwrap();
+	let node = node(dir.path());
+	for (today, value, kept) in
+		[(10, 500_000, 6_000), (5_000, 100_000, 180_000), (5_000, 500_000, 249_999)]
+	{
+		let rate = FeeRate::from_sat_per_kwu(today * 250);
+		let urgent = lightning::chain::chaininterface::ConfirmationTarget::UrgentOnChainSweep;
+		node.fee_estimator.set_test_fee_rate_cache([(urgent.into(), rate)].into());
+		assert_eq!(node.own_close_fee(rate, 2_400, value), kept, "{today} sat/vB");
+	}
 }
 
 /// The wallet could pay 5,000 sat/vB, about two million sats, to get 100,000 back. Above the

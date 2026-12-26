@@ -1,19 +1,8 @@
 # Move to a new node: close and send home
 
-> **Do not run `konsensus move-home` with an open channel (v0.3.0-rc10 up to now).**
-> It cannot close a channel: every pass ends with `Close pending/error: ... invalid digit found in string`.
-> After you type the confirmation, the node also refuses to start (`move-home migration journal exists`).
-> No money is sent by this fault, but the box can neither leave nor start.
->
-> - **To leave now:** keep both boxes online and close each channel through the owner API
->   (`POST /api/v1/payments/close-channel`), wait until the close has confirmed, then send with
->   `POST /api/v1/payments/send-onchain`. `move-home` itself works once no channel and no unfinished close is left.
-> - **Already stuck?** Do not delete the journal and do not restore an old copy of the folder. Run the same
->   `move-home` command again and leave it running, so that your side is online (its own close still fails).
->   Then ask the other side of each channel to close it from their node. If your side is offline when they
->   close, it can become a one-sided close, and money can be locked for up to about two weeks.
->
-> A fix is being prepared.
+> **Releases v0.3.0-rc10 up to and including v0.3.0-rc27 cannot close an open channel with this command,** and the
+> node then refuses to start. No money is sent by that fault. Use a later release. A box that one of them has
+> already locked can go on or be taken back with the later release; the steps are below.
 
 `konsensus move-home` migrates funds from a healthy embedded LDK node using its
 **current, original live state**. It does not import SCBs or repair a lost disk.
@@ -35,6 +24,41 @@ cannot authorize it. It uses `/dev/tty` for explicit owner consent; piping `yes`
 or passing an API token does not authorize a send. For an encrypted seed it
 prompts for the password, or accepts the existing `--password-fd N` mechanism.
 No new mnemonic is created or copied. Never point it at an old directory copy.
+
+## A box that an earlier version locked
+
+In every release from v0.3.0-rc10 to v0.3.0-rc27 this command could not close a
+channel. Each pass printed `Close pending/error: UserChannelId(…): invalid digit
+found in string`, with the partner online or offline and with `--force-close`.
+Nothing was closed and nothing was sent, but the box had written
+`ldk/move-home.json`, and `konsensus start` refused from then on. The money is
+where it was. Never delete the journal and never go back to an older copy.
+
+1. Install a version with this fix, on the same box, over the same data.
+2. Decide. To **stay** with this box, take the move back:
+
+   ```sh
+   konsensus move-home --config /path/to/konsensus.toml --cancel
+   ```
+
+   Type `CANCEL MOVE HOME`. Then `konsensus start` works as before.
+3. To **leave**, run the same `move-home … --confirm` command as the first time,
+   with the same destination. It now closes the channels. If you no
+   longer know them, any other destination is refused with a message that names
+   the first one. To choose a new address, cancel (step 2) and begin again.
+4. If a partner stays away, add `--force-close` as described below, also if you had
+   done so with the earlier version. That old consent was never carried out and does
+   not count any more: nobody had been told how long such a close takes.
+
+If the partner closed the channel meanwhile, step 2 still works: the locked
+releases never asked for a close. The money of that channel comes to the wallet.
+
+`--cancel` is refused once a close was asked for or a send was approved, also if
+the box lost power at that moment and cannot know whether the partner heard it.
+Then the only way is forward: run the command with `--confirm` until it reports
+that the move is complete. A partner that is offline was not asked, so waiting
+for one does not take the way back away. The old journal is kept beside the
+store as `move-home.cancelled-….json`.
 
 ## Preview and begin
 
@@ -71,6 +95,10 @@ is **not** evidence its funds are available. It retains all wallet funds until
 there are no open channels, Lightning claims, pending LDK sweeps or anchor
 reserves. The journal also makes ordinary `konsensus start` refuse this store.
 
+The console says this before the `FORCE CLOSE` consent and names the blocks left
+and a date while it waits. The date counts the delay of the channel too. While the money
+of one close is still in no block, the console says to keep the command running.
+
 Even after a closing output's sweep confirms, LDK may retain it as
 `AwaitingThresholdConfirmations` until `PRUNE_DELAY_BLOCKS` confirmations.
 Migration waits for that pending sweep to be pruned before offering the final
@@ -83,7 +111,9 @@ When funds are spendable, it previews the **exact** destination amount, mining
 fee, and transaction ID. Type the separate `SEND … FEE … TO …` line to approve
 that sweep. There is exactly one output, to the given address; no change output.
 A changed wallet requires another preview. An address belonging to the source
-wallet is rejected. The sweep rate is fixed in the plan (1–10000 sat/vB).
+wallet is rejected. The sweep rate is the `--fee-rate` of that run, at most the
+box's ceiling for on-chain fees (300 sat/vB unless `max_onchain_fee_rate_sat_per_vb`
+in `[lightning]` is set).
 
 Fees for channel closes and LDK's intermediate claims are ordinary Bitcoin
 mining fees; those intermediate claim outputs go to the source wallet before
@@ -101,7 +131,8 @@ konsensus move-home --config /path/to/konsensus.toml \
   --force-close USER_CHANNEL_ID --confirm-force-close
 ```
 
-Use the `user_channel_id` shown as `id` in the channel preview; repeat
+Use the plain number shown as `id` in the channel preview (the owner API calls
+it `user_channel_id`); repeat
 `--force-close` to name several channels. The command additionally requires the
 exact `FORCE CLOSE …` line on the console. It refuses unknown channels. This
 separate consent permits force-close regardless of connection state or whether
@@ -121,7 +152,8 @@ force-closes, not Lightning protocol obligations.
 ## Restart, status and completion
 
 Ctrl-C pauses the console job and stops LDK cleanly. Restart the same command
-with the same config, destination and fee rate. Without `--confirm` it only
+with the same config and destination. The fee rate may be another one until the
+sweep is approved. Without `--confirm` it only
 previews current state. With it, repeat the owner confirmation to continue;
 previously recorded force authorization and sweep consent survive a restart.
 Each new sweep still requires its own exact-amount confirmation.
@@ -130,13 +162,25 @@ Signed sweep bytes and consent are fsynced before any broadcast. On a crash or
 unknown broadcast result, resume rebroadcasts **that same transaction**, never
 a replacement send to a different address. Zero confirmations means locally
 queued, mempool/unconfirmed, or unknown; it is not a claim of chain acceptance.
-If a sweep input is missing or spent by a conflicting/replacement transaction,
-replay stops with the sweep ID and an error instead of reporting zero confirmations
-forever. Keep the journal and live store, synchronize the chain view, and investigate
-the sweep and its input transactions. Resume only after resolving the cause; this
-command does not automatically replace the approved sweep or clear its reservation.
+Before the `SEND` line the chain source is asked whether it takes the transaction, as far
+as it can say. If it refuses an approved one, the console says so and why. The command
+tries it again and does not change its fee. To pay more for the same coins, restore the
+words into a **new** directory and run `konsensus recover --confirm
+--send-everything-to ADDRESS --fee-rate N` there. All channels are closed by then, so
+no partner is needed, and only one of the two transactions can arrive. Run move-home
+again when the other one has 6 confirmations.
+
+If another transaction has spent a coin of an approved sweep, that sweep can not arrive.
+The command names both and does not send the sweep while the other one stands. When that
+has 6 confirmations, the sweep is given up for good: anything left is offered with a new
+amount and a new line to type, and the move ends. If you did not send the other
+transaction, somebody else has these words. Do not use them again.
+If a sweep input is missing from this wallet and no such transaction is known, replay
+stops with the sweep ID and an error. Keep the journal and live store, synchronize the
+chain view, and investigate. The command never replaces an approved sweep by itself.
 Completion requires a successful chain sync, no remaining channels/claims/sweeps/
-wallet balance, and at least six confirmations for every migration sweep.
+wallet balance, and at least six confirmations for every migration sweep, or for the
+transaction that spent its coins.
 
 If the backend is offline, fees exceed available funds/dust, a previous unrelated
 local spend remains reserved, or journal persistence fails, the operation stops
@@ -164,7 +208,10 @@ BITCOIND_EXE=/path/to/bitcoind cargo test -p konsensus-lightning \
   --test move_home_regtest -- --ignored --nocapture
 ```
 
-The ignored regtest creates and advances a real channel, asserts the historical
+`scripts/regress/move_home_regtest.sh` runs both ignored regtests; the nightly
+regtest workflow does the same. The second one starts from the journal of a box
+that an earlier version locked, with its partner gone, and gets the money back.
+The first one creates and advances a real channel, asserts the historical
 restore entry point cannot write/start/broadcast, closes using current state,
 restarts during cooperative negotiation and after durable sweep consent but before broadcast, and verifies the
 single destination output and confirmed completion. It needs Bitcoin Core;

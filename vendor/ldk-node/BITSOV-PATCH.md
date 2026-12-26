@@ -473,6 +473,39 @@ but returns `MoveHomeSweepUnavailable` with operator guidance for missing inputs
 or inputs spent by a conflict/replacement. Queueing is not confirmation. Real BDK
 tests cover this boundary in wallet/money_tests.rs.
 
+## Coins of a restored wallet
+
+Upstream starts a new bitcoind-backed wallet at the current tip (builder.rs, its
+TODO about a wallet birthday). That is right for a new seed and hides every coin
+of a restored one. `Node::import_restored_coins` (`wallet/restored_coins.rs`)
+adds confirmed transactions with their blocks to the BDK wallet: those that made
+a coin, and those that spent one imported before. It counts receive and change
+addresses up to a given index as given out, so the wallet watches them and hands
+out later receive addresses only. It does not move the wallet's tip, so block
+sync goes on unchanged; what is above the tip is left to it. It refuses a block
+that contradicts one the wallet knows. Repeating it changes nothing, so a crash
+is repaired by running it again. The builder is unchanged, and only `konsensus
+recover` calls this: new wallets behave as before. The caller finds the coins
+and checks the transactions (`recover/wallet.rs` in konsensus-lightning).
+
+With Electrum and Esplora the wallet scans by itself, upstream with a gap of 20
+unused addresses. `Config::restored_wallet_gap` widens that first scan only, and
+its time limit from 20 seconds to 30 minutes for each 1,000. It defaults to `None`, which keeps
+upstream's behaviour; BitSov sets 1,000 for a store that `recover` made, or more if
+the coins it found lie further out. Later
+syncs are unchanged. Upstream takes the time stamp of any earlier sync for a
+finished first scan. A sync from bitcoind sets it as well, and so did releases
+with the gap of 20. `NodeMetrics::restored_wallet_scan_gap` therefore keeps the gap
+of the scan that was finished, in the same write; while it is missing or smaller
+than the wanted one, the next sync is the wide scan.
+`Node::scan_restored_wallet_again` forgets it, for a coin that came to an unwatched
+address after the scan. `Node::first_onchain_address` names receive address 0 and watches
+it, for a check of the words: `new_address` gives number 1 once a scan has seen
+number 0 used. `Node::first_scan_position`
+says how far that is.
+
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib restored_coins
+
 ## Configurable `our_to_self_delay` (watchtower W0)
 
 Upstream `default_user_config` leaves `ChannelHandshakeConfig::our_to_self_delay`
@@ -1127,6 +1160,10 @@ with a single source, and a node without such a transport, sync as before.
   is tried again and fails does not make the other one new each time. If a failed
   attempt moved the wallet's best block, the next source has to know that block,
   also the last one.
+- The first scan of a restored wallet on the owner's console
+  (`cooperative_close_only`) with a single source waits out an HTTP 429 and asks the
+  same again (`Patient`), for at most 30 minutes in a row and 12 hours in all. One
+  refused request used to throw away the whole scan. A running node does not wait.
 - `funding_present`: false only if every configured source answers 404. One that
   does not answer, or may not be asked, leaves the result unknown, and so does
   having none to ask. Its callers free reserved inputs, drop the balance of a
@@ -1177,6 +1214,42 @@ Files: `payment/outbound.rs` (new), `payment/{bolt11,spontaneous,store,mod}.rs`,
 
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib bitsov_record_first
     cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib data_store
+
+## A console that empties the wallet of a node with a channel
+
+`Config::locked_coins` (default empty): coins that the owner has promised to a
+transaction made outside this store. `Wallet::list_confirmed_utxos_for_claim` leaves
+them out, so no fee bump of a close takes one.
+
+`Node::move_home_own_closes` (read only) returns `OwnCloses`: the height at which this
+node closes an open channel by itself because of a payment in it, the outputs that it
+must spend with a wallet coin for the fee (the funding of a channel without a close in a
+block, and payments in its own commitment), the fee of all that at the current urgent
+rate, the amount to keep for it (never below the anchor reserve), the confirmed coins
+that could pay it, and what is on its way to the wallet, apart for a fee of at least the
+urgent rate and for a lower or unknown one. Each `OwnWait` has the height at which the
+partner can take a payment that depends on it, also while no close is in a block. The fee
+follows `OnchainFeeEstimator::bump_rate` with the value that the bump itself uses, this
+node's own part of the commitment and not the size of the channel, so an absurd estimate
+does not ask for more than the bump would pay. Without such a coin a commitment goes out
+with its own low fee only, and a payment in it is not claimed.
+
+`Node::move_home_own_claims` (read only) returns `OwnClaims`: outputs that this node
+collects itself, so that a console with the same keys leaves them alone.
+`Node::move_home_overtaken` names another transaction in the wallet's view of the chain
+that spends a coin of a given one, with its confirmations: `replay_move_home` still
+refuses then, and the console decides. `Node::move_home_spends` says which transactions
+of this wallet spend given coins, and
+`Node::move_home_addresses` how many addresses it has given out.
+
+Files: `config.rs`, `lib.rs`, `wallet/mod.rs`, `wallet/money_tests.rs`. It needs
+`ChannelMonitor::{get_funding_value_satoshis, own_close}` in the vendored `lightning`
+crate.
+
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib a_promised_coin
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib a_console_learns
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib only_a_coin_with
+    cargo test --offline --locked --manifest-path vendor/ldk-node/Cargo.toml --lib the_fee_kept_for
 
 ## Fee ceiling
 

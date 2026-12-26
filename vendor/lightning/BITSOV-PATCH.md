@@ -20,6 +20,16 @@ Local changes (plus rustfmt on these files):
   events and the in-progress event handler. Inspect after claimable balances and
   before the output consumer's tracked outputs, so a SpendableOutputs handoff
   cannot produce false migration completion. No event is drained/acknowledged.
+- `chain/channelmonitor.rs`: read-only `get_funding_value_satoshis()`, next to the
+  existing outpoint and script, so that a console can ask a chain source whether the
+  funding output is spent. Not serialized.
+- `chain/channelmonitor.rs`: read-only `own_close()` returns `OwnClose`: the height at
+  which `should_broadcast_holder_commitment_txn` would close the channel, whether a
+  close is in a block, how many payments of this node's own commitment need a
+  transaction with a wallet coin, those outputs that wait for one now, and the script on
+  which the partner's close pays this node. While no close is in a block, also what this
+  node's commitment holds beside the partner's output, the ids of its commitments, and the
+  lowest expiry of a received payment that it can claim. Nothing is changed or serialized.
 - `ln/shutdown_tests.rs`: stalled negotiation still times out normally, but stays
   open without broadcast under the explicit-consent policy.
 - `chain/chainmonitor.rs`: pending event visibility through queueing, processing,

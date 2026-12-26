@@ -360,6 +360,7 @@ async fn run(with_backup: bool) {
         "regtest",
         &destination.to_string(),
         2,
+        None,
     )
     .unwrap();
     let funding_hints = if with_backup { vec![funding] } else { vec![] };
@@ -417,7 +418,13 @@ async fn run(with_backup: bool) {
                 ready = true;
                 break;
             }
-            Progress::WaitingForHub | Progress::Confirming { .. } => {}
+            Progress::WaitingForHub
+            | Progress::WaitingForBackup
+            | Progress::Unconfirmed { .. }
+            | Progress::TooSmall { .. }
+            | Progress::WaitsFor { .. }
+            | Progress::Refused { .. }
+            | Progress::Confirming { .. } => {}
             Progress::Complete => panic!("unexpected early completion"),
         }
     }
@@ -467,6 +474,43 @@ async fn run(with_backup: bool) {
     normal.shutdown().await.unwrap();
     h.stop().unwrap();
     proxy.abort();
+}
+
+/// Another partner closes after this box counts as recovered. Its `to_remote` is
+/// one more output on the scripts of the words, here paid by the test's Core.
+/// Then 300 blocks pass, more than a Core without an index searches.
+async fn late_close_on_a_done_box(
+    core: &Core,
+    storage: &Path,
+    chain: &BitcoindProvider,
+    keys: &RecoveryKeys,
+) -> u64 {
+    use konsensus_lightning::recover::Late;
+    let mut job = Job::resume(storage).unwrap().unwrap();
+    assert!(job.done() && !job.knows_all_channels());
+    let nothing = job.late_closes(chain, keys, keys.scripts()).await.unwrap();
+    assert!(matches!(nothing, Late::Nothing), "{nothing:?}");
+    let script = &keys.scripts()[1001].script_pubkey;
+    let address = bitcoin::Address::from_script(script, Network::Regtest).unwrap();
+    core.rpc("sendtoaddress", json!([address.to_string(), 0.0006]))
+        .await;
+    core.mine(300, &[]).await;
+    let Late::Sweep { sweep, inputs } = job.late_closes(chain, keys, keys.scripts()).await.unwrap()
+    else {
+        panic!("the late close")
+    };
+    let amount = sweep.validate(job.plan()).unwrap();
+    assert_eq!(amount + sweep.fee_sats, 60_000);
+    job.approve(chain, sweep, inputs).await.unwrap();
+    drop(job); // Power cut before it is sent.
+    let mut job = Job::resume(storage).unwrap().unwrap();
+    assert!(job.resume_sweeps(chain).await.unwrap().is_some());
+    core.mine(6, &[]).await;
+    assert!(job.resume_sweeps(chain).await.unwrap().is_none());
+    assert!(job.settle_approved(chain).await.unwrap().len() > 1);
+    recover::ensure_normal_start(storage).unwrap();
+    println!("LATE CLOSE COLLECTED sats={amount}");
+    amount
 }
 
 /// Force-close with an in-flight HTLC: seed-only recovery sweeps only the static
@@ -734,6 +778,7 @@ async fn recover_force_closed_channel_from_seed_after_data_loss() {
         "regtest",
         &destination.to_string(),
         2,
+        None,
     )
     .unwrap();
     let mut job = Job::load_or_begin(&restored, plan.clone(), vec![]).unwrap();
@@ -808,7 +853,12 @@ async fn recover_force_closed_channel_from_seed_after_data_loss() {
                 ready = true;
                 break;
             }
-            Progress::WaitingForHub => {}
+            Progress::WaitingForHub
+            | Progress::WaitingForBackup
+            | Progress::Unconfirmed { .. }
+            | Progress::TooSmall { .. }
+            | Progress::WaitsFor { .. }
+            | Progress::Refused { .. } => {}
             Progress::Confirming { confirmations, .. } => {
                 max_confirmations = max_confirmations.max(confirmations);
             }
@@ -861,7 +911,25 @@ async fn recover_force_closed_channel_from_seed_after_data_loss() {
         sent_count,
         "rerunning recovery must not sign a second transaction for the same input"
     );
+    // B had 50,000 sats on-chain before the loss. This wallet began at the
+    // block of today: it knows the sweep and not the old coin.
+    let swept = approved.output[0].value.to_sat();
+    let shown = |node: &ldk_node::Node| node.list_balances().total_onchain_balance_sats;
+    assert_eq!(shown(provider.node()), swept, "the old coin is hidden");
+    for _ in 0..2 {
+        let found = recover::show_restored_coins(&provider, &chain, &seed, Network::Regtest)
+            .await
+            .unwrap();
+        assert_eq!(found, swept + 50_000);
+        assert_eq!(shown(provider.node()), found);
+    }
+    core.mine(1, &[provider.node()]).await;
+    assert_eq!(shown(provider.node()), swept + 50_000);
+    println!("OLD COINS SHOWN sats={}", swept + 50_000);
     provider.shutdown().await.unwrap();
+    // The same recovery for an owner who has no hub, continued further below.
+    let no_hub = root.path().join("no-hub");
+    copy_dir(&restored, &no_hub);
     // The HTLC is still on the force-close. The hub must time it out and sweep
     // the second-stage CSV output before LSPS2 will archive the monitor.
     resolve_outgoing_htlc_timeout(&core, &h).await;
@@ -872,7 +940,72 @@ async fn recover_force_closed_channel_from_seed_after_data_loss() {
     assert!(job.done());
     recover::ensure_normal_start(&restored).unwrap();
     h.stop().unwrap();
+    let late = late_close_on_a_done_box(&core, &restored, &chain, &keys).await;
+    // The hub test above added a reserve of 50,000 sats at these words.
+    leave_without_a_hub(&core, &no_hub, &chain, &seed, swept + 100_000 + late).await;
     proxy.abort();
+}
+
+/// Everything on-chain to an outside address, with no hub and no LDK store.
+/// Each pass is a new run of the command.
+async fn leave_without_a_hub(
+    core: &Core,
+    storage: &Path,
+    chain: &BitcoindProvider,
+    seed: &[u8; 64],
+    expected: u64,
+) {
+    use konsensus_lightning::recover::Leaving;
+    let master = Xpriv::new_master(Network::Regtest, seed).unwrap();
+    let keys = RecoveryKeys::from_ldk_seed(&master.private_key.secret_bytes()).unwrap();
+    let outside = core.rpc("getnewaddress", json!([])).await;
+    let outside = outside.as_str().unwrap();
+    let mut job = Job::resume(storage).unwrap().unwrap();
+    let to = Plan::new(job.plan().node_id.clone(), "regtest", outside, 3, None).unwrap();
+    let (Leaving::Preview { mut sends, .. }, _) =
+        job.advance_leaving(chain, seed, &keys, &to).await.unwrap()
+    else {
+        panic!("preview")
+    };
+    assert_eq!(sends.len(), 1);
+    let send = sends.remove(0);
+    let sweep = &send.sweep;
+    let amount = sweep.validate(&to).unwrap();
+    assert_eq!(amount + sweep.fee_sats, expected, "old and swept money");
+    let txid = sweep.txid().unwrap();
+    job.approve_leaving(chain, &to, send).await.unwrap();
+    assert_eq!(core.rpc("getrawmempool", json!([])).await, json!([]));
+    drop(job); // Power cut: approved, not broadcast.
+    for (pass, depth) in [0, 0, 1, 2, 3, 4, 5].into_iter().enumerate() {
+        let mut job = Job::resume(storage).unwrap().unwrap();
+        let (step, approved) = job.advance_leaving(chain, seed, &keys, &to).await.unwrap();
+        assert!(matches!(step, Leaving::Waiting), "{step:?}");
+        assert_eq!(
+            approved.last().unwrap().fate,
+            recover::Fate::Confirming(depth)
+        );
+        if pass == 0 {
+            assert_eq!(core.rpc("getrawmempool", json!([])).await, json!([txid]));
+        } else {
+            core.mine(1, &[]).await;
+        }
+    }
+    let mut job = Job::resume(storage).unwrap().unwrap();
+    assert!(matches!(
+        job.advance_leaving(chain, seed, &keys, &to)
+            .await
+            .unwrap()
+            .0,
+        Leaving::Empty { .. }
+    ));
+    assert!(recover::ensure_normal_start(storage).is_err());
+    let received = core
+        .rpc("getreceivedbyaddress", json!([outside, 6]))
+        .await
+        .as_f64()
+        .unwrap();
+    assert_eq!((received * 1e8).round() as u64, amount);
+    println!("LEFT WITHOUT A HUB sats={amount}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1009,9 +1142,10 @@ async fn verify_lightning(
         }],
     };
     let id = job.verification().unwrap().store_id.clone();
-    let recovered = LdkProvider::new_for_recovery_verification(cfg.clone(), &id)
-        .await
-        .unwrap();
+    let recovered =
+        LdkProvider::new_for_recovery_verification(cfg.clone(), &id, recover::RESTORED_WALLET_GAP)
+            .await
+            .unwrap();
     // A fresh Bitcoind-backed wallet starts at the current tip, so old seed
     // funds are not a synchronized reserve for this verification store.
     println!(
@@ -1100,7 +1234,10 @@ async fn verify_lightning(
         tokio::time::sleep(Duration::from_millis(100)).await;
         drain_events(h);
     }
-    assert!(can_send(), "fresh LSPS2 channel has no outbound room for 1 sat");
+    assert!(
+        can_send(),
+        "fresh LSPS2 channel has no outbound room for 1 sat"
+    );
     println!("fresh LSPS2 channel funded; sending 1-sat test");
     recovered
         .send_recovery_self_test(&h.node_id().to_string(), [42; 32])
@@ -1123,9 +1260,10 @@ async fn verify_lightning(
     assert!(recovered.money_ready().await);
     // Restart the canonical verification store before journal completion.
     recovered.shutdown().await.unwrap();
-    let resumed = LdkProvider::new_for_recovery_verification(cfg, &id)
-        .await
-        .unwrap();
+    let resumed =
+        LdkProvider::new_for_recovery_verification(cfg, &id, recover::RESTORED_WALLET_GAP)
+            .await
+            .unwrap();
     assert_eq!(resumed.node().list_channels().len(), 1);
     let report = job
         .finish(chain, "LSPS2 funded; 1-sat hub payment settled".into())

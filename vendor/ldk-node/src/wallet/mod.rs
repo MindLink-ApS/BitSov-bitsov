@@ -107,6 +107,8 @@ pub(crate) enum OnchainSendAmount {
 pub(crate) mod bump;
 mod local_spends;
 mod move_home;
+mod restored_coins;
+pub use restored_coins::{FirstScanPosition, RestoredCoin};
 pub(crate) mod persist;
 pub(crate) mod ser;
 
@@ -115,6 +117,7 @@ pub(crate) mod ser;
 const FUNDING_COINS: LargestFirstCoinSelection = LargestFirstCoinSelection;
 
 pub(crate) struct Wallet {
+	first_scan: FirstScanPosition,
 	local_spends: Mutex<local_spends::LocalSpends>,
 	pub(crate) operation_lock: Arc<tokio::sync::Mutex<()>>,
 	bump_selection: Mutex<bump::BumpSelection>,
@@ -150,6 +153,7 @@ impl Wallet {
 		let inner = Mutex::new(wallet);
 		let persister = Mutex::new(wallet_persister);
 		let wallet = Self {
+			first_scan: Default::default(),
 			inner,
 			persister,
 			broadcaster,
@@ -174,7 +178,9 @@ impl Wallet {
 	}
 
 	pub(crate) fn get_full_scan_request(&self) -> FullScanRequest<KeychainKind> {
-		self.inner.lock().unwrap().start_full_scan().build()
+		let position = self.first_scan.clone();
+		let request = self.inner.lock().unwrap().start_full_scan();
+		request.inspect(move |keychain, index, _| position.set(keychain, index)).build()
 	}
 
 	pub(crate) fn get_incremental_sync_request(&self) -> SyncRequest<(KeychainKind, u32)> {
@@ -1335,6 +1341,50 @@ impl Wallet {
 			.collect::<Result<Vec<_>, ()>>()
 	}
 
+	/// What a fee bump could be paid with now.
+	pub(crate) fn fee_coins_sats(&self) -> Result<u64, Error> {
+		let coins = self
+			.list_confirmed_utxos_for_claim(None, true)
+			.map_err(|_| Error::WalletOperationFailed)?;
+		Ok(coins.iter().map(|coin| coin.output.value.to_sat()).sum())
+	}
+
+	/// On its way to a receive address, in no block yet: with a fee of at least this rate,
+	/// and with a lower or unknown one. Change is not counted: it was this wallet's before.
+	/// A send of this wallet can pay to a receive address too.
+	pub(crate) fn arriving_sats(&self, rate: FeeRate) -> (u64, u64) {
+		let wallet = self.inner.lock().unwrap();
+		let (mut fast, mut slow) = (0, 0);
+		for coin in wallet.list_unspent() {
+			if coin.keychain != KeychainKind::External || coin.chain_position.is_confirmed() {
+				continue;
+			}
+			let pays = wallet.get_tx(coin.outpoint.txid).is_some_and(|tx| {
+				let fee = wallet.calculate_fee(&tx.tx_node.tx);
+				fee.is_ok_and(|fee| fee >= rate * tx.tx_node.tx.weight())
+			});
+			*(if pays { &mut fast } else { &mut slow }) += coin.txout.value.to_sat();
+		}
+		(fast, slow)
+	}
+
+	/// Without transactions that another one has replaced.
+	pub(crate) fn spends_of(&self, coins: &[bitcoin::OutPoint]) -> Vec<(bitcoin::OutPoint, Txid)> {
+		let wallet = self.inner.lock().unwrap();
+		let spends = wallet.transactions().flat_map(|known| {
+			let txid = known.tx_node.txid;
+			let inputs = known.tx_node.tx.input.iter().map(|input| input.previous_output);
+			inputs.map(move |coin| (coin, txid)).collect::<Vec<_>>()
+		});
+		spends.filter(|(coin, _)| coins.contains(coin)).collect()
+	}
+
+	pub(crate) fn addresses_given_out(&self) -> [u32; 2] {
+		let wallet = self.inner.lock().unwrap();
+		[KeychainKind::External, KeychainKind::Internal]
+			.map(|keychain| wallet.derivation_index(keychain).map_or(0, |index| index + 1))
+	}
+
 	fn list_confirmed_utxos_inner(&self) -> Result<Vec<Utxo>, ()> {
 		self.list_confirmed_utxos_for_claim(None, false)
 	}
@@ -1357,6 +1407,7 @@ impl Wallet {
 		drop(local);
 		let unspent_confirmed_utxos = locked_wallet.list_output().filter(|u| {
 			confirmed_txs.contains(&u.outpoint.txid)
+				&& !self.config.locked_coins.contains(&u.outpoint)
 				&& ((!u.is_spent && !unavailable.contains(&u.outpoint))
 					|| bump_inputs.contains(&u.outpoint))
 		});
