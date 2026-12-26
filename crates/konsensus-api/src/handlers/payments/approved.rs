@@ -285,14 +285,16 @@ pub(super) async fn is_over(state: &AppState, sent_height: u64, height: u64) -> 
     }
     let (times, chain, route_ends_at) = (&state.message_runtime.block_times, &state.chain, route_ends_at(sent_height));
     let Some(newest) = times.read(chain, height).await else { return false };
-    let passed = |route_ended: i64| newest.saturating_sub(route_ended) >= COUNTS_AT_MOST_SECS;
-    if !times.read(chain, route_ends_at).await.is_some_and(passed) {
+    let passed = |route_ended: i64, newest: i64| newest.saturating_sub(route_ended) >= COUNTS_AT_MOST_SECS;
+    if !times.read(chain, route_ends_at).await.is_some_and(|route_ended| passed(route_ended, newest)) {
         return false;
     }
     // Block 1,008 was read long ago, perhaps, and may have been replaced since,
     // or a source may have said something odd once: the same block has to be
-    // there when it is asked for again.
-    times.read_again(chain, route_ends_at).await.is_some_and(passed) && state.lightning.money_ready().await
+    // there when it is asked for again. So has the newest one.
+    let Some(route_ended) = times.read_again(chain, route_ends_at).await else { return false };
+    let Some(newest) = times.read_again(chain, height).await else { return false };
+    passed(route_ended, newest) && state.lightning.money_ready().await
 }
 
 /// The block height, or none if it is not known within a second. Read the way

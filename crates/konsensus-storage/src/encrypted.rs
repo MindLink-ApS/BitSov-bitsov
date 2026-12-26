@@ -563,6 +563,20 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
             let request = damaged.request.take();
             damaged.request = request.and_then(|r| self.decrypt("channel_open_operations", "request", &damaged.operation_id, &r).ok());
         }
+        for mut op in stored.others {
+            match self.decrypt("channel_open_operations", "request", &op.operation_id, &op.request) {
+                Ok(request) => {
+                    op.request = request;
+                    read.others.push(op);
+                }
+                // Sealed under another id, perhaps a payment's.
+                Err(_) => read.unreadable.push(crate::DamagedRow {
+                    operation_id: op.operation_id,
+                    created_at: Some(op.created_at),
+                    request: None,
+                }),
+            }
+        }
         for mut op in stored.rows {
             let field = |name, value: &[u8]| self.decrypt("channel_open_operations", name, &op.operation_id, value);
             let request = field("request", &op.request);

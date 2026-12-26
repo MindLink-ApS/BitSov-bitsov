@@ -76,6 +76,24 @@ channel_open_from_row!(sqlx::postgres::PgRow);
 pub struct DirectPayments {
     pub rows: Vec<ChannelOpenOperation>,
     pub unreadable: Vec<DamagedRow>,
+    /// Rows whose id begins like nothing the box writes itself: channels opened under an
+    /// id of the caller's own, and payments whose id is damaged at its start.
+    pub others: Vec<ChannelOpenOperation>,
+}
+
+/// What the ids begin with that the box itself gives, in the order of the index. Each ends
+/// with a colon, and what follows it is before the same with a semicolon.
+pub(crate) const KINDS: [&str; 8] =
+    ["beside:", "invoice:", "invoices:", "pay:", "pay_approved:", "retired:", "send-onchain:", "try:"];
+
+/// The condition for [`DirectPayments::others`]: the gaps between the kinds, so that no
+/// row of a kind is read for it.
+pub(crate) fn other_ids() -> String {
+    let after = |kind: &str| kind.replace(':', ";");
+    let mut gaps = vec![format!("operation_id < '{}'", KINDS[0])];
+    gaps.extend(KINDS.windows(2).map(|two| format!("(operation_id >= '{}' AND operation_id < '{}')", after(two[0]), two[1])));
+    gaps.push(format!("operation_id >= '{}'", after(KINDS[KINDS.len() - 1])));
+    gaps.join(" OR ")
 }
 
 /// The payment hashes that sent messages name, and the rows that cannot be read.

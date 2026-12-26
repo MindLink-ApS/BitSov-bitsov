@@ -1427,3 +1427,181 @@ async fn a_claim_that_can_be_read_again_is_not_replaced() {
     let op = storage.get_outbox_operation(&operation).await.unwrap().unwrap();
     assert_eq!(op.state, "released", "{:?}", op.last_error);
 }
+
+/// Blocks, and a journal that can no longer be written from the moment the box asks for
+/// the height with an admission in it.
+struct JournalFails(Blocks, std::path::PathBuf);
+
+fn journal_takes_writes(dir: &std::path::Path, yes: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(if yes { 0o700 } else { 0o500 })).unwrap();
+}
+
+#[async_trait]
+impl konsensus_core::traits::chain::ChainProvider for JournalFails {
+    fn trust_level(&self) -> konsensus_core::traits::chain::TrustLevel {
+        self.0.trust_level()
+    }
+    async fn get_block_height(&self) -> Result<u64, konsensus_core::traits::chain::ChainError> {
+        if std::fs::read_dir(&self.1).is_ok_and(|mut files| files.next().is_some()) {
+            journal_takes_writes(&self.1, false);
+        }
+        self.0.get_block_height().await
+    }
+    async fn get_block_header(&self, height: u64) -> Result<konsensus_core::traits::chain::BlockHeader, konsensus_core::traits::chain::ChainError> {
+        self.0.get_block_header(height).await
+    }
+    async fn estimate_fee(&self, blocks: u32) -> Result<konsensus_core::traits::chain::FeeEstimate, konsensus_core::traits::chain::ChainError> {
+        self.0.estimate_fee(blocks).await
+    }
+    async fn is_tx_confirmed(&self, tx: &str, n: u32) -> Result<bool, konsensus_core::traits::chain::ChainError> {
+        self.0.is_tx_confirmed(tx, n).await
+    }
+    async fn is_synced(&self) -> bool {
+        true
+    }
+}
+
+/// The journal of an admission cannot be written a second time, so nothing is sent. As
+/// long as the admission stands as perhaps sent, nobody else gets its invoice: a payment
+/// of it would count as the admission.
+#[tokio::test]
+async fn an_admission_that_stays_open_keeps_its_invoice() {
+    let mut names = Names::new().await;
+    let stranger = names.stranger;
+    let preimage: [u8; 32] = rand::random();
+    *names.invoice.lock().unwrap() = Some(create_test_bolt11_for(1_000, preimage, "hello", 55));
+    names.fx.wallet.set(FAILED);
+    // The wallet goes on naming this failure, which is not the admission's.
+    names.pay("first").await;
+    let transport = ConnectedStubTransport::answering(vec![stranger], &names.fx.state).with_invoice_responder(move |id, amount| {
+        answer(stranger, create_test_bolt11_for(amount, preimage, &format!("konsensus:{id}:message=1000"), 55))
+    });
+    let journal = names.fx.state.data_dir.as_ref().unwrap().join("admission-attempts");
+    let chain = Arc::new(JournalFails(Blocks::default(), journal.clone()));
+    names.fx.state = Arc::new(AppState { transport: Arc::new(transport), chain, ..(*names.fx.state).clone() });
+    let (status, body) = names.send(&stranger, &id()).await;
+    assert!(!status.is_success() && body.to_string().contains("journal"), "{body}");
+    let (status, body) = names.pay("second").await;
+    journal_takes_writes(&journal, true);
+    assert_eq!((status, names.fx.wallet.money()), (StatusCode::CONFLICT, 1), "{body}");
+    // The way on: the journal can be written again, and the contact names a new invoice.
+    names.fx.state = Arc::new(AppState { chain: Arc::new(Blocks::default()), ..(*names.fx.state).clone() });
+    names.fx.wallet.set(SETTLE);
+    names.connect(stranger);
+    *names.invoice.lock().unwrap() = None;
+    let (_, body) = names.send(&stranger, &id()).await;
+    assert_eq!(names.fx.wallet.money(), 2, "{body}");
+}
+
+/// The wallet refuses an invoice, and does not say whether it holds a payment of it. If
+/// it knows nothing of it later, that proves nothing: the invoice is not paid.
+#[tokio::test]
+async fn a_refusal_without_a_status_does_not_free_the_invoice() {
+    let names = Names::new().await;
+    names.next_invoice();
+    names.fx.wallet.set(NOT_DISPATCHED);
+    names.fx.wallet.status_fails.store(true, Ordering::SeqCst);
+    let (_, body) = names.pay("first").await;
+    names.fx.wallet.status_fails.store(false, Ordering::SeqCst);
+    names.fx.wallet.set(SETTLE);
+    let before = names.fx.wallet.money();
+    let (status, body) = (names.pay("second").await.0, body);
+    assert_eq!((status, names.fx.wallet.money()), (StatusCode::CONFLICT, before), "{body}");
+    names.next_invoice();
+    assert_eq!(names.pay("third").await.0, StatusCode::OK);
+}
+
+/// The list of earlier invoices names one, and no record does any more: it may have been
+/// paid. Only a failure that the wallet names frees it.
+#[tokio::test]
+async fn an_invoice_only_the_list_names_is_not_paid_again() {
+    for wallet_says_failed in [false, true] {
+        let mut names = Names::new().await;
+        names.next_invoice();
+        assert_eq!(names.pay("by-hand").await.0, StatusCode::OK);
+        names.start_again(false).await;
+        names.forget_the_list().await;
+        let first = names.invoice.lock().unwrap().clone();
+        names.next_invoice();
+        assert_eq!(names.pay("writes-the-list").await.0, StatusCode::OK);
+        *names.invoice.lock().unwrap() = first;
+        let store = &names.fx.state.storage;
+        let none = konsensus_storage::ChannelOpenOperation::pending("pay:owner:by-hand".into(), String::new(), Vec::new());
+        assert!(store.retire_channel_open_operation("elsewhere", &none).await.unwrap());
+        assert!(store.delete_pending_channel_open_operation("pay:owner:by-hand").await.unwrap());
+        names.start_again(true).await;
+        if wallet_says_failed {
+            names.fx.wallet.set(FAILED);
+        } else {
+            names.fx.wallet.outgoing.lock().unwrap().clear();
+        }
+        let (_, body) = names.pay("again").await;
+        assert_eq!(names.fx.wallet.money(), if wallet_says_failed { 3 } else { 2 }, "{body}");
+        if !wallet_says_failed {
+            assert_eq!(body["reason"], "payment_invoice_used", "{body}");
+        }
+    }
+}
+
+/// The wallet has forgotten a payment. The box has not, and does not say that there is none.
+#[tokio::test]
+async fn a_payment_the_wallet_forgot_is_not_called_unknown_to_the_box() {
+    for (mode, said) in [(SETTLE, "Settled"), (UNKNOWN, "InFlight")] {
+        for by_message in [false, true] {
+            let names = Names::new().await;
+            names.next_invoice();
+            names.fx.wallet.set(mode);
+            if by_message {
+                names.message(&id()).await;
+            } else {
+                names.pay("by-hand").await;
+            }
+            names.fx.wallet.outgoing.lock().unwrap().clear();
+            let path = format!("/api/v1/payments/{}", names.hash());
+            let (status, body) = names.fx.call("GET", &path, None, Some(&names.owner())).await;
+            assert_eq!((status, &body["status"]), (StatusCode::OK, &json!(said)), "by message: {by_message}: {body}");
+        }
+    }
+}
+
+/// The first letters of a row's id are damaged, so that it no longer looks like a
+/// payment. It still does not prove that nothing was sent, before it is retired and after.
+#[tokio::test]
+async fn a_row_that_lost_the_start_of_its_id_frees_no_invoice() {
+    use konsensus_api::handlers::payments::damaged;
+    for is_sealed in [false, true] {
+        for claimed in [true, false] {
+            let case = format!("sealed: {is_sealed}, claimed: {claimed}");
+            let (store, pool) = if is_sealed {
+                sealed().await
+            } else {
+                let sqlite = konsensus_storage::SqliteStorage::in_memory().await.unwrap();
+                let pool = sqlite.pool().clone();
+                (Arc::new(sqlite) as Arc<dyn konsensus_storage::Storage>, pool)
+            };
+            // An opened channel is no payment, whatever its id.
+            let open = konsensus_storage::ChannelOpenOperation::pending("my-channel".into(), "h".into(), b"{\"amount_sats\":1}".to_vec());
+            assert!(store.insert_channel_open_operation(&open).await.unwrap());
+            let mut names = Names::on(store).await;
+            names.next_invoice();
+            assert_eq!(names.pay("by-hand").await.0, StatusCode::OK, "{case}");
+            names.fx.wallet.outgoing.lock().unwrap().clear();
+            names.start_again(claimed).await;
+            if !claimed {
+                names.forget_the_list().await;
+            }
+            sqlx::query("UPDATE channel_open_operations SET operation_id = 'qay:owner:by-hand' WHERE operation_id = 'pay:owner:by-hand'")
+                .execute(&pool).await.unwrap();
+            let (status, body) = names.pay("again").await;
+            assert_eq!((status, names.fx.wallet.money()), (StatusCode::CONFLICT, 1), "{case}: {body}");
+            let storage = names.fx.state.storage.clone();
+            let listed = damaged::list(storage.as_ref(), &names.me()).await.unwrap();
+            assert_eq!(listed.iter().map(|row| row.operation_id.as_str()).collect::<Vec<_>>(), ["qay:owner:by-hand"], "{case}");
+            assert!(damaged::retire(storage.as_ref(), &names.me(), "qay:owner:by-hand").await.unwrap(), "{case}");
+            assert!(damaged::list(storage.as_ref(), &names.me()).await.unwrap().is_empty(), "{case}");
+            names.next_invoice();
+            assert_eq!(names.pay("next").await.0, StatusCode::OK, "{case}: another invoice");
+        }
+    }
+}

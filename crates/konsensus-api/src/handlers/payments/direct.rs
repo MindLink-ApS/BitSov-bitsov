@@ -124,6 +124,13 @@ pub(super) fn invoice_hash(row: &ChannelOpenOperation) -> Option<String> {
     Some(invoice.payment_hash().to_string())
 }
 
+/// The amount of the invoice that a row is of.
+pub(super) fn invoice_amount(row: &ChannelOpenOperation) -> Option<u64> {
+    let request: Value = serde_json::from_slice(&row.request).ok()?;
+    let invoice: lightning_invoice::Bolt11Invoice = request["bolt11"].as_str()?.parse().ok()?;
+    invoice.amount_milli_satoshis()
+}
+
 /// Whether `id` is the key of an invoice payment in this ledger.
 pub(super) fn is_key(id: &str) -> bool {
     id.starts_with("pay:") || id.starts_with("pay_approved:")

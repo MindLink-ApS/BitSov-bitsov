@@ -244,6 +244,35 @@ async fn a_row_with_a_damaged_id_is_named_by_its_bytes() {
     assert_eq!(found.unreadable[0].operation_id, "hex:7061793aff62");
 }
 
+/// A row whose id lost its start is told of beside the payments, sealed or not; what the
+/// box itself writes under other names is not.
+#[tokio::test]
+async fn a_row_of_no_known_kind_is_told_of() {
+    for sealed in [false, true] {
+        let sqlite = SqliteStorage::in_memory().await.unwrap();
+        let pool = sqlite.pool().clone();
+        let db: Box<dyn Storage> = if sealed { Box::new(EncryptedStorage::new(sqlite, &[7; 32])) } else { Box::new(sqlite) };
+        let ids = ["a-channel", "beside:invoice:a", "invoice:a", "invoices:read", "pay:owner:a", "pay:owner:b",
+            "pay_approved:a", "retired:1:pay:owner:c", "send-onchain:a", "try:a"];
+        for id in ids {
+            let op = ChannelOpenOperation::pending(id.into(), "digest".into(), b"{}".to_vec());
+            assert!(db.insert_channel_open_operation(&op).await.unwrap());
+        }
+        sqlx::query("UPDATE channel_open_operations SET operation_id = 'pax:owner:b' WHERE operation_id = 'pay:owner:b'")
+            .execute(&pool).await.unwrap();
+        let found = db.list_direct_payment_operations().await.unwrap();
+        assert_eq!(found.rows.len(), 2, "sealed: {sealed}");
+        let mut others: Vec<_> = found.others.iter().map(|row| row.operation_id.as_str()).collect();
+        others.sort_unstable();
+        let damaged: Vec<_> = found.unreadable.iter().map(|row| row.operation_id.as_str()).collect();
+        if sealed {
+            assert_eq!((others, damaged), (vec!["a-channel"], vec!["pax:owner:b"]));
+        } else {
+            assert_eq!((others, damaged), (vec!["a-channel", "pax:owner:b"], vec![]));
+        }
+    }
+}
+
 /// Two connections write the same key at the same instant: the store lets
 /// exactly one through, and says so to it alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

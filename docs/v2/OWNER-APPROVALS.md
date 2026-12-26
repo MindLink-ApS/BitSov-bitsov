@@ -801,7 +801,7 @@ konsensus repair payment-records --config /path/to/konsensus.toml --retire <ID> 
 The box goes on at the next payment. Nothing is deleted: the damaged row stays in the
 database under an id that begins with `retired:`, and a note takes its place, so a repeat
 of that request is refused and not paid again. A row whose id is damaged is shown under
-`hex:` and the bytes of that id; it stays where it is, as does a row on a part of the disk
+`hex:` and the bytes of that id, or as the id reads now if it is still text; it stays where it is, as does a row on a part of the disk
 that cannot be written, and the note says that it is retired. If not even the ids on a
 bad part can be read, its place is named, such as `rows:messages:120-139`: retiring that
 means that the box goes on without whatever stood there. If the payment hash could

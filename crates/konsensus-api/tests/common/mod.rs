@@ -445,7 +445,7 @@ impl Storage for MemStorage {
         let rows = self.operations.lock().unwrap();
         let direct = |id: &str| id.starts_with("pay:") || id.starts_with("pay_approved:");
         let rows = rows.values().filter(|op| direct(&op.operation_id)).cloned().collect();
-        Ok(konsensus_storage::DirectPayments { rows, unreadable: Vec::new() })
+        Ok(konsensus_storage::DirectPayments { rows, ..Default::default() })
     }
     async fn list_outbox_operations_by_payment(
         &self,

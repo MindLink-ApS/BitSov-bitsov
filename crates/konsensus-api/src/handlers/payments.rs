@@ -13,7 +13,9 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use konsensus_core::fee_rate::validate_fee_rate_sat_per_vb;
-use konsensus_core::traits::lightning::{LightningError, WalletBalanceBreakdown};
+use konsensus_core::traits::lightning::{
+    LightningError, PaymentDetails, PaymentDirection, PaymentStatus, WalletBalanceBreakdown,
+};
 
 use crate::error::ApiError;
 use crate::freshness::DataFreshness;
@@ -181,7 +183,25 @@ async fn payment_status(
     Path(hash): Path<String>,
 ) -> Result<Json<PaymentStatusResponse>, ApiError> {
     // Not "failed" while a second try of the invoice may have paid.
-    let (details, unclear) = once::status_or_unclear(&state, &hash, None).await.map_err(ApiError::from)?;
+    let (details, unclear) = match once::status_or_unclear(&state, &hash, None).await {
+        // The wallet has forgotten it. The box may know that it was sent.
+        Err(LightningError::PaymentNotFound(asked)) => {
+            let known = once::forgotten(&state, &hash).await.ok_or(LightningError::PaymentNotFound(asked))?;
+            let status = if known.settled { PaymentStatus::Settled } else { PaymentStatus::InFlight };
+            let details = PaymentDetails {
+                payment_hash: hash.clone(),
+                preimage: None,
+                amount_msat: known.amount_msat,
+                status,
+                direction: PaymentDirection::Outgoing,
+                timestamp: 0,
+                memo: None,
+                fee_msat: None,
+            };
+            (details, !known.settled)
+        }
+        answer => answer.map_err(ApiError::from)?,
+    };
     let lost = unclear && once::is_lost(&state, &hash, None).await;
 
     let liquidity = state
