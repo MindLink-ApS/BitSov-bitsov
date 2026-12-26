@@ -68,6 +68,9 @@ try:
     print(f"Disposable regtest data: {root}", flush=True)
     env = {k: v for k, v in os.environ.items() if k.lower() not in {"http_proxy", "https_proxy", "all_proxy"}}
     env.update(TMPDIR=root, TEMPDIR_ROOT=root, NO_PROXY="*", no_proxy="*")
+    # A compiler cache server started here would outlive this run and keep using the
+    # directory above after it is gone.
+    env.pop("RUSTC_WRAPPER", None)
     command = [
         "cargo", "test", "--offline", "--locked", "-p", "konsensus-lightning",
         "--test", env["REGTEST_TARGET"],
