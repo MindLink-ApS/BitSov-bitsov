@@ -131,6 +131,20 @@ pub struct BitcoindProvider {
     config: BitcoindConfig,
     client: reqwest::Client,
     network: Option<NetworkGate>,
+    /// Unconfirmed transactions that recovery has read and that pay none of its
+    /// scripts. A real mempool is large; only new ones are read at the next pass.
+    pub(crate) strangers: std::sync::Mutex<crate::recovery::Strangers>,
+}
+
+/// For `scantxoutset`, which only recovery on the owner's console asks for,
+/// Core reads its whole list of unspent coins: minutes on a real network,
+/// where the ordinary limit would give up every time.
+fn rpc_timeout(body: &Value) -> std::time::Duration {
+    std::time::Duration::from_secs(if body["method"] == "scantxoutset" {
+        2 * 3600
+    } else {
+        30
+    })
 }
 
 #[derive(Deserialize)]
@@ -159,6 +173,7 @@ impl BitcoindProvider {
             config,
             client,
             network: None,
+            strangers: Default::default(),
         })
     }
 
@@ -246,6 +261,7 @@ impl BitcoindProvider {
             .post(self.config.url())
             .basic_auth(user, Some(password))
             .json(body)
+            .timeout(rpc_timeout(body))
             .send()
             .await
             .map_err(|_| ChainError::Connection("bitcoind RPC request failed".into()))

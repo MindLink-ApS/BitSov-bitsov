@@ -1,7 +1,7 @@
 # BitSov Recovery
 
-> **Warning:** `konsensus move-home` cannot close an open channel in v0.3.0-rc10 up to now, and the node then
-> refuses to start. Read the [warning](../operations/move-home.md) before you use it.
+> **Note:** `konsensus move-home` cannot close an open channel in v0.3.0-rc10 up to and including v0.3.0-rc27.
+> Use a later release; see [move-home](../operations/move-home.md).
 
 This runbook covers lost-disk recovery with embedded LDK and `konsensus recover`
 (#271). A healthy node moving home uses [move-home](../operations/move-home.md)
@@ -197,9 +197,9 @@ With the default `trust_no_reserve = false`, the **new verification store** must
 see at least 25,000 sats of available on-chain reserve for the fresh channel.
 The selected hub and an external paying wallet alone are not sufficient.
 Sweeping with `--destination` to another wallet or recovering less than 25,000
-sats may leave no reserve. Even a larger same-seed sweep is not enough with a
-fresh bitcoind-backed verification store: its BDK wallet starts at the current
-tip and does not automatically discover those earlier funds.
+sats may leave no reserve. On-chain money that these words owned before counts:
+with a bitcoind-backed store it is looked up first
+([old on-chain money](../operations/recover.md#old-on-chain-money)).
 
 The supported config route for an empty verification wallet is to opt in to
 trusting the selected hub. In the restored `konsensus.toml`, edit the existing
@@ -269,8 +269,8 @@ startup. During verification, retain the newly created live store.
 
 ## R2 — hub unreachable or unwilling to close
 
-The command may fail with `waiting for hub; recovery remains open`, or wait for
-confirmed close outputs. No outputs is not success. Keep the journal, seed and
+The command says which partner is not reachable, tries it again at every pass and
+goes on with the others, or waits for confirmed close outputs. No outputs is not success. Keep the journal, seed and
 backups, contact the hub operator with the original node identity, and arrange
 closure from the hub's side. Resume the same command when connectivity and the
 hub close are available. Completion also needs the selected LSPS2 hub, an

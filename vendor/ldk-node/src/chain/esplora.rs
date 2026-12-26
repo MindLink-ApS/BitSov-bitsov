@@ -18,7 +18,7 @@ use lightning_transaction_sync::EsploraSyncClient;
 
 use super::{periodically_archive_fully_resolved_monitors, WalletSyncStatus};
 use crate::config::{
-	Config, EsploraSyncConfig, BDK_CLIENT_CONCURRENCY, BDK_CLIENT_STOP_GAP,
+	Config, EsploraSyncConfig, BDK_CLIENT_CONCURRENCY,
 	BDK_WALLET_SYNC_TIMEOUT_SECS, DEFAULT_ESPLORA_CLIENT_TIMEOUT_SECS,
 	FEE_RATE_CACHE_UPDATE_TIMEOUT_SECS, LDK_WALLET_SYNC_TIMEOUT_SECS, TX_BROADCAST_TIMEOUT_SECS,
 };
@@ -41,6 +41,55 @@ const SOURCE_CHECK_TIMEOUT_SECS: u64 = 5;
 struct CompletedSync {
 	source: usize,
 	best: Option<BestBlock>,
+}
+
+/// Pauses in a row for one request. A server's own pause is five minutes at most.
+const MOST_WAITING: Duration = Duration::from_secs(30 * 60);
+
+/// Asks the same again after the pause that a source wants.
+#[derive(Debug)]
+struct Patient {
+	inner: Arc<dyn esplora_client::r#async::HttpTransport>,
+	/// Knows the pause if `inner` does not.
+	delay: Option<Arc<super::rate_limit::RateLimitedTransport>>,
+}
+impl esplora_client::r#async::HttpTransport for Patient {
+	fn redact_errors(&self) -> bool {
+		self.inner.redact_errors()
+	}
+	fn rate_limit_failure(&self) -> Option<super::sync_health::ChainSyncFailure> {
+		self.inner.rate_limit_failure()
+	}
+	fn retry_delay(&self) -> Duration {
+		self.delay.as_ref().map_or_else(|| self.inner.retry_delay(), |own| own.retry_delay())
+	}
+	fn execute(
+		&self, mut request: reqwest::RequestBuilder,
+	) -> std::pin::Pin<
+		Box<
+			dyn std::future::Future<Output = Result<reqwest::Response, esplora_client::Error>>
+				+ Send
+				+ '_,
+		>,
+	> {
+		Box::pin(async move {
+			let mut waited = Duration::ZERO;
+			loop {
+				let again = request.try_clone();
+				let answer = self.inner.execute(request).await;
+				let limited = matches!(&answer, Err(esplora_client::Error::HttpResponse { status: 429, .. }))
+					|| answer.as_ref().is_ok_and(|a| a.status().as_u16() == 429);
+				let Some(next) = again.filter(|_| limited && waited < MOST_WAITING) else {
+					return answer;
+				};
+				request = next;
+				// Zero while another request asks whether the pause is over.
+				let delay = self.retry_delay().max(Duration::from_secs(1));
+				waited += delay;
+				tokio::time::sleep(delay).await;
+			}
+		})
+	}
 }
 
 pub(super) struct EsploraChainSource {
@@ -263,8 +312,10 @@ impl EsploraChainSource {
 	pub(super) async fn sync_onchain_wallet(
 		&self, onchain_wallet: Arc<Wallet>,
 	) -> Result<(), Error> {
+		let first = !self.node_metrics.read().unwrap().wallet_scanned(&self.config);
+		let secs = if first { self.config.first_scan().1 } else { BDK_WALLET_SYNC_TIMEOUT_SECS };
 		let result = WalletSyncStatus::run(
-			&self.onchain_wallet_sync_status, self.sync_deadline(BDK_WALLET_SYNC_TIMEOUT_SECS),
+			&self.onchain_wallet_sync_status, self.sync_deadline(secs),
 			Error::WalletOperationTimeout,
 			self.on_one_source(&self.onchain_source, || Some(onchain_wallet.current_best_block()), |changed| {
 				self.sync_onchain_wallet_inner(Arc::clone(&onchain_wallet), changed)
@@ -278,8 +329,7 @@ impl EsploraChainSource {
 	) -> Result<(), Error> {
 		// If this is our first sync, do a full scan with the configured gap limit.
 		// Otherwise just do an incremental sync.
-		let incremental_sync =
-			self.node_metrics.read().unwrap().latest_onchain_wallet_sync_timestamp.is_some();
+		let incremental_sync = self.node_metrics.read().unwrap().wallet_scanned(&self.config);
 
 		macro_rules! get_and_apply_wallet_update {
 			($sync_future: expr) => {{
@@ -300,7 +350,7 @@ impl EsploraChainSource {
 									.map(|d| d.as_secs());
 									{
 										let mut locked_node_metrics = self.node_metrics.write().unwrap();
-										locked_node_metrics.latest_onchain_wallet_sync_timestamp = unix_time_secs_opt;
+										locked_node_metrics.record_wallet_sync(&self.config, unix_time_secs_opt, !incremental_sync);
 										write_node_metrics(
 											&*locked_node_metrics,
 											Arc::clone(&self.kv_store),
@@ -372,17 +422,36 @@ impl EsploraChainSource {
 			);
 			get_and_apply_wallet_update!(wallet_sync_timeout_fut)
 		} else {
+			let (gap, timeout_secs) = self.config.first_scan();
 			let full_scan_request = onchain_wallet.get_full_scan_request();
+			let client = self.scan_client();
 			let wallet_sync_timeout_fut = tokio::time::timeout(
-				Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS),
-				self.esplora_client.full_scan(
+				Duration::from_secs(timeout_secs),
+				client.full_scan(
 					full_scan_request,
-					BDK_CLIENT_STOP_GAP,
+					gap,
 					BDK_CLIENT_CONCURRENCY,
 				),
 			);
 			get_and_apply_wallet_update!(wallet_sync_timeout_fut)
 		}
+	}
+
+	/// The client for a first scan. With a single source there is no other to go to, so
+	/// a pause that it asks for is waited out: one refused request in thousands would
+	/// else throw away the whole scan, which begins again and meets the same limit.
+	fn scan_client(&self) -> EsploraAsyncClient {
+		let several = self.live_transport.as_ref().is_some_and(|t| t.configured() > 1);
+		if several || !self.config.patient_scan() {
+			return self.esplora_client.clone();
+		}
+		let own = Arc::clone(&self.rate_limit);
+		let (inner, delay): (Arc<dyn esplora_client::r#async::HttpTransport>, _) =
+			match self.live_transport.clone() {
+				Some(live) => (live, None),
+				None => (Arc::clone(&own) as _, Some(own)),
+			};
+		self.esplora_client.clone().with_transport(Arc::new(Patient { inner, delay }))
 	}
 
 	pub(super) async fn sync_lightning_wallet(
@@ -1141,6 +1210,10 @@ mod bitsov_two_source_tests {
 		servers: [Mutex<Server>; 2],
 		first_failed: std::sync::atomic::AtomicBool,
 		banned: [std::sync::atomic::AtomicBool; 2],
+		/// There is only the first one.
+		alone: std::sync::atomic::AtomicBool,
+		/// Answers this many requests, then once "too many requests".
+		pause_after: Mutex<Option<usize>>,
 		/// Requests that named no source.
 		unbound: std::sync::atomic::AtomicUsize,
 	}
@@ -1165,9 +1238,10 @@ mod bitsov_two_source_tests {
 		fn sources(&self) -> Vec<usize> {
 			let mut sources = if self.first_failed.load(std::sync::atomic::Ordering::SeqCst) { vec![1, 0] } else { vec![0, 1] };
 			sources.retain(|source| !self.banned[*source].load(std::sync::atomic::Ordering::SeqCst));
+			sources.retain(|source| *source < self.configured());
 			sources
 		}
-		fn configured(&self) -> usize { 2 }
+		fn configured(&self) -> usize { if self.alone.load(std::sync::atomic::Ordering::SeqCst) { 1 } else { 2 } }
 		fn wrong_network(&self, source: usize) {
 			self.banned[source].store(true, std::sync::atomic::Ordering::SeqCst);
 		}
@@ -1181,6 +1255,11 @@ mod bitsov_two_source_tests {
 			});
 			Box::pin(async move {
 				let path = request.build().unwrap().url().path().trim_start_matches("/api/").to_owned();
+				let left = self.pause_after.lock().unwrap().take();
+				if left == Some(0) {
+					return Err(esplora_client::Error::HttpResponse { status: 429, message: "test".into() });
+				}
+				*self.pause_after.lock().unwrap() = left.map(|left| left - 1);
 				let mut server = self.servers[source].lock().unwrap();
 				server.asked.push(path.clone());
 				match &mut server.left {
@@ -1267,17 +1346,27 @@ mod bitsov_two_source_tests {
 	struct Fixture { _dir: tempfile::TempDir, node: crate::Node, two: Arc<Two> }
 	impl Fixture {
 		fn new(first: Vec<Header>, second: Vec<Header>) -> Self {
-			let dir = tempfile::tempdir().unwrap();
+			Self::open(tempfile::tempdir().unwrap(), None, first, second)
+		}
+		/// The same words every time; `gap` as `recover` sets it.
+		fn open(dir: tempfile::TempDir, gap: Option<usize>, first: Vec<Header>, second: Vec<Header>) -> Self {
+			Self::with(dir, Config { restored_wallet_gap: gap, ..Default::default() }, first, second)
+		}
+		fn with(dir: tempfile::TempDir, config: Config, first: Vec<Header>, second: Vec<Header>) -> Self {
 			let two = Arc::new(Two {
 				servers: [first, second].map(|headers| Mutex::new(Server { headers, ..Default::default() })),
 				first_failed: false.into(),
 				banned: Default::default(),
+				alone: false.into(),
+				pause_after: None.into(),
 				unbound: 0.into(),
 			});
-			let mut builder = crate::Builder::new();
+			let mut builder = crate::Builder::from_config(config);
+			builder.set_entropy_seed_bytes([73; 64]);
 			builder.set_storage_dir_path(dir.path().to_str().unwrap().to_owned());
 			builder.set_chain_source_esplora_with_transport("https://two.invalid/api".into(), None, two.clone());
-			Self { node: builder.build().unwrap(), two, _dir: dir }
+			// The other store deletes itself in tests; this one outlives its node.
+			Self { node: builder.build_with_fs_store().unwrap(), two, _dir: dir }
 		}
 		fn source(&self) -> &EsploraChainSource {
 			let super::super::ChainSourceKind::Esplora(source) = &self.node.chain_source.kind else { panic!("wrong source") };
@@ -1288,6 +1377,180 @@ mod bitsov_two_source_tests {
 		}
 		async fn onchain(&self) -> Result<(), Error> { self.source().sync_onchain_wallet(self.node.wallet.clone()).await }
 		fn height(&self) -> u32 { self.node.channel_manager.current_best_block().height }
+	}
+
+	/// A box whose words own one coin, at receive address 400, and its data folder.
+	fn coin_at_400() -> Transaction { coin_at(400) }
+	fn coin_at(index: usize) -> Transaction {
+		let f = Fixture::new(headers(0, 0), headers(0, 0));
+		for _ in 0..index {
+			f.node.wallet.get_new_address().unwrap();
+		}
+		incoming(&f)
+	}
+	impl Fixture {
+		fn restored(dir: tempfile::TempDir, coin: &Transaction) -> Self {
+			Self::restored_with(dir, coin, 1000)
+		}
+		fn restored_with(dir: tempfile::TempDir, coin: &Transaction, gap: usize) -> Self {
+			let f = Self::open(dir, Some(gap), headers(8, 0), headers(8, 0));
+			for server in &f.two.servers { server.lock().unwrap().tx = Some(coin.clone()); }
+			f
+		}
+		fn shown(&self) -> u64 { self.node.wallet.get_balances(0).unwrap().0 }
+		fn scripts_asked(&self) -> usize {
+			let asked = [self.two.asked(0), self.two.asked(1)].concat();
+			asked.iter().filter(|path| path.starts_with("scripthash")).count()
+		}
+		fn stamp(&self) {
+			self.node.node_metrics.write().unwrap().latest_onchain_wallet_sync_timestamp = Some(1);
+		}
+	}
+
+	#[tokio::test]
+	async fn a_restored_wallet_that_met_core_first_still_looks_wide_and_only_once() {
+		let coin = coin_at_400();
+		let f = Fixture::restored(tempfile::tempdir().unwrap(), &coin);
+		// Core has synced this store, and that sets the same time stamp.
+		f.stamp();
+		f.onchain().await.unwrap();
+		assert_eq!(f.shown(), 50_000);
+		assert!(f.scripts_asked() >= 2_000, "wide on both kinds of address");
+		f.onchain().await.unwrap();
+		assert!(f.scripts_asked() < 500, "from then on only addresses in use");
+		// Nor again after a restart.
+		let Fixture { _dir: dir, node, .. } = f;
+		drop(node);
+		let f = Fixture::restored(dir, &coin);
+		f.onchain().await.unwrap();
+		assert!(f.scripts_asked() < 500);
+		assert_eq!(f.shown(), 50_000);
+	}
+
+	#[tokio::test]
+	async fn a_restored_wallet_begun_by_an_older_release_looks_wide_after_the_update() {
+		let coin = coin_at_400();
+		let f = Fixture::open(tempfile::tempdir().unwrap(), None, headers(8, 0), headers(8, 0));
+		for server in &f.two.servers { server.lock().unwrap().tx = Some(coin.clone()); }
+		f.onchain().await.unwrap();
+		assert_eq!((f.shown(), f.scripts_asked()), (0, 40), "the old gap misses it");
+		let Fixture { _dir: dir, node, .. } = f;
+		drop(node);
+		let f = Fixture::restored(dir, &coin);
+		f.onchain().await.unwrap();
+		assert_eq!(f.shown(), 50_000);
+	}
+
+	#[tokio::test]
+	async fn a_restored_wallet_scanned_with_a_smaller_gap_is_scanned_again_with_the_wanted_one() {
+		let coin = coin_at(1200);
+		let f = Fixture::restored(tempfile::tempdir().unwrap(), &coin);
+		f.onchain().await.unwrap();
+		assert_eq!(f.shown(), 0, "beyond 1,000 unused addresses");
+		let Fixture { _dir: dir, node, .. } = f;
+		drop(node);
+		let f = Fixture::restored_with(dir, &coin, 2000);
+		f.onchain().await.unwrap();
+		assert_eq!(f.shown(), 50_000);
+		// A normal start wants 1,000 again; more than that has been done.
+		let Fixture { _dir: dir, node, .. } = f;
+		drop(node);
+		let f = Fixture::restored(dir, &coin);
+		f.onchain().await.unwrap();
+		assert!(f.scripts_asked() < 1_500, "only addresses in use");
+		assert_eq!(f.shown(), 50_000);
+	}
+
+	#[tokio::test]
+	async fn a_coin_that_came_after_the_wide_scan_is_found_by_scanning_again() {
+		let coin = coin_at_400();
+		let f = Fixture::open(tempfile::tempdir().unwrap(), Some(1000), headers(8, 0), headers(8, 0));
+		f.onchain().await.unwrap();
+		for server in &f.two.servers { server.lock().unwrap().tx = Some(coin.clone()); }
+		f.onchain().await.unwrap();
+		assert_eq!(f.shown(), 0, "address 400 is not watched");
+		f.node.scan_restored_wallet_again();
+		f.onchain().await.unwrap();
+		assert_eq!(f.shown(), 50_000);
+	}
+
+	#[tokio::test]
+	async fn the_first_address_is_the_same_whether_the_scan_or_the_question_comes_first() {
+		let coin = coin_at(0);
+		let first = |f: &Fixture| f.node.first_onchain_address().unwrap().script_pubkey();
+		for gap in [None, Some(1000)] {
+			// The first sync runs in the background and has seen that address 0 was used.
+			let f = Fixture::open(tempfile::tempdir().unwrap(), gap, headers(8, 0), headers(8, 0));
+			for server in &f.two.servers { server.lock().unwrap().tx = Some(coin.clone()); }
+			f.onchain().await.unwrap();
+			assert_eq!(first(&f), coin.output[0].script_pubkey);
+			assert_eq!(first(&f), coin.output[0].script_pubkey, "asked again");
+			// Or it has not: then money that comes there later must be seen.
+			let f = Fixture::open(tempfile::tempdir().unwrap(), gap, headers(8, 0), headers(8, 0));
+			f.onchain().await.unwrap();
+			assert_eq!(first(&f), coin.output[0].script_pubkey);
+			for server in &f.two.servers { server.lock().unwrap().tx = Some(coin.clone()); }
+			f.onchain().await.unwrap();
+			assert_eq!(f.shown(), 50_000);
+		}
+	}
+
+	/// One source, which wants a pause in the middle of the wide scan.
+	async fn paused_scan(console: bool) -> (Result<(), Error>, Fixture) {
+		let coin = coin_at_400();
+		let config = Config { restored_wallet_gap: Some(1000), cooperative_close_only: console, ..Default::default() };
+		let f = Fixture::with(tempfile::tempdir().unwrap(), config, headers(8, 0), headers(8, 0));
+		f.two.servers[0].lock().unwrap().tx = Some(coin);
+		f.two.alone.store(true, std::sync::atomic::Ordering::SeqCst);
+		*f.two.pause_after.lock().unwrap() = Some(1_200);
+		(f.onchain().await, f)
+	}
+
+	#[tokio::test]
+	async fn a_wide_look_goes_on_where_it_was_after_a_pause_that_the_source_wants() {
+		let (result, f) = paused_scan(true).await;
+		result.unwrap();
+		assert_eq!(f.shown(), 50_000);
+		let mut asked = f.two.asked(0);
+		asked.retain(|path| path.starts_with("scripthash"));
+		let all = asked.len();
+		asked.sort();
+		asked.dedup();
+		assert!(all >= 2_000 && asked.len() == all, "{all} requests for {} addresses", asked.len());
+		// A running node does not wait: its channels need the same loop.
+		assert!(paused_scan(false).await.0.is_err());
+	}
+
+	#[test]
+	fn a_wider_look_has_more_time() {
+		let secs = |gap| Config { restored_wallet_gap: gap, ..Default::default() }.first_scan().1;
+		assert_eq!((secs(None), secs(Some(1000)), secs(Some(4000))), (20, 1800, 7200));
+		let console = Config { restored_wallet_gap: Some(1000), cooperative_close_only: true, ..Default::default() };
+		assert_eq!(console.first_scan(), (1000, 43_200));
+	}
+
+	#[tokio::test]
+	async fn a_wide_look_that_ends_early_does_not_count() {
+		let coin = coin_at_400();
+		let f = Fixture::restored(tempfile::tempdir().unwrap(), &coin);
+		f.stamp();
+		for source in [0, 1] { f.two.limit(source, Some(300)); }
+		assert!(f.onchain().await.is_err());
+		assert_eq!(f.shown(), 0);
+		let Fixture { _dir: dir, node, .. } = f;
+		drop(node);
+		let f = Fixture::restored(dir, &coin);
+		f.onchain().await.unwrap();
+		assert_eq!(f.shown(), 50_000);
+	}
+
+	#[tokio::test]
+	async fn a_wallet_of_its_own_words_never_looks_wide() {
+		let f = Fixture::new(headers(8, 0), headers(8, 0));
+		f.onchain().await.unwrap();
+		assert_eq!(f.scripts_asked(), 40);
+		f.onchain().await.unwrap();
+		assert_eq!(f.scripts_asked(), 0);
 	}
 
 	/// The binding belongs to one task. A request from a task that a library

@@ -175,6 +175,9 @@ struct EsploraTxStatus {
     block_height: Option<u64>,
 }
 
+/// The answer to a broadcast that was not even looked at.
+pub(crate) const TOO_MANY: &str = "the server has had too many requests";
+
 impl EsploraProvider {
     /// Create a new Esplora provider with the given configuration.
     ///
@@ -309,7 +312,8 @@ impl EsploraProvider {
             .timeout(timeout)
             .body(raw.to_owned());
         let response = limiter
-            .run(false, || async {
+            // Held back by no pause: only the server may say no to this.
+            .run(true, || async {
                 match if index == 0 {
                     self.bearer.as_ref().or(self.transport.as_ref())
                 } else {
@@ -320,12 +324,34 @@ impl EsploraProvider {
                 }
             })
             .await
-            .map_err(|_| {
-                self.lost_connection(index);
-                ChainError::Connection("recovery broadcast unavailable".into())
+            .map_err(|error| match error {
+                esplora_client::Error::HttpResponse { status: 429, .. } => {
+                    ChainError::NotAvailable(TOO_MANY.into())
+                }
+                _ => {
+                    self.lost_connection(index);
+                    ChainError::Connection("recovery broadcast unavailable".into())
+                }
             })?;
-        if !response.status().is_success() {
-            return Err(ChainError::Backend("recovery broadcast rejected".into()));
+        let status = response.status();
+        if status.is_server_error() {
+            // It did not say no. The transaction may have gone out.
+            return Err(ChainError::Connection(
+                "recovery broadcast without a clear answer".into(),
+            ));
+        }
+        if !status.is_success() {
+            // The text is read here and never kept or logged.
+            let text = crate::network::read_limited_text(response, 1024).await;
+            let text = text.unwrap_or_default();
+            return if crate::bearer::says_known(&text) {
+                Ok(crate::bearer::KNOWN.into())
+            } else {
+                Err(ChainError::Backend(format!(
+                    "this Esplora server said no: {}",
+                    crate::bearer::why_refused(&text)
+                )))
+            };
         }
         response.text().await.map_err(|_| {
             self.lost_connection(index);
@@ -339,6 +365,20 @@ impl EsploraProvider {
         if let Some(gate) = &self.network {
             gate.invalidate(index);
         }
+    }
+
+    /// How long until the first server that has had too many requests may be asked
+    /// again. `None`: that is not why a request failed.
+    pub(crate) fn cooldown(&self) -> Option<std::time::Duration> {
+        let delays = self.endpoints.iter().map(|(_, limiter)| limiter.retry_delay());
+        delays.filter(|delay| !delay.is_zero()).min()
+    }
+
+    /// A server has had too many requests, also while another reader of this
+    /// program asks whether that is over.
+    pub(crate) fn limited(&self) -> bool {
+        let mut limiters = self.endpoints.iter().map(|(_, limiter)| limiter);
+        limiters.any(|limiter| limiter.failure().is_some())
     }
 
     async fn get_parsed<T>(

@@ -11,6 +11,7 @@ pub(super) async fn run(
     chain: &dyn RecoveryChain,
     config: LdkConfig,
     seed: &[u8; 64],
+    words: Words<'_>,
 ) -> Result<()> {
     let hub = config
         .liquidity
@@ -24,20 +25,81 @@ pub(super) async fn run(
         .context("missing verification")?
         .store_id
         .clone();
-    let provider = LdkProvider::new_for_recovery_verification(config, &store_id).await?;
-    let result = verify(args, job, chain, &provider, seed, &hub).await;
+    let partners = config.liquidity.providers.len();
+    let core = core(&config)?;
+    // As far as the look at the start had to go, so the wallet finds what it found.
+    let gap = words.owned.map_or(0, |owned| owned.addresses);
+    let gap = gap.max(konsensus_lightning::recover::RESTORED_WALLET_GAP);
+    let provider = LdkProvider::new_for_recovery_verification(config, &store_id, gap).await?;
+    let result = async {
+        show_wallet(
+            &provider,
+            core.as_ref(),
+            seed,
+            words.owned.map(|o| o.sats),
+            gap,
+        )
+        .await?;
+        verify(args, job, chain, &provider, seed, &hub).await
+    }
+    .await;
     let shutdown = provider.shutdown().await;
     let completed = result?;
     shutdown?;
     if let Some(checks) = completed {
+        // The last look before this box counts as recovered.
+        if !collect_late(job, chain, words.keys, words.scripts).await? {
+            return Ok(());
+        }
         let report = job
             .finish(chain, checks)
             .await
             .map_err(anyhow::Error::msg)?;
         println!("Recovered: {}", serde_json::to_string_pretty(&report)?);
+        println!("\"recovered_sats\" is the money of closed channels. The on-chain money of the words is in the wallet of this box besides it. Payments that were under way when the old box was lost are not included.");
+        println!("{OWN_CLOSE}");
+        if let Some(text) = maybe_more_channels(job, partners) {
+            println!("{text}");
+        }
     }
     Ok(())
 }
+
+const NOT_READ: &str = "the wallet of this box could not be read to the end, so no amount is shown. No money is lost. If you run the same command again, it begins this reading again. A Bitcoin Core or your own Electrum server as chain source reads it much faster. To send the money out without this wallet: `konsensus recover --confirm --send-everything-to ADDRESS`";
+
+/// The wallet with all its money, or an error: nothing after this may go on with
+/// an amount that is too low.
+async fn show_wallet(
+    provider: &LdkProvider,
+    core: Option<&konsensus_chain::BitcoindProvider>,
+    seed: &[u8; 64],
+    owned: Option<u64>,
+    gap: usize,
+) -> Result<()> {
+    let node = provider.node();
+    if let Some(core) = core {
+        show_coins(provider, core, seed).await?;
+    } else {
+        println!("Reading the wallet of these words from the chain source: at least {gap} receive and {gap} change addresses, one request each on Esplora. This can take many minutes. It only reads, and no money is lost meanwhile. Leave this running.");
+    }
+    let position = node.first_scan_position();
+    let _reading = StillReading::start(move || scan_position(position.get(), gap));
+    tokio::task::block_in_place(|| node.sync_wallets()).context(NOT_READ)?;
+    let mut shown = node.move_home_balances()?.0.total_onchain_balance_sats;
+    if core.is_none() && owned.is_some_and(|owned| shown < owned) {
+        // Money that came to an old address after an earlier run had read them all.
+        println!(
+            "The wallet does not show all of the money yet. Reading all its addresses once more."
+        );
+        node.scan_restored_wallet_again();
+        tokio::task::block_in_place(|| node.sync_wallets()).context(NOT_READ)?;
+        shown = node.move_home_balances()?.0.total_onchain_balance_sats;
+    }
+    println!("{}", wallet_amount(shown, owned)?);
+    Ok(())
+}
+
+const NO_HUB: &str = "the hub of the last test does not answer. Nothing is lost. Run the same command again when it is back. If it is gone for good: `konsensus recover --confirm --send-everything-to ADDRESS` sends the on-chain money out without it. If another partner still holds a channel: set enabled = false in [lightning.liquidity] and run `konsensus recover --confirm`, which meets the other partners only";
 
 async fn verify(
     args: &RecoverArgs,
@@ -51,7 +113,8 @@ async fn verify(
     use konsensus_lightning::recover::Verification;
     // A persisted, recovery-created live store is used on resume. Never touch backup data.
     let node = provider.node();
-    node.connect(hub.node_id.parse()?, hub.address.parse()?, true)?;
+    node.connect(hub.node_id.parse()?, hub.address.parse()?, true)
+        .context(NO_HUB)?;
     anyhow::ensure!(
         node.node_id().to_string() == job.plan().node_id,
         "verification identity mismatch"
@@ -60,7 +123,7 @@ async fn verify(
     loop {
         tokio::task::block_in_place(|| node.sync_wallets())?;
         if let Some(progress) = job.resume_sweeps(chain).await.map_err(anyhow::Error::msg)? {
-            println!("Revalidating approved sweep before Lightning verification: {progress:?}");
+            println!("Before the Lightning test: {}", sweep_line(&progress));
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => return Ok(None),
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}

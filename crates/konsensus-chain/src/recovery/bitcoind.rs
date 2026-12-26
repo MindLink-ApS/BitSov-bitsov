@@ -1,15 +1,21 @@
-use super::*;
+use super::{coins::Coins, *};
 use crate::BitcoindProvider;
 use bitcoin::{Amount, Denomination, OutPoint, ScriptBuf, TxOut};
 use konsensus_recovery::{RecoveryScript, Scanner};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
-fn number(v: &Value) -> Result<u32, ChainError> {
+pub(super) fn parsed<T: std::str::FromStr>(v: &Value) -> Result<T, ChainError> {
+    v.as_str()
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(invalid)
+}
+pub(super) fn number(v: &Value) -> Result<u32, ChainError> {
     v.as_u64()
         .and_then(|n| n.try_into().ok())
         .ok_or_else(invalid)
 }
-fn txout(v: &Value) -> Result<TxOut, ChainError> {
+pub(super) fn txout(v: &Value) -> Result<TxOut, ChainError> {
     let script = v["scriptPubKey"]["hex"]
         .as_str()
         .or_else(|| v["scriptPubKey"].as_str())
@@ -24,99 +30,193 @@ fn txout(v: &Value) -> Result<TxOut, ChainError> {
         script_pubkey: ScriptBuf::from_hex(script).map_err(|_| invalid())?,
     })
 }
+/// How far back the close of a channel that paid this box nothing is looked for.
+const CLOSE_SEARCH_BLOCKS: u32 = 4_320;
 impl BitcoindProvider {
     async fn recovery_tip(&self) -> Result<Value, ChainError> {
+        let (_, hash) = coins::tip(&mut |method, params| self.rpc(method, params)).await?;
+        Ok(hash.to_string().into())
+    }
+}
+/// Unspent coins of a restored wallet, as Core's list of all unspent coins has
+/// them. That list has no age limit and a pruned Core keeps it whole.
+pub struct WalletCoins {
+    /// The coins are as they were after the block at this height.
+    pub height: u32,
+    pub coins: Vec<WalletCoin>,
+    /// Coins of the answer before this one that have been spent since, each
+    /// with the transaction that spent it.
+    pub spent: Vec<WalletCoin>,
+    /// Every script a coin was seen on since the first look, spent or not, also
+    /// when only an unconfirmed transaction spends it.
+    pub used: HashSet<ScriptBuf>,
+    state: Coins,
+}
+pub struct WalletCoin {
+    pub output: FoundOutput,
+    pub transaction: Transaction,
+    pub height: u32,
+    pub block_hash: bitcoin::BlockHash,
+    pub block_time: u64,
+}
+impl BitcoindProvider {
+    /// Coins of `scripts` at the chain's tip, and which of them an unconfirmed
+    /// transaction already spends. Blocks may arrive meanwhile. With an earlier
+    /// answer only the blocks since then are read.
+    async fn coins(
+        &self,
+        scripts: &[RecoveryScript],
+        before: Option<Coins>,
+    ) -> Result<(Coins, HashSet<OutPoint>), ChainError> {
+        let scripts = scripts.iter().map(|s| s.script_pubkey.clone()).collect();
+        coins::read(&scripts, before, &mut |method, params| {
+            self.rpc(method, params)
+        })
+        .await
+    }
+
+    /// The coins with the transactions that made them, which a wallet needs to
+    /// show and spend them. Reads only the blocks that hold a coin. A pruned
+    /// Core that has deleted one of those is an error that says so and names
+    /// the money: never a smaller sum.
+    pub async fn wallet_coins(
+        &self,
+        scripts: &[RecoveryScript],
+        before: Option<WalletCoins>,
+    ) -> Result<WalletCoins, ChainError> {
+        let (mut state, leaving) = self
+            .coins(scripts, before.map(|before| before.state))
+            .await?;
         let info = self.call("getblockchaininfo", json!([])).await?;
-        if info["initialblockdownload"] != false
-            || info["blocks"] != info["headers"]
-            || info["bestblockhash"].as_str().is_none()
-        {
-            return Err(invalid());
+        let kept = info["pruneheight"].as_u64().unwrap_or(0);
+        // One that an unconfirmed transaction spends is not shown, so its block is not
+        // needed. If that transaction goes away again, the next answer reads it.
+        let stays = state.found.iter().filter(|(at, _)| !leaving.contains(at));
+        let total: u64 = stays.clone().map(|(_, c)| c.txout.value.to_sat()).sum();
+        let unread = stays.map(|(_, c)| c).filter(|c| c.mined.is_none());
+        if let Some(oldest) = unread.map(|coin| coin.height).min() {
+            if u64::from(oldest) < kept {
+                return Err(ChainError::NotAvailable(format!(
+                    "these words own {total} sats on-chain, but this Bitcoin Core is pruned: it keeps only the blocks from {kept} on, and a coin is in block {oldest}. This box cannot show or use the money with this Bitcoin Core. The money is NOT gone"
+                )));
+            }
         }
-        Ok(info["bestblockhash"].clone())
+        for (outpoint, coin) in &mut state.found {
+            if coin.mined.is_some() || leaving.contains(outpoint) {
+                continue;
+            }
+            let hash = self.call("getblockhash", json!([coin.height])).await?;
+            let header = self.call("getblockheader", json!([hash])).await?;
+            let raw = self
+                .call(
+                    "getrawtransaction",
+                    json!([outpoint.txid.to_string(), false, hash]),
+                )
+                .await?;
+            let transaction = decode(raw.as_str().ok_or_else(invalid)?, outpoint.txid)?;
+            if transaction.output.get(outpoint.vout as usize) != Some(&coin.txout) {
+                return Err(invalid());
+            }
+            coin.mined = Some(coins::Mined {
+                transaction,
+                block_hash: parsed(&hash)?,
+                block_time: header["time"].as_u64().ok_or_else(invalid)?,
+            });
+        }
+        let coin = |outpoint: &OutPoint, txout: &TxOut, height, mined: &coins::Mined| {
+            Ok::<_, ChainError>(WalletCoin {
+                output: FoundOutput {
+                    outpoint: *outpoint,
+                    txout: txout.clone(),
+                    confirmations: depth(state.height, height)?,
+                },
+                transaction: mined.transaction.clone(),
+                height,
+                block_hash: mined.block_hash,
+                block_time: mined.block_time,
+            })
+        };
+        let mut coins = Vec::with_capacity(state.found.len());
+        for (outpoint, found) in &state.found {
+            if !leaving.contains(outpoint) {
+                let mined = found.mined.as_ref().ok_or_else(invalid)?;
+                coins.push(coin(outpoint, &found.txout, found.height, mined)?);
+            }
+        }
+        let mut spent = Vec::with_capacity(state.spent.len());
+        for (outpoint, (txout, height, mined)) in &state.spent {
+            spent.push(coin(outpoint, txout, *height, mined)?);
+        }
+        Ok(WalletCoins {
+            height: state.height,
+            coins,
+            spent,
+            used: state.used.clone(),
+            state,
+        })
     }
 }
 #[async_trait]
 impl Scanner for BitcoindProvider {
     type Error = ChainError;
     async fn scan(&self, scripts: &[RecoveryScript]) -> Result<Vec<FoundOutput>, ChainError> {
-        let tip = self.recovery_tip().await?;
-        let descriptors: Vec<_> = scripts
-            .iter()
-            .map(|s| format!("raw({})", s.script_pubkey.to_hex_string()))
-            .collect();
-        let result = self
-            .call("scantxoutset", json!(["start", descriptors]))
-            .await?;
-        if result["success"] != true || result["bestblock"] != tip {
-            return Err(invalid());
-        }
-        let height = number(&result["height"])?;
-        let mut found = Vec::new();
-        for item in result["unspents"].as_array().ok_or_else(invalid)? {
-            let outpoint = OutPoint {
-                txid: item["txid"]
-                    .as_str()
-                    .ok_or_else(invalid)?
-                    .parse()
-                    .map_err(|_| invalid())?,
-                vout: number(&item["vout"])?,
-            };
-            let output = txout(item)?;
-            if !scripts
-                .iter()
-                .any(|s| s.script_pubkey == output.script_pubkey)
-            {
-                return Err(invalid());
-            }
-            // scantxoutset ignores mempool spends. gettxout must include them.
-            let live = self
-                .call(
-                    "gettxout",
-                    json!([outpoint.txid.to_string(), outpoint.vout, true]),
-                )
-                .await?;
-            if live.is_null() {
-                continue;
-            }
-            if live["bestblock"] != tip || txout(&live)? != output {
-                return Err(invalid());
-            }
-            found.push(FoundOutput {
-                outpoint,
-                txout: output,
-                confirmations: depth(height, number(&item["height"])?)?,
-            });
-        }
-        if self.recovery_tip().await? != tip {
-            return Err(invalid());
-        }
-        found.sort_by_key(|o| o.outpoint);
+        // First what is on its way: if it is mined meanwhile, the list of coins
+        // has it, and it counts once, as confirmed.
+        let wanted = scripts.iter().map(|s| s.script_pubkey.clone()).collect();
+        let known = |lock: &std::sync::Mutex<coins::Strangers>| {
+            std::mem::take(&mut *lock.lock().unwrap_or_else(|e| e.into_inner()))
+        };
+        let mut strangers = known(&self.strangers);
+        let pending = coins::unconfirmed(&wanted, &mut strangers, &mut |method, params| {
+            self.rpc(method, params)
+        })
+        .await?;
+        *self.strangers.lock().unwrap_or_else(|e| e.into_inner()) = strangers;
+        // Channel money and the wallet's coins alike: a new block during the
+        // scan is followed, not a reason to begin again.
+        let (coins, leaving) = self.coins(scripts, None).await?;
+        let pending = pending
+            .into_iter()
+            .filter(|output| {
+                !coins.found.contains_key(&output.outpoint)
+                    && !coins.spent.contains_key(&output.outpoint)
+            })
+            .collect::<Vec<_>>();
+        let mut found = coins
+            .found
+            .into_iter()
+            .filter(|(outpoint, _)| !leaving.contains(outpoint))
+            .map(|(outpoint, coin)| {
+                Ok(FoundOutput {
+                    outpoint,
+                    txout: coin.txout,
+                    confirmations: depth(coins.height, coin.height)?,
+                })
+            })
+            .collect::<Result<Vec<_>, ChainError>>()?;
+        found.extend(pending);
+        found.sort_by_key(|output| output.outpoint);
         Ok(found)
     }
 }
-#[async_trait]
-impl RecoveryChain for BitcoindProvider {
-    async fn funding_spend(
+impl BitcoindProvider {
+    async fn funding_spend_once(
         &self,
         outpoint: OutPoint,
     ) -> Result<Option<ChainTransaction>, ChainError> {
-        let tip = self.recovery_tip().await?;
-        if !self
-            .call(
-                "gettxout",
-                json!([outpoint.txid.to_string(), outpoint.vout, true]),
-            )
-            .await?
-            .is_null()
-        {
+        let unspent = |mempool: bool| {
+            let id = outpoint.txid.to_string();
+            self.call("gettxout", json!([id, outpoint.vout, mempool]))
+        };
+        // Open, or its close is on its way and in no block yet: wait.
+        if !unspent(true).await?.is_null() || !unspent(false).await?.is_null() {
             return Ok(None);
         }
         let info = self.call("getblockchaininfo", json!([])).await?;
         let height = number(&info["blocks"])?;
-        // The reconnect close is recent. Historical absence is never inferred.
+        // About a month. Historical absence is never inferred.
         let floor = height
-            .saturating_sub(287)
+            .saturating_sub(CLOSE_SEARCH_BLOCKS - 1)
             .max(info["pruneheight"].as_u64().unwrap_or(0) as u32);
         for block_height in (floor..=height).rev() {
             let hash = self.call("getblockhash", json!([block_height])).await?;
@@ -124,7 +224,7 @@ impl RecoveryChain for BitcoindProvider {
             let bytes = hex::decode(raw.as_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
             let block: bitcoin::Block =
                 bitcoin::consensus::deserialize(&bytes).map_err(|_| invalid())?;
-            if block.block_hash().to_string() != hash.as_str().ok_or_else(invalid)? {
+            if block.block_hash() != parsed(&hash)? {
                 return Err(invalid());
             }
             for transaction in block.txdata {
@@ -133,19 +233,22 @@ impl RecoveryChain for BitcoindProvider {
                     .iter()
                     .any(|i| i.previous_output == outpoint)
                 {
-                    if self.recovery_tip().await? != tip {
-                        return Err(invalid());
+                    // Reading so many blocks takes minutes, and new ones arrive.
+                    let (tip, _) =
+                        coins::tip(&mut |method, params| self.rpc(method, params)).await?;
+                    if self.call("getblockhash", json!([block_height])).await? != hash {
+                        return Err(moved());
                     }
                     return Ok(Some(ChainTransaction {
                         transaction,
-                        confirmations: depth(height, block_height)?,
+                        confirmations: depth(tip, block_height)?,
                     }));
                 }
             }
         }
-        Err(ChainError::NotAvailable("funding spent but close not found in recent retained blocks; historical close evidence required".into()))
+        Err(ChainError::NotAvailable(format!("the channel {outpoint} of the backup is closed, but not in the last {CLOSE_SEARCH_BLOCKS} blocks that this Bitcoin Core has, so its close cannot be checked. On-chain money and money of closed channels can still be sent out with --send-everything-to ADDRESS")))
     }
-    async fn transaction(&self, txid: Txid) -> Result<Option<ChainTransaction>, ChainError> {
+    async fn transaction_once(&self, txid: Txid) -> Result<Option<ChainTransaction>, ChainError> {
         let tip = self.recovery_tip().await?;
         let v = match self
             .rpc("getrawtransaction", json!([txid.to_string(), true]))
@@ -179,7 +282,10 @@ impl RecoveryChain for BitcoindProvider {
                 }
                 match found {
                     Some(v) => v,
-                    None => return Err(ChainError::NotAvailable("recovery transaction not in mempool/index or last 288 retained blocks; use txindex for historical recovery".into())),
+                    None => return Err(ChainError::TxNotFound(
+                        "not in the mempool, the index or the last 288 blocks of this Bitcoin Core"
+                            .into(),
+                    )),
                 }
             }
             Err(_) => return Err(invalid()),
@@ -191,14 +297,14 @@ impl RecoveryChain for BitcoindProvider {
             .try_into()
             .map_err(|_| invalid())?;
         if self.recovery_tip().await? != tip {
-            return Err(invalid());
+            return Err(moved());
         }
         Ok(Some(ChainTransaction {
             transaction,
             confirmations,
         }))
     }
-    async fn recheck(&self, outputs: &[FoundOutput]) -> Result<bool, ChainError> {
+    async fn recheck_once(&self, outputs: &[FoundOutput]) -> Result<bool, ChainError> {
         let tip = self.recovery_tip().await?;
         for output in outputs {
             let v = self
@@ -210,7 +316,10 @@ impl RecoveryChain for BitcoindProvider {
             if v.is_null() {
                 return Ok(false);
             }
-            if v["bestblock"] != tip || txout(&v)? != output.txout {
+            if v["bestblock"] != tip {
+                return Err(moved());
+            }
+            if txout(&v)? != output.txout {
                 return Err(invalid());
             }
             if number(&v["confirmations"])? == 0 {
@@ -218,21 +327,90 @@ impl RecoveryChain for BitcoindProvider {
             }
         }
         if self.recovery_tip().await? != tip {
-            return Err(invalid());
+            return Err(moved());
         }
         Ok(true)
     }
-    async fn broadcast(&self, tx: &Transaction) -> Result<(), ChainError> {
-        let result = self
-            .call(
-                "sendrawtransaction",
-                json!([bitcoin::consensus::encode::serialize_hex(tx)]),
-            )
-            .await?;
-        if result.as_str() != Some(tx.compute_txid().to_string().as_str()) {
-            return Err(invalid());
+}
+#[async_trait]
+impl RecoveryChain for BitcoindProvider {
+    async fn funding_spend(
+        &self,
+        outpoint: OutPoint,
+    ) -> Result<Option<ChainTransaction>, ChainError> {
+        steady!(self.funding_spend_once(outpoint))
+    }
+    async fn transaction(&self, txid: Txid) -> Result<Option<ChainTransaction>, ChainError> {
+        steady!(self.transaction_once(txid))
+    }
+    async fn transaction_of(
+        &self,
+        output: &FoundOutput,
+    ) -> Result<Option<ChainTransaction>, ChainError> {
+        let (outpoint, sats) = (output.outpoint, output.txout.value.to_sat());
+        let by_block = steady!(coins::maker(outpoint, sats, &mut |method, params| {
+            self.rpc(method, params)
+        }))?;
+        match by_block {
+            Some(found) => Ok(Some(found)),
+            // Spent, or not in a block yet.
+            None => self.transaction(outpoint.txid).await,
         }
-        Ok(())
+    }
+    async fn unspent_depth(&self, output: &FoundOutput) -> Result<Option<u32>, ChainError> {
+        coins::unspent_depth(output, &mut |method, params| self.rpc(method, params)).await
+    }
+    async fn unspent(&self, outputs: &[FoundOutput]) -> Result<Vec<Option<u32>>, ChainError> {
+        let mut depths = Vec::new();
+        for output in outputs {
+            let (id, vout) = (output.outpoint.txid.to_string(), output.outpoint.vout);
+            let live = self.call("gettxout", json!([id, vout, true])).await?;
+            depths.push(match live.is_null() {
+                true => None,
+                false => Some(number(&live["confirmations"])?),
+            });
+        }
+        Ok(depths)
+    }
+    async fn recheck(&self, outputs: &[FoundOutput]) -> Result<bool, ChainError> {
+        steady!(self.recheck_once(outputs))
+    }
+    async fn refusal(&self, tx: &Transaction, _fee_sats: u64) -> Option<String> {
+        let raw = bitcoin::consensus::encode::serialize_hex(tx);
+        let answer = self.rpc("testmempoolaccept", json!([[raw]])).await;
+        would_refuse(&answer.ok()?.ok()?)
+    }
+    async fn broadcast(&self, tx: &Transaction) -> Result<(), ChainError> {
+        let raw = bitcoin::consensus::encode::serialize_hex(tx);
+        let answer = self.rpc("sendrawtransaction", json!([raw])).await?;
+        match taken(answer, tx.compute_txid()) {
+            // The number alone does not say that it is the fee.
+            Err(ChainError::Backend(said)) => Err(ChainError::Backend(
+                self.refusal(tx, 0)
+                    .await
+                    .map_or(said, |reason| format!("Bitcoin Core said no: {reason}")),
+            )),
+            answer => answer,
+        }
+    }
+}
+/// Core's answer to the question whether it would take a transaction.
+pub(super) fn would_refuse(answer: &Value) -> Option<String> {
+    let reason = answer[0]["reject-reason"].as_str()?;
+    // Sent before: that is no reason not to ask, the consent is refused elsewhere.
+    let known = crate::bearer::says_known(reason);
+    (answer[0]["allowed"] == false && !known).then(|| reason.to_owned())
+}
+/// Core's answer to a broadcast.
+pub(super) fn taken(answer: Result<Value, i64>, txid: Txid) -> Result<(), ChainError> {
+    match answer {
+        Ok(id) if id.as_str() == Some(txid.to_string().as_str()) => Ok(()),
+        Ok(_) => Err(invalid()),
+        // Its outputs are in the list of unspent coins: it is in a block.
+        Err(-27) => Ok(()),
+        Err(code) => Err(ChainError::Backend(format!(
+            "bitcoind sendrawtransaction failed (RPC {code})"
+        ))),
     }
 }
 

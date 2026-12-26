@@ -55,6 +55,71 @@ also live on the corresponding GitHub pre-release pages.
   nothing is sent or opened. Before, a retry after a lost answer sent the money,
   or opened a channel, a second time. A send whose outcome is unknown answers `202`
   `outcome_uncertain` under its id, not `502`. Previews (`dry_run`) take no id.
+- A box restored from its words shows its old on-chain money. With Bitcoin Core
+  as source, `konsensus recover` ended with "Recovered" and a wallet at 0,
+  because a new wallet starts at today's block. It now asks Core for its list of
+  unspent coins, whatever their age, and says what it finds. A pruned Core that
+  no longer has the blocks is an error that names the amount, never a 0. New
+  wallets start as before.
+- `konsensus recover` with Bitcoin Core finishes on a chain that goes on while it
+  reads. Listing the coins was cut off after 30 seconds and refused if a block
+  had arrived meanwhile, both of which a real network makes likely. The blocks
+  since are now read as well, for channel money too.
+- A recovery from words alone no longer ends the search. `konsensus recover` can
+  be run again at any time, also on a box that is in use again, and collects
+  channels that closed later. A close of any age is found on a Core without a
+  transaction index. The on-chain money is said first, and on Electrum and
+  Esplora the wallet of a recovered box looks past 1,000 unused addresses instead
+  of 20. What the words cannot bring back is said too.
+- `konsensus recover --send-everything-to ADDRESS` sends all on-chain money of a
+  restored box out without a hub: old, recovered, and money of closed channels
+  that was not swept yet. Before, it stayed locked until a hub opened a new
+  channel, and mainnet has no such hub. Channel money can now be brought home
+  without a selected hub too. See "Leave without a hub" in
+  `docs/operations/recover.md`.
+- `konsensus move-home` can close channels again. In every release from
+  v0.3.0-rc10 it wrote a channel's id in a form that it could not read back, so
+  it closed nothing, with `--force-close` neither, and still left the journal
+  that makes `konsensus start` refuse. A journal from those releases is read and
+  goes on. A move that has closed and sent nothing can be taken back with
+  `konsensus move-home --cancel`. See "A box that an earlier version locked" in
+  `docs/operations/move-home.md`.
+- The fee rate of `konsensus recover` and `konsensus move-home` can be corrected
+  until a transaction is approved. Before, one mistyped digit in the first run
+  was fixed for ever. The chain source is asked first whether it takes the
+  transaction. In `recover` one that it refuses no longer holds back other money, and
+  can be offered again with a higher fee: the same coins, the same address, a new
+  consent. In `move-home` the console says that it was refused, and the way on.
+- `konsensus move-home` says before a one-sided close, and while it waits, that
+  nothing is sent home for 4,038 more blocks, with the date. A consent to such a close
+  that a release up to v0.3.0-rc27 saved and never carried out is asked for again.
+- `konsensus move-home` ends when another transaction has sent the coins of an approved
+  sweep, for example a recovery of the same words with a higher fee. Before, it stopped
+  with an error at every run.
+- `konsensus recover --send-everything-to` never leaves behind money of a channel that
+  the box closed itself: only this box can claim it. It says when that money is free,
+  and every later run collects it. A partner's open channel can be brought home after
+  the last test began.
+- `konsensus recover --send-everything-to` keeps the fee money for a close that only
+  this box can make: 25,000 sats, or more when fees are high or a payment in the channel
+  must be claimed, until that is in a block. They come from channel money if the wallet
+  has too little. The console says before each consent how much really stays. If a
+  payment is still under way in the channel of the last test, it names the block at
+  which this box closes the channel, and does not ask the owner to leave that money. If
+  the wallet has no coin for the fee, it names the amount and the address for
+  a deposit, and the block before which it must be here if the hub can take a payment
+  after that. The amount follows the owner's own money in the channel, not its size.
+- An approved transaction that lost a coin to another one no longer holds its other
+  coins for ever. They are offered again, and once that is approved the old transaction
+  is never sent. The store of the last test does not pay a fee with coins that are
+  approved for a send, unless no source takes that send, and money that this store
+  collects itself is not offered twice.
+- `--fee-rate` of `konsensus recover` and `konsensus move-home` is held to the box's ceiling
+  for on-chain fees, 300 sat/vB unless `max_onchain_fee_rate_sat_per_vb` is set. A move
+  that was begun with a higher rate goes on at the new one.
+- `konsensus move-home` works again on a box with `[chain] backend = "mock"`.
+- The first reading of a restored wallet on a public Esplora server waits when the
+  server wants a pause, and goes on where it was.
 - An on-chain fee the box chooses itself now has a ceiling, 300 sat/vB unless
   `[lightning] max_onchain_fee_rate_sat_per_vb` says otherwise. Before, a chain
   server that reported 5,000 sat/vB was believed. Sends and channel opens above it

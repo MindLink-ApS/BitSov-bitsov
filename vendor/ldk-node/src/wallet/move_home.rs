@@ -109,6 +109,23 @@ impl Wallet {
 		Ok(())
 	}
 
+	/// Another transaction in this wallet's view of the chain that spends a coin of `tx`,
+	/// and its confirmations. While it stands, `tx` can never arrive.
+	pub(crate) fn move_home_overtaken(&self, tx: &Transaction) -> Option<(Txid, u32)> {
+		let own = tx.compute_txid();
+		let other = {
+			let wallet = self.inner.lock().unwrap();
+			let others = wallet.transactions().filter(|known| {
+				let mut spent = known.tx_node.tx.input.iter().map(|input| input.previous_output);
+				known.tx_node.txid != own
+					&& spent.any(|coin| tx.input.iter().any(|input| input.previous_output == coin))
+			});
+			others.map(|known| known.tx_node.txid).collect::<Vec<_>>()
+		};
+		let depths = other.into_iter().map(|id| (id, self.move_home_confirmations(id)));
+		depths.max_by_key(|(_, confirmations)| *confirmations)
+	}
+
 	pub(crate) fn move_home_confirmations(&self, txid: Txid) -> u32 {
 		let wallet = self.inner.lock().unwrap();
 		let confirmations = wallet

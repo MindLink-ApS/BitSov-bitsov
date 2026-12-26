@@ -1409,6 +1409,33 @@ pub(crate) struct ChannelMonitorImpl<Signer: EcdsaChannelSigner> {
 	written_by_0_1_or_later: bool,
 }
 
+/// BitSov: see [`ChannelMonitor::own_close`].
+#[derive(Clone, Debug)]
+pub struct OwnClose {
+	/// Height at which this node closes the channel by itself, because of a payment in it.
+	/// `None`: there is none for which it would, or the channel is closed.
+	pub at_height: Option<u32>,
+	/// A transaction that spends the funding output is in a block.
+	pub in_a_block: bool,
+	/// Payments that need a transaction of their own with a coin for its fee, now or
+	/// later. Only in a channel with anchors, and in a commitment of this node.
+	pub claims: usize,
+	/// Those of them that are in a block and can be claimed now, each with the height
+	/// at which the partner can take it instead.
+	pub waiting_claims: Vec<(BitcoinOutPoint, bitcoin::TxOut, Option<u32>)>,
+	/// Where the partner's own close pays this node.
+	pub partner_pays_to: ScriptBuf,
+	/// What the current commitment of this node holds beside the partner's own output.
+	pub value_sats: u64,
+	/// The payments that `claims` counts.
+	pub claims_sats: u64,
+	/// Height at which the partner can take a payment that this node has received, if
+	/// nothing of the channel is in a block before.
+	pub claim_before: Option<u32>,
+	/// The commitments with which this node itself would close now.
+	pub commitments: Vec<Txid>,
+}
+
 // Returns a `&FundingScope` for the one we are currently observing/handling commitment transactions
 // for on the chain.
 macro_rules! get_confirmed_funding_scope {
@@ -2137,6 +2164,16 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 		self.inner.lock().unwrap().get_funding_script()
 	}
 
+	/// BitSov: what a one-sided close of this channel by this node takes. Read only.
+	pub fn own_close(&self) -> OwnClose {
+		self.inner.lock().unwrap().own_close()
+	}
+
+	/// BitSov: the value of the funding output, in satoshis.
+	pub fn get_funding_value_satoshis(&self) -> u64 {
+		self.inner.lock().unwrap().funding.channel_parameters.channel_value_satoshis
+	}
+
 	/// Gets the channel_id of the channel this ChannelMonitor is monitoring for.
 	pub fn channel_id(&self) -> ChannelId {
 		self.inner.lock().unwrap().channel_id()
@@ -2752,6 +2789,125 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 	/// Helper for get_claimable_balances which does the work for an individual HTLC, generating up
 	/// to one `Balance` for the HTLC.
+	/// The heights are those of `should_broadcast_holder_commitment_txn`.
+	fn own_close(&self) -> OwnClose {
+		const ASYNC_PAYMENT_GRACE_PERIOD_BLOCKS: u32 = 4032;
+		let confirmed = self.funding_spend_confirmed.or_else(|| {
+			self.onchain_events_awaiting_threshold_conf.iter().find_map(|event| match event.event {
+				OnchainEvent::FundingSpendConfirmation { .. } => Some(event.txid),
+				_ => None,
+			})
+		});
+		let mut own = OwnClose {
+			at_height: None,
+			in_a_block: confirmed.is_some(),
+			claims: 0,
+			waiting_claims: Vec::new(),
+			partner_pays_to: self.counterparty_payment_script.clone(),
+			value_sats: 0,
+			claims_sats: 0,
+			claim_before: None,
+			commitments: Vec::new(),
+		};
+		let funding = get_confirmed_funding_scope!(self);
+		let features = funding.channel_type_features();
+		let coin_needed = features.supports_anchors_zero_fee_htlc_tx()
+			|| features.supports_anchor_zero_fee_commitments();
+		if let Some(txid) = confirmed {
+			let current = &funding.current_holder_commitment_tx;
+			let (commitment, htlcs) = if txid == current.trust().txid() {
+				let htlcs = holder_commitment_htlcs!(self, CURRENT_WITH_SOURCES);
+				(current, htlcs.collect::<Vec<_>>())
+			} else {
+				match funding.prev_holder_commitment_tx.as_ref() {
+					Some(prev) if txid == prev.trust().txid() => {
+						let htlcs = holder_commitment_htlcs!(self, PREV_WITH_SOURCES);
+						(prev, htlcs.into_iter().flatten().collect())
+					},
+					_ => return own,
+				}
+			};
+			if !coin_needed {
+				return own;
+			}
+			let trusted = commitment.trust();
+			let outputs = &trusted.built_transaction().transaction.output;
+			for (htlc, source) in htlcs {
+				let until = match self.get_htlc_balance(htlc, source, true, false, confirmed) {
+					Some(Balance::ContentiousClaimable { timeout_height, .. }) => {
+						Some(timeout_height)
+					},
+					Some(Balance::MaybeTimeoutClaimableHTLC { claimable_height, .. }) => {
+						if claimable_height > self.best_block.height {
+							own.claims += 1;
+							own.claims_sats += htlc.amount_msat / 1000;
+							continue;
+						}
+						None
+					},
+					_ => continue,
+				};
+				own.claims += 1;
+				own.claims_sats += htlc.amount_msat / 1000;
+				if let Some(vout) = htlc.transaction_output_index {
+					let outpoint = BitcoinOutPoint::new(txid, vout);
+					own.waiting_claims.push((outpoint, outputs[vout as usize].clone(), until));
+				}
+			}
+			return own;
+		}
+		let mut see = |htlc: &HTLCOutputInCommitment, source: Option<&HTLCSource>, holder: bool| {
+			let height = if holder == htlc.offered {
+				let is_async = matches!(
+					source,
+					Some(HTLCSource::OutboundRoute {
+						bolt12_invoice: Some(PaidBolt12Invoice::StaticInvoice(_)),
+						..
+					})
+				);
+				let grace = if is_async {
+					ASYNC_PAYMENT_GRACE_PERIOD_BLOCKS
+				} else {
+					LATENCY_GRACE_PERIOD_BLOCKS
+				};
+				htlc.cltv_expiry.saturating_add(grace)
+			} else if self.payment_preimages.contains_key(&htlc.payment_hash) {
+				if htlc.transaction_output_index.is_some() {
+					let known = [own.claim_before, Some(htlc.cltv_expiry)];
+					own.claim_before = known.into_iter().flatten().min();
+				}
+				htlc.cltv_expiry.saturating_sub(CLTV_CLAIM_BUFFER)
+			} else {
+				return;
+			};
+			own.at_height = Some(own.at_height.map_or(height, |at| at.min(height)));
+		};
+		for (htlc, source) in holder_commitment_htlcs!(self, CURRENT_WITH_SOURCES) {
+			see(htlc, source, true);
+		}
+		for txid in [
+			self.funding.current_counterparty_commitment_txid,
+			self.funding.prev_counterparty_commitment_txid,
+		] {
+			let htlcs = txid.and_then(|id| self.funding.counterparty_claimable_outpoints.get(&id));
+			for (htlc, source) in htlcs.into_iter().flatten() {
+				see(htlc, source.as_deref(), false);
+			}
+		}
+		let current = &funding.current_holder_commitment_tx;
+		if coin_needed {
+			let htlcs = current.nondust_htlcs();
+			own.claims = htlcs.len();
+			own.claims_sats = htlcs.iter().map(|htlc| htlc.amount_msat / 1000).sum();
+		}
+		let outputs = &current.trust().built_transaction().transaction.output;
+		let all: u64 = outputs.iter().map(|output| output.value.to_sat()).sum();
+		own.value_sats = all.saturating_sub(current.to_countersignatory_value_sat());
+		let known = [Some(current), funding.prev_holder_commitment_tx.as_ref()];
+		own.commitments = known.into_iter().flatten().map(|tx| tx.trust().txid()).collect();
+		own
+	}
+
 	#[rustfmt::skip]
 	fn get_htlc_balance(&self, htlc: &HTLCOutputInCommitment, source: Option<&HTLCSource>,
 		holder_commitment: bool, counterparty_revoked_commitment: bool,

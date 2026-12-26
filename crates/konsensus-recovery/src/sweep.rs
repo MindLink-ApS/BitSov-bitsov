@@ -35,6 +35,16 @@ impl RecoveryKeys {
         destination: ScriptBuf,
         feerate: FeeRate,
     ) -> Result<Sweep, RecoveryError> {
+        self.build_sweep_keeping(outputs, destination, feerate, None)
+    }
+    /// The same, less `kept`: that is a second output, for the caller's own use.
+    pub fn build_sweep_keeping(
+        &self,
+        outputs: &[FoundOutput],
+        destination: ScriptBuf,
+        feerate: FeeRate,
+        kept: Option<&TxOut>,
+    ) -> Result<Sweep, RecoveryError> {
         if outputs.is_empty() {
             return Err(RecoveryError::NoOutputs);
         }
@@ -66,6 +76,7 @@ impl RecoveryKeys {
                 script_pubkey: destination,
             }],
         };
+        tx.output.extend(kept.cloned());
         for output in outputs {
             if !seen.insert(output.outpoint) {
                 return Err(RecoveryError::DuplicateOutpoint);
@@ -106,6 +117,7 @@ impl RecoveryKeys {
             .ok_or(RecoveryError::FeeOverflow)?;
         let value = total
             .checked_sub(fee.to_sat())
+            .and_then(|v| v.checked_sub(kept.map_or(0, |kept| kept.value.to_sat())))
             .filter(|v| *v > 0)
             .ok_or(RecoveryError::InsufficientFunds)?;
         if value < tx.output[0].script_pubkey.minimal_non_dust().to_sat() {

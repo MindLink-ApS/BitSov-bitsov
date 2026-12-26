@@ -144,6 +144,7 @@ use gossip::GossipSource;
 use graph::NetworkGraph;
 pub use io::utils::generate_entropy_mnemonic;
 use io::utils::write_node_metrics;
+use lightning::chain::channelmonitor::ChannelMonitor;
 use lightning::chain::BestBlock;
 use lightning::events::bump_transaction::Input;
 use lightning::impl_writeable_tlv_based;
@@ -153,6 +154,7 @@ use lightning::ln::channelmanager::PaymentId;
 use lightning::ln::funding::SpliceContribution;
 use lightning::ln::msgs::SocketAddress;
 use lightning::routing::gossip::NodeAlias;
+use lightning::sign::InMemorySigner;
 use lightning::util::persist::KVStoreSync;
 use lightning::util::sweep::OutputSpendStatus;
 use lightning_background_processor::process_events_async;
@@ -223,7 +225,71 @@ pub struct Node {
 }
 
 pub use fee_estimator::DEFAULT_MAX_FEE_RATE_SAT_PER_VB;
-pub use wallet::{LocalSpendReservation, OnchainSend, MAX_FEE_SHARE_OF_AMOUNT};
+pub use wallet::{
+	FirstScanPosition, LocalSpendReservation, OnchainSend, RestoredCoin, MAX_FEE_SHARE_OF_AMOUNT,
+};
+
+/// What a one-sided close by this node needs, for a console that empties its wallet.
+/// Its commitment has a fee from long ago; a coin of this wallet pays the rest.
+#[derive(Clone, Debug)]
+pub struct OwnCloses {
+	/// Height at which this node closes an open channel by itself, because of a payment
+	/// in it. `None`: there is none for which it would.
+	pub at_height: Option<u32>,
+	/// See [`OwnWait`].
+	pub waits: Vec<OwnWait>,
+	/// The fee of all of that now.
+	pub fee_sats: u64,
+	/// The same, and never less than the usual reserve.
+	pub keep_sats: u64,
+	/// Confirmed coins of this wallet that can pay it, without the locked ones.
+	pub fee_coins_sats: u64,
+	/// Sats on their way to a receive address, in no block yet, with at least the fee
+	/// that is urgent now.
+	pub arriving_sats: u64,
+	/// The same with a lower fee, or with one that this wallet cannot work out.
+	pub slow_sats: u64,
+}
+/// An output that this node must spend with a transaction of its own that needs a coin
+/// of the wallet: the funding of a channel without a close in a block, or a payment in
+/// its own commitment.
+#[derive(Clone, Debug)]
+pub struct OwnWait {
+	/// The channel that it belongs to.
+	pub channel_id: lightning::ln::types::ChannelId,
+	/// The output.
+	pub outpoint: bitcoin::OutPoint,
+	/// Its value and script.
+	pub txout: bitcoin::TxOut,
+	/// Height at which the partner can take a payment that depends on this.
+	pub claim_before: Option<u32>,
+	/// Only for a funding output: the transactions of this node that would spend it.
+	pub commitments: Vec<bitcoin::Txid>,
+}
+/// Money that this node itself claims, for a console that sends the wallet's coins and
+/// closed channel money with keys of its own. Two transactions for one output would
+/// only be in each other's way.
+#[derive(Clone, Debug, Default)]
+pub struct OwnClaims {
+	/// Channels that are open, or closed and not settled here: where the partner's close
+	/// pays this node, and the funding output.
+	pub channels: Vec<(bitcoin::ScriptBuf, bitcoin::OutPoint, bitcoin::TxOut)>,
+	/// Outputs of closed channels that this node is spending now.
+	pub outputs: Vec<bitcoin::OutPoint>,
+}
+fn funding_of(monitor: &ChannelMonitor<InMemorySigner>) -> (bitcoin::OutPoint, bitcoin::TxOut) {
+	let txout = bitcoin::TxOut {
+		value: Amount::from_sat(monitor.get_funding_value_satoshis()),
+		script_pubkey: monitor.get_funding_script(),
+	};
+	(monitor.get_funding_txo().into_bitcoin_outpoint(), txout)
+}
+/// A commitment without payments that are worth an output, its child with two
+/// inputs and change, and a margin.
+const OWN_CLOSE_WEIGHT: u64 = 2_400;
+/// One payment that is worth an output: that output, the transaction that claims it
+/// with a coin and change, and a margin.
+const OWN_CLAIM_WEIGHT: u64 = 1_600;
 
 impl Node {
 	/// Current LDK cooperative-close fee estimates (minimum, normal), in sat/vB.
@@ -239,6 +305,35 @@ impl Node {
 				.to_sat_per_vb_ceil(),
 		)
 	}
+	/// Add confirmed coins that a restored wallet owned before this store existed.
+	/// For recovery on the owner's console only; see [`RestoredCoin`]. Returns the
+	/// wallet's tip: import again if it is above the height the coins were listed at.
+	pub fn import_restored_coins(
+		&self,
+		coins: &[RestoredCoin],
+		known: [Option<u32>; 2],
+	) -> Result<u32, NodeError> {
+		self.wallet.import_restored_coins(coins, known)
+	}
+
+	/// The first receive address of the wallet, also when it was used before. The next
+	/// new address is another one as soon as a scan has seen that, at any moment.
+	pub fn first_onchain_address(&self) -> Result<bitcoin::Address, NodeError> {
+		self.wallet.first_address()
+	}
+
+	/// The next sync of a restored wallet on Electrum or Esplora is the wide scan once
+	/// more. For a coin that came, after that scan, to an address that the wallet does
+	/// not watch: it is only found so. No effect without `Config::restored_wallet_gap`.
+	pub fn scan_restored_wallet_again(&self) {
+		self.node_metrics.write().unwrap().restored_wallet_scan_gap = None;
+	}
+
+	/// How far the first scan of the wallet is, for the owner to read.
+	pub fn first_scan_position(&self) -> FirstScanPosition {
+		self.wallet.first_scan_position()
+	}
+
 	/// Prepare a signed migration drain without reserving or broadcasting it.
 	/// Owner-console caller must hold the node lease and onchain_operation_lock.
 	/// Never use this with historical/restored channel state.
@@ -278,6 +373,12 @@ impl Node {
 	/// Wallet's current chain view; zero includes unknown and locally queued transactions.
 	pub fn move_home_confirmations(&self, txid: bitcoin::Txid) -> u32 {
 		self.wallet.move_home_confirmations(txid)
+	}
+
+	/// Another transaction that spends a coin of `tx`, and its confirmations: while it
+	/// stands, `tx` can never arrive. `None`: this wallet knows of none.
+	pub fn move_home_overtaken(&self, tx: &bitcoin::Transaction) -> Option<(bitcoin::Txid, u32)> {
+		self.wallet.move_home_overtaken(tx)
 	}
 
 	/// Shared gate for owner on-chain operations and asynchronous close fee bumps.
@@ -2164,6 +2265,105 @@ impl Node {
 		Ok((balances, pending_monitor_events))
 	}
 
+	/// See [`OwnCloses`].
+	pub fn move_home_own_closes(&self) -> Result<OwnCloses, Error> {
+		use lightning::chain::chaininterface::ConfirmationTarget as Target;
+		let channels = self.channel_manager.list_channels();
+		let rate = self.fee_estimator.estimate_fee_rate(Target::UrgentOnChainSweep.into());
+		let reserve =
+			self.config.anchor_channels_config.as_ref().map_or(0, |c| c.per_channel_reserve_sats);
+		let mut at_height: Option<u32> = None;
+		let mut waits = Vec::new();
+		let (mut fee_sats, mut keep_sats) = (0, 0);
+		for id in self.chain_monitor.list_monitors() {
+			let monitor =
+				self.chain_monitor.get_monitor(id).map_err(|_| Error::WalletOperationFailed)?;
+			let own = monitor.own_close();
+			if channels.iter().any(|c| c.channel_id == id) {
+				at_height = [at_height, own.at_height].into_iter().flatten().min();
+			}
+			let mut fee = 0;
+			if !own.in_a_block {
+				fee += self.own_close_fee(rate, OWN_CLOSE_WEIGHT, own.value_sats);
+				let (outpoint, txout) = funding_of(&monitor);
+				waits.push(OwnWait {
+					channel_id: id,
+					outpoint,
+					txout,
+					claim_before: own.claim_before,
+					commitments: own.commitments,
+				});
+			}
+			waits.extend(own.waiting_claims.into_iter().map(|(outpoint, txout, claim_before)| {
+				OwnWait { channel_id: id, outpoint, txout, claim_before, commitments: Vec::new() }
+			}));
+			if own.claims > 0 {
+				let weight = own.claims as u64 * OWN_CLAIM_WEIGHT;
+				fee += self.own_close_fee(rate, weight, own.claims_sats);
+			}
+			if fee > 0 {
+				fee_sats += fee;
+				keep_sats += fee.max(reserve);
+			}
+		}
+		let (arriving_sats, slow_sats) = self.wallet.arriving_sats(rate);
+		Ok(OwnCloses {
+			at_height,
+			waits,
+			fee_sats,
+			keep_sats,
+			fee_coins_sats: self.wallet.fee_coins_sats()?,
+			arriving_sats,
+			slow_sats,
+		})
+	}
+
+	/// What `wallet::bump` pays at most for a claim of `value_sats` at this rate. That is
+	/// the money of this node alone: in a commitment without the partner's own output.
+	fn own_close_fee(&self, rate: bitcoin::FeeRate, weight: u64, value_sats: u64) -> u64 {
+		let asked = u32::try_from(rate.to_sat_per_kwu()).unwrap_or(u32::MAX);
+		let rate = self.fee_estimator.bump_rate(asked, value_sats, weight);
+		(bitcoin::FeeRate::from_sat_per_kwu(rate.into()) * bitcoin::Weight::from_wu(weight)).to_sat()
+	}
+
+	/// See [`OwnClaims`].
+	pub fn move_home_own_claims(&self) -> Result<OwnClaims, Error> {
+		let open = self.channel_manager.list_channels();
+		let mut claims = OwnClaims::default();
+		for id in self.chain_monitor.list_monitors() {
+			let monitor =
+				self.chain_monitor.get_monitor(id).map_err(|_| Error::WalletOperationFailed)?;
+			if open.iter().any(|c| c.channel_id == id)
+				|| monitor.has_pending_events()
+				|| !monitor.get_claimable_balances().is_empty()
+			{
+				let (outpoint, txout) = funding_of(&monitor);
+				claims.channels.push((monitor.own_close().partner_pays_to, outpoint, txout));
+			}
+		}
+		for output in self.output_sweeper.tracked_spendable_outputs() {
+			let in_a_block = matches!(
+				output.status,
+				lightning::util::sweep::OutputSpendStatus::PendingThresholdConfirmations { .. }
+			);
+			if !in_a_block {
+				let outpoint = output.descriptor.spendable_outpoint();
+				claims.outputs.push(outpoint.into_bitcoin_outpoint());
+			}
+		}
+		Ok(claims)
+	}
+
+	/// Transactions known to this wallet that spend one of `coins`.
+	pub fn move_home_spends(&self, coins: &[bitcoin::OutPoint]) -> Vec<(bitcoin::OutPoint, bitcoin::Txid)> {
+		self.wallet.spends_of(coins)
+	}
+
+	/// So many receive and change addresses this wallet has given out. It watches those.
+	pub fn move_home_addresses(&self) -> [u32; 2] {
+		self.wallet.addresses_given_out()
+	}
+
 	/// Retrieves all payments that match the given predicate.
 	///
 	/// For example, you could retrieve all stored outbound payments as follows:
@@ -2344,9 +2544,29 @@ pub(crate) struct NodeMetrics {
 	latest_pathfinding_scores_sync_timestamp: Option<u64>,
 	latest_node_announcement_broadcast_timestamp: Option<u64>,
 	latest_channel_monitor_archival_height: Option<u32>,
+	// BitSov: the gap that the finished first scan of a restored wallet had.
+	restored_wallet_scan_gap: Option<u64>,
 }
 
 impl NodeMetrics {
+	/// Whether the wallet has been scanned as `config` wants it, so that a sync may
+	/// ask only for addresses in use. The time stamp alone does not say so for a
+	/// restored wallet: a sync from bitcoind sets it too, and so did releases that
+	/// scanned with the ordinary gap.
+	fn wallet_scanned(&self, config: &Config) -> bool {
+		self.latest_onchain_wallet_sync_timestamp.is_some()
+			&& config.restored_wallet_gap.is_none_or(|wanted| {
+				self.restored_wallet_scan_gap.is_some_and(|done| done >= wanted as u64)
+			})
+	}
+	/// A sync has been applied and persisted. Saved together, so a scan that ended
+	/// early is not taken for one that was finished.
+	fn record_wallet_sync(&mut self, config: &Config, timestamp: Option<u64>, scan: bool) {
+		self.latest_onchain_wallet_sync_timestamp = timestamp;
+		if scan {
+			self.restored_wallet_scan_gap = config.restored_wallet_gap.map(|gap| gap as u64);
+		}
+	}
 	fn record_lightning_sync(&mut self, height: u32, timestamp: Option<u64>) {
 		self.latest_lightning_wallet_sync_timestamp = timestamp;
 		self.latest_lightning_wallet_sync = timestamp.map(|time| (height, time));
@@ -2364,6 +2584,7 @@ impl Default for NodeMetrics {
 			latest_pathfinding_scores_sync_timestamp: None,
 			latest_node_announcement_broadcast_timestamp: None,
 			latest_channel_monitor_archival_height: None,
+			restored_wallet_scan_gap: None,
 		}
 	}
 }
@@ -2373,6 +2594,7 @@ impl_writeable_tlv_based!(NodeMetrics, {
 	(0, latest_lightning_wallet_sync_timestamp, option),
 	(1, latest_pathfinding_scores_sync_timestamp, option),
 	(2, latest_onchain_wallet_sync_timestamp, option),
+	(3, restored_wallet_scan_gap, option),
 	(4, latest_fee_rate_cache_update_timestamp, option),
 	(6, latest_rgs_snapshot_timestamp, option),
 	(8, latest_node_announcement_broadcast_timestamp, option),

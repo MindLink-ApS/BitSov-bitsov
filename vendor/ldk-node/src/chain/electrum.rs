@@ -25,7 +25,7 @@ use lightning_transaction_sync::ElectrumSyncClient;
 
 use super::{periodically_archive_fully_resolved_monitors, WalletSyncGuard, WalletSyncStatus};
 use crate::config::{
-	Config, ElectrumSyncConfig, BDK_CLIENT_STOP_GAP, BDK_WALLET_SYNC_TIMEOUT_SECS,
+	Config, ElectrumSyncConfig, BDK_WALLET_SYNC_TIMEOUT_SECS,
 	FEE_RATE_CACHE_UPDATE_TIMEOUT_SECS, LDK_WALLET_SYNC_TIMEOUT_SECS, TX_BROADCAST_TIMEOUT_SECS,
 };
 use crate::error::Error;
@@ -135,8 +135,7 @@ impl ElectrumChainSource {
 			};
 		// If this is our first sync, do a full scan with the configured gap limit.
 		// Otherwise just do an incremental sync.
-		let incremental_sync =
-			self.node_metrics.read().unwrap().latest_onchain_wallet_sync_timestamp.is_some();
+		let incremental_sync = self.node_metrics.read().unwrap().wallet_scanned(&self.config);
 
 		let apply_wallet_update =
 			|update_res: Result<BdkUpdate, Error>, now: Instant| match update_res {
@@ -152,8 +151,11 @@ impl ElectrumChainSource {
 							SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
 						{
 							let mut locked_node_metrics = self.node_metrics.write().unwrap();
-							locked_node_metrics.latest_onchain_wallet_sync_timestamp =
-								unix_time_secs_opt;
+							locked_node_metrics.record_wallet_sync(
+								&self.config,
+								unix_time_secs_opt,
+								!incremental_sync,
+							);
 							write_node_metrics(
 								&*locked_node_metrics,
 								Arc::clone(&self.kv_store),
@@ -498,16 +500,17 @@ impl ElectrumRuntimeClient {
 		let bdk_electrum_client = Arc::clone(&self.bdk_electrum_client);
 		bdk_electrum_client.populate_tx_cache(cached_txs);
 
+		let (gap, timeout_secs) = self.config.first_scan();
 		let spawn_fut = self.runtime.spawn_blocking(move || {
 			bdk_electrum_client.full_scan(
 				request,
-				BDK_CLIENT_STOP_GAP,
+				gap,
 				BDK_ELECTRUM_CLIENT_BATCH_SIZE,
 				true,
 			)
 		});
 		let wallet_sync_timeout_fut =
-			tokio::time::timeout(Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS), spawn_fut);
+			tokio::time::timeout(Duration::from_secs(timeout_secs), spawn_fut);
 
 		wallet_sync_timeout_fut
 			.await
