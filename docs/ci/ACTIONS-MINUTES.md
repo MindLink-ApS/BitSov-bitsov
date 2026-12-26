@@ -49,7 +49,7 @@ recompiled on every test. The job then deleted `libldk_node-*` before
 - Pull-request concurrency still cancels a superseded run. Pushes, tags, and
   merge-queue runs are not cancelled. Required CI does not subscribe to label
   events; adding or removing labels cannot replace a required check result.
-- Docs-only and `pm/**` changes skip the Rust jobs. `Frontend Build` has no
+- Docs-only changes skip the Rust jobs. `Frontend Build` has no
   `if` and always runs, so a pull request still reports a completed check.
   Workflow-level `paths-ignore` is not used on `pull_request` (a skipped
   workflow never reports, and required checks stay pending).
@@ -100,7 +100,7 @@ Rust job.
 Per ordinary code pull request (lockfile unchanged): about **28 → 19** in CI,
 and **2 → 0** for PostgreSQL when that workflow used to run. About **9–11
 minutes saved per pull request**. A Dependabot pull request still runs Cargo
-Audit. A docs-only or `pm/`-only pull request stays near 4 minutes.
+Audit. A docs-only pull request stays near 4 minutes.
 
 Add `full-ci` to a non-draft pull request to run PostgreSQL and the separate
 `Full CI Cargo Audit (optional)` check before merge. These optional workflows
