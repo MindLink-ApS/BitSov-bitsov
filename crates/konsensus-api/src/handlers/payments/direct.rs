@@ -577,6 +577,7 @@ pub(super) async fn link_old_payments(state: &AppState, service: &PairingService
     }
     for ((client_id, payment_ids, recipient, reserved), reservations) in alike {
         let mut rows = Vec::new();
+        let mut unreadable = false;
         for id in payment_ids.iter().filter_map(|id| id.strip_prefix("request:")) {
             for route in ["pay", "keysend"] {
                 let key = Caller::Client(client_id.clone()).key(route, id);
@@ -590,14 +591,20 @@ pub(super) async fn link_old_payments(state: &AppState, service: &PairingService
                         }
                     }
                     Ok(None) => {}
-                    Err(error) if error.is_damaged_row() => tracing::warn!(operation_id = %key, %error, "payment record unreadable"),
+                    Err(error) if error.is_damaged_row() => {
+                        unreadable = true;
+                        tracing::warn!(operation_id = %key, %error, "payment record unreadable");
+                    }
                     // The database did not answer. Looked for again in the next pass.
                     Err(error) => return tracing::warn!(%error, "old payments not looked up yet"),
                 }
             }
         }
+        // What is held can be for the one that nobody can read, not for one that failed.
+        rows.retain(|(end, _)| !unreadable || *end != Old::Failed);
         // Those that are not over are what is held, then what cost something. What
         // failed comes last: a budget forgets no id, also not of what failed at once.
+        // Which of two like holds gets which record is all one: they are the same money.
         rows.sort_by_key(|(end, row)| (*end, std::cmp::Reverse(row.created_at)));
         if rows.iter().filter(|(end, _)| *end == Old::Open).count() > reservations.len() {
             continue;

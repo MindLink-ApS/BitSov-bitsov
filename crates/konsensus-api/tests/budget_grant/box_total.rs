@@ -371,6 +371,56 @@ async fn slow_payments_of_an_earlier_version_end_after_the_update() {
     }
 }
 
+/// Of two like payments of an earlier version one failed and one is on its way: just
+/// that much stays held, also if only the second was still reserved. If nobody can read
+/// the record of the second, the failure of the first frees nothing.
+#[tokio::test]
+async fn a_failed_payment_does_not_free_a_like_one_that_is_on_its_way() {
+    for (both_reserved, damaged) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!("both reserved: {both_reserved}, second damaged: {damaged}");
+        let sqlite = konsensus_storage::SqliteStorage::in_memory().await.unwrap();
+        let pool = sqlite.pool().clone();
+        let sealed = konsensus_storage::EncryptedStorage::new(sqlite, &[7; 32]);
+        let mut fx = fixture().await;
+        fx.state = Arc::new(AppState { storage: Arc::new(sealed), ..(*fx.state).clone() });
+        let bounds = konsensus_api::spend_budget::SpendBounds::from_sats(None, None, None, Some(2_500)).unwrap();
+        super::spend_bounds::restart_with(&mut fx, bounds);
+        let mut terms = GrantTerms::new(10_000_000);
+        terms.breakers.max_msat_per_10_minutes = 10_000_000;
+        let app = fx.grant(None, terms).await;
+        fx.wallet.set(UNKNOWN);
+        // Made once: an invoice names the second it was made in.
+        let requests = [slow_invoice(1), slow_invoice(2)];
+        for request in &requests {
+            fx.call("POST", "/api/v1/payments/pay", Some(request.clone()), Some(&app)).await;
+        }
+        assert_eq!((fx.wallet.money(), held(&fx)), (2, 2), "{case}");
+        let both = store(&fx);
+        fx.wallet.set(FAILED);
+        let told = fx.call("POST", "/api/v1/payments/pay", Some(requests[0].clone()), Some(&app)).await;
+        fx.wallet.set(UNKNOWN);
+        assert_eq!(held(&fx), 1, "{case}: {told:?}");
+        let before = if both_reserved { both } else { store(&fx) };
+        if damaged {
+            let changed = sqlx::query("UPDATE channel_open_operations SET request = X'00' WHERE operation_id LIKE 'pay:%:slow-2'")
+                .execute(&pool).await.unwrap().rows_affected();
+            assert_eq!(changed, 1, "{case}");
+        }
+        as_an_earlier_version_wrote(&mut fx, before, false);
+        let left = if both_reserved && damaged { 2 } else { 1 };
+        for _ in 0..2 {
+            sweep(&fx).await;
+            assert_eq!((day_used(&fx), held(&fx)), (left as u64 * (700_000 + FEE), left), "{case}");
+        }
+        if !damaged {
+            fx.wallet.set(SETTLE);
+            sweep(&fx).await;
+            assert_eq!((day_used(&fx), held(&fx)), (700_000, 0), "{case}");
+        }
+        assert_eq!(fx.wallet.money(), 2, "{case}: nothing is sent again");
+    }
+}
+
 /// What no record names, and a keysend whose answer an earlier version lost, take
 /// room in the box until they can no longer be on their way. Their budget keeps
 /// them as spent. A like payment that failed says nothing about a lost one.
