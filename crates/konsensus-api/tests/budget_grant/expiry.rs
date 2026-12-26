@@ -289,9 +289,10 @@ async fn expiry_offline_restart_purges_before_any_api_access() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["grant"], Value::Null, "{body}");
-    // Next to it, only the box's spend bounds, the same for every client.
-    assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
-    assert!(body["spend_bounds"].is_object(), "{body}");
+    // Next to it, only the box's spend bounds and what is left of them, the
+    // same for every client.
+    assert_eq!(body.as_object().unwrap().len(), 3, "{body}");
+    assert!(body["spend_bounds"].is_object() && body["box_room"].is_object(), "{body}");
     assert_eq!(fx.compose(&read).await.0, StatusCode::FORBIDDEN);
     assert_eq!(fx.wallet.money(), 0);
 }

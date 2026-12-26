@@ -5,7 +5,7 @@ use super::*;
 use konsensus_api::spend_budget::{SpendBounds, SPEND_BOUNDS_CAPABILITY};
 
 /// The fixture node, restarted with `[spend]` bounds.
-fn restart_with(fx: &mut Fx, bounds: SpendBounds) {
+pub(super) fn restart_with(fx: &mut Fx, bounds: SpendBounds) {
     let fingerprint = fx.service.bound_fingerprint();
     fx.service = Arc::new(
         PairingService::open(fx.tmp.path(), fingerprint, true)

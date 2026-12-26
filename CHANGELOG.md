@@ -5,6 +5,34 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- **One spending limit for the whole box.** What may leave a box in ten minutes,
+  a day and a week (`[spend]`, by default 1,000, 2,500 and 17,500 sats) now holds
+  for all paired apps together and for every kind of spending: messages, calls,
+  invoices, console and device-approved budgets, holds included. Before, each
+  paired app had limits of its own, so two apps could together spend twice as
+  much. A refusal says `box_limit_10_minutes`, `box_limit_daily` or
+  `box_limit_weekly`, and in `held_msat` how much unfinished payments and calls hold of
+  it, which comes back when they end and not with time. A console grant or a `pair-ticket --allow` window above
+  these amounts now stops at them; raise `[spend]` if that is too little. An
+  approved invoice payment that is still on its way counts too. The owner's own
+  key at the terminal is not limited by this, as before. No migration. See "One
+  total for the box" in `docs/SPEND_BUDGET_GRANTS.md`.
+- A payment through `/payments/pay` or `/payments/keysend` that took longer than
+  three seconds kept its money reserved for good, also after the box had learned
+  how it ended. The budget and the box's total now learn it in the same step, by
+  themselves, also after a restart. Payments an earlier version left reserved are
+  found in the box's records after the update and end the same way. Where there is no
+  such record, and for a second try of a failed invoice whose answer was lost, the
+  payment is over after 2,016 blocks and eight days: it then no longer takes room in
+  the box's total and stays spent in its own budget. A keysend of this version whose
+  answer was lost stays reserved, as before.
+- `GET /api/v1/pair/grant` reports what the box may still spend over all its apps
+  as `box_room` (ten minutes, day and week, msat, and in `held_msat` what is held by
+  payments and calls that are not finished), and `GET /api/v1/pair` beside
+  what each app has left of its own. Advertised as `box_spend_total_v1`.
+- A spend grant approved on an owner device is held to the `[spend]` amounts, as
+  a weekly budget is: at most the daily bound in all and the per-payment bound a
+  payment. Before, only its breakers were.
 - Looking up what became of approved payments no longer holds up message recovery
   or a new payment when there are many of them and the wallet answers slowly: at
   most 20 seconds at a time, one after the other, and each gets its turn.

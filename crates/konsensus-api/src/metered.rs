@@ -323,6 +323,7 @@ impl MeteredSpend {
         charges: Vec<Charge>,
         payment_hash: Option<&str>,
         request_id: Option<&str>,
+        operation: crate::spend_budget::OperationReservationLink,
     ) -> Result<Debit, ApiError> {
         let mut ids = Vec::new();
         if let Some(id) = request_id {
@@ -345,7 +346,7 @@ impl MeteredSpend {
             .as_ref()
             .ok_or(ApiError::BudgetExceeded(BudgetRefusal::NoGrant))?;
         let reservation = service
-            .reserve_payment(client_id, *epoch, charges, ids)
+            .reserve_direct_payment(client_id, *epoch, charges, ids, Some(operation))
             .map_err(ApiError::BudgetExceeded)?;
         Ok(Debit::reserved(Arc::clone(service), reservation))
     }

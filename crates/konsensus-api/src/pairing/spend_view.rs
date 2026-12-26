@@ -10,7 +10,7 @@
 use serde::Serialize;
 
 use super::{Inner, ListViewer, PairingService, CALL_CONTINUITY_MAX_SECS};
-use crate::spend_budget::GrantBudget;
+use crate::spend_budget::{BoxRoom, GrantBudget};
 
 const DAY_SECS: i64 = 24 * 60 * 60;
 
@@ -40,6 +40,9 @@ pub struct SpendView {
     /// `remaining_msat` and `held_msat` are exactly the sums of these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<SpendPart>,
+    /// What the whole box may still spend, over all its paired apps. Where it
+    /// is less than `remaining_msat`, it is what holds this pairing back.
+    pub box_room: BoxRoom,
 }
 
 /// Where a part of the spend comes from.
@@ -176,6 +179,7 @@ impl PairingService {
             continues_call_until: until,
             allowance,
             parts,
+            box_room: self.box_room_in(&inner.file, now),
         })
     }
 

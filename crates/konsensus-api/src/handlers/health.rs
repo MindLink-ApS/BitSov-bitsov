@@ -532,6 +532,7 @@ async fn build_status(
                 konsensus_message::wire::CALL_MEDIA_CAPABILITY,
                 crate::calls::CALL_HOLD_RENEW_CAPABILITY,
                 crate::spend_budget::SPEND_BOUNDS_CAPABILITY,
+                crate::spend_budget::BOX_TOTAL_CAPABILITY,
             ];
             if state.starter.config.enabled {
                 capabilities.push("starter_channel_request_v1");

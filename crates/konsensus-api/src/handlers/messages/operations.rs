@@ -2343,7 +2343,7 @@ const NOBODY_CAN_TELL: &str = "nobody can tell any more whether this payment arr
 
 /// The payment of `op`'s message, or of its re-admission, is over and nobody can tell
 /// how ([`once::Told::Unknown`]). It may have been paid: the budget that holds money
-/// for it counts all of that as spent.
+/// for it counts all of that as spent, and the box's total lets go of it.
 fn end_as_unknown(state: &AppState, op: &mut OutboxOperation, readmission: bool) {
     op.last_error = Some(NOBODY_CAN_TELL.into());
     let Some(service) = &state.pairing else { return };

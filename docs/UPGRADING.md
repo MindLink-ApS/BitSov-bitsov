@@ -43,7 +43,9 @@ newer node") instead of forgetting them. Do not restore an older
 
 **New setting: `[spend]`** (#819). Optional; it raises, within hard maximums,
 what an owner device may approve. Without it a box keeps 2,500 sats per payment,
-1,000 in ten minutes, 2,500 a day and 17,500 a week. See
+1,000 in ten minutes, 2,500 a day and 17,500 a week. The last three hold for all
+paired apps together; what the owner pays at the terminal, with the owner's own key,
+neither counts nor is stopped. See
 [spend bounds](SPEND_BUDGET_GRANTS.md#spend-bounds-spend). An rc27 binary refuses
 a config that has the section, so remove it before any rc27 binary reads the
 config; a weekly budget approved above the defaults then authorizes nothing

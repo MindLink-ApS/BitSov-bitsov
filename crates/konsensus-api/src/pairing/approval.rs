@@ -81,11 +81,12 @@ pub enum ApprovalRequest {
     BreakerReset {},
     /// A messaging budget. Explicit payments require separate owner approval.
     SpendGrant {
-        /// Total budget in millisatoshis.
+        /// Total budget in millisatoshis, at most the box's daily bound.
         budget_msat: u64,
         /// Most one payment may carry, msat, as the owner approves it: at
-        /// most the budget, which is also the default. Messages and every
-        /// other non-call payment are further held to the messaging cap.
+        /// most the budget and the box's per-payment bound, whichever is
+        /// lower, which is also the default. Messages and every other
+        /// non-call payment are further held to the messaging cap.
         #[serde(default)]
         per_call_max_msat: Option<u64>,
         /// Window from approval, bounded by the console's limits.
@@ -259,7 +260,27 @@ impl ApprovalRequest {
             window_secs: i64::from(days) * 86_400,
         })
     }
-    /// Device-approved spend grants carry the node's `[spend]` breakers.
+    /// A spend grant's numbers must lie within the node's `[spend]` amounts, as
+    /// a weekly budget's do: at most one day's money, since it lasts at most a
+    /// day, and at most the per-payment bound a payment. Asked for and signed
+    /// that way, so nobody approves a number the box then does not honour.
+    fn spend_terms_within(&self, bounds: &SpendBounds) -> Result<GrantTerms, PairingError> {
+        let terms = self.spend_terms(bounds)?;
+        let max_budget = bounds.daily_msat();
+        if terms.budget_msat > max_budget {
+            return Err(PairingError::Malformed(format!("the budget must be 1 to {max_budget} msat")));
+        }
+        let max_per_call = bounds.per_payment_msat(terms.budget_msat);
+        if terms.per_call_max_msat > max_per_call {
+            return Err(PairingError::Malformed(format!(
+                "the per-call cap must be 1 to {max_per_call} msat (at most the budget)"
+            )));
+        }
+        Ok(terms)
+    }
+    /// The terms as they are written, with the node's `[spend]` breakers.
+    /// Whether they are within its amounts is asked before anybody signs
+    /// ([`Self::spend_terms_within`]).
     fn spend_terms(&self, bounds: &SpendBounds) -> Result<GrantTerms, PairingError> {
         let Self::SpendGrant {
             budget_msat,
@@ -308,9 +329,16 @@ impl ApprovalRequest {
                 .filter(|r| r.len() == 64)
                 .ok_or_else(|| PairingError::Malformed("recipient must be a node id".into()))?;
         }
+        // Present and sign the real per-payment value, defaulting to the most
+        // the budget and the node's bounds allow, so the receipt and the grant
+        // carry exactly what the owner approved. The messaging cap is applied
+        // when spending, not stored.
+        if let Self::SpendGrant { budget_msat, per_call_max_msat, .. } = &mut self {
+            per_call_max_msat.get_or_insert(bounds.per_payment_msat(*budget_msat));
+        }
         match &self {
             Self::SpendGrant { .. } => {
-                self.spend_terms(bounds)?;
+                self.spend_terms_within(bounds)?;
             }
             Self::WeeklyBudget { .. } => {
                 // Present and sign every number the node will enforce.
@@ -336,17 +364,6 @@ impl ApprovalRequest {
                 ))
             }
             _ => {}
-        }
-        // Present and sign the real per-payment value, defaulting to the
-        // budget, so the receipt and the grant carry exactly what the owner
-        // approved. The messaging cap is applied when spending, not stored.
-        if let Self::SpendGrant {
-            budget_msat,
-            per_call_max_msat,
-            ..
-        } = &mut self
-        {
-            *per_call_max_msat = Some(per_call_max_msat.unwrap_or(*budget_msat));
         }
         Ok(self)
     }
@@ -805,8 +822,10 @@ impl ApprovalReceipt {
                 .is_some_and(|actual| actual <= cap)
         });
         grant.granted_at.checked_add(terms.ttl_secs) == Some(grant.expires_at)
-            && budget.budget_msat == terms.budget_msat
-            && budget.per_call_max_msat == terms.per_call_max_msat
+            // Equal, or lowered to the bounds of a later start
+            // (`GrantBudget::lower_to`). Never more than was signed.
+            && budget.budget_msat <= terms.budget_msat
+            && budget.per_call_max_msat <= terms.per_call_max_msat
             && service.spend_bounds().breakers_allowed(&budget.breakers)
             && budget.payee_allowlist == terms.payee_allowlist
             && !budget.allow_liquidity_fees
@@ -843,7 +862,8 @@ impl PairingService {
     /// that device is no longer the box's only owner device, or while an
     /// owner key change cools down: the budget stops opening windows then
     /// (see [`ApprovalReceipt::verifies_weekly`]), and the window it already
-    /// opened stops paying with the same store write.
+    /// opened stops paying with the same store write. A payment already on its
+    /// way still settles there, once, for what it cost.
     pub(super) fn end_unbacked_self_approved_windows(&self, file: &mut super::PairingFile, now: i64) {
         // A start that cannot check owner devices leaves them as they are.
         if self.owner_approval_key.is_none() || self.device_authority_off.is_some() {
@@ -864,9 +884,12 @@ impl PairingService {
             })
             .collect();
         for grant in file.grants.iter_mut().filter(|g| ended.contains(&g.op_id)) {
-            if let Some(budget) = grant.budget.take() {
-                file.box_spend.close(&grant.op_id, &budget, now);
+            // The budget keeps counting this window in full.
+            if let Some(allowance) = file.allowances.get_mut(&grant.client_id) {
+                allowance.end_window(&grant.op_id, now, None);
             }
+            grant.end_keeping_in_flight(now, &mut file.box_spend);
+            grant.ended = Some(super::GrantEnd::Revoked);
         }
     }
     /// Whether `client` at `epoch` holds the box's only owner device key.
@@ -1336,7 +1359,7 @@ impl PairingService {
                 }
             }
             ApprovalRequest::SpendGrant { .. } => {
-                let terms = op.request.spend_terms(&self.spend_bounds())?;
+                let terms = op.request.spend_terms_within(&self.spend_bounds())?;
                 let budget = GrantBudget::from_terms(&terms);
                 let mut grant = SpendGrant {
                     op_id: op.op_id.clone(),

@@ -83,6 +83,12 @@ pub struct MessageRuntime {
     /// Held while approved payments are looked up one after the other: the
     /// operation whose turn was last.
     pub(crate) payment_look_ups: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// Whether this run has looked for the ledger rows of payments that an earlier
+    /// version reserved money for without naming them.
+    pub(crate) old_payments_linked: std::sync::atomic::AtomicBool,
+    /// Direct payments this run is making now, by ledger key, and how many requests
+    /// for each: only the task that makes one says how it ended.
+    pub(crate) direct_running: Mutex<HashMap<String, usize>>,
     /// Held while an invoice is looked for in the box's records and claimed, so
     /// two payments of one invoice cannot both pass (`payments::once`).
     pub(crate) invoice_claims: tokio::sync::Mutex<()>,
