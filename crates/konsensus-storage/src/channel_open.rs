@@ -83,8 +83,8 @@ pub struct DirectPayments {
 
 /// What the ids begin with that the box itself gives, in the order of the index. Each ends
 /// with a colon, and what follows it is before the same with a semicolon.
-pub(crate) const KINDS: [&str; 8] =
-    ["beside:", "invoice:", "invoices:", "pay:", "pay_approved:", "retired:", "send-onchain:", "try:"];
+pub(crate) const KINDS: [&str; 9] =
+    ["beside:", "invoice:", "invoices:", "keysend:", "pay:", "pay_approved:", "retired:", "send-onchain:", "try:"];
 
 /// The condition for [`DirectPayments::others`]: the gaps between the kinds, so that no
 /// row of a kind is read for it.
