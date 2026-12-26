@@ -252,7 +252,7 @@ async fn a_row_of_no_known_kind_is_told_of() {
         let sqlite = SqliteStorage::in_memory().await.unwrap();
         let pool = sqlite.pool().clone();
         let db: Box<dyn Storage> = if sealed { Box::new(EncryptedStorage::new(sqlite, &[7; 32])) } else { Box::new(sqlite) };
-        let ids = ["a-channel", "beside:invoice:a", "invoice:a", "invoices:read", "pay:owner:a", "pay:owner:b",
+        let ids = ["a-channel", "beside:invoice:a", "invoice:a", "invoices:read", "keysend:owner:a", "pay:owner:a", "pay:owner:b",
             "pay_approved:a", "retired:1:pay:owner:c", "send-onchain:a", "try:a"];
         for id in ids {
             let op = ChannelOpenOperation::pending(id.into(), "digest".into(), b"{}".to_vec());
