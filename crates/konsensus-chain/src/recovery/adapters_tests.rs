@@ -184,6 +184,20 @@ async fn core_scan_excludes_mempool_spends_and_rejects_changed_prevouts() {
         "{error}"
     );
     assert_eq!(chain.scan(&keys.scripts()[..1]).await.unwrap(), outputs);
+    // One that is on its way out is not money of this box any more, so its block is
+    // not missed. It is again when that transaction is gone.
+    spent.store(true, Ordering::SeqCst);
+    let coins = chain
+        .wallet_coins(&keys.scripts()[..1], None)
+        .await
+        .unwrap();
+    assert!(coins.coins.is_empty());
+    assert_eq!(coins.used.len(), 1, "its address is not given out again");
+    spent.store(false, Ordering::SeqCst);
+    assert!(chain
+        .wallet_coins(&keys.scripts()[..1], Some(coins))
+        .await
+        .is_err());
     pruned.store(false, Ordering::SeqCst);
     spent.store(true, Ordering::SeqCst);
     assert!(chain.scan(&keys.scripts()[..1]).await.unwrap().is_empty());

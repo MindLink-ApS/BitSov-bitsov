@@ -89,8 +89,11 @@ impl BitcoindProvider {
             .await?;
         let info = self.call("getblockchaininfo", json!([])).await?;
         let kept = info["pruneheight"].as_u64().unwrap_or(0);
-        let total: u64 = state.found.values().map(|c| c.txout.value.to_sat()).sum();
-        let unread = state.found.values().filter(|coin| coin.mined.is_none());
+        // One that an unconfirmed transaction spends is not shown, so its block is not
+        // needed. If that transaction goes away again, the next answer reads it.
+        let stays = state.found.iter().filter(|(at, _)| !leaving.contains(at));
+        let total: u64 = stays.clone().map(|(_, c)| c.txout.value.to_sat()).sum();
+        let unread = stays.map(|(_, c)| c).filter(|c| c.mined.is_none());
         if let Some(oldest) = unread.map(|coin| coin.height).min() {
             if u64::from(oldest) < kept {
                 return Err(ChainError::NotAvailable(format!(
@@ -99,7 +102,7 @@ impl BitcoindProvider {
             }
         }
         for (outpoint, coin) in &mut state.found {
-            if coin.mined.is_some() {
+            if coin.mined.is_some() || leaving.contains(outpoint) {
                 continue;
             }
             let hash = self.call("getblockhash", json!([coin.height])).await?;
