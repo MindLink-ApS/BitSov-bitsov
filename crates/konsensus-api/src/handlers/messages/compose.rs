@@ -3618,6 +3618,17 @@ pub(super) async fn clear_undispatched_admission(state: &AppState, peer_id: &Nod
     Ok(cleared)
 }
 
+/// Take back what stands for an admission that was proven not to be sent. Its invoice is
+/// let go only after this: while the guard stands, a payment of the invoice by anybody
+/// else would count as the admission.
+async fn admission_not_sent(state: &AppState, peer_id: &NodeId, hash: &str, charge: &FirstContactCharge) -> Result<(), ApiError> {
+    super::admission_journal::mark_undispatched(state, peer_id, hash)?;
+    if let Some(operation) = &charge.operation { operation.admission_not_dispatched().await?; }
+    super::admission_journal::clear_failed(state, peer_id)?;
+    lock_admission_ledger(state).clear_tracked(peer_id, hash);
+    Ok(())
+}
+
 async fn recover_admission_attempt(state: &AppState, peer_id: &NodeId) -> Result<(), ApiError> {
     if let Some(attempt) = super::admission_journal::load(state, peer_id)? {
         clear_undispatched_admission(state, peer_id, &attempt.payment_hash).await?;
@@ -4163,13 +4174,10 @@ async fn first_contact_admission_at(
     // while the journal was written backs out exactly like a wallet refusal.
     let tip_ready = tip.recheck(state).await;
     if state.transport.connected_since(peer_id).await != quote_generation || tip_ready.is_err() || paid_before.is_some() {
+        admission_not_sent(state, peer_id, &bolt11_payment_hash, charge).await?;
         if let Some(claim) = &mut claim {
             claim.release(state).await;
         }
-        super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
-        if let Some(operation) = &charge.operation { operation.admission_not_dispatched().await?; }
-        super::admission_journal::clear_failed(state, peer_id)?;
-        lock_admission_ledger(state).clear_tracked(peer_id, &bolt11_payment_hash);
         if let Some(r) = readmit.as_ref().and_then(|r| r.reserved.as_ref()) {
             r.released(&peer_id.to_hex());
         }
@@ -4180,8 +4188,14 @@ async fn first_contact_admission_at(
     attempt.dispatch_started = true;
     attempt.previous_attempt = None;
     if let Err(error) = super::admission_journal::save(state, peer_id, &attempt) {
+        // Backed out like the above. If that cannot be written either, the admission
+        // stands as perhaps sent, and so its invoice stays claimed.
+        admission_not_sent(state, peer_id, &bolt11_payment_hash, charge).await?;
         if let Some(claim) = &mut claim {
             claim.release(state).await;
+        }
+        if let Some(r) = readmit.as_ref().and_then(|r| r.reserved.as_ref()) {
+            r.released(&peer_id.to_hex());
         }
         return Err(error);
     }
@@ -4206,11 +4220,8 @@ async fn first_contact_admission_at(
     let dispatched = match debit.dispatch(pay_admission_invoice(state, peer_id, &response.bolt11, admission_fee_ceiling, &tip, asked)).await {
         Ok(result) => result,
         Err(error @ ApiError::BudgetExceeded(_)) => {
-            super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
+            admission_not_sent(state, peer_id, &bolt11_payment_hash, charge).await?;
             if let Some(claim) = &mut claim { claim.release(state).await; }
-            if let Some(operation) = &charge.operation { operation.admission_not_dispatched().await?; }
-            super::admission_journal::clear_failed(state, peer_id)?;
-            lock_admission_ledger(state).clear_tracked(peer_id, &bolt11_payment_hash);
             charge.reserved_msat = 0;
             return Err(error);
         }
@@ -4222,20 +4233,14 @@ async fn first_contact_admission_at(
     let details = match dispatched {
         Ok(details) => details,
         Err(LightningError::NotReady) => {
-            super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
+            admission_not_sent(state, peer_id, &bolt11_payment_hash, charge).await?;
             if let Some(claim) = &mut claim { claim.refused(state).await; }
-            if let Some(operation) = &charge.operation { operation.admission_not_dispatched().await?; }
-            super::admission_journal::clear_failed(state, peer_id)?;
-            lock_admission_ledger(state).clear_tracked(peer_id, &bolt11_payment_hash);
             charge.reserved_msat = 0;
             return Err(ApiError::NotReady);
         }
         Err(LightningError::PaymentNotDispatched(reason)) => {
-            super::admission_journal::mark_undispatched(state, peer_id, &bolt11_payment_hash)?;
+            admission_not_sent(state, peer_id, &bolt11_payment_hash, charge).await?;
             if let Some(claim) = &mut claim { claim.refused(state).await; }
-            if let Some(operation) = &charge.operation { operation.admission_not_dispatched().await?; }
-            super::admission_journal::clear_failed(state, peer_id)?;
-            lock_admission_ledger(state).clear_tracked(peer_id, &bolt11_payment_hash);
             charge.reserved_msat = 0;
             return Err(match invoice_binding_error(&reason, "admission invoice payee does not match recipient") {
                 Some(refused) => refused,

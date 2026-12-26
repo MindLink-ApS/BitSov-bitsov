@@ -76,6 +76,10 @@ struct Wallet {
     invoices: AtomicUsize,
     /// Principal that actually left (settled or unknown after dispatch).
     left_msat: AtomicU64,
+    /// The wallet does not answer what became of a payment.
+    status_fails: AtomicBool,
+    /// Made when the wallet is asked for a payment.
+    on_status: std::sync::Mutex<Option<std::path::PathBuf>>,
 }
 
 impl Wallet {
@@ -253,6 +257,12 @@ impl LightningProvider for Wallet {
         self.outcome(amount).await
     }
     async fn get_payment_status(&self, hash: &str) -> Result<PaymentDetails, LightningError> {
+        if self.status_fails.load(Ordering::SeqCst) {
+            return Err(LightningError::Connection("no answer".into()));
+        }
+        if let Some(dir) = self.on_status.lock().unwrap().as_ref() {
+            let _ = std::fs::create_dir(dir);
+        }
         let amount = self.outgoing.lock().unwrap().get(hash).copied();
         if let Some(amount_msat) = amount {
             return Ok(PaymentDetails {

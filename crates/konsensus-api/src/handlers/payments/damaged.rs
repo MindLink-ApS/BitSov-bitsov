@@ -7,7 +7,7 @@
 //! a note takes its place, so that a repeat of that request is not a new payment. A row
 //! that cannot be moved stays where it is, with a note of its own.
 use super::once;
-use konsensus_storage::channel_open::{CHANNEL_OPEN_OPENED, NOT_TEXT, PLACE};
+use konsensus_storage::channel_open::CHANNEL_OPEN_OPENED;
 use konsensus_storage::{ChannelOpenOperation, Storage, StorageError};
 
 /// What is left of a damaged payment record.
@@ -110,7 +110,8 @@ pub async fn retire(storage: &dyn Storage, me: &str, operation_id: &str) -> Resu
     note.created_at = damaged.created_at.unwrap_or(note.created_at);
     // A row whose id is damaged itself, or not known, cannot be found by it, and is left
     // where it is.
-    if !operation_id.starts_with(NOT_TEXT) && !operation_id.starts_with(PLACE) {
+    // Nor would a note under an id that is no payment's be found.
+    if super::direct::is_key(operation_id) {
         match storage.retire_channel_open_operation(&kept_as(&note), &note).await {
             // It lies on a part of the disk that cannot be changed either.
             Err(error) if error.is_damaged_page() => {}

@@ -717,15 +717,11 @@ pub(crate) async fn approve_owner(
     // The box could not look, which says nothing of this invoice: the candidate waits
     // for another approval, as if there had been none.
     if let Some(error) = paid_before.take_if(|error| !super::payments::once::is_used(error)) {
+        waits_again(&state, &body.intro_id).await?;
+        debit.released(&candidate.newcomer_ln);
         if let Some(claim) = &mut claim {
             claim.release(&state).await;
         }
-        debit.released(&candidate.newcomer_ln);
-        with_ledger(&state, |ledger, _now| {
-            let kit = ledger.kit_mut(&body.intro_id)?;
-            (kit.state, kit.approved_at, kit.reserved_msat, kit.grant_reservation) = (KitState::Candidate, None, 0, None);
-            Ok(())
-        }).await?;
         return Err(error);
     }
     let looked_up = state.lightning.get_payment_status(&candidate.payment_hash).await;
@@ -740,6 +736,10 @@ pub(crate) async fn approve_owner(
                 Ok(())
             }).await;
             if let Err(error) = marked {
+                // If this cannot be written either, the gift stands as being paid, and
+                // so its invoice stays claimed.
+                waits_again(&state, &body.intro_id).await?;
+                debit.released(&candidate.newcomer_ln);
                 if let Some(claim) = &mut claim {
                     claim.release(&state).await;
                 }
@@ -802,6 +802,18 @@ pub(crate) async fn approve_owner(
         fee_paid_msat: outcome.fee_paid_msat,
         payment_hash: candidate.payment_hash,
     }))
+}
+
+/// Nothing was sent: the candidate waits for another approval. Its invoice is let go
+/// only after this. While the kit stands as being paid, a payment of the invoice by
+/// anybody else would count as the gift.
+async fn waits_again(state: &AppState, intro_id: &str) -> Result<(), ApiError> {
+    with_ledger(state, |ledger, _now| {
+        let kit = ledger.kit_mut(intro_id)?;
+        (kit.state, kit.approved_at, kit.reserved_msat, kit.grant_reservation) = (KitState::Candidate, None, 0, None);
+        kit.fresh_payment_hash = false;
+        Ok(())
+    }).await
 }
 
 /// Only the outgoing record for the exact approved operation may release a

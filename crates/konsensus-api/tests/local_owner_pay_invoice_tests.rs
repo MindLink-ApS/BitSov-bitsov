@@ -38,6 +38,8 @@ struct Tip {
     tip_made: Arc<AtomicU64>,
     /// What is said of one block instead: height, time, and another hash.
     odd: Arc<Mutex<Option<(u64, u64)>>>,
+    /// That is answered once only.
+    odd_once: Arc<std::sync::atomic::AtomicBool>,
     /// How long each read takes.
     slow_ms: Arc<AtomicU64>,
     /// Reads that began, and those that came to their end.
@@ -70,7 +72,11 @@ impl ChainProvider for Tip {
         if secs == 0 || height > tip {
             return Err(ChainError::Connection("not here".into()));
         }
-        if let Some((_, timestamp)) = self.odd.lock().unwrap().filter(|(odd, _)| *odd == height) {
+        let odd = self.odd.lock().unwrap().filter(|(odd, _)| *odd == height);
+        if let Some((_, timestamp)) = odd {
+            if self.odd_once.load(Ordering::SeqCst) {
+                *self.odd.lock().unwrap() = None;
+            }
             return Ok(BlockHeader { height, hash: "0dd".into(), timestamp, bits: 0 });
         }
         let timestamp = self.tip_made.load(Ordering::SeqCst) + (height - TIP) * secs;
@@ -1169,6 +1175,27 @@ async fn an_odd_or_replaced_block_does_not_end_the_wait() {
     assert_eq!(home.read(&op).await["status"], "unknown");
 }
 
+/// The newest block counts only once it was read a second time, like block 1,008: one odd
+/// answer ends nothing.
+#[tokio::test]
+async fn a_newest_block_that_was_replaced_does_not_end_the_wait() {
+    const ROUTE: u64 = 1_008;
+    let home = Home::new().await;
+    home.tip.block_secs.store(300, Ordering::SeqCst);
+    home.wallet.set(Mode::Held);
+    let (op, ..) = home.pay(PRICE, 5_000).await;
+    home.wallet.known.lock().unwrap().clear();
+    let made = seconds_now() - 30 * 86_400;
+    home.tip.tip_made.store(made, Ordering::SeqCst);
+    let height = TIP + 2 * ROUTE;
+    home.tip.store(height, Ordering::SeqCst);
+    // Read once with a time that lets the eight days be over.
+    *home.tip.odd.lock().unwrap() = Some((height, seconds_now()));
+    home.tip.odd_once.store(true, Ordering::SeqCst);
+    home.still_open(&op, "read once").await;
+    home.still_open(&op, "and as it is").await;
+}
+
 /// One invoice, one payment, by whatever route: what ended as unknown after an
 /// approval is not paid through `/payments/pay` either, also not by the owner's
 /// own key, and also when the record of the approval is gone. Told why.
@@ -1286,7 +1313,6 @@ async fn a_second_try_nobody_can_tell_the_end_of_ends_as_unknown() {
             let (router, path) = (common::test_router(state.clone()), path.clone());
             async move { local_owner::send(router, &owner, "GET", &path, json!(null)).await.1["status"].clone() }
         };
-        let said = |by_hash: &str| if names_failure { json!(by_hash) } else { json!(null) };
         if !height_kept {
             let storage = home.mac.state.storage.clone();
             let claim = storage.get_channel_open_operation(&format!("invoice:{hash}")).await.unwrap().unwrap();
@@ -1299,7 +1325,7 @@ async fn a_second_try_nobody_can_tell_the_end_of_ends_as_unknown() {
             home.tip.store(TIP + blocks, Ordering::SeqCst);
             let (status, body) = home.owner_pays(&invoice, "second").await;
             assert_eq!((status, &body["status"]), (StatusCode::ACCEPTED, &json!("in_flight")), "{blocks} blocks: {body}");
-            assert_eq!(shown(&home.mac.state, home.owner()).await, said("InFlight"), "{blocks} blocks");
+            assert_eq!(shown(&home.mac.state, home.owner()).await, json!("InFlight"), "{blocks} blocks");
         }
         // Enough blocks, but the wallet cannot answer.
         home.tip.store(TIP + 2_016, Ordering::SeqCst);
@@ -1309,7 +1335,7 @@ async fn a_second_try_nobody_can_tell_the_end_of_ends_as_unknown() {
         home.wallet.down.store(true, Ordering::SeqCst);
         assert_eq!(home.owner_pays(&invoice, "second").await.1["status"], "in_flight");
         home.wallet.down.store(false, Ordering::SeqCst);
-        assert_eq!(shown(&home.mac.state, home.owner()).await, said("Unknown"));
+        assert_eq!(shown(&home.mac.state, home.owner()).await, json!("Unknown"));
         // Written down: from then on no height is needed.
         let (status, body) = home.owner_pays(&invoice, "second").await;
         assert_eq!((status, &body["status"]), (StatusCode::ACCEPTED, &json!("unknown")), "{body}");
@@ -1317,7 +1343,7 @@ async fn a_second_try_nobody_can_tell_the_end_of_ends_as_unknown() {
         home.restart();
         home.tip.store(0, Ordering::SeqCst);
         assert_eq!(home.owner_pays(&invoice, "second").await.1["status"], "unknown");
-        assert_eq!(shown(&home.mac.state, home.owner()).await, said("Unknown"), "whoever asks by the hash too");
+        assert_eq!(shown(&home.mac.state, home.owner()).await, json!("Unknown"), "whoever asks by the hash too");
         home.owner_refused(&invoice, "third", "payment_invoice_used").await;
         assert_eq!(home.wallet.sent(), 2);
         // The first one failed, and still says so.

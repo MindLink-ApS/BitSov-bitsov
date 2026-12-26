@@ -148,7 +148,8 @@ enum Phase {
     /// Proven that nothing was sent.
     Over,
     /// Nothing was sent, because the wallet already held a payment of this invoice
-    /// that had not failed. Whose that is the box does not know.
+    /// that had not failed, or did not say whether it did. Whose that is the box does
+    /// not know. The invoice is free again once the wallet names a failure.
     WalletHasOne,
 }
 
@@ -278,7 +279,10 @@ impl Claim {
             {
                 Phase::WalletHasOne
             }
-            _ => Phase::Over,
+            // Refused perhaps because it holds one, which it can forget later.
+            Err(_) => Phase::WalletHasOne,
+            Ok(Err(error)) if !matches!(error, LightningError::PaymentNotFound(_)) => Phase::WalletHasOne,
+            Ok(_) => Phase::Over,
         };
         if let Err(error) = self.write(state, phase).await {
             tracing::warn!(%error, "an invoice that was not paid stays claimed");
@@ -602,6 +606,45 @@ pub(crate) async fn status_or_unclear(state: &AppState, hash: &str, payer: Optio
     Ok((details, unclear))
 }
 
+/// Whether any record from before the claims still names `hash`. One that does, and says
+/// nothing against a payment, says that it failed. If none does, the record is lost.
+async fn is_named(state: &AppState, hash: &str) -> bool {
+    let named = |hashes: Result<Vec<String>, ApiError>| hashes.is_ok_and(|hashes| hashes.iter().any(|named| named == hash));
+    named_by_payments(state).await.is_ok_and(|payments| payments.hashes.iter().any(|(named, _)| named == hash))
+        || state.storage.list_outbox_operations_by_payment(hash).await.is_ok_and(|operations| !operations.is_empty())
+        || named(crate::handlers::messages::journaled_admissions(state))
+        || named(crate::handlers::sponsor::gift_hashes(state))
+}
+
+/// What the box itself knows of a payment that the wallet has no record of, or `None` if
+/// it knows of none, or that nothing was paid.
+pub(crate) async fn forgotten(state: &AppState, hash: &str) -> Option<Forgotten> {
+    let holder = match read_claim(state, hash).await {
+        Ok(claim) => claim.map(|(_, holder)| holder),
+        Err(_) => return Some(Forgotten { settled: false, amount_msat: 0 }),
+    };
+    if holder.is_none() && !is_old(state, hash, false).await.unwrap_or(false) {
+        return None;
+    }
+    let mut found = records(state, hash, Payer::Direct(""), holder.as_ref(), &mut Vec::new()).await;
+    if found.is_empty() && holder.is_none() && !is_named(state, hash).await {
+        found.push(Sent::Open);
+    }
+    // One that nobody can tell the end of is on record as spent, which is not paid.
+    let lost = holder.as_ref().is_some_and(|holder| holder.phase == Phase::Lost);
+    let settled = !lost && found.contains(&Sent::Settled);
+    let rows = named_by_payments(state).await.map(|payments| payments.hashes).unwrap_or_default();
+    let amount_msat = rows.iter().filter(|(named, _)| named == hash).find_map(|(_, row)| direct::invoice_amount(row));
+    (!found.is_empty()).then_some(Forgotten { settled, amount_msat: amount_msat.unwrap_or(0) })
+}
+
+/// See [`forgotten`].
+pub(crate) struct Forgotten {
+    pub(crate) settled: bool,
+    /// 0 if no record says.
+    pub(crate) amount_msat: u64,
+}
+
 /// The failure of a payment that another one of the same invoice came after, which
 /// the wallet names now if it still knows either.
 fn failed(hash: &str, later: Option<PaymentDetails>) -> PaymentDetails {
@@ -746,9 +789,13 @@ async fn look(state: &AppState, hash: &str, payer: Payer<'_>, approvals_asked: b
     };
     // An approval on record is an earlier payment too.
     let again = claim.is_some() || !found.is_empty() || is_old(state, hash, owner).await?;
+    let unclaimed = claim.is_none();
     let mut open_rows = Vec::new();
     if again {
         found.extend(records(state, hash, payer, holder.as_ref(), &mut open_rows).await);
+        if found.is_empty() && unclaimed && !is_named(state, hash).await {
+            found.push(Sent::Open);
+        }
     }
     let phase = holder.as_ref().map(|holder| holder.phase);
     // One that nobody can tell the end of is on record as spent, which is not paid.
@@ -1024,7 +1071,14 @@ async fn named_by_payments(state: &AppState) -> Result<Payments, StorageError> {
 }
 
 pub(super) async fn payments_in(storage: &dyn konsensus_storage::Storage) -> Result<Payments, StorageError> {
-    let found = storage.list_direct_payment_operations().await?;
+    let mut found = storage.list_direct_payment_operations().await?;
+    // Rows whose id has lost its start: what they say of a payment is no proof of one.
+    let lost_id = found.others.into_iter().filter(|row| direct::invoice_hash(row).is_some());
+    found.unreadable.extend(lost_id.map(|row| DamagedRow {
+        operation_id: row.operation_id,
+        created_at: Some(row.created_at),
+        request: Some(row.request),
+    }));
     let left = found.rows.iter().filter_map(super::damaged::left_in_place).map(str::to_owned).collect();
     let mut payments = Payments { hashes: Vec::new(), damaged: found.unreadable, left, nameless: false };
     for row in found.rows {

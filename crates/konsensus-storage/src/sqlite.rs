@@ -969,6 +969,24 @@ fn bytes_of(row: &sqlx::sqlite::SqliteRow, column: &str) -> Option<Vec<u8>> {
 }
 
 impl SqliteStorage {
+    /// Add the rows whose id is of no kind that the box gives. No row of another kind is
+    /// read for it, and a bad place on the disk among them holds nothing back.
+    async fn add_other_ids(&self, found: &mut crate::DirectPayments, columns: &str) -> Result<(), StorageError> {
+        let ids = crate::channel_open::other_ids();
+        let others = sqlx::query(&format!("SELECT {columns} FROM channel_open_operations WHERE {ids}"))
+            .fetch_all(&self.pool).await.map_err(StorageError::from);
+        let others = match others {
+            Err(error) if error.is_damaged_page() => {
+                tracing::warn!(%error, "operations under ids that are no payment's cannot be read");
+                return Ok(());
+            }
+            others => crate::DirectPayments::from(others?),
+        };
+        found.others = others.rows;
+        found.unreadable.extend(others.unreadable);
+        Ok(())
+    }
+
     /// Every row of `table` that can be read, with its `place`, and the places where
     /// none can be. For a table that cannot be read as a whole: no index is used, and
     /// what is damaged is stepped over.
@@ -1227,7 +1245,11 @@ impl Storage for SqliteStorage {
             .fetch_all(&self.pool).await.map_err(StorageError::from);
         match all {
             Err(error) if error.is_damaged_page() => {}
-            all => return Ok(all?.into()),
+            all => {
+                let mut found = crate::DirectPayments::from(all?);
+                self.add_other_ids(&mut found, COLUMNS).await?;
+                return Ok(found);
+            }
         }
         // Part of the table cannot be read. The index knows the ids; each row is then
         // read by itself, so that only those on that part are lost.
@@ -1238,8 +1260,15 @@ impl Storage for SqliteStorage {
             // The part that is damaged is the index, perhaps: the table is read without it.
             Err(error) if error.is_damaged_page() => {
                 let (mut rows, places) = self.read_around_damage("channel_open_operations", COLUMNS).await?;
-                rows.retain(|row| bytes_of(row, "operation_id").is_some_and(|id| id.starts_with(b"pay:") || id.starts_with(b"pay_approved:")));
+                let of = |row: &sqlx::sqlite::SqliteRow, kinds: &[&str]| {
+                    bytes_of(row, "operation_id").is_some_and(|id| kinds.iter().any(|kind| id.starts_with(kind.as_bytes())))
+                };
+                let others = rows.extract_if(.., |row| !of(row, &crate::channel_open::KINDS)).collect::<Vec<_>>();
+                rows.retain(|row| of(row, &["pay:", "pay_approved:"]));
                 let mut found = crate::DirectPayments::from(rows);
+                let others = crate::DirectPayments::from(others);
+                found.others = others.rows;
+                found.unreadable.extend(others.unreadable);
                 found.rows.sort_by_key(|row| row.created_at);
                 found.unreadable.extend(places);
                 return Ok(found);
@@ -1263,6 +1292,7 @@ impl Storage for SqliteStorage {
             }
         }
         found.rows.sort_by_key(|row| row.created_at);
+        self.add_other_ids(&mut found, COLUMNS).await?;
         Ok(found)
     }
     async fn list_outbox_operations_by_payment(&self, payment_hash: &str) -> Result<Vec<crate::OutboxOperation>, StorageError> {
