@@ -172,7 +172,7 @@ pub(crate) async fn pay(state: &Arc<AppState>, view: &ApprovalView) -> direct::R
             // The amount was reserved with the approval, under the pairing
             // lock. What is left to save before the wallet is asked is that
             // it is being asked.
-            |_| match service.mark_payment_started(&op_id, height) {
+            |_, _| match service.mark_payment_started(&op_id, height) {
                 Ok(()) => Ok(None),
                 Err(e) => Err(ApiError::Internal(format!("not paid, the record could not be saved: {e}"))),
             },
@@ -355,8 +355,8 @@ async fn ask_wallet(state: &AppState, payment_hash: &str, key: &str) -> WalletSa
 /// starts new look-ups. More than the wallet has for one answer.
 const PASS: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Look up approved payments without a proven outcome, and wait at most [`PASS`]
-/// for it. Run with the message recovery sweep, so a late settlement counts
+/// Look up approved payments without a proven outcome, and direct payments a
+/// budget still holds money for, and wait at most [`PASS`] for it. Run with the message recovery sweep, so a late settlement counts
 /// without anybody asking. Unknown ones stay on record for a month or longer,
 /// and a wallet can take its time for each. So they take turns: one after the
 /// other, never two passes at once, and a pass goes on where the last one
@@ -389,7 +389,10 @@ async fn settle_in_turn(state: &Arc<AppState>, already: Option<String>) {
     let pass = tokio::spawn(async move {
         let Some(service) = state.pairing.as_ref() else { return };
         let begun = tokio::time::Instant::now();
+        direct::link_old_payments(&state, service).await;
+        direct::let_go_of_unnamed(&state, service).await;
         let mut op_ids = service.payments_to_look_up();
+        op_ids.extend(direct::to_settle(&state, service));
         if let Some(turn) = last.as_ref().and_then(|last| op_ids.iter().position(|id| id == last)) {
             op_ids.rotate_left(turn + 1);
         }
@@ -397,7 +400,11 @@ async fn settle_in_turn(state: &Arc<AppState>, already: Option<String>) {
             if begun.elapsed() >= PASS {
                 return;
             }
-            settle(&state, &op_id).await;
+            if direct::is_metered_key(&op_id) {
+                direct::settle(&state, &op_id).await;
+            } else {
+                settle(&state, &op_id).await;
+            }
             *last = Some(op_id);
         }
     });

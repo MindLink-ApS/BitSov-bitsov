@@ -68,6 +68,7 @@ pub mod approved_payment;
 pub mod box_spend;
 pub mod console;
 mod call_spend;
+mod unlinked;
 pub(crate) use call_spend::CallRenewRefusal;
 pub mod device;
 pub mod owner_keys;
@@ -1533,18 +1534,28 @@ impl PairingService {
         self
     }
 
-    /// Startup-only `[spend]` bounds: what an owner device may approve in a
-    /// weekly budget, and the breaker amount of what it approves.
+    /// Startup-only `[spend]` bounds: what an owner device may approve, the
+    /// breaker amount of what it approves, and what the whole box may spend.
     pub fn with_spend_bounds(mut self, bounds: crate::spend_budget::SpendBounds) -> Self {
         self.spend_bounds = bounds;
         // Where the config is now stricter than what an owner device approved
         // earlier, the stricter breaker applies from this start on, also to
         // one stored above what the config allows now. A stored breaker never
         // lifts anything and is never the reason an approval stops counting.
+        // The amounts of a spend grant are lowered the same way; a weekly
+        // budget keeps its signed ones and is held to the bounds at each payment.
         {
             let mut inner = self.lock_without_cleanup();
             for grant in inner.file.grants.iter_mut().filter(|g| g.owner_approval.is_some()) {
+                let weekly = grant.granted_by == allowance::ALLOWANCE_GRANTED_BY;
                 if let Some(budget) = grant.budget.as_mut() {
+                    if !weekly {
+                        budget.lower_to(bounds.daily_msat(), bounds.per_payment_msat(bounds.daily_msat()));
+                        // A call hold above the new amount never pays again:
+                        // end it now, so that the box does not count what it
+                        // can no longer spend. A minute on its way stays held.
+                        budget.close_holds_over_limit(None);
+                    }
                     if let Some(tight) = bounds.tightened(&budget.breakers) {
                         budget.breakers = tight;
                     }
@@ -3865,13 +3876,28 @@ impl PairingService {
         )
     }
 
-    /// Consume payment identities in the same durable transaction as the debit.
+    /// [`Self::reserve_direct_payment`] without a ledger row to name.
+    #[cfg(test)]
     pub(crate) fn reserve_payment(
         &self,
         client_id: &str,
         epoch: u64,
         charges: Vec<Charge>,
         payment_ids: Vec<String>,
+    ) -> Result<Reservation, BudgetRefusal> {
+        self.reserve_direct_payment(client_id, epoch, charges, payment_ids, None)
+    }
+
+    /// Consume payment identities in the same durable transaction as the debit.
+    /// `operation` names the payment's ledger row, so that how it ended reaches
+    /// this reservation also when it is learned later.
+    pub(crate) fn reserve_direct_payment(
+        &self,
+        client_id: &str,
+        epoch: u64,
+        charges: Vec<Charge>,
+        payment_ids: Vec<String>,
+        operation: Option<crate::spend_budget::OperationReservationLink>,
     ) -> Result<Reservation, BudgetRefusal> {
         let mut inner = self.lock();
         self.reserve_spend_locked(
@@ -3882,6 +3908,7 @@ impl PairingService {
             ReservationAuthority {
                 payment_ids,
                 payment: true,
+                operation,
                 ..Default::default()
             },
             || chrono::Utc::now().timestamp(),
@@ -3950,7 +3977,8 @@ impl PairingService {
         )?;
         let call_binding = authority.call.as_ref().map(|terms| format!("{}:{}", terms.peer, terms.call_id));
         let total_msat = charges.iter().fold(0u64, |sum, c| sum.saturating_add(c.amount_msat));
-        let beside_payments = self.check_beside_payments(&inner.file, total_msat, now);
+        // Read before the reservation below counts in it.
+        let box_total = self.check_box_total(&inner.file, total_msat, now);
         let before = inner.file.grants[idx].budget.clone();
         let op_id = inner.file.grants[idx].op_id.clone();
         let id = uuid::Uuid::new_v4().to_string();
@@ -4039,7 +4067,7 @@ impl PairingService {
                 })
                 .map(|_| ())
         };
-        let reserved = purpose_limit.and(beside_payments).and_then(|()| match (hold_ceiling, offer_limit) {
+        let reserved = purpose_limit.and_then(|()| match (hold_ceiling, offer_limit) {
             (Some(ceiling), _) => budget.reserve_call_at(&charges, ceiling, now),
             (None, Some(_)) => budget.reserve_call_at(&charges, offer_msat, now),
             (None, None) if authority.first_contact_total_msat.is_some() => {
@@ -4068,7 +4096,10 @@ impl PairingService {
             b.used_msat
                 .saturating_sub(before.as_ref().map_or(0, |b| b.used_msat))
         });
-        if let Err(refusal) = self.check_window_bounds(&inner.file, &inner.file.grants[idx], added, added, now) {
+        // The box's own total comes last: it is named only where nothing of the
+        // app's own is in the way.
+        let within = self.check_window_bounds(&inner.file, &inner.file.grants[idx], added, added, now).and(box_total);
+        if let Err(refusal) = within {
             restore_budget(&mut inner.file, client_id, &op_id, before);
             tracing::warn!(client_id, grant_op_id = %op_id, reason = refusal.reason(), "grant reservation refused");
             return Err(refusal);
@@ -4616,6 +4647,10 @@ impl PairingService {
         // message), checked against every grant limit together with the
         // admission below; on any refusal the whole budget is restored.
         let before = inner.file.grants[grant_idx].budget.clone();
+        // The box counts it as well. The admission below is then checked with
+        // it; alone it has to fit too, for an admission that costs nothing.
+        let top_up_id = format!("{}+{}", parent.id, uuid::Uuid::new_v4());
+        let box_total = self.check_box_total(&inner.file, message_top_up, chrono::Utc::now().timestamp());
         if message_top_up > 0 {
             let budget = inner.file.grants[grant_idx]
                 .budget
@@ -4645,16 +4680,18 @@ impl PairingService {
         }
         // The message and its admission are one payment under the bounds in
         // effect, repriced or not.
-        if let Err(e) = self.check_window_bounds(
+        let within = self.check_window_bounds(
             &inner.file,
             &inner.file.grants[grant_idx],
             total,
             message_top_up,
             chrono::Utc::now().timestamp(),
-        ) {
+        );
+        if let Err(e) = within.and(box_total) {
             inner.file.grants[grant_idx].budget = before;
             return Err(e);
         }
+        inner.file.box_spend.reserved(&top_up_id, message_top_up, chrono::Utc::now().timestamp());
         // Eligibility and reservation share the replacement/revocation mutex.
         let admission = self.reserve_spend_locked(
             &mut inner,
@@ -4694,6 +4731,7 @@ impl PairingService {
                 {
                     g.budget = before;
                 }
+                inner.file.box_spend.unreserved(&top_up_id);
                 Err(e)
             }
         }
@@ -4947,16 +4985,6 @@ impl PairingService {
         self.try_resolve_spend_resolution(reservation, recipient, actual_msat, payment_failed, false)
     }
 
-    /// The payment behind `reservation` is over and nobody can tell how it ended
-    /// (`once::is_lost`). It may have been paid, so its budget keeps the whole
-    /// amount as spent.
-    pub(crate) fn resolve_spend_long_over(&self, reservation: &Reservation) -> Result<(), PairingError> {
-        for charge in &reservation.charges {
-            self.try_resolve_spend(reservation, &charge.recipient, charge.amount_msat)?;
-        }
-        Ok(())
-    }
-
     /// [`Self::try_resolve_spend_outcome`]; `refused_unpaid`: released
     /// because the send was refused before any payment was dispatched, which
     /// does not count toward the consecutive-failure pause.
@@ -4967,6 +4995,29 @@ impl PairingService {
         actual_msat: u64,
         payment_failed: bool,
         refused_unpaid: bool,
+    ) -> Result<(), PairingError> {
+        self.resolve_spend_as(reservation, recipient, actual_msat, payment_failed, refused_unpaid, false)
+    }
+
+    /// The payment behind `reservation` is over and nobody can tell how it ended
+    /// (`once::is_lost`). It may have been paid, so its budget keeps the whole
+    /// amount as spent. The box's total lets go of it: had it left, it would be out
+    /// of every period by now.
+    pub(crate) fn resolve_spend_long_over(&self, reservation: &Reservation) -> Result<(), PairingError> {
+        for charge in &reservation.charges {
+            self.resolve_spend_as(reservation, &charge.recipient, charge.amount_msat, false, false, true)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_spend_as(
+        &self,
+        reservation: &Reservation,
+        recipient: &str,
+        actual_msat: u64,
+        payment_failed: bool,
+        refused_unpaid: bool,
+        long_over: bool,
     ) -> Result<(), PairingError> {
         let mut inner = self.lock();
         let mut found = inner
@@ -5035,6 +5086,13 @@ impl PairingService {
             budget.resolve(recipient, reserved, actual_msat);
             budget.record_resolution(reserved, actual_msat, chrono::Utc::now().timestamp(), refused_unpaid);
         }
+        // What it cost above its reservation left the box now: the ten minutes
+        // count it as well. A lower cost is never given back to them.
+        let dearer_id = format!("{}+dearer:{recipient}", reservation.id);
+        inner.file.box_spend.reserved(&dearer_id, actual_msat.saturating_sub(reserved), chrono::Utc::now().timestamp());
+        if long_over {
+            inner.file.box_spend.long_over(&grant_op_id, reserved);
+        }
         if let Err(e) = self.persist(&mut inner.file) {
             // May have been saved: the settled store is on disk and installed
             // here, pruned, so `index` may now name another grant. The payment
@@ -5042,6 +5100,10 @@ impl PairingService {
             // the grant's id, never by its old place in the list.
             if !matches!(e, PairingError::MaybeSaved(_)) {
                 restore_budget(&mut inner.file, &reservation.client_id, &grant_op_id, Some(before));
+                inner.file.box_spend.unreserved(&dearer_id);
+                if long_over {
+                    inner.file.box_spend.not_over(&grant_op_id, reserved);
+                }
             }
             return Err(e);
         }
@@ -5826,6 +5888,9 @@ mod continuity_tests;
 #[cfg(test)]
 #[path = "pairing/spend_view_tests.rs"]
 mod spend_view_tests;
+#[cfg(test)]
+#[path = "pairing/box_total_tests.rs"]
+mod box_total_tests;
 
 #[cfg(all(test, unix))]
 #[path = "pairing/headless_tests.rs"]

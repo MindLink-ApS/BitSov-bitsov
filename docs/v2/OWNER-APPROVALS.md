@@ -187,9 +187,15 @@ POST /pair/approval-request
 {"kind":"spend_grant","terms":{"budget_msat":100000,"per_call_max_msat":10000,"window_secs":600}}
 ```
 
-Spend terms use the console's normalized budget/per-call/window limits and
-conservative default circuit breakers (the 10-minute amount follows
-`[spend] breaker_sats_per_10_minutes` when set). An optional `recipient` is a 64-hex
+Spend terms use the console's normalized window limits and conservative default
+circuit breakers (the 10-minute amount follows
+`[spend] breaker_sats_per_10_minutes` when set). The amounts are held to
+`[spend]` as well: `budget_msat` is at most the box's daily bound and
+`per_call_max_msat` at most its per-payment bound (2,500 sats each by default),
+or the request is refused with HTTP 400 before anybody signs. Without
+`per_call_max_msat` the highest allowed value is filled in and signed. A grant
+approved under higher bounds is lowered to the ones in effect at the next start.
+An optional `recipient` is a 64-hex
 node id; when present, that recipient is the exclusive payee and its cap is
 the total budget. A request cannot customize breakers, authorize liquidity
 fees, grant other scopes, or specify multiple recipients.
@@ -716,7 +722,8 @@ The same checks run again, with the record, when the signature arrives.
 
 **One payment at a time.** A payee can hold a payment for a long time. Until the
 wallet reports that it settled or failed, its amount stays reserved and no other
-invoice can be approved, however long that takes. Messages and calls go on.
+invoice can be approved, however long that takes. Messages and calls go on in
+what is left of the box's total.
 
 The embedded wallet writes its record of a payment before it sends it
 (`vendor/ldk-node/src/payment/outbound.rs`). So a payment on its way is always
@@ -850,22 +857,28 @@ it is proven that nothing was sent or that the payment failed.
 A box restored from its 24 words starts without these records, and its wallet without
 the memory of its payments. Nothing knows which invoices the lost box paid.
 
-**One total for the box.** Per ten minutes, day and week, settled payments,
-messages and calls count together, over all pairings, against the box's spend
-bounds: 1,000, 2,500 and 17,500 sats, and at most 2,500 sats for one payment,
-unless the owner raised them in `[spend]` (`GET /pair/grant` reports them as
+**One total for the box.** Per ten minutes, day and week, everything the paired
+apps spend counts together against the box's spend bounds: these payments,
+messages, calls and console budgets, whichever app they come from. The bounds are
+1,000, 2,500 and 17,500 sats, and at most 2,500 sats for one payment, unless the
+owner raised them in `[spend]` (`GET /pair/grant` reports them as
 `spend_bounds`). With the defaults the ten-minute one is the one a payment meets
-first. The node keeps this record itself, so it survives restarts and budgets
-that end or are replaced. Spending counts for its period and up to ten minutes
-longer. What a message or a call would cost beyond the total is refused with HTTP
+first. What a message or a call would cost beyond the total is refused with HTTP
 409 `budget_exceeded` and `box_limit_10_minutes`, `box_limit_daily` or
 `box_limit_weekly`. That is the owner's limit, not a fault: nothing was sent or
-paid, and there is room again as earlier spending ages.
+paid, and there is room again as earlier spending ages. What is held by payments and
+calls that have not finished (`held_msat`) does not age: it comes back when they end.
+What the owner pays at the
+terminal, with the owner's own key, neither counts nor is stopped. How it is counted, and
+what is outside of it, is in
+[one total for the box](../SPEND_BUDGET_GRANTS.md#one-total-for-the-box).
 
-A payment that is not settled yet does not count against messages; otherwise a
-payee could stop them by holding it. It counts from the moment it settles. So the
-total, the weekly one included, can be passed by at most that one unsettled
-payment.
+A payment that is not settled yet can still leave the box, so its whole amount
+counts for the day and the week until it settles or fails, however long that is,
+and what it cost counts from the moment it settles. A payee who holds a payment
+therefore takes that amount from what messages and calls may cost, and no more.
+For the ten minutes it counts when it is approved and when it settles, not in
+between.
 
 **Going back to an older version.** Once a payment was approved, the pairing
 store (`pairing/clients.json`) is written as version 10. An older node refuses to

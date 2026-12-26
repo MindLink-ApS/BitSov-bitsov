@@ -318,12 +318,16 @@ impl ApiError {
                 }
                 _ => None,
             };
-            return (StatusCode::CONFLICT, serde_json::json!({
+            let mut body = serde_json::json!({
                 "error": refusal.to_string(),
                 "code": "budget_exceeded",
                 "reason": refusal.reason(),
                 "remaining_msat": remaining,
-            }));
+            });
+            if let crate::spend_budget::BudgetRefusal::BoxLimit { held_msat, .. } = refusal {
+                body["held_msat"] = (*held_msat).into();
+            }
+            return (StatusCode::CONFLICT, body);
         }
         if matches!(self, ApiError::BoxLocked) {
             return (

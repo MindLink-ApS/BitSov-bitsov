@@ -812,6 +812,41 @@ async fn an_invoice_paid_by_a_file_a_room_or_an_event_is_not_paid_again() {
     }
 }
 
+/// A message that is the second try of a failed invoice, and whose answer is lost,
+/// takes room in the box until it can no longer be on its way. It stays unknown and
+/// is not paid again.
+#[tokio::test]
+async fn a_message_nobody_can_tell_the_end_of_frees_the_box_when_it_is_over() {
+    use super::box_total::{day_used, held, sweep, Blocks, TIP};
+    let mut names = Names::new().await;
+    let blocks = Blocks(Arc::new(AtomicU64::new(TIP)));
+    names.fx.state = Arc::new(AppState { chain: Arc::new(blocks.clone()), ..(*names.fx.state).clone() });
+    let app = names.fx.grant(None, GrantTerms::new(10_000_000)).await;
+    names.next_invoice();
+    names.fx.wallet.set(FAILED);
+    names.pay("by-hand").await;
+    names.fx.wallet.set(UNKNOWN);
+    let message = json!({"recipient": names.fx.peer.to_hex(), "kind": 0, "plaintext": "hello", "operation_id": id(), "max_total_msat": 9_000, "wait_ack_ms": 0});
+    names.fx.call("POST", "/api/v1/messages/compose", Some(message.clone()), Some(&app)).await;
+    assert_eq!(names.fx.wallet.money(), 2);
+    names.fx.wallet.set(FAILED);
+    for passed in [0, 2_015] {
+        blocks.0.store(TIP + passed, Ordering::SeqCst);
+        sweep(&names.fx).await;
+        assert!(day_used(&names.fx) >= 1_000, "{passed} blocks: {}", day_used(&names.fx));
+        assert_eq!(held(&names.fx), 1, "{passed} blocks");
+    }
+    blocks.0.store(TIP + 2_016, Ordering::SeqCst);
+    for _ in 0..2 {
+        sweep(&names.fx).await;
+        assert_eq!((day_used(&names.fx), held(&names.fx)), (0, 0));
+    }
+    names.fx.wallet.set(SETTLE);
+    names.fx.wallet.outgoing.lock().unwrap().clear();
+    let (_, body) = names.fx.call("POST", "/api/v1/messages/compose", Some(message), Some(&app)).await;
+    assert_eq!(names.fx.wallet.money(), 2, "paid again: {body}");
+}
+
 /// The id of a payment row is damaged. Its owner can retire it by the name it is shown
 /// under, and its invoice stays used where the store can still say which it was.
 #[tokio::test]

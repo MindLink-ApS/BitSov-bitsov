@@ -47,11 +47,15 @@ pub struct BoxSpend {
     /// breaker counts them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recent: Vec<Recent>,
+    /// Payments that no record names, by reservation: the block height at which each
+    /// was first seen. It was not sent after that.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) unnamed: BTreeMap<String, u64>,
 }
 
 impl BoxSpend {
     pub(super) fn is_empty(&self) -> bool {
-        self.spent.is_empty() && self.counted.is_empty() && self.recent.is_empty()
+        self.spent.is_empty() && self.counted.is_empty() && self.recent.is_empty() && self.unnamed.is_empty()
     }
 
     fn add(&mut self, msat: u64, now: i64) {
@@ -69,6 +73,21 @@ impl BoxSpend {
         if paid > before {
             self.add(paid - before, now);
             self.counted.insert(op_id.into(), paid);
+        }
+    }
+
+    /// `msat` of this budget, held until now, belong to a payment that is over and
+    /// whose outcome nobody can tell. If they left, it was so long ago that they
+    /// are out of every period: covered, and in none.
+    pub(super) fn long_over(&mut self, op_id: &str, msat: u64) {
+        let covered = self.counted.entry(op_id.into()).or_default();
+        *covered = covered.saturating_add(msat);
+    }
+
+    /// Take [`Self::long_over`] back: it was not written down.
+    pub(super) fn not_over(&mut self, op_id: &str, msat: u64) {
+        if let Some(covered) = self.counted.get_mut(op_id) {
+            *covered = covered.saturating_sub(msat);
         }
     }
 
@@ -123,6 +142,7 @@ impl PairingFile {
         box_spend.counted.retain(|op_id, _| grants.iter().any(|g| g.op_id == *op_id));
         box_spend.spent.retain(|step, _| *step > now - KEEP_SECS);
         box_spend.recent.retain(|r| r.at > now - TEN_MINUTES);
+        box_spend.unnamed.retain(|id, _| grants.iter().filter_map(|g| g.budget.as_ref()).any(|b| b.pending.contains_key(id)));
     }
 
     /// A store from before this record existed: take over what its weekly
@@ -311,9 +331,11 @@ mod tests {
     }
 
     #[test]
-    fn a_reservation_counts_for_ten_minutes_even_if_released() {
+    fn a_reservation_counts_for_ten_minutes_unless_it_was_refused() {
         let mut spend = BoxSpend::default();
         spend.reserved("a", 700, NOW);
+        // Refused in the same step, before anything could be paid with it. What
+        // a budget gives back later never comes here.
         spend.reserved("b", 300, NOW + 60);
         spend.unreserved("b");
         assert_eq!(spend.reserved_since(NOW + 599 - TEN_MINUTES), 700);

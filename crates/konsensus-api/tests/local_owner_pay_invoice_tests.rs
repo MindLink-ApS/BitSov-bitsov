@@ -743,10 +743,11 @@ async fn slow_look_ups_take_turns_and_hold_nothing_up() {
     assert!(begun.elapsed() <= std::time::Duration::from_secs(35), "{:?}", begun.elapsed());
 }
 
-/// The payee holds the payment. It blocks other payments and nothing else,
-/// however long, across a restart, and is never sent again.
+/// The payee holds the payment. It blocks other payments, and counts for
+/// messages with the amount it holds and no more, however long, across a
+/// restart. It is never sent again.
 #[tokio::test]
-async fn a_held_payment_blocks_payments_but_no_message() {
+async fn a_held_payment_blocks_payments_and_counts_for_messages() {
     let mut home = Home::with_window().await;
     // Asked for before the first one is held.
     let (_, later) = home.ask(&home.invoice(1_000).await, None).await;
@@ -767,25 +768,34 @@ async fn a_held_payment_blocks_payments_but_no_message() {
     let answer = home.mac.approve(&later).await;
     assert_eq!(reason(&answer), (StatusCode::CONFLICT, "payment_unresolved"));
 
-    // 990 sats are held. Messages do not notice.
-    let sent = home.message(6_000).unwrap();
-    home.mac.svc.resolve_spend(&sent, PEER, 6_000);
-    home.message(5_000).unwrap();
+    // 995 sats are held and can leave at any time, so they count for messages
+    // too: 5 of the 1,000 are left.
+    assert_eq!(home.message(5_001).unwrap_err(), "box_limit_10_minutes");
+    home.message(4_000).unwrap();
 
     home.restart();
     assert_eq!(home.mac.svc.snapshot().version, 10);
     // That it was long ago changes nothing.
-    home.edit_store(|store| store["approved_payments"][0]["approved_at"] = json!(1));
+    home.edit_store(|store| {
+        store["approved_payments"][0]["approved_at"] = json!(1);
+        store["box_spend"]["recent"] = json!([]);
+    });
+    // The ten minutes are over: messages go on. The day keeps the amount.
+    home.message(6_000).unwrap();
+    home.edit_store(|store| store["box_spend"]["spent"] = json!({(chrono::Utc::now().timestamp() + 60).to_string(): 1_490_000}));
+    assert_eq!(home.message(5_001).unwrap_err(), "box_limit_daily", "995 held, 1,490 spent, 10 in two messages");
+    home.message(5_000).unwrap();
     assert_eq!(home.read(&op).await["status"], "in_flight");
     home.refused(1_000, 0, "payment_unresolved").await;
     assert_eq!(home.mac.approve(&op).await.0, StatusCode::ACCEPTED, "approving again only looks");
     assert_eq!(home.wallet.sent(), 1);
 
-    // It settles. Now it counts for messages too: 990 + 11 of 1,000.
+    // It settles, and counts for the ten minutes from then: 990 beside the
+    // messages just sent leave nothing of 1,000.
     home.wallet.finish(PaymentStatus::Settled);
     assert_eq!(home.read(&op).await["status"], "settled");
     assert!(matches!(home.outcome(&op), PaymentState::Settled { spent_msat: 990_000, .. }));
-    assert_eq!(home.message(1_000).unwrap_err(), "box_limit_10_minutes");
+    assert_eq!(home.message(1).unwrap_err(), "box_limit_10_minutes");
     home.refused(1_000, 0, "payment_limit_10_minutes").await;
     assert_eq!(home.wallet.sent(), 1);
 }

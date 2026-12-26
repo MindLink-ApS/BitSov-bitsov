@@ -2025,7 +2025,7 @@ fn spend_grant_under(bounds: SpendBounds) -> Fixture {
     let f = Fixture::with_bounds(false, "console", bounds);
     let op = f
         .ask(ApprovalRequest::SpendGrant {
-            budget_msat: 25_000_000,
+            budget_msat: 2_500_000,
             per_call_max_msat: Some(2_500_000),
             window_secs: 3_600,
             recipient: None,
@@ -2505,7 +2505,10 @@ fn payments_messages_and_calls_share_the_box_bounds() {
             };
             message(6_000).unwrap();
             hold("a").unwrap();
-            let full = BudgetRefusal::BoxLimit { period };
+            let full = BudgetRefusal::BoxLimit {
+                period,
+                held_msat: if period == BoxPeriod::TenMinutes { 0 } else { f.svc.box_room().held_msat },
+            };
             assert_eq!(message(1).unwrap_err(), full, "{bounds:?}");
             assert_eq!(hold("b").unwrap_err(), full, "{bounds:?}");
             assert_eq!(reason(1), Some(refused), "{bounds:?}");
@@ -2521,4 +2524,139 @@ fn payments_messages_and_calls_share_the_box_bounds() {
             }
         }
     }
+}
+
+/// A spend grant is asked for inside the `[spend]` amounts, as a weekly budget
+/// is, and what is signed names the number the box will hold it to.
+#[test]
+fn a_spend_grant_outside_the_spend_amounts_is_refused() {
+    for (bounds, daily, per_payment) in
+        [(SpendBounds::default(), 2_500_000, 2_500_000), (beta(), 25_000_000, 6_010_000)]
+    {
+        let f = Fixture::with_bounds(false, "console", bounds);
+        let grant = |budget_msat, per_call_max_msat| {
+            f.ask(ApprovalRequest::SpendGrant { budget_msat, per_call_max_msat, window_secs: 3_600, recipient: None })
+        };
+        for (budget, per_call) in [(daily + 1, Some(1_000)), (100_000_000_000, None), (daily, Some(per_payment + 1))] {
+            assert!(
+                matches!(grant(budget, per_call), Err(PairingError::Malformed(_))),
+                "{budget} {per_call:?} under {bounds:?}"
+            );
+        }
+        let op = grant(daily, None).unwrap();
+        assert!(op.approval_message.contains(&format!("\nper_call_max_msat:{per_payment}\n")), "{}", op.approval_message);
+        f.approve(&op).unwrap();
+        let view = f.svc.grant_view_for(&f.requester.client_id).unwrap();
+        assert_eq!((view.budget_msat, view.per_call_max_msat), (daily, per_payment));
+        assert!(grant(daily, Some(per_payment)).is_ok());
+    }
+}
+
+/// A grant approved under higher bounds, or before there were any for it, is
+/// held to the ones in effect from the next start on. It is not voided, and
+/// once it was used under them a later raise does not give it more back.
+#[test]
+fn a_spend_grant_is_held_to_the_amounts_in_effect() {
+    let f = Fixture::with_bounds(false, "console", beta());
+    let op = f
+        .ask(ApprovalRequest::SpendGrant {
+            budget_msat: 25_000_000,
+            per_call_max_msat: Some(6_010_000),
+            window_secs: 3_600,
+            recipient: Some("aa".repeat(32)),
+        })
+        .unwrap();
+    f.approve(&op).unwrap();
+    f.persist();
+    let (client, epoch) = (f.requester.client_id.clone(), f.requester.epoch);
+    let lowered = SpendBounds::from_sats(Some(100), Some(500), Some(800), Some(300)).unwrap();
+    for (id, bounds) in [("lowered", lowered), ("raised", beta())] {
+        let svc = open_with(f.dir.path(), false, bounds);
+        let view = svc.grant_view_for(&client).expect("the approval still counts");
+        assert_eq!((view.budget_msat, view.per_call_max_msat), (500_000, 100_000), "{bounds:?}");
+        let pay = |msat| {
+            svc.reserve_payment(&client, epoch, vec![Charge { recipient: "aa".repeat(32), amount_msat: msat }], vec![])
+        };
+        let call = |msat| {
+            let terms = crate::spend_budget::CallSpendTerms::new(&"aa".repeat(32), id, msat, 0, 1).unwrap();
+            svc.reserve_call_spend(&client, epoch, terms, 100_000_000)
+        };
+        // It pays messages and calls only, as before.
+        assert_eq!(pay(1).unwrap_err(), BudgetRefusal::MessagingGrant);
+        assert_eq!(call(100_001).unwrap_err(), BudgetRefusal::PerCall { max_msat: 100_000 });
+        let hold = call(100_000).unwrap();
+        svc.close_call_spend(&hold).unwrap();
+    }
+}
+
+/// A call hold above the lowered per-payment amount never pays again, so it is
+/// closed at the start that lowers it: the box gets back what the call had not
+/// drawn, and not the minute that is still on its way.
+#[test]
+fn a_hold_above_the_lowered_amount_is_closed_at_start() {
+    let f = Fixture::with_bounds(false, "console", beta());
+    let op = f
+        .ask(ApprovalRequest::SpendGrant {
+            budget_msat: 25_000_000,
+            per_call_max_msat: Some(6_010_000),
+            window_secs: 3_600,
+            recipient: None,
+        })
+        .unwrap();
+    f.approve(&op).unwrap();
+    let (client, epoch, peer) = (f.requester.client_id.clone(), f.requester.epoch, "aa".repeat(32));
+    let block = |svc: &PairingService, call: &str, seq: u32, price: u64| {
+        let link = crate::spend_budget::OperationReservationLink {
+            operation_id: format!("{call}{seq}"),
+            execution_id: "attempt".into(),
+            readmission: false,
+        };
+        svc.draw_call_spend(&client, epoch, &peer, call, seq, price, 0, link)
+    };
+    // One call above the new amount, and one within it.
+    for (call, price, minutes) in [("dear", 1_000_000, 5), ("cheap", 50_000, 4)] {
+        let terms = crate::spend_budget::CallSpendTerms::new(&peer, call, price, 0, minutes).unwrap();
+        f.svc.reserve_call_spend(&client, epoch, terms, 100_000_000).unwrap();
+    }
+    let on_its_way = block(&f.svc, "dear", 0, 1_000_000).unwrap();
+    assert_eq!(f.svc.box_room().daily_remaining_msat, 25_000_000 - 5_200_000);
+
+    let lowered = SpendBounds::from_sats(Some(100), Some(2_500), Some(2_500), None).unwrap();
+    let svc = open_with(f.dir.path(), false, lowered);
+    let day = || 2_500_000 - svc.box_room().daily_remaining_msat;
+    assert_eq!(day(), 1_200_000, "the minute on its way, and the other call");
+    assert!(block(&svc, "dear", 1, 1_000_000).is_err(), "the closed call pays no more");
+    block(&svc, "cheap", 0, 50_000).unwrap();
+    svc.try_resolve_spend(&on_its_way, &peer, 1_000_000).unwrap();
+    assert_eq!(day(), 1_200_000, "it was paid after all");
+}
+
+/// The window of a self-approved budget ends with a new owner device. What it
+/// had on its way settles as usual: given back if it failed, counted for what
+/// it cost if it did not. The budget itself keeps counting the whole window.
+#[test]
+fn payments_on_their_way_settle_after_a_self_approved_window_ends() {
+    let f = Fixture::new(false, "local_first_run");
+    f.approve(&f.ask_self(weekly(10_000_000))).unwrap();
+    assert!(f.owner_window(1_000_000));
+    let peer = "aa".repeat(32);
+    let pay = |msat| {
+        f.svc.reserve_spend(&f.owner.client_id, f.owner.epoch, vec![Charge { recipient: peer.clone(), amount_msat: msat }])
+    };
+    let (failed, dearer) = (pay(5_000).unwrap(), pay(6_000).unwrap());
+    f.add_owner_key(&f.requester);
+    f.persist();
+    assert_eq!(pay(1).unwrap_err(), BudgetRefusal::NoGrant, "the window pays no more");
+    let day = || 2_500_000 - f.svc.box_room().daily_remaining_msat;
+    assert_eq!(day(), 11_000);
+    f.svc.try_resolve_spend(&failed, &peer, 0).unwrap();
+    assert_eq!(day(), 6_000);
+    f.svc.try_resolve_spend(&dearer, &peer, 7_000).unwrap();
+    assert_eq!(day(), 7_000);
+    f.persist();
+    assert_eq!(day(), 7_000);
+    let inner = f.svc.lock();
+    assert!(inner.file.grants.iter().all(|g| g.client_id != f.owner.client_id), "nothing left to settle");
+    let windows = &inner.file.allowances[&f.owner.client_id].windows;
+    assert_eq!(windows.iter().map(|w| w.committed_msat).sum::<u64>(), 1_000_000);
 }

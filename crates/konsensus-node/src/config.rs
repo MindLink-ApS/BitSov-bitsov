@@ -442,6 +442,9 @@ pub struct NodeConfig {
 /// or above its maximum refuses to load. On a node that is
 /// not on a test network (signet, testnet, regtest) a raised bound also needs
 /// `allow_on_mainnet = true`, or the node refuses to load.
+/// The bounds are also one total for all paired apps together. The owner's own key
+/// is outside of it, and it is measured by the machine's clock: a brake against
+/// apps, not against whoever owns the machine.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpendConfig {

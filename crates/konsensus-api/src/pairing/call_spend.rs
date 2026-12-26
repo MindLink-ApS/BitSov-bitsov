@@ -245,7 +245,13 @@ impl PairingService {
                         return Err(BudgetRefusal::Ledger(error.to_string()));
                     }
                 }
-                return Err(refusal);
+                // The hold that was just undone is not one that has to end.
+                return Err(match refusal {
+                    BudgetRefusal::BoxLimit { period, held_msat } => {
+                        BudgetRefusal::BoxLimit { period, held_msat: held_msat.min(inner.file.unfinished()) }
+                    }
+                    refusal => refusal,
+                });
             }
         };
         if let Err(error) = self.persist(&mut inner.file) {
@@ -321,7 +327,8 @@ impl PairingService {
         let before = inner.file.clone();
         let op_id = inner.file.grants[idx].op_id.clone();
         let now = chrono::Utc::now().timestamp();
-        self.check_beside_payments(&inner.file, amount, now).map_err(CallRenewRefusal::Budget)?;
+        // Read before the renewal below counts in it.
+        let box_total = self.check_box_total(&inner.file, amount, now);
         let budget = inner.file.grants[idx].budget.as_mut().ok_or(CallRenewRefusal::Budget(BudgetRefusal::NoGrant))?;
         if let Some(refusal) = budget.close_holds_over_limit(Some((peer, call_id))) {
             if let Err(error) = self.persist(&mut inner.file) {
@@ -341,13 +348,13 @@ impl PairingService {
             return Err(CallRenewRefusal::Budget(refusal));
         }
         // The call in all was held to the per-payment limit above; the renewal
-        // also stays within the daily and weekly room of a weekly budget.
+        // also stays within the daily and weekly room of a weekly budget, and of
+        // the whole box.
         let used =
             |file: &super::PairingFile| file.grants[idx].budget.as_ref().map_or(0, |b| b.used_msat);
         let added = used(&inner.file).saturating_sub(used(&before));
-        if let Err(refusal) =
-            self.check_window_bounds(&inner.file, &inner.file.grants[idx], 0, added, now)
-        {
+        let within = self.check_window_bounds(&inner.file, &inner.file.grants[idx], 0, added, now).and(box_total);
+        if let Err(refusal) = within {
             inner.file = before;
             return Err(CallRenewRefusal::Budget(refusal));
         }

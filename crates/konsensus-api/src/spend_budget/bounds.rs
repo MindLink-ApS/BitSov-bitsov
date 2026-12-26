@@ -10,6 +10,28 @@ use serde::Serialize;
 /// `spend_bounds`: the bounds in effect on this box.
 pub const SPEND_BOUNDS_CAPABILITY: &str = "spend_bounds_v1";
 
+/// `GET /api/v1/status` advertises this when the bounds hold for the whole box,
+/// over all its paired apps, and `GET /api/v1/pair/grant` carries `box_room`:
+/// what is left of them.
+pub const BOX_TOTAL_CAPABILITY: &str = "box_spend_total_v1";
+
+/// What the box may still spend, over all its paired apps, as a paired client
+/// reads it beside what it has left of its own. The lowest of them all is what
+/// it can spend now. Same for every client; the owner's own key is outside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BoxRoom {
+    /// Left of the most that may be started in any ten minutes, msat.
+    pub ten_minutes_remaining_msat: u64,
+    /// Left of the most that may leave in any 24 hours, msat.
+    pub daily_remaining_msat: u64,
+    /// Left of the most that may leave in any seven days, msat.
+    pub weekly_remaining_msat: u64,
+    /// Held by payments and calls that are not finished, msat: already taken off
+    /// the day and the week above, and free again once it is known that it was
+    /// not spent.
+    pub held_msat: u64,
+}
+
 /// The spend bounds in effect, as `GET /api/v1/pair/grant` reports them to a
 /// paired client: effective values only, the same for every client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

@@ -622,6 +622,9 @@ async fn broken_hold_cleanup_preserves_paid_response_and_other_expiry_notificati
 async fn configured_duration_sizes_and_pins_the_hold() {
     for (minutes, reserved) in [(1, 8_000), (240, 1_681_000)] {
     let (mut fx, token) = prepared().await;
+    // Four hours at this price are more than a box lets out by default.
+    let bounds = konsensus_api::spend_budget::SpendBounds::from_sats(None, None, None, Some(2_000)).unwrap();
+    super::spend_bounds::restart_with(&mut fx, bounds);
     fx.state = Arc::new(AppState { max_call_minutes: minutes, ..(*fx.state).clone() });
     assert_eq!(send(&fx, &token, 400, 7_000, 0).await.0, StatusCode::OK);
     let hold = fx.service.call_spend_status(&fx.peer.to_hex(), CALL).unwrap();

@@ -427,7 +427,8 @@ backs that one answer with a short, single-use **first-contact grant**.
 
 Without a matching grant, a paired first contact is refused with
 `budget_exceeded` / `first_contact` before anything is asked of the stranger. The
-owner's own key is not metered; the #80 caps still bound it.
+owner's own key is not metered; the #80 caps still bound it. It is also outside
+[the box's total](#one-total-for-the-box).
 
 ## Re-admission after a reconnect: paid from the budget for a budgeted contact
 
@@ -568,7 +569,92 @@ does not change: an older node ignores the allowance (and drops it on its
 next write); a window it finds is treated like a console window, so it is
 honoured on an owner-run node until it expires, never longer than 24 hours.
 
+## One total for the box
+
+Every limit above belongs to one grant or one paired app. Over all of them stands
+one total: what may leave the box in any ten minutes, day and week is at most
+`breaker_sats_per_10_minutes`, `max_daily_sats` and `max_weekly_sats` of
+[`[spend]`](#spend-bounds-spend), or their defaults of 1,000, 2,500 and 17,500
+sats. A Mac and a phone paired with one box, each with its own budget, share that
+total. An app's own limits stay and can only be tighter.
+
+**What counts.** Everything a paired app spends, once: messages, room members,
+files and porch pages, first contact and re-admission, call holds, their offers
+and renewals, invoices and keysends, channel fees and sponsor gifts, under a
+console grant, a `pair-ticket --allow` window, a weekly budget, a device-approved
+or a relation grant, and invoices an owner device approved one by one.
+
+**How it counts.**
+
+- For the day and the week, what is reserved or held counts in full for as long
+  as it is, also past midnight. An unknown outcome is held. It ends by the same
+  blocks as an [approved payment](v2/OWNER-APPROVALS.md) for a second try of a failed
+  invoice whose answer was lost, and for a payment that no record names: one an earlier
+  version reserved money for, or a file, a room or shared content whose answer was lost.
+  Those blocks count from when the box first looked for it. Had it left, it would be out
+  of the week by then, so the total lets go of it; the app's own budget keeps it as spent.
+  A keysend of this version whose answer was lost stays held. What turns out not to
+  be spent is given back at once; what was spent counts from when that is known,
+  for its period and up to ten minutes longer. A slow `/payments/pay` or
+  `/payments/keysend` tells the budget and the box how it ended as soon as the box
+  learns it, also after a restart and without being asked again. One that an earlier
+  version made is found again in the box's records after the update.
+- For the ten minutes, what is started counts when it is started, as in the
+  circuit breaker: a failure or a lower price is not given back. A payment that
+  cost more than was reserved adds the difference when that is known.
+- The check and the reservation are one step under the pairing lock. Two apps at
+  the same instant cannot both have the last of it.
+- The record belongs to the box, not to an app or a grant. A new budget, a revoked
+  one, a removed or repeated pairing, a new key, a breaker reset or a restart
+  gives no fresh total. Records are kept for 30 days, so that a clock that jumped
+  ahead and came back finds them.
+- The bounds are those in effect now, for what was spent before a restart too.
+
+An app's own limit is named first. Where only the total is in the way, the
+refusal is `box_limit_10_minutes`, `box_limit_daily` or `box_limit_weekly`.
+Nothing was reserved or sent. A call that is running is not cut off: its minutes
+come out of the hold it already has. Renewing it needs room in the total. For the day
+and the week the refusal names in `held_msat` how much is held by payments and calls that
+have not finished. That room comes back when they end, not with time.
+
+**What the app can say.** With `box_spend_total_v1` in `GET /api/v1/status`, a
+paired app with `wallet_read` reads what is left of the total in
+`GET /api/v1/pair/grant`, whether it has a grant or not, and beside its own
+`remaining_msat` in its row of `GET /api/v1/pair` (`spend.box_room`):
+
+```json
+"box_room": {"ten_minutes_remaining_msat": 300000,
+             "daily_remaining_msat": 1800000,
+             "weekly_remaining_msat": 16800000,
+             "held_msat": 0}
+```
+
+`held_msat` is what payments and calls that are not finished hold. It is already
+taken off the day and the week.
+
+It is the same for every app and never says which app spent. What an app can
+spend now is the lowest of these and its own numbers.
+
+**The owner's own key is outside of it.** It is not a paired app and was never
+metered: only the [all-in caps](v2/ALL-IN-FEE-CAPS.md) of a single payment bound
+it. The total does not hold it back, so an owner at the terminal can always close
+a channel, send on-chain and pay, and what it spends takes no room from the apps.
+
+**What it is a brake against.** Apps, not whoever owns the machine. The periods are
+measured by the machine's clock: who can set that clock forward makes room, and who
+can change `[spend]` or use the owner's key needs no room at all.
+
+**Upgrading.** The store keeps its version. A store that already has the box's
+record goes on from it. In an older one, what live grants have used and hold,
+weekly budgets' ended windows and the last ten minutes are taken over at the first
+start; what a console grant spent before it ended was not kept and does not
+count.
+
 ## Spend bounds (`[spend]`)
+
+The bounds hold for what an owner device may approve, and the last three also for
+[the whole box](#one-total-for-the-box): for all paired apps together. What the owner
+pays at the terminal, with the owner's own key, neither counts nor is stopped.
 
 Every key is optional. Unset, the node uses the numbers above and in
 [owner approvals](v2/OWNER-APPROVALS.md#weekly-budget-v1-sub-flag): nothing
@@ -577,8 +663,8 @@ value of zero or above it refuses to load, as does an unknown key.
 
 | Key | Default | Hard maximum | Bounds |
 |---|---|---|---|
-| `max_per_payment_sats` | 2,500 | 6,010 | `per_call_max_msat` of a weekly budget |
-| `max_daily_sats` | 2,500 | 25,000 | `daily_msat` of a weekly budget |
+| `max_per_payment_sats` | 2,500 | 6,010 | `per_call_max_msat` of a weekly budget and of a spend grant an owner device approves |
+| `max_daily_sats` | 2,500 | 25,000 | `daily_msat` of a weekly budget and `budget_msat` of a spend grant an owner device approves |
 | `max_weekly_sats` | 17,500 | 25,000 | `weekly_msat` of a weekly budget |
 | `breaker_sats_per_10_minutes` | 1,000 | 12,100 | the 10-minute breaker of spend grants and weekly budgets an owner device approves |
 | `allow_on_mainnet` | `false` | – | must be `true` for raised bounds (any bound above its default) on a node that is not on signet, testnet or regtest; bounds set below their defaults need nothing |
@@ -620,13 +706,17 @@ weekly budget or a device-approved grant is tightened at start to the one in
 effect where that is lower, also when it was stored above what is allowed
 now; a grant approved under an earlier, lower raise keeps its lower breaker
 after a further raise. A stored breaker never lifts a limit.
+The budget and per-payment amount of a device-approved spend grant are lowered at
+start in the same way, and a call hold above the new per-payment amount is closed
+there: what it had not drawn is free again, a minute on its way stays held.
 
 When a `[spend]` section leaves the ten-minute breaker below the per-payment
 maximum, the node logs one warning line at start: a payment between the two
 is approved and then always stopped by the breaker. A node with no amounts in
 the section runs on this version's own numbers and does not warn about them.
 Console grants (`konsensus grant`) and `pair-ticket --allow` keep their own
-flags and defaults.
+flags and defaults, and what they spend stays within the box's total. A console
+grant above the bounds is written as asked, but the box stops at its total.
 
 A paired app with `wallet_read` reads the bounds in effect in
 `GET /api/v1/pair/grant`, next to its grant, as `spend_bounds` (msat, the
