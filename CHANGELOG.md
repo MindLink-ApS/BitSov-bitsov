@@ -5,6 +5,12 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- **Change for scripts:** `POST /api/v1/payments/send-onchain` now requires
+  `request_id`, and `POST /api/v1/payments/open-channel` requires `operation_id`
+  (both a UUIDv4 you repeat on every retry). Without it the answer is `400` and
+  nothing is sent or opened. Before, a retry after a lost answer sent the money,
+  or opened a channel, a second time. A send whose outcome is unknown answers `202`
+  `outcome_uncertain` under its id, not `502`. Previews (`dry_run`) take no id.
 - A box restored from its words shows its old on-chain money. With Bitcoin Core
   as source, `konsensus recover` ended with "Recovered" and a wallet at 0,
   because a new wallet starts at today's block. It now asks Core for its list of
@@ -70,12 +76,6 @@ also live on the corresponding GitHub pre-release pages.
 - `konsensus move-home` works again on a box with `[chain] backend = "mock"`.
 - The first reading of a restored wallet on a public Esplora server waits when the
   server wants a pause, and goes on where it was.
-- **Change for scripts:** `POST /api/v1/payments/send-onchain` now requires
-  `request_id`, and `POST /api/v1/payments/open-channel` requires `operation_id`
-  (both a UUIDv4 you repeat on every retry). Without it the answer is `400` and
-  nothing is sent or opened. Before, a retry after a lost answer sent the money,
-  or opened a channel, a second time. A send whose outcome is unknown answers `202`
-  `outcome_uncertain` under its id, not `502`. Previews (`dry_run`) take no id.
 - An on-chain fee the box chooses itself now has a ceiling, 300 sat/vB unless
   `[lightning] max_onchain_fee_rate_sat_per_vb` says otherwise. Before, a chain
   server that reported 5,000 sat/vB was believed. Sends and channel opens above it
