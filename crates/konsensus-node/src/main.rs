@@ -1510,6 +1510,7 @@ async fn cmd_start(
     )
     .with_context(|| format!("failed to prepare startup from {}", config_path.display()))?;
 
+    config.validate_home_session_secret(home)?;
     config.validate_starter_hub(home || password_source == PasswordSource::RemoteUnlock)?;
     if admission_mode.is_none() {
         config.validate_starter_door()?;
@@ -3440,6 +3441,20 @@ mod owner_key_startup_tests {
                 "{source:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_home_box_refuses_a_session_secret_from_the_config() {
+        let (_dir, mut config) = config(None);
+        config.validate_home_session_secret(true).unwrap();
+        config.api.jwt_secret = Some("a".repeat(64));
+        config.validate_home_session_secret(false).unwrap();
+        let error = config
+            .validate_home_session_secret(true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("HOME_SESSION_SECRET"), "{error}");
+        assert!(!error.contains("aaaa"), "the secret is never repeated");
     }
 
     #[test]
