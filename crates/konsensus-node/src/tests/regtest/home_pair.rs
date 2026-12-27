@@ -79,7 +79,8 @@ async fn real_ldk_regtest_two_home_boxes_open_a_channel_only_when_each_names_the
     assert_eq!(b.node().list_balances().total_onchain_balance_sats, RECEIVER_ONCHAIN_SATS);
     let refused: LightningError =
         a.open_channel(&id[1], &addr[1], CHANNEL_SATS, false, None).await.expect_err("nobody is named");
-    assert!(refused.to_string().contains("HUB_ONLY_WHILE_LOCKABLE"), "{refused}");
+    // The API names the rule; the wallet below it only says that nothing was sent.
+    assert!(matches!(refused, LightningError::PaymentNotDispatched(_)), "{refused}");
     assert!(a.node().list_channels().is_empty() && mempool(&chain).is_empty());
 
     // 2. Only the opener names the other: the receiving box refuses, no money moves.
