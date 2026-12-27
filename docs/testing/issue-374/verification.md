@@ -61,4 +61,4 @@ Loaded runs 1–4 and 5–6 each recorded all eight workers alive at suite compl
 - Exact tested source patch SHA-256 (`git diff --binary -- crates`): `c9d02d3d3eaaea8566c5798f97a8982bddf3ddb1b8c8fd2a5f40b69a520af063`; identical across both batches.
 - `source.diff.gz` preserves the exact tested source patch.
 - `verification.json` records per-run summaries, per-test counts and SHA-256 hashes of the decompressed raw logs. `run-01.log.gz` through `run-08.log.gz`, `clippy.log.gz` and the excluded sandbox log preserve the underlying evidence.
-- Production seam review is recorded in `docs/superpowers/plans/2026-10-22-isolate-timing-flakes-374.md`; independent security review remains outstanding.
+- The production seam was reviewed during development; independent security review remains outstanding.
