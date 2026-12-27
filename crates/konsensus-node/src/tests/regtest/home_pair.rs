@@ -47,9 +47,21 @@ fn mempool(chain: &infra::Chain) -> Vec<String> {
     chain.bitcoin.client.call("getrawmempool", &[]).unwrap()
 }
 
+fn room(name: &str, wallet: &LdkProvider) {
+    for c in wallet.node().list_channels() {
+        println!(
+            "{name}: out={} next_out_limit={} next_out_min={} in={} reserve={:?} usable={}",
+            c.outbound_capacity_msat, c.next_outbound_htlc_limit_msat, c.next_outbound_htlc_minimum_msat,
+            c.inbound_capacity_msat, c.unspendable_punishment_reserve, c.is_usable
+        );
+    }
+}
+
 async fn pay(from: &LdkProvider, to: &LdkProvider, msat: u64) {
+    room("payer", from);
+    room("payee", to);
     let invoice = to.create_invoice(msat, "between two boxes", 600).await.unwrap();
-    let hash = from.pay_invoice(&invoice.bolt11).await.unwrap().payment_hash;
+    let hash = from.pay_invoice(&invoice.bolt11).await.unwrap_or_else(|e| panic!("{msat} msat: {e}")).payment_hash;
     wait("payment settled", || async {
         from.get_payment_status(&hash).await.unwrap().status == PaymentStatus::Settled
     })
