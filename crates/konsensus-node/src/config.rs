@@ -2197,7 +2197,7 @@ impl NodeConfig {
     pub(crate) fn validate_home_session_secret(&self, home: bool) -> anyhow::Result<()> {
         anyhow::ensure!(
             !home || self.api.jwt_secret.is_none(),
-            "HOME_SESSION_SECRET: --home does not accept api.jwt_secret. Remove that line; the box then derives the secret from its own identity."
+            "HOME_SESSION_SECRET: a home box (--home, --remote-unlock or --local-owner-device) does not accept api.jwt_secret. Remove that line; the box then derives the secret from its own identity."
         );
         Ok(())
     }

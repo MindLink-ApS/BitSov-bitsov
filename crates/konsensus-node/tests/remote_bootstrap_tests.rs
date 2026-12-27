@@ -292,6 +292,44 @@ async fn non_home_remote_bootstrap_requires_home_for_box_approval() {
     assert!(!f.dir.path().join("NODE_INITIALIZED").exists());
 }
 
+/// Every way to start a home box, with the real program and a configuration on disk.
+#[tokio::test]
+async fn a_home_box_refuses_a_session_secret_from_its_configuration() {
+    const SECRET: &str = "configured-session-secret-0123456789abcdef";
+    for flags in [
+        &["--home"][..],
+        &["--remote-unlock", "--local-owner-device"],
+        &["--remote-unlock"],
+        &["--local-owner-device", "--password-fd", "0"],
+    ] {
+        let f = Fixture::new();
+        let config = std::fs::read_to_string(&f.config).unwrap();
+        let with_secret = config.replace("[api]\n", &format!("[api]\njwt_secret = \"{SECRET}\"\n"));
+        assert_ne!(config, with_secret);
+        std::fs::write(&f.config, with_secret).unwrap();
+        let log = tempfile::tempfile().unwrap();
+        // A password for the one way that reads it before it reads the configuration.
+        let password = f.dir.path().join("password");
+        std::fs::write(&password, "test password\n").unwrap();
+        let mut node = Node(
+            Command::new(env!("CARGO_BIN_EXE_konsensus"))
+                .args(["start", "--config"])
+                .arg(&f.config)
+                .args(flags)
+                .stdin(std::fs::File::open(&password).unwrap())
+                .stdout(log.try_clone().unwrap())
+                .stderr(log.try_clone().unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        assert!(!exited(&mut node, &log).await.success(), "{flags:?}");
+        let logs = logs(&log);
+        assert!(logs.contains("HOME_SESSION_SECRET"), "{flags:?}: {logs}");
+        assert!(!logs.contains(SECRET), "{flags:?}: the secret is never repeated");
+        assert!(TcpStream::connect(f.api).await.is_err(), "{flags:?}: nothing is served");
+    }
+}
+
 #[tokio::test]
 async fn home_bootstrap_restarts_locked_and_unlocks_without_console_authority() {
     bootstrap_restarts_locked_and_first_unlock_succeeds(&["--home"]).await;
