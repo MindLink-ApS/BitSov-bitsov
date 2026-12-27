@@ -51,7 +51,7 @@ async fn pay(from: &LdkProvider, to: &LdkProvider, msat: u64) {
     let invoice = to.create_invoice(msat, "between two boxes", 600).await.unwrap();
     let hash = from.pay_invoice(&invoice.bolt11).await.unwrap().payment_hash;
     wait("payment settled", || async {
-        from.get_payment_status(&hash).await.unwrap() == PaymentStatus::Settled
+        from.get_payment_status(&hash).await.unwrap().status == PaymentStatus::Settled
     })
     .await;
 }
