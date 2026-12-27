@@ -1,7 +1,8 @@
-//! Two boxes at home, both started the `--home` way, open a channel only when
-//! each names the other in `[[lightning.liquidity.providers]]`. The amounts are
-//! those of a first small channel: 50,000 sats, and 26,000 sats on chain at the
-//! receiving box for its reserve.
+//! Two wallets with the channel partners a `--home` start allows them open a
+//! channel only when each names the other in `[[lightning.liquidity.providers]]`.
+//! The program itself and its API are not started here. The amounts are those of
+//! a first small channel: 50,000 sats, and 26,000 sats on chain at the receiving
+//! box for its reserve.
 use super::{infra, wait};
 use crate::config::LightningConfig;
 use crate::PasswordSource;
@@ -52,6 +53,13 @@ fn can_send(wallet: &LdkProvider) -> u64 {
     wallet.node().list_channels().iter().map(|c| c.next_outbound_htlc_limit_msat).sum()
 }
 
+/// Whether the box itself wrote that it refused this peer because it is not named.
+fn refused_by_name(dir: &tempfile::TempDir, what: &str, peer: &str) -> bool {
+    std::fs::read_to_string(dir.path().join("ldk/ldk_node.log"))
+        .unwrap()
+        .contains(&format!("HUB_ONLY_WHILE_LOCKABLE: refusing {what} peer {peer}"))
+}
+
 async fn pay(from: &LdkProvider, to: &LdkProvider, msat: u64) {
     let invoice = to.create_invoice(msat, "between two boxes", 600).await.unwrap();
     let hash = from.pay_invoice(&invoice.bolt11).await.unwrap_or_else(|e| panic!("{msat} msat: {e}")).payment_hash;
@@ -84,15 +92,25 @@ async fn real_ldk_regtest_two_home_boxes_open_a_channel_only_when_each_names_the
     assert_eq!(b.node().list_balances().total_onchain_balance_sats, RECEIVER_ONCHAIN_SATS);
     let refused: LightningError =
         a.open_channel(&id[1], &addr[1], CHANNEL_SATS, false, None).await.expect_err("nobody is named");
-    // The API names the rule; the wallet below it only says that nothing was sent.
+    // The error only says that nothing was sent; the wallet's own log says why.
     assert!(matches!(refused, LightningError::PaymentNotDispatched(_)), "{refused}");
+    wait("the opener refused an unnamed partner", || async {
+        refused_by_name(&dirs[0], "to open a channel to", &id[1])
+    })
+    .await;
+    assert!(!refused_by_name(&dirs[1], "inbound channel from", &id[0]), "the request never left the opener");
     assert!(a.node().list_channels().is_empty() && mempool(&chain).is_empty());
 
     // 2. Only the opener names the other: the receiving box refuses, no money moves.
     a = restart(a, &configs[0], (&id[1], &addr[1])).await;
     let one_sided = a.open_channel(&id[1], &addr[1], CHANNEL_SATS, false, None).await;
     println!("one-sided open: {one_sided:?}");
-    wait("the receiving box refused it", || async { a.node().list_channels().is_empty() }).await;
+    // The request arrived and was refused for the name: not for the dial or the money.
+    wait("the receiving box refused an unnamed opener", || async {
+        refused_by_name(&dirs[1], "inbound channel from", &id[0])
+    })
+    .await;
+    wait("the opener dropped it", || async { a.node().list_channels().is_empty() }).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(a.node().list_channels().is_empty() && b.node().list_channels().is_empty());
     assert!(mempool(&chain).is_empty(), "a refused channel sends nothing to the chain");
@@ -110,7 +128,10 @@ async fn real_ldk_regtest_two_home_boxes_open_a_channel_only_when_each_names_the
     // paid stay in the channel as its reserve; only what is above can go back.
     assert_eq!(can_send(&b), 0);
     pay(&a, &b, 1_000_000).await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    wait("the receiving box holds the 1,000 sats", || async {
+        b.node().list_balances().total_lightning_balance_sats >= 1_000
+    })
+    .await;
     assert_eq!(can_send(&b), 0, "the reserve cannot be sent");
     pay(&a, &b, 1_500_000).await;
     wait("the receiving box can send", || async { can_send(&b) >= 500_000 }).await;
