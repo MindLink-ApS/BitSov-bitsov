@@ -427,7 +427,9 @@ async fn bootstrap_restarts_locked_and_first_unlock_succeeds(flags: &[&str]) {
     .await;
     assert_eq!(auth["status"], "ok", "{auth}");
     assert_eq!(auth["scopes"], json!(["read", "wallet_read", "messages_read", "receive", "identity"]));
-    assert_eq!(auth["box_transport_pubkey"], box_pin);
+    // No identity yet: a key with an empty proof reads as a broken proof to a client.
+    assert!(auth.get("box_transport_pubkey").is_none(), "{auth}");
+    assert!(auth.get("box_transport_signature").is_none(), "{auth}");
     assert!(!f.dir.path().join("pairing/remote-access-link").exists());
     let client_id = auth["client_id"].as_str().unwrap().to_string();
 
