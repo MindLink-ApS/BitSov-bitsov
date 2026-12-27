@@ -37,6 +37,9 @@ mod catalogue;
 #[cfg(unix)]
 #[path = "regtest/readmission_restart.rs"]
 mod readmission_restart;
+#[cfg(unix)]
+#[path = "regtest/home_pair.rs"]
+mod home_pair;
 
 async fn wait<F, Fut>(label: &str, mut check: F)
 where

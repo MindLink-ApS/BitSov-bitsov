@@ -191,6 +191,17 @@ jobs:
         run: |
           set -euo pipefail
           scripts/regress/regtest_e2e.sh 2>&1 | tee private-forwarding.log
+      - name: Two home boxes that name each other open a channel
+        shell: bash
+        env:
+          REGTEST_TEST: 'regtest_e2e::home_pair::'
+        run: |
+          set -euo pipefail
+          # Exit 77 is a failure here: a compiled/skipped run is not proof.
+          scripts/regress/regtest_e2e.sh 2>&1 | tee home-pair.log
+          grep -q '^HOME PAIR PASS one_sided_refused' home-pair.log
+          grep -q '^HOME PAIR PASS named_both_ways ' home-pair.log
+          grep -q '^test result: ok\. 1 passed; 0 failed;' home-pair.log
       - name: Three private hops, contacts, a stranger's first contact and held delivery, its outages and its cap (N5)
         shell: bash
         env:
@@ -290,6 +301,7 @@ jobs:
             paid-call.log
             app-grant.log
             local-owner.log
+            home-pair.log
             recover-regtest.log
             move-home-regtest.log
             restored-wallet.log
