@@ -1510,6 +1510,7 @@ async fn cmd_start(
     )
     .with_context(|| format!("failed to prepare startup from {}", config_path.display()))?;
 
+    config.validate_home_session_secret(is_home_profile(password_source, local_owner_device))?;
     config.validate_starter_hub(home || password_source == PasswordSource::RemoteUnlock)?;
     if admission_mode.is_none() {
         config.validate_starter_door()?;
