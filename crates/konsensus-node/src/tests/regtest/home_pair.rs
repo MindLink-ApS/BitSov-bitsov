@@ -47,19 +47,12 @@ fn mempool(chain: &infra::Chain) -> Vec<String> {
     chain.bitcoin.client.call("getrawmempool", &[]).unwrap()
 }
 
-fn room(name: &str, wallet: &LdkProvider) {
-    for c in wallet.node().list_channels() {
-        println!(
-            "{name}: out={} next_out_limit={} next_out_min={} in={} reserve={:?} usable={}",
-            c.outbound_capacity_msat, c.next_outbound_htlc_limit_msat, c.next_outbound_htlc_minimum_msat,
-            c.inbound_capacity_msat, c.unspendable_punishment_reserve, c.is_usable
-        );
-    }
+/// What a box can send now, in msat. The partner's reserve is already taken off.
+fn can_send(wallet: &LdkProvider) -> u64 {
+    wallet.node().list_channels().iter().map(|c| c.next_outbound_htlc_limit_msat).sum()
 }
 
 async fn pay(from: &LdkProvider, to: &LdkProvider, msat: u64) {
-    room("payer", from);
-    room("payee", to);
     let invoice = to.create_invoice(msat, "between two boxes", 600).await.unwrap();
     let hash = from.pay_invoice(&invoice.bolt11).await.unwrap_or_else(|e| panic!("{msat} msat: {e}")).payment_hash;
     wait("payment settled", || async {
@@ -113,7 +106,15 @@ async fn real_ldk_regtest_two_home_boxes_open_a_channel_only_when_each_names_the
     for wallet in [&a, &b] {
         wait("money ready", || wallet.money_ready()).await;
     }
-    pay(&a, &b, 2_500_000).await;
+    // The receiving box starts with nothing to send. The first 1,000 sats it is
+    // paid stay in the channel as its reserve; only what is above can go back.
+    assert_eq!(can_send(&b), 0);
+    pay(&a, &b, 1_000_000).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(can_send(&b), 0, "the reserve cannot be sent");
+    pay(&a, &b, 1_500_000).await;
+    wait("the receiving box can send", || async { can_send(&b) >= 500_000 }).await;
+    println!("receiver can send {} msat after 2,500 sats; opener {}", can_send(&b), can_send(&a));
     pay(&b, &a, 500_000).await;
     println!("HOME PAIR PASS named_both_ways channel_sats={CHANNEL_SATS}");
 }
