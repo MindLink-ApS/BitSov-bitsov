@@ -289,8 +289,12 @@ pub enum AuthResponse {
         client_id: String,
         scopes: Vec<Scope>,
         /// Lowercase hex X25519 public key; not the live responder static in U1.
+        /// Left out, with its proof, while the box has no identity to sign with:
+        /// clients take a key that is present as one that comes with a proof.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         box_transport_pubkey: String,
         /// Base64url-no-pad Ed25519 proof over [`box_transport_proof_message`].
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         box_transport_signature: String,
         /// Seed-derived X25519 public key for re-pinning from locked mode.
         #[serde(default, skip_serializing_if = "Option::is_none")]

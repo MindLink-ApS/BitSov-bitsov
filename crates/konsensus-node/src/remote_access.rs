@@ -867,16 +867,16 @@ async fn handle_connection(
                 identity.box_transport_signature.clone(),
             )
         }
-        // No identity can sign the box key yet: the ticket is the pin, and
-        // finalize returns the committed identity's proof for re-pinning.
+        // No identity can sign the box key yet: the ticket is the pin, so
+        // the reply carries neither key nor proof. Finalize returns the committed identity's proof for re-pinning.
         ResponderIdentity::HomeBootstrap(bootstrap) => (
             authenticate_home(&request, &remote_static, &pairing, &pairing_code, bootstrap),
-            hex::encode(pairing.box_transport_pubkey()),
+            String::new(),
             String::new(),
         ),
         ResponderIdentity::Bootstrap => (
             authenticate_from_file(&request, &remote_static, "", &pairing, &pairing_code),
-            hex::encode(pairing.box_transport_pubkey()),
+            String::new(),
             String::new(),
         ),
     };
