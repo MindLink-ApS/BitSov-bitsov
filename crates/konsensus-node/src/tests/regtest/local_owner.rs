@@ -436,6 +436,39 @@ async fn pays_an_invoice(a: &mut Side, b: &mut Side) {
     println!("LOCAL OWNER PASS pays_an_invoice amount_msat={ASKED} approvals=1");
 }
 
+/// What A's box says to `POST /payments/pay`, to the same request again, and to
+/// `GET /payments/{hash}` when its real wallet cannot pay: an invoice that ran out,
+/// and one for more than the channel holds. Nothing leaves, and the next is paid.
+async fn refusals_say_what_happened(a: &Side, b: &Side) {
+    let msat = capacity(a.wallet.node()) * 20;
+    let ran_out = b.wallet.create_invoice(1_000_000, "ran out", 1).await.unwrap();
+    let too_much = b.wallet.create_invoice(msat, "more than the channel holds", 600).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let before = capacity(a.wallet.node());
+    for (name, invoice) in [("ran_out", ran_out), ("too_much", too_much)] {
+        let uri = format!("/api/v1/payments/{}", invoice.payment_hash);
+        let (status, unknown) = a.app.get(&uri, true).await;
+        println!("REFUSAL {name} lookup_before {status} {unknown}");
+        for (what, id) in [("first", "one"), ("same_id_again", "one"), ("another_id", "two")] {
+            let body = json!({"request_id": format!("{name}-{id}"), "bolt11": invoice.bolt11});
+            let (status, said) = a.app.post("/api/v1/payments/pay", body, true).await;
+            println!("REFUSAL {name} {what} {status} {said}");
+            assert!(!status.is_success(), "{said}");
+            let (status, row) = a.app.get(&uri, true).await;
+            println!("REFUSAL {name} {what} lookup {status} {row}");
+            assert_ne!(row["status"], "Settled", "{row}");
+        }
+    }
+    assert_eq!(capacity(a.wallet.node()), before, "nothing left");
+    let next = b.wallet.create_invoice(1_000_000, "the next one", 600).await.unwrap();
+    let (status, paid) = a.app.post("/api/v1/payments/pay", json!({"request_id": "after-refusals", "bolt11": next.bolt11}), true).await;
+    println!("REFUSAL next {status} {}", paid["status"]);
+    assert!(status.is_success(), "{paid}");
+    settle(&b.wallet, &next.payment_hash).await;
+    wait("A can pay again", || async { a.wallet.money_ready().await }).await;
+    println!("LOCAL OWNER PASS refusals_say_what_happened");
+}
+
 /// A's box stops as soon as its wallet has the payment, wherever that payment
 /// is by then. Started again, it says what B's box says, never pays twice, and
 /// pays the next invoice.
@@ -647,6 +680,7 @@ async fn invite_accept_message_each_way_and_call() {
     println!("LOCAL OWNER PASS messages_each_way first_contact_approvals=0");
     boxes.call("112233445566778899aabbccddeeff01").await;
     println!("LOCAL OWNER PASS invited_call paid_blocks=1");
+    refusals_say_what_happened(&boxes.a, &boxes.b).await;
     pays_an_invoice(&mut boxes.a, &mut boxes.b).await;
     let boxes = stops_while_paying(boxes).await;
     boxes.stop().await;
