@@ -51,6 +51,20 @@ a config that has the section, so remove it before any rc27 binary reads the
 config; a weekly budget approved above the defaults then authorizes nothing
 there.
 
+**Scripts** (#842). `POST /api/v1/payments/send-onchain` requires `request_id`, and
+`POST /api/v1/payments/open-channel` requires `operation_id`: a UUIDv4 you repeat on every
+retry. Without it the answer is `400` and nothing is sent. A fee above one tenth of the
+amount must be accepted with `max_fee_sats` or `max_funding_fee_sats`; `dry_run: true`
+shows it. A calendar message without `max_total_msat` pays at most 100,000 msat per
+person. An rc27 binary refuses a config with `max_onchain_fee_rate_sat_per_vb`.
+
+**Home boxes: remove `[api] jwt_secret`** (#844). A box started with `--home`,
+`--remote-unlock` or `--local-owner-device` stops with `HOME_SESSION_SECRET` while the line
+is there. Remove it before the upgrade; paired devices then sign in again.
+
+**A box that `konsensus move-home` locked** (#840). A journal from v0.3.0-rc10 to rc27 is
+read and goes on. See [move-home](operations/move-home.md).
+
 **Starter hubs.** `[starter_hub] enabled = true` now refuses to start with
 `starter_hub_requires_lightning_settings` unless `[lightning]` has
 `hub_only_channels = false` and `forward_to_private_channels = true` (#816). Set
