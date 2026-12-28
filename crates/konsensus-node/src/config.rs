@@ -2191,6 +2191,17 @@ impl NodeConfig {
         Ok(())
     }
 
+    /// A home box signs its sessions with a secret derived from its own identity, so
+    /// nobody who can only read or write the configuration can make one. A secret
+    /// written there would sign sessions without a paired device.
+    pub(crate) fn validate_home_session_secret(&self, home: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !home || self.api.jwt_secret.is_none(),
+            "HOME_SESSION_SECRET: a home box (--home, --remote-unlock or --local-owner-device) does not accept api.jwt_secret. Remove that line; the box then derives the secret from its own identity."
+        );
+        Ok(())
+    }
+
     pub(crate) fn validate_starter_hub(&self, lockable: bool) -> anyhow::Result<()> {
         let network = self.lightning.bitcoin_network();
         self.starter
