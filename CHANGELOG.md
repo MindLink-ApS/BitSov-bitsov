@@ -5,6 +5,11 @@ also live on the corresponding GitHub pre-release pages.
 
 ## Unreleased
 
+- An empty box pairs with the app again. Its first reply held a key with an empty proof,
+  which the app refused ("box transport proof is invalid"), so setup could not go on.
+- **Change for configs:** a home box (`--home`, `--remote-unlock` or
+  `--local-owner-device`) does not start while `[api] jwt_secret` is set. It stops with
+  `HOME_SESSION_SECRET` and names the line to remove; paired devices then sign in again.
 - **One spending limit for the whole box.** What may leave a box in ten minutes,
   a day and a week (`[spend]`, by default 1,000, 2,500 and 17,500 sats) now holds
   for all paired apps together and for every kind of spending: messages, calls,
