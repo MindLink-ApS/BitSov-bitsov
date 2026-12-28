@@ -49,6 +49,27 @@ jobs:
           "./konsensus-${{ matrix.target }}" --version
           sha256sum "konsensus-${{ matrix.target }}" | tee "konsensus-${{ matrix.target }}.sha256"
           { echo "commit=$COMMIT"; echo "target=${{ matrix.target }}"; ldd --version | head -1; } > "konsensus-${{ matrix.target }}.txt"
+      - name: Start-up tests on the built file itself
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-tests
+        run: |
+          set -euo pipefail
+          built="$PWD/out/konsensus-${{ matrix.target }}"
+          want=$(sha256sum "$built" | cut -d' ' -f1)
+          suites="remote_bootstrap_tests locked_mode_tests local_bootstrap_cli pair_ticket_tests encryption_password_cli init_network_cli"
+          flags=""; for s in $suites; do flags="$flags --test $s"; done
+          cargo test --locked -p konsensus-node $flags --no-run --message-format=json > build.json
+          # The tests start target-tests/debug/konsensus: put the built file there.
+          install -m 0755 "$built" target-tests/debug/konsensus
+          cd crates/konsensus-node
+          for s in $suites; do
+            exe=$(jq -r --arg s "$s" 'select(.reason=="compiler-artifact" and .target.name==$s and .executable!=null)|.executable' ../../build.json | tail -1)
+            echo "== $s"
+            "$exe" --test-threads=2
+          done
+          have=$(sha256sum ../../target-tests/debug/konsensus | cut -d' ' -f1)
+          echo "tested file $have"
+          test "$want" = "$have"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: konsensus-${{ matrix.target }}
