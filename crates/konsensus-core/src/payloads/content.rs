@@ -48,9 +48,164 @@ pub fn is_site_page(path: &str) -> bool {
         && !name.chars().any(|c| matches!(c, '/' | '\\' | '%') || c.is_control())
 }
 
-/// Every path a porch answers with content: the card, or a site page.
+/// Every path a porch answers with content: the card, a site page, or the
+/// mesh-surf bundle.
 pub fn is_porch_path(path: &str) -> bool {
-    path == PORCH_CARD_PATH || is_site_page(path)
+    path == PORCH_CARD_PATH || path == SURF_BUNDLE_PATH || is_site_page(path)
+}
+
+// ---------------------------------------------------------------------------
+// Mesh surf v0 (docs/design/MESH-SURF-V0.md): one static page bundle per node,
+// served to its contacts as one paid porch read. Off by default on the serving
+// node (`[web.surf] enabled = false`).
+// ---------------------------------------------------------------------------
+
+/// Porch path of the node's surf bundle.
+pub const SURF_BUNDLE_PATH: &str = "/surf.json";
+
+/// Content type of a served bundle (its pages carry their own types).
+pub const SURF_BUNDLE_CONTENT_TYPE: &str = "application/json";
+
+/// Bundle format version this code reads and writes.
+pub const SURF_BUNDLE_VERSION: u32 = 0;
+
+/// The page a reader opens first. Every bundle has one.
+pub const SURF_INDEX_PATH: &str = "/index.md";
+
+/// Most pages in one bundle.
+pub const MAX_SURF_PAGES: usize = 32;
+
+/// Longest bundle title, bytes.
+pub const MAX_SURF_TITLE_BYTES: usize = 80;
+
+/// The only page content types a bundle may carry. Both are text that the
+/// reader renders itself; there is no HTML, script, style or remote resource.
+pub const SURF_PAGE_TYPES: [&str; 2] = ["text/markdown", "text/plain"];
+
+/// The content type a flat page name implies, or `None` for any other name.
+pub fn surf_page_type(path: &str) -> Option<&'static str> {
+    if !is_site_page(path) {
+        return None;
+    }
+    if path.ends_with(".md") {
+        Some(SURF_PAGE_TYPES[0])
+    } else {
+        Some(SURF_PAGE_TYPES[1])
+    }
+}
+
+/// One static page inside a bundle.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SurfPage {
+    /// A flat page path, as [`is_site_page`].
+    pub path: String,
+    /// One of [`SURF_PAGE_TYPES`], and the one the path's extension implies.
+    pub content_type: String,
+    /// The page text.
+    pub body: String,
+}
+
+/// A node's static site, served whole in one porch read.
+///
+/// The whole serialized bundle fits one porch reply
+/// ([`MAX_PORCH_BODY_BYTES`]), so one payment buys every page in it and the
+/// reader moves between pages locally, without paying again.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SurfBundle {
+    /// [`SURF_BUNDLE_VERSION`].
+    pub v: u32,
+    /// A short title for the reader's header.
+    #[serde(default)]
+    pub title: String,
+    /// The pages, [`SURF_INDEX_PATH`] first.
+    pub pages: Vec<SurfPage>,
+}
+
+/// Why a bundle is not one this version serves or shows.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SurfBundleError {
+    #[error("unknown bundle version {0}")]
+    Version(u32),
+    #[error("title longer than {MAX_SURF_TITLE_BYTES} bytes")]
+    Title,
+    #[error("no {SURF_INDEX_PATH} page")]
+    NoIndex,
+    #[error("more than {MAX_SURF_PAGES} pages")]
+    TooManyPages,
+    #[error("page path {0:?} is not a flat .md or .txt name")]
+    PagePath(String),
+    #[error("page {0:?} appears twice")]
+    DuplicatePage(String),
+    #[error("page {0:?} has a content type its name does not allow")]
+    ContentType(String),
+    #[error("bundle of {0} bytes exceeds {MAX_PORCH_BODY_BYTES}")]
+    TooLarge(usize),
+    #[error("bundle is not valid JSON: {0}")]
+    Decode(String),
+}
+
+impl SurfBundle {
+    /// Every limit except the serialized size.
+    fn check_shape(&self) -> Result<(), SurfBundleError> {
+        if self.v != SURF_BUNDLE_VERSION {
+            return Err(SurfBundleError::Version(self.v));
+        }
+        if self.title.len() > MAX_SURF_TITLE_BYTES {
+            return Err(SurfBundleError::Title);
+        }
+        if self.pages.len() > MAX_SURF_PAGES {
+            return Err(SurfBundleError::TooManyPages);
+        }
+        let mut seen = std::collections::HashSet::new();
+        for page in &self.pages {
+            let Some(implied) = surf_page_type(&page.path) else {
+                return Err(SurfBundleError::PagePath(page.path.clone()));
+            };
+            if page.content_type != implied {
+                return Err(SurfBundleError::ContentType(page.path.clone()));
+            }
+            if !seen.insert(page.path.as_str()) {
+                return Err(SurfBundleError::DuplicatePage(page.path.clone()));
+            }
+        }
+        if self.pages.first().map(|p| p.path.as_str()) != Some(SURF_INDEX_PATH) {
+            return Err(SurfBundleError::NoIndex);
+        }
+        Ok(())
+    }
+
+    /// The body one porch read returns: the bundle as JSON, or why it cannot
+    /// be served (including a serialized size over the porch reply cap).
+    pub fn to_body(&self) -> Result<String, SurfBundleError> {
+        self.check_shape()?;
+        let body =
+            serde_json::to_string(self).map_err(|e| SurfBundleError::Decode(e.to_string()))?;
+        if body.len() > MAX_PORCH_BODY_BYTES {
+            return Err(SurfBundleError::TooLarge(body.len()));
+        }
+        Ok(body)
+    }
+
+    /// A bundle a peer served, checked against every limit before use.
+    pub fn parse(body: &str) -> Result<Self, SurfBundleError> {
+        if body.len() > MAX_PORCH_BODY_BYTES {
+            return Err(SurfBundleError::TooLarge(body.len()));
+        }
+        let bundle: Self = crate::wire_json::from_slice_with_large_strings(
+            body.as_bytes(),
+            &[("body", MAX_PORCH_BODY_BYTES)],
+        )
+        .map_err(|e| SurfBundleError::Decode(e.to_string()))?;
+        bundle.check_shape()?;
+        Ok(bundle)
+    }
+
+    /// The page at `path`, if the bundle has one.
+    pub fn page(&self, path: &str) -> Option<&SurfPage> {
+        self.pages.iter().find(|p| p.path == path)
+    }
 }
 
 /// A browser request for content at a specific path on a peer's node.
@@ -349,6 +504,99 @@ mod tests {
         }
         let long = format!("/{}.md", "a".repeat(MAX_PORCH_PATH_LEN));
         assert!(!is_site_page(&long));
+    }
+
+    fn surf_page(path: &str, body: &str) -> SurfPage {
+        SurfPage {
+            path: path.into(),
+            content_type: surf_page_type(path).unwrap().into(),
+            body: body.into(),
+        }
+    }
+
+    fn surf_bundle(pages: Vec<SurfPage>) -> SurfBundle {
+        SurfBundle {
+            v: SURF_BUNDLE_VERSION,
+            title: "Carol".into(),
+            pages,
+        }
+    }
+
+    #[test]
+    fn surf_path_is_a_porch_path_but_not_a_site_page() {
+        assert!(is_porch_path(SURF_BUNDLE_PATH));
+        assert!(!is_site_page(SURF_BUNDLE_PATH));
+        assert_eq!(surf_page_type(SURF_BUNDLE_PATH), None);
+        assert_eq!(surf_page_type("/index.md"), Some("text/markdown"));
+        assert_eq!(surf_page_type("/notes.txt"), Some("text/plain"));
+        assert_eq!(surf_page_type("/page.html"), None);
+    }
+
+    #[test]
+    fn surf_bundle_round_trips_and_finds_pages() {
+        let bundle = surf_bundle(vec![
+            surf_page("/index.md", "# Carol\n\nSee [about](/about.md)."),
+            surf_page("/about.txt", "plain words"),
+        ]);
+        let body = bundle.to_body().unwrap();
+        let back = SurfBundle::parse(&body).unwrap();
+        assert_eq!(back, bundle);
+        assert_eq!(back.page("/about.txt").unwrap().body, "plain words");
+        assert!(back.page("/missing.md").is_none());
+    }
+
+    #[test]
+    fn surf_bundle_refuses_oversize_on_both_ends() {
+        let big = "a".repeat(MAX_PORCH_BODY_BYTES);
+        let bundle = surf_bundle(vec![surf_page("/index.md", &big)]);
+        assert!(matches!(bundle.to_body(), Err(SurfBundleError::TooLarge(_))));
+        let raw = format!(
+            r#"{{"v":0,"title":"","pages":[{{"path":"/index.md","content_type":"text/markdown","body":"{big}"}}]}}"#
+        );
+        assert!(matches!(SurfBundle::parse(&raw), Err(SurfBundleError::TooLarge(_))));
+    }
+
+    #[test]
+    fn surf_bundle_refuses_active_or_unknown_content() {
+        let mut html = surf_page("/index.md", "x");
+        html.content_type = "text/html".into();
+        assert_eq!(
+            surf_bundle(vec![html]).to_body(),
+            Err(SurfBundleError::ContentType("/index.md".into()))
+        );
+        for bad in ["/app.js", "/page.html", "/sub/page.md", "/.hidden.md", "/../x.md"] {
+            let page = SurfPage {
+                path: bad.into(),
+                content_type: "text/markdown".into(),
+                body: "x".into(),
+            };
+            let bundle = surf_bundle(vec![surf_page("/index.md", "x"), page]);
+            assert_eq!(bundle.to_body(), Err(SurfBundleError::PagePath(bad.into())), "{bad}");
+        }
+        let unknown_field = r#"{"v":0,"title":"","pages":[{"path":"/index.md","content_type":"text/markdown","body":"x","script":"alert(1)"}]}"#;
+        assert!(matches!(SurfBundle::parse(unknown_field), Err(SurfBundleError::Decode(_))));
+    }
+
+    #[test]
+    fn surf_bundle_needs_index_first_unique_pages_and_bounds() {
+        assert_eq!(surf_bundle(vec![]).to_body(), Err(SurfBundleError::NoIndex));
+        assert_eq!(
+            surf_bundle(vec![surf_page("/about.md", "x"), surf_page("/index.md", "x")]).to_body(),
+            Err(SurfBundleError::NoIndex)
+        );
+        assert_eq!(
+            surf_bundle(vec![surf_page("/index.md", "x"), surf_page("/index.md", "y")]).to_body(),
+            Err(SurfBundleError::DuplicatePage("/index.md".into()))
+        );
+        let mut many = vec![surf_page("/index.md", "x")];
+        many.extend((0..MAX_SURF_PAGES).map(|i| surf_page(&format!("/p{i}.md"), "x")));
+        assert_eq!(surf_bundle(many).to_body(), Err(SurfBundleError::TooManyPages));
+        let mut titled = surf_bundle(vec![surf_page("/index.md", "x")]);
+        titled.title = "t".repeat(MAX_SURF_TITLE_BYTES + 1);
+        assert_eq!(titled.to_body(), Err(SurfBundleError::Title));
+        titled.title.clear();
+        titled.v = 1;
+        assert_eq!(titled.to_body(), Err(SurfBundleError::Version(1)));
     }
 
     #[test]
